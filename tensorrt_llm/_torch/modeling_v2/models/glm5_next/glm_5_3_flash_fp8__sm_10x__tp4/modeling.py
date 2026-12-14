@@ -16,8 +16,9 @@ Each step runs one of two targets:
   reduce-scatter: the same bytes as the all-reduce it replaces. KDA, the MoE and the dense
   MLPs produce head- or intermediate-split partials as under TP. The MLA layers attend
   their context rows sequence parallel (all 64 heads, the owned rows only, zero for the
-  others, so the reduce-scatter leaves each owned row's full value); generation rows of a
-  mixed step stay head-parallel.
+  others, so the reduce-scatter leaves each owned row's full value). Mixed steps use head
+  parallelism for generation rows except in short rejection-sampling prefill graphs, where
+  those rows join the sequence-parallel context rows.
 - ``DecodeTarget`` for generation-only steps (the steps CUDA graphs capture): the decoder
   over every row under TP, with the TP all-reduce of a step of at most four rows fused into
   the mHC boundary after each sublayer.
@@ -64,7 +65,7 @@ from ..routing import fp8_model_refused
 from . import weights as _weights
 from .dims import Dims
 from .layers.ffn import DenseMlp, MoeLayer
-from .layers.kda import KdaLayer
+from .layers.kda import KdaLayer, KdaProjections
 from .layers.mhc import Mhc
 from .layers.mla import MlaLayer, SparseAttentionScratch
 from .layers.streams import AuxStream
@@ -75,7 +76,7 @@ from .ops.moe.decode_moe import MAX_ROWS as _DECODE_MOE_ROWS
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .refit import WeightRefit
-from .schedule import DENSE_MLP, LINEAR_ATTENTION, StepSchedule
+from .schedule import DENSE_MLP, LINEAR_ATTENTION, MixedRows, StepSchedule
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -219,6 +220,10 @@ class _Mtp:
         self.mlp = mlp
 
 
+# Bound the per-row BF16 score buffers and preserve the split FP8 path for longer chunks.
+_MIXED_GRAPH_MAX_ROWS = 4096
+
+
 class PrefillTarget:
     """Steps with context rows, sequence parallel over the step's rows (see the module
     docstring)."""
@@ -227,6 +232,21 @@ class PrefillTarget:
         self.core = core
         self.comm = core.comm
         self.moe_workspace = PrefillMoeWorkspace()
+        self._mixed: Optional[MixedRows] = None
+
+    def _capture_mla(self, step: StepSchedule, physical: int) -> bool:
+        if not self.core.use_rejection_sampling or physical > _MIXED_GRAPH_MAX_ROWS:
+            return False
+        rows, remainder = divmod(physical, self.comm.tp_size)
+        return remainder == 0 and MlaLayer.fits_mixed_graph(step, rows, self.core.dims.index_kpool)
+
+    def prepare_graph(self, step: StepSchedule, physical: int) -> None:
+        """Refresh the packed attention layout even when the body will replay from a graph."""
+        if not self._capture_mla(step, physical):
+            return
+        if self._mixed is None:
+            self._mixed = MixedRows(step, _MIXED_GRAPH_MAX_ROWS)
+        self._mixed.prepare(step, physical, self.core.dims.index_kpool)
 
     def forward(
         self, step: StepSchedule, input_ids: torch.Tensor, attn_metadata: AttentionMetadata
@@ -247,9 +267,28 @@ class PrefillTarget:
         residual = _expand_streams(own, dims.hc_mult)
         post, comb, x = layers[0].hc_attn.pre_mapping(residual)
         x = flashinfer_rmsnorm(x, layers[0].input_norm, eps)
+        graph = core._graph_step is not None
+        mixed = None
+        if graph and self._capture_mla(step, num_tokens):
+            assert self._mixed is not None
+            mixed = self._mixed.partition(num_tokens, first_row, first_row + rows)
         for i, layer in enumerate(layers):
             full = comm.gather(x, num_tokens)
-            if core._graph_step is not None:
+            if graph and layer.is_kda and core.use_rejection_sampling:
+                attention = layer.attention
+                assert isinstance(attention, KdaLayer)
+                projected = attention.project(full)
+                recurrent = full.new_empty((num_tokens, attention.channels))
+                eager_on_graph(*projected, recurrent, i, inner=self._live_kda)
+                partial = low_m_bf16_gemm(recurrent, attention.w.o_proj)
+                del projected, recurrent
+            elif mixed is not None:
+                assert isinstance(layer.attention, MlaLayer)
+                partial = torch.zeros_like(full)
+                layer.attention.context_rows(
+                    full, step, first_row, first_row + rows, partial, mixed
+                )
+            elif graph:
                 partial = torch.empty_like(full)
                 eager_on_graph(full, partial, i, inner=self._live_attention)
             elif layer.is_kda:
@@ -271,6 +310,28 @@ class PrefillTarget:
                 residual = layer.hc_ffn.post_mapping(mlp_out, residual, post, comb)
             del mlp_out
         return comm.gather(_collapse_streams(residual, core.w.final_norm, eps), num_tokens)
+
+    def _live_kda(
+        self,
+        qkv: torch.Tensor,
+        beta: torch.Tensor,
+        forget: torch.Tensor,
+        gate: torch.Tensor,
+        out: torch.Tensor,
+        index: int,
+    ) -> None:
+        """Run the recurrence with real lengths, keeping the projections inside the graph."""
+        step = self.core._graph_step
+        assert step is not None
+        layer = self.core.layers[index].attention
+        assert isinstance(layer, KdaLayer)
+        c = step.num_ctx_tokens
+        n = c + step.num_generation_tokens
+        projected = KdaProjections(qkv, beta, forget, gate)
+        generation = projected.rows(c, n) if step.num_generations else None
+        cores = layer.recurrent_core(step, step.metadata, projected.rows(0, c), generation)
+        out[:n].copy_(cores)
+        out[n:].zero_()
 
     def _live_attention(self, full: torch.Tensor, out: torch.Tensor, index: int) -> None:
         """Use only real tokens for KDA, MLA and cache writes, then initialize every graph row."""
@@ -874,7 +935,7 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
             input_ids = input_ids[:num_tokens]
 =======
         The breakable prefill graph runs row-local work and collectives at the bucket
-        size. Its attention breaks use only live rows. The logits processor and MTP worker
+        size. Only live rows can advance the cache. The logits processor and MTP worker
         always see the unpadded step."""
         multimodal = kwargs.get("multimodal_params")
         assert not multimodal, "this target serves text only"
@@ -887,6 +948,8 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
             if position_ids is not None:
                 position_ids = position_ids[..., : attn_metadata.num_tokens]
         try:
+            if graph:
+                self.model._prefill.prepare_graph(self.model._graph_step, input_ids.shape[0])
             hidden = self.model(
                 attn_metadata=attn_metadata,
                 input_ids=input_ids,

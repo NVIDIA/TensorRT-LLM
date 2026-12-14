@@ -114,10 +114,18 @@ does not support processed log probabilities with top-k or top-p filtering.
 
 ## Breakable prefill CUDA graphs
 
-The decoder can capture row-local work and TP collectives at fixed token counts.
-KDA and sparse attention read the current step's cache slots and live token ranges
-between graph segments. The output head and the MTP worker receive only live rows.
-The following optional settings cover prefill steps of up to 16,384 tokens.
+The decoder captures row-local work and TP collectives at fixed token counts.
+With MTP rejection sampling, the graph also includes the KDA projections. The
+recurrence sees the real context lengths and verification windows between segments.
+
+For short buckets of up to 4,096 tokens split evenly over TP ranks, the graph can
+run sparse MLA on the context and verification rows together. It uses the BF16
+generation indexer and the corrected length of each query. Padding contributes no
+cache writes. Longer buckets and score matrices that exceed the workspace budget
+use the split FP8 context scorer between segments. The output head and the MTP
+worker receive only live rows.
+
+These optional settings cover prefill steps of up to 16,384 tokens.
 
 ```yaml
 prefill_cuda_graph_backend: breakable
@@ -125,7 +133,7 @@ prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 12288, 16384
 ```
 
 Prefill and generation select sparse pools with the same tie rule and visit them in
-ascending order. A different padded size can still select different GEMM or mHC
+ascending order. Changing the bucket can change the indexer precision and GEMM or mHC
 tactics. Check rollout log probabilities against the trainer at the batch sizes
 and capture buckets used for training.
 

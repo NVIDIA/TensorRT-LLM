@@ -36,6 +36,10 @@ scores (``kpool_score_fp8``, in calls of bounded memory), the same ordered ``kpo
 in generation, the all-head ``q_b`` and key product, ``sparse_mla_decode``, the value
 product quantized 1 x 128 (``quantize_1x128``) and the all-head ``o_proj``: the rows' full output.
 
+In a short mixed prefill graph, ``MixedSlice`` presents both the context and verification
+rows as sequence-parallel queries. The BF16 score kernel reads one table per query, so
+neither the number of requests nor their live lengths change the captured launches.
+
 Cache contract: ``kv_cache_manager.get_latent_state_buffer(layer)`` (``[slots, tokens_per_block,
 1, kv_lora]`` FP8) and ``get_index_state_buffer(layer)`` (``[slots, tokens_per_block, 1, 3 *
 index_head_dim]`` BF16) are slot-major views of coalesced paged storage, addressed through the
@@ -71,7 +75,7 @@ from ..ops.attention.sparse_mla_decode import (
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
 from ..ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
-from ..schedule import StepSchedule
+from ..schedule import MixedSlice, StepSchedule
 from .streams import AuxStream
 
 if TYPE_CHECKING:
@@ -455,6 +459,12 @@ class MlaLayer:
         self.w_scale = dims.index_heads**-0.5
         self.bmm1_scale = scratch.kv_scale_value * dims.qk_nope**-0.5
 
+    @staticmethod
+    def fits_mixed_graph(step: StepSchedule, rows_per_rank: int, kpool: int) -> bool:
+        """Bound the unsplit score matrix by the same budget as the FP8 scorer."""
+        capacity = step.block_tables.shape[1] * step.metadata.kv_cache_manager.tokens_per_block
+        return rows_per_rank * (-(-capacity // kpool)) <= _SCORE_ELEMENTS
+
     def generation_partial(self, x: torch.Tensor, step: StepSchedule) -> torch.Tensor:
         """This rank's ``o_proj`` partial (before the TP reduction) of the step's generation rows.
 
@@ -501,7 +511,6 @@ class MlaLayer:
             scratch.kv_scale_inv,
         )
         index_weights = idx[:, 2 * self.index_head_dim :]
-        num_pools_max = -(-step.block_tables.shape[1] * tpb // self.kpool)
 
         def select() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             # The rows' pools in position order, so a pool spanning several draft rows ends with
@@ -518,30 +527,7 @@ class MlaLayer:
             q_index = low_m_bf16_gemm(q_resid, w.index_q).view(
                 num_rows, self.index_heads, self.index_head_dim
             )
-            scores = kpool_score(
-                q_index,
-                index_weights,
-                pools.index,
-                rows.tables,
-                rows.visible,
-                tpb,
-                num_pools_max=num_pools_max,
-                head_dim=self.index_head_dim,
-                kpool=self.kpool,
-                q_scale=self.q_scale,
-                w_scale=self.w_scale,
-            )
-            return kpool_select(
-                scores,
-                rows.visible,
-                rows.tables,
-                tpb,
-                select_k=self.select_k,
-                kpool=self.kpool,
-                base_row=pools.base_row,
-                rows_per_slot=pools.rows_per_slot,
-                out_width=self.out_width,
-            )
+            return self._select_rows(pools, q_index, index_weights, rows.tables, rows.visible)
 
         def query() -> torch.Tensor:
             q = _linear_fp8(q_resid, w.local.q_b, w.local.q_b_scale, w.q_b_bf16)
@@ -564,7 +550,13 @@ class MlaLayer:
         return _linear_fp8(values, w.local.o, w.local.o_scale, w.o_bf16)
 
     def context_rows(
-        self, x: torch.Tensor, step: StepSchedule, lo: int, hi: int, out: torch.Tensor
+        self,
+        x: torch.Tensor,
+        step: StepSchedule,
+        lo: int,
+        hi: int,
+        out: torch.Tensor,
+        mixed: Optional[MixedSlice] = None,
     ) -> None:
         """Cache every context row, then write the full attention output of rows ``[lo, hi)``.
 
@@ -579,15 +571,18 @@ class MlaLayer:
             lo: the first row this rank attends.
             hi: one past the last; ``lo >= hi`` attends none.
             out: ``[>= C, hidden]`` bf16.
+            mixed: a captured batch with verification rows and padding included in C.
+                Positions and block tables are refreshed outside the captured body.
         """
         w, scratch = self.w, self.scratch
-        assert x.shape[0] == step.num_ctx_tokens, (
-            f"{x.shape[0]} rows for {step.num_ctx_tokens} context tokens"
-        )
-        sched = step.context_rows(self.kpool, x.device)
+        if mixed is None:
+            assert x.shape[0] == step.num_ctx_tokens
+            sched = step.context_rows(self.kpool, x.device)
+            tables = step.block_tables
+        else:
+            sched, tables = mixed.rows, mixed.tables
         pools = _cache_pools(step.metadata.kv_cache_manager, self.layer_idx)
         tpb = pools.tokens_per_block
-        tables = step.block_tables
         qkv = _linear_fp8(x, w.qkv_a, w.qkv_a_scale, w.qkv_a_bf16)
         idx = low_m_bf16_gemm(x, w.index_kgw)
         q_resid = mla_context_prologue(
@@ -626,56 +621,24 @@ class MlaLayer:
 
         num_rows = hi - lo
         request_ids = sched.request_ids[lo:hi]
-        visible = sched.positions[lo:hi] + 1
+        visible = sched.positions[lo:hi] + 1 if mixed is None else mixed.visible
         q_resid = q_resid[lo:hi]
         index_weights = idx[lo:hi, 2 * self.index_head_dim :]
         q_index = low_m_bf16_gemm(q_resid, w.index_q).view(
             num_rows, self.index_heads, self.index_head_dim
         )
-        parts = []
-        for start, end, first, last, max_kv_len in _score_calls(
-            step, lo, hi, self.kpool, self.index_head_dim
-        ):
-            part = slice(start - lo, end - lo)
-            ids = request_ids[part]
-            scores = kpool_score_fp8(
-                q_index[part],
-                index_weights[part],
-                pools.index,
-                tables[first:last],
-                visible[part],
-                tpb,
-                head_dim=self.index_head_dim,
-                kpool=self.kpool,
-                q_scale=self.q_scale,
-                w_scale=self.w_scale,
-                request_ids=ids - first if first else ids,
-                max_kv_len=max_kv_len,
+        if mixed is None:
+            selection = self._select_context(
+                step, lo, hi, request_ids, pools, q_index, index_weights, visible
             )
-            if scores is None:
-                # Only the incomplete trailing pool is visible. The selector reads no scores.
-                scores = x.new_empty((end - start, 1), dtype=torch.float32)
-            parts.append(
-                kpool_select(
-                    scores,
-                    visible[part],
-                    tables,
-                    tpb,
-                    select_k=self.select_k,
-                    kpool=self.kpool,
-                    base_row=pools.base_row,
-                    rows_per_slot=pools.rows_per_slot,
-                    out_width=self.out_width,
-                    request_ids=ids,
-                )
-            )
-            del scores
-        del q_index, index_weights, idx
-        if len(parts) == 1:
-            packed, lengths, nonempty = parts[0]
         else:
-            packed, lengths, nonempty = (torch.cat(items) for items in zip(*parts, strict=True))
-        del parts
+            # Dynamic per-table scoring splits cannot be captured. Use generation's
+            # BF16 indexer on each row, including the current verification window.
+            selection = self._select_rows(
+                pools, q_index, index_weights, mixed.local_tables, visible
+            )
+        packed, lengths, nonempty = selection
+        del q_index, index_weights, idx
 
         full = w.full
         query = _fp8_gemm(q_resid, full.q_b, full.q_b_scale).view(
@@ -699,3 +662,96 @@ class MlaLayer:
         projected = fp8_blockwise_gemm(values, full.o, values_scale, full.o_scale)
         # A row that selected no key has an unspecified attention output; it projects to zero.
         out[lo:hi] = torch.where(nonempty[:, None], projected, 0)
+
+    def _select_context(
+        self,
+        step: StepSchedule,
+        lo: int,
+        hi: int,
+        request_ids: torch.Tensor,
+        pools: _CachePools,
+        q_index: torch.Tensor,
+        index_weights: torch.Tensor,
+        visible: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Bound the workspace of the FP8 scorer by splitting packed context queries."""
+        tpb = pools.tokens_per_block
+        tables = step.block_tables
+        parts = []
+        for start, end, first, last, max_kv_len in _score_calls(
+            step, lo, hi, self.kpool, self.index_head_dim
+        ):
+            part = slice(start - lo, end - lo)
+            ids = request_ids[part]
+            scores = kpool_score_fp8(
+                q_index[part],
+                index_weights[part],
+                pools.index,
+                tables[first:last],
+                visible[part],
+                tpb,
+                head_dim=self.index_head_dim,
+                kpool=self.kpool,
+                q_scale=self.q_scale,
+                w_scale=self.w_scale,
+                request_ids=ids - first if first else ids,
+                max_kv_len=max_kv_len,
+            )
+            if scores is None:
+                # Only the incomplete trailing pool is visible. The selector reads no scores.
+                scores = q_index.new_empty((end - start, 1), dtype=torch.float32)
+            parts.append(
+                kpool_select(
+                    scores,
+                    visible[part],
+                    tables,
+                    tpb,
+                    select_k=self.select_k,
+                    kpool=self.kpool,
+                    base_row=pools.base_row,
+                    rows_per_slot=pools.rows_per_slot,
+                    out_width=self.out_width,
+                    request_ids=ids,
+                )
+            )
+            del scores
+        if len(parts) == 1:
+            return parts[0]
+        packed, lengths, nonempty = (torch.cat(items) for items in zip(*parts, strict=True))
+        return packed, lengths, nonempty
+
+    def _select_rows(
+        self,
+        pools: _CachePools,
+        q_index: torch.Tensor,
+        index_weights: torch.Tensor,
+        tables: torch.Tensor,
+        visible: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Score and select each query's visible pools with a block table per row."""
+        tpb = pools.tokens_per_block
+        num_pools_max = -(-tables.shape[1] * tpb // self.kpool)
+        scores = kpool_score(
+            q_index,
+            index_weights,
+            pools.index,
+            tables,
+            visible,
+            tpb,
+            num_pools_max=num_pools_max,
+            head_dim=self.index_head_dim,
+            kpool=self.kpool,
+            q_scale=self.q_scale,
+            w_scale=self.w_scale,
+        )
+        return kpool_select(
+            scores,
+            visible,
+            tables,
+            tpb,
+            select_k=self.select_k,
+            kpool=self.kpool,
+            base_row=pools.base_row,
+            rows_per_slot=pools.rows_per_slot,
+            out_width=self.out_width,
+        )

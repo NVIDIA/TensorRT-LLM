@@ -198,3 +198,52 @@ def test_prefill_graph_uses_live_attention_rows():
             assert not result[n:].count_nonzero()
             assert torch.all(core._graph_step.metadata.cache[n:] == -1)
         graph.reset()
+
+
+def test_mixed_row_graph_replays_new_slots_and_lengths():
+    """Replace the capture's one prompt by two continuations and two verify windows."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.schedule import (
+        MixedRows,
+        StepSchedule,
+    )
+
+    def step(offsets: list[int], lengths: list[int], width: int, block: int):
+        tables = torch.arange(block, block + 8, device="cuda").view(4, 2)
+        hybrid = SimpleNamespace(
+            glm_block_tables=tables,
+            query_start_loc=torch.tensor(offsets, device="cuda", dtype=torch.int32),
+        )
+        return StepSchedule(
+            num_contexts=len(offsets) - 1,
+            num_ctx_tokens=offsets[-1],
+            num_generations=len(lengths) + 1 - len(offsets),
+            gen_tokens_per_request=width,
+            ctx_cu_seqlens=offsets,
+            cached_lens=[],
+            kv_lens=torch.tensor(lengths, device="cuda", dtype=torch.int32),
+            block_tables=tables[: len(lengths)],
+            metadata=SimpleNamespace(mamba_metadata=hybrid),
+        )
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        first = step([0, 16], [16], 1, 0)
+        plan = MixedRows(first, 16)
+        plan.prepare(first, 16, 4)
+        plan.partition(16, 0, 16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            view = plan.partition(16, 0, 16)
+        for width in (4, 5):
+            batch = step([0, 2, 5], [32, 7, 34, 18], width, 10)
+            plan.prepare(batch, 16, 4)
+            graph.replay()
+            positions = [30, 31, 4, 5, 6, *range(34 - width, 34), *range(18 - width, 18)]
+            padding = [-1] * (16 - len(positions))
+            expected = positions + padding
+            ids = [0, 0, 1, 1, 1] + [2] * width + [3] * width + [0] * len(padding)
+            assert view.visible.tolist() == [p + 1 for p in expected]
+            assert view.rows.request_ids.tolist() == ids
+            assert view.rows.final_positions.tolist() == [p if p % 4 == 3 else -1 for p in expected]
+            assert view.local_tables[:, 0].tolist() == [10 + 2 * b for b in ids]

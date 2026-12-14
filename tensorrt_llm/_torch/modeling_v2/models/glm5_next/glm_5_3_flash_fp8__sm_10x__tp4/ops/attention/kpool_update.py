@@ -59,6 +59,9 @@ def _kpool_update_kernel(
     else:
         tbl = (b // ROWS_PER_TABLE).to(tl.int64)
     pos = tl.load(POS + b).to(tl.int64)
+    if HAS_REQ:
+        if pos < 0:
+            return
     if ROWS_PER_TABLE > 1:
         if b % ROWS_PER_TABLE < ROWS_PER_TABLE - 1:
             if tl.load(POS + b + 1).to(tl.int64) // KPOOL == pos // KPOOL:
@@ -101,7 +104,7 @@ class KpoolUpdate(OpWrapper):
       pool only the last writes.
     - ``request_ids`` int32 ``[N]`` with ``positions`` ``[N]``: row ``i`` reads table
       ``request_ids[i]`` (packed context rows). The caller passes one row per pool, the
-      pool-final positions a step completes: two rows on one pool race.
+      pool-final positions a step completes. A -1 position skips the row.
 
     Writes only the pool-key columns of each refreshed pool's first-member row; returns None.
     """
@@ -208,6 +211,10 @@ class KpoolUpdate(OpWrapper):
         probabilities and products are the pool key's definition, not a kernel artifact."""
         rows_per_table = positions.shape[1] if positions.dim() == 2 else 1
         pos = positions.reshape(-1).long()
+        if request_ids is not None:
+            live = pos >= 0
+            request_ids = request_ids[live]
+            pos = pos[live]
         n = pos.shape[0]
         if n == 0:
             return None
@@ -270,8 +277,12 @@ class KpoolUpdate(OpWrapper):
             assert request_ids.shape == (n,)
             table = request_ids.long()
         assert 0 <= int(table.min()) and int(table.max()) < block_tables.shape[0]
-        assert int(pos.min()) >= 0
+        assert int(pos.min()) >= (-1 if request_ids is not None else 0)
         assert int(pos.max()) < block_tables.shape[1] * tokens_per_block
+        if request_ids is not None:
+            live = pos >= 0
+            pos, table = pos[live], table[live]
+            n = pos.numel()
         # One writer per pool and table: with request_ids one row, else one table's rows.
         first = pos // kpool * kpool
         page = first // tokens_per_block

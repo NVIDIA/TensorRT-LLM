@@ -67,6 +67,8 @@ def _context_prologue_kernel(
     kv = (kv * tl.load(kvw_ptr + kd).to(tl.float32)).to(tl.bfloat16)
     tbl = tl.load(req_ptr + r).to(tl.int64)
     pos = tl.load(pos_ptr + r).to(tl.int64)
+    if pos < 0:
+        return
     page = pos // tpb
     off = pos - page * tpb
     slot = tl.load(bt_ptr + tbl * bt_stride + page).to(tl.int64)
@@ -117,6 +119,7 @@ class MlaContextPrologue(OpWrapper):
     The block table of row r is `block_tables[request_ids[r]]`, a row of the step's tables in
     batch order: context requests first, so a context request's id is its index among them.
 
+    Position -1 computes the query norm and skips both cache writes.
     Rows writing the same cache position race; the target's context schedule
     (`ContextRows`) never packs a position twice. The latent pool is the FP8 cache this target
     serves; only its write (scale, clamp, E4M3) is compiled in.
@@ -217,13 +220,14 @@ class MlaContextPrologue(OpWrapper):
             ln_eps,
         ).to(torch.bfloat16)
         packed = torch.cat([k, idx[:, head_dim : 2 * head_dim]], dim=-1)
-        pos = positions.long()
-        page = block_tables[request_ids.long(), pos // tokens_per_block].long()
+        live = positions >= 0
+        pos = positions[live].long()
+        page = block_tables[request_ids[live].long(), pos // tokens_per_block].long()
         off = pos % tokens_per_block
         quantized = (latent.float() * scale).clamp(-448, 448).to(latent_pool.dtype)
         # Indexed writes into FP8 payloads go through their byte views.
-        latent_pool.view(torch.uint8)[page, off] = quantized.view(torch.uint8)
-        index_pool[page, off, : 2 * head_dim] = packed.to(index_pool.dtype)
+        latent_pool.view(torch.uint8)[page, off] = quantized.view(torch.uint8)[live]
+        index_pool[page, off, : 2 * head_dim] = packed[live].to(index_pool.dtype)
         return q_resid
 
     def is_valid(
@@ -269,12 +273,13 @@ class MlaContextPrologue(OpWrapper):
         req = request_ids.long()
         assert 0 <= int(req.min()) and int(req.max()) < block_tables.shape[0]
         pos = positions.long()
-        assert int(pos.min()) >= 0
+        assert int(pos.min()) >= -1
         assert int(pos.max()) < block_tables.shape[1] * tokens_per_block, (
             "a position past the table width reads the next table's pages"
         )
         # Two rows on one (table, position) race on the cache row.
         key = req * (block_tables.shape[1] * tokens_per_block) + pos
+        key = key[pos >= 0]
         assert key.unique().numel() == key.numel(), "a cache position is written twice"
 
 

@@ -149,3 +149,16 @@ def test_guard_refuses_two_rows_on_one_pool():
     with pytest.raises(AssertionError, match="two rows refresh one pool"):
         with validating(kpool_update):
             kpool_update(pool, tables, positions, ape, tpb, **kwargs)
+
+
+def test_dense_pool_schedule_skips_nonfinal_and_padding_rows():
+    """The graph's dense pool-final positions must match the compact update exactly."""
+    args, kwargs, _ = _args(dict(context=((2, 6),), pages=2), seed=5)
+    pool, tables, _, ape, tpb = args
+    expected = pool.clone()
+    kpool_update(expected, *args[1:], **kwargs)
+    positions = torch.tensor([-1, 3, -1, -1, -1, 7, -1], device=DEVICE)
+    kwargs["request_ids"] = torch.zeros_like(positions, dtype=torch.int32)
+    with validating(kpool_update):
+        kpool_update(pool, tables, positions, ape, tpb, **kwargs)
+    assert torch.equal(pool, expected)
