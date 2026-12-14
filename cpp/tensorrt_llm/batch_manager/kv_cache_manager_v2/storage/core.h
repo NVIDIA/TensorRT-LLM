@@ -211,6 +211,11 @@ public:
         return localIndex(slot);
     }
 
+    [[nodiscard]] bool isOccupiedLocal(LocalSlotIndex localIdx) const noexcept
+    {
+        return localIdx >= SlotCount{0} && localIdx < mCapacity && mOccupiedMask.get(toSizeT(localIdx));
+    }
+
     // SlotId is signed, so a bare `slot < numSlots()` admits negatives. Both ends are checked
     // here so no caller has to remember the lower one.
     [[nodiscard]] bool isValidSlotId(SlotId slot) const noexcept
