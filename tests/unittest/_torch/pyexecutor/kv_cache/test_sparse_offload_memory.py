@@ -188,6 +188,20 @@ def test_sparse_max_seq_len_includes_the_in_flight_ordinal(
 
 
 @pytest.mark.cpu_only
+def test_wide_token_probe_accepts_the_one_million_token_watermark() -> None:
+    layer = _layer(
+        0,
+        ("key", 4096, True),
+        sparse_cache=SparseCacheConfig(
+            num_selected_blocks=2, max_cached_units=128, unit_tokens=1, wide_probe=True
+        ),
+    )
+    validate_sparse_max_seq_len([layer], max_seq_len=1 << 20)
+    with pytest.raises(ValueError, match="Set max_seq_len <= 1048576"):
+        validate_sparse_max_seq_len([layer], max_seq_len=(1 << 20) + 1)
+
+
+@pytest.mark.cpu_only
 def test_sparse_max_seq_len_checks_each_layers_unit_size() -> None:
     compressed = _sparse_layer(0)
     token_sparse = _sparse_layer(1)

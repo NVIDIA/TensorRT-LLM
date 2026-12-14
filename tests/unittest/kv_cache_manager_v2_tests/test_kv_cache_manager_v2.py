@@ -2046,6 +2046,57 @@ class TestSparseResolve(unittest.TestCase):
                     [resident.index(history + i) for i in range(in_flight)],
                 )
 
+    def test_long_ordinals_preserve_hits_misses_and_the_next_write(self) -> None:
+        limit = 1 << 20
+        # These two history units have identical low 18 bits and hash to the same position.
+        low, high = 7, (1 << 18) + 7
+        result = _introspection.sparse_resolve(
+            [low, high, limit, -1, -1, -1],
+            [],
+            1,
+            6,
+            [high, low, limit - 1, -1],
+            4,
+            limit,
+            limit + 1,
+            1,
+            wide_probe=True,
+        )
+        self.assertEqual(result.out_slot[:2], [1, 0])
+        self.assertEqual(result.out_slot[3], -1)
+        self.assertEqual(result.in_flight_slot, [2])
+        self.assertEqual(result.miss_count, [1])
+        self.assertEqual(result.miss_ordinal[0], limit - 1)
+        self.assertEqual(result.resident_ordinal[result.out_slot[2]], limit - 1)
+
+        prepared = _introspection.sparse_resolve(
+            [-1] * 4, [], 1, 4, [], 0, limit, limit + 1, 1, wide_probe=True
+        )
+        self.assertEqual(prepared.resident_ordinal[prepared.in_flight_slot[0]], limit)
+
+    def test_wide_resolve_with_a_smaller_probe_table(self) -> None:
+        import cuda.bindings.runtime as cudart
+
+        status, device = cudart.cudaGetDevice()
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        status, props = cudart.cudaGetDeviceProperties(device)
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        if props.sharedMemPerBlockOptin < 192 * 1024:
+            self.skipTest("This resolve shape needs at least 192 KiB of shared memory per block")
+
+        # With 4,097 keys the preferred wide table takes 128 KiB. The whole layout
+        # exceeds the 227 KiB block budget on Hopper and Blackwell; the 64 KiB table fits.
+        width, entries = 4096, 8192
+        history = (1 << 20) - 1
+        selected = list(range(history - width, history))
+        resident = selected[::2] + [history] + self._free(entries - width // 2 - 1)
+        result = _introspection.sparse_resolve(
+            resident, [], 1, entries, selected, width, history, history + 1, 1, wide_probe=True
+        )
+        self.assertEqual(result.miss_count, [width // 2])
+        self.assertEqual([result.resident_ordinal[slot] for slot in result.out_slot], selected)
+        self.assertEqual(result.in_flight_slot, [width // 2])
+
     def test_colliding_selections_preserve_slots_and_eviction(self) -> None:
         """Sparse ordinals and padding preserve the same eviction contract."""
         for entries in (63, 257, 2080):

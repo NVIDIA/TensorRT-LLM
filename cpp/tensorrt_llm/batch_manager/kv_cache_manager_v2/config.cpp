@@ -240,11 +240,12 @@ void _validateSelectionIds(std::vector<LayerConfig> const& layers)
         }
         auto const& first = *it->second;
         if (first.numSelectedBlocks != cache->numSelectedBlocks || first.maxCachedUnits != cache->maxCachedUnits
-            || first.unitTokens != cache->unitTokens || first.includePartialUnits != cache->includePartialUnits)
+            || first.unitTokens != cache->unitTokens || first.includePartialUnits != cache->includePartialUnits
+            || first.wideProbe != cache->wideProbe)
         {
             throw AssertionError(
                 "KVCacheManagerConfig: layers sharing a selection_id must agree on "
-                "num_selected_blocks, max_cached_units, unit_tokens and include_partial_units");
+                "num_selected_blocks, max_cached_units, unit_tokens, include_partial_units and wide_probe");
         }
     }
 

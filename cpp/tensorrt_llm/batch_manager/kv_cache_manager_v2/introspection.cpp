@@ -362,7 +362,7 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
     int entriesPerLayer, std::vector<int32_t> const& selected, int selectionWidth,
     std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits, int maxInFlightUnits,
     std::vector<int32_t> const& inactiveRows, int unitChunks, std::vector<int32_t> const& residentValid,
-    std::vector<int32_t> const& unitMask)
+    std::vector<int32_t> const& unitMask, bool wideProbe)
 {
     CUstream const stream = nullptr;
     // Far enough into the clock that every age the probe accepts has a timestamp of its own
@@ -487,6 +487,7 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
         args.historyTokens = reinterpret_cast<int32_t const*>(history.get());
         args.capacityTokens = reinterpret_cast<int32_t const*>(capacity.get());
         args.unitTokens = 1;
+        args.wideProbe = wideProbe;
         args.inFlightSlot
             = reinterpret_cast<int32_t*>(inFlight.get()) + countOffset * static_cast<size_t>(maxInFlightUnits);
         args.maxInFlightUnits = maxInFlightUnits;

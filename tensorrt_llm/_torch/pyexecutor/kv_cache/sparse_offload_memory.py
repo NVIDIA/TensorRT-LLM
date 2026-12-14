@@ -263,15 +263,16 @@ def sparse_arena_shapes(
                 layer.sparse_cache.max_cached_units,
                 sparse_units_per_page(layer.sparse_cache.unit_tokens, tokens_per_block),
                 layer.sparse_cache.include_partial_units,
+                layer.sparse_cache.wide_probe,
             )
             for layer in grouped_layers
         }
         if len(geometries) > 1:
             raise ValueError(
                 "Layers sharing a life cycle must declare the same sparse_cache; they share "
-                f"one arena. Got (selected, cached, units per page, partial units) {sorted(geometries)}."
+                f"one arena. Got (selected, cached, units per page, partial units, wide probe) {sorted(geometries)}."
             )
-        ((_, max_cached_units, units_per_page, _),) = geometries
+        ((_, max_cached_units, units_per_page, _, _),) = geometries
         # An unset selection_id reads as the layer's own, so a layer that names
         # nothing keeps a row to itself and only an explicit id merges two.
         selections = {

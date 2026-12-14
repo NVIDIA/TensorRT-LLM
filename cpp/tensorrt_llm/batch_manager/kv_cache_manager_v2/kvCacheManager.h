@@ -100,6 +100,8 @@ struct SparseCacheShape
     int unitsPerPage = 1;
     //! Whether a partially written unit is resident and written back each step.
     bool includePartialUnits = false;
+    //! Whether the resolve needs the long-ordinal probe for this life cycle.
+    bool wideProbe = false;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
     //! Units a step selects per buffer.
