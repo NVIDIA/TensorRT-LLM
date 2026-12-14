@@ -1007,6 +1007,17 @@ def test_idle_handoff_hooks_do_not_visit_active_decodes() -> None:
 def test_idle_pp_handoff_vote_wakes_for_a_one_stage_timeout() -> None:
     group = FakeDistGroup(world_size=2, tp_size=1)
 
+    def queued_item(rid, request_type):
+        return RequestQueueItem(
+            rid,
+            SimpleNamespace(
+                request_type=request_type,
+                priority=0,
+                num_input_tokens=4,
+                py_prompt_trimmed_prefix=0,
+            ),
+        )
+
     def run_stage(rank):
         dist = group.rank(rank)
         dist.pp_size = 2
@@ -1027,16 +1038,9 @@ def test_idle_pp_handoff_vote_wakes_for_a_one_stage_timeout() -> None:
 
         # The same broadcast reaches both stages before placement. Delaying
         # admission must not put either back to sleep.
-        gen = RequestQueueItem(
-            3,
-            SimpleNamespace(
-                request_type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
-                priority=0,
-                num_input_tokens=4,
-                py_prompt_trimmed_prefix=0,
-            ),
-        )
-        engine.waiting_queue.add_requests(engine._handle_special_queue_items([gen]))
+        gen = queued_item(3, trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY)
+        ordinary = queued_item(4, trtllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+        engine.waiting_queue.add_requests(engine._handle_special_queue_items([gen, ordinary]))
         assert not poll(pipeline_parallel=True)
         assert not engine._pp_handoff_vote_idle
         assert engine.waiting_queue.pop_request() is gen
@@ -1057,15 +1061,28 @@ def test_idle_pp_handoff_vote_wakes_for_a_one_stage_timeout() -> None:
         assert not poll(pipeline_parallel=True, previous_held=held)
         assert len(h.effects.failed) == 1
         assert engine.active_requests == [decoding]
+        # Ordinary work is still waiting when the last transfer drains.
+        assert engine.waiting_queue.peek_request() is ordinary
         assert not poll(pipeline_parallel=True)
         assert engine._pp_handoff_vote_idle
         votes = len(dist.calls)
         for _ in range(8):
             assert not poll(pipeline_parallel=True)
         assert len(dist.calls) == votes
-        return votes
 
-    assert group.run(run_stage) == [5, 5]
+        # Both see the broadcast, but only one still has the handoff queued.
+        # An unknown prompt length excludes it from the queue's load counters.
+        new_gen = queued_item(5, trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY)
+        new_gen.request.num_input_tokens = None
+        accepted = engine._handle_special_queue_items([new_gen])
+        if rank == 1:
+            engine.waiting_queue.add_requests(accepted)
+        assert not poll(pipeline_parallel=True)
+        assert not engine._pp_handoff_vote_idle
+        assert len(dist.calls) == votes + 1
+        return len(dist.calls)
+
+    assert group.run(run_stage) == [6, 6]
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])

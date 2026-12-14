@@ -13842,6 +13842,20 @@ class PyExecutor:
                 or request.is_disagg_generation_transmission_in_progress
                 or request.is_disagg_generation_transmission_complete)
 
+    def _has_queued_gen_handoff(self) -> bool:
+        if not self.waiting_queue:
+            return False
+        load = self.waiting_queue.queued_load
+        if load.num_gen_requests:
+            return True
+        if load.num_ctx_requests == len(self.waiting_queue):
+            return False
+        # Load accounting skips unreadable prompt lengths and counts duplicate
+        # IDs once. Check the envelopes before letting the group go idle.
+        return any(item.request is not None and item.request.request_type ==
+                   RequestType.REQUEST_TYPE_GENERATION_ONLY
+                   for item in self.waiting_queue)
+
     def _cancel_pending_gen_receives(
         self,
         *,
@@ -13914,9 +13928,9 @@ class PyExecutor:
         failed = []
         if pipeline_parallel:
             ready = {req.py_request_id for req in cancelled + timed_out}
-            # The broadcast may precede activation by several iterations.
-            # A nonempty waiting queue conservatively keeps this group awake.
-            pending = bool(self.waiting_queue or previous_held) or any(
+            # A GEN broadcast can precede admission by several iterations.
+            pending = bool(previous_held) or self._has_queued_gen_handoff()
+            pending = pending or any(
                 self._awaits_gen_handoff(req) or
                 (req.is_generation_only_request
                  and req.state == LlmRequestState.DISAGG_TRANS_ERROR)
