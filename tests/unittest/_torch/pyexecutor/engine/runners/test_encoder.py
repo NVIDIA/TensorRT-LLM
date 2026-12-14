@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -51,6 +51,9 @@ def _encoder_config(
     declares_feature_spec: bool,
     tp_size: int = 1,
     encoder_decoder: bool = False,
+    max_batch_size: int = 8,
+    max_num_tokens: int = 8 * 1_500,
+    max_seq_len: int = 1_500,
 ) -> tuple[EncoderConfig, tuple[tuple[int, ...], torch.dtype, int]]:
     feature_spec = ((480_000,), torch.float32, 1_500)
 
@@ -68,9 +71,9 @@ def _encoder_config(
         model=_Model(),
         mapping=SimpleNamespace(tp_size=tp_size, world_size=tp_size),
         graph_config=graph_config,
-        max_batch_size=8,
-        max_num_tokens=8 * 1_500,
-        max_seq_len=1_500,
+        max_batch_size=max_batch_size,
+        max_num_tokens=max_num_tokens,
+        max_seq_len=max_seq_len,
         max_beam_width=1,
         without_logits=False,
         attention_backend=TrtllmAttention,
@@ -219,6 +222,25 @@ def test_multi_item_graph_config_without_flashinfer(monkeypatch: pytest.MonkeyPa
 
     assert not config.cuda_graph_enabled
     assert config.multi_item_seq_lens == ()
+
+
+@pytest.mark.parametrize(
+    ("layout", "valid"), [([4, 4, 4], False), ([21], False), ([20, 20], False), ([19, 20], True)]
+)
+def test_multi_item_graph_layout_limits(layout: list[int], valid: bool) -> None:
+    with (
+        patch.object(TrtllmAttention, "support_multi_item_scoring", return_value=True),
+        nullcontext() if valid else pytest.raises(ValueError, match="multi_item_seq_lens exceed"),
+    ):
+        config, _ = _encoder_config(
+            EncodeCudaGraphConfig(multi_item_seq_lens=[layout]),
+            declares_feature_spec=False,
+            max_batch_size=2,
+            max_seq_len=20,
+            max_num_tokens=39,
+        )
+        assert config.cuda_graph_enabled
+        assert config.multi_item_seq_lens == (tuple(layout),)
 
 
 def test_encoder_only_attention_metadata_uses_runner_cache_indirection() -> None:
@@ -753,6 +775,14 @@ def test_scheduled_encoder_args_reject_extra_model_inputs() -> None:
     )
 
     with pytest.raises(ValueError, match="can only be supplied through LLM.encode"):
+        resolve_scheduled_encoder_args(llm_args)
+
+
+def test_scheduled_encoder_args_reject_multi_item_graphs() -> None:
+    llm_args = TorchLlmArgs(
+        model="dummy", cuda_graph_config=EncodeCudaGraphConfig(multi_item_seq_lens=[[4]])
+    )
+    with pytest.raises(ValueError, match=r"Multi-item encoder CUDA graphs require LLM\.encode\(\)"):
         resolve_scheduled_encoder_args(llm_args)
 
 

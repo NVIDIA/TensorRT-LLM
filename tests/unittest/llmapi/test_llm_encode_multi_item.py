@@ -356,7 +356,7 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
         monkeypatch.setattr(Qwen3ForCausalLM, "forward", forward_with_bias)
 
     config = EncodeCudaGraphConfig(
-        multi_item_seq_lens=[[19, 20]],
+        multi_item_seq_lens=[[19, 20], [20, 19]] if extra_dim is None else [[19, 20]],
         enable_padding=True,
         extra_model_inputs=extra_specs,
     )
@@ -379,11 +379,16 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
         monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count_replay)
         results = []
         cases = [(inputs, True)]
+        if extra_dim is None:
+            # A, B, A have the same token count but different offsets and masks.
+            changed: list[TokensPrompt] = [
+                {"prompt_token_ids": list(range(400, 419)), "multi_item_part_lens": [5, 4, 7]},
+                {"prompt_token_ids": list(range(500, 520)), "multi_item_part_lens": [2, 6, 9]},
+            ]
+            cases.extend([(inputs[::-1], True), (changed, True), ([inputs[0], changed[0]], False)])
         if extra_dim == "num_tokens":
             cases.append((inputs, True))
         cases.append((padded_inputs, extra_dim != "num_tokens"))
-        if extra_dim is None:
-            cases.append((inputs[::-1], False))
         for index, (prompts, should_replay) in enumerate(cases):
             model_inputs = {}
             lengths = [len(prompt["prompt_token_ids"]) for prompt in prompts]
