@@ -25,6 +25,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -42,6 +43,7 @@ constexpr std::size_t kMinGran = 2ULL << 20;
 constexpr std::uint64_t kMaxCoalesce = 16ULL << 20;
 constexpr std::size_t kMaxPoolEvents = 512U;
 constexpr int kMinDriverVersion = 13000;
+constexpr int kCopyEngineHintMinDriverVersion = 13010;
 constexpr int64_t kSpinPolls = 64;
 constexpr int64_t kPollUs = 50;
 constexpr int64_t kDetachedReapIntervalMs = 10;
@@ -712,14 +714,13 @@ CudaDriverOps const& CudaDriverOps::realOps() noexcept
         /*memRelease=*/&cuMemRelease,
         /*launchBatchCopy=*/&realLaunchBatchCopy,
         /*onBeforeImportPublishLock=*/nullptr,
+        /*onBeforeWorkerStart=*/nullptr,
     };
     return kReal;
 }
 
-bool parseFabricBlob(std::string const& blob, ParsedFabricBlob& out, std::size_t granularity) noexcept
+bool validateFabricBlob(std::string const& blob, std::size_t granularity = 0) noexcept
 {
-    out.deviceId = 0;
-    out.chunks.clear();
     if (blob.size() < sizeof(SerialHeader))
     {
         return false;
@@ -735,6 +736,40 @@ bool parseFabricBlob(std::string const& blob, ParsedFabricBlob& out, std::size_t
     {
         return false;
     }
+    char const* p = blob.data() + sizeof(SerialHeader);
+    std::uint64_t previousChunkEnd = 0;
+    for (std::uint32_t i = 0; i < hdr.numChunks; ++i)
+    {
+        SerialChunk sc{};
+        std::memcpy(&sc, p, sizeof(sc));
+        p += sizeof(sc);
+        if (sc.size == 0 || sc.size > std::numeric_limits<std::uint64_t>::max() - sc.remoteBase)
+        {
+            return false;
+        }
+        if (i > 0 && sc.remoteBase < previousChunkEnd)
+        {
+            return false;
+        }
+        if (granularity > 0 && (sc.size % granularity) != 0)
+        {
+            return false;
+        }
+        previousChunkEnd = sc.remoteBase + sc.size;
+    }
+    return true;
+}
+
+bool parseFabricBlob(std::string const& blob, ParsedFabricBlob& out, std::size_t granularity) noexcept
+{
+    out.deviceId = 0;
+    out.chunks.clear();
+    if (!validateFabricBlob(blob, granularity))
+    {
+        return false;
+    }
+    SerialHeader hdr{};
+    std::memcpy(&hdr, blob.data(), sizeof(hdr));
     try
     {
         out.chunks.resize(hdr.numChunks);
@@ -749,21 +784,6 @@ bool parseFabricBlob(std::string const& blob, ParsedFabricBlob& out, std::size_t
         SerialChunk sc{};
         std::memcpy(&sc, p, sizeof(sc));
         p += sizeof(sc);
-        if (sc.size == 0 || sc.size > std::numeric_limits<std::uint64_t>::max() - sc.remoteBase)
-        {
-            out.chunks.clear();
-            return false;
-        }
-        if (i > 0 && sc.remoteBase < out.chunks[i - 1].remoteBase + out.chunks[i - 1].size)
-        {
-            out.chunks.clear();
-            return false;
-        }
-        if (granularity > 0 && (sc.size % granularity) != 0)
-        {
-            out.chunks.clear();
-            return false;
-        }
         out.chunks[i].remoteBase = sc.remoteBase;
         out.chunks[i].size = sc.size;
         std::memcpy(out.chunks[i].handle, sc.handle, kHandleBytes);
@@ -815,6 +835,7 @@ struct PostXferFabricTransport::WorkerContext
     mutable std::mutex mutex;
     std::condition_variable cv;
     std::condition_variable exitCv;
+    bool started{false};
     bool stop{false};
     bool exited{false};
     bool releasePrimaryCtxOnExit{false};
@@ -964,8 +985,14 @@ std::shared_ptr<PostXferFabricTransport> PostXferFabricTransport::tryCreate(
         primaryCtxGuard.dismiss();
         std::shared_ptr<PostXferFabricTransport> transport(std::move(raw));
         transport->startWorker();
-        TLLM_LOG_INFO("NixlTransferAgent(%s): 0-SM PostXfer Fabric D2D enabled on device %d (cuMemcpyBatchAsync)",
-            transport->mAgentName.c_str(), deviceId);
+        int drvVer = 0;
+        (void) ops->driverGetVersion(&drvVer);
+        TLLM_LOG_INFO(
+            "NixlTransferAgent(%s): PostXfer Fabric D2D enabled on device %d (cuMemcpyBatchAsync; CUDA driver %d.%d; "
+            "copy-engine overlap hint %s)",
+            transport->mAgentName.c_str(), deviceId, drvVer / 1000, (drvVer % 1000) / 10,
+            drvVer >= kCopyEngineHintMinDriverVersion ? "supported on non-Tegra"
+                                                      : "may be ignored on non-Tegra < 13.1");
         return transport;
     }
     catch (std::exception const& e)
@@ -1025,7 +1052,13 @@ PostXferFabricTransport::PostXferFabricTransport(std::string agentName, int devi
 
 void PostXferFabricTransport::startWorker()
 {
+    std::lock_guard<std::mutex> lock(mWorkerCtx->mutex);
+    if (mOps->onBeforeWorkerStart != nullptr && !mOps->onBeforeWorkerStart())
+    {
+        throw std::runtime_error("PostXferFabricTransport worker start rejected by test hook");
+    }
     mWorkerThread = std::thread(&PostXferFabricTransport::workerLoop, weak_from_this(), mWorkerCtx);
+    mWorkerCtx->started = true;
 }
 
 PostXferFabricTransport::~PostXferFabricTransport() noexcept
@@ -1106,7 +1139,7 @@ void PostXferFabricTransport::releaseAllResourcesLocked() noexcept
     }
     if (mCuContext != nullptr && !mWorkerCtx->primaryCtxReleased)
     {
-        if (mWorkerCtx->exited)
+        if (!mWorkerCtx->started || mWorkerCtx->exited)
         {
             (void) mOps->devicePrimaryCtxRelease(mCuDevice);
             mWorkerCtx->primaryCtxReleased = true;
@@ -1774,72 +1807,102 @@ void PostXferFabricTransport::shutdown() noexcept
     }
 }
 
-void PostXferFabricTransport::registerLocalRegions(VramRegionMap const& regions)
+void PostXferFabricTransport::registerLocalRegions(VramRegionMap const& regions) noexcept
 {
     if (mShutdown.load(std::memory_order_acquire) || regions.empty())
     {
         return;
     }
-    VramRegionMap verifiedVmm;
+    try
     {
-        ScopedCudaContext ctxScope(mOps, mCuContext);
-        if (!ctxScope.ok())
+        VramRegionMap verifiedVmm;
+        {
+            ScopedCudaContext ctxScope(mOps, mCuContext);
+            if (!ctxScope.ok())
+            {
+                return;
+            }
+            for (auto const& [basePtr, info] : regions)
+            {
+                if (basePtr == 0 || info.totalLen == 0
+                    || info.totalLen > std::numeric_limits<std::uint64_t>::max() - basePtr)
+                {
+                    continue;
+                }
+                int ptrDev = -1;
+                if (mOps->pointerGetAttribute(
+                        &ptrDev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, static_cast<CUdeviceptr>(basePtr))
+                        != CUDA_SUCCESS
+                    || ptrDev != mDeviceId)
+                {
+                    continue;
+                }
+                bool allVmm = true;
+                for (std::uint64_t cur = basePtr, end = basePtr + info.totalLen; cur < end;)
+                {
+                    CUdeviceptr cbase = 0;
+                    std::size_t csize = 0;
+                    CUresult st = mOps->memGetAddressRange(&cbase, &csize, static_cast<CUdeviceptr>(cur));
+                    if (st != CUDA_SUCCESS || csize == 0 || cbase > cur || (cur - cbase) >= csize
+                        || csize > std::numeric_limits<std::uint64_t>::max() - cbase)
+                    {
+                        allVmm = false;
+                        break;
+                    }
+                    CUmemGenericAllocationHandle h = 0;
+                    st = mOps->memRetainAllocationHandle(&h, reinterpret_cast<void*>(cbase));
+                    if (st != CUDA_SUCCESS)
+                    {
+                        allVmm = false;
+                        break;
+                    }
+                    (void) mOps->memRelease(h);
+                    cur = static_cast<std::uint64_t>(cbase) + csize;
+                }
+                if (allVmm)
+                {
+                    verifiedVmm.emplace(basePtr, info);
+                }
+            }
+        }
+        if (verifiedVmm.empty())
         {
             return;
         }
-        for (auto const& [basePtr, info] : regions)
+        std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
+        if (!mShutdown.load(std::memory_order_acquire))
         {
-            if (basePtr == 0 || info.totalLen == 0
-                || info.totalLen > std::numeric_limits<std::uint64_t>::max() - basePtr)
+            for (auto const& [basePtr, _] : verifiedVmm)
             {
-                continue;
+                mLocalVmmRegions.erase(basePtr);
             }
-            int ptrDev = -1;
-            if (mOps->pointerGetAttribute(
-                    &ptrDev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, static_cast<CUdeviceptr>(basePtr))
-                    != CUDA_SUCCESS
-                || ptrDev != mDeviceId)
-            {
-                continue;
-            }
-            bool allVmm = true;
-            for (std::uint64_t cur = basePtr, end = basePtr + info.totalLen; cur < end;)
-            {
-                CUdeviceptr cbase = 0;
-                std::size_t csize = 0;
-                CUresult st = mOps->memGetAddressRange(&cbase, &csize, static_cast<CUdeviceptr>(cur));
-                if (st != CUDA_SUCCESS || csize == 0 || cbase > cur || (cur - cbase) >= csize
-                    || csize > std::numeric_limits<std::uint64_t>::max() - cbase)
-                {
-                    allVmm = false;
-                    break;
-                }
-                CUmemGenericAllocationHandle h = 0;
-                st = mOps->memRetainAllocationHandle(&h, reinterpret_cast<void*>(cbase));
-                if (st != CUDA_SUCCESS)
-                {
-                    allVmm = false;
-                    break;
-                }
-                (void) mOps->memRelease(h);
-                cur = static_cast<std::uint64_t>(cbase) + csize;
-            }
-            if (allVmm)
-            {
-                verifiedVmm.emplace(basePtr, info);
-            }
+            mLocalVmmRegions.merge(verifiedVmm);
         }
     }
-    if (verifiedVmm.empty())
+    catch (std::exception const& e)
     {
-        return;
-    }
-    std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
-    if (!mShutdown.load(std::memory_order_acquire))
-    {
-        for (auto const& [basePtr, info] : verifiedVmm)
+        try
         {
-            mLocalVmmRegions[basePtr] = info;
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): PostXfer Fabric registerLocalRegions failed (%s); NIXL fallback for those "
+                "regions",
+                mAgentName.c_str(), e.what());
+        }
+        catch (...)
+        {
+        }
+    }
+    catch (...)
+    {
+        try
+        {
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): PostXfer Fabric registerLocalRegions threw unknown exception; NIXL fallback "
+                "for those regions",
+                mAgentName.c_str());
+        }
+        catch (...)
+        {
         }
     }
 }
@@ -1959,90 +2022,152 @@ std::string PostXferFabricTransport::exportLocalRegions(VramRegionMap const& loc
 }
 
 void PostXferFabricTransport::enqueueImportPeer(
-    std::string const& peerName, std::string const& blob, std::vector<VramRegionMeta> const& registeredRegions)
+    std::string const& peerName, std::string const& blob, std::vector<VramRegionMeta> const& registeredRegions) noexcept
 {
-    auto mergedReg = buildMergedRanges(registeredRegions);
-    ParsedFabricBlob parsed;
-    bool const valid = !mergedReg.empty() && parseFabricBlob(blob, parsed);
-
-    std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
-    if (mWorkerCtx->stop || mShutdown.load(std::memory_order_acquire))
+    auto resetPeerFailClosed = [&]() noexcept
     {
-        return;
-    }
+        std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
+        if (mWorkerCtx->stop || mShutdown.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (auto it = mWorkerCtx->peerMeta.find(peerName); it != mWorkerCtx->peerMeta.end())
+        {
+            auto& meta = it->second;
+            if (meta.cancelToken)
+            {
+                meta.cancelToken->store(true, std::memory_order_release);
+                meta.cancelToken.reset();
+            }
+            meta.gen = mWorkerCtx->nextGen++;
+            meta.rawBlob.clear();
+            meta.registered.clear();
+            if (meta.state == PeerFabricState::kPublished)
+            {
+                detachPeerLocked(peerName);
+            }
+            meta.state = PeerFabricState::kNone;
+            mWorkerCtx->cv.notify_one();
+        }
+    };
 
-    auto& meta = mWorkerCtx->peerMeta[peerName];
-    if (!valid)
+    try
     {
+        auto mergedReg = buildMergedRanges(registeredRegions);
+        bool const valid = !mergedReg.empty() && validateFabricBlob(blob);
+
+        std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
+        if (mWorkerCtx->stop || mShutdown.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
+        auto& meta = mWorkerCtx->peerMeta[peerName];
+        if (!valid)
+        {
+            if (meta.cancelToken)
+            {
+                meta.cancelToken->store(true, std::memory_order_release);
+                meta.cancelToken.reset();
+            }
+            meta.gen = mWorkerCtx->nextGen++;
+            meta.rawBlob.clear();
+            meta.registered.clear();
+            if (meta.state == PeerFabricState::kPublished)
+            {
+                detachPeerLocked(peerName);
+            }
+            if (!blob.empty())
+            {
+                TLLM_LOG_WARNING("NixlTransferAgent(%s): ignoring malformed PostXfer Fabric metadata from peer %s",
+                    mAgentName.c_str(), peerName.c_str());
+                meta.state = PeerFabricState::kFailed;
+            }
+            else
+            {
+                meta.state = PeerFabricState::kNone;
+            }
+            mWorkerCtx->cv.notify_one();
+            return;
+        }
+
+        // If the peer's Fabric blob is already published and unchanged, update registered bounds in-place
+        // without draining or re-importing CUDA fabric handles.
+        if (meta.state == PeerFabricState::kPublished && meta.rawBlob == blob)
+        {
+            if (meta.registered != mergedReg)
+            {
+                auto regCopy = mergedReg;
+                std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
+                if (auto it = mPeers->map.find(peerName); it != mPeers->map.end() && !it->second.retired)
+                {
+                    it->second.registered = std::move(regCopy);
+                }
+                meta.registered = std::move(mergedReg);
+            }
+            return;
+        }
+
+        // If the exact same blob+registrations are already importing or already failed, avoid redundant work.
+        if ((meta.state == PeerFabricState::kImporting || meta.state == PeerFabricState::kFailed)
+            && meta.rawBlob == blob && meta.registered == mergedReg)
+        {
+            return;
+        }
+
+        // Allocate all job/metadata copies and enqueue BEFORE mutating `meta` or detaching the
+        // previous mapping, so any allocation failure rolls back cleanly without stranding `meta`
+        // in `kImporting` (which would falsely deduplicate subsequent retries).
+        std::uint64_t const gen = mWorkerCtx->nextGen++;
+        auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+        std::string blobCopy = blob;
+        auto regCopy = mergedReg;
+        WorkerContext::ImportJob job{peerName, gen, blob, std::move(mergedReg), cancelToken};
+        mWorkerCtx->importQueue.push_back(std::move(job));
+
+        // Everything below is noexcept once the import job is queued.
         if (meta.cancelToken)
         {
             meta.cancelToken->store(true, std::memory_order_release);
-            meta.cancelToken.reset();
         }
-        meta.gen = mWorkerCtx->nextGen++;
-        meta.rawBlob.clear();
-        meta.registered.clear();
         if (meta.state == PeerFabricState::kPublished)
         {
             detachPeerLocked(peerName);
         }
-        if (!blob.empty())
-        {
-            TLLM_LOG_WARNING("NixlTransferAgent(%s): ignoring malformed PostXfer Fabric metadata from peer %s",
-                mAgentName.c_str(), peerName.c_str());
-            meta.state = PeerFabricState::kFailed;
-        }
-        else
-        {
-            meta.state = PeerFabricState::kNone;
-        }
+        meta.gen = gen;
+        meta.state = PeerFabricState::kImporting;
+        meta.rawBlob = std::move(blobCopy);
+        meta.registered = std::move(regCopy);
+        meta.cancelToken = std::move(cancelToken);
         mWorkerCtx->cv.notify_one();
-        return;
     }
-
-    // If the peer's Fabric blob is already published and unchanged, update registered bounds in-place
-    // without draining or re-importing CUDA fabric handles.
-    if (meta.state == PeerFabricState::kPublished && meta.rawBlob == blob)
+    catch (std::exception const& e)
     {
-        if (meta.registered != mergedReg)
+        resetPeerFailClosed();
+        try
         {
-            std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
-            if (auto it = mPeers->map.find(peerName); it != mPeers->map.end() && !it->second.retired)
-            {
-                it->second.registered = mergedReg;
-            }
-            meta.registered = std::move(mergedReg);
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): PostXfer Fabric enqueueImportPeer for peer %s failed (%s); NIXL fallback",
+                mAgentName.c_str(), peerName.c_str(), e.what());
         }
-        return;
+        catch (...)
+        {
+        }
     }
-
-    // If the exact same blob+registrations are already importing or already failed, avoid redundant work.
-    if ((meta.state == PeerFabricState::kImporting || meta.state == PeerFabricState::kFailed) && meta.rawBlob == blob
-        && meta.registered == mergedReg)
+    catch (...)
     {
-        return;
+        resetPeerFailClosed();
+        try
+        {
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): PostXfer Fabric enqueueImportPeer for peer %s threw unknown exception; "
+                "NIXL fallback",
+                mAgentName.c_str(), peerName.c_str());
+        }
+        catch (...)
+        {
+        }
     }
-
-    if (meta.cancelToken)
-    {
-        meta.cancelToken->store(true, std::memory_order_release);
-    }
-    if (meta.state == PeerFabricState::kPublished)
-    {
-        detachPeerLocked(peerName);
-    }
-
-    std::uint64_t const gen = mWorkerCtx->nextGen++;
-    auto cancelToken = std::make_shared<std::atomic<bool>>(false);
-    meta.gen = gen;
-    meta.state = PeerFabricState::kImporting;
-    meta.rawBlob = blob;
-    meta.registered = mergedReg;
-    meta.cancelToken = cancelToken;
-
-    mWorkerCtx->importQueue.push_back(
-        WorkerContext::ImportJob{peerName, gen, blob, std::move(mergedReg), std::move(cancelToken)});
-    mWorkerCtx->cv.notify_one();
 }
 
 void PostXferFabricTransport::forgetPeer(std::string const& peerName)
@@ -2233,7 +2358,15 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         }
         else
         {
-            mAllEvents.push_back(ev);
+            try
+            {
+                mAllEvents.push_back(ev);
+            }
+            catch (...)
+            {
+                (void) mOps->eventDestroy(ev);
+                return fallback();
+            }
         }
         CUresult const copySt = tSizes.empty()
             ? CUDA_SUCCESS

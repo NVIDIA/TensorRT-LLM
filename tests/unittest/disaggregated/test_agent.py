@@ -466,7 +466,12 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             agent = self._agent_with_mock_cpp()
             cpp = agent._cpp_agent
             cpp.fabric_d2d_quiesced = quiesced
+            observed_during_shutdown = []
+            cpp.shutdown.side_effect = lambda: observed_during_shutdown.append(
+                agent.fabric_d2d_quiesced
+            )
             agent.shutdown()
+            self.assertEqual(observed_during_shutdown, [False])
             self.assertIsNone(agent._cpp_agent)
             self.assertIs(agent.fabric_d2d_quiesced, quiesced)
             if not quiesced:

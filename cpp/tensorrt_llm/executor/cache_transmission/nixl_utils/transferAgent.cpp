@@ -1552,11 +1552,6 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
     }
 #endif
 
-    if (mPostXferFabric)
-    {
-        mPostXferFabric->enqueueImportPeer(name, agentDesc.getFabricRegions(), agentDesc.getVramRegions());
-    }
-
     // Replace per-peer VRAM and DRAM region tables wholesale so reloading a peer with fewer,
     // moved, or empty regions never leaves stale coalescing/splitting bounds behind.
     auto const& regions = agentDesc.getVramRegions();
@@ -1586,6 +1581,11 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
             remoteDramMap[r.baseAddr] = {r.totalLen, r.chunkSize};
         }
         mRemoteDramRegionInfo[name] = std::move(remoteDramMap);
+    }
+
+    if (mPostXferFabric)
+    {
+        mPostXferFabric->enqueueImportPeer(name, agentDesc.getFabricRegions(), agentDesc.getVramRegions());
     }
 }
 

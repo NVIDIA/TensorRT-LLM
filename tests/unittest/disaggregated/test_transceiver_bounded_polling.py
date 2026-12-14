@@ -1155,9 +1155,20 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     assert worker_config.agent_bounce_params == params
 
 
-@pytest.mark.parametrize("recovery_available", [True, False])
+@pytest.mark.parametrize(
+    ("recovery_available", "requested", "expected_enabled", "expect_warning"),
+    [
+        (True, True, True, False),
+        (False, True, False, True),
+        (True, False, False, False),
+    ],
+)
 def test_transceiver_gates_fabric_d2d_on_agent_recovery(
-    monkeypatch, recovery_available: bool
+    monkeypatch,
+    recovery_available: bool,
+    requested: bool,
+    expected_enabled: bool,
+    expect_warning: bool,
 ) -> None:
     from tensorrt_llm._torch.disaggregation import transceiver as transceiver_mod
 
@@ -1172,13 +1183,13 @@ def test_transceiver_gates_fabric_d2d_on_agent_recovery(
     )
     worker_config = _construct_worker_config(
         monkeypatch,
-        _make_cache_config(enable_fabric_d2d_transfer=True),
+        _make_cache_config(enable_fabric_d2d_transfer=requested),
     )
-    assert worker_config.enable_fabric_d2d_transfer is recovery_available
-    if recovery_available:
-        assert not any("enable_fabric_d2d_transfer" in msg for msg in warnings)
-    else:
+    assert worker_config.enable_fabric_d2d_transfer is expected_enabled
+    if expect_warning:
         assert any("enable_fabric_d2d_transfer" in msg for msg in warnings), warnings
+    else:
+        assert not any("enable_fabric_d2d_transfer" in msg for msg in warnings), warnings
 
 
 def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
@@ -1304,6 +1315,15 @@ def test_fabric_d2d_receiver_shutdown_delivers_deregister_over_real_zmq() -> Non
         dealer.send([MessageType.REGISTER_RANK_INFO, b"probe"])
         assert ready_ev.wait(timeout=5.0), "ROUTER did not receive readiness frame"
 
+        stop_lingers: list[Optional[int]] = []
+        orig_stop = dealer.stop
+
+        def _recording_stop(linger_ms: Optional[int] = None) -> None:
+            stop_lingers.append(linger_ms)
+            orig_stop(linger_ms=linger_ms)
+
+        dealer.stop = _recording_stop  # type: ignore[method-assign]
+
         receiver = object.__new__(Receiver)
         receiver._agent = SimpleNamespace(fabric_d2d_enabled=True)
         receiver._fabric_d2d_enabled = True
@@ -1319,6 +1339,8 @@ def test_fabric_d2d_receiver_shutdown_delivers_deregister_over_real_zmq() -> Non
         receiver._messenger = Mock()
         receiver.shutdown()
 
+        assert len(stop_lingers) == 1
+        assert stop_lingers[0] is not None and 0 < stop_lingers[0] <= 500
         assert dereg_ev.wait(timeout=5.0), f"DEREGISTER_RANK_INFO not delivered: {received}"
         dereg_payloads = [p for p in received if p[0] == MessageType.DEREGISTER_RANK_INFO]
         assert dereg_payloads == [[MessageType.DEREGISTER_RANK_INFO, b"zmq_gen0"]]

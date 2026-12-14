@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -168,6 +169,7 @@ struct FakeDriverState
     std::size_t granularity{kGran};
 
     std::atomic<bool> failCtxSet{false};
+    std::atomic<bool> failWorkerStart{false};
     std::atomic<int> eventQueryFailCount{0};
     std::atomic<CUresult> eventQueryError{CUDA_ERROR_LAUNCH_FAILED};
     std::atomic<CUresult> eventQuerySteady{CUDA_SUCCESS};
@@ -214,6 +216,16 @@ struct FakeDriverState
     std::atomic<int> activeEvents{0};
     std::set<std::uint64_t> vmmBases;
     std::unordered_map<std::uint64_t, std::size_t> addrRangeSizes;
+    std::vector<std::uint64_t> reservedVas;
+    // Fixed-capacity log so fakeMemUnmap never calls operator new under worker OOM injection.
+    std::array<std::uint64_t, 256> unmappedVas{};
+    std::size_t unmappedVaCount{0};
+
+    [[nodiscard]] bool hasUnmappedVa(std::uint64_t va) const
+    {
+        auto const end = unmappedVas.begin() + static_cast<std::ptrdiff_t>(unmappedVaCount);
+        return std::find(unmappedVas.begin(), end, va) != end;
+    }
 
     std::uint64_t nextVa{0x200000000ULL};
     std::uint64_t nextHandle{100};
@@ -474,6 +486,7 @@ CUresult fakeMemAddressReserve(CUdeviceptr* ptr, std::size_t size, std::size_t, 
 {
     std::lock_guard<std::mutex> lk(gFake->mu);
     *ptr = static_cast<CUdeviceptr>(gFake->nextVa);
+    gFake->reservedVas.push_back(gFake->nextVa);
     gFake->nextVa += size + kGran;
     gFake->activeVaReservations.fetch_add(1);
     return CUDA_SUCCESS;
@@ -496,8 +509,15 @@ CUresult fakeMemMap(CUdeviceptr, std::size_t, std::size_t, CUmemGenericAllocatio
     return CUDA_SUCCESS;
 }
 
-CUresult fakeMemUnmap(CUdeviceptr, std::size_t)
+CUresult fakeMemUnmap(CUdeviceptr ptr, std::size_t)
 {
+    {
+        std::lock_guard<std::mutex> lk(gFake->mu);
+        if (gFake->unmappedVaCount < gFake->unmappedVas.size())
+        {
+            gFake->unmappedVas[gFake->unmappedVaCount++] = static_cast<std::uint64_t>(ptr);
+        }
+    }
     gFake->activeMappedChunks.fetch_sub(1);
     return CUDA_SUCCESS;
 }
@@ -537,6 +557,11 @@ void fakeOnBeforeImportPublishLock()
     }
 }
 
+bool fakeOnBeforeWorkerStart()
+{
+    return gFake == nullptr || !gFake->failWorkerStart.load(std::memory_order_acquire);
+}
+
 CudaDriverOps makeFakeOps()
 {
     return CudaDriverOps{
@@ -571,6 +596,7 @@ CudaDriverOps makeFakeOps()
         /*memRelease=*/&fakeMemRelease,
         /*launchBatchCopy=*/&fakeLaunchBatchCopy,
         /*onBeforeImportPublishLock=*/&fakeOnBeforeImportPublishLock,
+        /*onBeforeWorkerStart=*/&fakeOnBeforeWorkerStart,
     };
 }
 
@@ -611,7 +637,11 @@ protected:
         std::uint64_t dstBase = 0x40000000ULL, std::int64_t workerShutdownTimeoutMs = 5000)
     {
         auto t = PostXferFabricTransport::tryCreate("agent0", 0, &ops, workerShutdownTimeoutMs);
-        EXPECT_NE(t, nullptr);
+        if (t == nullptr)
+        {
+            ADD_FAILURE() << "PostXferFabricTransport::tryCreate returned nullptr";
+            return nullptr;
+        }
         state->vmmBases.insert(srcVmmBase);
         state->addrRangeSizes[srcVmmBase] = kGran;
         VramRegionMap localRegs;
@@ -740,6 +770,7 @@ TEST_F(PostXferFabricFixture, BoundedShutdownDoesNotHangOnStalledImportAndReleas
             // Always wait for actual worker-loop exit before TearDown frees gFake.
             if (t != nullptr)
             {
+                t->shutdown();
                 EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
             }
         });
@@ -826,6 +857,7 @@ TEST_F(PostXferFabricFixture, BoundedShutdownDoesNotHangOnStalledStreamSync)
             state->cv.notify_all();
             if (t != nullptr)
             {
+                t->shutdown();
                 EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
             }
         });
@@ -867,13 +899,6 @@ TEST_F(PostXferFabricFixture, BoundedShutdownFenceReleasesPeersAndDefersStreamDe
         /*workerShutdownTimeoutMs=*/80);
     ASSERT_NE(t, nullptr);
 
-    TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
-    TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
-    auto st = t->trySubmitWrite("peer1", src, dst);
-    ASSERT_NE(st, nullptr);
-    EXPECT_EQ(st->wait(1000), TransferState::kSUCCESS);
-    EXPECT_TRUE(st->release());
-
     ScopeExit unblockAndWaitWorker(
         [&]()
         {
@@ -884,15 +909,27 @@ TEST_F(PostXferFabricFixture, BoundedShutdownFenceReleasesPeersAndDefersStreamDe
             state->cv.notify_all();
             if (t != nullptr)
             {
+                t->shutdown();
                 EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
             }
         });
 
-    // Leave eventQuerySteady=CUDA_SUCCESS while the worker is paused inside cuStreamSynchronize.
-    // The non-blocking shutdown fence proves the stream idle immediately, releasing mappings on
-    // shutdown while deferring copy-stream destruction and primary-context release until the worker exits.
-    state->eventQuerySteady.store(CUDA_SUCCESS);
+    TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
+    TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
+    // Trigger an async copy-stream drain and deterministically pause the worker inside
+    // cuStreamSynchronize before shutdown starts so mActiveStreamSyncs is guaranteed > 0.
     state->pauseStreamSync.store(true);
+    state->eventRecordResult.store(CUDA_ERROR_LAUNCH_FAILED);
+    auto st = t->trySubmitWrite("peer1", src, dst);
+    ASSERT_NE(st, nullptr);
+    ASSERT_TRUE(waitUntil([&]() { return state->streamSyncEntered.load(); }, 2000));
+
+    // Re-enable eventRecord with eventQuerySteady=CUDA_SUCCESS while the worker remains paused
+    // inside cuStreamSynchronize. The non-blocking shutdown fence proves the stream idle
+    // immediately, releasing mappings on shutdown while deferring copy-stream destruction and
+    // primary-context release until the worker exits.
+    state->eventRecordResult.store(CUDA_SUCCESS);
+    state->eventQuerySteady.store(CUDA_SUCCESS);
     auto const t0 = std::chrono::steady_clock::now();
     t->shutdown();
     auto const elapsedMs
@@ -900,13 +937,11 @@ TEST_F(PostXferFabricFixture, BoundedShutdownFenceReleasesPeersAndDefersStreamDe
     EXPECT_LT(elapsedMs, 1000);
     EXPECT_TRUE(t->isShutdown());
     EXPECT_TRUE(t->isStreamDrained());
+    EXPECT_TRUE(st->release());
     EXPECT_EQ(state->activeMappedChunks.load(), 0);
     EXPECT_EQ(state->activeVaReservations.load(), 0);
     EXPECT_EQ(state->activeHandles.load(), 0);
-    if (state->streamSyncEntered.load())
-    {
-        EXPECT_EQ(state->streamDestroyCalls.load(), 0);
-    }
+    EXPECT_EQ(state->streamDestroyCalls.load(), 0);
 
     {
         std::lock_guard<std::mutex> lk(state->mu);
@@ -938,6 +973,7 @@ TEST_F(PostXferFabricFixture, StalledImportWithInFlightWriteShutdownIsBoundedAnd
             state->cv.notify_all();
             if (t != nullptr)
             {
+                t->shutdown();
                 EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
             }
         });
@@ -1091,6 +1127,7 @@ TEST_F(PostXferFabricFixture, EventRecordFailureOverlappingImportPublishDoesNotD
 TEST_F(PostXferFabricFixture, NonVmmSourceFallsBackWhileSingleChunkVmmSucceeds)
 {
     auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL);
+    ASSERT_NE(t, nullptr);
     constexpr std::uint64_t kNonVmmBase = 0x30000000ULL;
     state->addrRangeSizes[kNonVmmBase] = 4096;
     t->registerLocalRegions({{kNonVmmBase, {4096, 0}}});
@@ -1119,6 +1156,7 @@ TEST_F(PostXferFabricFixture, NonVmmSourceFallsBackWhileSingleChunkVmmSucceeds)
 TEST_F(PostXferFabricFixture, TransientEventQueryErrorKeepsEventUntilRetryProvesCompletion)
 {
     auto t = createReadyTransport();
+    ASSERT_NE(t, nullptr);
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
     auto st = t->trySubmitWrite("peer1", src, dst);
@@ -1140,6 +1178,7 @@ TEST_F(PostXferFabricFixture, TransientEventQueryErrorKeepsEventUntilRetryProves
 TEST_F(PostXferFabricFixture, BatchCopyErrorUsesNonBlockingFenceBeforeFallbackOrFencesIfBusy)
 {
     auto t = createReadyTransport();
+    ASSERT_NE(t, nullptr);
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
 
@@ -1184,6 +1223,7 @@ TEST_F(PostXferFabricFixture, UnresolvedReleaseAndOtherStatusesNeverBlockOnPause
 {
     auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL,
         /*workerShutdownTimeoutMs=*/40);
+    ASSERT_NE(t, nullptr);
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
 
@@ -1195,7 +1235,11 @@ TEST_F(PostXferFabricFixture, UnresolvedReleaseAndOtherStatusesNeverBlockOnPause
                 state->pauseStreamSync.store(false);
             }
             state->cv.notify_all();
-            EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
+            if (t != nullptr)
+            {
+                t->shutdown();
+                EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
+            }
         });
 
     // Submit a healthy write before the paused background drain starts.
@@ -1241,6 +1285,7 @@ TEST_F(PostXferFabricFixture, UnresolvedReleaseAndOtherStatusesNeverBlockOnPause
 TEST_F(PostXferFabricFixture, ShutdownStartDoesNotProveCompletionBeforeDrainOrAfterFailedDrain)
 {
     auto t = createReadyTransport();
+    ASSERT_NE(t, nullptr);
     state->observedTransport = t.get();
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
@@ -1324,6 +1369,7 @@ TEST_F(PostXferFabricFixture, PreShutdownDrainDoesNotMarkLaterWriteDrainedAfterS
             state->cv.notify_all();
             if (t != nullptr)
             {
+                t->shutdown();
                 EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
             }
         });
@@ -1398,6 +1444,7 @@ TEST_F(PostXferFabricFixture, PreShutdownDrainCoversShutdownWhenNoLaterWriteLaun
             state->cv.notify_all();
             if (t != nullptr)
             {
+                t->shutdown();
                 EXPECT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
             }
         });
@@ -1434,6 +1481,7 @@ TEST_F(PostXferFabricFixture, PreShutdownDrainCoversShutdownWhenNoLaterWriteLaun
 TEST_F(PostXferFabricFixture, ForgetPeerRetainsMappingWhenContextBindOrStreamSyncFails)
 {
     auto t = createReadyTransport();
+    ASSERT_NE(t, nullptr);
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
     auto st = t->trySubmitWrite("peer1", src, dst);
@@ -1562,8 +1610,22 @@ TEST_F(PostXferFabricFixture, InPlaceRetiredPeerWakesIdleReaperRespectsSeqAndSur
     std::string const blobA = makeBlob(1, {{0x50000000ULL, kGran}});
     std::string const blobB = makeBlob(1, {{0x60000000ULL, kGran}});
     t->enqueueImportPeer("peerA", blobA, {{0x50000000ULL, kGran, 0}});
+    ASSERT_TRUE(waitUntil([&]() { return t->hasPeer("peerA"); }));
+    std::uint64_t peerAVa = 0;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        ASSERT_FALSE(state->reservedVas.empty());
+        peerAVa = state->reservedVas.back();
+    }
     t->enqueueImportPeer("peerB", blobB, {{0x60000000ULL, kGran, 0}});
-    ASSERT_TRUE(waitUntil([&]() { return t->hasPeer("peerA") && t->hasPeer("peerB"); }));
+    ASSERT_TRUE(waitUntil([&]() { return t->hasPeer("peerB"); }));
+    std::uint64_t peerBVa = 0;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        ASSERT_FALSE(state->reservedVas.empty());
+        peerBVa = state->reservedVas.back();
+    }
+    ASSERT_NE(peerAVa, peerBVa);
     EXPECT_EQ(state->activeMappedChunks.load(), 2);
 
     TransferDescs dstA{MemoryType::kVRAM, {MemoryDesc{0x50000000ULL, 4096, 1}}};
@@ -1602,6 +1664,11 @@ TEST_F(PostXferFabricFixture, InPlaceRetiredPeerWakesIdleReaperRespectsSeqAndSur
     EXPECT_EQ(state->activeMappedChunks.load(), 1);
     EXPECT_EQ(state->activeVaReservations.load(), 1);
     EXPECT_EQ(state->activeHandles.load(), 1);
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        EXPECT_TRUE(state->hasUnmappedVa(peerAVa));
+        EXPECT_FALSE(state->hasUnmappedVa(peerBVa));
+    }
 
     // Part C: Context bind failure right after peerB's drain succeeds must keep peerB owned in mPeers
     // until context bind recovers, then free all remaining reservations and handles.
@@ -1635,6 +1702,10 @@ TEST_F(PostXferFabricFixture, InPlaceRetiredPeerWakesIdleReaperRespectsSeqAndSur
             return state->activeMappedChunks.load() == 0 && state->activeVaReservations.load() == 0
                 && state->activeHandles.load() == 0;
         }));
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        EXPECT_TRUE(state->hasUnmappedVa(peerBVa));
+    }
     EXPECT_TRUE(stB->release());
     t->shutdown();
 #endif
@@ -1643,6 +1714,7 @@ TEST_F(PostXferFabricFixture, InPlaceRetiredPeerWakesIdleReaperRespectsSeqAndSur
 TEST_F(PostXferFabricFixture, RegisteredBoundsUpdateInPlaceWithoutReimport)
 {
     auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL);
+    ASSERT_NE(t, nullptr);
     int const importsBefore = state->importCalls.load();
     int const syncsBefore = state->streamSyncCalls.load();
 
@@ -1657,7 +1729,185 @@ TEST_F(PostXferFabricFixture, RegisteredBoundsUpdateInPlaceWithoutReimport)
     TransferDescs dstOut{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL + 4096, 4096, 1}}};
     EXPECT_EQ(t->trySubmitWrite("peer1", src, dstOut), nullptr);
     EXPECT_EQ(t->getFallbackCount(), 1U);
+
+    TransferDescs dstIn{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
+    auto stIn = t->trySubmitWrite("peer1", src, dstIn);
+    ASSERT_NE(stIn, nullptr);
+    EXPECT_EQ(stIn->wait(1000), TransferState::kSUCCESS);
+    EXPECT_TRUE(stIn->release());
+    EXPECT_EQ(t->getSubmitCount(), 1U);
     t->shutdown();
+}
+
+TEST_F(PostXferFabricFixture, TryCreateReleasesPrimaryCtxWhenWorkerStartThrows)
+{
+    state->failWorkerStart.store(true);
+    auto t = PostXferFabricTransport::tryCreate("agent0", 0, &ops);
+    EXPECT_EQ(t, nullptr);
+    EXPECT_EQ(state->primaryCtxRetainCalls.load(), 1);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
+    EXPECT_EQ(state->activeEvents.load(), 0);
+}
+
+TEST_F(PostXferFabricFixture, TrySubmitWriteDestroysEventAndFallsBackWhenEventTrackingOoms)
+{
+#if !TLLM_POSTXFER_TEST_HAS_OOM_INJECTOR
+    GTEST_SKIP() << "OOM fault injector disabled under sanitizers or non-Linux";
+#else
+    ScopeExit resetOom(
+        [&]()
+        {
+            tFailAllAllocs = false;
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->afterEventCreateHook = nullptr;
+        });
+
+    auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL);
+    ASSERT_NE(t, nullptr);
+    TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
+    TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
+
+    // Keep 512 writes in flight so mAllEvents reaches its initial reserved capacity (kMaxPoolEvents + 1 = 513).
+    state->eventQuerySteady.store(CUDA_ERROR_NOT_READY);
+    std::vector<std::unique_ptr<TransferStatus>> inFlight;
+    inFlight.reserve(512);
+    for (int i = 0; i < 512; ++i)
+    {
+        auto st = t->trySubmitWrite("peer1", src, dst);
+        ASSERT_NE(st, nullptr);
+        inFlight.push_back(std::move(st));
+    }
+    int const eventsBeforeOom = state->activeEvents.load();
+    EXPECT_EQ(eventsBeforeOom, 513);
+
+    // Next submit creates a brand-new event and forces mAllEvents.push_back(ev) to reallocate and throw.
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->afterEventCreateHook = []() { tFailAllAllocs = true; };
+    }
+    auto oomSt = t->trySubmitWrite("peer1", src, dst);
+    tFailAllAllocs = false;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->afterEventCreateHook = nullptr;
+    }
+    EXPECT_EQ(oomSt, nullptr);
+    EXPECT_EQ(t->getFallbackCount(), 1U);
+    EXPECT_EQ(state->activeEvents.load(), eventsBeforeOom);
+
+    state->eventQuerySteady.store(CUDA_SUCCESS);
+    for (auto& st : inFlight)
+    {
+        EXPECT_EQ(st->wait(1000), TransferState::kSUCCESS);
+        EXPECT_TRUE(st->release());
+    }
+    t->shutdown();
+    t.reset();
+    EXPECT_EQ(state->activeEvents.load(), 0);
+#endif
+}
+
+TEST_F(PostXferFabricFixture, RegisterLocalRegionsAndEnqueueImportPeerSurviveOomWithoutStuckOrStaleState)
+{
+#if !TLLM_POSTXFER_TEST_HAS_OOM_INJECTOR
+    GTEST_SKIP() << "OOM fault injector disabled under sanitizers or non-Linux";
+#else
+    ScopeExit resetOom(
+        []()
+        {
+            tFailAllAllocs = false;
+            tFailAllocCountdown = 0;
+        });
+
+    auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL);
+    ASSERT_NE(t, nullptr);
+
+    // Part 1: registerLocalRegions OOM fails closed to NIXL without throwing; retry registers cleanly.
+    constexpr std::uint64_t kNewSrcBase = 0x20000000ULL;
+    state->vmmBases.insert(kNewSrcBase);
+    state->addrRangeSizes[kNewSrcBase] = kGran;
+    VramRegionMap const newSrcRegs{{kNewSrcBase, {kGran, 0}}};
+    tFailAllAllocs = true;
+    EXPECT_NO_THROW(t->registerLocalRegions(newSrcRegs));
+    tFailAllAllocs = false;
+
+    TransferDescs newSrc{MemoryType::kVRAM, {MemoryDesc{kNewSrcBase, 4096, 0}}};
+    TransferDescs dst1{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
+    EXPECT_EQ(t->trySubmitWrite("peer1", newSrc, dst1), nullptr);
+
+    t->registerLocalRegions(newSrcRegs);
+    auto stNewSrc = t->trySubmitWrite("peer1", newSrc, dst1);
+    ASSERT_NE(stNewSrc, nullptr);
+    EXPECT_EQ(stNewSrc->wait(1000), TransferState::kSUCCESS);
+    EXPECT_TRUE(stNewSrc->release());
+
+    // Part 2: enqueueImportPeer OOM at every allocation site (including importQueue.push_back) must
+    // NOT strand meta in kImporting; retrying the exact same descriptor must publish cleanly.
+    std::string const blob2 = makeBlob(1, {{0x50000000ULL, kGran}});
+    std::vector<VramRegionMeta> const regs2{{0x50000000ULL, kGran, 0}};
+    int freshOomCount = 0;
+    for (int failAt = 1; failAt <= 16; ++failAt)
+    {
+        std::string const peerName = "peer_oom_" + std::to_string(failAt);
+        tFailAllocCountdown = failAt;
+        EXPECT_NO_THROW(t->enqueueImportPeer(peerName, blob2, regs2));
+        tFailAllocCountdown = 0;
+        if (t->getPeerState(peerName) == PeerFabricState::kNone)
+        {
+            ++freshOomCount;
+            // Retry with the exact same blob & registered regions must NOT be deduplicated away.
+            t->enqueueImportPeer(peerName, blob2, regs2);
+            ASSERT_TRUE(waitUntil([&]() { return t->hasPeer(peerName); }));
+            t->forgetPeer(peerName);
+        }
+        else
+        {
+            ASSERT_TRUE(waitUntil([&]() { return t->hasPeer(peerName); }));
+            t->forgetPeer(peerName);
+            break;
+        }
+    }
+    EXPECT_GT(freshOomCount, 0);
+
+    // Part 3: enqueueImportPeer OOM when reloading an already-published peer with a new blob must
+    // detach the stale mapping (fail closed to NIXL) and allow the identical retry to publish.
+    std::string const peer2Name{"peer2"};
+    t->enqueueImportPeer(peer2Name, blob2, regs2);
+    ASSERT_TRUE(waitUntil([&]() { return t->hasPeer(peer2Name); }));
+    std::string const blob2Reload = makeBlob(1, {{0x60000000ULL, kGran}});
+    std::vector<VramRegionMeta> const regs2Reload{{0x60000000ULL, kGran, 0}};
+    int reloadOomCount = 0;
+    for (int failAt = 1; failAt <= 16; ++failAt)
+    {
+        if (!t->hasPeer(peer2Name))
+        {
+            t->enqueueImportPeer(peer2Name, blob2, regs2);
+            ASSERT_TRUE(waitUntil([&]() { return t->hasPeer(peer2Name); }));
+        }
+        tFailAllocCountdown = failAt;
+        EXPECT_NO_THROW(t->enqueueImportPeer(peer2Name, blob2Reload, regs2Reload));
+        tFailAllocCountdown = 0;
+        if (t->getPeerState(peer2Name) == PeerFabricState::kNone)
+        {
+            ++reloadOomCount;
+            EXPECT_FALSE(t->hasPeer(peer2Name));
+        }
+        else
+        {
+            ASSERT_TRUE(waitUntil([&]() { return t->hasPeer(peer2Name); }));
+            break;
+        }
+    }
+    EXPECT_GT(reloadOomCount, 0);
+    TransferDescs dst2Reload{MemoryType::kVRAM, {MemoryDesc{0x60000000ULL, 4096, 1}}};
+    auto stReload = t->trySubmitWrite(peer2Name, newSrc, dst2Reload);
+    ASSERT_NE(stReload, nullptr);
+    EXPECT_EQ(stReload->wait(1000), TransferState::kSUCCESS);
+    EXPECT_TRUE(stReload->release());
+
+    t->shutdown();
+#endif
 }
 
 } // namespace

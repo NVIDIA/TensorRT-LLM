@@ -272,6 +272,9 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         cpp_agent = getattr(self, "_cpp_agent", None)
         if cpp_agent is None:
             return
+        # Mark non-quiesced before clearing _cpp_agent so concurrent readers during
+        # shutdown never observe the initial True default while DMA may still be active.
+        self._fabric_d2d_quiesced_after_shutdown = False
         # Null out first so a re-entrant call after a raise is a no-op; errors propagate.
         self._cpp_agent = None
         try:

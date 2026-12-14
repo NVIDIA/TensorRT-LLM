@@ -108,6 +108,9 @@ struct CudaDriverOps
     //! Optional test hook invoked by the worker right after acquiring the worker mutex and
     //! before acquiring `mStateMutex` during peer import publication. Unused (nullptr) in production.
     void (*onBeforeImportPublishLock)(){nullptr};
+    //! Optional test hook invoked by `startWorker()` right before creating the background thread.
+    //! Returning false simulates thread-creation failure. Unused (nullptr) in production.
+    bool (*onBeforeWorkerStart)(){nullptr};
 
     //! Return the process-wide table backed by the real CUDA 13.0+ driver API.
     [[nodiscard]] static CudaDriverOps const& realOps() noexcept;
@@ -144,7 +147,8 @@ public:
 
     //! Inspect newly registered local VRAM regions and record those backed by CUDA VMM allocations
     //! (both single-chunk and multi-chunk) as eligible Fabric D2D write sources.
-    void registerLocalRegions(VramRegionMap const& regions);
+    //! Allocation failures fail closed to standard NIXL without throwing.
+    void registerLocalRegions(VramRegionMap const& regions) noexcept;
 
     //! Remove deregistered local VRAM base addresses from the eligible VMM source map.
     void deregisterLocalRegions(std::vector<std::uint64_t> const& bases);
@@ -156,8 +160,10 @@ public:
     //! Non-blockingly schedule background import of `peerName`'s PXF2 fabric blob and registered
     //! VRAM bounds. Never runs CUDA handle imports or stream synchronization on the caller thread.
     //! If `blob` is identical to an already published peer, updates registered bounds in-place.
-    void enqueueImportPeer(
-        std::string const& peerName, std::string const& blob, std::vector<VramRegionMeta> const& registeredRegions);
+    //! Allocation failures detach any stale mapping, leave the peer retryable, and fail closed to
+    //! standard NIXL without throwing.
+    void enqueueImportPeer(std::string const& peerName, std::string const& blob,
+        std::vector<VramRegionMeta> const& registeredRegions) noexcept;
 
     //! Cancel any pending import for `peerName` and detach its published mapping for deferred unmap
     //! once in-flight copies on the copy stream are proven complete.
