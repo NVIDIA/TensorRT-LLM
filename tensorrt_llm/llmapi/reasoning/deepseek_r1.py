@@ -29,7 +29,9 @@ from .resolvers import (DEEPSEEK_R1_ONLY_MODEL_TYPES, _r1_in_model_path,
                            model_types=('qwen3', 'qwen3_moe', 'qwen3_5',
                                         'qwen3_5_moe', 'qwen3_next'),
                            resolver=_resolve_qwen3_reasoning_parser)
-@register_reasoning_parser("minimax_m2", reasoning_at_start=True)
+@register_reasoning_parser("minimax_m2",
+                           reasoning_at_start=True,
+                           model_types=("minimax_m2", ))
 @register_reasoning_parser("minimax_m2_append_think", reasoning_at_start=True)
 class DeepSeekR1Parser(BaseReasoningParser):
     """

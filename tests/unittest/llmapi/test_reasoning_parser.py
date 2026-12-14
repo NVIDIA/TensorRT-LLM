@@ -1392,6 +1392,27 @@ def test_auto_detect_glm(tmp_path, model_type, expected):
     assert resolve_auto_reasoning_parser(model_dir) == expected
 
 
+def test_auto_detect_minimax_m2(tmp_path):
+    from tensorrt_llm.llmapi.reasoning.deepseek_r1 import DeepSeekR1Parser
+
+    _write_config(str(tmp_path), "minimax_m2")
+    name = resolve_auto_reasoning_parser(str(tmp_path))
+    assert name == "minimax_m2"
+    parser = ReasoningParserFactory.create_reasoning_parser(name)
+    assert isinstance(parser, DeepSeekR1Parser)
+    assert parser.reasoning_at_start is True
+
+
+def test_auto_detect_deepseek_v31_has_no_reasoning_parser(tmp_path):
+    model = tmp_path / "DeepSeek-V3.1"
+    model.mkdir()
+    _write_config(str(model), "deepseek_v3")
+    _write_tokenizer_config(str(model),
+                            "{{ name + '<｜tool▁sep｜>' + arguments }}")
+    assert detect_auto_reasoning_parser(
+        str(model)) == AutoReasoningParserResult(None)
+
+
 def test_auto_detect_deepseek_r1(tmp_path):
     """DeepSeek R1 model → 'deepseek-r1' parser."""
     model_dir = str(tmp_path / "DeepSeek-R1")

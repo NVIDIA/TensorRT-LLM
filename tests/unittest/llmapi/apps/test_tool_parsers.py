@@ -5982,6 +5982,53 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
 # ============================================================================
 
 
+class TestAutoToolParserDeepSeekAndMiniMax:
+    """Choose the parser for the template that actually renders tool calls."""
+
+    V31 = "{{ name + '<｜tool▁sep｜>' + arguments }}"
+    V3 = "{{ type + '<｜tool▁sep｜>' + name + '\\n```json\\n' + arguments }}"
+
+    @pytest.mark.parametrize(("tokenizer_template", "jinja", "expected"), [
+        (V31, None, "deepseek_v31"),
+        (V3, None, "deepseek_v3"),
+        (None, None, "deepseek_v3"),
+        (None, V31, "deepseek_v31"),
+        (V3, V31, "deepseek_v31"),
+        (V31, V3, "deepseek_v3"),
+        ("{{ messages }}", None, "deepseek_v3"),
+        ([{
+            "name": "default",
+            "template": V31
+        }], None, "deepseek_v31"),
+        ([{
+            "name": "other",
+            "template": V31
+        }], None, "deepseek_v3"),
+    ])
+    def test_deepseek_v3(self, tmp_path, tokenizer_template, jinja, expected):
+        from tensorrt_llm.serve.parsers.tool.registry import \
+            resolve_auto_tool_parser
+
+        (tmp_path / "config.json").write_text('{"model_type":"deepseek_v3"}')
+        if tokenizer_template is not None:
+            (tmp_path / "tokenizer_config.json").write_text(
+                json.dumps({"chat_template": tokenizer_template}))
+        if jinja is not None:
+            (tmp_path / "chat_template.jinja").write_text(jinja)
+        assert resolve_auto_tool_parser(str(tmp_path)) == expected
+
+    def test_registry(self, tmp_path):
+        from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import _TOOL_SEP
+        from tensorrt_llm.serve.parsers.tool.registry import (
+            MODEL_TYPE_TO_TOOL_PARSER, TOOL_PARSERS, resolve_auto_tool_parser)
+
+        assert _TOOL_SEP in DeepSeekV31Parser().func_detail_regex
+        assert TOOL_PARSERS.has_resolver("deepseek_v3")
+        assert MODEL_TYPE_TO_TOOL_PARSER["minimax_m2"] == "minimax_m2"
+        (tmp_path / "config.json").write_text('{"model_type":"minimax_m2"}')
+        assert resolve_auto_tool_parser(str(tmp_path)) == "minimax_m2"
+
+
 class TestToolParserFactory:
     """Test that the tool parser factory registers all expected parsers."""
 

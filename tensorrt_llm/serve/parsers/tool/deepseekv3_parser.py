@@ -5,6 +5,7 @@ import json
 import re
 from typing import List
 
+from tensorrt_llm.llmapi.reasoning.resolvers import read_chat_template
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
 from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
@@ -18,8 +19,25 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
 from .registry import register_tool_parser
 from .utils import is_complete_json
 
+_TOOL_SEP = "<｜tool▁sep｜>"
 
-@register_tool_parser("deepseek_v3", model_types=("deepseek_v3",))
+
+def resolve_deepseek_v3_tool_parser(model: str) -> str:
+    """Distinguish V3.1 tool calls from V3 and R1 by the rendered argument format.
+
+    V3 and R1 fence arguments in a JSON code block. V3.1 puts the arguments
+    immediately after the separator that follows the function name.
+    """
+    template = read_chat_template(model)
+    if template and _TOOL_SEP in template and "```json" not in template:
+        logger.info("Detected the DeepSeek-V3.1 tool-call format in the chat template.")
+        return "deepseek_v31"
+    return "deepseek_v3"
+
+
+@register_tool_parser(
+    "deepseek_v3", model_types=("deepseek_v3",), resolver=resolve_deepseek_v3_tool_parser
+)
 class DeepSeekV3Parser(BaseToolParser):
     (
         r"""Tool parser for DeepSeek V3 model function call format.

@@ -70,7 +70,7 @@ def _parse_param_value(value_str: str, param_type: Optional[str]) -> Any:
     return value_str
 
 
-@register_tool_parser("minimax_m2")
+@register_tool_parser("minimax_m2", model_types=("minimax_m2",))
 class MiniMaxM2ToolParser(BaseToolParser):
     r"""Tool parser for MiniMax-M2 models.
 

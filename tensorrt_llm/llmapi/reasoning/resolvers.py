@@ -68,7 +68,7 @@ def _select_default_chat_template(chat_template: Any) -> Optional[str]:
     return None
 
 
-def _read_chat_template(model: str) -> Optional[str]:
+def read_chat_template(model: str) -> Optional[str]:
     """Return the chat template of a local HF checkpoint, or None if absent.
 
     As in the ``transformers`` tokenizer, a standalone ``chat_template.jinja``
@@ -152,7 +152,7 @@ def _resolve_qwen3_reasoning_parser(model: str) -> AutoReasoningParserResult:
     closes a ``<think>`` block, e.g. for the reasoning of past assistant
     turns. Both thinking and instruct checkpoints ship the latter template.
     """
-    chat_template = _read_chat_template(model)
+    chat_template = read_chat_template(model)
     if chat_template is None:
         logger.warning(
             "Cannot read a chat template for Qwen3 model at '%s'. "
