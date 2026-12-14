@@ -1898,14 +1898,12 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
     EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
 
-    // Subtree-pruning safety: a DROPPABLE parent page in the tail whose committed child lies below
-    // the shrink cutoff must be treated as immovable so shrinking never frees pages below the
-    // cutoff. Hold a 1-block cache temporarily while freeing `midHold`? Simpler: `midHold` still
-    // holds slots 2..18, and `tailSeed`'s preserved page holds slot 19. Shrink `midHold` is not
-    // needed; just close `midHold` so slots 2..18 become free below `expectedPinnedSlots`, then
-    // allocate `inverted` in one multi-block resize so its parent gets a tail slot (>= cutoff) and
-    // its child gets a slot below the cutoff.
+    // Subtree-pruning safety: close `midHold` and synchronize `stream` so its released slots
+    // (2..18) are ready for reuse before allocating `inverted`. One multi-block resize assigns
+    // higher slots to earlier ordinals (parent >= cutoff, descendant < cutoff), so the parent
+    // must be treated as immovable to avoid pruning descendants below the 8-slot cutoff.
     midHold->close();
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     {
         auto inverted = manager->createKvCache({}, {}, 6);
         ASSERT_TRUE(inverted->resume(stream));
@@ -1913,6 +1911,8 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         ASSERT_TRUE(inverted->resize(config.tokensPerBlock * kInvertedBlocks));
         auto const invPages = copyPages(inverted->getBasePageIndices(lg));
         ASSERT_GT(invPages.front(), invPages.back());
+        ASSERT_GE(invPages.front(), 8);
+        ASSERT_LT(*std::min_element(invPages.begin(), invPages.end()), 8);
         std::vector<TokenIdExt> invTokens;
         invTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kInvertedBlocks));
         for (int i = 0; i < config.tokensPerBlock * kInvertedBlocks; ++i)
@@ -1922,12 +1922,54 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         inverted->commit(TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())});
         inverted->close();
 
-        // Target 8 MiB (8 slots): invPages.back() sits below slot 8 while invPages.front() sits
-        // above it, so the parent and its ancestors cannot be dropped without pruning the child.
+        // Target 8 MiB (8 slots): at least one descendant of block 0 sits below slot 8 while
+        // block 0 sits above it, so the parent cannot be dropped without pruning the child.
         EXPECT_TRUE(manager->resize(kHotLevel, midQuotaTarget, /*bestEfforts=*/true));
         EXPECT_EQ(manager->probeReuse({}, TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())}),
             kInvertedBlocks * config.tokensPerBlock);
         EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    }
+
+    // Best-effort rounding down & newly-regrown GPU slot zeroing:
+    // Close `active` so clearReusableBlocks() can wipe the inverted chain above, then reopen an
+    // active cache, shrink with an unaligned target (verifying downward quantization and
+    // idempotency), poison a tail slot, shrink past it, regrow, and assert the regrown slot reads
+    // all zeros (no stale NaN/Inf bytes exposed to attention tails).
+    active->close();
+    manager->clearReusableBlocks();
+    {
+        auto active2 = manager->createKvCache({}, {}, 7);
+        ASSERT_TRUE(active2->resume(stream));
+        ASSERT_TRUE(active2->resize(config.tokensPerBlock * 2));
+
+        size_t const unalignedTarget = (size_t{20} << 20) + (size_t{512} << 10);
+        size_t const expectedRoundedDown = roundDown(unalignedTarget, gpuGran);
+        EXPECT_TRUE(manager->resize(kHotLevel, unalignedTarget, /*bestEfforts=*/true));
+        size_t const firstUnalignedQuota = manager->getQuota(kHotLevel);
+        EXPECT_LE(firstUnalignedQuota, expectedRoundedDown);
+        // Repeating the same unaligned target must not oscillate across a granule boundary.
+        EXPECT_TRUE(manager->resize(kHotLevel, unalignedTarget, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(kHotLevel), firstUnalignedQuota);
+
+        // Poison the highest slot before shrinking further, then regrow and verify zeroing.
+        SlotCount const slotsBeforePoison = storage.getStatistics(kHotLevel, pgIdx).total;
+        SlotId const tailSlot{slotsBeforePoison - 1};
+        auto const tailAddr = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, tailSlot, PoolIndex{0}));
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(tailAddr), 0xFF, kSlotBufBytes, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+        EXPECT_TRUE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true));
+        EXPECT_LT(storage.getStatistics(kHotLevel, pgIdx).total, slotsBeforePoison);
+
+        EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+        std::vector<uint8_t> regrownBuf(kSlotBufBytes, 0xAA);
+        auto const regrownAddr = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, tailSlot, PoolIndex{0}));
+        ASSERT_EQ(cudaMemcpy(regrownBuf.data(), reinterpret_cast<void const*>(regrownAddr), kSlotBufBytes,
+                      cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        EXPECT_TRUE(std::all_of(regrownBuf.begin(), regrownBuf.end(), [](uint8_t b) { return b == 0; }));
+        active2->close();
     }
 
     // Asymmetric multi-pool-group shrink and restore: when group B is pinned by a live tail page
@@ -1980,8 +2022,6 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
         holdB->close();
     }
-
-    active->close();
 }
 
 //! Best-effort expand past a host tier's max_quota clamps to max_quota without failing, and
@@ -2015,7 +2055,7 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         auto const coldSlotBytes = storage.slotSize(coldLevel, coldPg).at(PoolIndex{0});
         auto const hostSlot0Addr
             = std::get<MemAddress>(storage.slotAddress(coldLevel, coldPg, SlotId{0}, PoolIndex{0}));
-        std::memset(reinterpret_cast<void*>(hostSlot0Addr), 0x3C, coldSlotBytes);
+        std::fill_n(reinterpret_cast<uint8_t*>(hostSlot0Addr), coldSlotBytes, uint8_t{0x3C});
 
         EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
         auto const minAchieved = manager->getQuota(coldLevel);

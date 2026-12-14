@@ -616,6 +616,19 @@ TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossD
     EXPECT_EQ(copyPages(*cache0), pages0Before);
     EXPECT_EQ(copyPages(*cache1), pages1Before);
 
+    // Verify regrown localized GPU slots are zeroed (no stale bytes exposed in masked attention tails).
+    {
+        auto const regrownSlotId = storage.slotRanges(pgIdx, kHotLevel).back().end - SlotCount{1};
+        auto const regrownAddr
+            = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, SlotId{regrownSlotId}, PoolIndex{0}));
+        size_t const slotBytes = storage.slotSize(kHotLevel, pgIdx).at(PoolIndex{0});
+        std::vector<uint8_t> readBack(slotBytes, 0x55);
+        ASSERT_EQ(
+            cudaMemcpy(readBack.data(), reinterpret_cast<void const*>(regrownAddr), slotBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        EXPECT_TRUE(std::all_of(readBack.begin(), readBack.end(), [](uint8_t b) { return b == 0; }));
+    }
+
     // Pin domain 0 near full capacity so a shrink leaves domain 0 above target while domain 1
     // shrinks, then verify a subsequent best-effort expand respects the overall requested quota
     // without relocating any live cache's page IDs.

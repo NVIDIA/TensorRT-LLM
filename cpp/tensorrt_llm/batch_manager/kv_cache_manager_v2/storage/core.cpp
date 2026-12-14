@@ -747,14 +747,9 @@ void PoolGroupBase::_waitSlotUsable(SlotId slot) const
 
 void PoolGroupBase::waitUsable() const
 {
-    waitUsable(numSlots());
-}
-
-void PoolGroupBase::waitUsable(SlotCount numSlots) const
-{
-    if (numSlots != 0)
+    if (numSlots() != 0)
     {
-        _waitSlotUsable(SlotId{numSlots - 1});
+        _waitSlotUsable(SlotId{numSlots() - 1});
     }
 }
 
