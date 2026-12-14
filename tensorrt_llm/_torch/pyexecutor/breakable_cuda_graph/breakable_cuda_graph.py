@@ -16,7 +16,12 @@ from cuda.bindings import runtime as rt
 
 from tensorrt_llm._utils import CUASSERT
 
-from ...nccl_window_graph import defer_capture_gc, nccl_window_graph_owner
+from ...memory_buffer_utils import with_capture_pool
+from ...nccl_window_graph import (
+    abandon_nccl_window_graph_owner,
+    defer_capture_gc,
+    nccl_window_graph_owner,
+)
 from ...utils import make_weak_ref
 
 logger = logging.getLogger(__name__)
@@ -210,7 +215,8 @@ class _GraphedBreak:
             with defer_capture_gc():
                 graph.capture_begin(pool=capture_pool)
                 try:
-                    self._graph_fn()
+                    with with_capture_pool(capture_pool):
+                        self._graph_fn()
                 finally:
                     graph.capture_end()
             self.graphs[key] = graph
@@ -289,6 +295,8 @@ class BreakableCUDAGraph:
         self._segment_replays: dict[
             int, tuple[Callable[[Callable[[], None]], None], tuple[torch.Tensor, ...]]
         ] = {}
+        # Pools implicitly created by standalone BreakableCUDAGraphCapture(graph, pool=None).
+        self._owned_pools: list[Any] = []
 
     @property
     def num_segments(self) -> int:
@@ -356,6 +364,10 @@ class BreakableCUDAGraph:
         self._segments.clear()
         self._break_functions.clear()
         self._segment_replays.clear()
+        owned_pools = self._owned_pools
+        self._owned_pools = []
+        for pool in owned_pools:
+            abandon_nccl_window_graph_owner(pool)
 
 
 class BreakableCUDAGraphCapture:
@@ -371,7 +383,8 @@ class BreakableCUDAGraphCapture:
         if not isinstance(cuda_graph, BreakableCUDAGraph):
             raise TypeError("cuda_graph must be a BreakableCUDAGraph")
         self.cuda_graph = cuda_graph
-        self._pool = (0, 0) if pool is None else pool
+        self._owns_pool = pool is None
+        self._pool = torch.cuda.graph_pool_handle() if pool is None else pool
         self._stream = stream
         self._capture_error_mode = capture_error_mode
         self._exit_stack: Optional[ExitStack] = None
@@ -412,6 +425,8 @@ class BreakableCUDAGraphCapture:
             self._exit_stack = None
             if stack is not None:
                 stack.__exit__(*args)
+        if self._owns_pool and args[0] is None:
+            self.cuda_graph._owned_pools.append(self._pool)
         return False
 
     def _begin_new_segment(self) -> None:
