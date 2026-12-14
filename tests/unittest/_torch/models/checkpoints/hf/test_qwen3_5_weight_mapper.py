@@ -388,9 +388,13 @@ def test_int4_partial_loading_and_mtp_names() -> None:
         torch.testing.assert_close(out[name], reference[name])
 
 
-def test_modelopt_nvfp4_linear_attention() -> None:
+@pytest.mark.parametrize(
+    "quant_algo,tp_size", [(QuantAlgo.MIXED_PRECISION, 1), (QuantAlgo.NVFP4, 2)]
+)
+def test_modelopt_nvfp4_linear_attention(quant_algo: QuantAlgo, tp_size: int) -> None:
     # Give each row distinct packed bytes and two 16-element scale blocks.
-    mapper = _make_mapper(QuantAlgo.MIXED_PRECISION)
+    mapper = _make_mapper(quant_algo)
+    mapper.config.mapping.tp_size = tp_size
     packed = torch.arange(_PACKED_QKVZ_ROWS, dtype=torch.uint8)[:, None].repeat(1, 16)
     scales = (
         torch.arange(1, _PACKED_QKVZ_ROWS * 2 + 1, dtype=torch.uint8)
@@ -399,27 +403,34 @@ def test_modelopt_nvfp4_linear_attention() -> None:
     )
     qkv_rows = 2 * _Q_ROWS + _V_ROWS
     weights = {}
-    mapper._config.quant_config_dict = {}
+    prefix = "model.language_model.layers.0.linear_attn"
     for proj, rows in (("qkv", slice(None, qkv_rows)), ("z", slice(qkv_rows, None))):
-        name = f"model.language_model.layers.0.linear_attn.in_proj_{proj}"
-        mapper._config.quant_config_dict[name] = QuantConfig(
-            quant_algo=QuantAlgo.NVFP4, group_size=16
-        )
+        name = f"{prefix}.in_proj_{proj}"
         weights[f"{name}.weight"] = packed[rows]
         weights[f"{name}.weight_scale"] = scales[rows]
         weights[f"{name}.weight_scale_2"] = torch.tensor(0.125)
         weights[f"{name}.input_scale"] = torch.tensor(0.25)
 
-    _normalize_qwen35_quant_config_dict(mapper.config)
+    fused = f"{_ATTN_PREFIX}.in_proj_qkvz"
+    if quant_algo == QuantAlgo.MIXED_PRECISION:
+        mapper._config.quant_config_dict = {
+            f"{prefix}.in_proj_{proj}": QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+            for proj in ("qkv", "z")
+        }
+        _normalize_qwen35_quant_config_dict(mapper.config)
+        assert mapper.config.quant_config_dict[fused].quant_algo == QuantAlgo.NVFP4
     out = mapper.preprocess_weights(weights)
 
-    fused = f"{_ATTN_PREFIX}.in_proj_qkvz"
-    assert mapper.config.quant_config_dict[fused].quant_algo == QuantAlgo.NVFP4
+    # Each rank gets its own contiguous [Q | K | V | Z] slice.
+    projections = torch.arange(_PACKED_QKVZ_ROWS).split([_Q_ROWS, _Q_ROWS, _V_ROWS, _V_ROWS])
+    expected_rows = torch.cat(
+        [proj.chunk(tp_size)[rank] for rank in range(tp_size) for proj in projections]
+    )
     torch.testing.assert_close(
         out,
         {
-            f"{fused}.weight": packed,
-            f"{fused}.weight_scale": scales,
+            f"{fused}.weight": packed[expected_rows],
+            f"{fused}.weight_scale": scales.index_select(0, expected_rows),
             f"{fused}.weight_scale_2": torch.tensor(0.125),
             f"{fused}.input_scale": torch.tensor(0.25),
         },

@@ -426,6 +426,15 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             updated_weights.pop(scale_name, None)
         return updated_weights
 
+    def _qkvz_uses_quant_algo(self, prefix: str, quant_algo: QuantAlgo) -> bool:
+        name = f"{prefix}.in_proj_qkvz"
+        qc = self.config.quant_config
+        if qc.quant_algo == quant_algo and not qc.is_module_excluded_from_quantization(name):
+            return True
+        qcd = getattr(self.config, "quant_config_dict", None) or {}
+        fused_cfg = qcd.get(name)
+        return fused_cfg is not None and fused_cfg.quant_algo == quant_algo
+
     def _requantize_linear_attn_fp8_qkvz(self, weights: dict) -> dict:
         """Requantize split per-tensor FP8 in_proj projections onto one scale.
 
@@ -443,7 +452,6 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         (_dequantize_linear_attn_fp8_per_tensor) skips them.  Prefixes without
         a fused FP8 quant entry are left untouched for that fallback.
         """
-        qcd = getattr(self.config, "quant_config_dict", None) or {}
         proj_pattern = re.compile(r"^(.*\.linear_attn)\.in_proj_(qkv|q|k|v|z)\.weight$")
         grouped_names = defaultdict(dict)
         for name in weights:
@@ -454,16 +462,7 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         updated_weights = dict(weights)
         drop_keys = set()
         for prefix, projs in grouped_names.items():
-            fused_cfg = qcd.get(f"{prefix}.in_proj_qkvz")
-            globally_quantized = (
-                self.config.quant_config.quant_algo == QuantAlgo.FP8
-                and not self.config.quant_config.is_module_excluded_from_quantization(
-                    f"{prefix}.in_proj_qkvz"
-                )
-            )
-            if not globally_quantized and (
-                fused_cfg is None or fused_cfg.quant_algo != QuantAlgo.FP8
-            ):
+            if not self._qkvz_uses_quant_algo(prefix, QuantAlgo.FP8):
                 continue
             weight_scales = {}
             input_scales = []
@@ -615,17 +614,14 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         expected_q = config.linear_key_head_dim * config.linear_num_key_heads
         expected_v = config.linear_value_head_dim * config.linear_num_value_heads
         expected_ba = config.linear_num_value_heads
-        qcd = getattr(self.config, "quant_config_dict", None) or {}
 
         for (prefix, suffix), tensors in grouped_weights.items():
             # NVFP4 block scales follow weight rows, but the fused Linear has
             # only one input scale and one global weight scale.
-            fused_cfg = qcd.get(f"{prefix}.in_proj_qkvz")
-            nvfp4_scalar = (
-                suffix in ("input_scale", "weight_scale_2")
-                and fused_cfg is not None
-                and fused_cfg.quant_algo == QuantAlgo.NVFP4
-            )
+            nvfp4_scalar = suffix in (
+                "input_scale",
+                "weight_scale_2",
+            ) and self._qkvz_uses_quant_algo(prefix, QuantAlgo.NVFP4)
             if nvfp4_scalar or (dense_layout and suffix == "pre_quant_scale"):
                 for projection, keys in (
                     ("qkvz", ("qkv", "z") if "qkv" in tensors else ("q", "k", "v", "z")),
