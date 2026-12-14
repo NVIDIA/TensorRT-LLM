@@ -146,6 +146,7 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import (
 )
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.llmapi.llm_args import MoeConfig, auto_moe_backend_for_load_balancer
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 # Everything here is a declaration; the one test that reaches a constructor
@@ -3131,6 +3132,22 @@ def test_cutlass_and_vanilla_requests_carry_no_fallback(backend):
     request = moe_impl_request(backend)
     assert request.fallback == ()
     assert set(request.candidates) == BACKEND_FAMILY[backend]
+
+
+@pytest.mark.parametrize("ep_size", [1, 2])
+def test_vanilla_requires_all_expert_shards_in_the_tp_group(ep_size: int) -> None:
+    """Both expert sharding and expert placement must fit the reduction group."""
+    ulysses = Mapping(world_size=2, tp_size=1, cp_size=2, moe_ep_size=ep_size)
+    tp = Mapping(world_size=2, tp_size=2, moe_ep_size=ep_size)
+    with override_moe_environment(MoEEnvironment(sm=100)):
+        ulysses_report = resolve_moe_impl(
+            ModelConfig(mapping=ulysses, moe_backend="VANILLA"), num_experts=2
+        )
+        tp_report = resolve_moe_impl(ModelConfig(mapping=tp, moe_backend="VANILLA"), num_experts=2)
+
+    assert ulysses_report.winner is None
+    assert ulysses_report.rejected[-1].reason is MoERejectReason.TOPOLOGY_UNSUPPORTED
+    assert tp_report.winner == "VanillaMoE"
 
 
 def test_a_class_without_an_identity_publishes_no_format():

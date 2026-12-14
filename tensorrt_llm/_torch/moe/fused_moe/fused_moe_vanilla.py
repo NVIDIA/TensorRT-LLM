@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import math
 from dataclasses import replace
 from typing import Dict, List, Optional
@@ -77,6 +92,13 @@ class VanillaMoE(nn.ModuleList):
                 MoERejectReason.TOPOLOGY_UNSUPPORTED,
                 f"VanillaMoE has no smart-router path (moe_cluster_size="
                 f"{d.cluster_size})")
+        moe_group_size = d.tp_size * d.ep_size
+        if moe_group_size > d.parallel_size:
+            return _reject(
+                MoERejectReason.TOPOLOGY_UNSUPPORTED,
+                "VanillaMoE reduces outputs only within the TP group "
+                f"(size {d.parallel_size}), but moe_tp_size={d.tp_size} and "
+                f"moe_ep_size={d.ep_size} span {moe_group_size} ranks")
         # Uniform partitioning only. ``MoE._compute_ep_partition`` would hand a
         # non-divisible count a ceil/floor split that this backend's local
         # expert range does not implement, so it would produce wrong ranges
