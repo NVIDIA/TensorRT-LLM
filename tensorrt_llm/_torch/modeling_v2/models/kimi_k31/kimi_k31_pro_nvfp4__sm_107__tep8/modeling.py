@@ -85,6 +85,11 @@ from ..ops.attention.gather_k_cache_paged import k31_gather_k_cache_paged
 from ..ops.attention.indexer_k_cache_scatter_op import indexer_k_cache_scatter_op
 from ..ops.attention.indexer_topk_decode import indexer_topk_decode
 from ..ops.attention.indexer_topk_prefill import indexer_topk_prefill
+from ..ops.attention.rubin_die_logits_schedule import (
+    allocate_die_logits_schedule,
+    build_rubin_die_logits_schedule,
+    use_die_logits,
+)
 from ..ops.attention.rubin_dsa_backend import rubin_dsa_backend_cls
 from ..ops.attention.rubin_dsa_topk_remap import rubin_dsa_topk_remap
 from ..ops.attention.rubin_fp8_paged_mqa_logits import rubin_fp8_paged_mqa_logits
@@ -484,6 +489,9 @@ class _DsaStep(NamedTuple):
     block_table: torch.Tensor  # md.indexer_k_cache_block_offsets[nc:nc + ng]
     sched: torch.Tensor  # md.scheduler_metadata_buffer
     max_len: int  # md.get_indexer_max_seq_len()
+    # The die-aware launch's schedule (RubinDieLogitsSchedule) on a step that passes
+    # use_die_logits, else None: the plain kernel.
+    die_logits: Any
     # Top-K.
     gen_kv_lens: torch.Tensor  # md.kv_lens_cuda_runtime[nc:nc + ng]
     topk_out: torch.Tensor  # the indexer's Top-K rows of the step [num_tokens, index_topk] int32
@@ -601,6 +609,13 @@ class _DsaPools:
         # The decode-logits arena of the MLA + DSA block: allocated by the first (eager) forward,
         # before any capture.
         self.idx_logits: torch.Tensor | None = None
+        # The cache manager's locality domains, and the die-aware decode logits' schedule:
+        # allocated by the first eager forward that takes the die-aware launch.
+        self.num_domains = 1
+        self.die_logits: Any = None
+        # layer -> the schedule's ticket counters its die-aware launch takes: consecutive MLA
+        # layers alternate, so a PDL launch never takes the previous launch's counters.
+        self.die_slot = {i: k & 1 for k, i in enumerate(sorted(mla_layers))}
 
     def bind(self, cache: Any) -> None:
         """Take the step's cache manager's views (a new manager replaces the old views)."""
@@ -630,6 +645,7 @@ class _DsaPools:
         }
         cache.get_unique_primary_pool()  # raises unless the MLA layers share one pool
         self.tokens_per_block = int(cache.tokens_per_block)
+        self.num_domains = int(getattr(cache, "num_locality_domains", 1))
 
 
 class _MoeComm(NamedTuple):
@@ -897,6 +913,37 @@ def _rope_args(md: Any, cache: Any, nc: int) -> dict:
     )
 
 
+def _home_domains(md: Any, nc: int, ng: int, home: torch.Tensor) -> None:
+    """Write each generation request's home locality domain into ``home[:ng]``, in block-table row
+    order.
+
+    Placeholder until the KV cache manager exposes the home domain its index-K placement follows:
+    every request reads as home 0. Any home gives the plain kernel's logits; a wrong one only reads
+    the misplaced splits across the die-to-die link.
+    """
+    home[:ng].zero_()
+
+
+def _die_logits_schedule(md: Any, pools: _DsaPools, nc: int, ng: int, next_n: int) -> Any:
+    """The step's die-aware decode-logits schedule, built, or None for the plain kernel.
+
+    ``use_die_logits`` reads the step's keys on the host, so a CUDA graph's warmup or capture,
+    which would fix one step's choice for every replay, keeps the plain kernel.
+    """
+    keys = None
+    if not md.is_cuda_graph:
+        keys = int(md.get_indexer_kv_lens(md.kv_lens[nc : nc + ng]).sum())
+    if not use_die_logits(pools.num_domains, next_n, keys):
+        return None
+    schedule = pools.die_logits
+    if schedule is None:
+        requests = pools.gen_requests or md.max_num_requests
+        schedule = allocate_die_logits_schedule(requests, torch.cuda.current_device())
+        pools.die_logits = schedule
+    _home_domains(md, nc, ng, schedule.home)
+    return build_rubin_die_logits_schedule(md.gen_indexer_kv_lens_cuda_runtime, schedule)
+
+
 def _dsa_step_args(md: Any, pools: _DsaPools, num_tokens: int, nc: int, nct: int, ng: int):
     """Project the DSA metadata onto this step's ``_DsaStep`` (tep8), once per forward.
 
@@ -927,6 +974,11 @@ def _dsa_step_args(md: Any, pools: _DsaPools, num_tokens: int, nc: int, nct: int
         block_table=md.indexer_k_cache_block_offsets[nc : nc + ng],
         sched=md.scheduler_metadata_buffer,
         max_len=int(md.get_indexer_max_seq_len()),
+        die_logits=(
+            _die_logits_schedule(md, pools, nc, ng, next_n)
+            if ng and not md.skip_indexer_for_gen_reqs
+            else None
+        ),
         gen_kv_lens=md.kv_lens_cuda_runtime[nc : nc + ng],
         topk_out=md.get_empty(
             md.cuda_graph_buffers,
@@ -2023,8 +2075,9 @@ def _idx_decode(i: int, q8, w, st: _Step, rt: _Rt) -> torch.Tensor:
     """The generation rows' request-local Top-K ``[generation rows, 2048]``.
 
     The FP8 DSL paged logits score each request's verify window as one atom (a window of more than
-    one row with the L2 evict-first hint), into the arena; then the GVR Top-K (radix where a
-    single row's width is not whole float4s). Dense Top-K rows where the step skips the indexer.
+    one row with the L2 evict-first hint), into the arena, each die scoring its own index-K splits
+    on a step with a die-aware schedule; then the GVR Top-K (radix where a single row's width is
+    not whole float4s). Dense Top-K rows where the step skips the indexer.
     """
     d = st.dsa
     nct, n = st.num_ctx_tokens, st.num_tokens
@@ -2047,6 +2100,8 @@ def _idx_decode(i: int, q8, w, st: _Step, rt: _Rt) -> torch.Tensor:
         d.max_len,
         next_n > 1,
         out,
+        die_schedule=d.die_logits,
+        die_slot=rt.dsa_pools.die_slot[i],
     )
     topk = d.topk_out[nct:n]
     if rows > 1 or d.max_len % 4 == 0:

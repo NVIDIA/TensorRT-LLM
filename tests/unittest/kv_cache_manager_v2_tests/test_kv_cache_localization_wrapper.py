@@ -65,10 +65,16 @@ def _mock_localization():
             os.environ["TRT_LLM_MOCK_LOCALIZATION_SUPPORT"] = env_backup
 
 
-def _make_impl() -> KVCacheManager:
+def _make_impl(split_tokens: int = 0) -> KVCacheManager:
     config = KVCacheManagerConfig(
         tokens_per_block=32,
-        cache_tiers=[GpuCacheTierConfig(quota=256 << 20, enable_locality_domains=True)],
+        cache_tiers=[
+            GpuCacheTierConfig(
+                quota=256 << 20,
+                enable_locality_domains=True,
+                locality_domain_split_tokens=split_tokens,
+            )
+        ],
         layers=[
             AttentionLayerConfig(
                 layer_id=LayerId(0),
@@ -177,6 +183,53 @@ class TestWrapperOnALocalizedManager(unittest.TestCase):
     def test_prefetch_takes_requests_on_either_domain(self) -> None:
         self.wrapper.prefetch_for_context_tokens([_request(4, 1), _request(5, 0)])
         self.assertEqual(self.impl.scopes, [ReuseScope(), ReuseScope()])
+
+
+class TestWrapperWithPerSplitPlacement(unittest.TestCase):
+    """Splits of 64 tokens (2 blocks) alternate domains from each request's home domain."""
+
+    def setUp(self) -> None:
+        init_cuda_once()
+        gc.collect()
+        gc.disable()
+        self.impl = _make_impl(split_tokens=64)
+        self.wrapper = _bare_wrapper(self.impl)
+        self.tokens = list(range(129))
+        # Commit a prefix placed from home domain 1.
+        with TemporaryCudaStream([]) as s:
+            self.stream = cast(CudaStream, s.handle)
+            native = self.impl.create_kv_cache(ReuseScope(), self.tokens[:-1], locality_domain_id=1)
+            self.assertTrue(native.resume(self.stream))
+            self.assertTrue(native.resize(192))
+            self.assertEqual(
+                [native.block_locality_domain_id(ordinal) for ordinal in range(6)],
+                [1, 1, 0, 0, 1, 1],
+            )
+            native.commit(self.tokens[native.num_committed_tokens :])
+            native.stop_committing()
+        native.close()
+
+    def tearDown(self) -> None:
+        gc.enable()
+        self.impl.shutdown()
+
+    def test_split_tokens_are_reported(self) -> None:
+        self.assertEqual(self.impl.locality_domain_split_blocks, 2)
+        self.assertEqual(self.wrapper.locality_domain_split_tokens, 64)
+
+    def test_prefix_counts_for_the_home_domain_that_placed_it(self) -> None:
+        counts = self.impl.probe_reuse_domains(ReuseScope(), self.tokens[:-1])
+        self.assertEqual(counts[0], 0)
+        self.assertGreater(counts[1], 0)
+        self.assertEqual(self.wrapper.pick_locality_domain(), 0)
+        self.assertEqual(self.wrapper.pick_locality_domain(self.tokens), 1)
+
+    def test_home_domains_in_request_order(self) -> None:
+        self.wrapper.kv_cache_map = {
+            7: SimpleNamespace(locality_domain_id=1),
+            8: SimpleNamespace(locality_domain_id=0),
+        }
+        self.assertEqual(self.wrapper.get_locality_domains([7, 8, 7]), [1, 0, 1])
 
 
 if __name__ == "__main__":

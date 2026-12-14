@@ -200,12 +200,13 @@ protected:
         cudaStreamDestroy(mStream);
     }
 
-    static KVCacheManagerConfig makeLocalizedConfig(bool enableLocalityDomains = true)
+    static KVCacheManagerConfig makeLocalizedConfig(bool enableLocalityDomains = true, int splitTokens = 0)
     {
         KVCacheManagerConfig config;
         config.tokensPerBlock = 32;
         GpuCacheTierConfig gpu{256ULL << 20};
         gpu.enableLocalityDomains = enableLocalityDomains;
+        gpu.localityDomainSplitTokens = splitTokens;
         config.cacheTiers.emplace_back(gpu);
         for (int layerId = 0; layerId < 2; ++layerId)
         {
@@ -218,11 +219,40 @@ protected:
         return config;
     }
 
-    static std::shared_ptr<KvCache> createOn(
-        KvCacheManager& manager, std::optional<int> localityDomainId, TokenSpan inputTokens = {})
+    static std::shared_ptr<KvCache> createOn(KvCacheManager& manager, std::optional<int> localityDomainId,
+        TokenSpan inputTokens = {}, std::optional<int> expectedPromptLength = std::nullopt)
     {
-        return manager.createKvCache({}, inputTokens, std::nullopt, {}, std::nullopt, std::nullopt, false, std::nullopt,
-            /*inputKnownNoDigest=*/false, std::optional<LocalityDomainId>(localityDomainId));
+        return manager.createKvCache({}, inputTokens, std::nullopt, {}, expectedPromptLength, std::nullopt, false,
+            std::nullopt, /*inputKnownNoDigest=*/false, std::optional<LocalityDomainId>(localityDomainId));
+    }
+
+    // The locality domain of each block's page in the only life cycle, nullopt where a beam row has none.
+    static std::vector<std::optional<int>> blockDomains(
+        KvCacheManager& manager, KvCache const& cache, BeamIndex beam = kDefaultBeamIndex)
+    {
+        std::vector<std::optional<int>> domains;
+        for (int const pageIndex : cache.getBasePageIndices(LayerGroupId{0}, beam))
+        {
+            if (pageIndex == kBadPageIndex.value())
+            {
+                domains.push_back(std::nullopt);
+                continue;
+            }
+            auto const domain = manager.storage().localityDomainOf(kHotLevel, LifeCycleId{0}, SlotId{pageIndex});
+            domains.push_back(domain.has_value() ? std::optional<int>{domain->value()} : std::nullopt);
+        }
+        return domains;
+    }
+
+    // Split s (2 blocks of 32 tokens) of a request on domain `home` goes to (s + home) % 2.
+    static std::vector<std::optional<int>> splitDomains(int home, int numBlocks, int firstBlock = 0)
+    {
+        std::vector<std::optional<int>> domains;
+        for (int block = firstBlock; block < numBlocks; ++block)
+        {
+            domains.push_back((block / 2 + home) % 2);
+        }
+        return domains;
     }
 
     std::vector<TokenIdExt> tokens(int count) const
@@ -375,8 +405,9 @@ TEST_F(KvCacheManagerV2MockLocalityTest, SlotIdDeterminesTheLocalityDomain)
     EXPECT_EQ(freeSlotsPerDomain(storage), freeBefore);
 }
 
-// A slot size with only a 16-byte power-of-two factor needs 2 MiB / 16 slots per chunk, about 16 GiB, so the
-// manager keeps one domain instead of stranding that much memory per domain.
+// A slot size with only a 16-byte power-of-two factor needs 2 MiB / 16 slots per chunk, about 16 GiB of address
+// space but no extra memory, so both domains stay. An odd 4 MiB slot needs 2 Mi slots per chunk, about 8 TiB, and
+// the manager keeps one domain rather than reserving three such chunks.
 TEST_F(KvCacheManagerV2MockLocalityTest, OversizedChunkFallsBackToOneDomain)
 {
     auto makeConfig = [](size_t slotSize)
@@ -393,7 +424,8 @@ TEST_F(KvCacheManagerV2MockLocalityTest, OversizedChunkFallsBackToOneDomain)
         return config;
     };
     EXPECT_EQ(std::make_shared<KvCacheManager>(makeConfig(16384))->numLocalityDomains(), 2);
-    EXPECT_EQ(std::make_shared<KvCacheManager>(makeConfig(8191 * 16))->numLocalityDomains(), 1);
+    EXPECT_EQ(std::make_shared<KvCacheManager>(makeConfig(8191 * 16))->numLocalityDomains(), 2);
+    EXPECT_EQ(std::make_shared<KvCacheManager>(makeConfig((4 << 20) + 1))->numLocalityDomains(), 1);
 }
 
 // One 16 KiB-slot pool, 2 MiB physical grains, two domains: the per-domain share is the raw
@@ -573,6 +605,141 @@ TEST_F(KvCacheManagerV2MockLocalityTest, AllocationEvictsItsOwnDomainBeforeSpill
     ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
     ASSERT_TRUE(cache->resize(64));
     EXPECT_EQ(freeSlotsPerDomain(storage), before);
+    cache->close();
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, SplitTokensMustBeAWholeNumberOfBlocks)
+{
+    EXPECT_THROW(std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 48)), tensorrt_llm::common::TllmException);
+    EXPECT_EQ(std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 64))->localityDomainSplitBlocks(), 2);
+    EXPECT_EQ(std::make_shared<KvCacheManager>(makeLocalizedConfig(false, 64))->localityDomainSplitBlocks(), 0);
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPlacementAlternatesDomains)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 64));
+    for (int home : {0, 1})
+    {
+        auto cache = createOn(*manager, home);
+        ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_TRUE(cache->resize(8 * 32));
+        EXPECT_EQ(blockDomains(*manager, *cache), splitDomains(home, 8));
+        for (int block = 0; block < 8; ++block)
+        {
+            EXPECT_EQ(cache->blockLocalityDomainId(BlockOrdinal{block}), LocalityDomainId{(block / 2 + home) % 2});
+        }
+        cache->close();
+    }
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPlacementFollowsDecodeGrowth)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 64));
+    auto cache = createOn(*manager, 1);
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(40));
+    for (int capacity = 41; capacity <= 9 * 32; ++capacity)
+    {
+        ASSERT_TRUE(cache->resize(capacity));
+    }
+    EXPECT_EQ(blockDomains(*manager, *cache), splitDomains(1, 9));
+    cache->close();
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPlacementFallsBackWhenADomainIsFull)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 64));
+    auto& storage = manager->storage();
+    storage.shrinkPoolGroup(kHotLevel, PoolGroupIndex{0}, SlotCount{1}, {}, LocalityDomainId{1});
+    auto const before = freeSlotsPerDomain(storage);
+    ASSERT_EQ(before[1], 1);
+
+    // Blocks 2, 3, 6 and 7 want domain 1, which has one slot; the other three land on domain 0.
+    auto cache = createOn(*manager, 0);
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(8 * 32));
+    auto const domains = blockDomains(*manager, *cache);
+    EXPECT_EQ(std::count(domains.begin(), domains.end(), std::optional<int>{1}), 1);
+    EXPECT_EQ(std::count(domains.begin(), domains.end(), std::optional<int>{0}), 7);
+    for (int block : {0, 1, 4, 5})
+    {
+        EXPECT_EQ(domains[block], std::optional<int>{0});
+    }
+    EXPECT_EQ(freeSlotsPerDomain(storage)[1], 0);
+    cache->close();
+    EXPECT_EQ(freeSlotsPerDomain(storage), before);
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPlacementEvictsTheTargetDomainBeforeSpilling)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 64));
+    auto& storage = manager->storage();
+    storage.shrinkPoolGroup(kHotLevel, PoolGroupIndex{0}, SlotCount{4}, {}, LocalityDomainId{1});
+    // Home 1 puts blocks 0, 1, 4 and 5 on domain 1: four cached pages fill it.
+    auto cached = createOn(*manager, 1);
+    commitAndClose(*cached, tokens(6 * 32), 6 * 32);
+    ASSERT_EQ(freeSlotsPerDomain(storage)[1], 0);
+
+    // Blocks 2 and 3 of a home-0 request want domain 1 and replace its cached pages instead of spilling.
+    auto cache = createOn(*manager, 0);
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(4 * 32));
+    EXPECT_EQ(blockDomains(*manager, *cache), splitDomains(0, 4));
+    cache->close();
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPrefixReuseKeepsPagesWhereTheyAre)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 64));
+    auto const all = tokens(4 * 32 + 1);
+    TokenSpan const prefix{all.data(), 4 * 32};
+    auto first = createOn(*manager, 0, prefix);
+    commitAndClose(*first, all, 6 * 32);
+
+    // Placed by home 0, every cached page is where a home-0 request wants it.
+    auto const probe = manager->probeReuseDomains({}, prefix);
+    EXPECT_GT(probe[0], 0);
+    EXPECT_EQ(probe[1], 0);
+
+    // A home-1 request reuses them across both domains; only its new blocks follow its own splits.
+    auto second = createOn(*manager, 1, prefix);
+    int const reusedBlocks = second->numCommittedTokens() / 32;
+    ASSERT_GT(reusedBlocks, 0);
+    ASSERT_TRUE(second->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(second->resize(8 * 32));
+    auto const domains = blockDomains(*manager, *second);
+    auto expected = splitDomains(0, reusedBlocks);
+    auto const fresh = splitDomains(1, 8, reusedBlocks);
+    expected.insert(expected.end(), fresh.begin(), fresh.end());
+    EXPECT_EQ(domains, expected);
+    second->close();
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPlacementCoversNewBeams)
+{
+    auto config = makeLocalizedConfig(true, 64);
+    config.enablePartialCommit = false;
+    auto manager = std::make_shared<KvCacheManager>(config);
+    auto cache = createOn(*manager, 1, {}, /*expectedPromptLength=*/2 * 32);
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(6 * 32));
+    cache->setBeamWidth(BeamIndex{2});
+    EXPECT_EQ(blockDomains(*manager, *cache), splitDomains(1, 6));
+    auto const beam1 = blockDomains(*manager, *cache, BeamIndex{1});
+    EXPECT_EQ(std::vector<std::optional<int>>(beam1.begin() + 2, beam1.end()), splitDomains(1, 6, 2));
+    ASSERT_TRUE(cache->resize(8 * 32));
+    EXPECT_EQ(blockDomains(*manager, *cache, BeamIndex{1}).back(), std::optional<int>{(7 / 2 + 1) % 2});
+    cache->close();
+}
+
+TEST_F(KvCacheManagerV2MockLocalityTest, PerRequestPlacementWithoutSplitTokens)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig(true, 0));
+    auto cache = createOn(*manager, 1);
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(8 * 32));
+    EXPECT_EQ(blockDomains(*manager, *cache), std::vector<std::optional<int>>(8, 1));
+    EXPECT_EQ(cache->blockLocalityDomainId(BlockOrdinal{3}), LocalityDomainId{1});
     cache->close();
 }
 

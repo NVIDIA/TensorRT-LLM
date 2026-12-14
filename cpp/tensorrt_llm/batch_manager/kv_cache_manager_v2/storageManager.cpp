@@ -295,6 +295,14 @@ bool StorageManager::submitColdPageCodec(
 // StorageManager
 // ---------------------------------------------------------------------------
 
+namespace
+{
+
+// Bound on the address space that localizing the GPU tier may add, a small share of the 47-bit user address range.
+constexpr size_t kMaxLocalityDomainAddressPadding = 16ULL << 40;
+
+} // namespace
+
 StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec, std::optional<SwaScratchReuseConfig> swaScratchReuse,
     std::optional<BatchDesc> const& typicalBatch, std::vector<BatchDesc> const& constraints,
@@ -397,23 +405,28 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mNumLocalityDomains = resolveNumLocalityDomains(gpuTierConfig.enableLocalityDomains);
     if (mNumLocalityDomains > 1)
     {
-        // Each domain can strand up to one partial chunk per pool group. A slot size with a small power-of-two
-        // factor makes that chunk large; past this bound the split wastes more memory than locality is worth.
-        size_t chunkBytes = 0;
+        // A localized pool group hands each domain whole chunks of slot ids, a chunk being the fewest slots that fill
+        // whole granules in every pool. Backing still grows a granule at a time, so a large chunk costs no memory,
+        // but the group reserves address space for one partial chunk per domain on top of rounding its
+        // reservation up to whole chunks. A slot size with a small power-of-two factor makes that chunk large.
+        size_t paddingBytes = 0;
         for (auto const& slotSizeList : slotSizeLists)
         {
-            chunkBytes += localityDomainChunkSlots(slotSizeList, gpuTierGranularity)
+            paddingBytes += (mNumLocalityDomains + 1) * localityDomainChunkSlots(slotSizeList, gpuTierGranularity)
                 * std::accumulate(slotSizeList.begin(), slotSizeList.end(), size_t{0});
         }
-        size_t const maxChunkBytes = std::max(gpuQuota / mNumLocalityDomains / 16, 64 * gpuTierGranularity);
-        if (chunkBytes > maxChunkBytes)
+        if (paddingBytes > kMaxLocalityDomainAddressPadding)
         {
             TLLM_LOG_WARNING(
-                "KVCacheManagerV2: locality domains disabled; the slot sizes need %zu MiB chunks per domain, above "
-                "the %zu MiB limit",
-                chunkBytes >> 20, maxChunkBytes >> 20);
+                "KVCacheManagerV2: locality domains disabled; the slot sizes need %zu GiB of address space padding, "
+                "above the %zu GiB limit",
+                paddingBytes >> 30, kMaxLocalityDomainAddressPadding >> 30);
             mNumLocalityDomains = 1;
         }
+    }
+    if (mNumLocalityDomains > 1)
+    {
+        mLocalityDomainSplitBlocks = gpuTierConfig.localityDomainSplitTokens / tokensPerBlock;
     }
     mGpuPhysMemAllocator = std::make_unique<PooledPhysMemAllocator>(gpuTierGranularity, mNumLocalityDomains);
     size_t const gpuGranularity = mGpuPhysMemAllocator->physMemSize();
@@ -1097,6 +1110,94 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newGpuSlots(
     DropRecorder const& dropRecorder, std::optional<LocalityDomainId> localityDomainId)
 {
     return newSlots(kHotLevel, numSlotsPerLc, migrationRecorder, dropRecorder, localityDomainId);
+}
+
+TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newGpuSlotsPerDomain(
+    TypedVec<LifeCycleId, TypedVec<LocalityDomainId, SlotCount>> const& numSlots,
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+{
+    TLLM_CHECK_DEBUG(numSlots.size() == numLifeCycles());
+    if (!localityDomainHint(kHotLevel))
+    {
+        TypedVec<LifeCycleId, SlotCount> totals(numSlots.size(), 0);
+        for (LifeCycleId lc{0}; lc < numSlots.size(); ++lc)
+        {
+            totals[lc] = std::accumulate(numSlots[lc].begin(), numSlots[lc].end(), SlotCount{0});
+        }
+        return newGpuSlots(totals, migrationRecorder, dropRecorder);
+    }
+    auto const& grouping = lifeCycleGrouping(kHotLevel);
+    auto& storage = *mLevels.at(kHotLevel).storage;
+    TypedVec<LocalityDomainId, TypedVec<PoolGroupIndex, SlotCount>> requirements(
+        LocalityDomainId{mNumLocalityDomains}, TypedVec<PoolGroupIndex, SlotCount>(numPoolGroups(kHotLevel), 0));
+    for (LifeCycleId lc{0}; lc < numSlots.size(); ++lc)
+    {
+        TLLM_CHECK_DEBUG(numSlots[lc].size() == LocalityDomainId{mNumLocalityDomains});
+        for (LocalityDomainId domain{0}; domain < mNumLocalityDomains; ++domain)
+        {
+            if (numSlots[lc][domain] < 0)
+            {
+                throw LogicError("StorageManager::newGpuSlotsPerDomain: slot count must be non-negative");
+            }
+            requirements[domain][grouping[lc]] += numSlots[lc][domain];
+        }
+    }
+    bool needMore = false;
+    for (LocalityDomainId domain{0}; domain < mNumLocalityDomains; ++domain)
+    {
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(kHotLevel); ++pgIdx)
+        {
+            needMore = needMore || requirements[domain][pgIdx] > storage.numFreeSlots(pgIdx, domain);
+        }
+    }
+    if (needMore)
+    {
+        prepareFreeSlots(kHotLevel, requirements, migrationRecorder, dropRecorder);
+    }
+
+    TypedVec<LifeCycleId, std::vector<Slot>> ret(numLifeCycles());
+    try
+    {
+        // Every life cycle takes its own domains' slots before any takes another domain's, so that the shortfall of
+        // one does not use up slots that another life cycle of the same pool group wants locally.
+        TypedVec<LifeCycleId, SlotCount> shortfall(numLifeCycles(), 0);
+        for (LifeCycleId lc{0}; lc < numSlots.size(); ++lc)
+        {
+            auto& pg = poolGroup(kHotLevel, grouping[lc]);
+            for (LocalityDomainId domain{0}; domain < mNumLocalityDomains; ++domain)
+            {
+                SlotCount const local = std::min(numSlots[lc][domain], pg.numFreeSlots(domain));
+                auto slots = pg.allocateMultiple(local, domain);
+                std::move(slots.begin(), slots.end(), std::back_inserter(ret[lc]));
+                shortfall[lc] += numSlots[lc][domain] - local;
+            }
+        }
+        for (LifeCycleId lc{0}; lc < numSlots.size(); ++lc)
+        {
+            auto& pg = poolGroup(kHotLevel, grouping[lc]);
+            for (LocalityDomainId domain{0}; domain < mNumLocalityDomains && shortfall[lc] > 0; ++domain)
+            {
+                SlotCount const spilled = std::min(shortfall[lc], pg.numFreeSlots(domain));
+                auto slots = pg.allocateMultiple(spilled, domain);
+                std::move(slots.begin(), slots.end(), std::back_inserter(ret[lc]));
+                shortfall[lc] -= spilled;
+            }
+            if (shortfall[lc] > 0)
+            {
+                throw OutOfPagesError("StorageManager::newGpuSlotsPerDomain: not enough free slots");
+            }
+        }
+    }
+    catch (...)
+    {
+        for (LifeCycleId lc{0}; lc < ret.size(); ++lc)
+        {
+            for (auto& s : ret[lc])
+                storage.release(grouping[lc], std::move(s));
+        }
+        throw;
+    }
+    return ret;
 }
 
 std::vector<Slot> StorageManager::newSlotsForPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount numSlots,
@@ -2800,9 +2901,8 @@ void StorageManager::excludeFromEviction(Page& page)
 // prepareFreeSlots
 // ---------------------------------------------------------------------------
 
-void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
-    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
-    std::optional<LocalityDomainId> localityDomainId)
+template <typename Prepare>
+void StorageManager::prepareFreeSlotsPastFailedRemoteLevels(Prepare&& prepare)
 {
     refreshRetention();
     dropPagesOfFailedRemoteLevels();
@@ -2810,35 +2910,7 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
     {
         try
         {
-            std::optional<LocalityDomainId> spillDomainId = localityDomainId;
-            if (localityDomainHint(level) && localityDomainId.has_value())
-            {
-                // Evict the domain's own pages before taking another domain's slots, so pages land remote only once the
-                // domain is full of live pages.
-                LocalityDomainId const domain = resolveLocalityDomain(level, localityDomainId);
-                auto const& storage = *mLevels.at(level).storage;
-                auto const& ctrl = mLevels.at(level).controller;
-                TypedVec<PoolGroupIndex, SlotCount> local(requirements.size(), 0);
-                bool evictLocal = false;
-                bool spill = false;
-                for (PoolGroupIndex pgIdx{0}; pgIdx < requirements.size(); ++pgIdx)
-                {
-                    SlotCount const free = storage.numFreeSlots(pgIdx, domain);
-                    local.at(pgIdx) = std::min(requirements.at(pgIdx), free + ctrl.numEvictablePages(pgIdx, domain));
-                    evictLocal = evictLocal || local.at(pgIdx) > free;
-                    spill = spill || requirements.at(pgIdx) > local.at(pgIdx);
-                }
-                if (evictLocal)
-                {
-                    _prepareFreeSlots(level, local, migrationRecorder, dropRecorder, domain);
-                }
-                if (!spill)
-                {
-                    return;
-                }
-                spillDomainId = std::nullopt;
-            }
-            _prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder, spillDomainId);
+            prepare();
             return;
         }
         catch (RemoteMemError const&)
@@ -2853,6 +2925,62 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
             dropPagesOfFailedRemoteLevels();
         }
     }
+}
+
+void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
+    std::optional<LocalityDomainId> localityDomainId)
+{
+    if (localityDomainHint(level) && localityDomainId.has_value())
+    {
+        TypedVec<LocalityDomainId, TypedVec<PoolGroupIndex, SlotCount>> requirementsPerDomain(
+            LocalityDomainId{mNumLocalityDomains}, TypedVec<PoolGroupIndex, SlotCount>(requirements.size(), 0));
+        requirementsPerDomain.at(resolveLocalityDomain(level, localityDomainId)) = requirements;
+        prepareFreeSlots(level, requirementsPerDomain, migrationRecorder, dropRecorder);
+        return;
+    }
+    prepareFreeSlotsPastFailedRemoteLevels(
+        [&]() { _prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder, localityDomainId); });
+}
+
+void StorageManager::prepareFreeSlots(CacheLevel level,
+    TypedVec<LocalityDomainId, TypedVec<PoolGroupIndex, SlotCount>> const& requirementsPerDomain,
+    MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder)
+{
+    TLLM_CHECK_DEBUG(
+        localityDomainHint(level) && requirementsPerDomain.size() == LocalityDomainId{mNumLocalityDomains});
+    prepareFreeSlotsPastFailedRemoteLevels(
+        [&]()
+        {
+            // Evict each domain's own pages before taking another domain's slots, so pages land remote only once
+            // their domain is full of live pages.
+            auto const& storage = *mLevels.at(level).storage;
+            auto const& ctrl = mLevels.at(level).controller;
+            TypedVec<PoolGroupIndex, SlotCount> total(numPoolGroups(level), 0);
+            bool spill = false;
+            for (LocalityDomainId domain{0}; domain < requirementsPerDomain.size(); ++domain)
+            {
+                auto const& requirements = requirementsPerDomain[domain];
+                TypedVec<PoolGroupIndex, SlotCount> local(requirements.size(), 0);
+                bool evictLocal = false;
+                for (PoolGroupIndex pgIdx{0}; pgIdx < requirements.size(); ++pgIdx)
+                {
+                    SlotCount const free = storage.numFreeSlots(pgIdx, domain);
+                    local.at(pgIdx) = std::min(requirements.at(pgIdx), free + ctrl.numEvictablePages(pgIdx, domain));
+                    evictLocal = evictLocal || local.at(pgIdx) > free;
+                    spill = spill || requirements.at(pgIdx) > local.at(pgIdx);
+                    total.at(pgIdx) += requirements.at(pgIdx);
+                }
+                if (evictLocal)
+                {
+                    _prepareFreeSlots(level, local, migrationRecorder, dropRecorder, domain);
+                }
+            }
+            if (spill)
+            {
+                _prepareFreeSlots(level, total, migrationRecorder, dropRecorder, std::nullopt);
+            }
+        });
 }
 
 std::vector<CacheLevel> StorageManager::takeNewlyFailedRemoteLevels()

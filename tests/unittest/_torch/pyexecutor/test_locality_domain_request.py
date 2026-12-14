@@ -70,8 +70,12 @@ def test_locality_domains_reject_sparse_attention_at_manager_creation():
     creator = KvCacheCreator.__new__(KvCacheCreator)
     creator._llm_args = SimpleNamespace(enable_locality_domains=True)
     creator._sparse_attention_config = SimpleNamespace(algorithm="dsa")
+    creator._mapping = Mock()
+    creator._model_engine = Mock()
+    creator._kv_cache_config = Mock()
+    creator._get_model_kv_cache_manager_cls = lambda config: type("DsaCacheManager", (), {})
     with pytest.raises(ValueError, match="sparse attention"):
-        creator._create_kv_cache_manager(Mock())
+        creator._create_kv_cache_manager()
 
 
 def test_placement_round_robins_over_arrival_order():

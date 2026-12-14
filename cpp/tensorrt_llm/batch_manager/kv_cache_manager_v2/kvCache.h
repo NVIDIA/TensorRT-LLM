@@ -551,6 +551,11 @@ public:
         return mLocalityDomainId;
     }
 
+    // Locality domain a block's pages are allocated on: the cache's own, or under per-split placement
+    // (StorageManager::localityDomainSplitBlocks) the domain of the block's split. A preference only: allocation
+    // falls back to another domain, and a reused page stays where it is.
+    std::optional<LocalityDomainId> blockLocalityDomainId(BlockOrdinal ordinal) const;
+
     // Plan dropping SWA blocks needed only by the next conversation turn.
     //
     // The plan covers committed pages in each SWA life cycle's current attention
@@ -806,6 +811,19 @@ private:
     void _recordMigratedSlots(std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots,
         CacheLevel srcLevel, CacheLevel dstLevel);
     void _recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel);
+    // Per-split placement is on, so the slots of different blocks may want different locality domains.
+    [[nodiscard]] bool _placesBlocksBySplit() const;
+    // For each life cycle, popDomains[lc] names the domain each new slot is wanted on, in the order the caller pops
+    // them off the back of the returned vector. Allocates that many slots per domain and orders them so that each
+    // pop takes a slot on its domain whenever the domain had one.
+    TypedVec<LifeCycleId, std::vector<Slot>> _newGpuSlotsByPopOrder(
+        TypedVec<LifeCycleId, std::vector<LocalityDomainId>> const& popDomains);
+    // Slots per domain that resize() allocates under per-split placement: those its popDomains entries want beyond
+    // the excess scratch slots it reuses on the same domains, cut down to the allocCounts it allocates in all.
+    TypedVec<LifeCycleId, TypedVec<LocalityDomainId, SlotCount>> _resizeSlotsPerDomain(
+        TypedVec<LifeCycleId, std::vector<std::optional<LocalityDomainId>>> const& popDomains,
+        TypedVec<LifeCycleId, std::vector<ScratchSlotLock>> const& excessScratchSlots,
+        TypedVec<LifeCycleId, SlotCount> const& allocCounts) const;
     void _refreshGenerationAllocReady();
     void _recordResizePendingAllocations(BlockOrdinal blockBegin, BlockOrdinal blockEnd,
         TypedVec<LifeCycleId, HalfOpenRange<BlockOrdinal>> const& excludedRanges, bool countAsGeneration);

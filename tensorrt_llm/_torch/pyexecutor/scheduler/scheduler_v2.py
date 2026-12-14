@@ -238,8 +238,6 @@ class _StoreLeaseTouch:
 
 
 def _in_other_locality_domain(victim, locality_domain_id) -> bool:
-    # Pages are allocated per locality domain, so a victim in another
-    # domain frees nothing for this request.
     victim_domain = getattr(victim, "py_locality_domain_id", None)
     return (
         isinstance(locality_domain_id, int)
@@ -3419,10 +3417,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             victim
             for victim in reversed(requests_list[stop + 1 :])
             if victim.py_request_id not in protected_ids
-            and not _in_other_locality_domain(victim, locality_domain_id)
             and self._is_recompute_pause_candidate(victim, inflight_request_ids)
             and (not ctx_only or self._is_ctx_only_victim(victim))
         ]
+        # Allocation spills into another locality domain once the requester's
+        # own holds only live pages, so a victim anywhere frees usable pages;
+        # one in the requester's domain keeps them local.
+        candidates.sort(key=lambda victim: _in_other_locality_domain(victim, locality_domain_id))
         # An active request holds its pages on GPU, so preempting it always
         # frees GPU memory. Take a suspended request only when no active one is
         # left, only under Helix, where every candidate is behind the requester,

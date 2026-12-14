@@ -62,6 +62,10 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
     # Read by ``is_dsa_cache_manager``: the DSA backend and metadata may use
     # this manager's indexer K-cache and primary-pool page mapping.
     provides_dsa_indexer_k_cache = True
+    # With locality domains on, the KV cache places 256-key splits of a request on alternating
+    # domains, the layout the die-aware indexer reads; this also admits locality domains for
+    # this sparse attention.
+    LOCALITY_DOMAIN_SPLIT_TOKENS = 256
 
     @override
     def __init__(

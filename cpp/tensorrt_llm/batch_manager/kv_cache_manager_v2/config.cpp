@@ -355,6 +355,10 @@ void KVCacheManagerConfig::validate() const
     {
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
+    int const splitTokens = std::get<GpuCacheTierConfig>(cacheTiers[0]).localityDomainSplitTokens;
+    TLLM_CHECK_WITH_INFO(splitTokens == 0 || (tokensPerBlock > 0 && splitTokens % tokensPerBlock == 0),
+        "KVCacheManagerConfig: locality_domain_split_tokens (%d) must be a multiple of tokens_per_block (%d)",
+        splitTokens, tokensPerBlock);
 
     // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share
     // one transport, so that their copies are either all stream-ordered or all host-synchronous.

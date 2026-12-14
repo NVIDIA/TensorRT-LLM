@@ -17,10 +17,15 @@ No torch op is registered and nothing is allocated.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+if TYPE_CHECKING:
+    from .rubin_die_logits_schedule import RubinDieLogitsSchedule
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
@@ -70,6 +75,13 @@ class RubinFp8PagedMqaLogits(OpWrapper):
     ``out`` is an fp32 [>= B * n, max_context_len] view with unit column stride; the kernel writes
     its first B * n rows and returns it. Columns past a row's causal end hold unspecified values.
     ``kv_evict_first`` only sets the L2 policy of the K loads.
+
+    ``die_schedule`` (``build_rubin_die_logits_schedule`` over the same context lengths) runs the
+    die-aware build: split s of request b (``die_schedule.split_kv`` keys, 256 by default) is
+    scored on die ``(s + home[b]) % 2`` (the schedule's ``home``), each die walking its splits
+    through ``block_table``, and the launch reads the schedule's per-die ``schedule_meta`` instead
+    of ``schedule_meta``. ``die_slot`` (0 or 1) picks the schedule's ticket counters: consecutive
+    launches take alternate slots. The logits are the same bit for bit.
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -131,6 +143,12 @@ class RubinFp8PagedMqaLogits(OpWrapper):
     their last store): only the launch and the waits move, the logits are bit-identical. The K3.1
     dep16 target turns it on with its logits_pdl lever, the helix8 target with its
     dsa_idx_logits_pdl constant.
+
+    ``die_schedule`` compiles the die-aware build once per key and SM -> die table; without it the
+    key, the kernel and its launch are the plain ones. The dep16 and tep8 targets take it on an
+    eager decode step that passes ``use_die_logits`` (two locality domains, next_n <= 4, at least
+    ``DIE_LOGITS_MIN_KEYS`` keys per launch), each MLA layer on the other ticket slot than the one
+    before it.
     """
 
     def __call__(
@@ -145,6 +163,8 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         kv_evict_first: bool,
         out: torch.Tensor,
         pdl: bool = False,
+        die_schedule: RubinDieLogitsSchedule | None = None,
+        die_slot: int = 0,
     ) -> torch.Tensor:
         runner = RubinPagedMQALogitsRunner
         batch, next_n, num_heads, head_dim = q.shape
@@ -179,23 +199,48 @@ class RubinFp8PagedMqaLogits(OpWrapper):
             f32,
         )
         key = key + (num_next_n_atoms, atom, bool(kv_evict_first))
+        base_key = key
         if pdl:  # its own cache entry; without it the key and the kernel are the runner's own
             key = key + (True,)
+        words = die_schedule.die_sm_words if die_schedule is not None else ()
+        if die_schedule is not None:
+            key = key + ("die_aware", words, die_schedule.split_kv)
         kernel = runner.kernel_cache.get(key)
         if kernel is None:
-            runner._compile(*key)
+            runner._compile(
+                *base_key,
+                pdl=pdl,
+                die_aware=die_schedule is not None,
+                die_sm_words=words,
+                **({"die_split_kv": die_schedule.split_kv} if die_schedule is not None else {}),
+            )
             kernel = runner.kernel_cache[key]
-        kernel(
-            kv_cache.reshape(num_pages, -1),
-            q_3d.view(torch.uint8),
-            w_2d,
-            out,
-            block_table,
-            context_lens,
-            schedule_meta,
-            num_pages,
-            atom_rows,
-        )
+        if die_schedule is None:
+            kernel(
+                kv_cache.reshape(num_pages, -1),
+                q_3d.view(torch.uint8),
+                w_2d,
+                out,
+                block_table,
+                context_lens,
+                schedule_meta,
+                num_pages,
+                atom_rows,
+            )
+        else:
+            kernel(
+                kv_cache.reshape(num_pages, -1),
+                q_3d.view(torch.uint8),
+                w_2d,
+                out,
+                block_table,
+                context_lens,
+                die_schedule.home,
+                die_schedule.schedule_meta,
+                die_schedule.die_state[die_slot],
+                num_pages,
+                atom_rows,
+            )
         return out
 
     def reference(
@@ -210,11 +255,14 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         kv_evict_first: bool,
         out: torch.Tensor,
         pdl: bool = False,
+        die_schedule: RubinDieLogitsSchedule | None = None,
+        die_slot: int = 0,
     ) -> torch.Tensor:
         """fp64 evaluation over each row's causal keys, -inf elsewhere, into a new tensor.
 
-        ``schedule_meta`` only partitions the work, ``kv_evict_first`` only sets a cache policy and
-        ``pdl`` the launch: all ignored. ``out`` is left untouched.
+        ``schedule_meta`` only partitions the work, ``kv_evict_first`` only sets a cache policy,
+        ``pdl`` the launch and ``die_schedule`` / ``die_slot`` which die reads a split: all
+        ignored. ``out`` is left untouched.
         """
         batch, next_n, num_heads, head_dim = q.shape
         page = kv_cache.shape[1]
@@ -250,7 +298,20 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         kv_evict_first: bool,
         out: torch.Tensor,
         pdl: bool = False,
+        die_schedule: RubinDieLogitsSchedule | None = None,
+        die_slot: int = 0,
     ) -> None:
+        if die_schedule is not None:
+            # The walk takes one atom per request and whole pages per 128-key tile; each die's
+            # schedule is read at its SM count, and the kernel reads home[b] for every request.
+            assert q.shape[1] * q.shape[2] <= MAX_N_TILE, "die_schedule scores one atom per request"
+            assert kv_cache.shape[1] in (64, 128), "die_schedule needs whole pages per 128-key tile"
+            assert die_schedule.home.shape[0] >= q.shape[0], "die_schedule holds fewer requests"
+            assert die_schedule.schedule_meta.shape[1] == max(die_schedule.die_sms) + 1
+            assert sum(die_schedule.die_sms) == _get_num_sms(), (
+                "die_schedule built for another device"
+            )
+            assert die_slot in (0, 1), f"die_slot must be 0 or 1, got {die_slot}"
         # The bytes of q are read as E4M3: any other dtype is reinterpreted, not converted.
         assert q.dtype == torch.float8_e4m3fn, f"q must be E4M3, got {q.dtype}"
         # The kernel takes the page bytes as one flat row per page; a page view whose 132-byte

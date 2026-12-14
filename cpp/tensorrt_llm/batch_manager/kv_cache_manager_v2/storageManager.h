@@ -249,6 +249,13 @@ public:
         MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {},
         std::optional<LocalityDomainId> localityDomainId = std::nullopt);
 
+    // numSlots[lc][domain] slots of each life cycle on each locality domain of the hot level. A domain short of
+    // slots evicts its own pages before it takes the other domains' slots. A life cycle's slots come back in no
+    // particular domain order; localityDomainOf() tells them apart.
+    TypedVec<LifeCycleId, std::vector<Slot>> newGpuSlotsPerDomain(
+        TypedVec<LifeCycleId, TypedVec<LocalityDomainId, SlotCount>> const& numSlots,
+        MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {});
+
     // Allocate slots for a single pool group at the given cache level.
     // Returns numSlots Slot objects. Throws OutOfPagesError if allocation fails.
     std::vector<Slot> newSlotsForPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount numSlots,
@@ -286,6 +293,10 @@ public:
     void prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
         MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {},
         std::optional<LocalityDomainId> localityDomainId = std::nullopt);
+    // The same for requirements on each domain of a localized GPU tier.
+    void prepareFreeSlots(CacheLevel level,
+        TypedVec<LocalityDomainId, TypedVec<PoolGroupIndex, SlotCount>> const& requirementsPerDomain,
+        MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {});
 
     //! Remote levels that failed since the last call, each returned once, after their evictable pages are dropped.
     //! The caller unlinks the pages still held there from the radix tree, so that reuse no longer finds them.
@@ -348,6 +359,13 @@ public:
     int numLocalityDomains() const noexcept
     {
         return mNumLocalityDomains;
+    }
+
+    // Blocks per locality-domain split (GpuCacheTierConfig::localityDomainSplitTokens); 0 when a request's pages all
+    // go to its own domain or the GPU tier is not localized.
+    int localityDomainSplitBlocks() const noexcept
+    {
+        return mLocalityDomainSplitBlocks;
     }
 
     PoolGroupIndex numPoolGroups() const
@@ -704,6 +722,9 @@ private:
 
     [[nodiscard]] auto makeEvictionRollbackGuard(TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const& evicted);
 
+    // Runs prepare(), retiring each remote level that fails an eviction WRITE and retrying past it.
+    template <typename Prepare>
+    void prepareFreeSlotsPastFailedRemoteLevels(Prepare&& prepare);
     void _prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
         MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
         std::optional<LocalityDomainId> localityDomainId = std::nullopt);
@@ -937,6 +958,7 @@ private:
     std::unique_ptr<PooledPhysMemAllocator> mGpuPhysMemAllocator;
     RetentionExpiryQueue mRetentionExpiries;
     int mNumLocalityDomains{1};
+    int mLocalityDomainSplitBlocks{0};
     TypedVec<CacheLevel, CacheLevelManager> mLevels;
     std::optional<TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>> mSleepingPoolSlots;
 

@@ -2811,18 +2811,22 @@ class KvCacheCreator:
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
     ) -> KVCacheManager:
-        if getattr(self._llm_args, "enable_locality_domains",
-                   False) and self._sparse_attention_config is not None:
-            raise ValueError(
-                "enable_locality_domains does not support sparse attention (algorithm "
-                f"{getattr(self._sparse_attention_config, 'algorithm', None)!r}); only dense "
-                "and MLA attention are partitioned per locality domain.")
         mapping = self._mapping
         assert self._model_engine.model.model_config.is_generation, "Only construct KV cache for generation models."
         kv_cache_config = (kv_cache_config_override if kv_cache_config_override
                            is not None else self._kv_cache_config)
         kv_cache_manager_cls = self._get_model_kv_cache_manager_cls(
             kv_cache_config)
+        # A sparse-attention cache manager that places its pages per locality-domain split admits
+        # locality domains; the others are not partitioned per domain.
+        if (getattr(self._llm_args, "enable_locality_domains", False)
+                and self._sparse_attention_config is not None and not getattr(
+                    kv_cache_manager_cls, "LOCALITY_DOMAIN_SPLIT_TOKENS", 0)):
+            raise ValueError(
+                "enable_locality_domains does not support sparse attention (algorithm "
+                f"{getattr(self._sparse_attention_config, 'algorithm', None)!r}); only dense "
+                "and MLA attention, and Kimi-K3.1 DSA, are partitioned per locality domain."
+            )
 
         # When using separate draft KV cache in one-model speculative decoding,
         # use layer_mask to include only target layers. The draft layers should
@@ -5399,6 +5403,10 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["is_disagg"] = is_disagg
         manager_extra_kwargs[
             "enable_locality_domains"] = enable_locality_domains
+        split_tokens = getattr(kv_cache_manager_cls,
+                               "LOCALITY_DOMAIN_SPLIT_TOKENS", 0)
+        if enable_locality_domains and split_tokens:
+            manager_extra_kwargs["locality_domain_split_tokens"] = split_tokens
         manager_extra_kwargs["max_cuda_graph_batch_size"] = (
             model_engine.max_cuda_graph_batch_size
             if model_engine is not None else max_cuda_graph_batch_size)
