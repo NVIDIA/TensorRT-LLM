@@ -46,6 +46,7 @@ def _extract_class(source, class_name, methods, namespace, bases=()):
         keywords=[],
         body=body,
         decorator_list=[],
+        type_params=[],
     )
     module = ast.fix_missing_locations(ast.Module(body=[derived], type_ignores=[]))
     exec(compile(module, str(source), "exec"), namespace)
@@ -229,6 +230,8 @@ def test_ray_shutdown_without_per_layer_eplb_tears_down_best_effort():
 
 
 class _BaseWorker:
+    base_outcomes: list[BaseException | None]
+
     def shutdown(self):
         outcome = self.base_outcomes.pop(0)
         if isinstance(outcome, BaseException):

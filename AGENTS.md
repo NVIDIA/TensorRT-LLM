@@ -242,7 +242,7 @@ lists are selected from each configuration's `project-includes`; full-project mo
 runs both passes.
 `[tool.pyrefly-exclusions]` defines additional symbol exclusions for the wrapper.
 Pyrefly is pinned in `requirements-dev.txt`. Missing imports are reported except for
-PyTorch, generated bindings, and configured third-party libraries. In test file-list
+generated bindings and configured third-party libraries. In test file-list
 mode, missing imports of declared dependencies that are not installed are also
 filtered; full-project scans retain them. Release-Check installs pytest so that
 `pytest.skip()` remains recognizable as a terminating call.

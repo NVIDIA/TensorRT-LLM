@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
+from test_common.serve.fakes import FakeLLM
 
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
@@ -68,6 +69,12 @@ def _client(env: ServeTestEnv, enabled: bool = True) -> tuple[OpenAIServer, Test
     return server, env.client(server.app, lifespan=False)
 
 
+def _generator(server: OpenAIServer) -> FakeLLM:
+    generator = server.generator
+    assert isinstance(generator, FakeLLM)
+    return generator
+
+
 def _completion(client: TestClient, **body: Any) -> httpx.Response:
     """POST /v1/completions."""
     return client.post("/v1/completions", json={"model": "fake-model", "max_tokens": 1, **body})
@@ -88,7 +95,7 @@ def test_completion_rejected_when_disabled(serve_env: ServeTestEnv) -> None:
         response = _completion(client, prompt_embeds=_b64(torch.zeros(3, HIDDEN)))
     assert response.status_code == 400
     assert DISABLED_MESSAGE in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -99,7 +106,7 @@ def test_completion_single_payload(serve_env: ServeTestEnv, dtype: torch.dtype) 
     with client:
         response = _completion(client, prompt_embeds=_b64(rows))
     assert response.status_code == 200, response.text
-    (call,) = server.generator.generate_calls
+    (call,) = _generator(server).generate_calls
     # The server hands generate_async a validated snapshot it built off the loop.
     assert call.inputs["prompt_token_ids"] == [0, 0, 0]
     snapshot = call.inputs["prompt_embeds"]
@@ -117,7 +124,7 @@ def test_completion_payloads_then_text_prompts(serve_env: ServeTestEnv) -> None:
     with client:
         response = _completion(client, prompt_embeds=[_b64(first), _b64(second)], prompt="hi")
     assert response.status_code == 200, response.text
-    calls = server.generator.generate_calls
+    calls = _generator(server).generate_calls
     assert len(calls) == 3
     assert torch.equal(calls[0].inputs["prompt_embeds"].embeds, first)
     assert torch.equal(calls[1].inputs["prompt_embeds"].embeds, second)
@@ -141,7 +148,7 @@ def test_completion_bad_tensor(serve_env: ServeTestEnv, tensor: torch.Tensor, ma
         response = _completion(client, prompt_embeds=_b64(tensor))
     assert response.status_code == 400
     assert match in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 def test_zero_width_payload_refused_without_hidden_size() -> None:
@@ -157,7 +164,7 @@ def test_completion_malformed_payload(serve_env: ServeTestEnv) -> None:
         response = _completion(client, prompt_embeds="not base64!")
     assert response.status_code == 400
     assert "not valid base64" in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 def test_completion_request_byte_limit(
@@ -172,7 +179,7 @@ def test_completion_request_byte_limit(
         response = _completion(client, prompt_embeds=[payload, payload, payload])
     assert response.status_code == 400
     assert "limit" in response.json()["message"]
-    assert len(server.generator.generate_calls) == 1
+    assert len(_generator(server).generate_calls) == 1
 
 
 def test_completion_byte_limit_counts_whole_storage(
@@ -195,7 +202,7 @@ def test_completion_byte_limit_counts_whole_storage(
         assert _completion(client, prompt_embeds=payload).status_code == 200
         response = _completion(client, prompt_embeds=[payload, payload])
     assert response.status_code == 400
-    assert len(server.generator.generate_calls) == 1
+    assert len(_generator(server).generate_calls) == 1
 
 
 def test_completion_byte_limit_counts_whole_archive(
@@ -211,7 +218,7 @@ def test_completion_byte_limit_counts_whole_archive(
         server, client = _client(serve_env)
         with client:
             assert _completion(client, prompt_embeds=[payload, payload]).status_code == status
-        assert len(server.generator.generate_calls) == (2 if status == 200 else 0)
+        assert len(_generator(server).generate_calls) == (2 if status == 200 else 0)
 
 
 @pytest.mark.parametrize("value", ["256MiB", "", "0", "-1", str(2**64)])
@@ -235,7 +242,7 @@ def test_completion_empty_prompt_beside_payload(
     with client:
         response = _completion(client, prompt_embeds=_b64(torch.zeros(2, HIDDEN)), prompt=prompt)
     assert response.status_code == 200, response.text
-    assert len(server.generator.generate_calls) == 1
+    assert len(_generator(server).generate_calls) == 1
     assert len(response.json()["choices"]) == 1
 
 
@@ -251,7 +258,7 @@ def test_completion_line_wrapped_payload_near_limit(
     server, client = _client(serve_env)
     with client:
         assert _completion(client, prompt_embeds=wrapped).status_code == 200
-    assert len(server.generator.generate_calls) == 1
+    assert len(_generator(server).generate_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -274,7 +281,7 @@ def test_completion_request_validation(
         response = _completion(client, **body)
     assert response.status_code == 400
     assert match in response.text
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 def test_responses_request_refuses_prompt_embeds() -> None:
@@ -290,7 +297,7 @@ def test_chat_rejected_when_disabled(serve_env: ServeTestEnv) -> None:
         response = _chat(client, [{"role": "user", "content": [_part(torch.zeros(2, HIDDEN))]}])
     assert response.status_code == 400
     assert DISABLED_MESSAGE in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 def test_chat_request_byte_limit(serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -303,7 +310,7 @@ def test_chat_request_byte_limit(serve_env: ServeTestEnv, monkeypatch: pytest.Mo
         response = _chat(client, [{"role": "user", "content": [part, part, part]}])
     assert response.status_code == 400
     assert "limit" in response.json()["message"]
-    assert len(server.generator.generate_calls) == 1
+    assert len(_generator(server).generate_calls) == 1
 
 
 def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
@@ -324,7 +331,7 @@ def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
     with client:
         response = _chat(client, messages)
     assert response.status_code == 200, response.text
-    (call,) = server.generator.generate_calls
+    (call,) = _generator(server).generate_calls
     inputs = call.inputs
     assert set(inputs) == {"prompt_token_ids", "prompt_embeds"}
 
@@ -342,7 +349,7 @@ def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
     expected_positions = [i for i, masked in enumerate(expected_mask) if masked]
     assert inputs["prompt_embeds"].positions.tolist() == expected_positions
     assert torch.equal(inputs["prompt_embeds"].embeds, torch.cat([first, second]))
-    assert server.generator.preprocess_calls == []
+    assert _generator(server).preprocess_calls == []
 
 
 @pytest.mark.parametrize(
@@ -364,7 +371,7 @@ def test_chat_unsupported_combinations(
         response = _chat(client, [{"role": "user", "content": content}], **extra)
     assert response.status_code == 400
     assert match in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -378,7 +385,7 @@ def test_disaggregated_request_rejected(
     Disaggregated workers are launched without the flag, so the request type is checked first.
     """
     server, client = _client(serve_env, enabled=enabled)
-    server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
+    _generator(server).args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
     rows = torch.zeros(2, HIDDEN)
     params = {"disaggregated_params": {"request_type": request_type}}
     with client:
@@ -388,7 +395,7 @@ def test_disaggregated_request_rejected(
             response = _chat(client, [{"role": "user", "content": [_part(rows)]}], **params)
     assert response.status_code == 400
     assert "not supported with disaggregated serving" in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 _IMAGE = {"type": "image_url", "image_url": {"url": "http://127.0.0.1:9/a.png"}}
@@ -419,7 +426,7 @@ def test_chat_part_with_image_rejected(
         gc.collect()
     assert response.status_code == 400
     assert match in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
     assert not [w for w in caught if "never awaited" in str(w.message)]
 
 
@@ -432,7 +439,7 @@ def test_chat_part_without_data(serve_env: ServeTestEnv) -> None:
         )
     assert response.status_code == 400
     assert "needs data (or prompt_embeds.data)" in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 class _OtherInputProcessor:
@@ -445,7 +452,7 @@ class _OtherInputProcessor:
 def test_chat_part_refused_for_non_default_input_processor(serve_env: ServeTestEnv) -> None:
     """Parts are refused before decoding on models that do not prompt through the text tokenizer."""
     server, client = _client(serve_env)
-    server.generator.input_processor = _OtherInputProcessor(server.tokenizer)
+    _generator(server).input_processor = _OtherInputProcessor(server.tokenizer)
     with client:
         # Not a valid payload: decoding it would fail with a different message.
         part = {"type": "prompt_embeds", "data": "not base64!"}
@@ -454,7 +461,7 @@ def test_chat_part_refused_for_non_default_input_processor(serve_env: ServeTestE
     message = response.json()["message"]
     assert "_OtherInputProcessor" in message
     assert "/v1/completions" in message
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 def test_chat_flat_part(serve_env: ServeTestEnv) -> None:
@@ -467,7 +474,7 @@ def test_chat_flat_part(serve_env: ServeTestEnv) -> None:
         )
         both = _chat(client, [{"role": "user", "content": [{**_part(rows), "data": None}]}])
     assert response.status_code == 200, response.text
-    (call,) = server.generator.generate_calls
+    (call,) = _generator(server).generate_calls
     assert torch.equal(call.inputs["prompt_embeds"].embeds, rows)
     assert both.status_code == 400
     assert "not both" in both.json()["message"]
@@ -519,7 +526,7 @@ def test_harmony_refuses_parts(serve_env: ServeTestEnv) -> None:
                 ChatCompletionRequest(model="fake-model", messages=messages),
                 RenderResources.from_server(server),
             )
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "escaped", "utf-16"])
@@ -554,7 +561,7 @@ def test_harmony_refuses_parts_in_tool_messages(serve_env: ServeTestEnv, encodin
         )
     assert response.status_code == 400
     assert "prompt_embeds" in response.json()["message"]
-    assert server.generator.generate_calls == []
+    assert _generator(server).generate_calls == []
 
 
 def test_chat_part_in_tool_message(serve_env: ServeTestEnv) -> None:
@@ -570,7 +577,7 @@ def test_chat_part_in_tool_message(serve_env: ServeTestEnv) -> None:
     with client:
         response = _chat(client, messages)
     assert response.status_code == 200, response.text
-    (call,) = server.generator.generate_calls
+    (call,) = _generator(server).generate_calls
     assert torch.equal(call.inputs["prompt_embeds"].embeds, rows)
     assert len(call.inputs["prompt_embeds"].positions) == 2
 

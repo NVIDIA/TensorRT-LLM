@@ -13,6 +13,8 @@ from tensorrt_llm._torch.speculative.dspark_verify import (
     _exact_cell_geometry,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _config() -> DSparkScheduleConfig:
     return DSparkScheduleConfig(block_size=5, min_verify_len=1)
@@ -280,10 +282,13 @@ def test_device_confidence_staging_reuses_two_completed_buffers(
     planner.stage_confidence(torch.full((2, 5), 1.0))
     first_buffer = planner._host_buffer
     first_event = planner._copy_event
+    assert isinstance(first_event, _CopyEvent)
     first_event.ready = True
     planner.stage_confidence(torch.full((2, 5), 2.0))
     second_buffer = planner._host_buffer
-    planner._copy_event.ready = True
+    second_event = planner._copy_event
+    assert isinstance(second_event, _CopyEvent)
+    second_event.ready = True
     planner.stage_confidence(torch.full((2, 5), 3.0))
 
     assert planner._host_buffer is first_buffer

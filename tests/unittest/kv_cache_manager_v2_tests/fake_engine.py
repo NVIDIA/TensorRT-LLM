@@ -68,7 +68,7 @@ finally:
         sys.path.remove(_TEST_DIR)
 
 if TYPE_CHECKING:
-    from kv_cache_manager_v2_tests.kernels import (
+    from kv_cache_manager_v2_tests._kvcm2_test_kernels import (
         Value,
         ValueBatch,
         delay_value_batches,
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     )
 else:
     with temporary_sys_path(_TEST_DIR):
-        from kernels import Value, ValueBatch, delay_value_batches, encode_token
+        from _kvcm2_test_kernels import Value, ValueBatch, delay_value_batches, encode_token
 
 
 class Step(NamedTuple):

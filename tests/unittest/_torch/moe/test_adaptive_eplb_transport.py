@@ -55,7 +55,7 @@ class _Comm:
         return answer(value) if answer else [value] * EP_SIZE
 
 
-def _memory(comm: _Comm) -> type:
+def _memory(comm: _Comm):
     """An MNNVL memory class over ``comm`` whose blocks are rows of one CPU tensor."""
 
     class Memory:
@@ -86,9 +86,9 @@ def _copy_batch(dst, src, sizes, stream) -> None:
         ctypes.memmove(to, frm, count)
 
 
-def _transport(comm=None) -> PeerSlotTransport:
+def _transport(comm=None) -> tuple[PeerSlotTransport, list[torch.Tensor]]:
     memory = _memory(comm or _Comm())
-    return PeerSlotTransport(None, memory=memory, copy_batch=_copy_batch)
+    return PeerSlotTransport(None, memory=memory, copy_batch=_copy_batch), memory.blocks
 
 
 def _layout(planes=PLANES) -> LayerBlockLayout:
@@ -117,12 +117,11 @@ def test_layout_aligns_every_plane_and_keeps_them_apart():
 
 
 def test_a_copy_moves_every_plane_row_and_nothing_else():
-    transport = _transport()
+    transport, blocks = _transport()
     for layer in range(2):  # the blocks add_layer returns are not kept: the transport keeps them
         transport.add_layer(layer, _layout())
     gc.collect()
     assert transport._memory.mapped == 2
-    blocks = transport._memory.blocks
     for index, block in enumerate(blocks):
         block.copy_((torch.arange(block.numel()).view_as(block) * (index + 3)) % 251)
     before = [block.clone() for block in blocks]
@@ -145,10 +144,10 @@ def test_a_copy_moves_every_plane_row_and_nothing_else():
 def test_a_rank_with_another_block_layout_is_named():
     short = _layout(PLANES[:2] + PLANES[3:]).signature()
     peer = (short, None)
-    transport = _transport(_Comm(answers={1: lambda value: [value, value, peer, value]}))
+    transport, blocks = _transport(_Comm(answers={1: lambda value: [value, value, peer, value]}))
     with pytest.raises(ValueError, match=r"ranks \[2\] lay out the block differently"):
         transport.add_layer(0, _layout())
-    assert not transport._memory.blocks
+    assert not blocks
 
 
 def test_ep_mnnvl_memory_groups_ranks_by_ep_rank_with_its_own_state():
@@ -233,9 +232,8 @@ def test_parameters_take_their_block_rows_and_keep_their_identity():
         for layer, module in backends.items()
         for name, param in module.named_parameters()
     }
-    transport = _transport()
+    transport, blocks = _transport()
     assert migrate_backend_weights(backends, transport, CPU) == 2 * SLOTS * (16 + 5 + 4)
-    blocks = transport._memory.blocks
     assert len(blocks) == 2
     for layer, module in backends.items():
         offsets = {}
@@ -282,10 +280,10 @@ def test_a_failure_on_any_rank_stops_every_rank_and_moves_nothing(answers, share
     if ran is not None:
         backends[ran].views["view"] = object()
     before = _pointers(backends)
-    transport = _transport(_Comm(answers=answers))
+    transport, blocks = _transport(_Comm(answers=answers))
     with pytest.raises(RuntimeError, match=error):
         migrate_backend_weights(backends, transport, CPU)
-    assert not transport._memory.blocks and _pointers(backends) == before
+    assert not blocks and _pointers(backends) == before
 
 
 def test_find_backends_takes_the_capable_backend_of_every_layer(monkeypatch):

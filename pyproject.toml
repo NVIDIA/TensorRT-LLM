@@ -881,6 +881,7 @@ project-excludes = [
     "tensorrt_llm/_torch/attention/kernels/**",
     "tensorrt_llm/_torch/attention/backends/prims_ts/**",
     "tensorrt_llm/_torch/modeling_v2/**",
+    "tests/integration/defs/thirdparty/**",
     "tests/unittest/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
@@ -891,16 +892,10 @@ check-unannotated-defs = true
 infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
-    "torch.*",
     "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",
-    "triton.language",
-    "triton.language.*",
-    "opentelemetry",
-    "opentelemetry.*",
-    "line_profiler",
     "fmha_sm100",
     "cutlass",
     "cutlass.*",
@@ -935,8 +930,6 @@ ignore-missing-imports = [
     "torchaudio.*",
     "av",
     "av.*",
-    "cv2",
-    "cv2.*",
     "smg_grpc_proto",
     "smg_grpc_proto.*",
     "transformers_modules",
@@ -963,14 +956,11 @@ missing-argument = "error"
 unexpected-keyword = "error"
 unexpected-positional-argument = "error"
 
-[[tool.pyrefly.sub-config]]
-matches = "tests/**"
-[tool.pyrefly.sub-config.errors]
-missing-attribute = "ignore"
-
 # Test settings are read by scripts/run_pyrefly.sh, not by Pyrefly directly.
 [tool.pyrefly-tests]
 project-includes = ["tests"]
+# Match the minimum Python version declared in setup.py.
+python-version = "3.12"
 # Paths are relative to the repository root and apply only to the test pass.
 # The wrapper appends literal __extra_import_path__ directories found under tests/.
 # Ancestor directories use fallback resolution instead of becoming global roots.

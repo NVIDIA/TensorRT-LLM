@@ -14,7 +14,7 @@
 # limitations under the License.
 """Contract tests for the per-model serving-extension registry."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -309,7 +309,8 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.gpt_oss import GptOssServingExtension
 
-        assert hook == extension.structured_output_format
+        assert isinstance(hook, MethodType)
+        assert isinstance(hook.__self__, GptOssServingExtension)
         # gpt-oss is also registered by model_type, which owns its Harmony
         # prompt rendering and output mode.
         assert isinstance(extension, GptOssServingExtension)
