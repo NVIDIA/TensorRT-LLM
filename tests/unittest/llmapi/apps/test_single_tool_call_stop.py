@@ -34,7 +34,7 @@ from utils.llm_data import llm_models_root
 
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve import openai_server as openai_server_module
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,

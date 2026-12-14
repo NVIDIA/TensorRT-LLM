@@ -32,7 +32,7 @@ from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
 from tensorrt_llm.serve._base import sse as sse_module
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
@@ -318,7 +318,7 @@ def test_message_is_named_after_the_executor_client_id(stream):
 
 
 def test_batched_message_is_named_after_the_executor_client_id():
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 
     server = object.__new__(OpenAIServer)
     server.model = MODEL
@@ -530,7 +530,7 @@ async def _collect(stream):
 
 def test_streamed_message_takes_the_id_the_real_chat_route_notes(monkeypatch):
     """Through the real openai_chat: the chat stream's own id does not name the message."""
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 
     chunks = _streaming_chat_response(chat_id="chatcmpl-5").body_iterator
     generation = _StreamedGeneration(
@@ -705,7 +705,7 @@ async def _messages(server, stream):
 @pytest.fixture
 def short_admission_wait(monkeypatch):
     """Shorten how long a streamed request waits for a rejection before it starts."""
-    monkeypatch.setattr("tensorrt_llm.serve.anthropic_adapter.STREAM_ADMISSION_WAIT_S", 0.01)
+    monkeypatch.setattr("tensorrt_llm.serve.api.anthropic.adapter.STREAM_ADMISSION_WAIT_S", 0.01)
 
 
 def _rejecting_engine(where, stream):
@@ -1045,7 +1045,7 @@ def test_standard_and_disagg_register_messages_route(prometheus_multiproc_dir):
 
 def _batch_client(runner=None):
     """A TestClient over just the batch routes, with a stubbed item runner."""
-    from tensorrt_llm.serve.anthropic_batches import AnthropicBatchStore
+    from tensorrt_llm.serve.api.anthropic.batches import AnthropicBatchStore
 
     async def ok(request):
         return "succeeded", {"type": "message", "role": "assistant", "content": []}
@@ -1154,8 +1154,8 @@ def test_results_of_an_unfinished_batch_are_400_not_404():
     still be in flight by the time the second request arrives, and the batch
     would have already ended.
     """
-    from tensorrt_llm.serve.anthropic_batches import AnthropicBatchStore
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicBatchRequestItem
+    from tensorrt_llm.serve.api.anthropic.batches import AnthropicBatchStore
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicBatchRequestItem
 
     async def scenario():
         blocked = asyncio.Event()
@@ -1197,8 +1197,8 @@ def test_interrupted_batch_still_reports_counts_that_sum():
     end the batch with fewer results than requests - and request_counts is the
     number clients use to decide whether every request was accounted for.
     """
-    from tensorrt_llm.serve.anthropic_batches import AnthropicBatchStore
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicBatchRequestItem
+    from tensorrt_llm.serve.api.anthropic.batches import AnthropicBatchStore
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicBatchRequestItem
 
     async def scenario():
         blocked = asyncio.Event()
@@ -1374,7 +1374,7 @@ def _anthropic_validation_handler(app):
     """
     from fastapi.exceptions import RequestValidationError
 
-    from tensorrt_llm.serve.anthropic_adapter import anthropic_error_response
+    from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
 
     @app.exception_handler(RequestValidationError)
     async def _handler(request, exc):  # noqa: ANN001
@@ -1507,7 +1507,7 @@ def _disagg_service(servers, post_json=None):
 
 def test_count_tokens_forwards_to_a_context_worker():
     """The disagg server has no tokenizer, so the count must come from a worker."""
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -1528,7 +1528,7 @@ def test_count_tokens_forwards_to_a_context_worker():
 
 def test_count_tokens_spreads_over_context_workers():
     """Round-robin: one worker must not absorb every count."""
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -1553,7 +1553,7 @@ def test_count_tokens_without_context_workers_is_an_error_not_a_zero():
     Returning 0 would read as an empty prompt and silently skew a client's
     context budgeting.
     """
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicCountTokensRequest
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicCountTokensRequest
 
     service = _disagg_service([])
     request = AnthropicCountTokensRequest(model=MODEL, messages=[{"role": "user", "content": "hi"}])
@@ -1609,7 +1609,7 @@ def test_post_json_sends_msgpack_the_worker_can_decode():
     """
     import msgspec
 
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -1641,7 +1641,7 @@ def test_post_json_raises_on_an_error_status():
     """
     import aiohttp
 
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -1719,7 +1719,7 @@ def test_create_batch_at_capacity_is_429_not_400():
     each request runs in its own event loop and a batch's task does not
     survive between them.
     """
-    from tensorrt_llm.serve.anthropic_batches import BatchStoreFullError
+    from tensorrt_llm.serve.api.anthropic.batches import BatchStoreFullError
 
     app = FastAPI()
     server = object.__new__(OpenAIServer)

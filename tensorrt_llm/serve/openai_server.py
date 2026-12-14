@@ -87,20 +87,18 @@ from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve._visual_gen_errors import \
     render_visual_gen_validation_error
-from tensorrt_llm.serve.anthropic_adapter import (
+from tensorrt_llm.serve.api.anthropic.adapter import (
     AnthropicRequestError, AnthropicResponseError,
     anthropic_chat_error_response, anthropic_error_response,
     convert_anthropic_count_tokens_request, convert_anthropic_request,
     convert_chat_response, reframe_openai_stream, wait_for_stream_start)
-from tensorrt_llm.serve.anthropic_batches import (AnthropicBatchStore,
-                                                  BatchStoreFullError,
-                                                  results_to_jsonl)
-from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
-                                                   AnthropicBatchList,
-                                                   AnthropicCountTokensRequest,
-                                                   AnthropicCountTokensResponse,
-                                                   AnthropicCreateBatchRequest,
-                                                   AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.anthropic.batches import (AnthropicBatchStore,
+                                                      BatchStoreFullError,
+                                                      results_to_jsonl)
+from tensorrt_llm.serve.api.anthropic.protocol import (
+    AnthropicBatchDeleteResponse, AnthropicBatchList,
+    AnthropicCountTokensRequest, AnthropicCountTokensResponse,
+    AnthropicCreateBatchRequest, AnthropicMessagesRequest)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,

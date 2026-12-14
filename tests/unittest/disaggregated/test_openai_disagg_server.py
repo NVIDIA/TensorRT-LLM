@@ -25,8 +25,9 @@ from starlette.datastructures import Headers
 from starlette.types import Message
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole, extract_disagg_cfg
-from tensorrt_llm.serve import anthropic_adapter, openai_disagg_server
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve import openai_disagg_server
+from tensorrt_llm.serve.api.anthropic import adapter as anthropic_adapter
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,

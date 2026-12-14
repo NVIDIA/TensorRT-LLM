@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_counts
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicContentBlockDeltaEvent,
     AnthropicContentBlockStartEvent,
     AnthropicContentBlockStopEvent,
