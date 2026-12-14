@@ -87,6 +87,7 @@ l0_cpu:
   # GPU tests are left to l0_b300's modeling_v2 entry.
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/pyexecutor
+  - unittest/_torch/executor/kv_cache/test_unified_draft_cache.py
   - unittest/_torch/executor/test_handle_responses_fast_path.py
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
@@ -133,6 +134,7 @@ l0_cpu:
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
   - unittest/_torch/speculative/test_dflash_fast_store.py
+  - unittest/_torch/speculative/test_dflash_managed_history_overlap.py
   - unittest/_torch/speculative/test_dflash_window_capture.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
   - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
