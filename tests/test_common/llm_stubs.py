@@ -17,8 +17,8 @@
 from collections.abc import Callable, Mapping
 
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.scheduling_params import SchedulingParams

@@ -11,12 +11,6 @@ TensorRT LLM supports two grammar backends:
 
 If you are using `trtllm-serve`, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` in the YAML configuration file, and pass it to `--config`. For example,
 
-```{note}
-**Limitation when `guided_decoding_backend` is unset:** With a local engine, the `trtllm-serve` HTTP server (for best-effort `response_format`, `text.format`, `output_config.format`, and strict-tool requests where the tool parser builds a structural tag; mandatory named tool choices requiring a grammar are still rejected, and parsers that do not build a structural tag keep their own warning) and SMG gRPC return unconstrained output with no error, logging a one-time warning when an active guide reaches `BaseLLM`. OpenEngine gRPC rejects the request. Set `guided_decoding_backend` to enforce structured output.
-
-When `trtllm-serve` connects through `TLLM_ENGINE_ENDPOINT`, the same `LLM`/`OpenAIServer` path instead checks the remote engine's advertised guide capabilities and returns HTTP 400 for guide kinds the engine does not advertise. The serving compatibility keyword does not bypass the proxy's capability validation.
-```
-
 ```{eval-rst}
 .. include:: ../_includes/note_sections.rst
    :start-after: .. start-note-config-flag-alias
@@ -29,6 +23,12 @@ guided_decoding_backend: xgrammar
 EOF
 
 trtllm-serve nvidia/Llama-3.1-8B-Instruct-FP8 --config config.yaml
+```
+
+```{note}
+**Limitation when `guided_decoding_backend` is unset:** With a local engine, the `trtllm-serve` HTTP server (for best-effort `response_format`, `text.format`, `output_config.format`, and strict-tool requests where the tool parser builds a structural tag; mandatory named tool choices requiring a grammar are still rejected, and parsers that do not build a structural tag keep their own warning) and SMG gRPC return unconstrained output with no error, logging a warning once per server process. OpenEngine gRPC rejects the request. Set `guided_decoding_backend` to enforce structured output.
+
+With `TLLM_ENGINE_ENDPOINT`, HTTP response formats and strict-tool structural tags that reach the remote proxy are checked against the guide kinds the remote engine advertises; unadvertised kinds return HTTP 400. Named and required `tool_choice` grammars and OpenEngine gRPC still consult the frontend's `guided_decoding_backend`; those earlier gates can reject or leave a request unenforced even when the remote engine advertises the guide.
 ```
 
 You should see a log like the following, which indicates the grammar backend is successfully enabled.

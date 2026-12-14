@@ -1487,11 +1487,10 @@ def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None
                 proxy.shutdown()
 
 
-@pytest.mark.parametrize("request_mode", ["batch", "async", "preprocessed"])
 def test_llm_construction_via_env_endpoint_on_cpu(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request_mode: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """LLM() with TLLM_ENGINE_ENDPOINT connects via GenerationExecutorGrpcProxy on CPU."""
+    """Construct one CPU remote LLM and validate all three guided-admission entry modes."""
     # Verify _WrappedChatTokenizer + _make_minimal_model_dir are reused across tests
     model_dir = _make_minimal_model_dir(tmp_path / "custom_arch_model")
     # Give an unregistered architectures entry + NVFP4 quant config so constructing
@@ -1546,7 +1545,7 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             assert output.outputs[0].finish_reason == "stop"
             assert llm.args.guided_decoding_backend is None
 
-            def generate_guided(params: SamplingParams) -> list[RequestOutput]:
+            def generate_guided(params: SamplingParams, request_mode: str) -> list[RequestOutput]:
                 if request_mode == "batch":
                     return llm.generate(
                         ["hi", "hi"], sampling_params=[params, params], use_tqdm=False
@@ -1559,38 +1558,45 @@ def test_llm_construction_via_env_endpoint_on_cpu(
                 return [llm.generate_async(inputs, sampling_params=params).result(timeout=10.0)]
 
             schema = {"type": "object", "properties": {"value": {"type": "string"}}}
-            guided_params = SamplingParams(
-                max_tokens=4,
-                temperature=0.0,
-                end_id=2,
-                pad_id=0,
-                guided_decoding=GuidedDecodingParams(json=schema),
-            )
-            for guided_output in generate_guided(guided_params):
-                assert guided_output.outputs[0].text == "Hello world"
-                assert guided_output.outputs[0].finish_reason == "stop"
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            expected_count = 2 if request_mode == "batch" else 1
-            assert state["guided_schemas"][0] is None
-            assert [json.loads(value) for value in state["guided_schemas"][1:]] == [
-                schema
-            ] * expected_count
+            assert json.loads(state_file.read_text(encoding="utf-8"))["guided_schemas"] == [None]
+            for request_mode in ("batch", "async", "preprocessed"):
+                previous_state = json.loads(state_file.read_text(encoding="utf-8"))
+                guided_params = SamplingParams(
+                    max_tokens=4,
+                    temperature=0.0,
+                    end_id=2,
+                    pad_id=0,
+                    guided_decoding=GuidedDecodingParams(json=schema),
+                )
+                for guided_output in generate_guided(guided_params, request_mode):
+                    assert guided_output.outputs[0].text == "Hello world"
+                    assert guided_output.outputs[0].finish_reason == "stop"
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                expected_count = 2 if request_mode == "batch" else 1
+                previous_count = len(previous_state["guided_schemas"])
+                assert state["guided_schemas"][:previous_count] == previous_state["guided_schemas"]
+                assert [
+                    json.loads(value) for value in state["guided_schemas"][previous_count:]
+                ] == [schema] * expected_count
+                assert len(state["submitted_handles"]) == (
+                    len(previous_state["submitted_handles"]) + expected_count
+                )
 
-            unsupported_params = SamplingParams(
-                max_tokens=4,
-                temperature=0.0,
-                end_id=2,
-                pad_id=0,
-                guided_decoding=GuidedDecodingParams(json_object=True),
-            )
-            with pytest.raises(
-                ValueError, match=r"guided_decoding guided\.json_object is not supported"
-            ):
-                generate_guided(unsupported_params)
-            assert (
-                json.loads(state_file.read_text(encoding="utf-8"))["submitted_handles"]
-                == state["submitted_handles"]
-            )
+                unsupported_params = SamplingParams(
+                    max_tokens=4,
+                    temperature=0.0,
+                    end_id=2,
+                    pad_id=0,
+                    guided_decoding=GuidedDecodingParams(json_object=True),
+                )
+                with pytest.raises(
+                    ValueError, match=r"guided_decoding guided\.json_object is not supported"
+                ):
+                    generate_guided(unsupported_params, request_mode)
+                assert (
+                    json.loads(state_file.read_text(encoding="utf-8"))["submitted_handles"]
+                    == state["submitted_handles"]
+                )
         finally:
             llm.shutdown()
 
