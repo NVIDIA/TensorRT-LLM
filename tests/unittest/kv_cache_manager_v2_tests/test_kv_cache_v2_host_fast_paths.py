@@ -541,13 +541,29 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     assert mgr.try_allocate_generation(_make_req(11, 100, 105, draft_len=1))
     assert kv.is_active and 11 in mgr._logical_cap
 
-    # Subclasses, CROSS, Batch-seated caches, and all ineligible config flags must be rejected.
+    # Subclasses require explicit opt-in (_supports_defer_decode_resize = True), which
+    # is inherited by their own subclasses.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    assert CSA2CacheManager._supports_defer_decode_resize is True
+
     class _SubManager(KVCacheManagerV2):
+        pass
+
+    class _OptedInSubManager(KVCacheManagerV2):
+        _supports_defer_decode_resize = True
+
+    class _InheritedSubManager(_OptedInSubManager):
         pass
 
     sub = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
     sub.__class__ = _SubManager
     assert not sub._can_defer_decode_resize()
+
+    for cls in (_OptedInSubManager, _InheritedSubManager):
+        opted_in = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
+        opted_in.__class__ = cls
+        assert opted_in._can_defer_decode_resize(), f"expected acceptance for {cls.__name__}"
 
     for attr, val in (
         ("kv_cache_type", CacheType.CROSS),
@@ -563,6 +579,7 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
         ("kv_connector_manager", types.SimpleNamespace()),
         ("_sparse_kv_offload", types.SimpleNamespace()),
         ("_enable_kv_pool_rebalance", True),
+        ("enable_swa_scratch_reuse", True),
     ):
         ineligible = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
         setattr(ineligible, attr, val)
@@ -1142,3 +1159,117 @@ def test_gpu_cpp_fast_paths_commit_evict_restore_bitwise() -> None:
         for c in list(opened):
             c.close()
         mgr.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_csa2_defer_decode_resize_and_scratch_guard() -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
+        CSA2CacheManager,
+        CSA2CacheRole,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+
+    layout = CSA2Layout((0, 2), (1,), (1,), window_size=256)
+    roles = (
+        (0, CSA2CacheRole.SWA),
+        (1, CSA2CacheRole.SWA),
+        (1, CSA2CacheRole.GLOBAL),
+        (1, CSA2CacheRole.COMPRESSOR_KV),
+    )
+
+    def make_csa2(defer_decode_resize: bool, enable_swa_scratch_reuse: bool) -> CSA2CacheManager:
+        return CSA2CacheManager(
+            KvCacheConfig(
+                max_gpu_total_bytes=64 << 20,
+                host_cache_size=0,
+                enable_block_reuse=False,
+                enable_swa_scratch_reuse=enable_swa_scratch_reuse,
+                defer_decode_resize=defer_decode_resize,
+                dtype="bfloat16",
+            ),
+            CacheType.SELFKONLY,
+            num_layers=2,
+            tokens_per_block=128,
+            max_seq_len=512,
+            max_batch_size=2,
+            max_num_tokens=256,
+            mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            dtype=DataType.BF16,
+            vocab_size=1024,
+            layout=layout,
+            encoder_replay=False,
+        )
+
+    # enable_swa_scratch_reuse=True must disable deferred decode resize on CSA2CacheManager.
+    mgr_scratch = make_csa2(defer_decode_resize=True, enable_swa_scratch_reuse=True)
+    try:
+        assert not mgr_scratch._can_defer_decode_resize()
+        kv_s = mgr_scratch.impl.create_kv_cache(id=1)
+        mgr_scratch.kv_cache_map[1] = kv_s
+        mgr_scratch.index_mapper.add_new_sequence(1)
+        kv_s.stop_committing()
+        assert kv_s.resume(mgr_scratch._stream.cuda_stream)
+        assert kv_s.resize(120, 0) and kv_s.resize(120, 120)
+        req_s = _make_req(1, 120, 120)
+        assert mgr_scratch.try_allocate_generation(req_s)
+        assert 1 not in mgr_scratch._logical_cap and kv_s.capacity == 121
+    finally:
+        if 1 in mgr_scratch.kv_cache_map:
+            mgr_scratch.free_resources(_make_req(1, 120, 121))
+        mgr_scratch.shutdown()
+
+    def run_trace(lazy: bool) -> tuple[list[dict[tuple[int, CSA2CacheRole], list[bool]]], int]:
+        mgr = make_csa2(defer_decode_resize=lazy, enable_swa_scratch_reuse=False)
+        try:
+            assert mgr._can_defer_decode_resize() is lazy
+            kv = mgr.impl.create_kv_cache(id=1)
+            mgr.kv_cache_map[1] = kv
+            mgr.index_mapper.add_new_sequence(1)
+            kv.stop_committing()
+            assert kv.resume(mgr._stream.cuda_stream)
+            assert kv.resize(120, 0) and kv.resize(120, 120)
+
+            saw_deferred = False
+            checked_boundaries: set[int] = set()
+            step_masks: list[dict[tuple[int, CSA2CacheRole], list[bool]]] = []
+            cur_tokens = 120
+            # Cross COMPRESSOR_KV (w=2: stale at 129, 257, 385) and SWA (w=256: stale at 383).
+            while cur_tokens < 400:
+                req = _make_req(1, 120, cur_tokens)
+                assert mgr.try_allocate_generation(req)
+                cur_tokens += 1
+                req.max_beam_num_tokens = cur_tokens
+                mgr.update_resources(types.SimpleNamespace(generation_requests=[req]))
+                if kv.history_length < (mgr.get_history_length(req) or 0):
+                    saw_deferred = True
+                masks = {
+                    (layer, role): [idx >= 0 for idx in mgr.get_cache_indices(1, layer, role)]
+                    for layer, role in roles
+                }
+                hist = mgr.get_history_length(req)
+                if hist == 129:
+                    checked_boundaries.add(129)
+                    assert masks[1, CSA2CacheRole.COMPRESSOR_KV] == [False, True]
+                    assert masks[0, CSA2CacheRole.SWA] == [True, True]
+                    assert masks[1, CSA2CacheRole.GLOBAL] == [True, True]
+                elif hist == 383:
+                    checked_boundaries.add(383)
+                    assert masks[0, CSA2CacheRole.SWA] == [False, True, True]
+                    assert masks[1, CSA2CacheRole.SWA] == [False, True, True]
+                    assert masks[1, CSA2CacheRole.GLOBAL] == [True, True, True]
+                    assert masks[1, CSA2CacheRole.COMPRESSOR_KV] == [False, False, True]
+                step_masks.append(masks)
+            assert saw_deferred is lazy and checked_boundaries == {129, 383}
+            done = _make_req(1, 120, cur_tokens, state=LlmRequestState.GENERATION_COMPLETE)
+            mgr.update_resources(types.SimpleNamespace(generation_requests=[done]))
+            final_hist = kv.history_length
+            return step_masks, final_hist
+        finally:
+            if 1 in mgr.kv_cache_map:
+                mgr.free_resources(_make_req(1, 120, 400))
+            mgr.shutdown()
+
+    ref_masks, ref_hist = run_trace(lazy=False)
+    lazy_masks, lazy_hist = run_trace(lazy=True)
+    assert lazy_hist == ref_hist == 399
+    assert lazy_masks == ref_masks
