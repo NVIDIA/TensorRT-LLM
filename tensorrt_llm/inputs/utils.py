@@ -1450,6 +1450,44 @@ def _infer_mm_modality(placeholder: str) -> str:
     return "image"
 
 
+def _split_text_and_mm_placeholders(
+    text: str,
+    mm_placeholder_count: dict[str, int],
+) -> list[tuple[str, str]]:
+    """Split inline placeholders out of ``text`` and append remaining media modalities."""
+    segments: list[tuple[str, str]] = []
+    remaining = {
+        ph: count
+        for ph, count in mm_placeholder_count.items() if count > 0
+    }
+    placeholders = sorted(remaining, key=len, reverse=True)
+    pos = 0
+    while text and any(remaining.values()):
+        best_idx = -1
+        best_ph = None
+        for ph in placeholders:
+            if not remaining[ph]:
+                continue
+            idx = text.find(ph, pos)
+            if idx != -1 and (best_idx == -1 or idx < best_idx):
+                best_idx = idx
+                best_ph = ph
+        if best_ph is None:
+            break
+        if best_idx > pos:
+            segments.append(("text", text[pos:best_idx]))
+        segments.append(("media", _infer_mm_modality(best_ph)))
+        remaining[best_ph] -= 1
+        pos = best_idx + len(best_ph)
+    if text[pos:]:
+        segments.append(("text", text[pos:]))
+    for ph, count in remaining.items():
+        modality = _infer_mm_modality(ph)
+        for _ in range(count):
+            segments.append(("media", modality))
+    return segments
+
+
 def _build_openai_content(
         conv: ConversationMessage,
         mm_placeholder_count: dict[str, int]) -> list[dict[str, Any]]:
@@ -1471,44 +1509,13 @@ def _build_openai_content(
                 content_list.append({"type": media_type})
         return content_list
 
-    def _modality(placeholder: str) -> str:
-        lower = placeholder.lower()
-        if "video" in lower:
-            return "video"
-        if "audio" in lower or "so_embedding" in lower:
-            return "audio"
-        return "image"
-
     text = conv.get("content", "")
-    remaining = {
-        ph: count
-        for ph, count in mm_placeholder_count.items() if count > 0
-    }
-    placeholders = sorted(remaining, key=len, reverse=True)
-    pos = 0
-    while text and any(remaining.values()):
-        best_idx = -1
-        best_ph = None
-        for ph in placeholders:
-            if not remaining[ph]:
-                continue
-            idx = text.find(ph, pos)
-            if idx != -1 and (best_idx == -1 or idx < best_idx):
-                best_idx = idx
-                best_ph = ph
-        if best_ph is None:
-            break
-        if best_idx > pos:
-            content_list.append({"type": "text", "text": text[pos:best_idx]})
-        content_list.append({"type": _modality(best_ph)})
-        remaining[best_ph] -= 1
-        pos = best_idx + len(best_ph)
-    if text[pos:]:
-        content_list.append({"type": "text", "text": text[pos:]})
-    for ph, count in remaining.items():
-        modality = _modality(ph)
-        for _ in range(count):
-            content_list.append({"type": modality})
+    for kind, value in _split_text_and_mm_placeholders(text,
+                                                       mm_placeholder_count):
+        if kind == "text":
+            content_list.append({"type": "text", "text": value})
+        else:
+            content_list.append({"type": value})
 
     return content_list
 
@@ -1558,6 +1565,8 @@ _JINJA_LATE_SYSTEM_CACHE: "OrderedDict[tuple[Any, ...], bool]" = OrderedDict()
 _JINJA_CACHE_LOCK = threading.Lock()
 
 # Per tokenizer that renders in Python: developer-role and late-system policy.
+_NATIVE_ROLE_BLOCKS_CACHE: "weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], bool]]" = (
+    weakref.WeakKeyDictionary())
 _NATIVE_DEVELOPER_POLICY: "weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], _DeveloperRolePolicy]]" = (
     weakref.WeakKeyDictionary())
 _NATIVE_ACCEPTS_LATE_SYSTEM: "weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], bool]]" = (
@@ -1863,6 +1872,25 @@ def _system_role_layout(
 ) -> tuple[_SystemLayoutEntry, ...]:
     """Extract role sequence, per-call tool argument shapes, and tool-call link indices."""
     call_id_to_index: dict[str, int] = {}
+    pre_call_index = 0
+    for message in conversation:
+        if str(message.get("role") or "user") == "assistant":
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, (list, tuple)) and tool_calls:
+                for tool_call in tool_calls:
+                    if isinstance(tool_call, dict):
+                        raw_id = tool_call.get("id")
+                        if isinstance(raw_id, str) and raw_id:
+                            call_id_to_index[raw_id] = pre_call_index
+                    pre_call_index += 1
+    used_call_indices: set[int] = {
+        call_id_to_index[raw_tc_id]
+        for message in conversation
+        if str(message.get("role") or "user") == "tool" and isinstance((
+            raw_tc_id := message.get("tool_call_id")), str)
+        and raw_tc_id in call_id_to_index
+    }
+    call_id_to_index.clear()
     next_call_index = 0
     next_unmatched_tool = 0
     layout: list[_SystemLayoutEntry] = []
@@ -1893,9 +1921,14 @@ def _system_role_layout(
             if isinstance(raw_tc_id, str) and raw_tc_id in call_id_to_index:
                 matched_idx = call_id_to_index[raw_tc_id]
             else:
+                while (next_unmatched_tool in used_call_indices
+                       and next_unmatched_tool < next_call_index):
+                    next_unmatched_tool += 1
                 matched_idx = (next_unmatched_tool
                                if next_unmatched_tool < next_call_index else 0)
-            next_unmatched_tool += 1
+                if next_unmatched_tool < next_call_index:
+                    next_unmatched_tool += 1
+            used_call_indices.add(matched_idx)
             layout.append((role, (), matched_idx))
         else:
             layout.append((role, (), None))
@@ -2130,8 +2163,111 @@ def _template_accepts_late_system(
     return _jinja_cached_probe(_JINJA_LATE_SYSTEM_CACHE, cache_key, _compute)
 
 
+def _native_role_needs_blocks(
+    tokenizer: Any,
+    role: str,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    add_generation_prompt: bool = True,
+    native_kwargs: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Whether a native renderer requires list-of-blocks content for ``role``."""
+    kwargs = native_kwargs or {}
+    opt_key = _probe_options_cache_key(tools, None, add_generation_prompt,
+                                       kwargs)
+    cache_key = None if opt_key is None else (role, opt_key)
+
+    def _compute() -> bool:
+        probe_prefix = _pick_probe_prefix(tools, kwargs)
+        marker = _probe_marker(probe_prefix, 0)
+        render = lambda conversation: tokenizer.apply_chat_template(  # noqa: E731
+            conversation,
+            tools=tools,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        if role == "user":
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg("user", marker, as_blocks=as_blocks)
+            ]
+        elif role == "assistant":
+            user_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "user",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg("user", "hi", as_blocks=user_blocks),
+                _probe_msg("assistant", marker, as_blocks=as_blocks),
+                _probe_msg("user", "next", as_blocks=user_blocks),
+            ]
+        elif role == "tool":
+            user_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "user",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+            assistant_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "assistant",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+
+            def _make_tool(as_blocks: bool) -> list[dict[str, Any]]:
+                assistant_msg = _probe_msg("assistant",
+                                           "",
+                                           as_blocks=assistant_blocks)
+                assistant_msg["tool_calls"] = [{
+                    "id": "probe_call_0",
+                    "type": "function",
+                    "function": {
+                        "name": "probe_fn",
+                        "arguments": {},
+                    },
+                }]
+                tool_msg = _probe_msg("tool", marker, as_blocks=as_blocks)
+                tool_msg["tool_call_id"] = "probe_call_0"
+                return [
+                    _probe_msg("user", "hi", as_blocks=user_blocks),
+                    assistant_msg,
+                    tool_msg,
+                    _probe_msg("user", "next", as_blocks=user_blocks),
+                ]
+
+            make = _make_tool
+        else:
+            user_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "user",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg(role, marker, as_blocks=as_blocks),
+                _probe_msg("user", "hi", as_blocks=user_blocks),
+            ]
+        string_ok = _renders_conversation(render, make(False), (marker, ),
+                                          f"string {role}")
+        if string_ok:
+            return False
+        return _renders_conversation(render, make(True), (marker, ),
+                                     f"block {role}")
+
+    return _native_cached_probe(_NATIVE_ROLE_BLOCKS_CACHE, tokenizer, cache_key,
+                                _compute)
+
+
 def _native_developer_policy(
     tokenizer: Any,
+    per_role_blocks: bool = False,
     *,
     tools: Optional[list[dict[str, Any]]] = None,
     add_generation_prompt: bool = True,
@@ -2141,9 +2277,17 @@ def _native_developer_policy(
     kwargs = native_kwargs or {}
     opt_key = _probe_options_cache_key(tools, None, add_generation_prompt,
                                        kwargs)
+    cache_key = None if opt_key is None else (per_role_blocks, opt_key)
 
     def _compute() -> _DeveloperRolePolicy:
         probe_prefix = _pick_probe_prefix(tools, kwargs)
+        role_blocks = ((lambda role: _native_role_needs_blocks(
+            tokenizer,
+            role,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            native_kwargs=kwargs,
+        )) if per_role_blocks else None)
         return _probe_developer_policy(
             lambda conversation: tokenizer.apply_chat_template(
                 conversation,
@@ -2153,16 +2297,18 @@ def _native_developer_policy(
                 **kwargs,
             ),
             f"the chat renderer of {type(tokenizer).__name__}",
+            role_as_blocks=role_blocks,
             probe_prefix=probe_prefix,
         )
 
-    return _native_cached_probe(_NATIVE_DEVELOPER_POLICY, tokenizer, opt_key,
+    return _native_cached_probe(_NATIVE_DEVELOPER_POLICY, tokenizer, cache_key,
                                 _compute)
 
 
 def _native_accepts_late_system(
     tokenizer: Any,
     role_layout: tuple[_SystemLayoutEntry, ...],
+    per_role_blocks: bool = False,
     *,
     tools: Optional[list[dict[str, Any]]] = None,
     add_generation_prompt: bool = True,
@@ -2173,10 +2319,17 @@ def _native_accepts_late_system(
     kwargs = native_kwargs or {}
     opt_key = _probe_options_cache_key(tools, None, add_generation_prompt,
                                        kwargs)
-    cache_key = None if opt_key is None else (layout, opt_key)
+    cache_key = None if opt_key is None else (layout, per_role_blocks, opt_key)
 
     def _compute() -> bool:
         probe_prefix = _pick_probe_prefix(tools, kwargs)
+        role_blocks = ((lambda role: _native_role_needs_blocks(
+            tokenizer,
+            role,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            native_kwargs=kwargs,
+        )) if per_role_blocks else None)
         return _probe_accepts_system_layout(
             lambda conversation: tokenizer.apply_chat_template(
                 conversation,
@@ -2186,6 +2339,7 @@ def _native_accepts_late_system(
                 **kwargs,
             ),
             layout,
+            role_as_blocks=role_blocks,
             probe_prefix=probe_prefix,
         )
 
@@ -2205,9 +2359,7 @@ def _message_to_content_parts(
         ]
     parts: list[Union[str, dict[str, Any]]] = []
     content = message.get("content")
-    if isinstance(content, str) and content:
-        parts.append(content)
-    elif isinstance(content, list):
+    if isinstance(content, list):
         for item in content:
             if isinstance(item, dict):
                 if item.get("type") == "text":
@@ -2216,12 +2368,14 @@ def _message_to_content_parts(
                 elif item.get("type"):
                     parts.append({"type": item["type"]})
         return parts
+    text = content if isinstance(content, str) else ""
     media_idx = 0
     num_media = len(message.get("media") or [])
-    for placeholder, count in (counts or {}).items():
-        modality = _infer_mm_modality(placeholder)
-        for _ in range(count):
-            part: dict[str, Any] = {"type": modality}
+    for kind, value in _split_text_and_mm_placeholders(text, counts or {}):
+        if kind == "text":
+            parts.append(value)
+        else:
+            part: dict[str, Any] = {"type": value}
             if media_idx < num_media:
                 part["media_index"] = media_idx
                 media_idx += 1
@@ -2613,10 +2767,18 @@ def apply_chat_template(
             native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
+        native_has_developer = any(
+            m.get("role") == "developer" for m in conversation)
+        native_content_format = _resolve_content_format(model_type, None)
+        native_per_role_blocks = (
+            is_qwen4_tokenizer(tokenizer)
+            or native_content_format == ContentFormat.OPENAI
+            or any(isinstance(m.get("content"), list) for m in conversation))
         native_conversation, native_mm_placeholder_counts = _developer_as_system(
             conversation,
             lambda tok: _native_developer_policy(
                 tok,
+                per_role_blocks=native_per_role_blocks,
                 tools=tools,
                 add_generation_prompt=add_generation_prompt,
                 native_kwargs=native_kwargs,
@@ -2624,6 +2786,7 @@ def apply_chat_template(
             lambda tok, layout: _native_accepts_late_system(
                 tok,
                 layout,
+                per_role_blocks=native_per_role_blocks,
                 tools=tools,
                 add_generation_prompt=add_generation_prompt,
                 native_kwargs=native_kwargs,
@@ -2631,10 +2794,32 @@ def apply_chat_template(
             tokenizer,
             mm_placeholder_counts=mm_placeholder_counts,
         )
-        if (is_qwen4_tokenizer(tokenizer) or _resolve_content_format(
-                model_type, None) == ContentFormat.OPENAI):
+        if (is_qwen4_tokenizer(tokenizer)
+                or native_content_format == ContentFormat.OPENAI):
             messages = _openai_chat_messages(native_conversation,
                                              native_mm_placeholder_counts)
+            if native_has_developer:
+                wrapped_messages: list[dict[str, Any]] = []
+                for msg in messages:
+                    role = msg.get("role")
+                    content = msg.get("content")
+                    if (isinstance(content, str) and isinstance(role, str)
+                            and _native_role_needs_blocks(
+                                tokenizer,
+                                role,
+                                tools=tools,
+                                add_generation_prompt=add_generation_prompt,
+                                native_kwargs=native_kwargs,
+                            )):
+                        msg = {
+                            **msg,
+                            "content": ([{
+                                "type": "text",
+                                "text": content
+                            }] if content else []),
+                        }
+                    wrapped_messages.append(msg)
+                messages = wrapped_messages
         else:
             messages = _strip_internal_message_keys(native_conversation)
         return tokenizer.apply_chat_template(

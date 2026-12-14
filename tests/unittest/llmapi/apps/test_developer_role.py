@@ -1897,3 +1897,171 @@ def test_kimi_k3_renders_a_developer_message_as_system():
     assert system + INSTRUCTIONS in text
     assert system + BRIEF in text
     assert text.index(INSTRUCTIONS) < text.index(BRIEF) < text.index(QUESTION)
+
+
+def test_deepseek_tokenizers_pass_developer_messages_without_probing():
+    """DeepseekV32Tokenizer and DeepseekV4Tokenizer dispatch directly without probing."""
+    from tensorrt_llm.inputs.utils import apply_chat_template
+    from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
+    from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
+
+    for tok_cls in (DeepseekV32Tokenizer, DeepseekV4Tokenizer):
+        calls: list[list[dict]] = []
+
+        class _RecordingTok(tok_cls):
+            def apply_chat_template(self, messages, tools=None, **kwargs):
+                calls.append([dict(m) for m in messages])
+                return "|".join(f"{m['role']}:{m['content']}" for m in messages)
+
+        tok = _RecordingTok.__new__(_RecordingTok)
+        conv = [
+            {"role": "developer", "content": BRIEF},
+            {"role": "user", "content": QUESTION},
+        ]
+        rendered = apply_chat_template(
+            model_type="deepseek_v32",
+            tokenizer=tok,
+            processor=None,
+            conversation=conv,
+            add_generation_prompt=True,
+            mm_placeholder_counts=[{}, {}],
+        )
+        assert rendered == f"developer:{BRIEF}|user:{QUESTION}"
+        assert len(calls) == 1
+        assert [m["role"] for m in calls[0]] == ["developer", "user"]
+
+
+def test_message_to_content_parts_deduplicates_inline_placeholders():
+    """Inline placeholders in counts-only messages are split in place instead of duplicated."""
+    from tensorrt_llm.inputs.utils import _message_to_content_parts
+
+    msg = {
+        "role": "system",
+        "content": "Before <image> after",
+        "media": ["img0", "img1"],
+    }
+    parts = _message_to_content_parts(msg, {"<image>": 2})
+    assert parts == [
+        "Before ",
+        {"type": "image", "media_index": 0},
+        " after",
+        {"type": "image", "media_index": 1},
+    ]
+
+
+def test_system_role_layout_skips_matched_indices_for_unmatched_tools():
+    """Out-of-order matched tool_call_ids do not collide with subsequent unmatched tools."""
+    from tensorrt_llm.inputs.utils import _system_role_layout
+
+    conv = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c0", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "c1", "function": {"name": "g", "arguments": "{}"}},
+                {"id": "c2", "function": {"name": "h", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+        {"role": "tool", "content": "unmatched0"},
+        {"role": "tool", "content": "unmatched1"},
+    ]
+    layout = _system_role_layout(conv)
+    tool_indices = [entry[2] for entry in layout if entry[0] == "tool"]
+    assert tool_indices == [1, 0, 2]
+
+    reverse_conv = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c0", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "c1", "function": {"name": "g", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "content": "unmatched"},
+        {"role": "tool", "tool_call_id": "c0", "content": "r0"},
+    ]
+    reverse_indices = [
+        entry[2] for entry in _system_role_layout(reverse_conv) if entry[0] == "tool"
+    ]
+    assert reverse_indices == [1, 0]
+
+
+def test_native_openai_block_renderer_probes_with_blocks(monkeypatch):
+    """Native renderers requiring OpenAI content blocks work for strings, blocks, and tool calls."""
+    from tensorrt_llm.inputs import utils as input_utils
+
+    class _BlockOnlyNativeTokenizer:
+        chat_template = None
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            rendered = []
+            seen_ids: set[str] = set()
+            for m in messages:
+                content = m.get("content")
+                if not isinstance(content, list):
+                    raise TypeError(f"{m['role']} content must be a list of OpenAI blocks")
+                if m["role"] == "assistant":
+                    for tc in m.get("tool_calls") or []:
+                        if isinstance(tc, dict) and tc.get("id"):
+                            seen_ids.add(tc["id"])
+                if m["role"] == "tool" and m.get("tool_call_id") not in seen_ids:
+                    raise ValueError("tool message missing matching tool_call_id")
+                text = "".join(
+                    b.get("text", "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+                if m["role"] == "developer":
+                    continue
+                rendered.append(f"<{m['role']}>{text}")
+            return "".join(rendered)
+
+    tok = _BlockOnlyNativeTokenizer()
+    monkeypatch.setattr(
+        input_utils,
+        "_resolve_content_format",
+        lambda _model_type, _tmpl: input_utils.ContentFormat.OPENAI,
+    )
+    # 1. Plain string messages are wrapped per-role on ContentFormat.OPENAI native renderers.
+    plain_conv = [
+        {"role": "developer", "content": BRIEF},
+        {"role": "user", "content": QUESTION},
+    ]
+    out_plain = input_utils.apply_chat_template(
+        model_type="openai_native_blocks",
+        tokenizer=tok,
+        processor=None,
+        conversation=plain_conv,
+        add_generation_prompt=True,
+        mm_placeholder_counts=[{}, {}],
+    )
+    assert out_plain == f"<system>{BRIEF}<user>{QUESTION}"
+
+    # 2. Strict tool-call validation + late developer after tool keeps developer in place.
+    late_conv = [
+        {"role": "user", "content": [{"type": "text", "text": "U1"}]},
+        {
+            "role": "assistant",
+            "content": [],
+            "tool_calls": [
+                {"id": "c0", "type": "function", "function": {"name": "f", "arguments": {}}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c0", "content": [{"type": "text", "text": "R0"}]},
+        {"role": "developer", "content": [{"type": "text", "text": BRIEF}]},
+        {"role": "user", "content": [{"type": "text", "text": QUESTION}]},
+    ]
+    out_late = input_utils.apply_chat_template(
+        model_type="openai_native_blocks",
+        tokenizer=tok,
+        processor=None,
+        conversation=late_conv,
+        add_generation_prompt=True,
+        mm_placeholder_counts=[{} for _ in late_conv],
+    )
+    assert out_late == f"<user>U1<assistant><tool>R0<system>{BRIEF}<user>{QUESTION}"
