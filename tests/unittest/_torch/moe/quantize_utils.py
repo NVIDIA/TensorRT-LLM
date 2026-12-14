@@ -45,6 +45,25 @@ from tensorrt_llm.quantization.utils.fp4_utils import (
 )
 
 
+def make_nvfp4_alpha_module(num_experts: int) -> torch.nn.Module:
+    """Build a CPU module with input scales and alpha buffers for each expert."""
+    module = torch.nn.Module()
+    module.fc31_input_scale = torch.nn.Parameter(torch.tensor(1.0 / 6.0), requires_grad=False)
+    module.fc2_input_scale = torch.nn.Parameter(torch.tensor(1.0 / 3.0), requires_grad=False)
+    module.fc31_alpha = torch.nn.Parameter(torch.zeros(num_experts), requires_grad=False)
+    module.fc2_alpha = torch.nn.Parameter(torch.zeros(num_experts), requires_grad=False)
+    return module
+
+
+def nvfp4_expert_scales(w1: float, w3: float, w2: float) -> dict[str, torch.Tensor]:
+    """Return the three scalar weight scales for one expert."""
+    return {
+        "w1": torch.tensor(w1),
+        "w3": torch.tensor(w3),
+        "w2": torch.tensor(w2),
+    }
+
+
 def round_up(x, alignment):
     return (x + alignment - 1) // alignment * alignment
 

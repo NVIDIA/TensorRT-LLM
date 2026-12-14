@@ -172,7 +172,10 @@ l0_gr100:
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_moe_module_mxfp8_chunked_forward_with_aux_stream
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "trtllm.cutedsl.fused_fc12.mxfp8 and not locality_domain"
-  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
+  - unittest/_torch/moe/test_moe_weight_loading.py
+  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_mxfp8_pending_slots_drained_after_finalize
+  - unittest/_torch/moe/test_moe_impl.py::test_mxfp8_moe_quant_method_is_selected
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_mxfp8_fused_fc12_locality_domain_op_matches_full_gpu
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_moe_module_mxfp8_locality_domain_static_split_rubin
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_moe_module_mxfp8_locality_domain_refit_under_cuda_graph_rubin

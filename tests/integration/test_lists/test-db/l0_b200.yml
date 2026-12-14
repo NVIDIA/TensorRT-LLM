@@ -238,7 +238,7 @@ l0_b200:
   - unittest/_torch/modules/dwdp/test_page_pool_statistics.py
   # ------------- MoE components tests ---------------
   - unittest/_torch/moe/impls/test_trtllm_cutedsl_grouped_gemm.py
-  - unittest/_torch/moe/test_trtllm_gen_bf16_moe_inplace_refit.py
+  - unittest/_torch/moe/impls/test_trtllm_trtllm_gen_fused_moe.py
   - unittest/_torch/modules/test_mxfp8_linear_partial_loading.py
   # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
   # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
@@ -278,7 +278,10 @@ l0_b200:
   # gate/up interleave across partial refits (the op test runs via moe/kernels/parallel,
   # post-merge on B200 and pre-merge on B300).
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
-  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
+  - unittest/_torch/moe/test_moe_weight_loading.py
+  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_mxfp8_pending_slots_drained_after_finalize
+  - unittest/_torch/moe/test_moe_impl.py::test_mxfp8_moe_quant_method_is_selected
   # ------------- MoE: test_single_gpu (by impl) ---------------
   # MegaMoE CuteDSL and TRTLLM W4A8_NVFP4_FP8 use separate SM100 and SM103 kernels.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_NVFP4_FP8"
