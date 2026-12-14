@@ -27,6 +27,7 @@ from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
                                  str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                          DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           ModelExpressConfig, MultimodalConfig,
                                           PrefillCudaGraphBackend,
@@ -47,6 +48,7 @@ from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
+from ..modeling_v2._router_index import without_feature_checks
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -62,10 +64,11 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           resolve_auto_ssm_cache_dtype,
+from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
+                           is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
+from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -213,6 +216,25 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_philox_rounds: int = 10) -> None:
     mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
         config, mamba_ssm_cache_dtype)
+    target = getattr(config, "modeling_v2_target", None)
+    declare_geometry = getattr(target, "get_ssm_state_pool_geometry", None)
+    geometry = (declare_geometry(config.pretrained_config,
+                                 mamba_ssm_cache_dtype)
+                if declare_geometry is not None else None)
+    if geometry is not None:
+        if not isinstance(geometry, SSMStatePoolGeometry):
+            raise TypeError(
+                "get_ssm_state_pool_geometry must return SSMStatePoolGeometry or None"
+            )
+        if geometry.dtype != mamba_ssm_cache_dtype:
+            raise ValueError(
+                "Target SSM state geometry dtype differs from the requested cache dtype"
+            )
+    if mamba_ssm_cache_dtype == torch.int8 and geometry is None:
+        raise ValueError(
+            "mamba_ssm_cache_dtype='int8' requires the selected target to declare "
+            "its state-pool geometry via get_ssm_state_pool_geometry")
+    config.ssm_state_pool_geometry = geometry
     validate_kimi_kda_state_dtype(config.pretrained_config,
                                   mamba_ssm_cache_dtype,
                                   mamba_ssm_stochastic_rounding)
@@ -356,6 +378,23 @@ def validate_fp4_mla_config(model_config: ModelConfig,
             # HP/V-scale side pools are not switched by draft_kv_cache_context.
             # Set this before models and workers consult the shared predicate.
             spec_config._allow_separate_draft_kv_cache = False
+
+
+def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
+    """Build no separate draft KV cache manager for a standalone DSpark drafter
+    whose resolved target keeps the drafter's context itself."""
+    spec_config = model_config.spec_config
+    if (not isinstance(spec_config, DSparkDecodingConfig)
+            or spec_config.draft_is_embedded_in_target):
+        return
+    # The routed target is a class here. Hooks a target declares as a property
+    # of its instances read as the property object, so only a RuntimeHooks the
+    # class itself holds counts.
+    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
+    if (isinstance(hooks, RuntimeHooks)
+            and hooks.dflash_policy.standalone_dspark_owns_context):
+        # Set before the model and the KV cache creator consult the shared predicate.
+        spec_config._allow_separate_draft_kv_cache = False
 
 
 def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
@@ -1383,8 +1422,12 @@ class ModelLoader:
                 architectures[0]) or model_cls
         if preference_cls is None:
             # An architecture served only by modeling_v2 targets: the target
-            # supplies the model defaults and engine preferences.
-            preference_cls = model_cls = modeling_v2_resolve(config, llm_args)
+            # supplies the model defaults and engine preferences. Defer _features
+            # validation until load_config after those defaults (and Mamba
+            # snapshot adjustments) have updated llm_args.
+            with without_feature_checks():
+                preference_cls = model_cls = modeling_v2_resolve(
+                    config, llm_args)
             if model_cls is not None:
                 _reject_unsupported_model_llm_args(llm_args, model_cls)
 
@@ -1985,11 +2028,16 @@ class ModelLoader:
         # built-in class and applied its model defaults to `llm_args`: a
         # modeling_v2 target reads the arguments as the engine will run with
         # them and never overrides those defaults.
-        config = replace(config,
-                         modeling_v2_target=modeling_v2_resolve_on_all_ranks(
-                             config, self.llm_args))
+        modeling_v2_target = modeling_v2_resolve_on_all_ranks(
+            config, self.llm_args)
+        resolved_config = replace(config, modeling_v2_target=modeling_v2_target)
+        if modeling_v2_target is not None:
+            # The target may need metadata from routing; replace skips init=False fields.
+            resolved_config.extra_attrs.update(config.extra_attrs)
+        config = resolved_config
 
         self.llm_args._validate_dflash_target(config)
+        disable_unused_separate_draft_kv_cache(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a
@@ -2009,6 +2057,10 @@ class ModelLoader:
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
             self.llm_args.prefill_cuda_graph_backend ==
             PrefillCudaGraphBackend.BREAKABLE)
+        # The model engine applies torch.compile only after the model is built,
+        # so a model that must know at build time reads it here.
+        config.extra_attrs["torch_compile_enabled"] = (
+            self.llm_args.torch_compile_config is not None)
         # Store allreduce pre-allocation config for AllReduce module access.
         # Use get_text_config() so VLM wrapper configs (e.g. KimiK2VLConfig,
         # KimiK25Config) that store the text config under .text_config are

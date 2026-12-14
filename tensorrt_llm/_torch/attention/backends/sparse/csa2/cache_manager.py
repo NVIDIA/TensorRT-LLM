@@ -65,6 +65,7 @@ from .....configs.deepseek_v41 import (
     decoder_bounded_replay_enabled,
     encoder_replay_enabled,
 )
+from . import host_prep
 from .page_table_bounds import PageTableBounds
 from .params import CSA2Layout
 from .quantization import (
@@ -334,6 +335,7 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     requires_embedded_dspark_kv_match = True
+    describes_own_target_layers = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -1619,6 +1621,150 @@ class CSA2CacheManager(KVCacheManagerV2):
         tables are equal for every batch."""
         return tuple(int(v) for v in self._batch_page_params[self._batch_page_index[spec]])
 
+    def _host_block_offsets_np(self) -> np.ndarray | None:
+        """Cached CPU NumPy view of ``self.host_kv_cache_block_offsets``, or ``None``."""
+        host_offsets = self.host_kv_cache_block_offsets
+        cached = self.__dict__.get("_host_block_offsets_view")
+        if cached is not None and cached[0] is host_offsets:
+            return cached[1]
+        if not isinstance(host_offsets, torch.Tensor) or host_offsets.device.type != "cpu":
+            return None
+        base = host_offsets.numpy()
+        self._host_block_offsets_view = (host_offsets, base)
+        return base
+
+    def _native_pool_pair(self, specs) -> tuple[np.ndarray, np.ndarray]:
+        """Cached ``(host_pools, compact_pools)`` int64 arrays for ``specs``."""
+        cache = self.__dict__.get("_batch_native_pools")
+        if cache is None:
+            cache = self._batch_native_pools = {}
+        key = tuple(specs)
+        cached = cache.get(key)
+        if cached is None:
+            compact_pools, _ = self._batch_pools(specs)
+            host_pools = np.ascontiguousarray(self._scratch_pools[compact_pools], dtype=np.int64)
+            compact_arr = np.ascontiguousarray(compact_pools, dtype=np.int64)
+            cached = cache[key] = (host_pools, compact_arr)
+        return cached
+
+    def batch_intervals_mapped(
+        self,
+        specs,
+        begin: np.ndarray,
+        counts: np.ndarray,
+        width: int,
+        rows: np.ndarray | None = None,
+    ) -> bool:
+        """Whether every page in ``[begin[i], begin[i] + counts[i])`` is mapped for ``specs``.
+
+        Uses ``host_prep.intervals_mapped`` against this manager's host table and SWA
+        scratch ranges, falling back to ``batch_pages_allocated`` when native declines.
+        """
+        if host_prep.available():
+            base = self._host_block_offsets_np()
+            if base is not None:
+                host_pools, compact_pools = self._native_pool_pair(specs)
+                row_ids = np.arange(counts.size, dtype=np.int64) if rows is None else rows
+                if host_prep.intervals_mapped(
+                    host=base,
+                    host_pools=host_pools,
+                    scratch_pools=compact_pools,
+                    batch_rows=self._batch_rows,
+                    row_ids=row_ids,
+                    begin=begin,
+                    counts=counts,
+                    limit=min(width, base.shape[-1]),
+                    bad=BAD_PAGE_INDEX,
+                    scratch=self._batch_scratch,
+                ):
+                    return True
+        flat_rows = np.repeat(np.arange(counts.size), counts)
+        flat_cols = np.arange(flat_rows.size) - np.repeat(
+            np.cumsum(counts) - counts - begin, counts
+        )
+        if rows is not None:
+            flat_rows = rows[flat_rows]
+        return bool(np.all(self.batch_pages_allocated(specs, flat_rows, flat_cols, width)))
+
+    def batch_step_pages_mapped(
+        self,
+        swa_specs,
+        owners,
+        starts: np.ndarray,
+        lengths: np.ndarray,
+        floors: np.ndarray,
+        allocated_until: np.ndarray,
+        owner_starts: np.ndarray,
+        owner_ends: np.ndarray,
+        page_count: int,
+        rows: np.ndarray | None = None,
+    ) -> bool:
+        """Check SWA write pages and owner pages together in one native call when no scratch applies."""
+        if not host_prep.available() or self._batch_scratch is not None:
+            return False
+        base = self._host_block_offsets_np()
+        if base is None:
+            return False
+        plans = self.__dict__.get("_batch_step_page_plans")
+        if plans is None:
+            plans = self._batch_step_page_plans = {}
+        swa_key = tuple(swa_specs)
+        owners_key = tuple(owners)
+        plan_key = (swa_key, owners_key)
+        plan = plans.get(plan_key)
+        if plan is None:
+            by_ratio: dict[int, list[int]] = {}
+            for owner in owners_key:
+                by_ratio.setdefault(self.layout.compress_ratios[owner], []).append(owner)
+            ratios = np.array(list(by_ratio.keys()), dtype=np.int64)
+            swa_host_pools, _ = self._native_pool_pair(swa_key)
+            pool_parts = [swa_host_pools]
+            group_parts = [np.zeros(swa_host_pools.size, dtype=np.int64)]
+            for g, ratio_owners in enumerate(by_ratio.values()):
+                g_specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
+                g_host_pools, _ = self._native_pool_pair(g_specs)
+                pool_parts.append(g_host_pools)
+                group_parts.append(np.full(g_host_pools.size, 1 + g, dtype=np.int64))
+            if 2 in by_ratio:
+                s_specs = [
+                    (owner, role)
+                    for owner in by_ratio[2]
+                    for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
+                ]
+                s_host_pools, _ = self._native_pool_pair(s_specs)
+                pool_parts.append(s_host_pools)
+                group_parts.append(np.full(s_host_pools.size, 1 + ratios.size, dtype=np.int64))
+            plan = plans[plan_key] = (
+                ratios,
+                np.ascontiguousarray(np.concatenate(pool_parts), dtype=np.int64),
+                np.ascontiguousarray(np.concatenate(group_parts), dtype=np.int64),
+            )
+        ratios, group_pools, group_of = plan
+        selected_rows = (
+            self._batch_rows
+            if rows is None
+            else np.ascontiguousarray(self._batch_rows[rows], dtype=np.int64)
+        )
+        return (
+            host_prep.page_check(
+                starts,
+                lengths,
+                floors,
+                allocated_until,
+                owner_starts,
+                owner_ends,
+                ratios,
+                group_pools,
+                group_of,
+                selected_rows,
+                base,
+                page_count,
+                self.tokens_per_block,
+                BAD_PAGE_INDEX,
+            )
+            == 1
+        )
+
     def batch_pages_allocated(self, specs, rows, columns, width: int) -> np.ndarray:
         """Whether each batch ``(rows, columns)`` page of ``specs`` is mapped, as bool ``[specs, n]``.
 
@@ -1796,6 +1942,12 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._batch_page_index = {spec: i for i, spec in enumerate(specs)}
         self._batch_page_params = params
         self._batch_page_pools = {}
+        self._batch_native_pools = {}
+        self._batch_step_page_plans = {}
+        self._host_block_offsets_view = (
+            self.host_kv_cache_block_offsets,
+            self.host_kv_cache_block_offsets.numpy(),
+        )
         # Initialize on the stream every consumer runs on: the manager is
         # built on the default stream while forwards run on the non-blocking
         # execution stream, which would not wait for this work.

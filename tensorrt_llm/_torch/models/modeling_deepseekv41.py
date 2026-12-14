@@ -69,6 +69,8 @@ from ..modules.mhc.hyper_connection import HCState, mHC
 from ..modules.mhc.mhc_lowm import (
     LOWM_MAX_TOKENS,
     MMA_SYNC_MAX_TOKENS,
+    MoeCombinePlane,
+    MoeSharedAdd,
     MoeUnfinalized,
     mhc_allreduce_post_collapse_norm,
     mhc_lamport_allreduce,
@@ -380,6 +382,9 @@ _ENGRAM_CONTEXT_MIN_TOKENS = 256
 # MoE calls of up to this many rows (decode sizes, where the 8-row FC2 cubin tiles run in rounds) take the CuTe DSL
 # FC2 (MoEDecodeOptions.cute_fc2_rows).
 _MOE_CUTE_FC2_ROWS = 16
+# On SM103, native low-M tcgen05 FC1/FC2 kernels serve un-finalized attention-TP MoE calls up to this many rows
+# (MoEDecodeOptions.sm103_lowm_moe_rows).
+_MOE_SM103_LOWM_ROWS = 48
 
 
 @dataclass(frozen=True)
@@ -1156,6 +1161,10 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # whose fused lagged entry (mHC.fused_hc_lagged) absorbs it. Set by
         # DeepseekV41ForCausalLM.post_load_weights once the neighbours are known.
         self._v41_defer_post_mapping = False
+        # Whether the immediate consumer of this layer's deferred MoE output can fold a
+        # lossless MoeCombinePlane / MoeSharedAdd directly into its split boundary.
+        self._v41_next_consumes_folded_moe = False
+        self._v41_is_last_layer = False
         # Whether the FFN boundary also writes the NVFP4 input of the routed experts; set by
         # DeepseekV41ForCausalLM.post_load_weights once the MoE backend is built.
         self._moe_nvfp4_input = False
@@ -1205,6 +1214,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
 
         eager_on_graph(apply)(residual)
         return residual
+
+    def _can_skip_attn_bf16(self, attn_metadata, kwargs: dict) -> bool:
+        """Whether SWA/REUSE attention consumes only ``hidden_states_mxfp8`` (safe to omit BF16)."""
+        return (
+            getattr(attn_metadata, "num_ctx_tokens", None) == 0
+            and kwargs.get("row_split") is None
+            and kwargs.get("live_rows") is None
+            and not is_in_breakable_cuda_graph()
+            and self.self_attn.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
+        )
 
     def _mhc_split(
         self,
@@ -1404,15 +1423,22 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # The entry boundary (split or single-pass) also emits the MXFP8 input of the fused
         # query/SWA projection.
         layer_input_mxfp8 = None
+        skip_bf16 = False
         if split:
             entry_allreduce = None
             x_prev = None
             if deferred:
                 if lamport is not None and hc_state.x_prev_allreduce is not None:
                     x_prev, entry_allreduce = hc_state.x_prev, lamport
+                elif (
+                    isinstance(hc_state.x_prev, (MoeCombinePlane, MoeSharedAdd))
+                    and hc_state.x_prev_allreduce is None
+                ):
+                    x_prev = hc_state.x_prev
                 else:
                     x_prev = hc_state.reduced_x_prev()
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
             boundary = self.hc_attn.split_hc_lagged(
                 x_prev,
                 residual,
@@ -1425,6 +1451,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 events=self._mhc_attn_events,
                 allreduce=entry_allreduce,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
                 # The split FFN boundary reads these coefficients after its dependency wait.
                 coefficients_release_after_wait=ffn_split,
                 # The attention's o_b projection then reads its weights from L2.
@@ -1437,6 +1464,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             # Previous layer's post update + this boundary in one fused pair; `residual`
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,
@@ -1446,6 +1474,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
             )
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
@@ -1456,6 +1485,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 pre_mix,
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
+            )
+        if skip_bf16:
+            assert attn_metadata.num_ctx_tokens == 0, (
+                "skip_bf16 passes a stale BF16 layer_input and is only safe when "
+                "attn_metadata.num_ctx_tokens == 0"
             )
         capture_done = None
         if capture_rows is not None:
@@ -1540,6 +1574,20 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and not spec_metadata.spec_dec_mode.is_dspark()
         )
         moe_unfinalized = moe_partial and self._moe_supports_unfinalized() and not materializes_next
+        final_close_blocked = (
+            self._v41_is_last_layer
+            and spec_metadata is not None
+            and spec_metadata.is_layer_capture(-1)
+        )
+        defer_moe_fold = (
+            self._v41_defer_post_mapping
+            and self._v41_next_consumes_folded_moe
+            and moe_allreduce is None
+            and not moe_partial
+            and not materializes_next
+            and not final_close_blocked
+            and self._mhc_split(residual.shape[0])
+        )
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
@@ -1550,6 +1598,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             skip_allreduce=moe_partial,
             trigger_allreduce_at_end=trigger_allreduce_at_end,
             unfinalized=moe_unfinalized,
+            defer_moe_fold=defer_moe_fold,
             **({"image_mask": image_mask} if image_mask is not None else {}),
         )
         if moe_unfinalized:
@@ -1649,6 +1698,9 @@ class DeepseekV41Model(DeepseekV4Model):
             MoEDecodeOptions.of(model_config.extra_attrs),
             cute_fc2_rows=0 if get_sm_version() == 107 and not sm107_moe else _MOE_CUTE_FC2_ROWS,
             one_cluster_route=True,
+            sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
+            sm103_lowm_route_quant=True,
+            sm103_fast_shared_fc1=True,
         )
         # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
         model_config.extra_attrs["moe_dynamic_ep"] = True
@@ -1781,6 +1833,17 @@ class DeepseekV41Model(DeepseekV4Model):
                     max_pad=None if pads_freely else ENCODER_MAX_PAD,
                     pool=pool,
                 )
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the mHC boundary kernels eager forwards choose by their row count, which a
+        request would otherwise build at the first size that reaches one. ``verify_batches``
+        changes nothing: eager verify batches take the same BF16, non-deferred boundaries."""
+        return sum(
+            hc.prewarm_boundary(max_num_tokens)
+            for layer in self.layers
+            for hc in (getattr(layer, "hc_attn", None), getattr(layer, "hc_ffn", None))
+            if isinstance(hc, mHC)
+        )
 
     def _precompute_engram_kv(
         self, layer_idx: int, embeddings: dict[int, torch.Tensor]
@@ -1982,6 +2045,7 @@ class DeepseekV41Model(DeepseekV4Model):
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
             padded_num_tokens=padded_num_tokens,
             **({"token_mask": token_mask[:real_num_tokens]} if token_mask is not None else {}),
+            **({} if refresh else {"graph_shape": getattr(attn_metadata, "is_cuda_graph", False)}),
         )
         if not refresh and self._engram_adp_exchange is not None:
             # The forward's first exchanged lookup sends every layer's rows in one launch.
@@ -3630,28 +3694,6 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         )
 
 
-def _candidate_prefilter_is_wired(model_config: ModelConfig[PretrainedConfig]) -> bool:
-    """Whether this build actually runs both prefilter levels for this config.
-
-    Inspect the lowered ``CSA2Params.layout`` rather than the checkpoint
-    config, because that is the ownership and candidate plan CSA2Indexer reads:
-    the two can disagree, and the interesting direction is a checkpoint that
-    carries the three fields against a ``to_sparse_params`` that does not forward
-    them. Reading the config directly would call the feature wired and drop the
-    length refusal while the runtime silently skipped level one.
-    """
-    sparse_config = model_config.sparse_attention_config
-    if sparse_config is None:
-        return False
-    params = sparse_config.to_sparse_params(pretrained_config=model_config.pretrained_config)
-    layout = params.layout
-    return (
-        layout.candidate_source_layer_id is not None
-        and layout.candidate_topk_blocks > 0
-        and layout.candidate_block_size > 0
-    )
-
-
 def _candidate_inert_up_to_positions(topk_blocks: int, block_size: int, ratio: int = 1) -> int:
     return topk_blocks * block_size * max(1, ratio)
 
@@ -3672,8 +3714,8 @@ def _candidate_source_ratio(text: PretrainedConfig, candidate_source: int) -> in
     return max(1, int(ratios[candidate_source]))
 
 
-def _assert_candidate_prefilter_inert(model_config: ModelConfig[PretrainedConfig]) -> None:
-    """Refuse a sequence length at which the missing candidate prefilter would matter.
+def _validate_candidate_prefilter(model_config: ModelConfig[PretrainedConfig]) -> None:
+    """Check candidate-consumer support and enforce the context limit without prefiltering.
 
     V4.1 runs a two-level selection: layer ``candidate_source_layer_id`` (20 in the
     release) publishes the top ``candidate_topk_blocks`` blocks of
@@ -3694,18 +3736,29 @@ def _assert_candidate_prefilter_inert(model_config: ModelConfig[PretrainedConfig
     ``max_position_embeddings`` (1 Mi) is far past the threshold, so that is
     refused too rather than assumed short.
     """
-    if _candidate_prefilter_is_wired(model_config):
-        # Both levels run, so the length ceiling this function exists to enforce
-        # no longer binds. Kept as a function rather than deleted: the refusal is
-        # still the correct behaviour for any configuration where the wiring is
-        # off, and "is it wired" is a property of the build, not of the request.
+    sparse_config = model_config.sparse_attention_config
+    if sparse_config is None:
         return
 
-    sparse_config = model_config.sparse_attention_config
     pretrained = model_config.pretrained_config
+    # The lowered layout is the candidate plan the indexer actually uses.
+    layout = sparse_config.to_sparse_params(pretrained_config=pretrained).layout
+    if layout.candidate_source_layer_id is not None:
+        if any(layout.layer(i).consumes_candidates for i in layout.index_source_layer_ids):
+            from ..attention.backends.sparse.csa2.indexer import candidate_consumer_requirement
+
+            missing = candidate_consumer_requirement(
+                layout.index_heads, layout.index_head_dim, layout.candidate_block_size
+            )
+            if missing is not None:
+                raise ValueError(
+                    f"DeepSeek-V4.1 checkpoints with CSA2 candidate-consumer layers require {missing}."
+                )
+        return
+
     text = getattr(pretrained, "text_config", pretrained)
     candidate_source = getattr(text, "candidate_source_layer_id", None)
-    if candidate_source is None or sparse_config is None:
+    if candidate_source is None:
         return
 
     blocks = int(getattr(text, "candidate_topk_blocks", 0) or 0)
@@ -3878,6 +3931,11 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             layer._v41_defer_post_mapping = defer_ok and (
                 idx + 1 < len(layers) or not self.model.disagg_context_only
             )
+            layer._v41_is_last_layer = idx + 1 == len(layers)
+            layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
+                (idx + 1 < len(layers) and layers[idx + 1].engram is None)
+                or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
+            )
             # Look up the all-reduce workspace now rather than during CUDA-graph capture.
             layer._mhc_fused_allreduce()
         self._prepare_engram_adp_exchange()
@@ -4026,7 +4084,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             raise ValueError(
                 "Context decoder skipping requires speculative decoding to be disabled"
             )
-        _assert_candidate_prefilter_inert(model_config)
+        _validate_candidate_prefilter(model_config)
         super().__init__(model_config)
 
     def prepare_adp_inputs(

@@ -214,3 +214,15 @@ rendezvous (all ranks eventually arrive and the run proceeds) from a genuine
 hang or a rank-count mismatch (the same `signal`/`target` split reappears at the
 larger budget). Prefer fixing the underlying imbalance over permanently raising
 the budget, since a longer timeout also delays detection of real hangs.
+
+## Engine Protobuf Wire Mode
+
+The executor proxy and rank-0 worker can exchange requests and responses over
+their ZeroMQ IPC queues using HMAC-authenticated `trtllm.engine.v1` protobuf
+frames instead of Python pickle. This path is opt-in (`off` by default) while
+rollout validation is in progress.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TLLM_ENGINE_PROTO_MODE` | `off` | Selects the engine wire mode: `off` / `0` uses the legacy pickle transport; `auto` / `1` sends `trtllm.engine.v1` protobuf frames whenever the contract carries all fields and falls back to pickle otherwise; `strict` forbids pickle fallback and fails unsupported requests/responses explicitly. |
+| `TLLM_ENGINE_PROTO_STATS_PATH` | *(unset)* | Optional path to a JSONL file. When set, each process appends one line of per-process wire counters (`proto_frames_sent`, `proto_frames_recv`, `control_frames_sent`, `control_frames_recv`, `pickle_fallbacks`, `pid`, `mode`) on exit. |

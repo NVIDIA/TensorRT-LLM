@@ -18,8 +18,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from test_common.serve.fakes import FakeAsyncLLM, FakeLlmArgs
 
-from tensorrt_llm._torch.async_llm import AsyncLLM
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.rl_control_auth import RL_CONTROL_AUTH_HEADER, build_rl_control_auth_headers
 
@@ -49,7 +50,7 @@ def _post_signed(client: TestClient, endpoint: str, payload: dict, key: str = "s
 def test_rl_control_routes_require_key():
     with pytest.raises(ValueError, match="rl_control_api_key is required"):
         OpenAIServer(
-            generator=object.__new__(AsyncLLM),
+            generator=FakeAsyncLLM(args=FakeLlmArgs(model="model")),
             model="model",
             tool_parser=None,
             server_role=None,

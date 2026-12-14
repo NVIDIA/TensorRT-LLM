@@ -32,6 +32,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ci_test_runner import SetupError  # noqa: E402
+from ci_test_runner.commands import append_target_files  # noqa: E402
 from ci_test_runner.console import format_duration, print_banner  # noqa: E402
 from ci_test_runner.execution import (  # noqa: E402
     RunOutcome,
@@ -135,9 +136,12 @@ def run(args):
 
     outcomes = []
     if regular_count > 0:
+        regular_cmd = f"{pytest_base_cmd} --test-list={regular_list}"
+        if not args.pytest_target:
+            regular_cmd = append_target_files(regular_cmd, regular_list, working_dir)
         outcomes.append(
             run_regular_tests(
-                f"{pytest_base_cmd} --test-list={regular_list}",
+                regular_cmd,
                 regular_list,
                 working_dir,
                 output_dir,

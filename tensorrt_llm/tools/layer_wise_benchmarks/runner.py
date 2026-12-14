@@ -65,6 +65,8 @@ from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, KvCacheConfig, MoeC
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from . import layer_truncation
+
 
 class BalanceMethod(IntEnum):
     NotModified = 1
@@ -643,6 +645,120 @@ class Runner:
             yield
         finally:
             tensorrt_llm._torch.model_config.load_pretrained_config = load_pretrained_config
+
+    @staticmethod
+    @contextlib.contextmanager
+    def truncate_layers_ctx(
+        checkpoint_dir: str, num_layers: Optional[int], reads_checkpoint: bool = True
+    ):
+        """Build the model at ``checkpoint_dir`` with only its first ``num_layers`` decoder layers.
+
+        Inside the context its config, per-layer quantization config and checkpoint weights hide
+        layers ``num_layers..`` (see ``layer_truncation``); other checkpoints (a drafter) are
+        untouched. A modeling_v2 route that pins the checkpoint's shape and refuses the truncated
+        config routes again on the original one. With ``reads_checkpoint`` (any load format but
+        DUMMY), raises on exit if no checkpoint key was hidden, so a renamed loader hook cannot
+        silently build the full model.
+        """
+        if num_layers is None:
+            yield
+            return
+        from tensorrt_llm._torch import model_config as model_config_module
+        from tensorrt_llm._torch.modeling_v2 import _router_index
+        from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_module
+
+        target = os.path.realpath(checkpoint_dir)
+        total = layer_truncation.checkpoint_num_layers(checkpoint_dir)
+        if total is None or total <= num_layers:
+            raise ValueError(
+                f"{checkpoint_dir}: cannot truncate to {num_layers} layers; its config.json "
+                f"states {total}"
+            )
+        hidden = [0]
+
+        def is_target(path) -> bool:
+            return path is not None and os.path.realpath(str(path)) == target
+
+        load_pretrained_config_orig = model_config_module.load_pretrained_config
+        from_pretrained_orig = ModelConfig.__dict__["from_pretrained"]
+        load_checkpoint_orig = model_loader_module._load_checkpoint_into_model
+        copy_weights_orig = model_loader_module._copy_weights_into_model
+        routes_orig = dict(_router_index.registered_routes())
+
+        def load_pretrained_config(model_name_or_path, *args, **kwargs):
+            config = load_pretrained_config_orig(model_name_or_path, *args, **kwargs)
+            if is_target(model_name_or_path):
+                cut = layer_truncation.truncate_config(config, num_layers)
+                logger.info(f"Layer-wise benchmarks: cut to {num_layers} layers: {', '.join(cut)}")
+            return config
+
+        def from_pretrained(cls, checkpoint_dir, *args, **kwargs):
+            model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
+            if not is_target(checkpoint_dir):
+                return model_config
+            if model_config.quant_config_dict:
+                layer_truncation.filter_layer_keys(
+                    model_config.quant_config_dict, num_layers, total
+                )
+            quant_config = model_config.quant_config
+            if quant_config is not None and quant_config.exclude_modules:
+                quant_config.exclude_modules = layer_truncation.renumber_layer_patterns(
+                    quant_config.exclude_modules, num_layers, total
+                )
+            return model_config
+
+        def copy_weights(model_load_weights, weights, *args, **kwargs):
+            dropped, moved = layer_truncation.filter_layer_keys(weights, num_layers, total)
+            hidden[0] += dropped
+            logger.info(
+                f"Layer-wise benchmarks: hid {dropped} checkpoint tensors of layers "
+                f"{num_layers}..{total - 1}, renumbered {moved} past {total - 1}"
+            )
+            return copy_weights_orig(model_load_weights, weights, *args, **kwargs)
+
+        def load_checkpoint(checkpoint_loader, checkpoint_dir, *, is_draft_model, **kwargs):
+            if is_draft_model or not is_target(checkpoint_dir):
+                return load_checkpoint_orig(
+                    checkpoint_loader, checkpoint_dir, is_draft_model=is_draft_model, **kwargs
+                )
+            model_loader_module._copy_weights_into_model = copy_weights
+            try:
+                return load_checkpoint_orig(
+                    checkpoint_loader, checkpoint_dir, is_draft_model=False, **kwargs
+                )
+            finally:
+                model_loader_module._copy_weights_into_model = copy_weights_orig
+
+        def route_on_original(route):
+            def wrapped(config, *args, **kwargs):
+                try:
+                    return route(config, *args, **kwargs)
+                except _router_index.NoTarget as why:
+                    logger.info(
+                        f"Layer-wise benchmarks: the route refused the {num_layers}-layer config "
+                        f"({why}); routing on the checkpoint's config, building {num_layers} layers"
+                    )
+                    with layer_truncation.untruncated(config.pretrained_config):
+                        return route(config, *args, **kwargs)
+
+            return wrapped
+
+        model_config_module.load_pretrained_config = load_pretrained_config
+        ModelConfig.from_pretrained = classmethod(from_pretrained)
+        model_loader_module._load_checkpoint_into_model = load_checkpoint
+        _router_index._ROUTES.update({a: route_on_original(r) for a, r in routes_orig.items()})
+        try:
+            yield
+        finally:
+            model_config_module.load_pretrained_config = load_pretrained_config_orig
+            ModelConfig.from_pretrained = from_pretrained_orig
+            model_loader_module._load_checkpoint_into_model = load_checkpoint_orig
+            _router_index._ROUTES.update(routes_orig)
+        if reads_checkpoint and not hidden[0]:
+            raise RuntimeError(
+                f"Layer-wise benchmarks: truncating to {num_layers} layers hid no checkpoint "
+                "tensor; the loader no longer copies weights through _copy_weights_into_model"
+            )
 
     @staticmethod
     @contextlib.contextmanager

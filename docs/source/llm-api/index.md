@@ -229,6 +229,23 @@ engine skip the warmup-only pass:
   eager warmup forward and, after a fallback, the discarded pass; `gen_cuda_graph_warmup_seconds`
   then covers only a fallback's warmup-only pass.
 
+### Skipping the Capture Pass's Eager Forwards (Prototype)
+
+Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1` keeps both passes but drops the eager
+forward that the capture pass runs right before each shape's capture, in the KV cache estimation
+executor and the final one alike, since the warmup-only pass already ran every shape. A capture
+still runs one when that pass did not run the kernels the capture will: when it ran in the
+autotuner's tuning mode (LoRA CUDA graphs), or when the ranks' agreement at its end still changed
+some of the tactics it tuned. It also runs one on every rank when a rank of the forward group runs
+without the switch, when only some of the ranks tune FlashInfer MXFP8 decode GEMMs (the optional
+FlashInfer op is missing on the others), or when the ranks cannot agree on skipping it (DWDP).
+
+- The switch is an alternative to `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`: the model engine raises an
+  error at construction when both are set.
+- A component that rebuilds its state in the eager forward rather than when the batch is prepared
+  would capture stale state without that forward, so compare a model's outputs with and without the
+  switch before relying on it.
+
 ## Unified Cache for Compiled Artifacts
 
 Set `TRTLLM_CACHE_DIR` before importing TensorRT-LLM to place its compiled
@@ -247,7 +264,18 @@ configured environment variable takes precedence.
 | `DG_JIT_CACHE_DIR` | `$HOME/.deep_gemm` | `deep_gemm` |
 | `TLLM_JIT_SHARE_DIR` | Not set: `/tmp/tllm-jit-<uid>/<launch>` for a launch of several processes per node (see below) | Not set (one directory per launch, see below) |
 | `TRTLLM_DG_CACHE_DIR` | Disabled | `trtllm_deep_gemm` |
+| `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
+
+The TRTLLM-Gen FMHA JIT cache reuses NVRTC-compiled kernels across processes by
+default. Set `TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable it. The key
+includes the Gen build signature, CUDA and CUTLASS version headers, and the NVRTC
+version. In-place edits of headers can leave the key unchanged and cause stale
+cache hits. Entries contain executable GPU code, so only trusted accounts may
+modify them or redirect the cache path through its parent directories or
+symlinks. Cross-account reuse requires granting read access. Cache cleanup is
+manual. Stop processes using the cache, then delete the effective cache
+directory or delete a single signature subdirectory.
 
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),
