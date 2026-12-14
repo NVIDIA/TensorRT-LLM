@@ -409,14 +409,15 @@ For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entrie
 
 ## Modeling V2 targets
 
-A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason. Kimi K3.1 Pro has no built-in model to fall back to, so `auto` fails with the reason too and `off` is not available: run it with `modeling_v2: auto` or `require`.
+A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason. Targets without a built-in model (Kimi K3.1 Pro and Nemotron Shortcut) have no fallback, so `auto` fails with the reason too and `off` is not available: run them with `modeling_v2: auto` or `require`.
 
 | Target | EPLB modes | Layouts |
 |---|---|---|
 | DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static, online | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
 | Kimi K3.1 Pro NVFP4 (`kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16`, SM107) | adaptive | the dep16 generation (or aggregated) server; a context server refuses `mode: adaptive` |
+| Nemotron Shortcut (`nemotron_shortcut`, SM100 and SM103) | static (BF16/MXFP8/NVFP4), online (MXFP8/NVFP4) | static: single-node layouts with EP > 1; online (`moe_tensor_parallel_size: 1` only): NVFP4 at `tp4_ep4`, `dep4`, `tp2_ep2`, `dep2`; MXFP8 at `tp4_ep4` (SM100/SM103) and `tp2_ep2` (SM103) |
 
-Every other target declines EPLB, so those deployments run the built-in model. A Kimi K3.1 deployment with `mode: adaptive` off the SM107 dep16 target fails: on SM100 and SM103 routing refuses `mode: adaptive`, and `moe_config.backend: MEGAMOE_CUTEDSL` for the NVFP4 export, with "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only".
+Every other target declines EPLB, so those deployments run the built-in model. For Nemotron Shortcut, online EPLB needs about 213 GiB of `/dev/shm` per node for NVFP4 (234 GiB with MTP) and 390 GiB for MXFP8 (see [Host OOM](../README.md#host-oom)), and with one-model MTP any explicit `initial_global_assignments` must include the MTP layer at index `num_hidden_layers`. A Kimi K3.1 deployment with `mode: adaptive` off the SM107 dep16 target fails: on SM100 and SM103 routing refuses `mode: adaptive`, and `moe_config.backend: MEGAMOE_CUTEDSL` for the NVFP4 export, with "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only".
 
 ### Run EPLB on the Modeling V2 target
 
