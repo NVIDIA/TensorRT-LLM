@@ -727,8 +727,8 @@ def test_kda_mtp_replay_history_follows_a_suspended_request(slot_taken):
 
 @pytest.mark.parametrize(
     "commits",
-    [True, False, "not_a_mamba_manager", "no_contract"],
-    ids=["replay_state", "other_state", "other", "no_contract"],
+    [True, False, "not_a_mamba_manager", "no_contract", "event_only"],
+    ids=["replay_state", "other_state", "other", "no_contract", "event_only"],
 )
 @pytest.mark.parametrize("num_contexts", [1, 3], ids=["mixed", "contexts_only"])
 def test_skip_drafting_commits_replay_states(commits, num_contexts):
@@ -757,8 +757,10 @@ def test_skip_drafting_commits_replay_states(commits, num_contexts):
         def update_mamba_states(self, **kwargs):
             calls.append(kwargs)
 
-    if commits == "no_contract":
+    if commits in ("no_contract", "event_only"):
         manager = SimpleNamespace(on_speculative_acceptance=lambda *args: events.append(args))
+        if commits == "event_only":
+            manager.commits_every_generation_step = True
     elif commits == "not_a_mamba_manager":
         manager = SimpleNamespace(
             commits_every_generation_step=True,
@@ -772,13 +774,15 @@ def test_skip_drafting_commits_replay_states(commits, num_contexts):
             [5, 6, 7], dtype=torch.int32
         ),
     )
-    state_indices = torch.tensor([4, 1, 2], dtype=torch.int32)
     attn_metadata = SimpleNamespace(
         num_seqs=3,
         num_contexts=num_contexts,
         kv_cache_manager=manager,
-        mamba_metadata=SimpleNamespace(state_indices=state_indices),
     )
+    if isinstance(manager, ReplayManager):
+        attn_metadata.mamba_metadata = SimpleNamespace(
+            state_indices=torch.tensor([4, 1, 2], dtype=torch.int32)
+        )
 
     out = SpecWorkerBase.skip_drafting(
         worker, None, None, None, torch.zeros(3, 8), attn_metadata, SimpleNamespace(), None
@@ -787,7 +791,7 @@ def test_skip_drafting_commits_replay_states(commits, num_contexts):
     assert out["next_new_tokens"].tolist() == [[5], [6], [7]]
     out["next_new_tokens"][0, 0] = 0
     assert out["new_tokens"].tolist() == [[5], [6], [7]]
-    if commits is not True or num_contexts == 3:
+    if commits not in (True, "event_only") or num_contexts == 3:
         assert events == []
         assert calls == []
         return
@@ -796,7 +800,9 @@ def test_skip_drafting_commits_replay_states(commits, num_contexts):
     assert (acceptance.num_contexts, acceptance.num_gens) == (1, 2)
     assert acceptance.num_accepted_tokens is out["new_tokens_lens"]
     assert acceptance.leaf_positions is None
+    if commits == "event_only":
+        return
     (call,) = calls
     assert call["attn_metadata"] is attn_metadata
     assert call["num_accepted_tokens"].tolist() == [1, 1, 1]
-    assert call["state_indices"] is state_indices
+    assert call["state_indices"] is attn_metadata.mamba_metadata.state_indices
