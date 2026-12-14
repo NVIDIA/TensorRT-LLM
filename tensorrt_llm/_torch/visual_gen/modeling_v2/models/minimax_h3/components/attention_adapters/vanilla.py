@@ -13,6 +13,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
 
 
 class H3VanillaAttention(H3AdapterBase):
@@ -44,9 +45,10 @@ class H3VanillaAttention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3VanillaAttention:
         """Construct ``H3VanillaAttention`` from a model config."""
-        del config, layer_idx, module_name
+        del config, layer_idx, module_name, runtime
         return cls(num_heads=num_heads, head_dim=head_dim)
 
     def forward(

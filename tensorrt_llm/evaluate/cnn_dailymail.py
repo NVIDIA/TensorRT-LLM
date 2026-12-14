@@ -119,7 +119,7 @@ class CnnDailymail(Evaluator):
                 random_seed: int, rouge_path: Optional[str],
                 apply_chat_template: bool, system_prompt: Optional[str],
                 max_input_length: int, max_output_length: int,
-                output_dir: Optional[str]) -> None:
+                output_dir: Optional[str]) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
         sampling_params = SamplingParams(
             max_tokens=max_output_length,
@@ -131,5 +131,6 @@ class CnnDailymail(Evaluator):
                                  apply_chat_template=apply_chat_template,
                                  system_prompt=system_prompt,
                                  output_dir=output_dir)
-        evaluator.evaluate(llm, sampling_params)
+        score = evaluator.evaluate(llm, sampling_params)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples

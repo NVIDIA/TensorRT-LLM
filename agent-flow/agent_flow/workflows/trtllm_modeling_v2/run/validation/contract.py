@@ -3,26 +3,20 @@
 
 """The contract: every check a run must pass, compiled from the resolved task spec.
 
-The contract is the run's definition of "done". It names each check by unit,
-gate and member, with a tier:
+The contract is the run's definition of "done". Its checks are the run's tests
+(``spec/verification.py``): the ones the flow derives from the spec
+(:func:`flow_tests`), as the spec's ``verification`` changes them, and the
+spec's own. Each test at each of its members is one check, keyed
+``<feature>:<test>@<member>``, run at the test's stage:
 
-- ``inner``: what shows a unit runs and scores (boot, accuracy, and the serve
-  gate where the spec turns it on or can derive it);
-- ``proof``: what proves a feature is on (acceptance, the disaggregated-serving
-  test), and the checks of each configuration variant (``spec/variants.py``);
-- ``delivery``: once every other required check has passed (the serve gate
-  at one rank). Its pass stands like any other, and it runs again when a task
-  that claims it lands.
+- A ``landing`` check runs when a landing claims it. Its pass can stand on a later tree.
+- A ``delivery`` check runs once the landing stage holds. It needs a pass on the final
+  target or proof that the inputs it measured are unchanged.
 
-A check runs when the task that claims it lands. Verdicts are appended to
-``contract_status.jsonl`` as gates return, keyed by unit. Delivery evaluates
-the contract (:func:`evaluate`): every required check's latest verdict must
-have passed. A check that passed stands, whatever landed after it. A verdict
-that failed counts on the state of the target it measured (its ``marker``):
-once the target has changed the check is missing, and runs again. A verdict
-recorded with other ``inputs`` (:func:`check_inputs`) is dropped. A check
-passes by its own verdict only. Before delivery one check has passed on the
-final tree (:func:`confirmed`).
+Gates append verdicts to ``contract_status.jsonl``. Delivery evaluates the latest verdict for
+each required check (:func:`evaluate`). The spec inputs (:func:`check_inputs`) and any extra
+check that judged the result must still match. A failure becomes outstanding when the target
+it measured changes. Before delivery a check must also confirm the final tree (:func:`confirmed`).
 
 The first state of the target on which the first unit's bring-up checks hold
 (:func:`bringup_checks`) is where the bring-up was delivered. The first on
@@ -34,13 +28,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field, fields
+import math
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import yaml
 
-from ...checks import check_config, disagg, serve
+from ...checks import check_config, serve
 from ...checks.accuracy import resolve_discriminators
 from ...checks.check_config import (
     load_llm_api_options,
@@ -50,6 +45,7 @@ from ...checks.check_config import (
 )
 from ...infra.files import write_text_atomic
 from ...spec import variants as variants_mod
+from ...spec import verification as verification_mod
 from ...spec.task_schema import (
     DISAGG_FEATURE,
     PROFILE_BRINGUP,
@@ -63,10 +59,21 @@ from ...spec.task_schema import (
     profile_of,
     resolve_per_unit,
 )
-
-TIER_INNER = "inner"
-TIER_PROOF = "proof"
-TIER_DELIVERY = "delivery"
+from ...spec.verification import (
+    BOOT,
+    E2E,
+    ORIGIN_FLOW,
+    RUN_DATASETS,
+    RUN_DISAGG,
+    RUN_PYTEST,
+    RUN_SERVE,
+    SERVE,
+    SERVE_ONE_RANK,
+    STAGE_DELIVERY,
+    STAGE_LANDING,
+)
+from ...spec.verification import DATASET_ACCEPTANCE as ACCEPTANCE
+from ...spec.verification import DATASET_GENERATE as GENERATE
 
 CONTRACT_FILENAME = "contract.yaml"
 STATUS_FILENAME = "contract_status.jsonl"
@@ -77,22 +84,50 @@ MILESTONE_FILENAME = "correctness.jsonl"
 #: (its benchmark, and its boot where it owes one), or every required check.
 MILESTONE_BRINGUP = "bringup"
 MILESTONE_CORRECTNESS = "correctness"
+#: The benchmark of a unit whose spec names none.
+DEFAULT_BENCHMARK = verification_mod.DEFAULT_BENCHMARK
+#: Seconds one of the flow's e2e tests may take at one member, unless ``verification`` says.
+E2E_TIMEOUT_S = 4 * 60 * 60
+
+#: What each of the flow's tests proves, as the contract and the report say it.
+_PURPOSE: dict[str, str] = {
+    E2E: "the engine starts, answers the boot prompts and scores its benchmark (and accepts "
+    "its drafts, on a speculator) on one load",
+    BOOT: "the engine starts and answers the boot prompts (and accepts its drafts, on a "
+    "speculator)",
+    SERVE: "trtllm-serve starts and answers the boot prompts",
+    SERVE_ONE_RANK: "trtllm-serve on one rank starts and answers the boot prompts",
+    DISAGG_FEATURE: "the disaggregated-serving test passes",
+}
 
 
 @dataclass(frozen=True)
 class Check:
-    """One check: a gate, at one member, for one unit."""
+    """One check: a test (``gate`` is its name), at one member, for one feature, run at one stage."""
 
     unit: str
     gate: str
     member: str
-    tier: str
+    stage: str
     required: bool = True
     #: What the check reads from outside the checkout, as a digest; see :func:`check_inputs`.
     inputs: str = field(default="", compare=False)
     #: The check whose verdict on the same target this one needs first: the unit's
     #: benchmark at the same member, for a variant whose anchor is relative.
     after: str = field(default="", compare=False)
+    #: How its test runs (``verification.RUN_*``).
+    runner: str = field(default=RUN_DATASETS, compare=False)
+    #: Whether it judges the engine's answers by a score: a benchmark, or the disaggregated test.
+    scores: bool = field(default=False, compare=False)
+    #: Who declared its test (``verification.ORIGIN_*``).
+    origin: str = field(default=ORIGIN_FLOW, compare=False)
+    #: The check whose pass on the same target answers this one: it measures this
+    #: one's datasets, and more, on the same engine with the same settings
+    #: (:func:`answering`). Empty for one that always runs itself.
+    answered_by: str = field(default="", compare=False)
+    #: Names of extra-check functions judging this check (``verification``'s ``extra_checks``).
+    extra_checks: tuple[str, ...] = field(default=(), compare=False)
+    benchmarks: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def key(self) -> str:
@@ -113,14 +148,14 @@ class Contract:
     def required(self) -> tuple[Check, ...]:
         return tuple(c for c in self.checks if c.required)
 
-    def by_tier(self, tier: str) -> tuple[Check, ...]:
-        return tuple(c for c in self.checks if c.tier == tier)
+    def by_stage(self, stage: str) -> tuple[Check, ...]:
+        return tuple(c for c in self.checks if c.stage == stage)
 
     def as_dict(self) -> dict[str, Any]:
+        sparse = ("inputs", "after", "scores", "answered_by", "extra_checks", "benchmarks")
         out: dict[str, Any] = {
             "checks": [
-                {k: v for k, v in asdict(c).items() if k not in ("inputs", "after") or v}
-                for c in self.checks
+                {k: v for k, v in asdict(c).items() if k not in sparse or v} for c in self.checks
             ]
         }
         if self.notes:
@@ -131,14 +166,138 @@ class Contract:
 
     def render(self) -> str:
         """A markdown table, one row per check."""
-        lines = ["| unit | gate | member | tier | required |", "|---|---|---|---|---|"]
+        lines = [
+            "| feature | test | member | stage | from | required |",
+            "|---|---|---|---|---|---|",
+        ]
         for c in self.checks:
             lines.append(
-                f"| {c.unit} | {c.gate} | {c.member} | {c.tier} | {'yes' if c.required else 'no'} |"
+                f"| {c.unit} | {c.gate} | {c.member} | {c.stage} | {c.origin} | "
+                f"{'yes' if c.required else 'no'} |"
             )
         if self.notes:
             lines += ["", *(f"- {note}" for note in self.notes)]
         return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class LandingBudget:
+    """Advisory breakdown of ``landing`` vs ``delivery`` checks and reference run time."""
+
+    landing_checks: int
+    delivery_checks: int
+    #: Sum of estimated pure run time (minutes, excluding model load) across required
+    #: ``landing`` checks that run on their own (not answered by another check).
+    estimated_minutes: float
+    #: Required ``landing`` checks with no catalog timing estimate (custom ``pytest`` / disagg test).
+    unestimated_checks: int = 0
+    #: Non-blocking hints for keeping ``landing`` lean (heavy datasets, thinking mode, over budget).
+    warnings: tuple[str, ...] = ()
+
+    def summary_line(self) -> str:
+        """One-line stage breakdown with the reference ``landing`` run-time estimate."""
+        details: list[str] = []
+        if self.estimated_minutes > 0:
+            details.append(
+                f"~{round(self.estimated_minutes)} min est. run time on ~1T-class MoE ref, "
+                "excl. model load"
+            )
+        if self.unestimated_checks:
+            prefix = "+ " if details else ""
+            details.append(f"{prefix}{self.unestimated_checks} unestimated")
+        landing = f"{self.landing_checks} landing"
+        if details:
+            landing += f" ({'; '.join(details)})"
+        return f"stages: {landing}, {self.delivery_checks} delivery"
+
+    def render(self) -> str:
+        """The summary line followed by any advisory warnings."""
+        lines = [self.summary_line()]
+        for warning in self.warnings:
+            lines.append(f"- warning: {warning}")
+        return "\n".join(lines)
+
+
+def _effective_evaluator_kwargs(
+    spec: Mapping[str, Any], test: verification_mod.Test
+) -> dict[str, Any]:
+    """``accuracy.evaluator_kwargs`` with ``test.evaluator_kwargs`` laid over it."""
+    merged = dict((spec.get("accuracy") or {}).get("evaluator_kwargs") or {})
+    merged.update(test.evaluator_kwargs or {})
+    return merged
+
+
+def landing_budget(
+    task_data: Mapping[str, Any], contract: Contract, world_size: int
+) -> LandingBudget:
+    """Summarize ``landing`` vs ``delivery`` checks and warn when ``landing`` looks heavy.
+
+    Estimates use :data:`verification.DATASET_REF_MINUTES` (pure run time excluding model
+    load on a ~1T-class MoE reference) and skip checks answered by another check.
+    Advisory only: never rejects a spec or blocks launch.
+    """
+    tests = {(t.feature, t.name): t for t in run_tests(task_data, world_size)}
+    specs: dict[str, Mapping[str, Any]] = {}
+    required = contract.required()
+    landing = [c for c in required if c.stage == STAGE_LANDING]
+    delivery = [c for c in required if c.stage == STAGE_DELIVERY]
+    landing_keys = {c.key for c in landing}
+
+    estimated = 0.0
+    unestimated = 0
+    heavy_hits: list[str] = []
+    thinking_hits: list[str] = []
+
+    for check in landing:
+        # An answer that runs only at delivery does not run at landing, so the check runs itself.
+        if check.answered_by in landing_keys:
+            continue
+        test = tests.get((check.unit, check.gate))
+        if test is None:
+            unestimated += 1
+            continue
+        if variants_mod.is_variant(task_data, check.unit) and check.unit not in specs:
+            specs[check.unit] = check_config.variant_spec(
+                task_data, check.unit, world_size=world_size
+            )
+        spec = specs.get(check.unit, task_data)
+        kwargs = _effective_evaluator_kwargs(spec, test)
+
+        minutes = verification_mod.estimate_run_minutes(test, evaluator_kwargs=kwargs)
+        if minutes is None:
+            unestimated += 1
+            continue
+        estimated += minutes
+
+        heavy = [d for d in test.datasets if d in verification_mod.HEAVY_DATASETS]
+        if heavy:
+            heavy_hits.append(f"{check.key} ({', '.join(heavy)})")
+        if verification_mod.thinking_enabled(kwargs) and any(
+            b not in verification_mod.LONG_OUTPUT_BENCHMARKS for b in test.benchmarks
+        ):
+            thinking_hits.append(check.key)
+
+    warnings: list[str] = []
+    if heavy_hits:
+        warnings.append(
+            "heavy benchmark(s) at landing: "
+            + ", ".join(heavy_hits)
+            + " — consider setting stage: delivery"
+        )
+    if thinking_hits:
+        warnings.append(
+            "enable_thinking: true on landing benchmark(s): "
+            + ", ".join(thinking_hits)
+            + " (5-20x longer decode) — consider disabling thinking at landing or setting "
+            "stage: delivery"
+        )
+    return LandingBudget(
+        landing_checks=len(landing),
+        delivery_checks=len(delivery),
+        estimated_minutes=round(estimated, 1),
+        unestimated_checks=unestimated,
+        warnings=tuple(warnings),
+    )
 
 
 def _per_unit(key: str) -> Callable[[Mapping[str, Any], str], Any]:
@@ -158,15 +317,12 @@ def _options(accuracy: Mapping[str, Any], unit: str) -> Any:
         return {"unreadable": str(path)}
 
 
-#: The accuracy-block keys the accuracy gate reads through a resolver, and
+#: The accuracy-block keys a check reads through a resolver, and
 #: that resolver.
 _ACCURACY_RESOLVERS: dict[str, Callable[[Mapping[str, Any], str], Any]] = {
     "llm_api_options": _options,
     "discriminators": resolve_discriminators,
-    **{
-        key: _per_unit(key)
-        for key in ("benchmark", "benchmark_args", "reference_yaml", "model_key", "samples")
-    },
+    **{key: _per_unit(key) for key in ("reference_yaml", "model_key")},
 }
 
 
@@ -221,14 +377,19 @@ def _for_unit(value: Any, unit: str, others: set[str]) -> list[Any]:
 
 
 def check_inputs(
-    task_data: Mapping[str, Any], unit: str, gate: str, member: str, features: Sequence[str]
+    task_data: Mapping[str, Any],
+    test: verification_mod.Test,
+    member: str,
+    features: Sequence[str],
 ) -> str:
-    """What a check reads from outside the checkout, as one digest.
+    """What ``test``'s check at ``member`` reads from outside the checkout, as one digest.
 
-    Every file outside the checkout the spec names is read by content.
-    Conservative: a change anywhere in what applies to the unit makes its
-    checks stale; one another unit's entry alone does not.
+    The test as the run declares it (less its purpose and who declared it),
+    and every file outside the checkout the spec names, by content.
+    Conservative: a change anywhere in what applies to its feature makes its
+    checks stale; one another feature's entry alone does not.
     """
+    unit = test.feature
     accuracy = task_data.get("accuracy") or {}
     repo = str(task_data.get("trtllm_repo_path") or "")
     try:
@@ -247,8 +408,16 @@ def check_inputs(
     # A block holding other units' entries alone says nothing to this one.
     entries = {k: v for k, v in entries.items() if v != ["run", {}]}
     environment = task_data.get("environment") or {}
+    # A setting the test leaves unset is not part of what it reads, so specs that set
+    # none of them keep their digests.
+    declared = {
+        k: v
+        for k, v in asdict(test).items()
+        if k not in ("purpose", "origin")
+        and not (k in ("config", "evaluator_kwargs", "extra_checks") and not v)
+    }
     payload = {
-        "gate": gate,
+        "test": declared,
         "member": member,
         "features": sorted(str(f) for f in features),
         "checkpoint": task_data.get("checkpoint_path"),
@@ -258,6 +427,9 @@ def check_inputs(
         "env": environment.get("env") if isinstance(environment, Mapping) else None,
         "variant": variants_mod.variants(task_data).get(unit),
     }
+    if test.whole_model:
+        # A pass predating the worker's ModelCore observation cannot attest to this target.
+        payload["model_core"] = [task_data.get("target"), task_data.get("arch"), "worker-class-v1"]
     text = json.dumps(_with_contents(payload, checkout), sort_keys=True, default=str)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
@@ -270,22 +442,13 @@ def _width(member: str) -> int:
         return 0
 
 
-def benchmark_members(task_data: Mapping[str, Any], unit: str, members: Sequence[str]) -> list[str]:
-    """Where ``unit``'s accuracy benchmark runs: every member, or the one ``benchmark_members`` names."""
-    named = (task_data.get("accuracy") or {}).get("benchmark_members")
-    return [str(named)] if named in members else list(members)
-
-
 def benchmark_member(task_data: Mapping[str, Any], members: Sequence[str]) -> tuple[str, str]:
-    """The one member of ``members`` a configuration variant's benchmark runs at, and why.
+    """The one member of ``members`` a single-member benchmark runs at, and why.
 
-    The member ``accuracy.benchmark_members`` names; else an attention-DP member,
-    whose served engine takes the most paths (the router, dummy requests, per-rank
-    caches); else the widest, the cheapest to start among equals.
+    An attention-DP member first, whose served engine takes the most paths (the
+    router, dummy requests, per-rank caches); else the widest, the cheapest to
+    start among equals.
     """
-    named = (task_data.get("accuracy") or {}).get("benchmark_members")
-    if named in members:
-        return str(named), "named in accuracy.benchmark_members"
     ranked = order_members_by_cost(list(members))
     for member in ranked:
         if parse_parallel_segment(member)[0] == "dep":
@@ -293,47 +456,95 @@ def benchmark_member(task_data: Mapping[str, Any], members: Sequence[str]) -> tu
     return max(ranked, key=_width), "the widest"
 
 
-def relative_to(base: str, gate: str, member: str, owned: Collection[str]) -> str:
-    """The unit's check a relative variant's ``gate`` at ``member`` is judged against; "" if none.
+def test_members(
+    task_data: Mapping[str, Any], test: verification_mod.Test, world_size: int
+) -> list[str]:
+    """Where ``test`` runs, one check each.
 
-    Only a benchmark has one: the unit's own benchmark at the same member, when
-    the contract owes it (``owned``).
+    Its members; every member of its feature for ``all``; the feature's cheapest
+    for a test of datasets that names none. A stated disaggregated deployment
+    runs once at its feature's benchmark member. A module or per-node gang pytest
+    test runs once, recorded at ``tp<N>`` for its devices.
     """
-    key = f"{base}:{gate}@{member}"
-    return key if gate.startswith("accuracy[") and key in owned else ""
+    if test.runner == RUN_DISAGG:
+        if test.members and list(test.members) != [verification_mod.ALL_MEMBERS]:
+            return list(test.members)
+        everywhere = order_members_by_cost(members_for(task_data, test.feature, world_size))
+        return [benchmark_member(task_data, everywhere)[0]]
+    if not test.whole_model:
+        return [verification_mod.module_member(test.devices or 1)]
+    if test.members and list(test.members) != [verification_mod.ALL_MEMBERS]:
+        return list(test.members)
+    if variants_mod.is_variant(task_data, test.feature):
+        spec = check_config.variant_spec(task_data, test.feature, world_size=world_size)
+        everywhere = order_members_by_cost(members_for(spec, test.feature, world_size))
+    else:
+        everywhere = order_members_by_cost(members_for(task_data, test.feature, world_size))
+    return everywhere if test.members else everywhere[:1]
 
 
-def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
-    """Every check the run's units and delivery owe, in the order they run.
+def _test(
+    name: str,
+    feature: str,
+    purpose: str,
+    runner: str,
+    members: Sequence[str],
+    *,
+    datasets: Sequence[str] = (),
+    stage: str = STAGE_LANDING,
+    timeout: int = verification_mod.DEFAULT_TIMEOUT_S,
+) -> verification_mod.Test:
+    return verification_mod.Test(
+        name=name,
+        feature=feature,
+        purpose=purpose,
+        runner=runner,
+        datasets=tuple(datasets),
+        members=tuple(members),
+        stage=stage,
+        timeout=timeout,
+        origin=verification_mod.ORIGIN_FLOW,
+    )
 
-    Every check carries its :func:`check_inputs`.
 
-    A unit or variant owes no boot at a member where its benchmark or its
-    acceptance gate loads the same engine, unless the boot observes what those
-    do not (:func:`_boot_observes`): a check that starts the engine and
-    scores it has shown that it starts.
+def flow_tests(
+    task_data: Mapping[str, Any], world_size: int, notes: list[str] | None = None
+) -> list[verification_mod.Test]:
+    """The tests the flow derives from the spec, before ``verification`` changes them.
 
-    Each unit owes what its profile (``task_schema.profile_of``) asks:
-    ``smoke`` its boot alone, ``bringup`` its checks at its cheapest member,
-    ``certified`` the serve gate and each variant's benchmark at every member. ``disagg`` owes its
-    disaggregated-serving test alone, once (``checks/disagg.py``): its boot and
-    accuracy would run one aggregated engine, which the units before it prove.
-    A storage or scheduling variant (one with no acceptance gate) boots at
-    every member of its unit and runs its benchmark at one
-    (:func:`benchmark_member`) unless it names its members; a variant of
-    ``disagg`` owes nothing of its own, its axis being proven on core. A
-    ``smoke`` or ``bringup`` run owes no variant and no delivery check.
+    Per unit, by its profile (``task_schema.profile_of``):
+
+    - ``e2e``: one engine per member that boots, answers the boot prompts and
+      scores the benchmark, and, on a target that implements a speculator,
+      measures its acceptance;
+    - ``serve`` when the spec serves (``serve.ServeSpec.from_task``), at one member;
+    - ``disagg`` for the ``disagg`` feature alone: its disaggregated-serving
+      test, once (``checks/disagg.py``); its engines are aggregated ones the
+      units before it prove.
+
+    ``smoke`` owes ``boot`` alone, ``bringup`` its tests at the cheapest member,
+    ``certified`` each variant's benchmark at every member. Each configuration
+    variant runs its ``gates`` (``spec/variants.py``): ``e2e`` with the benchmark at
+    one member (:func:`benchmark_member`) unless it names its members, ``boot``
+    at its other members and, for a storage or scheduling variant, at every
+    member of its unit; a variant of ``disagg`` owes nothing of its own. A
+    ``smoke`` or ``bringup`` run owes no variant and no delivery test. Last,
+    ``serve_one_rank`` at delivery: the last unit served on one rank.
     """
-    accuracy = task_data.get("accuracy") or {}
-    serving = serve.ServeSpec.from_task(task_data).enabled
+    notes = notes if notes is not None else []
+    declared = verification_mod.entries(task_data)
     units = assembly_units(task_data)
     lean = profile_of(task_data) in (PROFILE_SMOKE, PROFILE_BRINGUP)
-    checks: list[Check] = []
-    notes: list[str] = []
-    # What confirms the final tree: the last unit's benchmark, else the last variant's, else
-    # (boots alone) the last boot.
-    confirm = variant_confirm = boot_alone = ""
-    reuses = {kv.name for kv in check_config.launch_kv_caches(task_data) if kv.reuse}
+    timeout = E2E_TIMEOUT_S
+    out: list[verification_mod.Test] = []
+
+    def add(
+        name: str, feature: str, purpose: str, runner: str, members: Sequence[str], **kw
+    ) -> None:
+        if members:
+            kw.setdefault("timeout", timeout)
+            out.append(_test(name, feature, purpose, runner, members, **kw))
+
     for index, unit in enumerate(units):
         level = profile_of(task_data, unit)
         members = order_members_by_cost(members_for(task_data, unit, world_size))
@@ -343,134 +554,366 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
                 f"{', '.join(members[1:])}"
             )
             members = members[:1]
-        features = units[1 : index + 1]
-        implemented = set(features)
-
-        def add(gate: str, tier: str, at=members, unit=unit, features=features) -> None:
-            for m in at:
-                inputs = check_inputs(task_data, unit, gate, m, features)
-                checks.append(Check(unit, gate, m, tier, inputs=inputs))
-
+        implemented = set(units[1 : index + 1])
         if unit == DISAGG_FEATURE:
-            # The test sets its own engines' layout on one node: it runs once, at the
-            # member the request validates fully (benchmark_member).
-            member, why = benchmark_member(task_data, members)
-            add(disagg.GATE_NAME, TIER_PROOF, at=[member])
-            notes.append(
-                f"{unit}: its disaggregated-serving test alone proves it, once at {member} "
-                f"({why}); its boot and accuracy would run one aggregated engine"
-            )
+            disagg_entries = [name for (feat, name) in declared if feat == DISAGG_FEATURE]
+            if not disagg_entries or E2E in disagg_entries:
+                member, why = benchmark_member(task_data, members)
+                add(
+                    E2E,
+                    unit,
+                    _PURPOSE[DISAGG_FEATURE],
+                    RUN_DISAGG,
+                    [member],
+                    datasets=[DEFAULT_BENCHMARK],
+                    timeout=verification_mod.DEFAULT_DISAGG_TIMEOUT_S,
+                )
+                notes.append(
+                    f"{unit}: its disaggregated-serving test proves it at {member} "
+                    f"({why}); its boot and accuracy would run one aggregated engine"
+                )
             continue
         if level == PROFILE_SMOKE:
-            add("boot", TIER_INNER)
+            add(BOOT, unit, _PURPOSE[BOOT], RUN_DATASETS, members, datasets=[GENERATE])
             notes.append(f"{unit}: the smoke profile owes its boot alone")
-            boot_alone = Check(unit, "boot", members[0], TIER_INNER).key if members else boot_alone
             continue
-        benchmark = resolve_per_unit(accuracy, "benchmark", unit) or "accuracy"
-        benchmarked = benchmark_members(task_data, unit, members)
-        drafts = bool(SPECULATORS & implemented)
-        loaded = set(members) if drafts else set(benchmarked)
-        if _boot_observes(unit in reuses, drafts, "multimodal" in implemented):
-            loaded = set()
-        add("boot", TIER_INNER, at=[m for m in members if m not in loaded])
-        if loaded:
-            notes.append(
-                f"{unit}: no boot at {', '.join(m for m in members if m in loaded)}; a stronger "
-                "check loads the same engine there"
-            )
-        add(f"accuracy[{benchmark}]", TIER_INNER, at=benchmarked)
-        if benchmarked:
-            confirm = Check(unit, f"accuracy[{benchmark}]", benchmarked[0], TIER_INNER).key
-        if serving:
-            add(serve.GATE_NAME, TIER_INNER, at=[serve.serve_member(members)])
+        benchmark = DEFAULT_BENCHMARK
         # Speculative decoding preserves the output distribution by construction, so a
         # draft path that computes the wrong thing passes boot and accuracy and shows
         # only as speed: per-prompt acceptance is the detector.
-        if drafts:
-            add("acceptance", TIER_PROOF)
+        drafts = [ACCEPTANCE] if SPECULATORS & implemented else []
+        add(
+            E2E, unit, _PURPOSE[E2E], RUN_DATASETS, members, datasets=[GENERATE, benchmark, *drafts]
+        )
+        explicit_serve = declared.get((unit, SERVE))
+        if serve.ServeSpec.from_task(task_data, unit).enabled or (
+            explicit_serve and explicit_serve.get("enabled") is True
+        ):
+            add(
+                SERVE,
+                unit,
+                _PURPOSE[SERVE],
+                RUN_SERVE,
+                [serve.serve_member(members)],
+                datasets=[GENERATE],
+                timeout=serve.BOOT_TIMEOUT_S,
+            )
     for name in () if lean else variants_mod.variants(task_data):
         level = profile_of(task_data, name)
         if level == PROFILE_BRINGUP:
             notes.append(f"{name}: the bringup profile gates no configuration variant")
             continue
-        spec = check_config.variant_spec(task_data, name, world_size=world_size)
-        members = order_members_by_cost(members_for(spec, name, world_size))
         base = variants_mod.base_unit(task_data, name)
-        built = units[1 : units.index(base) + 1] if base in units else []
         if base == DISAGG_FEATURE:
             notes.append(f"{name}: a variant of {base} owes no check; its axis is proven on core")
             continue
-        benchmark = resolve_per_unit(spec.get("accuracy") or {}, "benchmark", name) or "accuracy"
-        gate_names = {
-            "boot": "boot",
-            "accuracy": f"accuracy[{benchmark}]",
-            "acceptance": "acceptance",
-        }
-        gates = variants_mod.variant_gates(task_data, name)
-        if level == PROFILE_SMOKE:
-            gates = ("boot",)
+        spec = check_config.variant_spec(task_data, name, world_size=world_size)
+        members = order_members_by_cost(members_for(spec, name, world_size))
         everywhere = order_members_by_cost(members_for(task_data, base, world_size))
-        named = variants_mod.variants(task_data)[name].get("members")
-        relative = variants_mod.anchor_state(task_data, name) == variants_mod.ANCHOR_RELATIVE
-        if relative and "accuracy" in gates:
+        benchmark = DEFAULT_BENCHMARK
+        gates = ("boot",) if level == PROFILE_SMOKE else variants_mod.variant_gates(task_data, name)
+        drafts = [ACCEPTANCE] if "acceptance" in gates else []
+        if variants_mod.anchor_state(task_data, name) == variants_mod.ANCHOR_RELATIVE and (
+            "accuracy" in gates
+        ):
             notes.append(f"{name}: its anchor is {base}'s own score at the same member and target")
         scored = members if "accuracy" in gates else []
+        named = variants_mod.variants(task_data)[name].get("members")
         if scored and not named and level != PROFILE_CERTIFIED and len(scored) > 1:
             member, why = benchmark_member(spec, members)
             scored = [member]
             notes.append(f"{name}: accuracy at {member} ({why}); its other members boot")
-        loaded = set(members) if "acceptance" in gates else set(scored)
-        if check_config.sets_chunking(task_data, name) or _boot_observes(
-            name in reuses, "acceptance" in gates, "multimodal" in built
-        ):
-            loaded = set()
-        for gate in gates:
-            at = members
-            if gate == "boot":
-                if "acceptance" not in gates:
-                    at = [*members, *(m for m in everywhere if m not in members)]
-                at = [m for m in at if m not in loaded]
-            elif gate == "accuracy":
-                at = scored
-                if scored:
-                    variant_confirm = Check(name, gate_names[gate], scored[0], TIER_PROOF).key
-            owned = {c.key for c in checks}
-            checks.extend(
-                Check(
-                    name,
-                    gate_names[gate],
-                    m,
-                    TIER_PROOF,
-                    inputs=check_inputs(spec, name, gate_names[gate], m, built),
-                    after=relative_to(base, gate_names[gate], m, owned) if relative else "",
-                )
-                for m in at
-            )
+        if scored:
+            add(E2E, name, _PURPOSE[E2E], RUN_DATASETS, scored,
+                datasets=[GENERATE, benchmark, *drafts])  # fmt: skip
+            rest = [m for m in members if m not in scored]
+        else:
+            add(E2E, name, _PURPOSE[E2E], RUN_DATASETS, members if drafts else [],
+                datasets=[GENERATE, *drafts])  # fmt: skip
+            rest = [] if drafts else list(members)
+        if not drafts:
+            rest += [m for m in everywhere if m not in members]
+        if drafts or "boot" in gates:
+            add(BOOT, name, _PURPOSE[BOOT], RUN_DATASETS, rest, datasets=[GENERATE, *drafts])
     if lean and variants_mod.variants(task_data):
         notes.append(
             f"the {profile_of(task_data)} profile gates no configuration variant: "
             + ", ".join(variants_mod.variants(task_data))
         )
-    last_features = units[1:]
-    if units and serving and not lean:
-        last = units[-1]
-        single = serve.delivery_member(members_for(task_data, last, world_size))
-        if single is not None:
-            inputs = check_inputs(task_data, last, serve.GATE_NAME, single, last_features)
-            checks.append(Check(last, serve.GATE_NAME, single, TIER_DELIVERY, inputs=inputs))
+    if units and not lean:
+        last_unit = units[-1]
+        explicit_one_rank = declared.get((last_unit, SERVE_ONE_RANK))
+        if serve.ServeSpec.from_task(task_data, last_unit).enabled or (
+            explicit_one_rank and explicit_one_rank.get("enabled") is True
+        ):
+            single = serve.delivery_member(members_for(task_data, last_unit, world_size))
+            if single is not None:
+                add(
+                    SERVE_ONE_RANK,
+                    last_unit,
+                    _PURPOSE[SERVE_ONE_RANK],
+                    RUN_SERVE,
+                    [single],
+                    datasets=[GENERATE],
+                    stage=STAGE_DELIVERY,
+                    timeout=serve.BOOT_TIMEOUT_S,
+                )
+    return out
+
+
+def run_tests(
+    task_data: Mapping[str, Any], world_size: int, notes: list[str] | None = None
+) -> list[verification_mod.Test]:
+    """The run's tests: the flow's (:func:`flow_tests`) as ``verification`` changes them, then the spec's own."""
+    try:
+        return verification_mod.apply(flow_tests(task_data, world_size, notes), task_data)
+    except ValueError as exc:
+        raise TaskSchemaError(str(exc)) from exc
+
+
+def generates_e2e(contract: Contract) -> bool:
+    """Whether the run writes the target's e2e test (``run/startup/e2e_tests.py``).
+
+    It does when it owes a check of a test of datasets: each such check is a case of it.
+    """
+    return any(c.runner == RUN_DATASETS for c in contract.checks)
+
+
+def e2e_pytest_nodes(task_data: Mapping[str, Any], world_size: int) -> dict[str, tuple[str, ...]]:
+    """The pytest nodes each feature's ``e2e`` test runs instead of datasets, by feature.
+
+    A run that writes no e2e test (:func:`generates_e2e`) delivers these as its
+    target's CI test (``checks/delivery.check_ci_test_registration``).
+    """
+    out: dict[str, tuple[str, ...]] = {}
+    for test in run_tests(task_data, world_size):
+        if test.name != E2E or test.runner != RUN_PYTEST:
+            continue
+        nodes = dict.fromkeys(
+            node
+            for member in test_members(task_data, test, world_size)
+            for node in test.node_ids(member)
+        )
+        if nodes:
+            out[test.feature] = tuple(nodes)
+    return out
+
+
+def _built(task_data: Mapping[str, Any], units: Sequence[str], feature: str) -> list[str]:
+    """The features the target of ``feature`` implements (a variant's unit's)."""
+    unit = (
+        variants_mod.base_unit(task_data, feature)
+        if variants_mod.is_variant(task_data, feature)
+        else feature
+    )
+    return list(units[1 : units.index(unit) + 1]) if unit in units else []
+
+
+def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
+    """Every check the run owes: each test (:func:`run_tests`) at each of its members, in order.
+
+    Every check carries its :func:`check_inputs`. A configuration variant's
+    benchmark whose anchor is relative runs after its unit's at the same
+    member (:attr:`Check.after`).
+    """
+    notes: list[str] = []
+    tests = run_tests(task_data, world_size, notes)
+    units = assembly_units(task_data)
+    checks: list[Check] = []
+    specs: dict[str, Mapping[str, Any]] = {}
+    for test in tests:
+        feature = test.feature
+        if variants_mod.is_variant(task_data, feature) and feature not in specs:
+            specs[feature] = check_config.variant_spec(task_data, feature, world_size=world_size)
+        spec = specs.get(feature, task_data)
+        built = _built(task_data, units, feature)
+        relative = bool(relative_benchmark(task_data, test, tests))
+        base = variants_mod.base_unit(task_data, feature) if relative else ""
+        members = test_members(task_data, test, world_size)
+        for member in members:
+            after = ""
+            if relative:
+                after = next(
+                    (
+                        c.key
+                        for c in checks
+                        if (c.unit, c.gate, c.member) == (base, verification_mod.E2E, member)
+                    ),
+                    "",
+                )
+            checks.append(
+                Check(
+                    feature,
+                    test.name,
+                    member,
+                    test.stage,
+                    inputs=check_inputs(spec, test, member, built),
+                    after=after,
+                    runner=test.runner,
+                    scores=test.scores,
+                    benchmarks=test.benchmarks,
+                    origin=test.origin,
+                    extra_checks=tuple(test.extra_checks),
+                )
+            )
+        if test.origin != verification_mod.ORIGIN_FLOW:
+            where = ", ".join(members) if test.whole_model else f"{test.devices} device(s), once"
+            whose = (
+                "the spec's own"
+                if test.origin == verification_mod.ORIGIN_SPEC
+                else ("the flow's, changed by the spec")
+            )
+            notes.append(
+                f"{feature}: `{test.name}`, {whose}, at {test.stage} ({where})"
+                + (f": {test.purpose}" if test.purpose else "")
+            )
+    by_name = {(t.feature, t.name): t for t in tests}
+    checks = answering(task_data, checks, by_name, notes)
     return Contract(
-        checks=tuple(checks), notes=tuple(notes), confirm=confirm or variant_confirm or boot_alone
+        checks=tuple(checks),
+        notes=tuple(notes),
+        confirm=_confirm(checks, units, list(variants_mod.variants(task_data))),
     )
 
 
-def _boot_observes(reuses: bool, drafts: bool, multimodal: bool) -> bool:
-    """Whether a boot observes what a benchmark or an acceptance load of the same engine does not.
+def benchmark_rows(
+    task_data: Mapping[str, Any], world_size: int, *, standalone: bool = False
+) -> Iterable[tuple[verification_mod.Test, Mapping[str, Any], str]]:
+    """Benchmark rows required by the compiled tests, including relative rows for standalone CI."""
+    tests = run_tests(task_data, world_size)
+    specs: dict[str, Mapping[str, Any]] = {}
+    seen: set[tuple[str, str, str]] = set()
+    for test in tests:
+        datasets = test.benchmarks
+        pytest_e2e = standalone and test.name == "e2e" and test.nodes and test.whole_model
+        if not datasets and not pytest_e2e:
+            continue
+        if test.feature not in specs:
+            specs[test.feature] = (
+                check_config.variant_spec(task_data, test.feature, world_size=world_size)
+                if variants_mod.is_variant(task_data, test.feature)
+                else task_data
+            )
+        if pytest_e2e:
+            accuracy = specs[test.feature].get("accuracy") or {}
+            path = resolve_per_unit(accuracy, "reference_yaml", test.feature)
+            if path and resolve_per_unit(accuracy, "model_key", test.feature):
+                # A pytest owns its score. Delivery can still check a row the spec explicitly names.
+                datasets = (Path(path).stem,)
+        relative = "" if standalone else relative_benchmark(task_data, test, tests)
+        for dataset in datasets:
+            key = (test.feature, dataset, (test.deployment or {}).get("generation", ""))
+            if dataset != relative and key not in seen:
+                seen.add(key)
+                yield test, specs[test.feature], dataset
 
-    The reuse probe, which the acceptance gate runs too and the benchmark does
-    not; and an image prompt. (A variant that sets chunked prefill also owes
-    the boot's split prompt: ``check_config.sets_chunking``.)
+
+def relative_benchmark(
+    task_data: Mapping[str, Any],
+    test: verification_mod.Test,
+    tests: Iterable[verification_mod.Test],
+) -> str:
+    """The benchmark of ``test`` judged against its unit's ``e2e`` score at the same member; ``""``.
+
+    Only a configuration variant whose anchor is relative has one: its first
+    benchmark, where it is the one its unit's ``e2e`` scores first, under the
+    same protocol. Any other is judged against its references row.
     """
-    return multimodal or (reuses and not drafts)
+    feature = test.feature
+    if not (
+        test.runner == RUN_DATASETS
+        and test.benchmarks
+        and variants_mod.is_variant(task_data, feature)
+        and variants_mod.anchor_state(task_data, feature) == variants_mod.ANCHOR_RELATIVE
+    ):
+        return ""
+    base = variants_mod.base_unit(task_data, feature)
+    unit_e2e = next((t for t in tests if (t.feature, t.name) == (base, E2E)), None)
+    if unit_e2e is None or not unit_e2e.benchmarks:
+        return ""
+    first = test.benchmarks[0]
+    spec = check_config.variant_spec(task_data, feature, world_size=1)
+    same_protocol = check_config.evaluator_kwargs(spec, test.evaluator_kwargs) == (
+        check_config.evaluator_kwargs(task_data, unit_e2e.evaluator_kwargs)
+    )
+    return first if first == unit_e2e.benchmarks[0] and same_protocol else ""
+
+
+def answering(
+    task_data: Mapping[str, Any],
+    checks: Sequence[Check],
+    tests: Mapping[tuple[str, str], verification_mod.Test],
+    notes: list[str],
+) -> list[Check]:
+    """``checks`` with :attr:`Check.answered_by` set: one measurement runs once.
+
+    A check of datasets is answered by another of the same feature at the same
+    member that measures every dataset it does, and may measure more, on an
+    engine of the same settings (:attr:`~verification.Test.settings`), each
+    benchmark judged against the same anchor, and scores first what it scores
+    first (the score its verdict carries). Of two that measure the same, the
+    first answers the second. One that answers another is answered by none, so
+    an answer is never an answer's.
+    """
+    out = list(checks)
+    answers: set[str] = set()
+    every = list(tests.values())
+    for index, check in enumerate(out):
+        test = tests.get((check.unit, check.gate))
+        if (
+            check.runner != RUN_DATASETS
+            or test is None
+            or test.extra_checks
+            or check.key in answers
+        ):
+            continue
+        anchored = relative_benchmark(task_data, test, every)
+        for other_index, other in enumerate(out):
+            them = tests.get((other.unit, other.gate))
+            if (
+                other is check
+                or them is None
+                or other.runner != RUN_DATASETS
+                or (other.unit, other.member) != (check.unit, check.member)
+                or other.answered_by
+                or them.settings != test.settings
+                or relative_benchmark(task_data, them, every) != anchored
+                or not set(test.datasets) <= set(them.datasets)
+                or bool(test.benchmarks)
+                and test.benchmarks[0] != them.benchmarks[0]
+                or (set(test.datasets) == set(them.datasets) and other_index > index)
+            ):
+                continue
+            out[index] = replace(check, answered_by=other.key)
+            answers.add(other.key)
+            notes.append(
+                f"{check.key}: answered by {other.key}'s pass on the same tree, which measures "
+                f"{', '.join(test.datasets)} on an engine of the same settings; it runs "
+                "itself only where that check has not passed"
+            )
+            break
+    return out
+
+
+def _confirm(checks: Sequence[Check], units: Sequence[str], variants: Sequence[str]) -> str:
+    """The check that confirms the final tree (:attr:`Contract.confirm`).
+
+    The first benchmark of the last unit that owes one, else of the last
+    variant that does, otherwise a required engine check or another required check.
+    """
+    order = {name: index for index, name in enumerate([*units, *variants])}
+    scored = [c for c in checks if c.required and c.scores and c.runner == RUN_DATASETS]
+    engines = [c for c in checks if c.required and c.runner == RUN_DATASETS and c.unit in units]
+    for pool in (
+        [c for c in scored if c.unit in units],
+        [c for c in scored if c.unit not in units],
+        engines,
+        [c for c in checks if c.required],
+    ):
+        if pool:
+            last = max(pool, key=lambda c: order.get(c.unit, -1)).unit
+            return next(c.key for c in pool if c.unit == last)
+    return ""
 
 
 def write_contract(workspace: Path, contract: Contract) -> Path:
@@ -507,6 +950,23 @@ class Verdict:
     duration_s: float = 0.0
     #: The score a benchmark measured (``GateResult.measured``), pass or fail.
     measured: float | None = None
+    #: Content digest of the extra-check files that judged this verdict; empty when none.
+    judge_digest: str = ""
+    benchmark_scores: dict[str, float] = field(default_factory=dict)
+
+    def matches_inputs(self, check: Check) -> bool:
+        """A compiled check needs evidence for its current configuration."""
+        return not check.inputs or self.inputs == check.inputs
+
+    def has_scores(self, check: Check) -> bool:
+        """Legacy single-benchmark verdicts carry the primary score in measured."""
+        if not check.scores:
+            return True
+        if _score(self.measured) is None:
+            return False
+        if not self.benchmark_scores:
+            return len(check.benchmarks) <= 1
+        return all(_score(self.benchmark_scores.get(name)) is not None for name in check.benchmarks)
 
 
 #: Fields written only when they say something.
@@ -518,6 +978,8 @@ _UNSAID: dict[str, Any] = {
     "reads_marker": "",
     "duration_s": 0.0,
     "measured": None,
+    "judge_digest": "",
+    "benchmark_scores": {},
 }
 _VERDICT_FIELDS = frozenset(f.name for f in fields(Verdict))
 
@@ -525,8 +987,9 @@ _VERDICT_FIELDS = frozenset(f.name for f in fields(Verdict))
 def _score(value: Any) -> float | None:
     """A benchmark score a gate reported; ``None`` for one it did not."""
     try:
-        return None if value is None else float(value)
-    except (TypeError, ValueError):
+        score = float(value) if value is not None and not isinstance(value, bool) else None
+        return score if score is not None and math.isfinite(score) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -566,6 +1029,7 @@ class ContractStatus:
         inputs: str = "",
         *,
         reads: tuple[str, str] = ("", ""),
+        judge_digest: str = "",
     ) -> Verdict:
         """Append one gate result, as returned by any gate, for ``unit``.
 
@@ -573,7 +1037,8 @@ class ContractStatus:
         measured on a snapshot names the commit's own (``GateResult.marker``),
         and is recorded under that. ``inputs`` is the check's
         (:attr:`Check.inputs`). ``reads`` is what it read of the tree, as
-        :attr:`Verdict.reads` and :attr:`Verdict.reads_marker`.
+        :attr:`Verdict.reads` and :attr:`Verdict.reads_marker`. ``judge_digest``
+        hashes the extra-check files that judged the verdict.
         """
         void = str(getattr(result, "void", "") or "")
         verdict = Verdict(
@@ -591,6 +1056,8 @@ class ContractStatus:
             reads_marker=reads[1],
             duration_s=_seconds(getattr(result, "duration_s", 0.0)),
             measured=_score(getattr(result, "measured", None)),
+            judge_digest=judge_digest,
+            benchmark_scores=dict(getattr(result, "benchmark_scores", {}) or {}),
         )
         self.verdicts.append(verdict)
         line = {k: v for k, v in asdict(verdict).items() if k not in _UNSAID or v != _UNSAID[k]}
@@ -626,38 +1093,50 @@ class Evaluation:
         return "\n".join(lines)
 
 
+def _judge_matches(
+    check: Check,
+    verdict: Verdict,
+    judge_digest: Callable[[Check], str] | None,
+) -> bool:
+    """Whether ``verdict`` was judged by the current extra-check code."""
+    if judge_digest is None or not check.extra_checks:
+        return True
+    current = judge_digest(check)
+    return not current or verdict.judge_digest == current
+
+
 def evaluate(
     contract: Contract,
     verdicts: Iterable[Verdict] | ContractStatus,
     marker: str | None = None,
     holds: Callable[[Verdict], bool] | None = None,
+    judge_digest: Callable[[Check], str] | None = None,
 ) -> Evaluation:
     """Each required check against its latest verdict.
 
-    A check that passed stands, whatever the target has become since. With
-    ``marker``, the target's state now, a verdict that failed or is void counts
-    on the state it measured only (or where ``holds`` says what it read of the
-    tree is unchanged: :attr:`Verdict.reads`): once the target has changed, the
-    check is missing and runs again. A verdict whose :attr:`Verdict.inputs` are
-    not the check's is dropped too (one without inputs counts as the check's).
+    A passed landing check stands after a later landing. A delivery check, or
+    a failed or void check, counts only on the measured target or where
+    ``holds`` confirms its measured inputs are unchanged. Compiled checks also require
+    the spec inputs and the extra-check implementation that judged them.
     """
     latest = (
         verdicts.latest()
         if isinstance(verdicts, ContractStatus)
         else {f"{v.unit}:{v.gate}@{v.member}": v for v in verdicts}
     )
-    if marker is not None:
-        latest = {k: v for k, v in latest.items() if v.passed or _here(v, marker, holds)}
-    checks = {c.key: c for c in contract.checks}
-    latest = {
-        k: v
-        for k, v in latest.items()
-        if not v.inputs or k not in checks or not checks[k].inputs or v.inputs == checks[k].inputs
-    }
     passed, failed, missing = [], [], []
     for check in contract.required():
         verdict = latest.get(check.key)
-        if verdict is None:
+        needs_current = check.stage == STAGE_DELIVERY or (
+            verdict is not None and not verdict.passed
+        )
+        if (
+            verdict is None
+            or not verdict.matches_inputs(check)
+            or not _judge_matches(check, verdict, judge_digest)
+            or (marker is not None and needs_current and not _here(verdict, marker, holds))
+            or (verdict.passed and not verdict.has_scores(check))
+        ):
             missing.append(check)
         elif verdict.passed:
             passed.append(check)
@@ -668,7 +1147,7 @@ def evaluate(
 
 def _here(verdict: Verdict, marker: str, holds: Callable[[Verdict], bool] | None) -> bool:
     """Whether ``verdict`` is about the target at ``marker``."""
-    return verdict.marker == marker or bool(marker and holds is not None and holds(verdict))
+    return bool(marker) and (verdict.marker == marker or (holds is not None and holds(verdict)))
 
 
 def passed_here(
@@ -677,18 +1156,18 @@ def passed_here(
     check: Check,
     marker: str,
     holds: Callable[[Verdict], bool] | None = None,
+    judge_digest: Callable[[Check], str] | None = None,
 ) -> bool:
     """Whether ``check`` passed on the target at ``marker``, by its own verdict."""
     verdict = status.latest().get(check.key)
     if verdict is None or not _here(verdict, marker, holds):
         return False
-    same_inputs = not verdict.inputs or not check.inputs or verdict.inputs == check.inputs
-    return same_inputs and verdict.passed
-
-
-def _scores(gate: str) -> bool:
-    """Whether ``gate`` judges the engine's answers by a score: a benchmark, or the disaggregated-serving test."""
-    return gate.startswith("accuracy[") or gate == disagg.GATE_NAME
+    return (
+        verdict.matches_inputs(check)
+        and _judge_matches(check, verdict, judge_digest)
+        and verdict.passed
+        and verdict.has_scores(check)
+    )
 
 
 def confirmed(
@@ -696,11 +1175,12 @@ def confirmed(
     status: ContractStatus,
     marker: str,
     holds: Callable[[Verdict], bool] | None = None,
+    judge_digest: Callable[[Check], str] | None = None,
 ) -> bool:
     """Whether the target at ``marker`` was measured: a check that can see what a late change breaks passed here.
 
-    The checks that passed earlier stand (:func:`evaluate`); this is the one
-    measurement the final tree owes before delivery. Where the confirmation
+    Each required check must satisfy its own stage (:func:`evaluate`). Confirmation also
+    requires a measurement of the final tree. Where the confirmation
     check (:attr:`Contract.confirm`) is a benchmark, any check that scores the
     engine's answers counts, the last landing's own included; one that only
     shows the engine answering (a boot, a serve, the acceptance of drafts)
@@ -710,11 +1190,11 @@ def confirmed(
     if not contract.confirm:
         return True
     named = next((c for c in contract.checks if c.key == contract.confirm), None)
-    scored = named is not None and _scores(named.gate)
+    scored = named is not None and named.scores
     return any(
-        passed_here(contract, status, check, marker, holds)
+        passed_here(contract, status, check, marker, holds, judge_digest)
         for check in contract.required()
-        if not scored or _scores(check.gate)
+        if not scored or check.scores
     )
 
 
@@ -726,7 +1206,7 @@ def measured_where(
 ) -> str:
     """A table of where each passed check was measured, for the delivery report.
 
-    A pass stands whatever landed after it (:func:`evaluate`), so the report
+    A landing pass can stand after a later change (:func:`evaluate`), so the report
     says which commit each check measured (:attr:`Verdict.tree_state`) and,
     through ``since``, how many commits the target has taken on top of it.
     """
@@ -877,8 +1357,9 @@ def standing(evaluation: Evaluation, workspace: Path, marker: str | None = None)
 def bringup_checks(contract: Contract) -> tuple[Check, ...]:
     """The checks whose passes deliver the bring-up: the first unit's benchmark at one member.
 
-    Its boot there too, where it owes one. Where its benchmark runs at several
-    members, the narrowest of them.
+    The flow's engine checks of the first unit at that member (its ``e2e``, and
+    its ``boot`` where it owes one); where its benchmark runs at several
+    members, the narrowest of them. The spec's own tests are not among them.
 
     Empty for a contract with no such checks.
     """
@@ -889,10 +1370,11 @@ def bringup_checks(contract: Contract) -> tuple[Check, ...]:
         c
         for c in contract.required()
         if c.unit == first
-        and c.tier == TIER_INNER
-        and (c.gate == "boot" or c.gate.startswith("accuracy["))
+        and c.stage == STAGE_LANDING
+        and c.runner == RUN_DATASETS
+        and c.origin != verification_mod.ORIGIN_SPEC
     ]
-    measured = {c.member for c in own if c.gate.startswith("accuracy[")}
+    measured = {c.member for c in own if c.scores}
     if not measured:
         return ()
     narrowest = min(order_members_by_cost(sorted(measured)), key=_width)
@@ -956,16 +1438,15 @@ __all__ = [
     "Contract",
     "ContractStatus",
     "Evaluation",
+    "LandingBudget",
     "MILESTONE_BRINGUP",
     "MILESTONE_CORRECTNESS",
     "MILESTONE_FILENAME",
     "Milestone",
     "STATUS_FILENAME",
-    "TIER_DELIVERY",
-    "TIER_INNER",
-    "TIER_PROOF",
+    "STAGE_DELIVERY",
+    "STAGE_LANDING",
     "Verdict",
-    "benchmark_members",
     "bringup_checks",
     "bringup_holds",
     "bringup_milestone",
@@ -974,7 +1455,15 @@ __all__ = [
     "cells_holding",
     "check_inputs",
     "compile_contract",
+    "DEFAULT_BENCHMARK",
+    "E2E_TIMEOUT_S",
+    "e2e_pytest_nodes",
+    "flow_tests",
+    "generates_e2e",
+    "run_tests",
+    "test_members",
     "evaluate",
+    "landing_budget",
     "latest_milestone",
     "load_cells",
     "measured_commit",

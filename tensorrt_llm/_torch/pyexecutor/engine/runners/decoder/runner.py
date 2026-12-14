@@ -387,6 +387,11 @@ class DecoderRunner(ScheduledModelRunner):
         self._dummy_requests = self._make_dummy_requests()
         self._init_decoder_state()
         self._inputs = self._make_input_preparer(mm_item_scheduler)
+        # An aggregated server's adaptive EPLB counts no step with context tokens on any rank, so
+        # the token count exchange also carries every rank's context requests.
+        self._inputs.gathers_step_contexts = bool(
+            getattr(moe_load_balancer, "generation_steps_only", False)
+        )
         self._inputs.decode_prologue = self.runtime_hooks.decode_prologue
         self._graphs = self._make_cuda_graphs()
         self._inputs.attach_cuda_graph_runners(
@@ -482,6 +487,7 @@ class DecoderRunner(ScheduledModelRunner):
             torch_compile_bypass=self._bypass_torch_compile,
             context_promotion_supported=self._context_graph_promotion_supported,
             warmup_inputs=self._buffers.input_ids_cuda,
+            moe_load_balancer=self._moe_load_balancer,
         )
 
     @property
@@ -996,6 +1002,17 @@ class DecoderRunner(ScheduledModelRunner):
                     runtime_draft_len=runtime_draft_len,
                     is_dummy=is_dummy,
                     gather_context_logits=gather_context_logits,
+                )
+            observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
+            if observe_step_contexts is not None:
+                # Every rank's context requests from this forward's count exchange (promoted final
+                # contexts included), this rank's promoted ones and every rank's tokens as the MoE
+                # launch takes them, before the balancer's iteration begins and before any MoE
+                # layer runs.
+                observe_step_contexts(
+                    self._inputs.step_contexts,
+                    promoted=len(execution_promoted_context_ids),
+                    tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
                 )
             if self._step_pack is not None and self._step_pack.issue_after_prepare:
                 # The model's pack is issued here, before the input-copy event below (no-op when it is not open).

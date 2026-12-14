@@ -1,17 +1,39 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Errors, HTTP status mappings, and lightweight result types for the trtllm.engine.v1 client."""
+"""Errors, HTTP status mappings, and lightweight result types for the trtllm.engine.v1 client.
+
+Public-error policy:
+- Remote engine ``ErrorInfo`` payloads never echo raw free-form engine text to external callers.
+  All remote error codes emit stable, endpoint-free public messages derived from structured
+  ``ErrorCode`` policies, optional proto-allowlisted logical ``field`` names (suppressed when
+  ``engine_fatal=True``), and log full raw diagnostics on the server side.
+- Synchronous client-side pre-submit rejections raise ``EngineValidationError`` (subclassing both
+  ``EngineRequestError`` / ``RequestError`` and ``ValueError``) with client-authored messages and
+  allowlisted logical fields.
+"""
 
 from __future__ import annotations
 
+import copyreg
 import dataclasses
+import logging
 import re
 from http import HTTPStatus
 from typing import Literal
 
+from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.llmapi.engine_client._error_policy import (
+    PUBLIC_ENGINE_UNAVAILABLE_MESSAGE,
+    PUBLIC_INTERNAL_ERROR_MESSAGE,
+    PublicErrorCategory,
+    format_engine_disconnected_message,
+    format_startup_rpc_error_message,
+    sanitize_logical_field_name,
+    sanitize_public_client_message,
+)
 
 __all__ = [
     "ClientCompletionOutput",
@@ -23,135 +45,253 @@ __all__ = [
     "EngineStartupError",
     "EngineUnavailableError",
     "EngineUnsupportedError",
+    "EngineValidationError",
+    "PublicErrorCategory",
+    "error_code_to_category",
     "error_code_to_http_status",
+    "error_code_to_public_message",
     "error_info_to_exception",
+    "format_engine_disconnected_message",
+    "format_startup_rpc_error_message",
     "is_client_fault_error_code",
     "make_completion_output",
     "make_logprob",
-    "redact_addresses",
 ]
 
-_GRPC_ADDRESS_RE = re.compile(
-    r"(?:\b(?:ipv4|ipv6|unix|unix-abstract|dns|vsock):\S+"
-    r"|(?<!\w)\[\s*[0-9a-fA-F:]+\s*\]:\d+\b"
-    r"|\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b)"
+logger = logging.getLogger(__name__)
+
+
+def _collect_proto_field_paths(
+    descriptor: Descriptor,
+    *,
+    prefix: str = "",
+    seen: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    """Recursively collect every dotted logical field path defined on ``descriptor``."""
+    paths: set[str] = set()
+    next_seen = seen | {descriptor.full_name}
+    for field_desc in descriptor.fields:
+        path = f"{prefix}.{field_desc.name}" if prefix else field_desc.name
+        paths.add(path)
+        if (
+            field_desc.type == FieldDescriptor.TYPE_MESSAGE
+            and field_desc.message_type is not None
+            and field_desc.message_type.full_name not in next_seen
+        ):
+            paths.update(
+                _collect_proto_field_paths(
+                    field_desc.message_type,
+                    prefix=path,
+                    seen=next_seen,
+                )
+            )
+    return frozenset(paths)
+
+
+# Known logical field paths derived directly from trtllm.engine.v1.Request plus the exact
+# request-direction TypedExtension grammars documented in contracts/engine/v1/common.proto:
+# - ``mm.io.<modality>.<kwarg>`` (modality in image|video|audio, single identifier kwarg)
+# - ``mm.processor.<kwarg>`` (single identifier kwarg)
+# Bounded segment counts reject dotted internal DNS hostnames (both bare like
+# "internal.corp.example" and prefixed like "mm.io.internal.corp.example") without maintaining
+# hostname blacklists.
+_REMOTE_REQUEST_FIELD_PATHS: frozenset[str] = _collect_proto_field_paths(
+    pb.request_pb2.Request.DESCRIPTOR
+)
+_REMOTE_EXTENSION_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^mm\.io\.(?:image|video|audio)\.[A-Za-z_][A-Za-z0-9_]*$"),
+    re.compile(r"^mm\.processor\.[A-Za-z_][A-Za-z0-9_]*$"),
 )
 
-# Mapping from trtllm.engine.v1 ErrorCode to native-compatible HTTPStatus.
-_ERROR_CODE_HTTP_STATUS: dict[int, HTTPStatus] = {
-    pb.common_pb2.ERROR_CODE_UNSPECIFIED: HTTPStatus.INTERNAL_SERVER_ERROR,
-    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: HTTPStatus.INTERNAL_SERVER_ERROR,
-    pb.common_pb2.ERROR_CODE_OVERLOADED: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_DRAINING: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_LORA_CONFLICT: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_ENGINE_DEAD: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_SLOW_CONSUMER: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_INTERNAL: HTTPStatus.INTERNAL_SERVER_ERROR,
-    # Disagg error codes (100..149)
-    pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: HTTPStatus.CONFLICT,
-    pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: HTTPStatus.INTERNAL_SERVER_ERROR,
-    pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
-}
-
-# Codes that map to HTTP 400 (client/request fault).
-_CLIENT_FAULT_CODES: frozenset[int] = frozenset(
+# Additional frontend-only logical field names raised by local pre-submit validation
+# (RequestMapper / GenerationExecutorGrpcProxy) for Python/API arguments that do not exist on
+# the wire trtllm.engine.v1.Request schema. Never admitted from untrusted remote ErrorInfo.
+_LOCAL_VALIDATION_FIELD_NAMES: frozenset[str] = _REMOTE_REQUEST_FIELD_PATHS | frozenset(
     {
-        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
-        pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
-        pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
-        pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED,
-        pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE,
-        pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
-        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+        "apply_batched_logits_processor",
+        "exclude_input_from_output",
+        "prompt_adapter_request",
+        "prompt_embeds",
+        "thinking_token_budget",
+        "truncate_prompt_tokens",
     }
 )
 
 
-def redact_addresses(text: str, target: str = "") -> str:
-    """Replace engine endpoint, bare UDS/host forms, and gRPC peer addresses with '<engine>'."""
-    if target:
-        exact_variants: list[str] = [target]
-        bare_host_variants: list[str] = []
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ErrorCodePolicy:
+    """Single-source policy entry for a ``trtllm.engine.v1.ErrorCode`` value.
 
-        if target.startswith("unix:///"):
-            exact_variants.append(target[len("unix://") :])
-        elif target.startswith("unix://"):
-            exact_variants.append(target[len("unix://") :])
-        elif target.startswith("unix:"):
-            exact_variants.append(target[len("unix:") :])
-        elif target.startswith("unix-abstract:"):
-            exact_variants.append(target[len("unix-abstract:") :])
-        elif target.startswith("dns://"):
-            # RFC/gRPC dns target: dns://[authority]/host[:port]
-            rest = target[len("dns://") :]
-            authority, slash, path_target = rest.partition("/")
-            if authority:
-                if ":" in authority:
-                    exact_variants.append(authority)
-                elif len(authority) >= 4:
-                    bare_host_variants.append(authority)
-            if slash and path_target:
-                exact_variants.append(path_target)
-        elif target.startswith(("dns:", "ipv4:", "ipv6:")):
-            exact_variants.append(target.split(":", 1)[1].lstrip("/"))
+    Remote ``ErrorInfo`` exceptions always emit ``public_message`` (never raw engine free text)
+    while logging complete raw diagnostics server-side. ``allow_field`` gates whether a
+    schema-allowlisted ``ErrorInfo.field`` may be attached when ``engine_fatal`` is False.
+    """
 
-        for v in list(exact_variants):
-            # Only inspect host:port forms, not filesystem paths or scheme prefixes.
-            if v.startswith("/") or "://" in v:
-                continue
-            host_part, sep, port_part = v.rpartition(":")
-            if sep and host_part and port_part.isdigit():
-                stripped_host = host_part.strip("[]")
-                if len(stripped_host) >= 4:
-                    if host_part != stripped_host:
-                        exact_variants.append(host_part)
-                    bare_host_variants.append(stripped_host)
+    http_status: HTTPStatus
+    category: PublicErrorCategory
+    public_message: str
+    allow_field: bool = False
 
-        # Pair each variant with whether it needs token-boundary anchoring.
-        # Exact target / scheme / path / host:port / [ipv6] forms take precedence by length,
-        # while bare hostnames are anchored so short names like "port" never corrupt words
-        # such as "unsupported".
-        candidates: dict[str, bool] = {}
-        for variant in exact_variants:
-            if variant:
-                candidates[variant] = False
-        for host in bare_host_variants:
-            if host and host not in candidates:
-                candidates[host] = True
 
-        for variant, anchor_host in sorted(
-            candidates.items(), key=lambda kv: len(kv[0]), reverse=True
-        ):
-            escaped = re.escape(variant)
-            pattern = f"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])" if anchor_host else escaped
-            text = re.sub(pattern, "<engine>", text, flags=re.IGNORECASE)
-    return _GRPC_ADDRESS_RE.sub("<engine>", text)
+_DEFAULT_ERROR_POLICY = _ErrorCodePolicy(
+    HTTPStatus.INTERNAL_SERVER_ERROR,
+    PublicErrorCategory.INTERNAL,
+    PUBLIC_INTERNAL_ERROR_MESSAGE,
+)
+
+# Unified policy table covering every trtllm.engine.v1.ErrorCode.
+_ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
+    pb.common_pb2.ERROR_CODE_UNSPECIFIED: _DEFAULT_ERROR_POLICY,
+    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Invalid request argument.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_UNSUPPORTED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Request feature or parameter is not supported by this engine.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Prompt exceeds the model's maximum context length.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: _DEFAULT_ERROR_POLICY,
+    pb.common_pb2.ERROR_CODE_OVERLOADED: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Engine is overloaded; please retry.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_DRAINING: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Engine is draining and not accepting new requests.",
+    ),
+    pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Requested LoRA adapter is not loaded.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_LORA_CONFLICT: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Conflicting LoRA adapter configuration.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Failed to load requested LoRA adapter.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_ENGINE_DEAD: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.TRANSPORT,
+        PUBLIC_ENGINE_UNAVAILABLE_MESSAGE,
+    ),
+    pb.common_pb2.ERROR_CODE_SLOW_CONSUMER: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Request aborted due to slow response consumption.",
+    ),
+    pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Referenced input blob is unavailable.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_INTERNAL: _DEFAULT_ERROR_POLICY,
+    pb.common_pb2.ERROR_CODE_FAILED_PRECONDITION: _ErrorCodePolicy(
+        HTTPStatus.CONFLICT,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Request conflicts with the current engine state.",
+    ),
+    # Disagg error codes (100..149)
+    pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Disaggregated serving is unavailable on this engine.",
+    ),
+    pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Requested disaggregated phase is not supported by this engine.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Disaggregated handoff payload is invalid.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Requested feature is not supported in disaggregated mode.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: _ErrorCodePolicy(
+        HTTPStatus.CONFLICT,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Disaggregated request id already exists.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: _ErrorCodePolicy(
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        PublicErrorCategory.INTERNAL,
+        "Disaggregated peer configuration is incompatible.",
+    ),
+    pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Disaggregated handoff was not found or expired.",
+    ),
+    pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Disaggregated peer is unreachable.",
+    ),
+    pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "KV cache transfer failed.",
+    ),
+    pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: _ErrorCodePolicy(
+        HTTPStatus.GATEWAY_TIMEOUT,
+        PublicErrorCategory.OVERLOAD,
+        "KV cache transfer timed out.",
+    ),
+}
+
+
+def _error_code_policy(code: int) -> _ErrorCodePolicy:
+    return _ERROR_CODE_POLICY.get(int(code), _DEFAULT_ERROR_POLICY)
 
 
 def error_code_to_http_status(code: int) -> HTTPStatus:
     """Map trtllm.engine.v1.ErrorCode integer to HTTPStatus."""
-    return _ERROR_CODE_HTTP_STATUS.get(int(code), HTTPStatus.INTERNAL_SERVER_ERROR)
+    return _error_code_policy(code).http_status
+
+
+def error_code_to_category(code: int) -> PublicErrorCategory:
+    """Map trtllm.engine.v1.ErrorCode integer to PublicErrorCategory."""
+    return _error_code_policy(code).category
+
+
+def error_code_to_public_message(code: int) -> str:
+    """Return the stable, endpoint-free public message for ``code``."""
+    return _error_code_policy(code).public_message
 
 
 def is_client_fault_error_code(code: int) -> bool:
     """Return True if ErrorCode represents a 400 Bad Request client error."""
-    return int(code) in _CLIENT_FAULT_CODES
+    return _error_code_policy(code).http_status == HTTPStatus.BAD_REQUEST
 
 
 try:
@@ -162,6 +302,8 @@ except (ImportError, ModuleNotFoundError):
 
 class EngineClientError(RuntimeError):
     """Base error for all trtllm.engine.v1 client errors."""
+
+    http_status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR
 
 
 class EngineStartupError(EngineClientError):
@@ -179,13 +321,15 @@ class EngineProtocolError(EngineClientError):
 class EngineUnsupportedError(NotImplementedError):
     """An endpoint or feature is not supported on the trtllm.engine.v1 client path (HTTP 501)."""
 
+    http_status: HTTPStatus = HTTPStatus.NOT_IMPLEMENTED
+
 
 class EngineRequestError(EngineClientError, _BaseRequestError):
     """Typed per-request error from SubmitAck.rejected, Frame ERROR row, or synthesized stream loss.
 
-    Carries the full trtllm.engine.v1 ErrorInfo fields plus the mapped HTTPStatus.
-    Inherits from ``RequestError`` when available so OpenAI/Anthropic/Responses
-    stream classifiers recognize engine-side rejections natively.
+    Carries the full trtllm.engine.v1 ErrorInfo fields plus the mapped HTTPStatus and
+    ``PublicErrorCategory``. Inherits from ``RequestError`` when available so OpenAI,
+    Anthropic, Responses, and Dynamo request handlers recognize per-request rejections natively.
     """
 
     def __init__(
@@ -206,6 +350,7 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
         self.http_status = (
             http_status if http_status is not None else error_code_to_http_status(code)
         )
+        self.category = error_code_to_category(self.code)
         try:
             code_name = pb.common_pb2.ErrorCode.Name(self.code)
         except ValueError:
@@ -216,14 +361,64 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
             prefix = f"[{code_name} field={field}]"
         super().__init__(f"{prefix} {message}" if message else prefix)
 
+    def __reduce__(self) -> tuple[object, ...]:
+        # Rebuild without __init__: ``args`` already holds the formatted message, and
+        # ``__dict__`` holds the structured fields that BaseException.__setstate__ restores.
+        return (copyreg.__newobj__, (type(self), *self.args), self.__dict__.copy())
+
     @property
     def status_code(self) -> HTTPStatus:
         """HTTPStatus alias for serving error adaptation."""
         return self.http_status
 
 
+class EngineValidationError(EngineRequestError, ValueError):
+    """Synchronous client-side request validation or capability rejection (HTTP 400).
+
+    Subclasses both ``EngineRequestError`` (hence ``RequestError``) and ``ValueError`` so
+    OpenAIServer, Dynamo (which maps ``RequestError`` to HTTP 400 ``InvalidArgument``), and
+    callers catching ``ValueError`` all classify pre-submit rejections as client faults.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        field: str | None = None,
+    ) -> None:
+        """Initialize a synchronous client-side validation error.
+
+        Args:
+            message: Client-authored validation message normalized via
+                ``sanitize_public_client_message``.
+            code: ``trtllm.engine.v1.ErrorCode`` integer (defaults to
+                ``ERROR_CODE_INVALID_ARGUMENT``) determining HTTP status and fallback text.
+            field: Optional logical field path validated against ``_LOCAL_VALIDATION_FIELD_NAMES``
+                and ``_REMOTE_EXTENSION_FIELD_PATTERNS``; unrecognized values are dropped.
+        """
+        safe_field = sanitize_logical_field_name(
+            field,
+            allowed_fields=_LOCAL_VALIDATION_FIELD_NAMES,
+            allowed_patterns=_REMOTE_EXTENSION_FIELD_PATTERNS,
+        )
+        safe_message = sanitize_public_client_message(
+            message,
+            fallback=error_code_to_public_message(code),
+        )
+        super().__init__(
+            code=code,
+            message=safe_message,
+            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+            field=safe_field,
+            engine_fatal=False,
+        )
+
+
 class EngineUnavailableError(EngineClientError):
     """The remote engine is unavailable (disconnected, draining, overloaded, or dead)."""
+
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
 
 
 # Alias for callers expecting EngineRejectionError as the submission/row rejection error type.
@@ -237,7 +432,13 @@ def error_info_to_exception(
     phase: int = pb.common_pb2.PHASE_AGGREGATED,
     accepted: bool = True,
 ) -> EngineRequestError:
-    """Convert common_pb2.ErrorInfo into EngineRequestError with phase-aware retry_scope rules."""
+    """Convert common_pb2.ErrorInfo into an endpoint-free EngineRequestError.
+
+    Never echoes raw free-form engine text to external callers: always emits the static
+    public message for ``code``, validates any exposed ``field`` against the known
+    ``trtllm.engine.v1.Request`` schema (suppressing ``field`` when ``engine_fatal=True``),
+    and logs the complete raw engine diagnostics on the server side.
+    """
     code = int(getattr(error_info, "code", pb.common_pb2.ERROR_CODE_UNSPECIFIED))
     if code == pb.common_pb2.ERROR_CODE_UNSPECIFIED:
         code = pb.common_pb2.ERROR_CODE_INTERNAL
@@ -260,19 +461,63 @@ def error_info_to_exception(
     ):
         retry_scope = pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
 
+    engine_fatal = bool(getattr(error_info, "engine_fatal", False))
+    raw_msg = str(getattr(error_info, "message", "") or "")
     has_field_fn = getattr(error_info, "HasField", None)
-    field_name = (
+    raw_field_name = (
         str(getattr(error_info, "field"))
         if callable(has_field_fn) and has_field_fn("field")
         else None
     )
-    msg = redact_addresses(str(getattr(error_info, "message", "")), target)
+
+    policy = _error_code_policy(code)
+    if raw_field_name is not None and policy.allow_field and not engine_fatal:
+        field_name = sanitize_logical_field_name(
+            raw_field_name,
+            allowed_fields=_REMOTE_REQUEST_FIELD_PATHS,
+            allowed_patterns=_REMOTE_EXTENSION_FIELD_PATTERNS,
+        )
+    else:
+        field_name = None
+
+    public_msg = policy.public_message
+
+    # Preserve complete raw diagnostics in server-side logs whenever raw text or a dropped
+    # field was withheld, or for non-client-fault / fatal engine errors.
+    field_dropped = raw_field_name is not None and field_name is None
+    if (
+        raw_msg
+        or field_dropped
+        or engine_fatal
+        or policy.category != PublicErrorCategory.CLIENT_FAULT
+    ):
+        try:
+            code_name = pb.common_pb2.ErrorCode.Name(code)
+        except ValueError:
+            code_name = str(code)
+        log_fn = (
+            logger.error
+            if engine_fatal or policy.category == PublicErrorCategory.INTERNAL
+            else logger.warning
+        )
+        log_fn(
+            "Engine error from %s: code=%s retry_scope=%d phase=%d engine_fatal=%s "
+            "raw_field=%r raw_message=%r",
+            target or "<unknown>",
+            code_name,
+            retry_scope,
+            phase,
+            engine_fatal,
+            raw_field_name,
+            raw_msg,
+        )
+
     return EngineRequestError(
         code=code,
-        message=msg,
+        message=public_msg,
         retry_scope=retry_scope,
         field=field_name,
-        engine_fatal=bool(getattr(error_info, "engine_fatal", False)),
+        engine_fatal=engine_fatal,
     )
 
 
