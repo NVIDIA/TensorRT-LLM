@@ -923,6 +923,8 @@ class RemoteMpiCommSessionClient(MpiSession):
     """
     _global_instance = None
     _global_instance_lock = threading.Lock()
+    _worker_death: Optional[RemoteWorkerDeath] = None
+    _worker_death_unreported: bool = False
 
     def __new__(cls, addr: str, hmac_key: bytes):
         # Implement singleton pattern to reuse the same client connection
@@ -959,7 +961,15 @@ class RemoteMpiCommSessionClient(MpiSession):
         # Non-error messages consumed by check_worker_error() while scanning
         # for RemoteWorkerDeath are buffered here for poll() (submit_sync).
         self._pending_responses: list = []
+        self._worker_death = None
+        self._worker_death_unreported = False
+        self._io_lock = threading.Lock()
         self._initialized = True
+
+    def _record_worker_death_locked(self, death: RemoteWorkerDeath) -> None:
+        if self._worker_death is None:
+            self._worker_death = death
+            self._worker_death_unreported = True
 
     def submit(self,
                task: Callable[..., T],
@@ -988,8 +998,15 @@ class RemoteMpiCommSessionClient(MpiSession):
         client_sys_path = tuple(
             path if os.path.isabs(path) else os.path.abspath(path)
             for path in sys.path)
-        self.queue.put(
-            RemoteTask(task, args, kwargs, sync=sync, sys_path=client_sys_path))
+        with self._io_lock:
+            if self._worker_death is not None:
+                raise self._worker_death.to_exception()
+            self.queue.put(
+                RemoteTask(task,
+                           args,
+                           kwargs,
+                           sync=sync,
+                           sys_path=client_sys_path))
         return []
 
     def submit_sync(self, task, *args, **kwargs) -> List[T]:
@@ -1013,20 +1030,27 @@ class RemoteMpiCommSessionClient(MpiSession):
                 "RemoteMpiCommSessionClient received unexpected response")
         return res
 
-    def poll(self) -> bool:
+    def poll(self) -> Any:
         """Poll the queue for a response.
 
         Returns:
-            True if a response is received, False otherwise.
+            The next buffered or received response, or ``False`` if none is
+            ready before the poll interval expires.
         """
         if self._is_shutdown:
             return False
-        if self._pending_responses:
-            return self._pending_responses.pop(0)
-        response = self.queue.poll(0.1)
-        if response:
-            return self.queue.get()  # should get a True if success
-        return False
+        with self._io_lock:
+            if self._pending_responses:
+                return self._pending_responses.pop(0)
+            if self._worker_death is not None:
+                raise self._worker_death.to_exception()
+            if not self.queue.poll(0.1):
+                return False
+            msg = self.queue.get()
+            if isinstance(msg, RemoteWorkerDeath):
+                self._record_worker_death_locked(msg)
+                raise self._worker_death.to_exception()
+            return msg
 
     def check_worker_error(self) -> Optional[BaseException]:
         """Non-blockingly fetch a worker-death notification, if any.
@@ -1038,14 +1062,23 @@ class RemoteMpiCommSessionClient(MpiSession):
         """
         if self._is_shutdown:
             return None
+        if not self._io_lock.acquire(blocking=False):
+            return None
         try:
-            while self.queue.poll(0):
-                msg = self.queue.get()
-                if isinstance(msg, RemoteWorkerDeath):
-                    return msg.to_exception()
-                self._pending_responses.append(msg)
+            if not self._worker_death_unreported:
+                while self.queue.poll(0):
+                    msg = self.queue.get()
+                    if isinstance(msg, RemoteWorkerDeath):
+                        self._record_worker_death_locked(msg)
+                        break
+                    self._pending_responses.append(msg)
+            if self._worker_death_unreported:
+                self._worker_death_unreported = False
+                return self._worker_death.to_exception()
         except Exception as e:
             logger_debug(f"check_worker_error poll failed: {e}\n", "grey")
+        finally:
+            self._io_lock.release()
         return None
 
     def abort(self):

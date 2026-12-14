@@ -16,6 +16,7 @@
 
 import asyncio
 import queue as _queue
+import threading as _threading
 import time as _time
 from concurrent.futures import Future as _Future
 from unittest.mock import Mock
@@ -536,6 +537,7 @@ def _bare_remote_client(messages):
     client = object.__new__(RemoteMpiCommSessionClient)  # bypass singleton
     client._is_shutdown = False
     client._pending_responses = []
+    client._io_lock = _threading.Lock()
     client.queue = _FakeZmqQueue(messages)
     return client
 
