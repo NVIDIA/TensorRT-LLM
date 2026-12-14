@@ -89,6 +89,7 @@ _H3_PROVIDERS = {
 }
 _CATALOG_PROVIDERS = {
     "attention/flash_attention_4.py": {
+        f"{_TORCH}.cute_dsl_utils.fa4_import_with_2cta_off",
         f"{_TORCH}.cute_dsl_utils.load_flash_attn_cute_forward",
     },
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},

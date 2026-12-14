@@ -16,6 +16,7 @@
 import contextlib
 import functools
 import math
+import os
 import platform
 import sys
 import types
@@ -211,6 +212,24 @@ def load_flash_attn_cute_forward():
     from flash_attn.cute.interface import _flash_attn_fwd
 
     return _flash_attn_fwd
+
+
+@contextlib.contextmanager
+def fa4_import_with_2cta_off():
+    """Import ``flash_attn.cute`` inside this block to default FA4's 2-CTA kernels to off.
+
+    FA4 reads ``FA_DISABLE_2CTA`` once, when it is first imported. When the operator has not set it,
+    it is "1" for the block only, so the environment that worker processes inherit stays the
+    operator's and each worker applies the same default when it imports FA4.
+    """
+    if "FA_DISABLE_2CTA" in os.environ:
+        yield
+        return
+    os.environ["FA_DISABLE_2CTA"] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop("FA_DISABLE_2CTA", None)
 
 
 # SMs that a kernel resident for the whole step holds (the DWDP fabric gather;

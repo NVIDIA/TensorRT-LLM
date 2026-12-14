@@ -1,12 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib.metadata
+import importlib.util
 import os
+import sys
+import threading
+import types
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import flash_attention_4 as fa4
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    fa4 as h3_fa4,
+)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
@@ -70,14 +80,12 @@ class _FakeCudaTensor:
 
 @pytest.fixture
 def b200(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(fa4, "_FA4_ONE_CTA", True)
+    monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda device=None: SimpleNamespace(multi_processor_count=148),
+        lambda device=None: types.SimpleNamespace(multi_processor_count=148),
     )
 
 
@@ -112,7 +120,7 @@ def test_tail_split_rows_declines(b200: None, monkeypatch: pytest.MonkeyPatch) -
     narrow = _FakeCudaTensor(1, 1030, 37, dim=64)
     assert fa4._tail_split_rows(q, q, narrow, False) == 0  # another value head dimension
     with monkeypatch.context() as patch:
-        patch.setattr(fa4, "_FA4_ONE_CTA", False)
+        patch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
         assert fa4._tail_split_rows(q, q, q, False) == 0  # FA4's 2-CTA forward
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
     assert fa4._tail_split_rows(q, q, q, False) == 1024
@@ -168,8 +176,7 @@ def test_tail_split_assembles_both_calls(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_tail_split_matches_reference(rows: int, valid_keys: int | None) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     capability = torch.cuda.get_device_capability(device)
-    # The environment, not fa4._FA4_ONE_CTA: the split asserted below checks how that flag is read.
-    if os.environ.get("FA_DISABLE_2CTA") != "1" or capability not in ((10, 0), (10, 3)):
+    if fa4._fa4_2cta_forward_enabled() or capability not in ((10, 0), (10, 3)):
         pytest.skip("the tail split applies to FA4's one-CTA forward on SM100 and SM103")
     # A quarter of the SMs as heads and four full blocks per head: the tail call splits its keys.
     heads = torch.cuda.get_device_properties(device).multi_processor_count // 4
@@ -288,7 +295,8 @@ def test_last_head_apart_assembles_the_single_call(monkeypatch):
 @pytest.mark.cpu_only
 def test_last_head_apart_declines_where_the_bits_would_differ(b200, monkeypatch):
     """The last head apart keeps the bits of the single call unless FA4 splits the keys of
-    that call, and only an SM100 GPU is known to follow the rule restated here."""
+    that call, and only SM100 and SM103 GPUs under the one-CTA forward are known to follow the
+    rule restated here."""
     op = fa4.flash_attention_4
     # Seven heads of ten query blocks cover 70 of 148 SMs: FA4 takes two key ranges. One more
     # block a head covers more than half of the SMs, and four key tiles are never split.
@@ -300,13 +308,22 @@ def test_last_head_apart_declines_where_the_bits_would_differ(b200, monkeypatch)
     for seq in (10 * 256 + 8, 4 * 128):
         kept = _FakeCudaTensor(1, seq, 7)
         assert fa4._last_head_apart_changes_bits(kept, kept) is None
+    # SM103 runs the same one-CTA forward and follows the same rule.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    assert fa4._last_head_apart_changes_bits(split, split) == reason
     # Other architectures may lay a call out differently: never claim the same bits there.
-    for capability in ((10, 3), (9, 0)):
+    for capability in ((10, 7), (9, 0)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
         for tensor in (split, _FakeCudaTensor(1, _SMS * 256, 7)):
             assert op.last_head_apart_decline(tensor, tensor) == (
-                "FA4's key split is known for SM100 only"
+                "FA4's key split is known for SM100 and SM103 only"
             )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    # The 2-CTA forward owns other query rows per CTA.
+    monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
+    assert op.last_head_apart_decline(split, split) == (
+        "FA4's key split is known for its one-CTA forward only"
+    )
     # FA4 has no kernel for a tensor that is not on a GPU: nothing to decline.
     cpu = torch.zeros(1, 2048, 7, 8, dtype=torch.bfloat16)
     assert op.last_head_apart_decline(cpu, cpu) is None
@@ -373,10 +390,9 @@ def test_last_head_apart_declines_with_the_2cta_forward(
     # and the 11 blocks of the two head groups. No tail split, and no key split.
     q = _FakeCudaTensor(1, 11 * 256, 14)
     assert op.last_head_apart_decline(q, q) is None
-    monkeypatch.setattr(fa4, "_FA4_ONE_CTA", False)
-    assert op.last_head_apart_decline(q, q) == (
-        "FA4's 2-CTA forward is enabled, and the rounds of the last head attended apart are "
-        "known for the one-CTA forward only"
+    monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
+    assert (
+        op.last_head_apart_decline(q, q) == "FA4's key split is known for its one-CTA forward only"
     )
 
 
@@ -387,7 +403,7 @@ def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
     call over all heads, for the heads a rank attends when 8, 4 or 2 ranks share 56."""
     device = torch.device("cuda", torch.cuda.current_device())
     capability = torch.cuda.get_device_capability(device)
-    if os.environ.get("FA_DISABLE_2CTA") != "1" or capability != (10, 0):
+    if fa4._fa4_2cta_forward_enabled() or capability != (10, 0):
         pytest.skip("the last head apart keeps the bits with FA4's one-CTA forward on SM100")
     op = fa4.flash_attention_4
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -427,3 +443,306 @@ def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
             if tail is not None:
                 apart = torch.cat((apart, tail), dim=1)
             torch.testing.assert_close(apart, single, rtol=0, atol=0)
+
+
+def _fake_fa4_utils(monkeypatch, disabled, cuda12_veto=False, hooks=True, version="4.0.0b19"):
+    """A stand-in for flash_attn.cute.utils shaped like FA4 4.0.0b19's 2-CTA policy."""
+    utils = types.ModuleType("flash_attn.cute.utils")
+    utils._fa_disable_2cta_enabled = disabled
+    utils._fa_disable_2cta_cuda12 = cuda12_veto
+    if hooks:
+
+        def _get_disable_2cta_default(is_fwd=False):
+            if is_fwd:
+                return utils._fa_disable_2cta_enabled or utils._fa_disable_2cta_cuda12
+            return utils._fa_disable_2cta_enabled
+
+        utils._get_disable_2cta_default = _get_disable_2cta_default
+    cute = types.ModuleType("flash_attn.cute")
+    cute.utils = utils
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.utils", utils)
+    monkeypatch.setattr(fa4.importlib.metadata, "version", lambda name: version)
+    monkeypatch.setattr(fa4, "_fa4_hook_state", [])
+    return utils
+
+
+def _policy(monkeypatch, operator, fa4_loaded=True):
+    if operator is None:
+        monkeypatch.delenv("FA_DISABLE_2CTA", raising=False)
+    else:
+        monkeypatch.setenv("FA_DISABLE_2CTA", operator)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", object() if fa4_loaded else None)
+
+
+def _policy_seen(two_cta):
+    with fa4._fa4_forward_policy(two_cta):
+        return fa4._fa4_2cta_forward_enabled()
+
+
+@pytest.mark.cpu_only
+def test_two_cta_call_lifts_trtllm_default_for_itself_only(monkeypatch):
+    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    assert _policy_seen(two_cta=True) is True
+    # FA4's own flag is never written; after the block every caller sees the process default.
+    assert utils._fa_disable_2cta_enabled is True
+    assert utils._get_disable_2cta_default(is_fwd=True) is True
+    assert _policy_seen(two_cta=False) is False
+
+
+@pytest.mark.cpu_only
+def test_two_cta_call_leaves_backward_default(monkeypatch):
+    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    with fa4._fa4_forward_policy(True):
+        assert utils._get_disable_2cta_default(is_fwd=False) is True
+
+
+@pytest.mark.cpu_only
+def test_two_cta_call_restores_policy_on_error(monkeypatch):
+    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    with pytest.raises(RuntimeError):
+        with fa4._fa4_forward_policy(True):
+            raise RuntimeError("launch failed")
+    assert utils._get_disable_2cta_default(is_fwd=True) is True
+
+
+@pytest.mark.cpu_only
+def test_two_cta_call_keeps_operator_off(monkeypatch):
+    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator="1")
+    assert _policy_seen(two_cta=True) is False
+    assert utils._fa_disable_2cta_enabled is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("two_cta", [False, True])
+def test_operator_on_applies_to_every_call(monkeypatch, two_cta):
+    utils = _fake_fa4_utils(monkeypatch, disabled=False)
+    _policy(monkeypatch, operator="0")
+    assert _policy_seen(two_cta) is True
+    assert utils._fa_disable_2cta_enabled is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "fake, operator, fa4_loaded",
+    [
+        (dict(disabled=True, cuda12_veto=True), None, True),
+        (dict(disabled=True), None, False),
+        (dict(disabled=True, hooks=False), None, True),
+        (dict(disabled=True, version="4.0.0b20"), None, True),
+    ],
+    ids=["cuda12-veto", "fa4-missing", "hooks-missing", "unverified-version"],
+)
+def test_two_cta_call_stays_off(monkeypatch, fake, operator, fa4_loaded):
+    _fake_fa4_utils(monkeypatch, **fake)
+    _policy(monkeypatch, operator=operator, fa4_loaded=fa4_loaded)
+    assert _policy_seen(two_cta=True) is False
+
+
+@pytest.mark.cpu_only
+def test_nested_default_call_inside_a_two_cta_call_sees_the_default(monkeypatch):
+    _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    with fa4._fa4_forward_policy(True):
+        assert fa4._fa4_2cta_forward_enabled() is True
+        with fa4._fa4_forward_policy(False):
+            assert fa4._fa4_2cta_forward_enabled() is False
+            with fa4._fa4_forward_policy(True):
+                assert fa4._fa4_2cta_forward_enabled() is True
+            assert fa4._fa4_2cta_forward_enabled() is False
+        assert fa4._fa4_2cta_forward_enabled() is True
+    assert fa4._fa4_2cta_forward_enabled() is False
+
+
+@pytest.mark.cpu_only
+def test_last_head_apart_runs_the_callers_work_at_the_default(monkeypatch):
+    """``between`` is the caller's work: it sees the process default, the two FA4 calls the 2-CTA scope."""
+    _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    seen = []
+
+    def fake_call(q, k, v, scale, causal, seqused_k, out=None, num_splits=0):
+        seen.append(("fa4", fa4._fa4_2cta_forward_enabled()))
+        if out is None:
+            out = q.new_empty(q.size(0), q.size(1), q.size(2), v.size(3))
+        return out, None
+
+    monkeypatch.setattr(fa4, "_call_fa4", fake_call)
+    q = torch.zeros(1, 100, 4, 8)
+    fa4._run_fa4_last_head_apart(
+        q,
+        q,
+        q,
+        1.0,
+        None,
+        lambda out: seen.append(("between", fa4._fa4_2cta_forward_enabled())),
+        two_cta=True,
+    )
+    assert seen == [("fa4", True), ("between", False), ("fa4", True)]
+
+
+@pytest.mark.cpu_only
+def test_two_cta_hook_installs_once(monkeypatch):
+    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    _policy_seen(two_cta=True)
+    hook = utils._get_disable_2cta_default
+    _policy_seen(two_cta=True)
+    assert utils._get_disable_2cta_default is hook
+
+
+def _unrelated_reader_during_override(get_default):
+    """FA4's forward default as a thread that never entered the policy reads it while one H3 call holds it."""
+    inside, done, seen = threading.Event(), threading.Event(), []
+
+    def other_caller():
+        inside.wait()
+        seen.append(get_default(is_fwd=True))
+        done.set()
+
+    thread = threading.Thread(target=other_caller)
+    thread.start()
+    with fa4._fa4_forward_policy(True):
+        assert get_default(is_fwd=True) is False
+        inside.set()
+        assert done.wait(timeout=5)  # not blocked: the override is per thread, no lock is held
+    thread.join()
+    return seen
+
+
+@pytest.mark.cpu_only
+def test_two_cta_call_leaves_a_concurrent_unrelated_caller_alone(monkeypatch):
+    """A thread reading FA4's getter directly (any other FA4 user) sees the process default."""
+    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    fa4._install_fa4_2cta_hook()
+    assert _unrelated_reader_during_override(
+        lambda **kw: utils._get_disable_2cta_default(**kw)
+    ) == [True]
+
+
+@pytest.mark.cpu_only
+def test_two_cta_scope_on_installed_fa4_reaches_its_forward_and_no_other_caller(monkeypatch):
+    """On the installed FA4, the getter its forward reads is wrapped and scoped to the H3 thread."""
+    fa_utils = pytest.importorskip("flash_attn.cute.utils")
+    interface = pytest.importorskip("flash_attn.cute.interface")
+    if importlib.metadata.version("flash-attn-4") not in fa4._FA4_2CTA_HOOK_VERSIONS:
+        pytest.skip("installed FA4 is not one the hook wraps")
+    monkeypatch.setattr(fa_utils, "_get_disable_2cta_default", fa_utils._get_disable_2cta_default)
+    monkeypatch.setattr(fa_utils, "_fa_disable_2cta_enabled", True)
+    monkeypatch.setattr(fa_utils, "_fa_disable_2cta_cuda12", False)
+    monkeypatch.setattr(fa4, "_fa4_hook_state", [])
+    _policy(monkeypatch, operator=None)
+    # _flash_attn_fwd reads the getter through this module attribute on every forward.
+    assert interface.utils is fa_utils
+    seen = _unrelated_reader_during_override(
+        lambda **kw: interface.utils._get_disable_2cta_default(**kw)
+    )
+    assert seen == [True]
+    assert fa_utils._fa_disable_2cta_enabled is True
+    assert fa_utils._get_disable_2cta_default(is_fwd=True) is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("sm", "expected"), [(100, False), (103, False), (107, True)])
+def test_h3_fa4_passes_arch_policy_to_each_call(monkeypatch, sm, expected):
+    monkeypatch.setattr(h3_fa4, "get_sm_version", lambda: sm)
+    adapter = h3_fa4.H3FA4Attention.build(
+        None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
+    )
+    assert adapter.two_cta is expected
+
+    q = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
+    op = Mock(return_value=(q, None))
+    monkeypatch.setattr(fa4, "flash_attention_4", op)
+    between = Mock()
+    adapter.forward(q, q, q)
+    adapter.forward_last_head_apart(q, q, q, between=between)
+    adapter.last_head_apart_decline(q, q)
+    op.assert_called_once_with(
+        q, q, q, softmax_scale=adapter.scale, seqused_k=None, two_cta=expected
+    )
+    op.last_head_apart.assert_called_once_with(
+        q, q, q, softmax_scale=adapter.scale, between=between, seqused_k=None, two_cta=expected
+    )
+    op.last_head_apart_decline.assert_called_once_with(q, q, two_cta=expected)
+
+
+@pytest.mark.cpu_only
+def test_shared_fa4_backend_import_defaults_to_one_cta(monkeypatch, tmp_path):
+    # A fresh vendor interface samples the environment during import, as FA4 does.
+    # Load the backend in a fresh namespace so suite collection order cannot mask the default.
+    spec = importlib.util.find_spec("tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4")
+    backend = importlib.util.module_from_spec(spec)
+    cute = types.ModuleType("flash_attn.cute")
+    cute.__path__ = [str(tmp_path)]
+    vendor = types.ModuleType("flash_attn")
+    vendor.cute = cute
+    monkeypatch.setitem(sys.modules, "flash_attn", vendor)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+    monkeypatch.delitem(sys.modules, "flash_attn.cute.interface", raising=False)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.tile_scheduler", None)
+    (tmp_path / "interface.py").write_text(
+        "import os\n_disable = os.environ.get('FA_DISABLE_2CTA')\n"
+        "def _flash_attn_fwd(): return _disable\n"
+    )
+    # The backend also probes CuTe aliases. This test needs no installed CuTe kernels.
+    cutlass = types.ModuleType("cutlass")
+    cutlass.cute = types.ModuleType("cutlass.cute")
+    cutlass.cute.core = types.SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "cutlass", cutlass)
+    monkeypatch.setitem(sys.modules, "cutlass.cute", cutlass.cute)
+    monkeypatch.delenv("FA_DISABLE_2CTA", raising=False)
+    try:
+        spec.loader.exec_module(backend)
+        assert backend._flash_attn_fwd() == "1"
+    finally:
+        # Remove only our fresh interface. Other dependencies may have imported normally.
+        sys.modules.pop("flash_attn.cute.interface", None)
+    assert "FA_DISABLE_2CTA" not in os.environ
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("operator", [None, "0", "1"], ids=["unset", "operator-on", "operator-off"])
+def test_fa4_import_with_2cta_off_leaves_environment(monkeypatch, operator):
+    if operator is None:
+        monkeypatch.delenv("FA_DISABLE_2CTA", raising=False)
+    else:
+        monkeypatch.setenv("FA_DISABLE_2CTA", operator)
+    with cute_dsl_utils.fa4_import_with_2cta_off():
+        assert os.environ["FA_DISABLE_2CTA"] == (operator or "1")
+        with cute_dsl_utils.fa4_import_with_2cta_off():  # a second importer changes nothing
+            assert os.environ["FA_DISABLE_2CTA"] == (operator or "1")
+    assert os.environ.get("FA_DISABLE_2CTA") == operator
+
+
+@pytest.mark.cpu_only
+def test_tail_split_off_on_sm107_and_2cta(b200, monkeypatch):
+    # On SM 107 (212 SMs), 56 heads x 37,880 rows (147 full 256-row blocks + 248 tail rows)
+    # would trigger the 1-CTA round formula (ceil(56*147/212)=39 < ceil(56*148/212)=40),
+    # even though 2-CTA (106 SM pairs, 512-row work tile) uses 40 waves for both 74 and 75 tiles.
+    q_u1 = _FakeCudaTensor(1, 37880, 56)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: types.SimpleNamespace(multi_processor_count=212),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 7))
+    assert fa4._tail_split_rows(q_u1, q_u1, q_u1, False) == 0
+
+    # Even on SM 100 (148 SMs), the 2-CTA forward disables the 1-CTA tail split.
+    q_u4 = _FakeCudaTensor(1, 37912, 14)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: types.SimpleNamespace(multi_processor_count=148),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    assert fa4._tail_split_rows(q_u4, q_u4, q_u4, False) == 37888
+    monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
+    assert fa4._tail_split_rows(q_u4, q_u4, q_u4, False) == 0

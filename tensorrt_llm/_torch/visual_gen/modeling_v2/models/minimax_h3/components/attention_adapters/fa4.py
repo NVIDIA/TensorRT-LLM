@@ -10,6 +10,8 @@ from collections.abc import Callable
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
@@ -22,6 +24,7 @@ class H3FA4Attention(H3AdapterBase):
 
     accepted_inputs = frozenset({"key_padding_mask"})
     padded_config_description = "FA4"
+    two_cta = False
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
@@ -51,7 +54,14 @@ class H3FA4Attention(H3AdapterBase):
     ) -> H3FA4Attention:
         """Construct ``H3FA4Attention`` from a model config."""
         del config, layer_idx, module_name, runtime
-        return cls(num_heads=num_heads, head_dim=head_dim)
+        adapter = cls(num_heads=num_heads, head_dim=head_dim)
+        # SM 107 uses FA4's 2-CTA forward at H3's shapes, for this adapter's calls only.
+        adapter.two_cta = get_sm_version() == 107
+        if adapter.two_cta:
+            logger.info_once(
+                "MiniMax-H3 FA4 on SM 107 asks for the 2-CTA forward", key="h3_fa4_2cta"
+            )
+        return adapter
 
     def forward(
         self,
@@ -73,7 +83,9 @@ class H3FA4Attention(H3AdapterBase):
         dtype = q.dtype
         if dtype not in (torch.float16, torch.bfloat16):
             q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
-        output, _ = flash_attention_4(q, k, v, softmax_scale=self.scale, seqused_k=lengths)
+        output, _ = flash_attention_4(
+            q, k, v, softmax_scale=self.scale, seqused_k=lengths, two_cta=self.two_cta
+        )
         return output.to(dtype)
 
     def forward_last_head_apart(
@@ -118,7 +130,13 @@ class H3FA4Attention(H3AdapterBase):
             key_padding_mask.sum(dim=1).to(torch.int32) if key_padding_mask is not None else None
         )
         return flash_attention_4.last_head_apart(
-            q, k, v, softmax_scale=self.scale, between=between, seqused_k=lengths
+            q,
+            k,
+            v,
+            softmax_scale=self.scale,
+            between=between,
+            seqused_k=lengths,
+            two_cta=self.two_cta,
         )
 
     def last_head_apart_decline(self, q: torch.Tensor, k: torch.Tensor) -> str | None:
@@ -140,4 +158,4 @@ class H3FA4Attention(H3AdapterBase):
         """
         from .....catalog.attention.flash_attention_4 import flash_attention_4
 
-        return flash_attention_4.last_head_apart_decline(q, k)
+        return flash_attention_4.last_head_apart_decline(q, k, two_cta=self.two_cta)
