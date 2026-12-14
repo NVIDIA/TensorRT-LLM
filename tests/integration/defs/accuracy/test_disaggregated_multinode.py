@@ -30,6 +30,7 @@ slower than context startup.
 """
 
 import contextlib
+import json
 import os
 import re
 import time
@@ -40,12 +41,13 @@ from typing import Iterator, Optional
 import openai
 import pytest
 import requests
+from test_common.cluster_env import apply_ucx_env
 
 from tensorrt_llm.llmapi import CompletionOutput, RequestOutput, SamplingParams
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, LlmArgs
 from tensorrt_llm.llmapi.tokenizer import DeepseekV4Tokenizer
 
-from ..conftest import llm_models_root, skip_pre_blackwell
+from ..conftest import get_device_memory, llm_models_root, skip_pre_blackwell
 from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness
 from .test_disaggregated_serving import DuckLLM, MyThreadPoolExecutor, Result, run_accuracy_test
 
@@ -187,27 +189,25 @@ def _worker_env() -> dict[str, str]:
             "MASTER_ADDR",
             "MASTER_PORT",
             "UCX_TLS",
-            "UCX_NET_DEVICES",
         }
     }
-    # Pyxis starts these worker processes as root; preserve the explicit
-    # Open MPI container override for mpi4py dynamic worker spawn.
+    # Pyxis runs as root; dynamic MPI spawn needs these explicit overrides.
     env.update(
         {
             "OMPI_ALLOW_RUN_AS_ROOT": "1",
             "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
             "TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET": "1073741824",
-            # Avoid auto-selecting an NVL72 RDMA VF whose container-visible
-            # IPv6 address UCX cannot bind; override UCX_NET_DEVICES where
-            # eth0 is not the right interface.
-            "UCX_NET_DEVICES": os.environ.get("UCX_NET_DEVICES", "eth0"),
-            "UCX_TLS": "tcp,self,sm,cuda_copy,cuda_ipc",
         }
+    )
+    apply_ucx_env(
+        env,
+        cluster_name=os.environ.get("SLURM_CLUSTER_NAME", ""),
     )
     return env
 
 
 def _worker_config(enable_dspark: bool) -> dict[str, object]:
+    moe_tactic = "cutedsl.mega_moe"
     config: dict[str, object] = {
         "attn_backend": "TRTLLM",
         "tensor_parallel_size": 4,
@@ -216,7 +216,7 @@ def _worker_config(enable_dspark: bool) -> dict[str, object]:
         "moe_config": {
             # DeepSeek-V4 routed experts use NVFP4 in this test. Use the
             # MegaMoE CuTe DSL path for the NVFP4 checkpoint.
-            "backend": "MEGAMOE_CUTEDSL",
+            "tactic": moe_tactic,
         },
         # Keep the DEP4 worker envelope aligned with the aggregate guard. A
         # batch-128 DSpark graph leaves too little headroom for the post-capture
@@ -234,6 +234,7 @@ def _worker_config(enable_dspark: bool) -> dict[str, object]:
         "enable_iter_perf_stats": True,
         "print_iter_log": True,
         "custom_tokenizer": "deepseek_v4",
+        "autotuner_nvmmh_config": {},
         "cache_transceiver_config": {
             "backend": "NIXL",
             "transceiver_runtime": "PYTHON",
@@ -245,6 +246,9 @@ def _worker_config(enable_dspark: bool) -> dict[str, object]:
             "decoding_type": "DSpark",
             "max_draft_len": 5,
             "speculative_model": MODEL_PATH,
+            # A target tactic does not reach the drafter; pin it to the same
+            # implementation.
+            "moe_tactic": moe_tactic,
         }
     return config
 
@@ -363,7 +367,11 @@ def _accuracy_llm(
 
 
 @pytest.mark.timeout(14400)
-@pytest.mark.skip_less_device_memory(140000)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skipif(
+    get_device_memory() < 250000,
+    reason="This test requires at least 250000 MiB of memory per GPU",
+)
 @skip_pre_blackwell
 class TestDeepSeekV4ProDSparkMultinode(LlmapiAccuracyTestHarness):
     def test_gsm8k_1p1d_dep4(
@@ -394,3 +402,169 @@ class TestDeepSeekV4ProDSparkMultinode(LlmapiAccuracyTestHarness):
             )
         else:
             raise AssertionError(f"Unexpected Slurm node rank {NODE_RANK}")
+
+
+@pytest.mark.timeout(5400)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("precision", ["nvfp4"])
+def test_nemotron_shortcut_tp4_handoff(precision, record_property) -> None:
+    """The GDP state and sparse index pages must follow the main KV to generation."""
+    _check_shortcut_handoff(record_property, precision, use_mtp=False)
+
+
+@pytest.mark.timeout(5400)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
+def test_nemotron_shortcut_tp4_prefix_mtp_handoff(precision, record_property) -> None:
+    """A warm P-side prefix resumes on an overlapping D-side MTP worker."""
+    _check_shortcut_handoff(record_property, precision, use_mtp=True)
+
+
+def _check_shortcut_handoff(record_property, precision: str, *, use_mtp: bool) -> None:
+    from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+    from tensorrt_llm.serve.perf_metrics import build_metrics_record_from_headers
+
+    from .modeling_v2.nemotron_shortcut._engine import require_four_rank_platform
+
+    _require_two_node_allocation()
+    # Each role holds a complete four-rank copy of the checkpoint.
+    require_four_rank_platform(precision)
+    model = str(Path(llm_models_root()) / "nemotron_shortcut" / precision)
+    index_topk = json.loads((Path(model) / "config.json").read_text())["text_config"]["index_topk"]
+    env = {**_worker_env(), MODELING_V2_VALIDATE_ENV: "1"}
+    options = {
+        "modeling_v2": "require",
+        "disable_mm_encoder": True,
+        "trust_remote_code": True,
+        "tensor_parallel_size": 4,
+        "moe_tensor_parallel_size": 2,
+        "moe_expert_parallel_size": 2,
+        "enable_attention_dp": False,
+        "disable_overlap_scheduler": False,
+        "max_num_tokens": 4096,
+        "max_seq_len": 4096,
+        "max_batch_size": 1,
+        "enable_chunked_prefill": False,
+        "cuda_graph_config": None,
+        "kv_cache_config": {
+            "use_kv_cache_manager_v2": True,
+            "enable_block_reuse": False,
+            "free_gpu_memory_fraction": 0.5,
+        },
+    }
+    if use_mtp:
+        options.update(
+            speculative_config={"decoding_type": "MTP", "max_draft_len": 2},
+            per_request_spec_decode_stats=True,
+        )
+        options["kv_cache_config"].update(
+            enable_block_reuse=True,
+            mamba_state_config={"additional_snapshot_offsets_from_end": [1]},
+        )
+    worker_args = {"host": "0.0.0.0", "env": env, "llmapi_launch": False, "rank": 0, "wait": False}
+    prompts = (
+        "The capital of France is",
+        "Read this record and complete the last line.\n"
+        + "Entry: cobalt.\n" * 560
+        + "The repeated entry is",
+    )
+    if use_mtp:
+        prompts += (prompts[-1],)
+
+    def complete(server, prompt):
+        response = requests.post(
+            server.url_for("v1/completions"),
+            timeout=180,
+            headers={"X-TRTLLM-return-metrics": "1"},
+            json={
+                "model": model,
+                "prompt": prompt,
+                "temperature": 0,
+                "top_k": 1,
+                "seed": 0,
+                "max_tokens": 16,
+                "detokenize": False,
+            },
+        )
+        response.raise_for_status()
+        ids = response.json()["choices"][0]["token_ids"]
+        assert len(ids) > 1, response.text
+        return ids, response
+
+    def check_cached_tokens(n, role, response):
+        cached = response.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
+        record_property(f"prompt_{n}_{role}_cached", cached)
+        if n == 1:
+            assert cached == 0, f"Expected a cold prefix on {role}"
+        elif n == 2:
+            assert cached > index_topk, f"Expected a restored sparse prefix on {role}"
+        return cached
+
+    expected = []
+    if _is_context_node():
+        with RemoteOpenAIServer(
+            model, port=CTX_SERVER_PORT, extra_config=options, **worker_args
+        ) as agg:
+            agg.wait_for_server(timeout=SERVER_START_TIMEOUT)
+            for n, prompt in enumerate(prompts):
+                ids, response = complete(agg, prompt)
+                expected.append(ids)
+                if use_mtp:
+                    check_cached_tokens(n, "aggregate", response)
+    options.update(
+        return_perf_metrics=True,
+        cache_transceiver_config={"backend": "NIXL", "transceiver_runtime": "PYTHON"},
+    )
+    port = CTX_SERVER_PORT if _is_context_node() else GEN_SERVER_PORT
+    role = ServerRole.CONTEXT if _is_context_node() else ServerRole.GENERATION
+    if use_mtp and role == ServerRole.GENERATION:
+        options["kv_cache_config"]["enable_block_reuse"] = False
+        options["kv_cache_config"].pop("mamba_state_config")
+    with RemoteOpenAIServer(
+        model, port=port, extra_config=options, role=role, **worker_args
+    ) as worker:
+        worker.wait_for_server(timeout=SERVER_START_TIMEOUT)
+        if _is_generation_node():
+            url = f"http://{NODE_LIST[0]}:{DISAGG_SERVER_PORT}/health"
+            _wait_for_endpoint_ready(url, timeout=SERVER_START_TIMEOUT, interval=1)
+            _wait_for_endpoint_down(url, timeout=SERVER_START_TIMEOUT)
+            return
+        _wait_for_endpoint_ready(
+            f"http://{NODE_LIST[1]}:{GEN_SERVER_PORT}/health", timeout=SERVER_START_TIMEOUT
+        )
+        with RemoteDisaggOpenAIServer(
+            [f"{NODE_LIST[0]}:{CTX_SERVER_PORT}"],
+            [f"{NODE_LIST[1]}:{GEN_SERVER_PORT}"],
+            port=DISAGG_SERVER_PORT,
+            env=env,
+            disagg_config={"return_perf_metrics": True},
+        ) as pd:
+            actual = []
+            for n, (prompt, reference) in enumerate(zip(prompts, expected, strict=True)):
+                ids, response = complete(pd, prompt)
+                actual.append(ids)
+                record = build_metrics_record_from_headers(response.headers, "gen")
+                assert record, response.headers
+                timing = record["phases"]["gen"]["timing_metrics"]
+                start, end = timing["kv_cache_transfer_start"], timing["kv_cache_transfer_end"]
+                assert 0 < start < end, timing
+                length = response.json()["usage"]["prompt_tokens"]
+                record_property(f"prompt_{n}_tokens", length)
+                record_property(f"prompt_{n}_aggregate", reference)
+                record_property(f"prompt_{n}_disaggregated", ids)
+                record_property(f"prompt_{n}_kv_transfer", (start, end))
+                if n == 1:
+                    assert length > index_topk, (
+                        "The second prompt must exercise sparse index selection"
+                    )
+                if use_mtp:
+                    stats = response.json()["choices"][0]["speculative_decoding"]
+                    record_property(f"prompt_{n}_draft", stats)
+                    assert 0 < stats["total_accepted_draft_tokens"] <= stats["total_draft_tokens"]
+                    hit = check_cached_tokens(n, "context", response)
+                    if n == 2:
+                        record_property("warm_prefix_tokens", hit)
+            assert actual == expected
+            if use_mtp:
+                assert actual[1] == actual[2], "Restoring the prefix changed the continuation"

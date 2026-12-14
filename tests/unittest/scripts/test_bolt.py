@@ -19,8 +19,9 @@ Covers the pure logic most likely to regress silently:
   profiled (explicit list) rather than the full suite declaration.
 - apply_bolt.profile_for: ELF-basename -> profile-file mapping (.yaml preferred,
   .fdata fallback, multi-dot names like the python bindings, empty/missing).
-- apply_bolt.repack_wheel: member permission bits survive the unzip/rezip round
-  trip, which zipfile does NOT give us for free.
+- apply_bolt.repack_wheel: member permission bits and compression survive the
+  unzip/rezip round trip, which zipfile does NOT give us for free.
+- apply_bolt._apply: a bolted tarball is repacked as gzip, with pigz or without.
 """
 
 from __future__ import annotations
@@ -30,10 +31,16 @@ import importlib.util
 import shutil
 import stat
 import subprocess
+import sys
+import tarfile
 import zipfile
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import patch
 
 import pytest
+
+pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BOLT_DIR = REPO_ROOT / "scripts" / "bolt"
@@ -42,7 +49,8 @@ BOLT_DIR = REPO_ROOT / "scripts" / "bolt"
 def _load(name: str):
     spec = importlib.util.spec_from_file_location(name, BOLT_DIR / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with patch.object(sys, "path", sys.path.copy()):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -241,6 +249,31 @@ def test_repack_wheel_regression_plain_write_loses_exec_bit(apply_bolt, tmp_path
     assert not _mode_of(naive, "pkg/runner.sh") & stat.S_IXUSR
 
 
+def test_repack_wheel_preserves_member_compression(apply_bolt: ModuleType, tmp_path: Path) -> None:
+    """A wheel built without compression is not deflated by the repack."""
+    src = tmp_path / "src.whl"
+    with zipfile.ZipFile(src, "w") as zf:
+        for name, compress_type in (
+            ("pkg/lib.so", zipfile.ZIP_STORED),
+            ("pkg/meta.txt", zipfile.ZIP_DEFLATED),
+        ):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            info.compress_type = compress_type
+            zf.writestr(info, "x" * 4096)
+    with zipfile.ZipFile(src) as zf:
+        infos = {i.filename: i for i in zf.infolist()}
+        zf.extractall(tmp_path / "work")
+    (tmp_path / "work" / "pkg" / "lib.so").write_text("bolted payload")
+
+    out = tmp_path / "out.whl"
+    apply_bolt.repack_wheel(tmp_path / "work", out, infos)
+    with zipfile.ZipFile(out) as zf:
+        assert zf.getinfo("pkg/lib.so").compress_type == zipfile.ZIP_STORED
+        assert zf.getinfo("pkg/meta.txt").compress_type == zipfile.ZIP_DEFLATED
+        assert zf.read("pkg/lib.so") == b"bolted payload"
+
+
 def test_repack_wheel_falls_back_for_new_members(apply_bolt, tmp_path):
     src = tmp_path / "src.whl"
     infos = _build_wheel(src, {"pkg/lib.so": ("x", 0o644)})
@@ -253,6 +286,75 @@ def test_repack_wheel_falls_back_for_new_members(apply_bolt, tmp_path):
     apply_bolt.repack_wheel(work, out, infos)
     with zipfile.ZipFile(out) as zf:
         assert sorted(zf.namelist()) == ["pkg/GENERATED", "pkg/lib.so"]
+
+
+# ----------------------------- apply_bolt._apply (tarball) -----------------------
+@pytest.mark.parametrize("pigz", [True, False], ids=["pigz", "no-pigz"])
+def test_apply_repacks_tarball_as_gzip(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pigz: bool
+) -> None:
+    """The bolted tarball is a gzip tarball of the same tree, whichever program compressed it."""
+    if pigz and shutil.which("pigz") is None:
+        pytest.skip("pigz is not installed")
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "libfoo.yaml").write_text("---\n")
+    tree = tmp_path / "src" / "TensorRT-LLM"
+    (tree / "lib").mkdir(parents=True)
+    (tree / "lib" / "libfoo.so").write_bytes(b"\x7fELF payload")
+    (tree / "README").write_text("unchanged\n")
+    tarball = tmp_path / "in.tar.gz"
+    subprocess.run(
+        ["tar", "-C", str(tree.parent), "-czf", str(tarball), tree.name], check=True, timeout=60
+    )
+
+    bolted = []
+
+    def fake_bolt_elf(elf: Path, *_args: object) -> None:
+        bolted.append(elf.name)
+        elf.write_bytes(b"\x7fELF bolted")
+
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", fake_bolt_elf)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        apply_bolt.shutil,
+        "which",
+        lambda name, *a, **k: None if name == "pigz" and not pigz else real_which(name, *a, **k),
+    )
+    commands = []
+    real_run = apply_bolt.run
+
+    def recording_run(cmd: list[str]) -> tuple[int, str]:
+        commands.append(cmd)
+        return real_run(cmd)
+
+    monkeypatch.setattr(apply_bolt, "run", recording_run)
+
+    out = tmp_path / "out.tar.gz"
+    args = argparse.Namespace(
+        profiles=profiles,
+        wheel=None,
+        tarball=tarball,
+        output=out,
+        strip=False,
+        dry_run=False,
+        manifest=None,
+        strict=False,
+    )
+    assert apply_bolt._apply(args, tmp_path / "work") == 0
+
+    assert bolted == ["libfoo.so"]
+    repack = next(cmd for cmd in commands if str(out) in cmd)
+    assert any("pigz" in arg for arg in repack) == pigz
+    assert out.read_bytes()[:2] == b"\x1f\x8b"
+    with tarfile.open(out, "r:gz") as tf:
+        assert sorted(m.name for m in tf.getmembers() if m.isfile()) == [
+            "TensorRT-LLM/README",
+            "TensorRT-LLM/lib/libfoo.so",
+        ]
+        assert tf.extractfile("TensorRT-LLM/README").read() == b"unchanged\n"
+        assert tf.extractfile("TensorRT-LLM/lib/libfoo.so").read() == b"\x7fELF bolted"
 
 
 # --------------------------- check_a53_veneers.find_veneers ----------------------

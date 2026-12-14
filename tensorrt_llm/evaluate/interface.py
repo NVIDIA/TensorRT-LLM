@@ -78,6 +78,7 @@ class Evaluator(ABC):
         random.seed(random_seed)
         np.random.seed(random_seed)
         torch.manual_seed(random_seed)
+        self.evaluated_samples: Optional[int] = None
         self.apply_chat_template = apply_chat_template
         self.fewshot_as_multiturn = fewshot_as_multiturn
         self.system_prompt = system_prompt
@@ -156,11 +157,12 @@ class Evaluator(ABC):
         logger.info(f"TRTLLM execution time: {elapsed_time:.3f} seconds.")
         profiler.reset("trtllm exec")
 
+        self.evaluated_samples = len(references)
         score = self.compute_score(results, references, *zip(*auxiliaries))
         return score
 
     @staticmethod
-    def command(ctx, *args, **kwargs) -> None:
+    def command(ctx, *args, **kwargs) -> Optional[tuple[float, Optional[int]]]:
         raise NotImplementedError()
 
 
@@ -176,8 +178,14 @@ def dump_inference_results(output_dir: str, results: List[dict],
     for task_id, result in enumerate(results):
         output_ids = result.outputs[0].token_ids
         output_text = result.outputs[0].text.strip()
-        input_text = result.prompt.strip()
-        input_ids = tokenizer.encode(input_text)
+        if result.prompt is None:
+            # A token-id prompt has no text: dump the ids the engine received,
+            # which keep native chat control tokens that text cannot.
+            input_ids = result.prompt_token_ids
+            input_text = tokenizer.decode(input_ids).strip()
+        else:
+            input_text = result.prompt.strip()
+            input_ids = tokenizer.encode(input_text)
         results_list.append({
             "task_id": task_id,
             "input_ids": input_ids,

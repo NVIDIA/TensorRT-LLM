@@ -21,26 +21,196 @@ pytest's built-in junitxml plugin for simplified test result handling.
 
 import copy
 import faulthandler
+import json
 import os
 import platform
 import signal
+import sys
 import threading
 import time
+import traceback
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from datetime import datetime
-from typing import Optional, TextIO
+from typing import TYPE_CHECKING, Optional, TextIO
+
+import pytest
+from pytest import Item
+from test_common.disagg_timeout import can_supervise, is_supervised
+
+if TYPE_CHECKING:
+    from _pytest.reports import TestReport
 
 try:
     from _pytest.config import Config
     from _pytest.junitxml import LogXML
-    from _pytest.nodes import Item
-    from _pytest.reports import TestReport
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
-    TestReport = None  # type: ignore
     LogXML = None  # type: ignore
-    Item = None  # type: ignore
+
+_TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
+_TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
+_TIMEOUT_EVIDENCE_PLUGIN_NAME = "trtllm_pytest_timeout_evidence"
+
+
+def _emit_timeout_record(marker, payload, config) -> None:
+    """Emit a record with both global and fixture output capture disabled.
+
+    The record is also appended to TIMEOUT_EVIDENCE_FILE when CI provides one.
+    """
+    try:
+        record = json.dumps(payload, separators=(",", ":"))
+        line = f"{marker}{record}\n".encode("utf-8")
+    except (TypeError, UnicodeError, ValueError):
+        return
+    try:
+        capman = config.pluginmanager.getplugin("capturemanager")
+        capture_disabled = (capman.global_and_fixture_disabled()
+                            if capman else nullcontext())
+        with capture_disabled:
+            os.write(2, b"\n" + line)
+    except (OSError, TypeError, UnicodeError, ValueError):
+        # Timeout handling must proceed even if diagnostic output is unavailable.
+        pass
+    try:
+        # No O_CREAT: CI creates the file; appending keeps its owner and mode.
+        path = os.environ["TIMEOUT_EVIDENCE_FILE"]
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except (KeyError, OSError):
+        pass
+
+
+def _emit_timeout_event(marker, item, attempt, timeout=None) -> None:
+    """Emit one timeout or attempt event for an exact pytest nodeid."""
+    payload = {"nodeid": item.nodeid, "attempt": attempt}
+    if timeout is not None:
+        payload["timeout"] = float(timeout)
+    _emit_timeout_record(marker, payload, item.config)
+
+
+class _PytestTimeoutEvidencePlugin:
+    """Preserve pytest-timeout behavior while adding exact nodeid evidence."""
+
+    def __init__(self):
+        self._attempts = {}
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(self, item: "Item") -> None:
+        """Count each setup phase, including every in-process rerun."""
+        attempt = self._attempts.get(item.nodeid, 0) + 1
+        self._attempts[item.nodeid] = attempt
+        if attempt > 1:
+            _emit_timeout_event(_TIMEOUT_ATTEMPT_MARKER, item, attempt)
+
+    def emit_timeout(self, item: "Item", timeout: float) -> None:
+        """Preserve exact attempt evidence for a custom timeout supervisor.
+
+        Args:
+            item: The pytest test item whose timeout expired.
+            timeout: The expired timeout budget in seconds.
+        """
+        _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
+                            self._attempts.get(item.nodeid, 1), timeout)
+
+    @pytest.hookimpl(optionalhook=True, tryfirst=True)
+    def pytest_timeout_set_timer(self, item, settings):
+        if can_supervise(item, settings):
+            return None
+        import pytest_timeout
+
+        timeout_method = settings.method
+        if (timeout_method == "signal"
+                and threading.current_thread() is not threading.main_thread()):
+            timeout_method = "thread"
+
+        def timeout_is_suppressed():
+            return (not settings.disable_debugger_detection
+                    and pytest_timeout.is_debugging())
+
+        if timeout_method == "signal":
+
+            def handler(signum, frame):
+                __tracebackhide__ = True
+                if timeout_is_suppressed():
+                    return
+                _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
+                                    self._attempts.get(item.nodeid, 1),
+                                    settings.timeout)
+                pytest_timeout.timeout_sigalrm(item, settings)
+
+            def cancel():
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+            item.cancel_timeout = cancel
+            signal.signal(signal.SIGALRM, handler)
+            signal.setitimer(signal.ITIMER_REAL, settings.timeout)
+        elif timeout_method == "thread":
+
+            def expire():
+                if timeout_is_suppressed():
+                    return
+                _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
+                                    self._attempts.get(item.nodeid, 1),
+                                    settings.timeout)
+                pytest_timeout.timeout_timer(item, settings)
+
+            timer = threading.Timer(settings.timeout, expire)
+            timer.name = f"{pytest_timeout.__name__} {item.nodeid}"
+
+            def cancel():
+                timer.cancel()
+                timer.join()
+
+            item.cancel_timeout = cancel
+            timer.start()
+        return True
+
+
+def report_test_timeout(item: "Item", timeout: float) -> None:
+    """Record timeout evidence and dump stacks for the active test.
+
+    Args:
+        item: The pytest test item whose timeout expired.
+        timeout: The expired timeout budget in seconds.
+    """
+    manager = item.config.pluginmanager
+    evidence = manager.getplugin(_TIMEOUT_EVIDENCE_PLUGIN_NAME)
+    if isinstance(evidence, _PytestTimeoutEvidencePlugin):
+        evidence.emit_timeout(item, timeout)
+    reporter = manager.getplugin("periodic_junit")
+    if isinstance(reporter, PeriodicJUnitXML):
+        reporter.dump_hang(item.nodeid)
+
+
+def register_pytest_timeout_evidence(config) -> None:
+    """Register timeout evidence in controllers and xdist workers once."""
+    if not config.pluginmanager.hasplugin(_TIMEOUT_EVIDENCE_PLUGIN_NAME):
+        config.pluginmanager.register(
+            _PytestTimeoutEvidencePlugin(),
+            _TIMEOUT_EVIDENCE_PLUGIN_NAME,
+        )
+
+
+def _dump_all_thread_stacks(output: TextIO) -> None:
+    """Write every thread's stack to ``output``, with or without a file descriptor."""
+    try:
+        output.fileno()
+    except (OSError, ValueError):
+        # faulthandler needs a real descriptor; pytest's sys-level capture replaces
+        # sys.stderr with an in-memory stream, so format the stacks in Python.
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        for ident, frame in sys._current_frames().items():
+            output.write(f"\nThread {names.get(ident, '<unknown>')} "
+                         f"({ident:#x}):\n")
+            output.write("".join(traceback.format_stack(frame)))
+        return
+    faulthandler.dump_traceback(file=output, all_threads=True)
 
 
 class PeriodicJUnitXML:
@@ -108,8 +278,8 @@ class PeriodicJUnitXML:
                 reads.
             dump_hang_traceback: If True, dump every thread's stack to
                 output-dir/hang_traceback.txt when a test overruns its timeout or the
-                process is signalled, so a hang leaves a diagnosable stack instead of an
-                empty "Test terminated unexpectedly" record.
+                process is signalled. Watchdog dumps fall back to stderr if the
+                sidecar is unavailable or writing to it fails.
             hang_dump_fraction: Dump the traceback after this fraction of a test's
                 timeout elapses (default: 0.9), i.e. just before the test is killed.
         """
@@ -138,6 +308,7 @@ class PeriodicJUnitXML:
         self._hang_lock = threading.RLock()
 
         self.completed_tests = 0
+        self._completed_unfinished_tests: set[str] = set()
         self.last_save_time = time.time()
         self.suite_start_time = time.time()
 
@@ -148,6 +319,16 @@ class PeriodicJUnitXML:
         # LogXML will be created only when generating reports
         self.logxml: Optional[LogXML] = None
         self.config = None
+        self.finished_nodeids: set[str] = set()
+        self.session_complete = False
+
+        # Seconds spent on per-test report files, summarized at session end.
+        self._file_io_seconds = {
+            "unfinished_start": 0.0,
+            "report_serialize": 0.0,
+            "report_write": 0.0,
+            "unfinished_clear": 0.0,
+        }
 
     def _log_info(self, message):
         """Log info message."""
@@ -206,7 +387,40 @@ class PeriodicJUnitXML:
         self.logxml.node_reporters_ordered = []  # type: ignore
         self.logxml.global_properties = []
 
-    def pytest_runtest_logreport(self, report: TestReport):
+    def pytest_runtest_logstart(self, nodeid: str, location) -> None:
+        """Record the test before fixtures run, including setup-time hangs."""
+        if not self.save_unfinished_test:
+            return
+        # A new attempt of the same nodeid must remain tracked until it finishes.
+        self._completed_unfinished_tests.discard(nodeid)
+        unfinished_test_path = self.unfinished_test_path or os.path.join(
+            os.path.dirname(self.xmlpath), "unfinished_test.txt")
+        start = time.perf_counter()
+        try:
+            # Bytes keep lines written by other processes as they are, even if
+            # they are not valid UTF-8.
+            try:
+                with open(unfinished_test_path, "rb") as f:
+                    recorded = f.read()
+            except FileNotFoundError:
+                os.makedirs(os.path.dirname(unfinished_test_path),
+                            exist_ok=True)
+                recorded = b""
+            # Replace the file before setup: thread-mode timeouts use os._exit(),
+            # which cannot flush Python buffers or run reporting hooks.
+            started = f"{nodeid}\n".encode("utf-8")
+            self._replace_unfinished_tests(unfinished_test_path,
+                                           recorded + started,
+                                           temp_suffix=".start.tmp")
+        except OSError as e:
+            self._log_warning(
+                f"Error writing unfinished test {nodeid} to {unfinished_test_path}: {e}"
+            )
+        finally:
+            self._file_io_seconds["unfinished_start"] += (time.perf_counter() -
+                                                          start)
+
+    def pytest_runtest_logreport(self, report: "TestReport") -> None:
         """Handle test reports and trigger periodic saving."""
         # The teardown report lands after every fixture finalizer, so the item is
         # genuinely done. Disarm first: otherwise the timer stays armed until the
@@ -217,44 +431,14 @@ class PeriodicJUnitXML:
         # Collect the report for later batch processing (fast)
         self.pending_reports.append(report)
 
-        output_dir = os.path.dirname(self.xmlpath)
-        unfinished_test_path = self.unfinished_test_path or os.path.join(
-            output_dir, "unfinished_test.txt")
-
-        # save unfinished test nodeid to output-dir/unfinished_test.txt
-        if self.save_unfinished_test and report.when == "setup":
-            try:
-                # Create the directory actually being written to, not output_dir --
-                # they differ when self.unfinished_test_path redirects elsewhere.
-                os.makedirs(os.path.dirname(unfinished_test_path),
-                            exist_ok=True)
-                with open(unfinished_test_path, "a", encoding="utf-8") as f:
-                    f.write(report.nodeid + "\n")
-            except Exception as e:
-                self._log_warning(
-                    f"Error writing unfinished test {report.nodeid} to {unfinished_test_path}: {e}"
-                )
-
         # Only increment counter and check for save on teardown phase
         if report.when == "teardown":
+            self.finished_nodeids.add(report.nodeid)
             self.completed_tests += 1
             current_time = time.time()
 
             if self.save_unfinished_test:
-                if os.path.exists(unfinished_test_path):
-                    try:
-                        with open(unfinished_test_path, "r+",
-                                  encoding="utf-8") as f:
-                            lines = f.readlines()
-                            f.seek(0)
-                            f.truncate()
-                            for line in lines:
-                                if line.strip() != report.nodeid:
-                                    f.write(line)
-                    except Exception as e:
-                        self._log_warning(
-                            f"Error clearing nodeid {report.nodeid} from {unfinished_test_path}: {e}"
-                        )
+                self._completed_unfinished_tests.add(report.nodeid)
 
             # Flush if batch threshold reached OR time interval elapsed
             should_flush_by_time = (current_time -
@@ -275,13 +459,26 @@ class PeriodicJUnitXML:
                 except Exception as e:
                     self._log_warning(f"Error generating periodic report: {e}")
 
-    def pytest_sessionfinish(self):
+    def pytest_sessionfinish(self, session, exitstatus):
         """Generate final report at session end."""
+        self.session_complete = (exitstatus in (0, 1)
+                                 and session.testscollected > 0
+                                 and len(self.finished_nodeids)
+                                 == session.testscollected)
         self._cancel_hang_timer()
         try:
             self._generate_report(is_final=True)
         except Exception as e:
             self._log_warning(f"Error generating final report: {e}")
+        num_tests = len(
+            self.logxml.node_reporters_ordered) if self.logxml else 0
+        io_seconds = self._file_io_seconds
+        self._log_info(
+            f"Report file I/O over {num_tests} tests: "
+            f"unfinished-list starts {io_seconds['unfinished_start']:.1f}s, "
+            f"report writes {io_seconds['report_write']:.1f}s "
+            f"(XML serialization {io_seconds['report_serialize']:.1f}s), "
+            f"unfinished-list clears {io_seconds['unfinished_clear']:.1f}s")
 
     def _process_pending_reports(self):
         """Process all pending reports through LogXML (lightweight mode only)."""
@@ -333,6 +530,7 @@ class PeriodicJUnitXML:
             return
 
         temp_file = None
+        write_start = time.perf_counter()
         try:
             # Always use the same output file
             output_file = self.xmlpath
@@ -352,6 +550,7 @@ class PeriodicJUnitXML:
 
                 # Build XML structure
                 logfile.write('<?xml version="1.0" encoding="utf-8"?>')
+                serialize_start = time.perf_counter()
                 suite_node = ET.Element(
                     "testsuite",
                     name="pytest",
@@ -366,15 +565,34 @@ class PeriodicJUnitXML:
                 )
 
                 # Add all test cases using pytest's node reporters
+                if entry := os.environ.get("TRTLLM_UNITTEST_ENTRY"):
+                    properties = ET.SubElement(suite_node, "properties")
+                    for name, value in {
+                            "unittest_entry":
+                            entry,
+                            "unittest_report_id":
+                            os.environ.get("TRTLLM_UNITTEST_REPORT_ID", ""),
+                            "pytest_session_complete":
+                            str(self.session_complete).lower(),
+                    }.items():
+                        ET.SubElement(properties,
+                                      "property",
+                                      name=name,
+                                      value=value)
                 for node_reporter in self.logxml.node_reporters_ordered:
                     suite_node.append(node_reporter.to_xml())
 
                 testsuites = ET.Element("testsuites")
                 testsuites.append(suite_node)
-                logfile.write(ET.tostring(testsuites, encoding="unicode"))
+                xml_text = ET.tostring(testsuites, encoding="unicode")
+                self._file_io_seconds["report_serialize"] += (
+                    time.perf_counter() - serialize_start)
+                logfile.write(xml_text)
 
             # Atomic rename to final location
             os.replace(temp_file, output_file)
+            self._file_io_seconds["report_write"] += (time.perf_counter() -
+                                                      write_start)
 
             self._log_info(
                 f"{'Final report' if is_final else 'Periodic report'} generated with {numtests} tests: {output_file}"
@@ -388,6 +606,56 @@ class PeriodicJUnitXML:
                     os.remove(temp_file)
                 except OSError:
                     pass
+            raise
+
+        clear_start = time.perf_counter()
+        self._clear_saved_unfinished_tests()
+        self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
+                                                      clear_start)
+
+    def _clear_saved_unfinished_tests(self) -> None:
+        """Clear completed records only after their XML has been published."""
+        if not self.save_unfinished_test or not self._completed_unfinished_tests:
+            return
+        unfinished_test_path = self.unfinished_test_path or os.path.join(
+            os.path.dirname(self.xmlpath), "unfinished_test.txt")
+        try:
+            with open(unfinished_test_path, encoding="utf-8") as f:
+                lines = f.readlines()
+            # Preserve active tests if interrupted during setup/call/teardown.
+            # Atomic replacement avoids losing them if cleanup is interrupted.
+            remaining = "".join(
+                line for line in lines
+                if line.strip() not in self._completed_unfinished_tests)
+            self._replace_unfinished_tests(unfinished_test_path,
+                                           remaining.encode("utf-8"),
+                                           temp_suffix=".tmp")
+            self._completed_unfinished_tests.clear()
+        except (OSError, UnicodeDecodeError) as e:
+            self._log_warning(
+                f"Error clearing saved tests from {unfinished_test_path}: {e}")
+            # Keep completed nodeids so the next successful save retries cleanup.
+
+    @staticmethod
+    def _replace_unfinished_tests(path: str, content: bytes,
+                                  temp_suffix: str) -> None:
+        """Write ``content`` to a new file and rename it over ``path``.
+
+        Readers never see a partial file. On some shared filesystems, writing a
+        new file and renaming it also costs far less than appending to the
+        existing one. Separate temporary suffixes keep a test-start update and a
+        cleanup from overwriting each other's temporary file.
+        """
+        temp_path = path + temp_suffix
+        try:
+            with open(temp_path, "wb") as f:
+                f.write(content)
+            os.replace(temp_path, path)
+        except OSError:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
             raise
 
     def _hang_traceback_path(self) -> str:
@@ -452,17 +720,24 @@ class PeriodicJUnitXML:
         except (TypeError, ValueError):
             return None
 
-    def _dump_hang(self, nodeid: str) -> None:
-        """Write every thread's stack to the sidecar file (called from the timer)."""
-        if self._hang_file is None:
+    def dump_hang(self, nodeid: str) -> None:
+        """Write every thread's stack to the sidecar, falling back to stderr.
+
+        Args:
+            nodeid: The pytest node ID of the hung test.
+        """
+        for output in (self._hang_file, sys.stderr):
+            if output is None:
+                continue
+            try:
+                output.write(
+                    f"\n===== hang watchdog fired for {nodeid} =====\n")
+                output.flush()
+                _dump_all_thread_stacks(output)
+                output.flush()
+            except (OSError, RuntimeError, ValueError):
+                continue
             return
-        try:
-            self._hang_file.write(
-                f"\n===== hang watchdog fired for {nodeid} =====\n")
-            faulthandler.dump_traceback(file=self._hang_file, all_threads=True)
-            self._hang_file.flush()
-        except (OSError, RuntimeError, ValueError):
-            pass
 
     def _cancel_hang_timer(self) -> None:
         """Cancel the pending watchdog timer, if any."""
@@ -481,9 +756,14 @@ class PeriodicJUnitXML:
         completed test can never produce a dump. This also makes ``func_only``
         irrelevant: any phase overrunning the timeout dumps.
         """
-        if not self.dump_hang_traceback or self._hang_file is None:
+        # Armed even when the sidecar could not be opened: the dump still goes to
+        # stderr.
+        if not self.dump_hang_traceback:
             return
         self._cancel_hang_timer()  # never leave a stale timer armed
+        if is_supervised(item):
+            # The phase supervisor dumps at the actual active-phase deadline.
+            return
         timeout = self._effective_timeout(item)
         if not timeout or timeout <= 0:
             return
@@ -495,7 +775,7 @@ class PeriodicJUnitXML:
         # subsecond timeout had already killed the test.
         dump_after = timeout * self.hang_dump_fraction
         timer = threading.Timer(dump_after,
-                                self._dump_hang,
+                                self.dump_hang,
                                 args=(item.nodeid, ))
         timer.daemon = True
         with self._hang_lock:
