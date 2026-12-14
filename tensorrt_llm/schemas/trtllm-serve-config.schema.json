@@ -7629,7 +7629,7 @@
       "properties": {
         "min_rank": {
           "default": 0,
-          "description": "Lowest global rank that donates host memory to remote cache levels (default 0: all ranks donate). Ranks below this value skip donation and automatic host-tier sizing subtracts only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks (`>= min_rank`).",
+          "description": "Lowest per-server MPI rank (`mapping.rank`) that donates host memory to remote cache levels (default 0: all ranks donate). Ranks below this value skip donation and automatic host-tier sizing subtracts only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks (`mapping.rank >= min_rank`) across all servers.",
           "minimum": 0,
           "status": "prototype",
           "title": "Min Rank",

@@ -198,6 +198,7 @@ def _make_req(
         (16, [64], 0, 20, 79),
         (16, [64], 0, 78, 79),
         (16, [64], 0, 79, 95),
+        (16, [64], 16, 78, 95),
         (16, [64], 16, 79, 95),
         (16, [70], 0, 20, 85),
         (128, [512, 600], 0, 520, 639),
@@ -223,6 +224,8 @@ def test_kv_cache_and_remote_donor_config_validation() -> None:
     assert RemoteDonorConfig(size=1 << 30, min_rank=2).min_rank == 2
     with pytest.raises(ValidationError):
         RemoteDonorConfig(size=1 << 30, min_rank=-1)
+    with pytest.raises(ValidationError):
+        RemoteDonorConfig(size=1 << 30, min_rank=True)
 
     default_cfg = KvCacheConfig()
     assert default_cfg.defer_decode_resize is False
@@ -243,6 +246,8 @@ def test_kv_cache_and_remote_donor_config_validation() -> None:
         KvCacheConfig(use_kv_cache_manager_v2=False, disagg_gen_prealloc_tokens=96)
     with pytest.raises(ValidationError):
         KvCacheConfig(disagg_gen_prealloc_tokens=-1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(disagg_gen_prealloc_tokens=True)
 
 
 @pytest.mark.cpu_only
