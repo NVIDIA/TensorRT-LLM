@@ -24,10 +24,25 @@ from typing import NoReturn
 import pytest
 import torch
 
+from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen import executor as executor_module
+from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_discarded_local_output_releases_its_handle() -> None:
+    output = PipelineOutput(image=torch.ones(1))
+    output.to_handle(local=True)
+    handle = vars(output)["image"]
+    assert isinstance(handle, dict)
+
+    output.release_handles()
+
+    assert output.image is None
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(handle).get_local_view()
 
 
 @pytest.mark.parametrize("failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce"])
@@ -38,6 +53,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     rank_one_may_finish = threading.Event()
     rank_zero_waiting = threading.Event()
     handoff_done = threading.Event()
+    handoff_released = threading.Event()
     barrier = threading.Barrier(2)
     status_lock = threading.Lock()
     statuses: dict[str, torch.Tensor] = {}
@@ -104,7 +120,7 @@ def test_request_waits_for_peer_completion_before_publishing(
                 assert not local
                 handoff_done.set()
 
-            return SimpleNamespace(to_handle=to_handle)
+            return SimpleNamespace(to_handle=to_handle, release_handles=handoff_released.set)
 
         pipeline.run_inference = run_inference
         executor.pipeline = pipeline
@@ -146,6 +162,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     response = executors[0].response_queue.get_nowait()
     assert executors[0].response_queue.empty()
     if failure_stage != "none":
+        assert handoff_released.is_set()
         assert set_timeouts == [
             (timedelta(seconds=executor_module.REQUEST_FAILURE_TIMEOUT), status_group),
             (executor_module.default_pg_timeout, status_group),
@@ -158,6 +175,7 @@ def test_request_waits_for_peer_completion_before_publishing(
             assert errors == {}
             assert response.error_type == "server"
     else:
+        assert not handoff_released.is_set()
         assert set_timeouts == []
         assert errors == {}
         assert response.error_msg is None

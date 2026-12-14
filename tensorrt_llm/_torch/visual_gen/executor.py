@@ -786,6 +786,8 @@ class DiffusionExecutor:
         pending_request_ids = deque(request_ids)
         ce_uses_before = getattr(self.pipeline, "ulysses_ce_use_count", 0)
         log_cuda_memory = _cuda_memory_logging_enabled()
+        outputs: List[PipelineOutput] = []
+        published_response_count = 0
         if log_cuda_memory:
             self._reset_cuda_peak_memory_stats()
         try:
@@ -837,6 +839,7 @@ class DiffusionExecutor:
                         try:
                             request_output.to_handle(local=self.in_client_process)
                         except Exception as e:
+                            request_output.release_handles()
                             if getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
                                 raise
                             logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
@@ -855,8 +858,17 @@ class DiffusionExecutor:
             if self.rank == 0:
                 for response in responses:
                     self.response_queue.put(response)
+                    published_response_count += 1
                     pending_request_ids.popleft()
         except Exception as e:
+            if self.rank == 0:
+                for request_output in outputs[published_response_count:]:
+                    try:
+                        request_output.release_handles()
+                    except Exception as cleanup_error:
+                        logger.warning(
+                            f"Worker {self.device_id}: Output cleanup failed: {cleanup_error}"
+                        )
             original_error = e
             if (
                 not isinstance(e, CeTransportUnrecoverableError)

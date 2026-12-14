@@ -148,7 +148,10 @@ def test_deferred_error_after_ce_retires_worker(failure_stage: str) -> None:
         executor.pipeline.ulysses_ce_use_count += 1
         if failure_stage == "inference":
             raise RuntimeError("deferred CUDA failure")
-        return SimpleNamespace(to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")))
+        return SimpleNamespace(
+            to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")),
+            release_handles=MagicMock(),
+        )
 
     executor.pipeline.run_inference = run_inference
     request = SimpleNamespace(
@@ -173,8 +176,11 @@ def test_ce_batch_handoff_failure_publishes_no_stale_ipc_success(
     executor = _executor(monitor)
     executor.in_client_process = False
     executor.pipeline.ulysses_ce_use_count = 0
-    first = SimpleNamespace(to_handle=MagicMock())
-    second = SimpleNamespace(to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")))
+    first = SimpleNamespace(to_handle=MagicMock(), release_handles=MagicMock())
+    second = SimpleNamespace(
+        to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")),
+        release_handles=MagicMock(),
+    )
     monkeypatch.setattr(executor_module, "split_batch_output", lambda *_: [first, second])
 
     def run_inference(_: object) -> object:
@@ -192,6 +198,8 @@ def test_ce_batch_handoff_failure_publishes_no_stale_ipc_success(
         executor.process_request(request)
 
     assert first.to_handle.call_count == second.to_handle.call_count == 1
+    assert first.release_handles.call_count >= 1
+    assert second.release_handles.call_count >= 1
     responses = [executor.response_queue.get_nowait() for _ in range(2)]
     assert [response.request_id for response in responses] == [7, 8]
     assert all(
