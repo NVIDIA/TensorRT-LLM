@@ -2219,7 +2219,7 @@ def _make_deepseekv4_eplb_config(model_path, layer_updates_per_iter, ep_size=8):
 DEEPSEEKV4_TEST_MAX_BATCH_SIZE = 128
 # Four-GPU capacity is checked in MiB, not decimal MB.
 # GB300 CUDA mem_get_info total observed at 276.62 GiB (~283259 MiB).
-DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB = 280000
+DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB = 280000
 
 
 @skip_pre_blackwell
@@ -2404,10 +2404,10 @@ def _skip_unless_deepseekv4_4gpu_memory(tp_size, min_device_memory_for_4gpus):
         if local_gpus == 0:
             pytest.skip("Cannot determine GPU memory for the 4-GPU DeepSeek-V4 "
                         "configuration")
-        gpu_memory_mb = min(
+        gpu_memory_mib = min(
             torch.cuda.get_device_properties(i).total_memory // (1024 * 1024)
             for i in range(local_gpus))
-        if gpu_memory_mb < min_device_memory_for_4gpus:
+        if gpu_memory_mib < min_device_memory_for_4gpus:
             pytest.skip(
                 f"4 GPUs need at least {min_device_memory_for_4gpus} MiB "
                 "each for this DeepSeek-V4 checkpoint")
@@ -2737,7 +2737,7 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
     def test_gsm8k_full_accuracy(self, tp_size, attention_dp):
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
-            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         with LLM(self.MODEL_PATH,
                  autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  **_deepseekv4_pro_agg_llm_kwargs(
@@ -2753,7 +2753,7 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
                 task.evaluate(
                     llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
 
-    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
     @pytest.mark.skip_less_mpi_world_size(4)
     def test_gsm8k_dep4_megamoe_cutedsl_mtp(self):
         # The body runs on MegaMoE CuTe DSL. The MTP block's experts are MXFP4,
@@ -2785,7 +2785,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
     def test_gsm8k_megamoe_deepgemm(self, tp_size, attention_dp):
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
-            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         kv_cache_config = KvCacheConfig(enable_block_reuse=False,
                                         free_gpu_memory_fraction=0.5)
         # A target tactic does not reach the drafter; pin it to the same
@@ -2840,7 +2840,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
         """
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
-            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         kv_cache_config = KvCacheConfig(enable_block_reuse=False,
                                         free_gpu_memory_fraction=0.5)
         schedule = {32: 5, 96: 3}
@@ -2879,7 +2879,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
             print(f"[AL] draft_len_schedule[dp{tp_size}] "
                   f"acceptance_length = {acceptance_length:.3f}")
 
-    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
     @pytest.mark.skip_less_mpi_world_size(4)
     def test_gsm8k_dep4_megamoe_cutedsl(self):
         # MegaMoE CuTe DSL is the backend that serves the NVFP4 export. A
