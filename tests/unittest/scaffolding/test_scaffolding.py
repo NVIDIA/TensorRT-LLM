@@ -1,7 +1,6 @@
 # autoflake: skip_file
 
-from scaffolding.test_worker import (create_trtllm_worker, default_prompt,
-                                     trtllm_model_path)
+from scaffolding.test_worker import create_trtllm_worker, trtllm_model_path
 
 from tensorrt_llm.scaffolding import (MajorityVoteController,
                                       NativeGenerationController,
