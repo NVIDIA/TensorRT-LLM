@@ -377,7 +377,6 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
             replay(graph)
 
         monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count_replay)
-        results = []
         cases = [(inputs, True)]
         if extra_dim is None:
             runner = graph_llm._encoder_executor._runner._encoder_cuda_graph_runner
@@ -403,12 +402,14 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
         cases.append((padded_inputs, extra_dim != "num_tokens"))
         if extra_dim == "batch_size":
             cases.append((inputs, True))  # Reuse the host shadow after a device-only replay.
+        # Finish eager host copies and device transfers before issuing back-to-back replays.
+        prepared = []
         for index, (prompts, should_replay) in enumerate(cases):
             model_inputs = {}
             lengths = [len(prompt["prompt_token_ids"]) for prompt in prompts]
             if extra_dim is not None:
                 bias_size = len(lengths) if extra_dim == "batch_size" else sum(lengths)
-                bias = (torch.arange(bias_size, dtype=torch.float32) + 4) * (-1) ** index
+                bias = torch.arange(bias_size, dtype=torch.float32) + 4 * (index + 1)
                 model_inputs["score_bias"] = bias.cuda() if index == 1 else bias
             expected = cast(
                 torch.Tensor,
@@ -419,6 +420,10 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                     **model_inputs,
                 ),
             )
+            prepared.append((prompts, should_replay, lengths, model_inputs, expected))
+
+        results = []
+        for prompts, should_replay, lengths, model_inputs, expected in prepared:
             previous_replays = replays
             eager_lengths = None
             actual = cast(

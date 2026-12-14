@@ -426,6 +426,27 @@ def test_encoder_runner_rejects_undeclared_tensor_input_when_graph_is_usable() -
         )
 
 
+@pytest.mark.parametrize(("parts", "padding"), [([2, 3], [3, 3, 3, 0]), ([3, 3], [3, 3, 3])])
+def test_multi_item_graph_pads_whole_items(parts: list[int], padding: list[int]) -> None:
+    runner = _graph_enabled_runner()
+    metadata = Mock()
+    key = encoder_module.MultiItemEncoderKey((20,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(metadata, key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    length = sum(parts) + len(parts)
+    tokens = list(range(length))
+
+    runner._prepare_inputs(PackedInputs(tokens, [length], [parts], gather_context_logits=True))
+
+    metadata.update_multi_item_cuda_graph.assert_called_once_with([[*parts, *padding]])
+    (padded,) = metadata.update_multi_item_cuda_graph.call_args.args[0]
+    assert sum(padded) + len(padded) == 20
+    assert max(padded[1:]) == 3
+    runner._stage_encoder_tokens.assert_called_once_with(
+        tokens + [0] * (20 - length), (20,), [padded]
+    )
+
+
 @pytest.mark.parametrize("key", [None, encoder_module.MultiItemEncoderKey((4,))])
 def test_multi_item_batch_skips_extra_input_validation(
     key: encoder_module.MultiItemEncoderKey | None,
