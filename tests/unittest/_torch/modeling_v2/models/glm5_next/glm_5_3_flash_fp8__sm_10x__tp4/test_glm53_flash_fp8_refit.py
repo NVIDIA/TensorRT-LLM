@@ -1,0 +1,248 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for checkpoint-equivalent GLM-5.3-Flash FP8 refits on a nonzero TP rank."""
+
+from collections.abc import Iterator
+from dataclasses import fields, is_dataclass, replace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.dims import (  # noqa: E501
+    TEXT_PREFIX,
+    Dims,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers.ffn import (  # noqa: E501
+    MoeWeights,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.quantization.refit import (  # noqa: E501
+    quantize_into,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.refit import (  # noqa: E501
+    WeightRefit,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.schedule import (  # noqa: E501
+    DENSE_MLP,
+    LINEAR_ATTENTION,
+    SPARSE_ATTENTION,
+    SPARSE_MLP,
+    LayerSchedule,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.weights import (  # noqa: E501
+    load_model_weights,
+)
+
+_DIMS = Dims(
+    tp_size=4,
+    tp_rank=2,
+    hidden=128,
+    vocab=16,
+    num_layers=2,
+    schedule=LayerSchedule((LINEAR_ATTENTION, SPARSE_ATTENTION), (DENSE_MLP, SPARSE_MLP)),
+    rms_eps=1e-6,
+    kda_heads=4,
+    kda_head_dim=128,
+    kda_conv_size=4,
+    kda_gate_lower_bound=-5,
+    mla_heads=4,
+    q_lora=128,
+    kv_lora=128,
+    qk_nope=128,
+    v_head=128,
+    index_heads=2,
+    index_head_dim=4,
+    index_kpool=4,
+    index_topk=8,
+    index_always_select_tail=False,
+    intermediate=512,
+    moe_intermediate=512,
+    num_experts=1,
+    top_k=1,
+    routed_scaling=1.0,
+    swiglu_limit=10.0,
+    hc_mult=4,
+    hc_sinkhorn_iters=2,
+    hc_eps=1e-6,
+    mtp=False,
+    max_num_tokens=8,
+)
+
+
+def _checkpoint(seed: int) -> dict[str, torch.Tensor]:
+    generator = torch.Generator().manual_seed(seed)
+    weights = {}
+
+    def add(name: str, *shape: int, fp8: bool = False) -> None:
+        values = torch.randn(shape, generator=generator)
+        if fp8:
+            weights[name] = values.to(torch.float8_e4m3fn)
+            weights[name + "_scale_inv"] = torch.rand(
+                shape[0] // 128, shape[1] // 128, generator=generator
+            )
+        else:
+            weights[name] = values.bfloat16()
+
+    add(TEXT_PREFIX + "embed_tokens.weight", 16, 128)
+    add(TEXT_PREFIX + "norm.weight", 128)
+    add("lm_head.weight", 16, 128)
+    for i in range(2):
+        p = _DIMS.layer_prefix(i)
+        for site in ("attn", "ffn"):
+            for suffix in ("fn", "base", "scale"):
+                add(f"{p}hc_{site}_{suffix}", 3)
+        add(p + "input_layernorm.weight", 128)
+        add(p + "post_attention_layernorm.weight", 128)
+        for part in [""] if i == 0 else ["experts.0.", "shared_experts."]:
+            mlp = p + "mlp." + part
+            add(mlp + "up_proj.weight", 512, 128, fp8=True)
+            add(mlp + "gate_proj.weight", 512, 128, fp8=True)
+            add(mlp + "down_proj.weight", 128, 512, fp8=True)
+    add(_DIMS.layer_prefix(1) + "mlp.gate.weight", 1, 128)
+    add(_DIMS.layer_prefix(1) + "mlp.gate.e_score_correction_bias", 1)
+    kda = _DIMS.layer_prefix(0) + "self_attn."
+    for part in "qkv":
+        add(kda + part + "_proj.weight", 512, 128)
+        add(kda + part + "_conv1d.weight", 512, 1, 4)
+    for part in "fg":
+        add(kda + part + "_a_proj.weight", 128, 128)
+        add(kda + part + "_b_proj.weight", 512, 128)
+    add(kda + "b_proj.weight", 4, 128)
+    add(kda + "o_proj.weight", 128, 512)
+    add(kda + "o_norm.weight", 128)
+    add(kda + "A_log", 4)
+    add(kda + "dt_bias", 512)
+    mla = _DIMS.layer_prefix(1) + "self_attn."
+    add(mla + "q_a_proj.weight", 128, 128, fp8=True)
+    add(mla + "kv_a_proj_with_mqa.weight", 128, 128, fp8=True)
+    add(mla + "q_b_proj.weight", 512, 128, fp8=True)
+    add(mla + "kv_b_proj.weight", 1024, 128)
+    add(mla + "o_proj.weight", 128, 512, fp8=True)
+    add(mla + "q_a_layernorm.weight", 128)
+    add(mla + "kv_a_layernorm.weight", 128)
+    add(mla + "indexer.wk.weight", 4, 128)
+    add(mla + "indexer.index_kpool_compress_gate", 4, 128)
+    add(mla + "indexer.weights_proj.weight", 2, 128)
+    add(mla + "indexer.wq_b.weight", 8, 128)
+    add(mla + "indexer.k_norm.weight", 4)
+    add(mla + "indexer.k_norm.bias", 4)
+    add(mla + "indexer.index_kpool_compress_ape", 4, 4)
+    return weights
+
+
+def _tensors(value: object) -> Iterator[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif is_dataclass(value):
+        for field in fields(value):
+            yield from _tensors(getattr(value, field.name))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _tensors(v)
+
+
+@pytest.mark.cpu_only
+def test_refit_matches_fresh_load_and_keeps_graph_addresses() -> None:
+    head = torch.empty((4, 128), dtype=torch.bfloat16)
+    expected_head = torch.empty_like(head)
+    model = load_model_weights(_checkpoint(0), _DIMS, head, head.device)
+    new = _checkpoint(1)
+    expected = load_model_weights(new, _DIMS, expected_head, head.device)
+    pointers = [t.data_ptr() for t in _tensors(model)]
+    refit = WeightRefit(model, _DIMS, head)
+    # Split every weight/scale pair and reuse each receive buffer immediately.
+    for i, name in enumerate(list(new)):
+        if name.endswith("_scale_inv"):
+            continue
+        scale = name + "_scale_inv"
+        keys = [name, scale] if scale in new else [name]
+        for key in keys if i % 2 else reversed(keys):
+            buffer = new.pop(key).clone()
+            refit.load({key: buffer})
+            buffer.zero_()
+    refit.finalize()
+    assert [t.data_ptr() for t in _tensors(model)] == pointers
+    assert torch.equal(head, expected_head)
+    for actual, want in zip(_tensors(model), _tensors(expected), strict=True):
+        torch.testing.assert_close(actual.float(), want.float(), rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_partial_bf16_refit_and_incomplete_pair() -> None:
+    head = torch.empty((4, 128), dtype=torch.bfloat16)
+    source = _checkpoint(0)
+    model = load_model_weights(source, _DIMS, head, head.device)
+    refit = WeightRefit(model, _DIMS, head)
+    key = _DIMS.layer_prefix(1) + "mlp.experts.0.up_proj.weight"
+    refit.load({key: source[key]})
+    with pytest.raises(ValueError, match="Duplicate"):
+        refit.load({key: source[key]})
+    with pytest.raises(ValueError, match="Incomplete FP8"):
+        refit.finalize()
+    refit.begin()
+    refit.load({key + "_scale_inv": source[key + "_scale_inv"]})
+    refit.begin()
+    expert = model.layers[1].mlp
+    assert isinstance(expert, MoeWeights)
+    before = expert.w31[0, 128:].float().clone()
+    bf16 = torch.zeros((512, 128), dtype=torch.bfloat16)
+    bf16[256, 0] = -224
+    refit.load({key: bf16, "model.visual.unused": head, _DIMS.layer_prefix(2) + "unused": head})
+    refit.finalize()
+    assert expert.s31[0, 0, 0].item() == 0.5
+    assert expert.w31[0, 0, 0].float().item() == -448
+    assert torch.equal(before, expert.w31[0, 128:].float())
+    with pytest.raises(ValueError, match="Unrecognized"):
+        refit.load({key + ".typo": bf16})
+    with pytest.raises(ValueError, match="expected"):
+        refit.load({key: bf16[:128]})
+    with pytest.raises(ValueError, match="Missing"):
+        refit.load({key: bf16}, partial=False)
+
+    with pytest.raises(ValueError, match="high-precision"):
+        refit.load({key: bf16, key + "_scale_inv": source[key + "_scale_inv"]})
+
+
+@pytest.mark.cpu_only
+def test_refit_keeps_frozen_draft_and_accepts_explicit_draft_weights() -> None:
+    dims = replace(_DIMS, mtp=True)
+    src = _checkpoint(0)
+    head = torch.empty((4, 128), dtype=torch.bfloat16)
+    template = dims.layer_prefix(1)
+    draft = dims.layer_prefix(2)
+    src.update(
+        {
+            draft + k.removeprefix(template): v.clone()
+            for k, v in src.items()
+            if k.startswith(template) and not k.startswith(template + "hc_")
+        }
+    )
+    for name in ("enorm", "hnorm", "shared_head.norm"):
+        src[draft + name + ".weight"] = torch.ones(128, dtype=torch.bfloat16)
+    src[draft + "eh_proj.weight"] = torch.zeros((128, 256), dtype=torch.bfloat16)
+    model = load_model_weights(src, dims, head, head.device)
+    assert model.mtp is not None
+    refit = WeightRefit(model, dims, head)
+    refit.load({TEXT_PREFIX + "norm.weight": torch.zeros_like(model.final_norm)})
+    refit.finalize()
+    assert torch.all(model.mtp.head_norm == 1)
+    refit.begin()
+    new = torch.arange(256, dtype=torch.bfloat16).expand(128, 256)
+    refit.load({draft + "eh_proj.weight": new})
+    refit.finalize()
+    assert torch.equal(model.mtp.eh_proj, new[:, 128:192])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
+def test_refit_quantizes_strided_tp_columns_in_place() -> None:
+    # Two local blocks, one of them all zero. Refit sees a narrow view of the broadcast.
+    full = torch.randn(128, 1024, device="cuda", dtype=torch.bfloat16)
+    x = full[:, 512:768]
+    x[:, :128].zero_()
+    dst = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+    scales = torch.empty(1, 2, dtype=torch.float32, device="cuda")
+    quantize_into(x, dst, scales)
+    peak = x.float().reshape(128, 2, 128).abs().amax(dim=(0, 2))
+    ref = torch.where(peak > 0, peak / 448.0, 1.0)
+    expected = x.float() * ref.reciprocal().repeat_interleave(128)
+    assert torch.equal(scales[0], ref)
+    assert torch.equal(dst.view(torch.uint8), expected.to(dst.dtype).view(torch.uint8))

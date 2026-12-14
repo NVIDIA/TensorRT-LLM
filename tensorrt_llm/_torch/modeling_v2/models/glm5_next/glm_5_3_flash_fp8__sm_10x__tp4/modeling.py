@@ -70,6 +70,7 @@ from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from .ops.moe.decode_moe import MAX_ROWS as _DECODE_MOE_ROWS
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
+from .refit import WeightRefit
 from .schedule import DENSE_MLP, LINEAR_ATTENTION, StepSchedule
 
 if TYPE_CHECKING:
@@ -719,6 +720,7 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         self.draft_model = None
         self.spec_worker = None
         self._head: Optional[_VocabParallelHead] = None
+        self._refit: WeightRefit | None = None
         if self.model.dims.mtp:
             self.draft_model = DraftModel(self.model, self.lm_head)
             self.spec_worker = get_spec_worker(
@@ -755,13 +757,35 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
 
     # -- weights -------------------------------------------------------------------------
 
-    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
+    # The rollout worker can send BF16 HF tensors directly. Each rank quantizes its shard.
+    supports_bf16_refit = True
+
+    def pre_reload_weights(self) -> None:
+        if self._refit is not None:
+            self._refit.begin()
+
+    def load_weights(
+        self,
+        weights: Mapping[str, Any],
+        allow_partial_loading: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Load the initial checkpoint or update the existing operands in place."""
         assert self.lm_head.weight.dtype == torch.bfloat16, (
             f"the checkpoint's lm_head is BF16, the shell built {self.lm_head.weight.dtype}"
         )
-        self.model.load(weights, self.lm_head.weight)
+        if self.model.w is None:
+            if allow_partial_loading:
+                raise ValueError("A GLM-5.3-Flash refit requires an initialized checkpoint")
+            self.model.load(weights, self.lm_head.weight)
+            return
+        if self._refit is None:
+            self._refit = WeightRefit(self.model.w, self.model.dims, self.lm_head.weight)
+        self._refit.load(weights, partial=allow_partial_loading)
 
     def post_load_weights(self) -> None:
+        if self._refit is not None:
+            self._refit.finalize()
         super().post_load_weights()
         self.model.post_load_weights()
         if self._head is None:

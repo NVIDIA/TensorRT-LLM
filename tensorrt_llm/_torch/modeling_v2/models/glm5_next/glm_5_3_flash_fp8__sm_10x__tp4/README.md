@@ -89,3 +89,26 @@ temperature 0), the median of two runs of 32 requests at C1 and 64 or 128 at C8 
 
 The accuracy-harness rows are `test_accuracy.py` (5-shot, no chat template, the CI protocol); the last row asks
 the server above zero-shot through its OpenAI chat endpoint (greedy, chat template), a different protocol.
+
+## Updating the rollout policy
+
+Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,
+TP4, MoE EP1, FP8 KV and `disable_mm_encoder: true` on the generation workers. Use the
+checkpoint's quantization configuration. A trainer can send unquantized weights even
+though the engine uses FP8. Workers that check `supports_bf16_refit` should pass these
+tensors through to the model without applying an expert-only quantizer.
+
+Each bucket contains whole, unsharded Hugging Face tensors with their checkpoint names
+(`model.language_model.*` and `lm_head.weight`). For each block-FP8 projection, send
+either a BF16 or FP32 weight, or an E4M3 weight and its FP32 `weight_scale_inv`.
+The model slices the rank's share before quantizing. Weight and scale may arrive in
+separate buckets. Omitted projections, including a frozen MTP layer, keep their values.
+
+Use the worker's weight-update lifecycle on all ranks inside one executor control
+action. Call `begin_weight_update()` once, `model_loader.reload(model, bucket,
+allow_partial_loading=True)` for each bucket, then `finalize_weight_update()` once.
+For a non-draining update call `recompute_active_requests()` before
+`finish_weight_update()` so live requests prefill again under the new policy. The
+finish hook resets prefix reuse. Updates write into the storage captured by CUDA
+graphs. After a failed update, keep the engine out of service until a complete
+successful refit or a restart, since aborting does not roll back completed copies.
