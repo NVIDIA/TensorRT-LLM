@@ -19,6 +19,7 @@ from pathlib import Path
 from subprocess import PIPE, Popen
 from types import ModuleType
 from typing import Literal
+from unittest.mock import Mock
 
 import pytest
 import zmq
@@ -26,12 +27,12 @@ from integration.defs.trt_test_alternative import check_output
 
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.executor.ipc import ZeroMqQueue
-from tensorrt_llm.llmapi.mpi_session import (_DEFAULT_IDENTITY_TIMEOUT,
-                                             MPINodeState, MpiPoolSession,
-                                             RemoteMpiCommSessionClient,
-                                             RemoteMpiCommSessionServer,
-                                             _identity_barrier_timeout,
-                                             split_mpi_env)
+from tensorrt_llm.executor.mpi_session import (_DEFAULT_IDENTITY_TIMEOUT,
+                                               MPINodeState, MpiPoolSession,
+                                               RemoteMpiCommSessionClient,
+                                               RemoteMpiCommSessionServer,
+                                               _identity_barrier_timeout,
+                                               split_mpi_env)
 
 _STOP_HELPER = (Path(__file__).parents[3] / "tensorrt_llm" / "llmapi" /
                 "_llmapi_mpi_stop.py")
@@ -249,7 +250,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
 
 def spawn_and_read():
@@ -301,7 +302,9 @@ def flashinfer_environment_probe():
 
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
-def test_mpi_pool_session_flashinfer_workspace_isolation(monkeypatch):
+@pytest.mark.parametrize("pool_sizes", [(2, ), (1, 1)])
+def test_mpi_pool_session_flashinfer_workspace_isolation(
+        monkeypatch: pytest.MonkeyPatch, pool_sizes: tuple[int, ...]) -> None:
     # A singleton spawn reuses OpenMPI's already-running DVM once one exists in
     # this process, so a spawned worker's HOME can't be relied on to follow a
     # monkeypatched HOME set here; compare against the real home directory
@@ -309,9 +312,20 @@ def test_mpi_pool_session_flashinfer_workspace_isolation(monkeypatch):
     monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
     monkeypatch.delenv("FLASHINFER_CUBIN_DIR", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", raising=False)
+    monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", raising=False)
+    monkeypatch.delenv("TRTLLM_CACHE_DIR", raising=False)
 
-    with _pool_session(n_workers=2, wait_shutdown=True) as session:
-        worker_envs = _submit_sync(session, flashinfer_environment_probe)
+    # Pools are held open together, so their workers claim slots concurrently.
+    with contextlib.ExitStack() as stack:
+        sessions = [
+            stack.enter_context(
+                _pool_session(n_workers=pool_size, wait_shutdown=True))
+            for pool_size in pool_sizes
+        ]
+        worker_envs = [
+            worker_env for session in sessions for worker_env in _submit_sync(
+                session, flashinfer_environment_probe)
+        ]
 
     workspaces = {workspace for workspace, _ in worker_envs}
     cubin_dirs = {cubin_dir for _, cubin_dir in worker_envs}
@@ -323,6 +337,41 @@ def test_mpi_pool_session_flashinfer_workspace_isolation(monkeypatch):
     # Unset means FlashInfer derives the artifact cache from each worker's
     # isolated workspace, keeping downloaded compiler inputs per-rank.
     assert cubin_dirs == {None}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+@pytest.mark.parametrize("session_kwargs, expected_mpi_info", [
+    pytest.param({}, None, id="default"),
+    pytest.param({"mpi_info": {
+        "oversubscribe": "true"
+    }}, {"oversubscribe": "true"},
+                 id="caller-info"),
+])
+def test_mpi_pool_session_spawns_with_caller_mpi_info(
+        monkeypatch: pytest.MonkeyPatch, session_kwargs: dict,
+        expected_mpi_info: dict[str, str] | None) -> None:
+    from tensorrt_llm.executor import mpi_session
+
+    spawns: list[dict[str, object]] = []
+
+    class RecordingPoolExecutor:
+        """Records the spawn options of the pool instead of spawning workers."""
+
+        def __init__(self, **kwargs: object) -> None:
+            spawns.append(kwargs)
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", RecordingPoolExecutor)
+
+    session = MpiPoolSession(n_workers=2, **session_kwargs)
+    session.shutdown()
+
+    (spawn, ) = spawns
+    # None leaves mpi4py's default spawn info in place.
+    assert spawn.get("mpi_info") == expected_mpi_info
 
 
 def simple_task(x):
@@ -559,12 +608,14 @@ def test_lightweight_stop_key_matches_canonical_libc_scrub(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("task_type", [
     "submit", "submit_sync", "flashinfer_workspace",
-    "flashinfer_temporary_cleanup", "task_kwargs", "client_sys_path"
+    "flashinfer_temporary_cleanup", "task_kwargs", "client_sys_path",
+    "client_relative_sys_path", "client_empty_sys_path"
 ])
 def test_remote_mpi_session(
     task_type: Literal["submit", "submit_sync", "flashinfer_workspace",
                        "flashinfer_temporary_cleanup", "task_kwargs",
-                       "client_sys_path"],
+                       "client_sys_path", "client_relative_sys_path",
+                       "client_empty_sys_path"],
     tmp_path: Path,
 ) -> None:
     """Test RemoteMpiPoolSessionClient and RemoteMpiPoolSessionServer interaction"""
@@ -574,7 +625,8 @@ def test_remote_mpi_session(
     command = ["bash", test_file, task_type]
     print(' '.join(command))
     env = os.environ.copy()
-    if task_type == "client_sys_path":
+    if task_type in ("client_sys_path", "client_relative_sys_path",
+                     "client_empty_sys_path"):
         env.pop("PYTHONPATH", None)
     if task_type == "flashinfer_workspace":
         env["HOME"] = str(tmp_path)
@@ -598,9 +650,29 @@ def test_remote_mpi_session(
 
 
 @pytest.mark.cpu_only
+def test_remote_mpi_submit_resolves_client_sys_path(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    absolute = str(tmp_path / "existing" / ".." / "absolute")
+    paths = [absolute, "plugins", "", "./plugins"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", paths.copy())
+    client = object.__new__(RemoteMpiCommSessionClient)
+    client._is_shutdown = False
+    client.addr = "unused"
+    client.queue = Mock()
+
+    client.submit(dict)
+
+    request = client.queue.put.call_args.args[0]
+    assert request.sys_path == (absolute, str(tmp_path / "plugins"),
+                                str(tmp_path), str(tmp_path / "plugins"))
+    assert sys.path == paths
+
+
+@pytest.mark.cpu_only
 def test_remote_task_wrapper_preserves_paths_and_kwargs(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from tensorrt_llm.llmapi import mpi_session
+    from tensorrt_llm.executor import mpi_session
 
     existing = str(tmp_path / "existing")
     additional = str(tmp_path / "additional")
@@ -668,6 +740,7 @@ _LAUNCHER_ENV_SCRUB = (
     "FLASHINFER_CUBIN_DIR",
     "TRTLLM_FLASHINFER_WORKSPACE_MANAGED",
     "TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS",
+    "TRTLLM_CACHE_DIR",
 )
 
 
@@ -726,10 +799,14 @@ def _run_launcher_env(env: dict) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.cpu_only
-def test_llmapi_launch_isolates_pmi_rank_without_size(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_pmi_rank", [True, False])
+def test_llmapi_launch_isolates_single_rank(tmp_path: Path,
+                                            with_pmi_rank: bool) -> None:
     home = tmp_path / "home"
     home.mkdir()
     env = _launcher_env(tmp_path, str(home))
+    if not with_pmi_rank:
+        env.pop("PMI_RANK")
 
     result = _run_launcher_env(env)
 
@@ -739,6 +816,34 @@ def test_llmapi_launch_isolates_pmi_rank_without_size(tmp_path: Path) -> None:
     # The artifact cache must follow the per-rank workspace, so the launcher
     # must not pin FLASHINFER_CUBIN_DIR to a shared directory.
     assert "FLASHINFER_CUBIN_DIR=" not in result.stdout
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("unified_cache", [False, True])
+def test_llmapi_launch_single_rank_opt_out(tmp_path: Path,
+                                           unified_cache: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _launcher_env(tmp_path, str(home))
+    env.pop("PMI_RANK")
+    env["TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS"] = "0"
+    expected_workspaces = []
+    if unified_cache:
+        env["TRTLLM_CACHE_DIR"] = "~/unified"
+        expected_workspaces = [
+            f"FLASHINFER_WORKSPACE_BASE={home / 'unified' / 'flashinfer'}"
+        ]
+
+    result = _run_launcher_env(env)
+
+    stdout_lines = result.stdout.splitlines()
+    assert [
+        line for line in stdout_lines
+        if line.startswith("FLASHINFER_WORKSPACE_BASE=")
+    ] == expected_workspaces
+    assert not any(
+        line.startswith("TRTLLM_FLASHINFER_WORKSPACE_MANAGED=")
+        for line in stdout_lines)
 
 
 @pytest.mark.cpu_only
@@ -858,7 +963,7 @@ def _wait_workers_exit(identities, timeout: float) -> None:
 
 
 def test_process_start_time_live_and_gone():
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     assert _process_start_time(os.getpid()) is not None
     child = Popen(["true"])  # nosec B603, B607
@@ -867,7 +972,7 @@ def test_process_start_time_live_and_gone():
 
 
 def test_wait_workers_exit_returns_once_workers_are_gone():
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     child = Popen(["true"])  # nosec B603, B607
     identity = (child.pid, _process_start_time(child.pid))
@@ -880,7 +985,7 @@ def test_wait_workers_exit_returns_once_workers_are_gone():
 def test_wait_workers_exit_bounded_by_timeout_on_live_worker():
     import time as _time
 
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     t0 = _time.monotonic()
@@ -905,7 +1010,7 @@ def _collect_identities(monkeypatch,
         futs.append(f)
     never = [Future() for _ in range(pending)]  # never resolve
 
-    from tensorrt_llm.llmapi import mpi_session as m
+    from tensorrt_llm.executor import mpi_session as m
 
     def _fake_wait(fs, timeout):
         if observed_timeouts is not None:
@@ -930,7 +1035,7 @@ def _collect_identities(monkeypatch,
 
 
 def test_identity_collection_complete_returns_identities(monkeypatch):
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     other = (1, b"1")  # pid 1: exists but start_time won't match -> unique pid
@@ -944,7 +1049,7 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
     # contract silently downgraded (review requirement).
     import pytest as _pytest
 
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     with _pytest.raises(RuntimeError, match="incomplete"):
@@ -954,7 +1059,7 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
 def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
     import pytest as _pytest
 
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     with _pytest.raises(RuntimeError, match="incomplete"):
@@ -962,7 +1067,7 @@ def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
 
 
 def test_identity_collection_uses_configured_timeout(monkeypatch):
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     monkeypatch.setenv("TRTLLM_MPI_IDENTITY_TIMEOUT", "123.5")
     observed_timeouts = []
@@ -1053,7 +1158,7 @@ def test_server_close_releases_the_global_comm_executor(_global_executor_state):
     ranks stay blocked in the executor's task loop after the client is gone
     -- the teardown hang behind a serve that could only die by hard kill.
     """
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     fake = _FakeCommExecutor()
     MPINodeState._global_comm_executor = fake
@@ -1074,7 +1179,7 @@ def test_server_close_releases_the_global_comm_executor(_global_executor_state):
 def test_server_close_escalates_to_abort_when_the_join_wedges(
         _global_executor_state):
     """A worker stranded in a collective must not block teardown forever."""
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     fake = _FakeCommExecutor(block=True)
     MPINodeState._global_comm_executor = fake
@@ -1100,7 +1205,7 @@ def test_server_close_escalates_to_abort_when_exit_raises(
     can stay blocked; the global refs are already cleared, so nothing else will
     close them -- escalate the same way a timeout does.
     """
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     fake = _FakeCommExecutor(fail=True)
     MPINodeState._global_comm_executor = fake
@@ -1118,7 +1223,7 @@ def test_server_close_escalates_to_abort_when_exit_raises(
 @pytest.mark.cpu_only
 def test_server_close_is_a_noop_without_a_global_executor(
         _global_executor_state):
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     MPINodeState._global_comm_executor = None
     # Must not touch MPI at all (no abort callable is even constructed).
@@ -1176,8 +1281,8 @@ def test_stop_request_reaches_server_still_waiting_for_workers(
     """
     from concurrent.futures import Future
 
-    from tensorrt_llm.llmapi import mpi_session
-    from tensorrt_llm.llmapi.mpi_session import RemoteTask
+    from tensorrt_llm.executor import mpi_session
+    from tensorrt_llm.executor.mpi_session import RemoteTask
 
     addr, hmac_key = _spawn_proxy_ipc
     server = _bare_server_on(addr, hmac_key)
@@ -1231,7 +1336,7 @@ def test_stop_request_reaches_server_still_waiting_for_workers(
 def test_stop_request_reads_past_other_messages_to_the_ack(
         _spawn_proxy_ipc, stop_client: Literal["module", "standalone"]) -> None:
     """A worker message sent to the stop client must not hide the ack."""
-    from tensorrt_llm.llmapi.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
     addr, hmac_key = _spawn_proxy_ipc
     server = _bare_server_on(addr, hmac_key)

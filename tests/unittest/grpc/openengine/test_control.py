@@ -14,13 +14,17 @@ pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
 from conftest import AbortError, FakeServicerContext  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
+    generation_pb2,
     kv_pb2,
     lifecycle_pb2,
     lora_pb2,
     model_pb2,
     server_pb2,
 )
-from tensorrt_llm.grpc.openengine.capabilities import MediaCapabilities  # noqa: E402
+from tensorrt_llm.grpc.openengine.capabilities import (  # noqa: E402
+    MediaCapabilities,
+    supports_image_routing,
+)
 from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # noqa: E402
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
 from tensorrt_llm.llmapi import KVEventsConfig  # noqa: E402
@@ -29,6 +33,40 @@ from tensorrt_llm.llmapi import KVEventsConfig  # noqa: E402
 pytestmark = pytest.mark.cpu_only
 
 MODEL = "test-model"
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen2_vl", "text"])
+@pytest.mark.parametrize("enabled", [False, True, "auto"])
+@pytest.mark.parametrize(
+    "block_reuse,events_enabled,publisher",
+    [(True, True, "zmq"), (False, True, "zmq"), (True, False, "zmq"), (True, True, "null")],
+)
+def test_image_routing_capability_requires_streaming_v2_and_validated_model(
+    model_type, enabled, block_reuse, events_enabled, publisher
+):
+    llm = SimpleNamespace(
+        input_processor=SimpleNamespace(config=SimpleNamespace(model_type=model_type)),
+        args=SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                use_kv_cache_manager_v2=enabled,
+                enable_block_reuse=block_reuse,
+                kv_events_config=SimpleNamespace(
+                    enable_kv_cache_events=events_enabled, publisher=publisher
+                ),
+            )
+        ),
+    )
+    expected = (
+        enabled is True
+        and model_type == "qwen3_vl"
+        and block_reuse
+        and events_enabled
+        and publisher == "zmq"
+    )
+    assert supports_image_routing(llm, {"image"}) is expected
+    assert not supports_image_routing(llm, set())
+    llm.args.cache_transceiver_config = object()
+    assert not supports_image_routing(llm, {"image"})
 
 
 class _FakeHandle:
@@ -87,6 +125,9 @@ def _llm(**overrides):
         args=args,
         llm_id="instance-1",
         tokenizer=overrides.get("_tokenizer", object()),
+        input_processor=SimpleNamespace(
+            supports_token_ids_input=overrides.get("_supports_token_ids_input", True)
+        ),
         _executor=executor,
         _check_health=lambda: executor.check_health(),
     )
@@ -187,6 +228,34 @@ async def test_model_info_advertises_loaded_image_support(monkeypatch):
 
     assert info.supports_multimodal is True
     assert list(info.extra["trtllm_supported_modalities"]) == ["image"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events_enabled", [False, True])
+async def test_model_info_advertises_image_routing_only_with_events(monkeypatch, events_enabled):
+    llm = _llm(
+        kv_cache_config=SimpleNamespace(
+            use_kv_cache_manager_v2=True,
+            enable_block_reuse=True,
+            tokens_per_block=32,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=events_enabled, publisher="zmq"
+            ),
+        )
+    )
+    llm.input_processor = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_vl"))
+    inference = OpenEngineInferenceServicer(llm, MODEL)
+    monkeypatch.setattr(
+        inference, "_media_capabilities", MediaCapabilities({"image": "<image_{}>"})
+    )
+    info = await OpenEngineControlServicer(llm, MODEL, inference).GetModelInfo(
+        model_pb2.GetModelInfoRequest(model=MODEL), FakeServicerContext()
+    )
+    assert info.supports_multimodal
+    if events_enabled:
+        assert info.extra["trtllm_image_routing_version"] == 1
+    else:
+        assert "trtllm_image_routing_version" not in info.extra
 
 
 @pytest.mark.asyncio
@@ -371,6 +440,128 @@ async def test_model_info_capabilities_match_the_generate_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("supported", "live_block_size"),
+    [(True, 64), (False, None), (None, 64)],
+    ids=["enabled", "disabled-with-static-capacity", "omitted"],
+)
+async def test_remote_engine_capabilities_forwarded_to_openengine_info(supported, live_block_size):
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.grpc.openengine.server import _kv_transfer_backend
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    caps_proto = engine_pb.capabilities_pb2.Capabilities(
+        parallel=engine_pb.capabilities_pb2.ParallelCapabilities(
+            tp=4, pp=2, cp=1, attention_dp_enabled=True, attention_dp_size=4
+        ),
+        model=engine_pb.capabilities_pb2.ModelCapabilities(
+            max_seq_len=2048, max_batch_size=6, max_num_tokens=4096
+        ),
+        disagg=engine_pb.capabilities_pb2.DisaggCapabilities(transfer_backend="nvlink_fabric"),
+    )
+    if supported is not None:
+        caps_proto.sched.dp_targeting = supported
+        caps_proto.kv.cache_salt = supported
+        caps_proto.kv.tokens_per_block = 128
+    llm = _llm(
+        _kv_capacity={"maxNumBlocks": 100, "tokensPerBlock": live_block_size}
+        if live_block_size is not None
+        else {}
+    )
+    llm._executor.capabilities = CapabilityCache(caps_proto)
+    servicer = OpenEngineControlServicer(
+        llm, MODEL, _inference(), kv_transfer_backend=_kv_transfer_backend(llm)
+    )
+
+    server_info = await servicer.GetServerInfo(
+        server_pb2.GetServerInfoRequest(), FakeServicerContext()
+    )
+    model_info = await servicer.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
+    health = await servicer.Health(lifecycle_pb2.HealthRequest(), FakeServicerContext())
+    assert server_info.extra["trtllm_supports_dp_rank_targeting"] is (supported is True)
+    assert server_info.parallelism.tensor_parallel_size == 4
+    assert server_info.parallelism.pipeline_parallel_size == 2
+    assert server_info.parallelism.data_parallel_size == (4 if supported is True else 1)
+    assert server_info.capacity.max_running_requests == 6
+    assert server_info.capacity.max_batched_tokens == 4096
+    assert server_info.capacity.kv_block_size == (live_block_size or 128)
+    assert not server_info.capacity.HasField("total_kv_blocks")
+    assert model_info.max_context_length == 2048
+    assert model_info.generation.supports_cache_salt is (supported is True)
+    assert not server_info.HasField("kv_connector")
+    assert all(check.name != "kv_connector" for check in health.checks)
+
+
+@pytest.mark.asyncio
+async def test_remote_generation_capabilities_match_request_mapper():
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.grpc.openengine.request_mapping import sampling_params_from_request
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import RequestMapper
+
+    pb = engine_pb.capabilities_pb2
+    cache = CapabilityCache(
+        pb.Capabilities(
+            logprobs=pb.LogprobsCapabilities(
+                max_top_k=5, prompt=pb.PromptLogprobsCapability(supported=True, max_top_k=2)
+            ),
+            guided=pb.GuidedDecodingCapabilities(
+                kinds=[pb.GUIDED_DECODING_KIND_REGEX, pb.GUIDED_DECODING_KIND_STRUCTURAL_TAG]
+            ),
+        )
+    )
+    llm = _llm(guided_decoding_backend="llguidance")
+    llm._executor.capabilities = cache
+    control = OpenEngineControlServicer(llm, MODEL, _inference())
+    model_request = model_pb2.GetModelInfoRequest()
+    context = FakeServicerContext()
+    generation = (await control.GetModelInfo(model_request, context)).generation
+    assert generation.output_logprobs.supported and generation.output_logprobs.max_top_n == 5
+    assert generation.prompt_logprobs.supported and generation.prompt_logprobs.max_top_n == 2
+    assert generation.guided_decoding.supported
+    assert list(generation.guided_decoding.modes) == [model_pb2.GUIDED_DECODING_MODE_REGEX]
+
+    request = generation_pb2.GenerateRequest()
+    request.stopping.max_tokens = 4
+    request.response.return_output_logprobs = True
+    request.response.return_prompt_logprobs = True
+    request.response.output_candidates.top_n = generation.output_logprobs.max_top_n
+    request.response.prompt_candidates.top_n = generation.prompt_logprobs.max_top_n
+    request.guided.regex = "[ab]+"
+    mapper = RequestMapper(cache, default_end_id=2)
+
+    def map_request():
+        return mapper.prepare_request(
+            handle=1,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=sampling_params_from_request(request, llm.args.guided_decoding_backend),
+        ).request
+
+    mapped = map_request()
+    assert (mapped.output.logprobs, mapped.output.prompt_logprobs) == (5, 2)
+    assert mapped.guided.regex == "[ab]+"
+    request.response.output_candidates.top_n += 1
+    with pytest.raises(ValueError, match="output.logprobs=6 exceeds engine max_top_k=5"):
+        map_request()
+    request.response.output_candidates.top_n -= 1
+    request.response.prompt_candidates.top_n += 1
+    with pytest.raises(ValueError, match="output.prompt_logprobs=3 exceeds engine max_top_k=2"):
+        map_request()
+    request.response.prompt_candidates.top_n -= 1
+    request.guided.json_schema = "{}"
+    with pytest.raises(ValueError, match="guided.json_schema is not supported"):
+        map_request()
+
+    cache.update(pb.Capabilities(logprobs=pb.LogprobsCapabilities(max_top_k=0)))
+    generation = (await control.GetModelInfo(model_request, context)).generation
+    assert generation.output_logprobs.supported
+    assert generation.output_logprobs.HasField("max_top_n")
+    assert generation.output_logprobs.max_top_n == 0
+    assert not generation.prompt_logprobs.supported
+    assert not generation.guided_decoding.supported
+
+
+@pytest.mark.asyncio
 async def test_abort_leaves_cleanup_to_the_generate_stream():
     """The id must stay in the table until Generate's finally removes it.
 
@@ -422,6 +613,25 @@ async def test_abort_all_fails_the_rpc_when_any_abort_is_refused():
     assert good.aborted is True
     assert context.abort_code == grpc.StatusCode.INTERNAL
     assert "still running" in context.abort_details
+
+
+@pytest.mark.asyncio
+async def test_health_probe_is_not_applicable_to_text_only_input_models():
+    llm = _llm(_supports_token_ids_input=False)
+
+    def unexpected_generate(*args, **kwargs):
+        pytest.fail("a token-only probe must not reach a prompt-only model")
+
+    llm.generate_async = unexpected_generate
+    servicer = OpenEngineControlServicer(llm, MODEL, _inference(), kv_transfer_backend="")
+    response = await servicer.Health(
+        lifecycle_pb2.HealthRequest(include_inference_probe=True), FakeServicerContext()
+    )
+    probe = next(check for check in response.checks if check.name == "inference_probe")
+    assert probe.state == lifecycle_pb2.HEALTH_STATE_READY
+    assert "not applicable" in probe.message
+    assert "inference liveness was not tested" in probe.message
+    assert response.state == lifecycle_pb2.HEALTH_STATE_READY
 
 
 @pytest.mark.asyncio
@@ -547,6 +757,15 @@ async def test_text_input_is_not_advertised_without_a_tokenizer():
 async def test_text_input_is_advertised_when_a_tokenizer_exists():
     info = await _servicer().GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
     assert info.supports_text_input is True
+
+
+@pytest.mark.asyncio
+async def test_token_ids_are_not_advertised_when_the_processor_ignores_them():
+    info = await _servicer(_supports_token_ids_input=False).GetModelInfo(
+        model_pb2.GetModelInfoRequest(), FakeServicerContext()
+    )
+    assert info.supports_text_input is True
+    assert info.supports_token_ids_input is False
 
 
 @pytest.mark.asyncio

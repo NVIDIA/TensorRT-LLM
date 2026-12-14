@@ -18,37 +18,25 @@ Keeps kernel selection, eligibility, tensor contracts, and dispatch behind
 model-level normalization operations used by WanBlock.
 """
 
+from enum import IntEnum
 from typing import NamedTuple, Optional, Sequence, Union
 
 import torch
 
 from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+from tensorrt_llm._torch.visual_gen.kernels.blackwell import pertoken_adaln as _pertoken_adaln
 
-try:
-    from tensorrt_llm._torch.visual_gen.kernels.blackwell.pertoken_adaln import (
-        fused_pertoken_adaln as _fused_pertoken_adaln,
-    )
-    from tensorrt_llm._torch.visual_gen.kernels.blackwell.pertoken_adaln import (
-        fused_pertoken_adaln_residual as _fused_pertoken_adaln_residual,
-    )
+# The package exports None for the ops when CuTe DSL is unavailable.
+_fused_pertoken_adaln = _pertoken_adaln.fused_pertoken_adaln
+_fused_pertoken_adaln_residual = _pertoken_adaln.fused_pertoken_adaln_residual
+_PERTOKEN_ADALN_IMPORT_OK = _fused_pertoken_adaln is not None
 
-    _PERTOKEN_ADALN_IMPORT_OK = True
-except (ImportError, OSError):
-    _fused_pertoken_adaln = None
-    _fused_pertoken_adaln_residual = None
-    _PERTOKEN_ADALN_IMPORT_OK = False
-
-_PERTOKEN_ADALN_ALIGNMENT = 32
+_PERTOKEN_ADALN_ALIGNMENT = _pertoken_adaln.REQUIRED_ALIGNMENT
 
 
 def _pertoken_adaln_arch_ok(device: torch.device) -> bool:
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return False
-    try:
-        return torch.cuda.get_device_capability(device) == (10, 0)
-    except RuntimeError:
-        return False
+    return _pertoken_adaln.is_supported_device(device)
 
 
 class _PerTokenAdaLNContext(NamedTuple):
@@ -76,8 +64,7 @@ class WanPerTokenAdaLN:
         self._eligible = (
             _PERTOKEN_ADALN_IMPORT_OK
             and dtype == torch.bfloat16
-            and hidden_size % 256 == 0
-            and hidden_size <= 8192
+            and _pertoken_adaln.supports_hidden_size(hidden_size)
             and not competing_fusion
         )
         self._enabled = False
@@ -275,6 +262,60 @@ def apply_fused_layernorm_adaln_quant(
         x, None, None, scale_msa, shift_msa, seq_len_per_batch, eps
     )
     return out
+
+
+class ResidualNormMode(IntEnum):
+    """Modes of residual_norm_quant (values match the C++ ResidualNormMode)."""
+
+    RESIDUAL_ONLY = 0
+    LAYER_NORM = 1
+    ADA_LAYER_NORM = 2
+
+
+def residual_norm_quant(
+    x: torch.Tensor,
+    mode: ResidualNormMode,
+    rows_per_batch: int,
+    *,
+    y: Optional[torch.Tensor] = None,
+    y_bias: Optional[torch.Tensor] = None,
+    gate: Optional[torch.Tensor] = None,
+    weight: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    eps: float = 1e-6,
+    inv_out_scale: Optional[torch.Tensor] = None,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Gated residual and LayerNorm / AdaLN + static FP8 quant of [..., hidden] rows in one pass.
+
+    RESIDUAL_ONLY returns (x + gate * (y + y_bias), None).
+    LAYER_NORM: affine weight / bias [hidden]; ADA_LAYER_NORM: weight (scale) / bias (shift) of
+    shape [batch, hidden]. Returns (updated x or None without y, e4m3 normalized rows).
+    """
+    shape = x.shape
+    hidden = shape[-1]
+
+    def rows(
+        t: Optional[torch.Tensor], dtype: Optional[torch.dtype] = None
+    ) -> Optional[torch.Tensor]:
+        """Contiguous [rows, hidden] view, optionally cast; None passes through."""
+        return None if t is None else t.to(dtype or t.dtype).reshape(-1, hidden).contiguous()
+
+    x_out, normed = torch.ops.trtllm.fused_residual_norm_quant(
+        rows(x),
+        rows(y),
+        y_bias,
+        rows(gate, torch.float32),
+        mode,
+        rows(weight, torch.float32),
+        rows(bias, torch.float32),
+        rows_per_batch,
+        eps,
+        None if inv_out_scale is None else inv_out_scale.reshape(1).to(torch.float32),
+    )
+    return (
+        x_out.view(shape) if y is not None else None,
+        normed.view(shape) if mode != ResidualNormMode.RESIDUAL_ONLY else None,
+    )
 
 
 def apply_fused_layernorm_affine_quant(

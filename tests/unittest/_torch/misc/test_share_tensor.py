@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import multiprocessing as mp
 import unittest
 
@@ -149,7 +152,7 @@ class TestShareTensor(unittest.TestCase):
 
         try:
             for dtype in test_dtypes:
-                with self.subTest(dtype=dtype):
+                with self.subTest(dtype=str(dtype)):
                     test_tensor = torch.randn(2, 3).to(dtype)
                     producer = mp.Process(target=self._producer,
                                           args=(queue, test_tensor, "cpu"))
@@ -164,7 +167,7 @@ class TestShareTensor(unittest.TestCase):
                     queue.put('done')
                     producer.join()
 
-                with self.subTest(dtype=dtype):
+                with self.subTest(dtype=str(dtype)):
                     test_tensor = torch.randn(2, 3).to(dtype)
                     producer = mp.Process(target=self._producer,
                                           args=(queue, test_tensor, "cuda"))
