@@ -69,6 +69,10 @@ class _Rank:
         self.iter_counter = 7
         self.calls = []
         self.gathers = 0  # attention-DP collectives this rank takes part in
+        self.unprocessed_reports = []
+
+    def _report_unprocessed_context(self, batch):
+        self.unprocessed_reports.append(batch)
 
     def _update_requests(self, sample_state):
         self.calls.append("update_requests")
@@ -115,6 +119,8 @@ class TestRetireInflightBatch:
             "process_previous_batch",
         ]
         assert rank.previous_batch is None
+        # The retired batch no longer holds context requests back from preemption.
+        assert rank.unprocessed_reports == [None]
         rank.perf_manager.compute_batch_gpu_times.assert_called_once_with(["r1", "r2"])
         assert rank.has_previous_draft_tokens is False
 

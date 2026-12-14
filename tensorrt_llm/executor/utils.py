@@ -23,6 +23,7 @@ import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from http import HTTPStatus
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
@@ -214,6 +215,8 @@ class EngineDeadError(RuntimeError):
         super().__init__(msg)
         self.root_cause = root_cause
 
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
+
 
 class ProcessPoolExecutorSession(MpiSession):
     # This process pool is introduced for better recoverable exceptions handling.
@@ -244,7 +247,9 @@ class ProcessPoolExecutorSession(MpiSession):
 
 class ErrorResponse(NamedTuple):
     client_id: int
-    error_msg: str
+    # A RequestError subclass carries structured error fields (for example an
+    # engine error code) to the caller; GenerationResult re-raises it as is.
+    error_msg: str | RequestError
     request_id: int
 
 

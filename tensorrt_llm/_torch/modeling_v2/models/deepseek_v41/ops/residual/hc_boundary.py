@@ -262,3 +262,70 @@ class HcBoundary(OpWrapper):
 
 
 hc_boundary = HcBoundary()
+
+_prewarmed: set = set()
+
+
+def hc_boundary_prewarm(
+    device: torch.device, hidden: int, sinkhorn_iters: int, hc_mult: int = 4
+) -> tuple:
+    """Compile, once per process, device and Sinkhorn count, the single-pass kernel of every rows tile in the variants
+    an eager step takes (a context chunk, a mixed or a tail-replay step: with and without the previous post update, with
+    and without the MXFP8 layer input, Sinkhorn in the launch): one launch over zeros at the tile's largest row count
+    (a setup helper, outside any CUDA-graph capture). Returns the `(rows, post update, mxfp8)` launches made."""
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary as kernel
+
+    device = torch.device(device)
+    key = (
+        device.index if device.index is not None else torch.cuda.current_device(),
+        hidden,
+        sinkhorn_iters,
+    )
+    if (
+        key in _prewarmed
+        or not HcBoundary.supported(hidden)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return ()
+    n, mix = max(kernel.TILES) * kernel.CLUSTERS, (2 + hc_mult) * hc_mult
+    with torch.cuda.device(device):
+        f32 = dict(dtype=torch.float32, device=device)
+        x = torch.zeros(n, hidden, dtype=torch.bfloat16, device=device)
+        residual = torch.zeros(n, hc_mult, hidden, dtype=torch.bfloat16, device=device)
+        post = torch.zeros(n, hc_mult, **f32)
+        comb = torch.zeros(n, hc_mult, hc_mult, **f32)
+        pre = torch.zeros(n, hc_mult, **f32)
+        fn = torch.zeros(mix, hc_mult * hidden, **f32)
+        scale, base = torch.ones(3, **f32), torch.zeros(mix, **f32)
+        norm = torch.ones(hidden, dtype=torch.bfloat16, device=device)
+        weight = HcBoundary.prepare_weight(fn)
+        runs = []
+        for tile in kernel.TILES:
+            r = tile * kernel.CLUSTERS
+            for with_post in (False, True):
+                for mxfp8 in (False, True):
+                    if kernel.compiled(hidden, with_post, sinkhorn_iters, r, mxfp8=mxfp8):
+                        continue
+                    hc_boundary(
+                        x[:r] if with_post else None,
+                        residual[:r],
+                        post[:r] if with_post else None,
+                        comb[:r] if with_post else None,
+                        pre[:r],
+                        fn,
+                        weight,
+                        scale,
+                        base,
+                        norm,
+                        hc_mult,
+                        sinkhorn_iters,
+                        1e-6,
+                        1e-6,
+                        1e-6,
+                        2.0,
+                        mxfp8=mxfp8,
+                    )
+                    runs.append((r, with_post, mxfp8))
+        torch.cuda.synchronize(device)
+    _prewarmed.add(key)
+    return tuple(runs)

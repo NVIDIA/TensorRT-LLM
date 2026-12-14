@@ -40,6 +40,9 @@ class MultimodalEncoder(_TorchLLM):
                          **kwargs)
 
     def _build_model(self):
+        if self._is_remote_engine_frontend:
+            raise ValueError(
+                "MultimodalEncoder is not supported with TLLM_ENGINE_ENDPOINT.")
         BaseLLM._build_model(self)
         # Tokenizer loading should be after calling model_loader(), since model_loader() may download the model from HF hub.
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.

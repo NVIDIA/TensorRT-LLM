@@ -2023,6 +2023,9 @@ class KVCacheManager:
     def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
+    def set_gil_fast_path(self, enabled: bool) -> None: ...
+    @property
+    def gil_fast_path(self) -> bool: ...
     def get_life_cycle_pool_group_indices(
         self, cache_level: CacheLevel = ...
     ) -> list[PoolGroupIndex]: ...
@@ -2199,6 +2202,44 @@ class KVCacheManager:
 
         Keys: `handed`, `ring_full`, `errors`, and for a lossless ring `waits`, `wait_ns` and
         `timeouts`.
+        """
+        ...
+    def cold_page_bytes(self, layer_group_id: int) -> int:
+        """Bytes of one page of the layer group as the cold-page codec encodes it; 0 if unknown."""
+        ...
+    def cold_page_index_location(self, layer_group_id: int) -> int:
+        """Where the codec reads page-index pairs: 0 host memory, 1 device memory, -1 unknown."""
+        ...
+    def encode_cold_pages(
+        self,
+        layer_group_id: int,
+        dst_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Encode hot pages with the cold-page codec into caller-owned memory.
+
+        ``page_indices`` addresses ``num_pages`` int32 ``(dst, src)`` pairs in the memory
+        ``cold_page_index_location`` names: ``src`` is a hot page slot, ``dst`` a slot at
+        ``dst_base``, ``cold_page_bytes`` wide. Lock-free (takes no API lock and touches no cache
+        level). Caller contract: serialize calls (codec is not reentrant), use only while the
+        manager has no cold tier of its own and never after ``shutdown()``, keep device index
+        arrays alive until ``cuda_stream`` completes, and pass only in-range indices (out-of-range
+        indices are undefined behavior).
+        """
+        ...
+    def decode_cold_pages(
+        self,
+        layer_group_id: int,
+        src_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Decode pages at ``src_base`` (``src`` slots) into hot page slots (``dst``).
+
+        Shares the same lock-free caller contract as ``encode_cold_pages``.
         """
         ...
     def clamp_max_seq_len_for_mem(self, batch_size: int, token_num_upper_bound: int) -> int: ...

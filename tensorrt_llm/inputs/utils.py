@@ -501,6 +501,19 @@ def load_base64_tensor(data: str,
                        max_abs: Optional[float] = None) -> torch.Tensor:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
+    See :func:`load_base64_tensor_sized`, which also returns the decoded size.
+    """
+    return load_base64_tensor_sized(data, max_bytes=max_bytes,
+                                    max_abs=max_abs)[0]
+
+
+def load_base64_tensor_sized(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> tuple[torch.Tensor, int]:
+    """Decode one tensor from base64-encoded ``torch.save`` bytes.
+
     The payload is never unpickled: its archive and pickle are checked and the
     tensor is built from the checked fields, as the saved (possibly
     non-contiguous) view over the saved storage. Ordered by stride, each of
@@ -522,7 +535,8 @@ def load_base64_tensor(data: str,
             refused.
 
     Returns:
-        The decoded tensor on CPU.
+        The decoded tensor on CPU, and the size of the decoded ``torch.save``
+        file in bytes.
 
     Raises:
         TypeError: ``data`` is not a string.
@@ -580,7 +594,7 @@ def load_base64_tensor(data: str,
                                                  spec.offset)
     if max_abs is not None:
         _check_values(tensor, max_abs)
-    return tensor
+    return tensor, len(content)
 
 
 async def async_load_base64_tensor(
@@ -1427,8 +1441,9 @@ def _build_openai_content(
         mm_placeholder_count: dict[str, int]) -> list[dict[str, Any]]:
     """Reconstruct OpenAI-style content list from a ConversationMessage.
 
-    Uses `content_parts` (preserving media position) when available, otherwise falls back to placing
-    text first then media items.
+    Uses `content_parts` (preserving media position) when available. Otherwise,
+    splits any placeholders already present in `content` in place and appends
+    remaining media items after the text.
     """
     content_list: list[dict[str, Any]] = []
     content_parts = conv.get("content_parts")
@@ -1440,21 +1455,46 @@ def _build_openai_content(
             elif isinstance(part, dict):
                 media_type = part.get("type", "image")
                 content_list.append({"type": media_type})
-    else:
-        # Fallback: text first, then media placeholders
-        text = conv.get("content", "")
-        if text:
-            content_list.append({"type": "text", "text": text})
-        for placeholder, count in mm_placeholder_count.items():
-            # Infer modality from placeholder (e.g. "<image>" -> "image")
-            modality = "image"
-            if "video" in placeholder.lower():
-                modality = "video"
-            elif "audio" in placeholder.lower(
-            ) or "so_embedding" in placeholder.lower():
-                modality = "audio"
-            for _ in range(count):
-                content_list.append({"type": modality})
+        return content_list
+
+    def _modality(placeholder: str) -> str:
+        lower = placeholder.lower()
+        if "video" in lower:
+            return "video"
+        if "audio" in lower or "so_embedding" in lower:
+            return "audio"
+        return "image"
+
+    text = conv.get("content", "")
+    remaining = {
+        ph: count
+        for ph, count in mm_placeholder_count.items() if count > 0
+    }
+    placeholders = sorted(remaining, key=len, reverse=True)
+    pos = 0
+    while text and any(remaining.values()):
+        best_idx = -1
+        best_ph = None
+        for ph in placeholders:
+            if not remaining[ph]:
+                continue
+            idx = text.find(ph, pos)
+            if idx != -1 and (best_idx == -1 or idx < best_idx):
+                best_idx = idx
+                best_ph = ph
+        if best_ph is None:
+            break
+        if best_idx > pos:
+            content_list.append({"type": "text", "text": text[pos:best_idx]})
+        content_list.append({"type": _modality(best_ph)})
+        remaining[best_ph] -= 1
+        pos = best_idx + len(best_ph)
+    if text[pos:]:
+        content_list.append({"type": "text", "text": text[pos:]})
+    for ph, count in remaining.items():
+        modality = _modality(ph)
+        for _ in range(count):
+            content_list.append({"type": modality})
 
     return content_list
 
@@ -1578,8 +1618,14 @@ def apply_chat_template(
             native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
+        if (is_qwen4_tokenizer(tokenizer) or _resolve_content_format(
+                model_type, None) == ContentFormat.OPENAI):
+            messages = _openai_chat_messages(conversation,
+                                             mm_placeholder_counts)
+        else:
+            messages = _strip_internal_message_keys(conversation)
         return tokenizer.apply_chat_template(
-            _strip_internal_message_keys(conversation),
+            messages,
             tools=tools,
             tokenize=enable_tokenize,
             add_generation_prompt=add_generation_prompt,
@@ -1598,13 +1644,17 @@ def apply_chat_template(
     # Determine content format and prepare conversation accordingly
     content_format = _resolve_content_format(model_type, hf_chat_template)
 
+    render_conversation = conversation
     if content_format == ContentFormat.OPENAI:
-        # Path OPENAI: reconstruct content as list of dicts for the template
-        for conv, mm_placeholder_count in zip(conversation,
-                                              mm_placeholder_counts):
-            if mm_placeholder_count:
-                conv["content"] = _build_openai_content(conv,
-                                                        mm_placeholder_count)
+        # Path OPENAI: reconstruct content on shallow copies so callers (such as
+        # echo=True reading last_message_content) keep their string content.
+        render_conversation = [{
+            **conv,
+            "content":
+            _build_openai_content(conv, mm_placeholder_count),
+        } if mm_placeholder_count else conv
+                               for conv, mm_placeholder_count in zip(
+                                   conversation, mm_placeholder_counts)]
     # STRING path: placeholders already inserted in content by caller
 
     template_renderer = tokenizer.apply_chat_template
@@ -1618,7 +1668,7 @@ def apply_chat_template(
                                     tokenizer)
 
     result = template_renderer(
-        conversation=conversation,
+        conversation=render_conversation,
         tokenize=enable_tokenize,
         return_dict=False,
         add_generation_prompt=add_generation_prompt,

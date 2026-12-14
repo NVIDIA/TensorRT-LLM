@@ -859,7 +859,9 @@ The FMHA package is split by role:
   The cache manager settles the layout of an NVFP4 DSA cache and publishes it
   as `mla_kv_cache_layout`. `TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT` defaults to
   `auto`: `DSACacheManagerV2` stores `fp8rope` records where generation reads
-  them in place. It keeps the `residual` layout, as `DSACacheManager` always
+  them in place. For aggregated serving, `auto` selects `residual` for the
+  target model's cache if the target declares `prefers_nvfp4_mla_residual_layout = True`.
+  It keeps the `residual` layout, as `DSACacheManager` always
   does, when the cache cannot hold records (a latent other than 512 + 64, a
   mixed-precision KV cache, or KV-cache offload, whose arena reads NVFP4
   latents with a block-scale pool) and when
@@ -1008,6 +1010,22 @@ MLA fit cannot be judged from attention math alone. The module and backend must
 agree on the shared-KV representation, paged-KV read/write paths, auxiliary
 pools, and cached/chunked-context behavior. Read `mla.py` and the relevant
 backend code for the current implementation details.
+
+`TRTLLM_MLA_ROPE_HADAMARD=1` stores the rotated RoPE part of the MLA keys and
+queries in a mixed basis (`mla_rope_hadamard.py`). The MLA RoPE kernels in
+`cpp/tensorrt_llm/kernels/mlaKernels.cu` that rotate both Q and K of a 512 + 64
+latent apply the mixing, and the other MLA RoPE kernels there reject the switch.
+`MLA` rejects it when a backend of the layer does not answer
+`supports_mla_rope_mixing()` (only `TrtllmAttention` does, for that latent), for
+the `fp8_ds_mla` cache and for dense FP4 MLA. The switch is read once per
+process, in C++; Python asks for that value (`mla_rope_hadamard_enabled()`). A
+new path of the built-in implementations that applies the MLA RoPE with its own
+kernels must apply the same mixing or call `reject_mla_rope_hadamard()`. A
+Modeling V2 ModelCore decides for itself whether it follows the switch, and has
+to keep one basis across the prefill, decode and fallback kernels that share its
+KV cache: the route of a ModelCore whose own RoPE kernels do not mix raises
+`NoTarget` while the switch is on (as in
+`tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/routing.py`).
 
 fp8 context-MLA also stages a K/V dequant workspace sized by summed attended KV
 length; it is declared through the workspace memory-accounting contract (§2.3).

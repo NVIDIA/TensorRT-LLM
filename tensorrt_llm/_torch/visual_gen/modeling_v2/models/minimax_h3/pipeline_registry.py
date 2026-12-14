@@ -18,6 +18,12 @@ def route(config, checkpoint_dir):
             "MiniMax-H3 and FastH3 always run on Modeling V2.",
             key="TLLM_VISUALGEN_MODELING2_H3_removed",
         )
+    if os.environ.get("USE_CUTE_DSL_FP8_PER_TENSOR_MM", "0") == "1":
+        logger.warning_once(
+            "USE_CUTE_DSL_FP8_PER_TENSOR_MM is ignored by MiniMax-H3 Modeling V2; "
+            "FP8 projections use cuBLAS or CUDA-core scaled GEMM.",
+            key="USE_CUTE_DSL_FP8_PER_TENSOR_MM_ignored_h3",
+        )
     manifest = load_fasth3_manifest(checkpoint_dir) if checkpoint_dir else {}
     if manifest:
         configure_checkpoint(config, manifest)

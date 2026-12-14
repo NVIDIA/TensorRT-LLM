@@ -22,7 +22,7 @@ from _v41_util import DEV, gen_for
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_shared_expert import (
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_shared_expert import (
     megamoe_pack_shared_expert,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (  # noqa: E501

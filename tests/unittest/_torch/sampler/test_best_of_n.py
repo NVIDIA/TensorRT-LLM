@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from collections.abc import Generator
 
 import pytest
 from utils.llm_data import llm_models_root
@@ -10,7 +11,7 @@ from utils.util import force_ampere, similar
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         SamplingConfig)
-from tensorrt_llm.llmapi.llm_utils import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
 
 @pytest.fixture(scope="module")
@@ -36,18 +37,24 @@ def expected_outputs():
 
 
 @pytest.fixture(scope="module")
-def llm():
-    return LLM(model=os.path.join(llm_models_root(), "llama-models-v2",
-                                  "TinyLlama-1.1B-Chat-v1.0"),
-               kv_cache_config=KvCacheConfig(max_tokens=1000),
-               max_batch_size=8,
-               max_seq_len=64,
-               disable_overlap_scheduler=True)
+def llm() -> Generator[LLM, None, None]:
+    with LLM(
+            model=os.path.join(llm_models_root(), "llama-models-v2",
+                               "TinyLlama-1.1B-Chat-v1.0"),
+            kv_cache_config=KvCacheConfig(max_tokens=1000),
+            cuda_graph_config=CudaGraphConfig(batch_sizes=[2, 6, 8],
+                                              enable_padding=True),
+            max_batch_size=8,
+            max_seq_len=64,
+            max_num_tokens=64,
+            disable_overlap_scheduler=True,
+    ) as llm:
+        yield llm
 
 
-@force_ampere  # Save H100 resource
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("n", [1, 2, 3])
-def test_create_child_request(n: int):
+def test_create_child_request(n: int) -> None:
     sampling_config = SamplingConfig(top_p=0.9, num_return_sequences=n)
 
     parent = LlmRequest(

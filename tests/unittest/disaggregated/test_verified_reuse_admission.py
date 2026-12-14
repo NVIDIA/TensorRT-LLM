@@ -113,6 +113,7 @@ def _make_rx_session(
         params=_make_params(rid),
         receiver=_stub_receiver(),
         prompt_len=prompt_len,
+        prompt_embeds_digest=None,
     )
     session.receive(_make_chunk(prompt_len), expected_write_bytes=expected_write_bytes)
     return session
@@ -241,6 +242,7 @@ class TestRxSessionVerification:
             params=_make_params(7),
             receiver=_stub_receiver(),
             prompt_len=8,
+            prompt_embeds_digest=None,
         )
         assert not session.kv_write_verified()
 

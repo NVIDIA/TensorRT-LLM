@@ -39,6 +39,7 @@ only when all ranks line up on the same iteration.
 from __future__ import annotations
 
 import json
+import time
 import types
 from unittest.mock import MagicMock, patch
 
@@ -286,7 +287,7 @@ def _invoke_update_iter_stats(
     """Call real ``PyExecutor._update_iter_stats`` unbound; return the stats.
 
     Patches ``torch.cuda.mem_get_info`` so the method can run on hosts
-    without a live CUDA context (the call is unconditional for
+    without a live CUDA context (a measured record queries it for
     ``gpu_mem_usage`` but the value is not consumed by the fields
     under test).
 
@@ -2112,3 +2113,52 @@ def test_update_iter_stats_uses_gpu_mem_usage_sampler(monkeypatch: pytest.Monkey
     third = _run(2)
     assert third.gpu_mem_usage == 900
     assert calls == 2
+
+
+def test_zero_duration_record_reuses_last_measured_gpu_mem_usage():
+    """Idle heartbeats and queue snapshots must not query CUDA.
+
+    The device may be unavailable while the engine is idle, e.g. while its CUDA
+    state is checkpointed, so such records repeat the value read at startup or
+    for the latest measured record.
+    """
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, ScheduledBatchStats
+
+    fake_self = _build_fake_self([], None)
+
+    def _run(consume_deltas):
+        stats = IterationStats()
+        stats.inflight_batching_stats = InflightBatchingStats()
+        PyExecutor._update_iter_stats(
+            fake_self,
+            stats,
+            iter_latency_ms=10.0 if consume_deltas else 0.0,
+            num_completed_requests=0,
+            scheduled_batch=_StubScheduledBatch(),
+            micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=0),
+            consume_deltas=consume_deltas,
+        )
+        return stats
+
+    mem_get_info_target = "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info"
+    unavailable = RuntimeError("CUDA unavailable")
+    with patch(mem_get_info_target, return_value=(2 << 30, 3 << 30)):
+        PyExecutor._emit_initial_stats(fake_self)
+    with patch(mem_get_info_target, side_effect=unavailable) as before_first_request:
+        startup_heartbeat = _run(consume_deltas=False)
+    with patch(mem_get_info_target, return_value=(1 << 30, 3 << 30)):
+        measured = _run(consume_deltas=True)
+    # Move the clock far ahead so that a time-based cache of the reading cannot hide a query.
+    later = time.monotonic() + 3600.0
+    with (
+        patch(mem_get_info_target, side_effect=unavailable) as after_measured,
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.time.monotonic", return_value=later),
+    ):
+        quiescent = _run(consume_deltas=False)
+
+    before_first_request.assert_not_called()
+    after_measured.assert_not_called()
+    assert startup_heartbeat.gpu_mem_usage == 1 << 30
+    assert measured.gpu_mem_usage == 2 << 30
+    assert quiescent.gpu_mem_usage == 2 << 30
