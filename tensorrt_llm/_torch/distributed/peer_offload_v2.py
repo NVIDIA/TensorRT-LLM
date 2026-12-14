@@ -316,22 +316,42 @@ def _alloc_pinned_mapped(
     return None, 0
 
 
+def _quarantine_ipc_owners(bufs_list: list[PeerBuffers]) -> None:
+    """Retain exported PeerBuffers/IpcMemory safely until process exit so __del__ never frees."""
+    from tensorrt_llm._ipc_utils import IpcMemory
+
+    for bufs in bufs_list:
+        ka = getattr(bufs, "_keepalive", None)
+        if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
+            ka.open_ipc = False
+            _RETAINED_IPC_OWNERS.append(ka)
+        else:
+            _RETAINED_IPC_OWNERS.append(bufs)
+        bufs._keepalive = None
+
+
 def _close_peer_buffers_two_phase(
-    bufs_list: list[PeerBuffers], mapping: Any, *, collective_safe: bool
+    bufs_list: list[PeerBuffers],
+    mapping: Any,
+    *,
+    collective_safe: bool,
+    local_ok: bool = True,
+    local_error: Optional[BaseException] = None,
 ) -> None:
     """Release ``PeerBuffers`` safely honoring the CUDA IPC / MNNVL lifetime contract.
 
     In collective teardown (``collective_safe=True``): closes peer IPC import handles on every
-    rank, votes on close success across the TP group so no rank frees an export while a peer
-    import remains open, and frees local exports only after unanimous confirmation. Any close or
-    free error quarantines the affected owner in ``_RETAINED_IPC_OWNERS`` and raises.
+    rank (when ``local_ok=True``), votes on close success across the TP group so no rank frees an
+    export while a peer import remains open or a rank failed to drain, and frees local exports only
+    after unanimous confirmation. Any drain, vote, close, or free error quarantines all affected
+    owners in ``_RETAINED_IPC_OWNERS`` with ``open_ipc=False`` and raises.
     In non-collective/crash teardown (``collective_safe=False``): retains exported owners until
-    process exit so live peers never hit CUDA UB from freed IPC memory.
+    process exit with ``open_ipc=False`` so live peers never hit CUDA UB from freed IPC memory.
     """
     if not bufs_list:
         return
     if not collective_safe:
-        _RETAINED_IPC_OWNERS.extend(bufs_list)
+        _quarantine_ipc_owners(bufs_list)
         return
     from cuda.bindings import runtime as cudart
 
@@ -343,33 +363,41 @@ def _close_peer_buffers_two_phase(
     rank = int(mapping.tp_rank)
     ipc_owners: list[IpcMemory] = []
     mnnvl_bufs: list[PeerBuffers] = []
-    close_ok = True
+    close_ok = bool(local_ok)
     close_errors: list[str] = []
     # Phase 1: close peer IPC imports on every rank before any rank frees its exported buffer.
-    for bufs in bufs_list:
-        ka = getattr(bufs, "_keepalive", None)
-        if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
-            for r, ptr in enumerate(ka.peer_ptrs):
-                if r != rank and ptr != 0:
-                    err = cudart.cudaIpcCloseMemHandle(ptr)[0]
-                    if err == cudart.cudaError_t.cudaSuccess:
-                        ka.peer_ptrs[r] = 0
-                    else:
-                        close_ok = False
-                        close_errors.append(f"cudaIpcCloseMemHandle(rank={r}) failed: {err}")
-            ipc_owners.append(ka)
-        else:
-            mnnvl_bufs.append(bufs)
-        bufs._keepalive = None
-    all_closed = all(dist.tp_allgather(close_ok))
+    # Keep bufs._keepalive attached until the collective vote completes or owners are quarantined.
+    try:
+        for bufs in bufs_list:
+            ka = getattr(bufs, "_keepalive", None)
+            if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
+                if local_ok:
+                    for r, ptr in enumerate(ka.peer_ptrs):
+                        if r != rank and ptr != 0:
+                            err = cudart.cudaIpcCloseMemHandle(ptr)[0]
+                            if err == cudart.cudaError_t.cudaSuccess:
+                                ka.peer_ptrs[r] = 0
+                            else:
+                                close_ok = False
+                                close_errors.append(
+                                    f"cudaIpcCloseMemHandle(rank={r}) failed: {err}"
+                                )
+                ipc_owners.append(ka)
+            else:
+                mnnvl_bufs.append(bufs)
+        all_closed = all(dist.tp_allgather(close_ok))
+    except BaseException:
+        _quarantine_ipc_owners(bufs_list)
+        raise
     if not all_closed:
-        for ka in ipc_owners:
-            ka.open_ipc = False
-            _RETAINED_IPC_OWNERS.append(ka)
-        _RETAINED_IPC_OWNERS.extend(mnnvl_bufs)
-        detail = "; ".join(close_errors) or "peer rank failed to close IPC import"
+        _quarantine_ipc_owners(bufs_list)
+        if local_error is not None:
+            raise local_error
+        detail = "; ".join(close_errors) or "peer rank failed to drain or close IPC import"
         raise RuntimeError(f"PeerOffload V2 IPC import teardown failed; exports retained: {detail}")
-    # Phase 2: all peer imports are confirmed closed; free local exports and check every cudaFree.
+    # Phase 2: all peer imports are confirmed closed; detach holders and check every cudaFree.
+    for bufs in bufs_list:
+        bufs._keepalive = None
     free_errors: list[str] = []
     for ka in ipc_owners:
         local_ptr = ka.peer_ptrs[rank]
@@ -397,6 +425,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from cutlass import Int32, Int64, const_expr
     from cutlass._mlir.dialects import llvm
     from cutlass.cutlass_dsl import T, dsl_user_op
+    from cutlass.utils import SmemAllocator
 
     from ..kernels.blackwell.utils import griddepcontrol_launch_dependents, griddepcontrol_wait
 
@@ -455,6 +484,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
         v = [Int64(s).ir_value(loc=loc, ip=ip), Int64(d).ir_value(loc=loc, ip=ip)]
         t = "{\n\t.reg .b16 t;\n\tld.global.u8 t, [$0];\n\tst.global.u8 [$1], t;\n\t}"
         _asm(None, v, t, "l,l,~{memory}", loc=loc, ip=ip)
+
+    @dsl_user_op
+    def _st8(a: Int64, x: Int32, *, loc=None, ip=None) -> None:
+        v = [Int64(a).ir_value(loc=loc, ip=ip), Int32(x).ir_value(loc=loc, ip=ip)]
+        t = "{\n\t.reg .u16 t;\n\tcvt.u16.u32 t, $1;\n\tst.global.u8 [$0], t;\n\t}"
+        _asm(None, v, t, "l,r,~{memory}", loc=loc, ip=ip)
 
     @dsl_user_op
     def _ld_vec(s: Int64, width: int, *, loc=None, ip=None):
@@ -580,20 +615,29 @@ if IS_CUTLASS_DSL_AVAILABLE:
             fault_p = s_state + Int64(8)
             ack_p = _dw(desc_ptr, _DESC_ACK_PEER_PTR)
             ack_rs = _dw(desc_ptr, _DESC_ACK_RECV_STATE)
-            # Check ack_channel fault and peer-receiver timeout flag uniformly across all CTAs.
-            ext_bad = Int32(0)
-            if ack_rs != Int64(0):
-                if _ld32(ack_rs + Int64(4), "ld.acquire.gpu.global.b32") != Int32(0):
-                    ext_bad = Int32(1)
             peer_fault_p = l_base + Int64(4) * s_bytes + Int64(_PEER_FAULT_OFF_BYTES)
-            if _ld32(peer_fault_p, "ld.acquire.sys.global.b32") != Int32(0):
-                ext_bad = Int32(1)
-            if ext_bad != Int32(0):
-                if bidx == Int32(0) and tidx == Int32(0):
+            # Evaluate fault state once per CTA on thread 0 and broadcast via shared memory
+            # so every warp takes a uniform branch around the CTA sync_threads() barrier.
+            smem = SmemAllocator()
+            s_ok = smem.allocate_tensor(Int32, cute.make_layout((1,)), byte_alignment=4)
+            if tidx == Int32(0):
+                ext_bad = Int32(0)
+                if ack_rs != Int64(0):
+                    if _ld32(ack_rs + Int64(4), "ld.acquire.gpu.global.b32") != Int32(0):
+                        ext_bad = Int32(1)
+                if _ld32(peer_fault_p, "ld.acquire.sys.global.b32") != Int32(0):
+                    ext_bad = Int32(1)
+                if ext_bad != Int32(0):
                     _st32(fault_p, Int32(1), "st.release.gpu.global.b32")
                     if h_fault != Int64(0):
                         _st32(h_fault, Int32(1), "st.release.sys.global.b32")
-            elif _ld32(fault_p, "ld.acquire.gpu.global.b32") == Int32(0):
+                    s_ok[0] = Int32(0)
+                elif _ld32(fault_p, "ld.acquire.gpu.global.b32") == Int32(0):
+                    s_ok[0] = Int32(1)
+                else:
+                    s_ok[0] = Int32(0)
+            cute.arch.sync_threads()
+            if s_ok[0] != Int32(0):
                 epoch = _ld32(s_state, "ld.acquire.gpu.global.b32") + Int32(1)
                 slot = epoch & Int32(3)
                 peer_part = p_base + Int64(slot) * s_bytes + _dw(desc_ptr, _DESC_PART_OFF)
@@ -721,6 +765,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     while i < nwords:
                         _st32(slot_base + (i << Int64(2)), sanitize_word, "st.global.b32")
                         i = i + Int64(32)
+                    rem = sanitize_bytes & Int64(3)
+                    if Int64(tidx) < rem:
+                        bval = (sanitize_word >> (tidx * Int32(8))) & Int32(0xFF)
+                        _st8(slot_base + (nwords << Int64(2)) + Int64(tidx), bval)
                     cute.arch.sync_threads()
             if const_expr(self.use_pdl):
                 if is_ack == Int32(0):
@@ -1245,12 +1293,13 @@ class PeerOffloadV2Channel:
             return
         if not dst.is_contiguous():
             raise ValueError("copy_if_ok requires a contiguous destination tensor")
-        src_c = src if src.is_contiguous() else src.contiguous()
+        if not src.is_contiguous():
+            raise ValueError("copy_if_ok requires a contiguous source tensor")
         stream = self._sync_stream()
         ctas = min(self.push_ctas, max(1, (nbytes + 8191) // 8192))
         self._kernels()[3](
             dst.data_ptr(),
-            src_c.data_ptr(),
+            src.data_ptr(),
             nbytes,
             self.recv_state.data_ptr(),
             int(fallback_word),
@@ -1456,15 +1505,25 @@ class PeerOffloadV2Session:
         except Exception as exc:  # noqa: BLE001 - collective rollback requires uniform vote
             logger.warning(f"[PeerOffloadV2] Startup setup/JIT failed on rank {r}: {exc}")
         if not all(dist.tp_allgather(jit_ok)):
-            if pay_ch is not None:
-                pay_ch._drain_local()
-                pay_ch._closed = True
-                pay_ch._keepalive = None
-            if res_ch is not None:
-                res_ch._drain_local()
-                res_ch._closed = True
-                res_ch._keepalive = None
-            _close_peer_buffers_two_phase([pay_bufs, res_bufs], mapping, collective_safe=True)
+            drain_ok = True
+            drain_err: Optional[BaseException] = None
+            for ch in (pay_ch, res_ch):
+                if ch is not None:
+                    try:
+                        ch._drain_local()
+                    except BaseException as err:
+                        drain_ok = False
+                        if drain_err is None:
+                            drain_err = err
+                    ch._closed = True
+                    ch._keepalive = None
+            _close_peer_buffers_two_phase(
+                [pay_bufs, res_bufs],
+                mapping,
+                collective_safe=True,
+                local_ok=drain_ok,
+                local_error=drain_err,
+            )
             return None
         assert pay_ch is not None and res_ch is not None
         if ("session", r, pay_b, res_b) not in _LOGGED:
@@ -1488,12 +1547,28 @@ class PeerOffloadV2Session:
         """Close this session's channels using two-phase IPC teardown when collective-safe."""
         if self._closed:
             return
-        self._closed = True
-        bufs: list[PeerBuffers] = []
+        bufs: list[PeerBuffers] = [
+            ch._keepalive for ch in (self.pay, self.res) if isinstance(ch._keepalive, PeerBuffers)
+        ]
+        drain_ok = True
+        drain_err: Optional[BaseException] = None
         for ch in (self.pay, self.res):
-            ch._drain_local()
-            ch._closed = True
-            if isinstance(ch._keepalive, PeerBuffers):
-                bufs.append(ch._keepalive)
-            ch._keepalive = None
-        _close_peer_buffers_two_phase(bufs, self.mapping, collective_safe=collective_safe)
+            try:
+                ch._drain_local()
+            except BaseException as err:
+                drain_ok = False
+                if drain_err is None:
+                    drain_err = err
+        try:
+            _close_peer_buffers_two_phase(
+                bufs,
+                self.mapping,
+                collective_safe=collective_safe,
+                local_ok=drain_ok,
+                local_error=drain_err,
+            )
+        finally:
+            self._closed = True
+            for ch in (self.pay, self.res):
+                ch._closed = True
+                ch._keepalive = None

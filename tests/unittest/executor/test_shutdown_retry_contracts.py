@@ -83,50 +83,135 @@ def test_collective_shutdown_is_limited_to_the_balancers_that_need_it():
     assert not _uses_collective_shutdown(None)
 
 
-def test_collective_shutdown_includes_csa2_peer_offload_without_eplb(monkeypatch):
-    monkeypatch.delenv("TRTLLM_CSA2_PEER_OFFLOAD_V2", raising=False)
-    monkeypatch.delenv("TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US", raising=False)
-    cfg_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
-    cfg_dec = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: object())
-    args = _llm_args(
+def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monkeypatch):
+    # Static uses_collective_shutdown() stays deterministic (EPLB only) and ignores rank-local env
+    # vars and raw sparse_attention_config so proxy and workers can never disagree on protocol.
+    monkeypatch.setenv("TRTLLM_CSA2_PEER_OFFLOAD_V2", "1")
+    args_no_sparse = _llm_args(
         per_layer_dynamic=False,
-        sparse_attention_config=cfg_ctx,
+        sparse_attention_config=None,
         tensor_parallel_size=2,
         enable_attention_dp=True,
-        pipeline_parallel_size=1,
-        context_parallel_size=1,
+    )
+    args_csa2 = _llm_args(
+        per_layer_dynamic=False,
+        sparse_attention_config=SimpleNamespace(
+            algorithm="csa2", get_kv_cache_offload_config=lambda: None
+        ),
+        tensor_parallel_size=2,
+        enable_attention_dp=True,
         max_num_tokens=4096,
     )
-    assert _uses_collective_shutdown(args)
-    assert not _uses_collective_shutdown(
-        _llm_args(
-            per_layer_dynamic=False,
-            sparse_attention_config=cfg_dec,
-            tensor_parallel_size=2,
-            enable_attention_dp=True,
-            max_num_tokens=8192,
-        )
+    assert not _uses_collective_shutdown(args_no_sparse)
+    assert not _uses_collective_shutdown(args_csa2)
+
+    # 1) BaseWorker + RpcWorker agree via setup_engine() based on actual _peer_offload_session
+    #    (covering auto-populated CSA2 where llm_args.sparse_attention_config is None AND declined
+    #    negotiation where _peer_offload_session is None).
+    class _FakeBase:
+        def setup_engine(self):
+            pass
+
+    base_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/base_worker.py",
+        "BaseWorker",
+        {"_engine_uses_collective_shutdown"},
+        {"uses_collective_shutdown": _uses_collective_shutdown, "_FakeBase": _FakeBase},
+        bases=("_FakeBase",),
     )
-    assert not _uses_collective_shutdown(
-        _llm_args(
-            per_layer_dynamic=False,
-            sparse_attention_config=cfg_ctx,
-            tensor_parallel_size=4,
-            enable_attention_dp=True,
-            max_num_tokens=8192,
-        )
+    comm_calls: list[bool] = []
+    fake_comm = SimpleNamespace(
+        Get_size=lambda: 2,
+        barrier=lambda: None,
+        allgather=lambda v: (comm_calls.append(v), [v, v])[1],
     )
-    assert not _uses_collective_shutdown(
-        _llm_args(
-            per_layer_dynamic=False,
-            sparse_attention_config=cfg_ctx,
-            tensor_parallel_size=2,
-            enable_attention_dp=True,
-            max_num_tokens=2048,
-        )
+    rpc_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/rpc_worker.py",
+        "RpcWorker",
+        {"setup_engine"},
+        {"mpi_comm": lambda: fake_comm, "_BaseWorker": base_cls},
+        bases=("_BaseWorker",),
     )
-    monkeypatch.setenv("TRTLLM_CSA2_PEER_OFFLOAD_V2", "0")
-    assert not _uses_collective_shutdown(args)
+    rpc_w = rpc_cls()
+    rpc_w.llm_args = args_no_sparse
+    rpc_w.engine = SimpleNamespace(_peer_offload_session=object())
+    agreed_on = rpc_w.setup_engine()
+    assert agreed_on is True
+    assert rpc_w._collective_shutdown is True and rpc_w._rpc_collective_shutdown is True
+    assert comm_calls == [True]
+
+    rpc_w.llm_args = args_csa2
+    rpc_w.engine = SimpleNamespace(_peer_offload_session=None)
+    agreed_off = rpc_w.setup_engine()
+    assert agreed_off is False
+    assert rpc_w._collective_shutdown is False and rpc_w._rpc_collective_shutdown is False
+
+    # 2) GenerationExecutorRpcProxy records the startup-agreed bool from setup_engine_remote().
+    proxy_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "GenerationExecutorRpcProxy",
+        {"setup_engine_remote", "_uses_collective_shutdown"},
+        {"uses_collective_shutdown": _uses_collective_shutdown},
+    )
+    proxy = proxy_cls()
+    proxy.worker_kwargs = {"llm_args": args_no_sparse}
+    proxy.rpc_client = SimpleNamespace(
+        setup_engine=lambda: SimpleNamespace(remote=lambda need_response=True: True)
+    )
+    assert proxy._uses_collective_shutdown() is False
+    assert proxy.setup_engine_remote() is True
+    assert proxy._uses_collective_shutdown() is True
+
+    # 3) RayGPUWorker agrees across torch.distributed and RayExecutor records the bool list.
+    fake_dist = SimpleNamespace(
+        is_initialized=lambda: True,
+        get_world_size=lambda: 2,
+        barrier=lambda: None,
+        all_gather_object=lambda out, val: out.__setitem__(slice(None), [val, val]),
+    )
+    ray_w_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/ray/gpu_worker.py",
+        "RayGPUWorker",
+        {"setup_engine"},
+        {"torch": SimpleNamespace(distributed=fake_dist), "_BaseWorker": base_cls},
+        bases=("_BaseWorker",),
+    )
+    ray_w = ray_w_cls()
+    ray_w.llm_args = args_no_sparse
+    ray_w.engine = SimpleNamespace(_peer_offload_session=object())
+    assert ray_w.setup_engine() is True
+    assert ray_w._collective_shutdown is True
+
+    ray_exec_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {"_record_collective_shutdown", "setup_engine_remote", "shutdown"},
+        {
+            "Any": object,
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger_debug": lambda *_a, **_kw: None,
+            "logger": SimpleNamespace(warning=lambda *_a, **_kw: None),
+            "ray": SimpleNamespace(get=lambda refs, **_kw: refs, kill=lambda *_a, **_kw: None),
+        },
+    )
+    ray_exec = ray_exec_cls()
+    ray_exec.worker_kwargs = {"llm_args": args_no_sparse}
+    ray_exec._shutdown_event = threading.Event()
+    ray_exec.main_loop = None
+    ray_exec.main_loop_task_obj = None
+    ray_exec.rpc_client = SimpleNamespace(close=lambda: None)
+    ray_exec.placement_group = None
+    ray_exec.bundle_indices = None
+    ray_exec.has_start_local_cluser = False
+    ray_exec._wait_for_cluster_resource_release = lambda timeout: None
+    ray_exec.collective_rpc = lambda _m, non_block=False: [True, True]
+    assert ray_exec.setup_engine_remote() == [True, True]
+    assert ray_exec._collective_shutdown is True
+    collective_called: list[bool] = []
+    ray_exec.workers = []
+    ray_exec._shutdown_workers_collectively = lambda: collective_called.append(True)
+    ray_exec.shutdown()
+    assert collective_called == [True]
 
 
 class _Timeout(Exception):

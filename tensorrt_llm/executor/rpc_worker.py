@@ -98,6 +98,12 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             mpi_comm().barrier()
 
         super().setup_engine()
+        collective = self._engine_uses_collective_shutdown()
+        if mpi_comm().Get_size() > 1:
+            collective = any(mpi_comm().allgather(collective))
+        self._collective_shutdown = collective
+        self._rpc_collective_shutdown = collective
+        return collective
 
     def shutdown(self):
         if getattr(self, "_rpc_shutdown_committed", False):
