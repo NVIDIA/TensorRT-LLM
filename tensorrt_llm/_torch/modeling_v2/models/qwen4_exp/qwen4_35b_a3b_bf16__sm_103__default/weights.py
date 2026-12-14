@@ -10,11 +10,11 @@ is HF `[out, in]`; GEMM views, grouped-norm slices and fp32 gating params are de
 
 **Checkpoint.** Unquantized: every tensor bf16, except the three int64 id-space tensors of the
 PLE n-gram table, whose shards are bf16 with no `weight_scale` (the gather then scales by 1.0,
-which is exact). The routed experts are stacked per layer, `experts.gate_up_proj` `[E, 2I, H]`
-(gate rows, then up) and `experts.down_proj` `[E, H, I]`, and stored in `bf16_moe_runner`'s
-kernel layout (`_routed_experts`). There is no `model.language_model.norm.weight`: the
-stack-final hyper-connection mixer is the final norm. `mtp.*` is loaded only with a
-`speculative_config`.
+which is exact). The routed experts are stacked per layer, `experts.gate_up_proj` (`[E, 2I, H]` or
+TRT-LLM-oriented `[E, H, 2I]`, gate first then up) and `experts.down_proj` (`[E, H, I]` or
+`[E, I, H]`), and stored in `bf16_moe_runner`'s kernel layout (`_routed_experts`). There is no
+`model.language_model.norm.weight`: the stack-final hyper-connection mixer is the final norm.
+`mtp.*` is loaded only with a `speculative_config`.
 
 **Shares** (`rank_dims`, from the engine's `Mapping`: tp1, tp2, tep2, dep2, tp4, tep4, dep4).
 Rank `r` of `t` holds:
@@ -158,6 +158,18 @@ def _stacked_experts(prefix, name):
     return build
 
 
+def _orient_expert_stack(t: torch.Tensor, rows: int, cols: int, name: str) -> torch.Tensor:
+    """Normalize an expert stack slice from HF `[E, rows, cols]` or TRT-LLM `[E, cols, rows]`."""
+    if t.ndim == 3 and tuple(t.shape[1:]) == (rows, cols):
+        return t
+    if t.ndim == 3 and tuple(t.shape[1:]) == (cols, rows):
+        return t.transpose(-1, -2).contiguous()
+    raise ValueError(
+        f"MoE {name} slice has shape {tuple(t.shape)}; expected "
+        f"[E, {rows}, {cols}] or [E, {cols}, {rows}]"
+    )
+
+
 def _routed_experts(tag, prefix, layers):
     """One MoE layer's routed experts at this rank's window, in `bf16_moe_runner`'s kernel layout
     (`gemm1_weights_from_checkpoint` / `gemm2_weights_from_checkpoint`, converted on the device
@@ -172,7 +184,9 @@ def _routed_experts(tag, prefix, layers):
                 _bf16_moe.BLOCK_K,
             ),
             src=_stacked_experts(prefix, "gate_up_proj"),
-            transform=lambda t, d: _bf16_moe.gemm1_weights_from_checkpoint(t),
+            transform=lambda t, d: _bf16_moe.gemm1_weights_from_checkpoint(
+                _orient_expert_stack(t, 2 * d.moe_inter, d.hidden, "gate_up_proj")
+            ),
             layers=layers,
         ),
         W(
@@ -184,7 +198,9 @@ def _routed_experts(tag, prefix, layers):
                 _bf16_moe.BLOCK_K,
             ),
             src=_stacked_experts(prefix, "down_proj"),
-            transform=lambda t, d: _bf16_moe.gemm2_weights_from_checkpoint(t),
+            transform=lambda t, d: _bf16_moe.gemm2_weights_from_checkpoint(
+                _orient_expert_stack(t, d.hidden, d.moe_inter, "down_proj")
+            ),
             layers=layers,
         ),
     )

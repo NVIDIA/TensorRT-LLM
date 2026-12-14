@@ -6,6 +6,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__default import (
+    weights as _bf16_weights,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__default.modeling import (  # noqa: E501
     _INFORWARD_MIN_MAIN,
     ModelingV2Qwen435bA3bBf16Sm103Default,
@@ -147,3 +150,11 @@ def test_checkpoint_shape_lora_and_quantization_boundaries(tmp_path, ckpt):
     model_config.quant_config.quant_algo = QuantAlgo.NVFP4
     with pytest.raises(NoTarget, match="quantized checkpoint"):
         TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
+
+    for rows, cols, name in ((1024, 2048, "gate_up_proj"), (2048, 512, "down_proj")):
+        hf = torch.arange(2 * rows * cols, dtype=torch.bfloat16).reshape(2, rows, cols)
+        trtllm = hf.transpose(-1, -2).contiguous()
+        assert torch.equal(_bf16_weights._orient_expert_stack(hf, rows, cols, name), hf)
+        assert torch.equal(_bf16_weights._orient_expert_stack(trtllm, rows, cols, name), hf)
+        with pytest.raises(ValueError, match=name):
+            _bf16_weights._orient_expert_stack(torch.zeros(2, rows, rows), rows, cols, name)
