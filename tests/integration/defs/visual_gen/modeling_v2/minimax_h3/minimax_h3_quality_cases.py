@@ -628,8 +628,11 @@ def _can_run_ulysses_ce(world_size: int) -> bool:
     member_ids = [str(device.uuid) for device in devices]
     for rank in range(world_size):
         with torch.cuda.device(rank):
-            if _peer_atomics_error(member_ids):
+            reason = _peer_atomics_error(member_ids)
+            if reason.startswith("native peer atomics unavailable"):
                 return False
+            if reason:
+                pytest.fail(f"Cannot check Ulysses CE peer atomics: {reason}")
     return True
 
 

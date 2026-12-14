@@ -53,7 +53,9 @@ def _peer_atomics_error(member_ids: list[str], ranks: list[int] | None = None) -
                 err, supported = cudart.cudaDeviceGetP2PAttribute(
                     cudart.cudaDeviceP2PAttr.cudaDevP2PAttrNativeAtomicSupported, src, dst
                 )
-                if int(err) != 0 or not supported:
+                if int(err) != 0:
+                    return f"cannot query native peer atomics for rank {rank}: {err}"
+                if not supported:
                     return f"native peer atomics unavailable to rank {rank}"
     except (ImportError, AttributeError, RuntimeError, ValueError) as e:
         return f"cannot query native peer atomics: {e}"
