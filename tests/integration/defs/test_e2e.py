@@ -437,6 +437,14 @@ def test_trtllm_serve_top_logprobs(llm_root, llm_venv, backend: str):
     ])
 
 
+def test_openai_spec_dec_logprobs(llm_root, llm_venv):
+    test_root = unittest_path() / "llmapi" / "apps"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+        str(test_root / "_test_openai_spec_dec_logprobs.py")
+    ])
+
+
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_misc_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
@@ -454,6 +462,8 @@ def test_openai_prompt_embeds(llm_root: str, llm_venv: Any) -> None:
     ])
 
 
+@pytest.mark.skipif(get_sm_version() not in (100, 103),
+                    reason="Kimi KV-cache QA requires SM100 or SM103")
 @pytest.mark.skip_less_device(4)
 def test_openai_kv_cache_contamination(llm_root, llm_venv):
     """NVBug 6025177 regression: cross-request KV-cache contamination on cancel-during-chunked-prefill.

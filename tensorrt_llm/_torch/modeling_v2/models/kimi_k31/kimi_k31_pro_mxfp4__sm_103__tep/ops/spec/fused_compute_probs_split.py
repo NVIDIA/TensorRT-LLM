@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.common.multi_stream imp
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.fused_compute_probs_from_logits import (  # noqa: E501
     sampling_spec,
 )
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 
 #: Most rows the fused sampler gives its multi-CTA family (several CTAs per row; probabilities over a vocabulary of at
 #: least ``SPLIT_MIN_VOCAB``); a larger call takes one CTA per row.
@@ -48,7 +49,7 @@ class SplitStreams:
 
 def _engine(logits, temperatures, top_ks, top_ps, min_ps):
     return torch.ops.trtllm.fused_compute_probs_from_logits(
-        logits, temperatures, top_ks, top_ps, min_ps
+        logits, temperatures, top_ks, top_ps, min_ps, GREEDY_TEMPERATURE_THRESHOLD
     )
 
 
