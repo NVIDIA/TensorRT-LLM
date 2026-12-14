@@ -107,6 +107,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import CUASSERT, nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.executor.logprobs import Logprob
+from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_transfer_identity
+from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
@@ -275,6 +278,10 @@ class RecvReqInfo:
     # Single-use token the receiver minted for this writer; echoed in every
     # KV result. Carried as a separate REQUEST_DATA frame, not in to_bytes().
     kv_result_report_token: bytes = field(default=b"", repr=False, compare=False)
+    # SHA-256 of the prompt_embeds identity of a generation_first receive whose
+    # request carries prompt_embeds. The writer fails the transfer unless it
+    # equals its own request's digest. Packed only when set.
+    prompt_embeds_digest: Optional[bytes] = None
 
     def to_bytes(self) -> bytes:
         return msgpack.packb(
@@ -291,6 +298,11 @@ class RecvReqInfo:
                 "slice_id": self.slice_id,
                 "context_first": self.context_first,
                 **({"wants_no_submission_result": True} if self.wants_no_submission_result else {}),
+                **(
+                    {"prompt_embeds_digest": self.prompt_embeds_digest}
+                    if self.prompt_embeds_digest is not None
+                    else {}
+                ),
             }
         )
 
@@ -639,13 +651,85 @@ def _make_kv_result_msg(
     ]
 
 
-def _make_aux_result_msg(instance_rank: int, unique_rid: int, result: AgentResult) -> list[bytes]:
-    return [
+def _make_aux_result_msg(
+    instance_rank: int,
+    unique_rid: int,
+    result: AgentResult,
+    *,
+    kv_result_report_token: bytes,
+    first_gen_log_probs: Optional[bytes] = None,
+) -> list[bytes]:
+    """Build an AUX_AGENT_RESULT message.
+
+    The writer echoes the KV report token the receiver handed it, so a forged
+    auxiliary result is dropped like a forged KV result. A SUCCESS may append
+    the packed first-token logprobs (``_pack_first_gen_log_probs``).
+    """
+    message = [
         MessageType.AUX_AGENT_RESULT,
         str(instance_rank).encode("ascii"),
         str(unique_rid).encode("ascii"),
         result.value.encode("ascii"),
+        bytes(kv_result_report_token),
     ]
+    if first_gen_log_probs is not None:
+        message.append(first_gen_log_probs)
+    return message
+
+
+# The sampled token plus at most MAX_TOP_LOGPROBS top tokens, each a
+# (token, logprob, rank) triple of a few msgpack bytes.
+_MAX_FIRST_GEN_LOG_PROBS_ENTRIES = MAX_TOP_LOGPROBS + 1
+_MAX_FIRST_GEN_LOG_PROBS_FRAME_BYTES = 32 * _MAX_FIRST_GEN_LOG_PROBS_ENTRIES
+
+
+def _pack_first_gen_log_probs(request: LlmRequest) -> Optional[bytes]:
+    """Pack the logprobs of ``request``'s first generated token, or None without them.
+
+    A float is the simple format; otherwise a list of (token, logprob, rank)
+    triples in the order the sampler stored them, sampled token first.
+    """
+    log_probs = request.py_result.log_probs
+    if not isinstance(log_probs, list) or len(log_probs) != 1 or not log_probs[0]:
+        return None
+    entry = log_probs[0][0]
+    if isinstance(entry, dict):
+        payload = [[int(token), float(lp.logprob), lp.rank] for token, lp in entry.items()]
+    else:
+        payload = float(entry)
+    return msgpack.packb(payload)
+
+
+def _unpack_first_gen_log_probs(frame: bytes) -> list:
+    """Restore ``DisaggregatedParams.first_gen_log_probs`` from a packed frame.
+
+    Raises:
+        ValueError: The frame is oversized or malformed.
+    """
+    if len(frame) > _MAX_FIRST_GEN_LOG_PROBS_FRAME_BYTES:
+        raise ValueError(f"first-token logprobs frame of {len(frame)} bytes is too large")
+    payload = msgpack.unpackb(frame, raw=False)
+    # A logprob may be -inf, never NaN or +inf.
+    if isinstance(payload, float):
+        if math.isnan(payload) or payload == math.inf:
+            raise ValueError("malformed first-token logprob")
+        return [payload]
+    if not isinstance(payload, list) or not 0 < len(payload) <= _MAX_FIRST_GEN_LOG_PROBS_ENTRIES:
+        raise ValueError("malformed first-token logprobs frame")
+    entry = {}
+    for token, logprob, rank in payload:
+        if (
+            type(token) is not int
+            or token < 0
+            or token in entry
+            or type(logprob) not in (int, float)
+            or math.isnan(logprob)
+            or logprob == math.inf
+            or not (rank is None or type(rank) is int)
+        ):
+            raise ValueError("malformed first-token logprobs entry")
+        entry[token] = Logprob(float(logprob), rank)
+    return [entry]
 
 
 def _expired_oldest_first(entries: dict, now: float, ttl_s: float) -> list:
@@ -1164,7 +1248,12 @@ class Sender(SenderBase):
 
     def _send_aux_failed(self, write_meta: WriteMeta) -> None:
         self._get_result_dealer(write_meta.peer_endpoint).send(
-            _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, AgentResult.FAILED)
+            _make_aux_result_msg(
+                self._instance_rank,
+                write_meta.unique_rid,
+                AgentResult.FAILED,
+                kv_result_report_token=write_meta.kv_result_report_token,
+            )
         )
 
     def _send_kv_no_submission(self, write_meta: WriteMeta) -> None:
@@ -2210,6 +2299,7 @@ class Sender(SenderBase):
                         AgentResult.FAILED
                         if pending.bounce_status is not None
                         else AgentResult.FAILED_QUIESCED,
+                        kv_result_report_token=meta.kv_result_report_token,
                     )
                 else:
                     message = _make_kv_result_msg(
@@ -2641,6 +2731,7 @@ class Sender(SenderBase):
                             self._instance_rank,
                             write_meta.unique_rid,
                             AgentResult.FAILED,
+                            kv_result_report_token=write_meta.kv_result_report_token,
                         )
                     )
                 return
@@ -2696,7 +2787,12 @@ class Sender(SenderBase):
             if agent_result == AgentResult.IN_DOUBT:
                 self._retain_in_doubt_transfer(
                     write_meta,
-                    _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, agent_result),
+                    _make_aux_result_msg(
+                        self._instance_rank,
+                        write_meta.unique_rid,
+                        agent_result,
+                        kv_result_report_token=write_meta.kv_result_report_token,
+                    ),
                 )
                 return
             if pending_bounce_status is not None:
@@ -2711,6 +2807,12 @@ class Sender(SenderBase):
                     self._instance_rank,
                     write_meta.unique_rid,
                     agent_result,
+                    kv_result_report_token=write_meta.kv_result_report_token,
+                    first_gen_log_probs=(
+                        getattr(session, "_first_gen_log_probs", None)
+                        if agent_result == AgentResult.SUCCESS
+                        else None
+                    ),
                 )
             )
             if not owned:
@@ -3021,6 +3123,7 @@ class Sender(SenderBase):
             peer_endpoint=peer_ri.self_endpoint,
             unique_rid=task._unique_rid,
             meta_type=WriteMetaType.AUX,
+            kv_result_report_token=req_info.kv_result_report_token,
         )
 
     def dispatch_task(
@@ -3044,7 +3147,56 @@ class Sender(SenderBase):
         if first_error is not None:
             raise first_error
 
+    def _refuse_prompt_embeds_mismatch(
+        self, task: KVSendTask | AuxSendTask, info: RecvReqInfo
+    ) -> bool:
+        """Refuse a publication to a generation_first sender whose prompt_embeds differ.
+
+        The first refusal of a peer reports a terminal failure to it and fails
+        the session. Absent prompt_embeds on one side only is a mismatch, so a
+        context_first publication, which carries no digest, cannot take KV
+        derived from prompt_embeds.
+
+        Returns:
+            Whether ``info`` was refused, in which case nothing may be written to it.
+        """
+        if task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
+            return False
+        with self._sessions_lock:
+            session = self._get_session(task._unique_rid)
+        if not isinstance(session, TxSession) or (
+            info.prompt_embeds_digest == session._prompt_embeds_digest
+        ):
+            return False
+        include_aux: Optional[bool] = None
+        with session.lock:
+            first = info.instance_rank not in session._prompt_embeds_refused_peer_ranks
+            if first:
+                session._prompt_embeds_refused_peer_ranks.add(info.instance_rank)
+                include_aux = session._claim_unwritten_peer_failure_locked(info)
+        if not first:
+            return True
+        if session._prompt_embeds_digest is None:
+            detail = "only the generation request carries prompt_embeds"
+        elif info.prompt_embeds_digest is None:
+            detail = "only the context request carries prompt_embeds"
+        else:
+            detail = "the two requests carry different prompt_embeds"
+        reason = (
+            f"prompt_embeds mismatch for disagg_request_id={session.disagg_request_id}: {detail} "
+            f"(generation peer {info.instance_name} rank {info.instance_rank})"
+        )
+        logger.error(reason)
+        if include_aux is not None:
+            self._send_failed_result_to_receiver(
+                info, include_aux=include_aux, defer_to_worker=True
+            )
+        session.set_exception(reason)
+        return True
+
     def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
+        if self._refuse_prompt_embeds_mismatch(task, info):
+            return
         owned = False
         if self._owns_task(task):
             admission = self._begin_task_operation(task, info.instance_rank)
@@ -3498,6 +3650,7 @@ class Sender(SenderBase):
                         self._instance_rank,
                         info.unique_rid,
                         AgentResult.FAILED,
+                        kv_result_report_token=info.kv_result_report_token,
                     )
                 )
             self._route_result_messages_to_receiver(
@@ -3524,6 +3677,7 @@ class Sender(SenderBase):
                 self._instance_rank,
                 info.unique_rid,
                 result,
+                kv_result_report_token=info.kv_result_report_token,
             )
             self._route_result_messages_to_receiver(
                 info,
@@ -3576,6 +3730,7 @@ class Sender(SenderBase):
                     self._instance_rank,
                     info.unique_rid,
                     AgentResult.FAILED,
+                    kv_result_report_token=info.kv_result_report_token,
                 )
             self._route_result_messages_to_receiver(
                 info,
@@ -3792,10 +3947,16 @@ class TxSession(TxSessionBase):
         overall_timeout_s: Optional[float] = None,
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
+        prompt_embeds_digest: Optional[bytes],
     ):
         super().__init__(sender, SessionArgsBase(params, prompt_len=prompt_len))
         self._timeout_s = timeout_s
         self._overall_timeout_s = overall_timeout_s
+        # Compared with every generation_first REQUEST_DATA before any write to it.
+        self._prompt_embeds_digest = prompt_embeds_digest
+        self._prompt_embeds_refused_peer_ranks: set[int] = set()
+        # Packed first-token logprobs that every auxiliary SUCCESS carries.
+        self._first_gen_log_probs: Optional[bytes] = None
         self._deadline_monotonic_s: Optional[float] = None
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
         self._enforce_physical_ownership = Sender.ownership_enabled(
@@ -4086,6 +4247,20 @@ class TxSession(TxSessionBase):
         with self.lock:
             return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
 
+    def _claim_unwritten_peer_failure_locked(self, info: RecvReqInfo) -> Optional[bool]:
+        """Claim the terminal failure report for a publication no write was dispatched to.
+
+        The caller holds ``lock``. Returns None when an in-flight write to the
+        peer reports for it instead, otherwise whether the report must also
+        carry an auxiliary failure.
+        """
+        if not info.wants_no_submission_result:
+            return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+        if info.instance_rank in self._kv_settled_peer_ranks:
+            # The peer is fenced, so this publication is never written.
+            return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+        return self._settle_unsubmitted_peer_locked(info.instance_rank)
+
     def _report_unsubmitted_aux_failures(self, req_infos: list[RecvReqInfo]) -> None:
         for info in req_infos:
             self._sender._send_aux_result_to_receiver(info, AgentResult.FAILED)
@@ -4095,6 +4270,7 @@ class TxSession(TxSessionBase):
         assert self._aux_buffer is not None, "No aux_buffer set for this session"
         assert self.aux_slot is not None, "No aux_slot set for this session"
         self._aux_buffer.fill_slot(self.aux_slot, request)
+        self._first_gen_log_probs = _pack_first_gen_log_probs(request)
 
     def is_completed(self) -> bool:
         """Non-blocking check: has the transfer completed successfully?"""
@@ -4515,6 +4691,8 @@ class KVRecvTask(_LogicalTask):
         # Per-writer report tokens this receiver published for the task.
         self._kv_result_report_tokens: dict[int, bytes] = {}
         self._legacy_published = False
+        # Sent in this task's REQUEST_DATA; see RecvReqInfo.prompt_embeds_digest.
+        self._prompt_embeds_digest: Optional[bytes] = None
 
     def fail(self, exc: Exception) -> None:
         """Mark the task ERROR.
@@ -4853,6 +5031,11 @@ class Receiver(ReceiverBase):
             wants_no_submission_result=(
                 not task._enforce_physical_ownership
                 and getattr(getattr(self, "_agent", None), "bounce_enabled", False) is True
+            ),
+            prompt_embeds_digest=(
+                getattr(task, "_prompt_embeds_digest", None)
+                if task._params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                else None
             ),
         )
 
@@ -5406,7 +5589,10 @@ class Receiver(ReceiverBase):
         )
 
     def _process_aux_agent_result(self, _send_id: bytes, message: list[bytes]):
-        _msg_type, peer_rank, unique_rid, status = decode_message(message)
+        if len(message) < 5:
+            logger.error("_process_aux_agent_result: malformed auxiliary result, dropping")
+            return
+        _msg_type, peer_rank, unique_rid = decode_message(message[:3])
         peer_rank = int(peer_rank)
         unique_rid = int(unique_rid)
         session = self._get_session(unique_rid)
@@ -5415,7 +5601,59 @@ class Receiver(ReceiverBase):
                 f"_process_aux_agent_result: session {unique_rid} not found (already closed?), dropping status"
             )
             return
-        session.process_aux_agent_result(peer_rank, AgentResult(status))
+        # Trust the result only if it echoes a report token this receiver gave
+        # that writer for this request; anything else is dropped unseen.
+        with session.lock:
+            expected_tokens = [
+                task._kv_result_report_tokens.get(peer_rank) for task in session._kv_tasks
+            ]
+        if not any(
+            token is not None and secrets.compare_digest(token, message[4])
+            for token in expected_tokens
+        ):
+            logger.warning(
+                f"_process_aux_agent_result: result for request {unique_rid} from writer "
+                f"{peer_rank} does not match its report token, dropping"
+            )
+            return
+        try:
+            result = AgentResult(message[3].decode("ascii"))
+        except (UnicodeDecodeError, ValueError):
+            result = None
+        if result in (None, AgentResult.NOT_SUBMITTED) or len(message) > 6:
+            logger.error(
+                f"_process_aux_agent_result: malformed auxiliary result for request "
+                f"{unique_rid} from writer {peer_rank}; failing the auxiliary transfer"
+            )
+            # A malformed result does not prove the write stopped, so an owned
+            # destination stays retained until the writer settles it.
+            session.process_aux_agent_result(
+                peer_rank,
+                AgentResult.IN_DOUBT
+                if session._aux_physical_owner is not None
+                else AgentResult.FAILED,
+            )
+            return
+        first_gen_log_probs = None
+        if len(message) == 6 and result != AgentResult.SUCCESS:
+            # Only a SUCCESS carries logprobs; the status itself is still the
+            # writer's evidence, so it is kept.
+            logger.error(
+                f"_process_aux_agent_result: request {unique_rid} from writer {peer_rank}: "
+                f"first-token logprobs on a {result.name} result, ignoring them"
+            )
+        elif len(message) == 6:
+            # The writer is authenticated, so a bad logprobs frame fails its
+            # result rather than leaving the request to time out.
+            try:
+                first_gen_log_probs = _unpack_first_gen_log_probs(message[5])
+            except (ValueError, TypeError, msgpack.UnpackException) as error:
+                logger.error(
+                    f"_process_aux_agent_result: request {unique_rid} from writer "
+                    f"{peer_rank}: {error}; failing the auxiliary transfer"
+                )
+                result = AgentResult.FAILED
+        session.process_aux_agent_result(peer_rank, result, first_gen_log_probs=first_gen_log_probs)
 
     def _request_sender_data(
         self, endpoint: str, receiver_info_bytes: bytes, kv_result_report_token: bytes
@@ -5456,10 +5694,14 @@ class RxSession(RxSessionBase):
         prompt_len: Optional[int] = None,
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
+        prompt_embeds_digest: Optional[bytes],
     ):
         super().__init__(receiver, SessionArgsBase(params, prompt_len=prompt_len))
         self._timeout_s = timeout_s
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+        self._prompt_embeds_digest = prompt_embeds_digest
+        # The first accepted auxiliary SUCCESS's first-token logprobs.
+        self._first_gen_log_probs: Optional[list] = None
         self._enforce_physical_ownership = Receiver.ownership_enabled(
             receiver, params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
@@ -5776,6 +6018,7 @@ class RxSession(RxSessionBase):
         )
         task.bind_logical_outcomes(self._logical_outcomes)
         task._enforce_physical_ownership = self._enforce_physical_ownership
+        task._prompt_embeds_digest = self._prompt_embeds_digest
         self._kv_tasks.append(task)
         self._receiver.dispatch_task(task)
 
@@ -5797,6 +6040,7 @@ class RxSession(RxSessionBase):
             )
             task.bind_logical_outcomes(self._logical_outcomes)
             task._enforce_physical_ownership = self._enforce_physical_ownership
+            task._prompt_embeds_digest = self._prompt_embeds_digest
             task.begin_publication()
             self._kv_tasks.append(task)
             if self._retirement is not None and chunk.is_last:
@@ -6014,7 +6258,9 @@ class RxSession(RxSessionBase):
                 if self._terminal_status is None:  # Don't overwrite CANCELLED with ERROR
                     self._terminal_status = SessionStatus.ERROR
 
-    def process_aux_agent_result(self, peer_rank: int, status: AgentResult):
+    def process_aux_agent_result(
+        self, peer_rank: int, status: AgentResult, first_gen_log_probs: Optional[list] = None
+    ):
         # Aux is session-level (not per-slice); expected_transfers is identical
         # across all kv_tasks, so any task provides the right count.
         with self._ownership_evidence_guard(), self.lock:
@@ -6074,6 +6320,8 @@ class RxSession(RxSessionBase):
                     return
                 self._aux_writer_reports.add(peer_rank)
             if status == AgentResult.SUCCESS:
+                if self._first_gen_log_probs is None:
+                    self._first_gen_log_probs = first_gen_log_probs
                 self._aux_count += 1
 
                 if (self._aux_physical_owner is not None and all_succeeded) or (
@@ -6116,6 +6364,10 @@ class RxSession(RxSessionBase):
         )
         request.py_first_gen_tokens = first_gen_tokens  # type: ignore[attr-defined]
         request.py_draft_tokens = draft_tokens  # type: ignore[attr-defined]
+        if request.py_disaggregated_params is not None and self._first_gen_log_probs is not None:
+            request.py_disaggregated_params.first_gen_log_probs = self._first_gen_log_probs
+            # The request-format conversion keys each score by its token.
+            request.py_disaggregated_params.first_gen_tokens = list(first_gen_tokens)
         if request.py_disaggregated_params is not None:
             request.py_disaggregated_params.ctx_usage = {
                 "prompt_tokens": prompt_tokens,
@@ -6812,6 +7064,11 @@ class TransferWorker:
             prompt_len=request.prompt_len,
             overall_timeout_s=self._config.tx_overall_timeout_s,
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
+            prompt_embeds_digest=(
+                prompt_embeds_transfer_identity(request.py_prompt_embeds)
+                if params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                else None
+            ),
         )
 
     def create_receive_retirement(self, request_id: int) -> RetirementDeadline:
@@ -6859,6 +7116,11 @@ class TransferWorker:
             timeout_s=self._config.rx_timeout_s,
             prompt_len=request.prompt_len,
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
+            prompt_embeds_digest=(
+                prompt_embeds_transfer_identity(request.py_prompt_embeds)
+                if params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                else None
+            ),
         )
 
     def has_all_peer_req_infos_for_send(self, unique_rid: int) -> bool:
