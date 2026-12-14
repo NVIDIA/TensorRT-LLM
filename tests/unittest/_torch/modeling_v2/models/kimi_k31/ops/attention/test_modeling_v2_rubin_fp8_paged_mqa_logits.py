@@ -28,7 +28,7 @@ from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 __extra_import_path__ = ["../../../..", ".", "../.."]
 import _k31_dsa_inputs as inputs  # noqa: E402
 from _k31_utils import sample_cells  # noqa: E402
-from _validating import certifying  # noqa: E402,F401
+from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or get_sm_version() != 107,
@@ -192,6 +192,16 @@ def test_die_aware_split_edges(next_n, split_kv, certifying):  # noqa: F811
         die_aware = op(**dict(args, out=_out(*plain.shape), die_schedule=schedule))
         torch.cuda.synchronize()
         assert torch.equal(die_aware[causal], plain[causal]), home
+
+
+def test_die_aware_refuses_rows_shorter_than_whole_splits():
+    """A 4352-key context with 512-key splits stores up to column 4608, past an exact-width row."""
+    spec = dict(op.CELLS[0].spec, next_n=1, max_context_len=4352, data="int")
+    args = _build(spec, seed=0, lens=[4352, 300])
+    schedule = _schedule(args, torch.zeros(2, dtype=torch.int32, device="cuda"), 2 * SPLIT_KV)
+    exact = _out(2, 4352, row_stride=4352)
+    with validating(op), pytest.raises(AssertionError, match="whole 512-key splits"):
+        op(**dict(args, out=exact, die_schedule=schedule))
 
 
 def test_die_aware_pdl_alternating_slots():

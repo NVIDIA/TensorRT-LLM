@@ -715,6 +715,34 @@ TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPrefixReuseKeepsPagesWhereTheyA
     second->close();
 }
 
+TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitRestoreLandsOnTheSplitsDomain)
+{
+    auto config = makeLocalizedConfig(true, 64);
+    config.cacheTiers.emplace_back(HostCacheTierConfig{64 << 20});
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    manager->storage().shrinkPoolGroup(kHotLevel, PoolGroupIndex{0}, SlotCount{2}, {}, LocalityDomainId{1});
+    auto const all = tokens(4 * 32 + 1);
+    TokenSpan const prefix{all.data(), 4 * 32};
+    // Home 0 puts blocks 2 and 3 on domain 1 and fills it.
+    auto first = createOn(*manager, 0, prefix);
+    commitAndClose(*first, all, 6 * 32);
+    auto const hotBefore = manager->probeReuseDomains({}, prefix);
+
+    // A home-1 request's first split wants domain 1 and evicts the cached blocks 2 and 3 to the host tier.
+    auto filler = createOn(*manager, 1);
+    ASSERT_TRUE(filler->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(filler->resize(2 * 32));
+    filler->close();
+    ASSERT_LT(manager->probeReuseDomains({}, prefix)[0], hotBefore[0]);
+
+    // Only the second split is cold, so the restore is one domain group: it must use that split's domain.
+    auto second = createOn(*manager, 0, prefix);
+    ASSERT_TRUE(second->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(second->resize(4 * 32));
+    EXPECT_EQ(blockDomains(*manager, *second), splitDomains(0, 4));
+    second->close();
+}
+
 TEST_F(KvCacheManagerV2MockLocalityTest, PerSplitPlacementCoversNewBeams)
 {
     auto config = makeLocalizedConfig(true, 64);

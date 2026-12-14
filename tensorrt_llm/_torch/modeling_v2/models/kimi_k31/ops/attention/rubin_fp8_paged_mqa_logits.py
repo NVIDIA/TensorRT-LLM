@@ -145,10 +145,10 @@ class RubinFp8PagedMqaLogits(OpWrapper):
     dsa_idx_logits_pdl constant.
 
     ``die_schedule`` compiles the die-aware build once per key and SM -> die table; without it the
-    key, the kernel and its launch are the plain ones. The dep16 and tep8 targets take it on an
-    eager decode step that passes ``use_die_logits`` (two locality domains, next_n <= 4, at least
-    ``DIE_LOGITS_MIN_KEYS`` keys per launch), each MLA layer on the other ticket slot than the one
-    before it.
+    key, the kernel and its launch are the plain ones. The dep16 and tep8 targets take it on a
+    decode step that passes ``use_die_logits`` (two locality domains, next_n <= 4, at least
+    ``DIE_LOGITS_MIN_KEYS`` keys per launch): eagerly, or by replaying the die-aware CUDA-graph
+    variant. Each MLA layer takes the other ticket slot than the one before it.
     """
 
     def __call__(
@@ -357,6 +357,18 @@ class RubinFp8PagedMqaLogits(OpWrapper):
         assert out.shape[0] >= q.shape[0] * q.shape[1] and out.shape[1] == max_context_len, (
             f"out must be [>= B * n, max_context_len], got {tuple(out.shape)}"
         )
+        if die_schedule is not None:
+            # The die-aware epilogue stores whole splits: each row needs room for its context
+            # rounded up to a split, the last row included.
+            split_end = -(-max_ctx // die_schedule.split_kv) * die_schedule.split_kv
+            last_row_end = out.storage_offset() + (out.shape[0] - 1) * out.stride(0) + split_end
+            assert (
+                out.stride(0) >= split_end
+                and last_row_end * out.element_size() <= out.untyped_storage().nbytes()
+            ), (
+                f"die_schedule stores whole {die_schedule.split_kv}-key splits: out rows need "
+                f"{split_end} columns of storage, got row stride {out.stride(0)}"
+            )
 
 
 rubin_fp8_paged_mqa_logits = RubinFp8PagedMqaLogits()

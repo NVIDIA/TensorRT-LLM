@@ -14,10 +14,12 @@
 # limitations under the License.
 """Locality domain plumbing that needs no GPU: request propagation and fork-join gating."""
 
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
@@ -76,6 +78,59 @@ def test_locality_domains_reject_sparse_attention_at_manager_creation():
     creator._get_model_kv_cache_manager_cls = lambda config: type("DsaCacheManager", (), {})
     with pytest.raises(ValueError, match="sparse attention"):
         creator._create_kv_cache_manager()
+
+
+@pytest.mark.parametrize("enable_locality_domains", [True, False])
+def test_split_tokens_reach_a_sparse_v2_manager_only_with_locality_domains(
+    monkeypatch, enable_locality_domains
+):
+    from tensorrt_llm._torch.pyexecutor import _util
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    received = {}
+
+    class SplitPlacingManager(KVCacheManagerV2):
+        LOCALITY_DOMAIN_SPLIT_TOKENS = 256
+
+        def __init__(self, *args, **kwargs):
+            received.update(kwargs)
+
+    monkeypatch.setattr(_util, "preserve_contents", contextlib.nullcontext)
+    monkeypatch.setattr(_util, "resolve_recurrent_state_spec", lambda *args, **kwargs: None)
+    monkeypatch.setattr(_util, "_get_kv_cache_layer_specs", lambda *args: None)
+    monkeypatch.setattr(
+        _util, "_derive_v2_layer_type_attention_windows", lambda *args, **kwargs: None
+    )
+    config = SimpleNamespace(
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_hidden_layers=2,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        vocab_size=1000,
+    )
+    _util._create_kv_cache_manager(
+        model_engine=None,
+        kv_cache_manager_cls=SplitPlacingManager,
+        mapping=SimpleNamespace(enable_attention_dp=False),
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        tokens_per_block=64,
+        max_seq_len=4096,
+        max_batch_size=8,
+        spec_config=None,
+        sparse_attention_config=SimpleNamespace(algorithm="dsa"),
+        max_num_tokens=1024,
+        max_beam_width=1,
+        kv_connector_manager=None,
+        enable_locality_domains=enable_locality_domains,
+        model_config=SimpleNamespace(pretrained_config=config, quant_config=None),
+        dtype=torch.bfloat16,
+    )
+    assert received["enable_locality_domains"] is enable_locality_domains
+    if enable_locality_domains:
+        assert received["locality_domain_split_tokens"] == 256
+    else:
+        assert "locality_domain_split_tokens" not in received
 
 
 def test_placement_round_robins_over_arrival_order():

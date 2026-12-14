@@ -12,15 +12,23 @@ launch needs besides the block table: each die's whole splits per request and De
 of them over the die's SMs.
 
 The lengths and homes are the step's, so one schedule serves every indexer layer of a step.
+``die_logits_schedule_of_step`` decides whether a step takes the die-aware launch and builds its
+schedule. A CUDA graph's decode cannot decide on the step's keys, so the decode graphs are keyed
+by the ``die_logits`` graph variant (``die_logits_graph_variant``, declared by the family DSA
+backend): each graph shape that can pass the gate is captured plain (0) and die-aware (1).
 """
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
+from tensorrt_llm._torch.attention.backends.interface import GraphVariant
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata as _deep_gemm_paged_metadata
 
 from ...kernels.moe.rubin_die_locality import pack_sm_die_words, sm_die_table
@@ -34,6 +42,8 @@ SPLIT_KV = 256
 DIE_LOGITS_MIN_KEYS = 1 << 20
 #: The widest verify window (query rows per request) the die-aware launch gains at.
 DIE_LOGITS_MAX_NEXT_N = 4
+#: The decode graph variant whose value 1 is a graph captured with the die-aware launch.
+DIE_LOGITS_VARIANT = "die_logits"
 
 
 @dataclass
@@ -101,6 +111,100 @@ def use_die_logits(num_domains: int, next_n: int, keys: int | None) -> bool:
         and next_n <= DIE_LOGITS_MAX_NEXT_N
         and keys is not None
         and keys >= DIE_LOGITS_MIN_KEYS
+    )
+
+
+def die_logits_calibrated(device_index: int) -> bool:
+    """Whether the device's SM -> die table is measured; without it the plain kernel runs."""
+    return sm_die_table(device_index) is not None
+
+
+def die_logits_graph_variant(num_domains: int, max_seq_len: int) -> GraphVariant | None:
+    """The ``die_logits`` decode graph variant, or None without two locality domains.
+
+    A shape (batch size, draft length) whose largest step passes ``use_die_logits`` is captured for
+    0 and 1, any other shape for 0 alone. A step's value is ``use_die_logits`` on the KV lengths its
+    rows read. Either graph gives the same logits for any step, so a step whose value was not
+    captured, or ranks agreeing on the larger value, replay the other one.
+
+    The variant and its values depend only on facts every rank shares, so the ranks capture the
+    same passes and exchange the same number of variant values. A rank without an SM -> die table
+    still captures value 1, which then runs the plain kernel (``die_logits_schedule_of_step``).
+    """
+    if num_domains != 2:
+        return None
+
+    def values(batch_size: int, draft_len: int) -> tuple[int, ...]:
+        return (0, 1) if use_die_logits(2, draft_len + 1, batch_size * max_seq_len) else (0,)
+
+    def of_step(batch_size: int, draft_len: int, kv_lens: list[int]) -> int:
+        return int(use_die_logits(2, draft_len + 1, sum(kv_lens)))
+
+    def replayable(value: int, captured) -> int:
+        return value if value in captured or not captured else captured[0]
+
+    return GraphVariant(
+        name=DIE_LOGITS_VARIANT, values=values, of_step=of_step, replayable=replayable
+    )
+
+
+def prepare_die_home(md: Any) -> None:
+    """Write each generation request's home locality domain into ``md.die_home`` (int32 [max
+    requests], allocated by the first call), in block-table row order.
+
+    The homes are the KV cache manager's (``get_locality_domains``), the domains it placed the
+    requests' index-K splits by. A CUDA graph's padding rows are dummy requests with KV caches of
+    their own, so they read their own homes too.
+    """
+    if md.die_home is None:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "the die-aware homes must exist before the first CUDA graph capture"
+        )
+        md.die_home = torch.zeros(
+            md.max_num_requests, dtype=torch.int32, device=md.kv_lens_cuda.device
+        )
+    if not md.request_ids:
+        return
+    homes = md.kv_cache_manager.get_locality_domains(md.request_ids[md.num_contexts : md.num_seqs])
+    if homes:
+        md.die_home[: len(homes)].copy_(
+            maybe_pin_memory(torch.tensor(homes, dtype=torch.int32)), non_blocking=True
+        )
+
+
+def die_logits_schedule_of_step(
+    md: Any, pools: Any, nc: int, ng: int, next_n: int
+) -> RubinDieLogitsSchedule | None:
+    """The step's die-aware decode-logits schedule, built, or None for the plain kernel.
+
+    A CUDA graph's warmup or capture takes the die-aware launch when the graph serves value 1 of
+    the ``die_logits`` variant, and ``md.prepare`` refreshes the homes before every replay. An
+    eager step takes it when it passes ``use_die_logits`` on its keys, and writes its homes here.
+    Either takes the plain kernel when the device's SM -> die table is not measured. ``pools`` is
+    the target's DSA pools: its locality domains, request limit and the schedule, allocated by the
+    first step that takes the launch.
+    """
+    if not ng or md.skip_indexer_for_gen_reqs:
+        return None
+    if md.is_cuda_graph:
+        die = md.decode_graph_variant(DIE_LOGITS_VARIANT) == 1
+    else:
+        keys = int(md.get_indexer_kv_lens(md.kv_lens[nc : nc + ng]).sum())
+        die = use_die_logits(pools.num_domains, next_n, keys)
+    if not die or not die_logits_calibrated(torch.cuda.current_device()):
+        return None
+    if not md.is_cuda_graph:
+        prepare_die_home(md)
+    schedule = pools.die_logits
+    if schedule is None:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "the die-aware logits schedule must exist before the first CUDA graph capture"
+        )
+        requests = pools.gen_requests or md.max_num_requests
+        schedule = allocate_die_logits_schedule(requests, torch.cuda.current_device())
+        pools.die_logits = schedule
+    return build_rubin_die_logits_schedule(
+        md.gen_indexer_kv_lens_cuda_runtime, dataclasses.replace(schedule, home=md.die_home)
     )
 
 

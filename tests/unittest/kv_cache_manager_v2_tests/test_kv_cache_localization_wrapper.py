@@ -191,27 +191,32 @@ class TestWrapperWithPerSplitPlacement(unittest.TestCase):
     def setUp(self) -> None:
         init_cuda_once()
         gc.collect()
-        gc.disable()
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
         self.impl = _make_impl(split_tokens=64)
+        self.addCleanup(self.impl.shutdown)
         self.wrapper = _bare_wrapper(self.impl)
         self.tokens = list(range(129))
         # Commit a prefix placed from home domain 1.
-        with TemporaryCudaStream([]) as s:
-            self.stream = cast(CudaStream, s.handle)
-            native = self.impl.create_kv_cache(ReuseScope(), self.tokens[:-1], locality_domain_id=1)
-            self.assertTrue(native.resume(self.stream))
-            self.assertTrue(native.resize(192))
-            self.assertEqual(
-                [native.block_locality_domain_id(ordinal) for ordinal in range(6)],
-                [1, 1, 0, 0, 1, 1],
-            )
-            native.commit(self.tokens[native.num_committed_tokens :])
-            native.stop_committing()
-        native.close()
-
-    def tearDown(self) -> None:
-        gc.enable()
-        self.impl.shutdown()
+        native = None
+        try:
+            with TemporaryCudaStream([]) as s:
+                self.stream = cast(CudaStream, s.handle)
+                native = self.impl.create_kv_cache(
+                    ReuseScope(), self.tokens[:-1], locality_domain_id=1
+                )
+                self.assertTrue(native.resume(self.stream))
+                self.assertTrue(native.resize(192))
+                self.assertEqual(
+                    [native.block_locality_domain_id(ordinal) for ordinal in range(6)],
+                    [1, 1, 0, 0, 1, 1],
+                )
+                native.commit(self.tokens[native.num_committed_tokens :])
+                native.stop_committing()
+        finally:
+            if native is not None:
+                native.close()
 
     def test_split_tokens_are_reported(self) -> None:
         self.assertEqual(self.impl.locality_domain_split_blocks, 2)

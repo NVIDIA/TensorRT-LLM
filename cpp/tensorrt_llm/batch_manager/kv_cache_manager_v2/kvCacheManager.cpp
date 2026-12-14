@@ -1029,7 +1029,7 @@ std::vector<int> KvCacheManager::probeReuseDomains(
     auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
     for (Block const* block : match.blocks)
     {
-        int const split = splitBlocks > 0 ? block->ordinal().value() / splitBlocks : 0;
+        int const blockSplit = splitBlocks > 0 ? block->ordinal().value() / splitBlocks : 0;
         for (LifeCycleId lifeCycle{0}; lifeCycle < block->storage.size(); ++lifeCycle)
         {
             CommittedPage const* page = block->getPage(lifeCycle);
@@ -1037,6 +1037,8 @@ std::vector<int> KvCacheManager::probeReuseDomains(
             {
                 continue;
             }
+            // SSM snapshots stay on the cache's own domain at every block ordinal.
+            int const split = mStorage->lifeCycles().isSsm(lifeCycle) ? 0 : blockSplit;
             if (auto const domain = page->localityDomainId(); domain.has_value())
             {
                 ++counts.at(static_cast<size_t>(((domain->value() - split) % numDomains + numDomains) % numDomains));
