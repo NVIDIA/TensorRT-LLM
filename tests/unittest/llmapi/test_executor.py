@@ -517,35 +517,46 @@ def test_decode_keeps_its_identity_without_context_hashes():
                                                                           8]
 
     # Decode drops the prepared pixels, so it reclaims their export once.
-    media = MultimodalParams(
-        multimodal_data={
-            "image": {
-                "pixel_values": torch.ones(2)
-            },
-            "mrope_config": {
-                "mrope_position_ids": torch.zeros(3, 1, 3),
-                "mrope_position_deltas": torch.zeros(1, 1)
-            }
-        })
-    media.to_handle("multimodal_data")
-    exported = media.multimodal_data
+    def export():
+        media = MultimodalParams(
+            multimodal_data={
+                "image": {
+                    "pixel_values": torch.ones(2)
+                },
+                "mrope_config": {
+                    "mrope_position_ids": torch.zeros(3, 1, 3),
+                    "mrope_position_deltas": torch.zeros(1, 1)
+                }
+            })
+        media.to_handle("multimodal_data")
+        return media, media.multimodal_data
+
     stale = replace(params,
                     multimodal_input_layout=replace(layout,
                                                     prompt_token_ids=[1, 7, 3]))
     with patch.object(RequestOutput, "_from_generation_result"), \
             patch.object(SharedTensorContainer, "release_dict",
                          wraps=SharedTensorContainer.release_dict) as release:
-        # A rejected handoff or request leaves the caller's exports whole.
-        with pytest.raises(ValueError, match="processed prompt"):
-            llm.generate_async(PreprocessedInputs(ids, media),
-                               sampling,
-                               disaggregated_params=stale)
+        # A handoff or request rejected before the submit releases the
+        # caller's exports, each once.
+        def rejected(handoff, error):
+            media, exported = export()
+            with pytest.raises(ValueError, match=error):
+                llm.generate_async(PreprocessedInputs(ids, media),
+                                   sampling,
+                                   disaggregated_params=handoff)
+            assert [call.args[0] for call in release.call_args_list] == [
+                exported["image"]["pixel_values"],
+                *exported["mrope_config"].values()
+            ]
+            release.reset_mock()
+
+        rejected(stale, "processed prompt")
         llm._check_arguments.side_effect = ValueError("routed experts")
-        with pytest.raises(ValueError, match="routed experts"):
-            llm.generate_async(PreprocessedInputs(ids, media),
-                               sampling,
-                               disaggregated_params=params)
+        rejected(params, "routed experts")
         llm._check_arguments.side_effect = None
+        # A request that the executor rejects keeps them.
+        media, exported = export()
         llm._executor.generate_async.side_effect = ValueError("priority")
         with pytest.raises(ValueError, match="priority"):
             llm.generate_async(PreprocessedInputs(ids, media),
