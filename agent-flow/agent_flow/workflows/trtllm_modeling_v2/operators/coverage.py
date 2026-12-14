@@ -82,11 +82,11 @@ KERNEL_LIBRARIES: tuple[str, ...] = ("flashinfer",)
 TIER_DESCRIPTION: dict[int, str] = {
     TIER_TRTLLM_OP: "an op the engine already exports as torch.ops.trtllm.*",
     TIER_INTREE_CALLABLE: (
-        "a callable already in this repository: the engine's modules, its attention "
-        "backends (sparse ones included), custom ops and kernels (`tree_map.md` in the "
-        "workspace says where each is in this checkout), or another modeling_v2 "
-        "target's `ops/` (reused by copying it into this target's own `ops/`); the kernel plane is "
-        "reused, not rewritten"
+        "an existing custom op or kernel in this repository, or logic from Modeling V1 "
+        "modules/attention backends (sparse ones included) or another modeling_v2 target's "
+        "`ops/` copied into this target's or family's own `ops/` (never import Modeling V1 "
+        "model/module/attention/MoE classes or sibling targets); the kernel plane is reused, "
+        "not rewritten"
     ),
     TIER_KERNEL_LIBRARY: (
         "a kernel from a library the engine already pins (FlashInfer), called through "
@@ -234,9 +234,7 @@ class QueueItem:
     note: str = ""
     #: Which rung of the sourcing ladder supplies this entry.
     tier: int = TIER_TRTLLM_OP
-    #: The first assembly unit that needs this entry. It decides what a
-    #: failed dispatch blocks, not when the dispatch runs
-    #: (`run/orchestrator._add_kernel_tasks`).
+    #: The first assembly unit that needs this entry.
     unit: str = UNIT_CORE
     #: The call site a shared entry's local variant is named for; ``r<n>``
     #: when the row names none (:attr:`variant`).
@@ -252,14 +250,6 @@ class QueueItem:
         if not _is_shared(self.target):
             return None
         return variant_target(self.target, self.site or f"r{self.n}")
-
-    @property
-    def writes_implementation(self) -> bool:
-        """True when this dispatch must *write* the kernel, not wrap one.
-
-        Tiers 1-3 wrap something that exists; 4-5 do not.
-        """
-        return self.tier > HIGHEST_REUSING_TIER
 
 
 def _require_mapping(value: Any, what: str) -> dict[str, Any]:
@@ -533,8 +523,8 @@ def parse_vocabulary(
             if missing:
                 errors.append(
                     f"`ceiling.exhausted` says nothing about tier(s) {missing}. "
-                    f"Tier {TIER_KERNEL_LIBRARY} is FlashInfer's public API, which the "
-                    f"op inventory cannot see; tiers {TIER_NATIVE_TORCH}-{TIER_TRITON} are "
+                    f"Tier {TIER_KERNEL_LIBRARY} is FlashInfer's public API outside "
+                    f"`torch.ops.trtllm`; tiers {TIER_NATIVE_TORCH}-{TIER_TRITON} are "
                     f"this run writing the implementation itself. Declaring a ceiling "
                     f"without ruling them out claims more than was established."
                 )
@@ -574,10 +564,14 @@ def load_vocabulary(
     """Read and validate ``vocabulary.yaml`` from disk. See :func:`parse_vocabulary`."""
     source = Path(path)
     if not source.is_file():
-        raise VocabularyError(f"{source} does not exist; the plan phase must produce it.")
+        raise VocabularyError(
+            f"{source} does not exist; supply a direct `<mode>:<entry>` ref or run a survey task first."
+        )
     text = source.read_text(encoding="utf-8")
     if not text.strip():
-        raise VocabularyError(f"{source} is empty; the plan phase must produce it.")
+        raise VocabularyError(
+            f"{source} is empty; supply a direct `<mode>:<entry>` ref or run a survey task first."
+        )
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
@@ -641,7 +635,15 @@ def queue_item_from_ref(ref: str, task_id: str, goal: str = "") -> QueueItem | N
     target, _, site = rest.strip().partition("@")
     target, site = target.strip(), site.strip()
     n = REF_DISPATCH_BASE + zlib.crc32(task_id.encode("utf-8")) % REF_DISPATCH_SPAN
-    if mode not in _VALID_MODES or not target:
+    if mode not in _VALID_MODES or not target or target.startswith("/") or target.endswith("/"):
+        return None
+    if "@" in rest and not site:
+        return None
+    parts = target.split("/")
+    valid_local = len(parts) == 3 and parts[0] == MODEL_OPS_DIRNAME
+    if not (_is_shared(target) or valid_local):
+        return None
+    if any(p in ("", ".", "..") or not re.match(r"^[A-Za-z0-9_]+$", p) for p in parts):
         return None
     if site and not (_SITE.match(site) and _is_shared(target)):
         return None

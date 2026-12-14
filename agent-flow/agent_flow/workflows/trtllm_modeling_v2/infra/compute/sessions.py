@@ -31,7 +31,13 @@ import yaml
 
 from ...spec.schema_keys import reject_unknown_keys
 from . import SCHEDULER_PATH, steps
-from .scheduler import latest_watcher, parse_duration, utc_iso
+from .scheduler import (
+    DECLARED_MPI_VARS_ENV,
+    MPI_SETTING_PREFIXES,
+    latest_watcher,
+    parse_duration,
+    utc_iso,
+)
 
 #: What a session is for: ``gates`` takes gate jobs, ``work`` only what a worker submits to it,
 #: and ``any`` (the default) both. Gate jobs go to ``environment.spool`` and every session of a
@@ -291,6 +297,8 @@ def _entry_env(task_data: Mapping[str, Any], session: SessionSpec) -> dict[str, 
     env.setdefault("PYTHONNOUSERSITE", "1")
     env["MV2FLOW_SESSION"] = session.name
     env["MV2FLOW_SESSION_SPOOLS"] = ":".join(s.spool for s in sessions_from_task(task_data))
+    declared = sorted(k for k in env if k.startswith(MPI_SETTING_PREFIXES))
+    env[DECLARED_MPI_VARS_ENV] = ",".join(declared)
     if task_data.get("trtllm_repo_path"):
         env["MV2FLOW_REPO"] = str(task_data["trtllm_repo_path"])
     return env

@@ -29,13 +29,14 @@ from typing import Any, Callable, Mapping, Sequence
 import yaml
 
 from ...checks import accuracy as accuracy_checks
-from ...checks import check_config
+from ...checks import check_config, serve
 from ...checks import disagg as disagg_checks
 from ...checks import e2e as e2e_checks
-from ...checks.check_config import resolve_llm_api_options, speculation_flags
+from ...checks.check_config import load_llm_api_options, resolve_llm_api_options, speculation_flags
 from ...infra.compute import environment as environment_mod
 from ...infra.compute.commands import CommandResult, CommandSpec, LocalCommandExecutor
 from ...infra.compute.environment import RunEnvironment, resolve_environment, scheduler_owns_devices
+from ...infra.compute.scheduler import HANDOVER_MARGIN_S
 from ...infra.compute.sessions import GATE_ROLES, sessions_from_task
 from ...infra.git import git_output
 from ...operators.coverage import MODELING_V2_PACKAGE
@@ -295,7 +296,7 @@ def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
     layers it needs, spelled as the checkpoint ships them; a multimodal unit
     has a tower.
     """
-    from ...spec.derive import draft_layers, read_config
+    from ...spec.derive import checkpoint_drafter, read_config
 
     config = read_config(task_data["checkpoint_path"]) or {}
     heads = config.get("num_attention_heads")
@@ -325,13 +326,22 @@ def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
     if arch and "fp4" in algo and int(arch.group(1)) < 100:
         problems.append(f"the checkpoint's {algo} weights need sm_100 or later")
     features = [str(f) for f in task_data.get("features") or ()]
-    dspark = any(str(key).startswith("dspark") for key in config)
-    if "mtp" in features and dspark:
-        problems.append(
-            "the checkpoint's draft stages are a DSpark drafter (dspark_* keys): build dspark, not mtp"
-        )
-    if {"mtp", "dspark"} & set(features) and not draft_layers(config):
-        problems.append("a speculative unit asks for draft layers, and config.json states none")
+    drafter = checkpoint_drafter(config)[0]
+    for unit in {"mtp", "dspark"}.intersection(features):
+        path = resolve_llm_api_options(task_data.get("accuracy") or {}, unit)
+        runtime = check_config.resolve_runtime(task_data, unit)
+        extra, _, _ = check_config.parse_runtime_flags(runtime.get("extra_flags") or ())
+        options = check_config.merge_options(load_llm_api_options(path), extra)
+        draft = options.get("speculative_config") or {}
+        external = draft.get("speculative_model") or draft.get("speculative_model_dir")
+        if external and Path(external).resolve() != Path(task_data["checkpoint_path"]).resolve():
+            continue
+        if unit == "mtp" and drafter in ("dspark", "dflash"):
+            problems.append(
+                f"the checkpoint's draft stages are a {drafter} drafter: build {drafter}, not mtp"
+            )
+        elif drafter is None:
+            problems.append("a speculative unit asks for draft layers, and config.json states none")
     if "multimodal" in features and not {"vision_config", "audio_config"} & set(config):
         problems.append("multimodal is built, and the checkpoint has no vision or audio tower")
     if problems:
@@ -737,40 +747,75 @@ def check_disagg_placement(task_data: Mapping[str, Any], world_size: int = 0) ->
 def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
     """Every gate's time limit fits in one allocation of the sessions that run the gates.
 
-    The spool admits a job only where it can finish before its allocation ends, so a
-    gate whose limit is longer than a whole allocation is never admitted: it would wait
-    for ever.
+    The spool admits a job only where its limit and a margin (``HANDOVER_MARGIN_S``) end
+    before its allocation does, so a gate whose limit takes a whole allocation is never
+    admitted: it would wait for ever.
     """
-    sessions = [s for s in sessions_from_task(task_data) if s.role in GATE_ROLES and s.time_limit_s]
-    if not sessions:
+    environment = task_data.get("environment") or {}
+    sessions = [
+        s
+        for s in sessions_from_task(task_data)
+        if s.role in GATE_ROLES or s.spool == environment.get("spool")
+    ]
+    if not any(s.time_limit_s for s in sessions):
         return []
-    budget = int(max(s.time_limit_s for s in sessions))
-    limits: dict[str, int] = {}
-    try:
-        tests = contract_mod.run_tests(task_data, 1)
-    except Exception:
-        tests = []
-    for test in tests:
-        limits[f"verification.{test.feature}.{test.name}.timeout"] = int(test.timeout)
-    for (feature, name), entry in verification_mod.entries(task_data).items():
-        if entry.get("timeout") is not None:
-            limits[f"verification.{feature}.{name}.timeout"] = int(entry["timeout"])
-    if not limits:
-        limits["e2e.timeout"] = contract_mod.E2E_TIMEOUT_S
-    over = {key: limit for key, limit in limits.items() if limit > budget}
+    world = widest_world_size(task_data, DEFAULT_UNIFIED_WORLD_SIZE)
+    per_node = gpus_per_node(task_data)
+    limits = []
+    over = []
+    for test in contract_mod.run_tests(task_data, world):
+        unit = test.feature
+        key = f"verification.{unit}.{test.name}.timeout"
+        width = max(
+            (
+                parse_parallel_segment(m)[1] or 1
+                for m in contract_mod.test_members(task_data, test, world)
+            ),
+            default=1,
+        )
+        nodes = (
+            environment_mod.nodes_for_width(width, per_node)
+            if test.whole_model
+            else test.gang_nodes
+        )
+        wall = test.timeout
+        if test.runner == verification_mod.RUN_SERVE:
+            options = serve.ServeSpec.from_test(test)
+            base = base_unit(task_data, unit) if variants_mod.is_variant(task_data, unit) else unit
+            data = (
+                check_config.variant_spec(task_data, unit, world_size=world)
+                if base != unit
+                else task_data
+            )
+            boot = serve.resolve_boot_spec(data, unit, features_through(task_data, base))
+            wall = options.wall_time(len(serve.serve_requests(data, options, boot)))
+        elif test.runner == verification_mod.RUN_DISAGG:
+            deployment = disagg_checks.DisaggSpec.from_test(test, task_data)
+            if deployment:
+                nodes, wall = deployment.job_nodes(), deployment.wall_time()
+                width = deployment.device_count() or 0
+        eligible = [
+            s
+            for s in sessions
+            if s.nodes >= nodes
+            and (not s.gpus_per_node or s.gpus_per_node >= min(width, per_node or width))
+        ]
+        if not eligible:
+            raise PreflightError(f"{key}: no gates session fits this layout ({nodes} node(s))")
+        if any(not s.time_limit_s for s in eligible):
+            continue  # An undeclared limit is not proof the job cannot run.
+        budget = int(max(s.time_limit_s for s in eligible) - HANDOVER_MARGIN_S)
+        limits.append(f"{key} {wall}s < {budget}s")
+        if wall >= budget:
+            over.append(
+                f"{key} is {test.timeout}s (job wall {wall}s); needs less than {budget}s "
+                f"after the {HANDOVER_MARGIN_S:g}s margin on {nodes} node(s)"
+            )
     if over:
         raise PreflightError(
-            "; ".join(f"{key} is {limit}s" for key, limit in over.items())
-            + f", longer than one gates allocation ({budget}s): the spool never admits a job "
-            f"that cannot finish in its allocation, so it would wait for ever. Set it below "
-            f"{budget}s (with room for loading the model), or give the gates sessions a longer "
-            "time_limit."
+            "; ".join(over) + ". Shorten the job or use a longer gates allocation."
         )
-    return [
-        "gate time limits within one gates allocation ("
-        + ", ".join(f"{key} {limit}s" for key, limit in limits.items())
-        + f" <= {budget}s)"
-    ]
+    return ["gate job limits: " + ", ".join(limits)] if limits else []
 
 
 #: Public LLM configuration schema, read without importing the GPU runtime.

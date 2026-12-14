@@ -322,22 +322,35 @@ def staged_models_root_env(
     datasets: Sequence[str],
     *,
     base_root: str = "",
+    overlay_dir: Path | None = None,
 ) -> dict[str, str]:
-    """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds staged copies."""
-    if workspace is None or not datasets:
+    """``LLM_MODELS_ROOT`` for a test that reads ``datasets``: a root that holds explicit or staged copies."""
+    holder = overlay_dir or workspace
+    if holder is None or not datasets:
         return {}
     from ..run.startup import datasets as datasets_mod
 
-    staged = datasets_mod.status(workspace)
+    staged = datasets_mod.status(workspace) if workspace is not None else {}
+    explicit_raw = (spec.get("accuracy") or {}).get("dataset_path")
+    explicit = str(explicit_raw).strip() if explicit_raw is not None else ""
     outer = (spec.get("environment") or {}).get("env") or {}
     root = base_root or str(outer.get(e2e.MODELS_ROOT_ENV) or "")
     chosen = root
     for name in datasets:
-        if name not in staged or name not in datasets_mod.KNOWN:
+        if name not in datasets_mod.KNOWN:
             continue
-        path = datasets_mod.wait(workspace, name)
+        if explicit:
+            if not Path(explicit).is_dir():
+                raise ValueError(
+                    f"accuracy.dataset_path does not exist or is not a directory: {explicit}"
+                )
+            path = explicit
+        elif workspace is not None and name in staged:
+            path = datasets_mod.wait(workspace, name)
+        else:
+            continue
         if path:
-            chosen = datasets_mod.models_root(workspace, chosen, name, path) or chosen
+            chosen = datasets_mod.models_root(holder, chosen, name, path)
     return {e2e.MODELS_ROOT_ENV: chosen} if chosen and chosen != root else {}
 
 
@@ -401,13 +414,28 @@ def dispatch_test(
                 else []
             ),
         ]
-        test_root = str((test.env or {}).get(e2e.MODELS_ROOT_ENV) or "")
-        root_env = staged_models_root_env(
-            workspace,
-            spec,
-            [DEFAULT_BENCHMARK if d == verification_mod.DATASET_ACCEPTANCE else d for d in reads],
-            base_root=test_root,
+        test_root = str(
+            (test.env or {}).get(e2e.MODELS_ROOT_ENV)
+            or environment.env.get(e2e.MODELS_ROOT_ENV)
+            or ""
         )
+        bench_default = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
+        try:
+            root_env = staged_models_root_env(
+                workspace,
+                spec,
+                [bench_default if d == verification_mod.DATASET_ACCEPTANCE else d for d in reads],
+                base_root=test_root,
+                overlay_dir=workdir,
+            )
+        except (OSError, ValueError) as exc:
+            return check_result.GateResult(
+                name=test.name,
+                member=member,
+                passed=False,
+                detail=f"dataset binding: {exc}",
+                void=str(exc),
+            )
         result, lines = e2e.run_e2e(
             environment,
             task_data=spec,

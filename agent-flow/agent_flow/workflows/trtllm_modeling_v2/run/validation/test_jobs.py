@@ -10,6 +10,7 @@ files it finished, and the next runs the rest.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import re
 import shlex
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Sequence
 
 from ...checks import test_results
+from ...infra.compute import ledger
 from ...infra.compute.commands import CommandSpec
 from ...infra.compute.executor import FEATURE, select_command_executor
 from ...infra.compute.scheduler import parse_duration
@@ -106,7 +108,17 @@ class SessionJobs:
             note=self.note,
         )
         wall = self.timeout_s if timeout_s is None else min(self.timeout_s, timeout_s)
-        done = executor.execute(CommandSpec(argv=command, cwd=str(tree), timeout_s=wall))
+        local_env: dict[str, str] | None = None
+        if getattr(self.environment, "kind", "") == "local":
+            local_env = dict(getattr(self.environment, "launch_env", {}) or {})
+            devices = getattr(self.environment, "devices", ()) or ()
+            if devices:
+                local_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in devices)
+        done = executor.execute(
+            CommandSpec(argv=command, cwd=str(tree), timeout_s=wall, env=local_env)
+        )
+        if ledger.active() is not None and done.infrastructure:
+            raise ledger.JobUnknown(done.infrastructure)
         return done.returncode, (done.stdout + done.stderr)[-2000:]
 
 
@@ -147,7 +159,9 @@ def record_at(
     Returns results, test jobs run, and the last job's exit code and output tail.
     A failed probe returns empty results, never historical results.
     """
-    with tree_at(commit) as tree:
+    book = ledger.active()
+    probe_ctx = book.scope("probe") if book is not None else contextlib.nullcontext()
+    with probe_ctx, tree_at(commit) as tree:
         command = f"{python} {shlex.quote(str(test_results.DRIVER))} --environment"
         code, tail = run_job(command, tree, timeout_s=PROBE_TIMEOUT_S)
     match = re.search(r"^MV2FLOW_TEST_ENV ([0-9a-f]{16})$", tail, re.MULTILINE)
@@ -183,18 +197,32 @@ def _run_unrun(
     does.
     """
     allowed = max_jobs(getattr(run_job, "timeout_s", JOB_TIMEOUT_S))
+    book = ledger.active()
     results = test_results.recorded(cache_dir, commit, env_digest)
-    unrun = results.unrun(items)
     jobs, code, tail = 0, 0, ""
-    while unrun and jobs < allowed:
-        listed = test_results.write_selection(out / f"{commit[:12]}.txt", unrun)
-        with tree_at(commit) as tree:
+    while jobs < allowed:
+        # A running job may already have published some (or all) file results.
+        # Reattach using its original selection before acting on the cache.
+        batch = f"batch-{jobs + 1}"
+        listed = out / (f"{commit[:12]}.{batch}.txt" if book else f"{commit[:12]}.txt")
+        if book and listed.exists():
+            selected = listed.read_text(encoding="utf-8").splitlines()
+            if not selected or not set(selected).issubset(items):
+                raise ledger.JobUnknown(f"unexpected test selection in {listed}")
+        else:
+            selected = results.unrun(items)
+            if not selected:
+                break
+            test_results.write_selection(listed, selected)
+        with book.scope(batch) if book else contextlib.nullcontext(), tree_at(commit) as tree:
             command = test_results.driver_command(python, cache_dir, tree, listed)
+            if book:
+                # The selection path alone does not identify the contents of the job.
+                digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+                command += f"  # selection={digest} environment={env_digest}"
             code, tail = run_job(command, tree)
         jobs += 1
         results = test_results.recorded(cache_dir, commit, env_digest)
-        left = results.unrun(items)
-        if len(left) >= len(unrun):
+        if len(results.unrun(items)) >= len(selected):
             break
-        unrun = left
     return results, jobs, code, tail

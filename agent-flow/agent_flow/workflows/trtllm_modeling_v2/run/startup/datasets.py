@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -35,7 +36,7 @@ from ...spec.verification import DATASET_ACCEPTANCE, DEFAULT_BENCHMARK
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
 #: Benchmark -> the dataset repository and where the tree's tests read it under the models root.
-KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k"}
+KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k", "gsm8k_inferencex": "openai/gsm8k"}
 #: How long a gate waits for a dataset still being staged.
 WAIT_S = 30 * 60.0
 STAGING, READY, FAILED = "staging", "ready", "failed"
@@ -112,7 +113,13 @@ def stage(
     accuracy = task_data.get("accuracy") or {}
     repo = KNOWN[benchmark]
     given = accuracy.get("dataset_path")
-    if given and Path(str(given)).exists():
+    if given:
+        if not Path(str(given)).is_dir():
+            return {
+                "state": FAILED,
+                "path": "",
+                "detail": f"invalid accuracy.dataset_path: {given}",
+            }
         return {"state": READY, "path": str(given), "source": "accuracy.dataset_path"}
     env = (task_data.get("environment") or {}).get("env") or {}
     root = env.get("LLM_MODELS_ROOT") or os.environ.get("LLM_MODELS_ROOT")
@@ -192,36 +199,44 @@ def models_root(workspace: Path, root: str, benchmark: str, path: str) -> str:
     """A models root holding ``root``'s entries and the staged dataset; ``root`` if it has it.
 
     The tree's own tests read ``$LLM_MODELS_ROOT/datasets/<repo>``: where the cluster's root
-    lacks the dataset, a root of links to its entries, with the staged copy under
+    lacks the dataset (or an explicit ``accuracy.dataset_path`` overrides a partial copy there,
+    or ``root`` itself was unset), a root of links to its entries, with the dataset linked under
     ``datasets/``, stands in for it.
     """
-    repo = KNOWN[benchmark]
-    if not root or not path or _holds_files(Path(root) / DIRNAME / repo):
+    if not path:
         return root
-    source = Path(root).resolve()
-    root_id = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
-    overlay = Path(workspace) / DIRNAME / "models_root" / root_id
-    try:
-        overlay.mkdir(parents=True, exist_ok=True)
-        for entry in source.iterdir():
-            link = overlay / entry.name
-            if entry.name != DIRNAME and not link.exists():
-                link.symlink_to(entry)
-        datasets = overlay / DIRNAME
-        datasets.mkdir(exist_ok=True)
-        original = Path(root) / DIRNAME
-        if original.is_dir():
-            for entry in original.iterdir():
-                link = datasets / entry.name
-                if entry.name != repo.split("/")[0] and not link.exists():
-                    link.symlink_to(entry)
-        owner = datasets / repo.split("/")[0]
-        owner.mkdir(exist_ok=True)
-        link = owner / repo.split("/")[1]
-        if not link.exists():
-            link.symlink_to(Path(path))
-    except OSError:
+    wanted = Path(path).resolve(strict=True)
+    source = Path(root).resolve() if root else None
+    relative = Path(DIRNAME) / KNOWN[benchmark]
+    if source and (source / relative).resolve() == wanted:
         return root
+    key = os.fsencode(f"{source or ''}\0{relative}\0{wanted}")
+    overlay = Path(workspace) / DIRNAME / "models_root" / hashlib.sha256(key).hexdigest()[:16]
+    # Construct a complete overlay off to the side. Concurrent checks for the same
+    # binding can share it; a different dataset must never retarget a live link.
+    if not overlay.exists():
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=overlay.parent) as tmp:
+            prepared = Path(tmp) / "root"
+            parent = prepared
+            for component in relative.parts:
+                parent.mkdir()
+                if source and source.is_dir():
+                    for entry in source.iterdir():
+                        if entry.name != component:
+                            (parent / entry.name).symlink_to(entry)
+                    source = source / component
+                else:
+                    source = None
+                parent = parent / component
+            parent.symlink_to(wanted)
+            try:
+                prepared.rename(overlay)
+            except OSError:
+                if not overlay.is_dir():
+                    raise
+    if (overlay / relative).resolve(strict=True) != wanted:
+        raise ValueError(f"dataset binding does not match {wanted}: {overlay / relative}")
     return str(overlay)
 
 

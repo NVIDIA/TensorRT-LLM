@@ -1101,6 +1101,8 @@ def _resolve_spec_relative_paths(data: dict[str, Any], spec_dir: Path) -> None:
 
     accuracy = data.get(ACCURACY_FIELD)
     if isinstance(accuracy, dict):
+        if accuracy.get("dataset_path"):
+            accuracy["dataset_path"] = absolute(accuracy["dataset_path"])
         options = accuracy.get("llm_api_options")
         if isinstance(options, dict):
             accuracy["llm_api_options"] = {k: absolute(v) for k, v in options.items()}

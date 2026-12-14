@@ -93,7 +93,10 @@ def assess(
 
 
 def run_deliver_phase(
-    workflow, state: WorkflowState, log, assessment: Callable[[Sequence[str]], Completion]
+    workflow,
+    state: WorkflowState,
+    log,
+    assessment: Callable[[Sequence[str]], Completion],
 ) -> bool:
     """Run delivered tests, then re-read the same completion policy on the final tree."""
     print_rule("[bold magenta]deliver[/bold magenta]", log)
@@ -345,7 +348,12 @@ def tests_check(workflow, report: DeliveryReport, *, run: bool = False) -> Deliv
             except (OSError, ValueError):
                 continue
     head = (workflow._git(str(repo), "rev-parse", "HEAD") or "").strip()
-    files = test_results.list_test_files(repo, head, paths) if head else []
+    if run and (repo / ".git").exists() and not head:
+        return DeliveryCheck("tests", False, "could not read HEAD to enumerate delivered tests")
+    try:
+        files = test_results.list_test_files(repo, head, paths) if head else []
+    except ValueError as exc:
+        return DeliveryCheck("tests", False, str(exc))
     if not files:
         return None
     cache_dir = workflow.workspace / test_results.CACHE_DIRNAME

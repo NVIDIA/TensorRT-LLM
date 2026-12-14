@@ -43,7 +43,7 @@ from ...checks.check_config import (
     resolve_llm_api_options,
     resolve_runtime,
 )
-from ...infra.files import write_text_atomic
+from ...infra.files import read_json, write_text_atomic
 from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
 from ...spec.task_schema import (
@@ -376,6 +376,37 @@ def _for_unit(value: Any, unit: str, others: set[str]) -> list[Any]:
     return ["run", value]
 
 
+#: Only known launcher settings and temporary directories. Unknown settings,
+#: including collective algorithms, model roots and import paths, remain inputs.
+_INFRA_ENV_NAMES = frozenset(
+    {
+        "CLAUDE_CODE_TMPDIR",
+        "PIP_CACHE_DIR",
+        "TMPDIR",
+        "CUDA_CACHE_PATH",
+        "TRITON_CACHE_DIR",
+        "OMPI_MCA_btl_tcp_if_include",
+        "OMPI_ALLOW_RUN_AS_ROOT",
+        "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+        "PRTE_ALLOW_RUN_AS_ROOT",
+        "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
+        "PMIX_MCA_gds",
+        "NCCL_SOCKET_IFNAME",
+        "NCCL_DEBUG",
+        "NCCL_DEBUG_SUBSYS",
+        "UCX_LOG_LEVEL",
+    }
+)
+
+
+def _semantic_env(env: Any) -> dict[str, Any] | None:
+    """``environment.env`` without pure infrastructure, transport, and cache settings."""
+    if not isinstance(env, Mapping):
+        return None
+    kept = {str(k): v for k, v in env.items() if str(k) not in _INFRA_ENV_NAMES}
+    return kept or None
+
+
 def check_inputs(
     task_data: Mapping[str, Any],
     test: verification_mod.Test,
@@ -424,7 +455,7 @@ def check_inputs(
         "parallel": task_data.get("parallel"),
         "runtime": resolve_runtime(task_data, unit),
         "accuracy": entries,
-        "env": environment.get("env") if isinstance(environment, Mapping) else None,
+        "env": _semantic_env(environment.get("env")) if isinstance(environment, Mapping) else None,
         "variant": variants_mod.variants(task_data).get(unit),
     }
     if test.whole_model:
@@ -918,8 +949,23 @@ def _confirm(checks: Sequence[Check], units: Sequence[str], variants: Sequence[s
 
 def write_contract(workspace: Path, contract: Contract) -> Path:
     path = Path(workspace) / CONTRACT_FILENAME
-    path.write_text(yaml.safe_dump(contract.as_dict(), sort_keys=False), encoding="utf-8")
+    write_text_atomic(path, yaml.safe_dump(contract.as_dict(), sort_keys=False))
     return path
+
+
+def load_contract(workspace: Path) -> Contract | None:
+    """Read the published contract without recompiling against today's checkout or devices."""
+    path = workspace / CONTRACT_FILENAME
+    if not path.is_file():
+        return None
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+        return None
+    return Contract(
+        checks=tuple(Check(**row) for row in data["checks"]),
+        notes=tuple(data.get("notes", ())),
+        confirm=data.get("confirm", ""),
+    )
 
 
 @dataclass
@@ -1390,7 +1436,7 @@ def bringup_holds(contract: Contract, evaluation: Evaluation) -> bool:
 
 # ------------------------------------------------------------------- the cells
 
-#: Where each cell's latest holding commit is kept, and the commit holding the most at once.
+#: Read-only record from workspaces that kept per-cell commits and a best ref.
 CELLS_FILENAME = "cells.json"
 
 
@@ -1407,28 +1453,30 @@ def cells(contract: Contract) -> dict[tuple[str, str], tuple[Check, ...]]:
     return {cell: tuple(checks) for cell, checks in out.items()}
 
 
-def cells_holding(contract: Contract, evaluation: Evaluation) -> list[tuple[str, str]]:
-    """The cells every one of whose checks passed in ``evaluation``, in the contract's order."""
+def cell_states(contract: Contract, evaluation: Evaluation) -> dict[str, str]:
+    """One state per required unit/member: a failure dominates an incomplete set of passes."""
     passed = {c.key for c in evaluation.passed}
-    return [cell for cell, owed in cells(contract).items() if all(c.key in passed for c in owed)]
+    failed = {c.key for c, _ in evaluation.failed}
+    states = {}
+    for cell, owed in cells(contract).items():
+        if any(c.key in failed for c in owed):
+            state = "failed"
+        elif all(c.key in passed for c in owed):
+            state = "holding"
+        else:
+            state = "missing"
+        states[cell_name(cell)] = state
+    return states
 
 
 def load_cells(workspace: Path) -> dict[str, Any]:
     """``cells.json``: ``{"cells": {name: {sha, at}}, "best": {sha, cells, ref, at} | None}``."""
-    path = Path(workspace) / CELLS_FILENAME
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    return {"cells": dict(data.get("cells") or {}), "best": data.get("best")}
-
-
-def save_cells(workspace: Path, record: Mapping[str, Any]) -> None:
-    write_text_atomic(
-        Path(workspace) / CELLS_FILENAME, json.dumps(record, indent=1, sort_keys=True)
-    )
+    data = read_json(Path(workspace) / CELLS_FILENAME) or {}
+    recorded, best = data.get("cells"), data.get("best")
+    return {
+        "cells": recorded if isinstance(recorded, dict) else {},
+        "best": best if isinstance(best, dict) and best.get("sha") else None,
+    }
 
 
 __all__ = [
@@ -1451,8 +1499,8 @@ __all__ = [
     "bringup_holds",
     "bringup_milestone",
     "cell_name",
+    "cell_states",
     "cells",
-    "cells_holding",
     "check_inputs",
     "compile_contract",
     "DEFAULT_BENCHMARK",
@@ -1466,10 +1514,10 @@ __all__ = [
     "landing_budget",
     "latest_milestone",
     "load_cells",
+    "load_contract",
     "measured_commit",
     "milestones",
     "record_milestone",
-    "save_cells",
     "standing",
     "write_contract",
 ]

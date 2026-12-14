@@ -1,6 +1,6 @@
 ---
 name: modeling-v2-onboard-task
-description: Use when a user wants to write, generate, or fill in a task.yaml (task brief) for an agent-flow modeling workflow (modeling-bringup or modeling-v2-onboard), or asks how to onboard / bring up a new model with agent-flow.
+description: Write a task.yaml brief for the modeling-bringup or modeling-v2-onboard workflow. Not for trtllm-modeling-v2, which uses its own intake and task schema.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation

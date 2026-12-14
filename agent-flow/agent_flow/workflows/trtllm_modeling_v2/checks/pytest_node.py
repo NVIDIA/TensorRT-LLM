@@ -39,6 +39,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..infra.compute import ledger
 from ..infra.compute.commands import ended_early
 from ..infra.compute.environment import RunEnvironment
 from . import check_runtime
@@ -61,9 +62,10 @@ def run_token() -> str:
 
     A worker's ``trtllm-modeling-v2 gate`` and the run's own check of the same
     test write to the same directory: each run's report and results carry their
-    own token, so neither reads what the other wrote.
+    own token, so neither reads what the other wrote. Under an acceptance's job ledger
+    the token is the ledger's next name, so a restarted check runs the same command.
     """
-    return uuid.uuid4().hex[:12]
+    return ledger.name(12) or uuid.uuid4().hex[:12]
 
 
 def failure_summary(output: str) -> str:
@@ -241,8 +243,11 @@ def run_node(
         if nodes > 1
         else [report]
     )
-    for item in reports:
-        item.unlink(missing_ok=True)
+    if ledger.active() is None:
+        # A name the ledger gave is this job's own: what is there is its report, which a
+        # restart reattaching to the job reads.
+        for item in reports:
+            item.unlink(missing_ok=True)
     models = check_runtime.observe_model_cores(directory) if target_rel else None
     if models is not None:
         env = {**(env or {}), check_runtime.MODEL_CORES_ENV: str(models)}

@@ -3,7 +3,7 @@
 """The task graph: the planner's output, validated and scheduled here.
 
 Admissible means: known kinds, unique ids, dependencies that exist and form
-no cycle, every required contract check claimed by some task, paths inside
+no cycle, valid kernel references, paths inside
 what the commit policy allows, no task asking for more devices than the
 site has.
 
@@ -22,14 +22,15 @@ from __future__ import annotations
 
 import posixpath
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import yaml
 
 from ..infra.files import write_text_atomic
-from ..operators.coverage import model_ops_tests_dir
+from ..operators.coverage import model_ops_tests_dir, queue_item_from_ref
+from ..spec.schema_keys import reject_unknown_keys
 from .workspace.integration import INTEGRATED_KINDS
 
 #: A task whose work is only contract checks, run with no agent turn.
@@ -81,7 +82,26 @@ class Task:
     exclusive: bool = False
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Task":
+    def from_dict(cls, data: Mapping[str, Any], *, strict: bool = False) -> "Task":
+        if not isinstance(data, Mapping):
+            raise TypeError(f"task entry must be a mapping, got {type(data).__name__}")
+        if strict:
+            where = f"task {data.get('id', '')!r}"
+            errors: list[str] = []
+            reject_unknown_keys(
+                data, [f.name for f in fields(cls)] + ["resources"], errors, where=where
+            )
+            resources = data.get("resources", {})
+            if not isinstance(resources, Mapping):
+                raise ValueError(f"{where}: resources must be a mapping")
+            reject_unknown_keys(
+                resources, ("gpus", "est_minutes"), errors, where=f"{where}.resources"
+            )
+            for key in ("depends_on", "depends_on_soft", "touches", "satisfies", "tags"):
+                if key in data and not isinstance(data[key], list):
+                    errors.append(f"{where}: {key} must be a YAML list")
+            if errors:
+                raise ValueError("; ".join(errors))
         resources = dict(data.get("resources") or {})
         return cls(
             id=str(data.get("id", "")),
@@ -97,7 +117,7 @@ class Task:
             status=str(data.get("status", "pending")),
             attempts=int(data.get("attempts", 1) or 1),
             tags=[str(s) for s in data.get("tags") or []],
-            ref=str(data.get("ref", "")),
+            ref=str(data.get("ref", "")).strip(),
             exclusive=_flag(data.get("exclusive", False)),
         )
 
@@ -128,10 +148,12 @@ class Graph:
         return {t.id: t for t in self.tasks}
 
     @classmethod
-    def load(cls, path: Path) -> "Graph":
+    def load(cls, path: Path, *, strict: bool = False) -> "Graph":
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        if strict and (not isinstance(data, Mapping) or not isinstance(data.get("tasks"), list)):
+            raise ValueError("expected a YAML mapping with a `tasks` list")
         return cls(
-            tasks=[Task.from_dict(t) for t in data.get("tasks") or []],
+            tasks=[Task.from_dict(t, strict=strict) for t in data.get("tasks") or []],
             revisions=[Revision(**r) for r in data.get("revisions") or []],
         )
 
@@ -256,11 +278,22 @@ def validate(
     ids = [t.id for t in graph.tasks]
     for tid in sorted({i for i in ids if ids.count(i) > 1}):
         errors.append(f"task id {tid!r} is used more than once")
+    active_surveys = [
+        t.id for t in graph.tasks if t.kind == "survey" and t.status in ("pending", "running")
+    ]
+    if len(active_surveys) > 1:
+        errors.append(
+            f"at most one active `survey` task may run or wait at a time (got {active_surveys}): "
+            "surveys share `plan.md` and `vocabulary.yaml`"
+        )
     tasks = graph.by_id()
+    keys = set(known_checks) if known_checks is not None else None
     for t in graph.tasks:
         where = f"task {t.id!r}"
         if not t.id:
             errors.append("a task has no id")
+        elif "/" in t.id or t.id in (".", ".."):
+            errors.append(f"{where}: use a single file name as the task id")
         if t.kind not in KINDS:
             errors.append(f"{where}: kind {t.kind!r} is not one of {list(KINDS)}")
         if t.priority not in PRIORITIES:
@@ -269,19 +302,36 @@ def validate(
             errors.append(f"{where}: status {t.status!r} is not one of {list(STATUSES)}")
         if not t.goal.strip():
             errors.append(f"{where}: no goal")
+        if (
+            t.kind == "kernel"
+            and t.status == "pending"
+            and not t.ref.isdecimal()
+            and queue_item_from_ref(t.ref, t.id) is None
+        ):
+            errors.append(
+                f"{where}: kernel ref {t.ref!r} must be a survey queue row integer or "
+                "`onboard:` or `verify:` followed by `category/name` or `ops/category/name`. "
+                "Use `feature` for a whole feature, not `kernel`."
+            )
         for dep in t.depends_on:
             if dep not in tasks:
                 errors.append(f"{where}: depends on unknown task {dep!r}")
         errors += [f"{where}: {e}" for e in _soft_errors(t, tasks)]
         errors += [f"{where}: {e}" for e in _gating_errors(t, tasks)]
         if t.kind == CHECK_KIND:
-            errors += [f"{where}: {e}" for e in _check_task_errors(t, known_checks)]
+            errors += [f"{where}: {e}" for e in _check_task_errors(t, keys)]
+        elif keys is not None and t.status == "pending" and set(t.satisfies) - keys:
+            errors.append(
+                f"{where}: unknown contract keys {sorted(set(t.satisfies) - keys)}; use contract.yaml"
+            )
         unknown = [tag for tag in t.tags if tag not in WORKER_TAGS]
         if unknown:
             errors.append(f"{where}: tags {unknown} are not among {list(WORKER_TAGS)}")
         for path in t.touches:
             if not inside(path, allowed_paths):
                 errors.append(f"{where}: touches {path!r}, outside {list(allowed_paths)}")
+        if t.gpus < 0:
+            errors.append(f"{where}: resources.gpus cannot be negative")
         if max_gpus is not None and t.gpus > max_gpus:
             errors.append(f"{where}: asks for {t.gpus} GPUs; the site has {max_gpus}")
     cycle = _cycle(tasks)
@@ -510,10 +560,6 @@ def next_to_start(
 ORCHESTRATOR_STATUSES = frozenset({"running", "done", "failed", "split"})
 #: How many worker runs one task id gets: the first, and each retry the planner asks for.
 MAX_ATTEMPTS = 3
-#: The longest goal a planner should write or rewrite: what to do and how it is
-#: judged. Evidence, logs and the operator's messages stay in files the goal cites.
-#: A longer one is adopted, and the planner is told (:func:`long_goals`).
-MAX_GOAL_CHARS = 2000
 
 
 def apply_revision(
@@ -575,20 +621,6 @@ def apply_revision(
     return (current, errors) if errors else (candidate, [])
 
 
-def long_goals(current: Graph, proposed: Graph) -> list[str]:
-    """The goals ``proposed`` writes or changes past :data:`MAX_GOAL_CHARS`, one note each."""
-    known = current.by_id()
-    return [
-        f"task {task.id!r}: its goal is {len(task.goal)} characters, over {MAX_GOAL_CHARS}; "
-        "it was adopted, but every worker turn of the task carries it: keep a goal to what to "
-        "do and how it is judged, and cite evidence, logs and operator messages by the path of "
-        "the file that holds them"
-        for task in proposed.tasks
-        if len(task.goal) > MAX_GOAL_CHARS
-        and (task.id not in known or known[task.id].goal != task.goal)
-    ]
-
-
 def stalled(revisions_since_progress: int, cap: int) -> bool:
     """The planner has revised ``cap`` times without progress.
 
@@ -603,7 +635,6 @@ __all__ = [
     "GRAPH_FILENAME",
     "Graph",
     "KINDS",
-    "MAX_GOAL_CHARS",
     "Revision",
     "Task",
     "WORKER_TAGS",
@@ -611,7 +642,6 @@ __all__ = [
     "builds_on",
     "critical_path_minutes",
     "inside",
-    "long_goals",
     "next_to_start",
     "own_paths",
     "ready",

@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence
 
 from ..files import read_json
 from . import SPOOLCTL_PATH, steps
-from .scheduler import SpoolPaths
+from .scheduler import MPI_SETTING_PREFIXES, SpoolPaths
 from .server_runtime import MULTI_TASK_SLURM_VARS, rank_launch
 from .sessions import (
     GATE_ROLES,
@@ -34,6 +34,17 @@ from .sessions import (
 #: The wrapper that makes a pre-launched MPI world work: rank 0 runs the leader and the task,
 #: every other rank a worker.
 LLMAPI_LAUNCH = "trtllm-llmapi-launch"
+#: Run the rest of a step's words with ``TRITON_CACHE_DIR`` narrowed to the node the rank runs on.
+#: Ranks on several nodes compiling one Triton kernel into one directory on shared storage race
+#: (``OSError: [Errno 521]``) and kill the engine; on one node they share it safely.
+NODE_TRITON_CACHE = (
+    "bash -c "
+    + shlex.quote(
+        'export TRITON_CACHE_DIR="$TRITON_CACHE_DIR/${SLURMD_NODENAME:-$(hostname)}" '
+        '&& exec env "$@"'
+    )
+    + " node-cache"
+)
 
 #: Set at one rank (:attr:`RunEnvironment.launch_env`): the LLM API then runs its worker in its
 #: own process instead of spawning it over MPI.
@@ -52,16 +63,19 @@ SINGLE_PROCESS_WORKER_ENV = "TLLM_WORKER_USE_SINGLE_PROCESS"
 MPI_SETTINGS_KEPT: tuple[str, ...] = (
     "OMPI_ALLOW_RUN_AS_ROOT",
     "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+    "PRTE_ALLOW_RUN_AS_ROOT",
+    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
 )
-#: The prefixes of MPI variables a run's environment may declare and keep through the scrub.
-_DECLARED_MPI_PREFIXES: tuple[str, ...] = ("OMPI_MCA_", "PMIX_MCA_", "OMPI_ALLOW_")
 
 
 def single_task_scrub(keep: Sequence[str] = ()) -> str:
     """The shell loop that unsets the MPI bootstrap environment, but ``keep`` and the settings."""
     kept = ["SLURM_PROCID", "SLURM_LOCALID", *MPI_SETTINGS_KEPT, *sorted(set(keep))]
     tests = " && ".join(f'[ "$v" != {name} ]' for name in dict.fromkeys(kept))
-    return f'for v in ${{!PMI@}} ${{!PMIX@}} ${{!MPI@}} ${{!OMPI@}} ${{!SLURM@}}; do {tests} && unset "$v"; done'
+    return (
+        "for v in ${!PMI@} ${!PMIX@} ${!PRTE@} ${!MPI@} ${!OMPI@} ${!SLURM@}; "
+        f'do {tests} && unset "$v"; done'
+    )
 
 
 SINGLE_TASK_MPI_SCRUB = single_task_scrub()
@@ -135,7 +149,7 @@ class RunEnvironment:
 
     def _scrub_and_exec(self, argv: str) -> str:
         """``argv`` behind a scrub of the MPI environment, in this process."""
-        declared = [k for k in self.env if str(k).startswith(_DECLARED_MPI_PREFIXES)]
+        declared = [k for k in self.env if str(k).startswith(MPI_SETTING_PREFIXES)]
         return f"bash -c {shlex.quote(f'{single_task_scrub(declared)}; exec {argv}')}"
 
     def _mpirun_launch(self, argv: str) -> str:
@@ -166,9 +180,11 @@ class RunEnvironment:
     ) -> str:
         """``argv`` as ``ranks`` tasks of one world on ``nodes`` of the job's hosts (``steps.py``)."""
         declared = {**replace(self, world_size=ranks).launch_env, **(env or {})}
-        if declared.get("TMPDIR"):
-            # Nodes compiling one Triton kernel in one shared directory race and kill the engine.
+        if not declared.get("TRITON_CACHE_DIR") and declared.get("TMPDIR"):
             declared["TRITON_CACHE_DIR"] = os.path.join(declared["TMPDIR"], "triton-cache")
+        if declared.get("TRITON_CACHE_DIR"):
+            # One directory per node under the chosen cache root (NODE_TRITON_CACHE).
+            argv = f"{NODE_TRITON_CACHE} {argv}"
         path = [os.path.dirname(self.python)] if os.path.isabs(self.python) else []
         if declared.get("PATH"):
             path.append(declared.pop("PATH"))

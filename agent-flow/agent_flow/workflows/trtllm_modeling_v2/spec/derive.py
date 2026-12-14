@@ -38,11 +38,13 @@ from .task_schema import (
     DISAGG_FEATURE,
     FEATURE_FAMILIES,
     PARALLEL_PATTERN,
+    PROFILE_BRINGUP,
     PROFILE_CERTIFIED,
     PROFILE_SMOKE,
     PROFILE_STANDARD,
     PROFILES,
     SPECULATORS,
+    profile_of,
 )
 from .verification import DEFAULT_BENCHMARK
 
@@ -331,13 +333,45 @@ def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
     return _text_config(data)
 
 
+def _positive(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def draft_layers(config: Mapping[str, Any]) -> int:
     """How many draft (MTP) layers the checkpoint carries; 0 for none."""
     for key in DRAFT_LAYER_KEYS:
-        value = config.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
+        if _positive(config.get(key)):
+            return config[key]
     return 0
+
+
+def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The drafter the checkpoint carries: ``("dspark" | "dflash" | "mtp", draft length)``, else ``(None, None)``.
+
+    A DSpark drafter is named by ``dspark_*`` / ``dspark_config`` keys, or ships beside the
+    weights in an ``mtp_config`` block with a Markov head (``markov_head_type``). Such a
+    ``rnn_hidden`` block verifies ``block_size`` tokens in one window: the anchor token plus
+    ``block_size - 1`` drafts. An embedded DFly/DFlash drafter is named by
+    ``dfly_num_hidden_layers``; its layer count is not assumed to equal ``max_draft_len``.
+    """
+    native = config.get("mtp")
+    if isinstance(native, Mapping) and isinstance(native.get("dspark"), Mapping):
+        return "dspark", _positive(native.get("depth")) or None
+    if any(str(k).startswith("dspark_") for k in config):
+        nested = config.get("dspark_config")
+        nested_size = _positive(nested.get("block_size")) if isinstance(nested, Mapping) else 0
+        return "dspark", _positive(config.get("dspark_block_size")) or nested_size or None
+    block = config.get("mtp_config")
+    if isinstance(block, Mapping) and block.get("markov_head_type"):
+        size = _positive(block.get("block_size"))
+        return "dspark", size - 1 if block[
+            "markov_head_type"
+        ] == "rnn_hidden" and size > 1 else None
+    if _positive(config.get("dfly_num_hidden_layers")):
+        explicit_len = _positive(config.get("dfly_max_draft_len") or config.get("dfly_draft_len"))
+        return "dflash", explicit_len or None
+    layers = draft_layers(config)
+    return ("mtp", layers) if layers else (None, None)
 
 
 @dataclass(frozen=True)
@@ -352,7 +386,7 @@ class CheckpointFacts:
     kv_cache_quant_algo: str | None
     #: A quantization the checkpoint declares without a readable ``quant_algo``.
     unread_quantization: str | None
-    #: ``mtp`` or ``dspark`` for draft layers in the checkpoint, and their depth.
+    #: Embedded speculative method and draft token count, when known.
     speculator: str | None
     draft_len: int | None
     towers: tuple[str, ...]
@@ -377,11 +411,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
     method = str(quant.get("quant_method") or "").lower()
     if not quant_algo and method == "fp8":
         quant_algo = "FP8_BLOCK_SCALES" if quant.get("weight_block_size") else "FP8"
-    speculator, draft_len = None, None
-    if any(str(k).startswith("dspark") for k in config):
-        speculator, draft_len = "dspark", config.get("dspark_block_size")
-    elif draft_layers(config):
-        speculator, draft_len = "mtp", draft_layers(config)
+    speculator, draft_len = checkpoint_drafter(config)
     name = config.get("_name_or_path")
     return CheckpointFacts(
         config=config,
@@ -393,7 +423,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
         if quant and not quant_algo
         else None,
         speculator=speculator,
-        draft_len=int(draft_len) if isinstance(draft_len, int) and draft_len > 0 else None,
+        draft_len=draft_len,
         towers=tuple(k for k in ("vision_config", "audio_config") if k in config),
         hybrid=hybrid_marker(config),
         name=str(name) if isinstance(name, str) and _REPO_NAME.match(name) else None,
@@ -550,10 +580,17 @@ def derive_spec(
                 "speculative: the goal asks for speculative decoding and the checkpoint carries "
                 "no draft layers; name the algorithm (mtp, eagle3, dflash or dspark)"
             )
+    params = dict(goal.params)
     if speculator:
         built.append(speculator)
-        if "draft_len" not in goal.params and facts.draft_len and speculator == facts.speculator:
-            goal.params["draft_len"] = note("draft_len", facts.draft_len, "checkpoint")
+        if "draft_len" not in params:
+            if facts.draft_len and speculator == facts.speculator and not params.get("drafter"):
+                params["draft_len"] = note("draft_len", facts.draft_len, "checkpoint")
+            elif speculator in ("dflash", "dspark"):
+                questions.append(
+                    "draft_len: confirm the drafter's token count; pass "
+                    "draft_len=<N> in --goal or set speculative_config.max_draft_len"
+                )
     multimodal = goal.units.get("multimodal")
     if multimodal is None and facts.towers and listed:
         multimodal = False
@@ -617,8 +654,9 @@ def derive_spec(
             "--goal): the reference rows are keyed by it, and config.json names none (the "
             "fallback, the checkpoint path's last two components, is no model's name)"
         )
-    if (anchor.get("protocol") or {}).get("chat_template"):
-        accuracy["evaluator_kwargs"] = {"apply_chat_template": True}
+    protocol = anchor.get("protocol") or {}
+    if "chat_template" in protocol:
+        accuracy["evaluator_kwargs"] = {"apply_chat_template": protocol["chat_template"]}
     if max_seq_len:
         accuracy["max_seq_len"] = max_seq_len
     if max_batch_size:
@@ -632,8 +670,6 @@ def derive_spec(
         accuracy["boot"] = note("accuracy.boot", json.loads(json.dumps(DEFAULT_BOOT)), "default")
 
     verification: dict[str, Any] = {}
-    if benchmark != DEFAULT_BENCHMARK:
-        verification["core"] = {"e2e": {"datasets": ["generate", benchmark]}}
     if DISAGG_FEATURE in built:
         verification[DISAGG_FEATURE] = {"e2e": _disagg(defaults, site, note, questions, checkpoint)}
 
@@ -688,9 +724,28 @@ def derive_spec(
     chosen = {u: p for u, p in goal.unit_profiles.items() if u in built}
     if chosen:
         spec["profile"] = {"default": spec.get("profile") or PROFILE_STANDARD, **chosen}
+    if benchmark != DEFAULT_BENCHMARK:
+        # One requested scoring protocol for all generated accuracy cases. Do not
+        # turn smoke tests into benchmarks or replace a deployment's own recipe.
+        for unit in ["core", *built, *kv_variants]:
+            level = profile_of(spec, unit)
+            if unit == DISAGG_FEATURE:
+                deployment = verification[unit]["e2e"]
+                if deployment.get("deployment"):
+                    deployment.setdefault("datasets", [benchmark])
+            elif level != PROFILE_SMOKE and not (unit in kv_variants and level == PROFILE_BRINGUP):
+                scored = ["generate", benchmark]
+                if unit in built and speculator:
+                    scored.append("acceptance")
+                verification[unit] = {"e2e": {"datasets": scored}}
+        if verification:
+            spec["verification"] = verification
     # The chunk size is the chunked variant's, not core's.
-    params = {k: v for k, v in goal.params.items() if not (chunked and k == "chunk_tokens")}
-    options = _llm_api_options(runtime, built, kv_dtype, params, snapshot, max_batch_size)
+    if chunked:
+        params.pop("chunk_tokens", None)
+    options = _llm_api_options(
+        runtime, built, kv_dtype, params, snapshot, max_batch_size, facts.config
+    )
     if facts.native_mistral:
         for settings in options.values():
             settings["checkpoint_format"] = "mistral"
@@ -753,6 +808,7 @@ def _llm_api_options(
     params: Mapping[str, Any],
     snapshot: int | None,
     max_batch_size: Any,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Each unit's LLM-API options: the runtime switches, the KV cache, and its speculator.
 
@@ -787,12 +843,20 @@ def _llm_api_options(
     draft: dict[str, Any] | None = None
     for unit in built:
         if unit in SPEC_DEC_ALGO:
-            draft = {
-                "decoding_type": SPEC_DEC_ALGO[unit],
-                "max_draft_len": int(params.get("draft_len") or 1),
-            }
+            draft = {"decoding_type": SPEC_DEC_ALGO[unit]}
+            if params.get("draft_len"):
+                draft["max_draft_len"] = int(params["draft_len"])
             if params.get("drafter"):
                 draft["speculative_model"] = str(params["drafter"])
+            elif unit == "dflash" and config:
+                mask_id = config.get("dfly_mask_token_id")
+                if isinstance(mask_id, int) and not isinstance(mask_id, bool) and mask_id >= 0:
+                    draft["mask_token_id"] = mask_id
+                layer_ids = config.get("dfly_target_kv_layers") or config.get(
+                    "dfly_target_index_layer"
+                )
+                if isinstance(layer_ids, list) and layer_ids:
+                    draft["target_layer_ids"] = [int(i) for i in layer_ids]
         options[unit] = {**base, **({"speculative_config": dict(draft)} if draft else {})}
     return options
 
@@ -980,6 +1044,7 @@ __all__ = [
     "Derivation",
     "Goal",
     "derive_spec",
+    "checkpoint_drafter",
     "draft_layers",
     "inspect_checkpoint",
     "parse_goal",

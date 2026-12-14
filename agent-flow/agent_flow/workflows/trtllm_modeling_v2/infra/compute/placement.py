@@ -4,7 +4,7 @@
 """What a spool's sessions can do for a job, read from the files their schedulers write.
 
 Each watcher's record (:func:`scheduler.watcher_records`) says what it holds, what waits and
-whether it is in hand-over; ``handover/acks/`` whether its successor was submitted. A spool can
+whether it is in hand-over. A spool can
 take a job when a live watcher would admit it and the job can finish there (:func:`_judge`). The
 gate pool passes over a spool whose best watcher is in hand-over even when the job would fit
 (:attr:`SpoolView.pickable`): a session with its allocation ahead of it is the better home.
@@ -163,7 +163,9 @@ def assess(spool: str | Path, job: JobNeeds, *, stale_s: float, now: float) -> S
             for r in every
             if r.get("lead") and now - float(r["alive_epoch"]) <= stale_s
         }
-        if not any(nodes.count(a) >= job.nodes and (a in led or not job.lead) for a in nodes):
+        eligible = {a for a in nodes if nodes.count(a) >= job.nodes and (a in led or not job.lead)}
+        live = [r for r in live if r.get("slurm_job") in eligible]
+        if not live:
             asked = f"the job spans {job.nodes} nodes" + (" under a lead" if job.lead else "")
             return SpoolView(path=root, reasons=[f"{asked}: no allocation here has them"])
     if not live:

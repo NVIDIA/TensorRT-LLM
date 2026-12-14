@@ -162,6 +162,8 @@ DEFAULT_BENCHMARK = "gsm8k"
 #: ``references/<name>.yaml``), and their ``accuracy_core`` task.
 BENCHMARKS: dict[str, str] = {
     "gsm8k": "GSM8K",
+    # GSM8K under InferenceX's protocol: the chat template, a 12288-token budget, strict-match.
+    "gsm8k_inferencex": "GSM8KInferenceX",
     "mmlu": "MMLU",
     "gpqa_diamond": "GPQADiamond",
     "mmmu": "MMMU",
@@ -182,6 +184,8 @@ DATASET_REF_MINUTES: dict[str, float] = {
     "json_mode_eval": 2.0,
     "cnn_dailymail": 3.0,
     "gsm8k": 6.0,
+    # Its output budget is 48x GSM8K's; a model that reasons first fills a good share of it.
+    "gsm8k_inferencex": 30.0,
     "mmlu": 10.0,
     "mmmu": 12.0,
     "gpqa_diamond": 32.0,

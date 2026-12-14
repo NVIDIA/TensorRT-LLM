@@ -31,7 +31,9 @@ Output, on stdout, each one JSON line behind a marker (see ``harness/workload_io
 * ``MV2FLOW_SERVER`` once, last, after the server is stopped: ``healthy``,
   ``boot_s``, ``error`` and ``cause`` when it never became healthy, ``argv``,
   ``log``, the server's ``returncode``, and the device holders ``reaped`` after
-  it stopped and ``left`` alive after that.
+  it stopped and ``left`` alive after that. Before it, the import hooks'
+  ``[mv2flow-resolve]`` lines from the server's log, which name the tree the
+  server imported.
 
 The server, every rank it started and every process left holding one of its
 devices are stopped whatever happened, a SIGTERM to this process included.
@@ -298,6 +300,7 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
         if not report["healthy"]:
             report["cause"] = last_error(tail)
             print(tail, flush=True)
+        print(runtime.resolved(log_path), end="", flush=True)
         wio.emit(SERVER_MARKER, report)
     return report
 
@@ -328,6 +331,7 @@ def run_attached(spec: dict[str, Any], log_path: Path) -> dict[str, Any]:
         timeout = float(spec.get("request_timeout", DEFAULT_REQUEST_TIMEOUT_S))
         for index, request in enumerate(spec.get("requests") or ()):
             wio.emit(wio.RECORD_MARKER, ask(url, index, dict(request), timeout))
+    print(runtime.resolved(log_path), end="", flush=True)
     wio.emit(SERVER_MARKER, report)
     return report
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import threading
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Callable
 
 from rich.markup import escape as escape_markup
@@ -17,6 +18,7 @@ from agent_flow.console import print_message
 from ...checks import accuracy as accuracy_checks
 from ...checks import check_config, disagg, e2e
 from ...checks import verdict as check_result
+from ...infra.compute import ledger
 from ...infra.compute.environment import RunEnvironment
 from ...infra.compute.executor import (
     ACCURACY,
@@ -60,6 +62,25 @@ class CheckRunner:
         self._session = threading.local()
         self.pin = None
         self._tests: dict[tuple[str, str], verification_mod.Test] | None = None
+
+    @classmethod
+    def for_execution(cls, workflow) -> CheckRunner:
+        """Prepare sparse commit snapshots shared by contract gates and delivery tests."""
+        repo = Path(workflow.task_data["trtllm_repo_path"])
+        if (repo / ".git").exists():
+            workflow._snapshots = snapshots_mod.Snapshots(
+                repo,
+                workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
+                cone_paths=workflow._gate_inputs(repo),
+                log=lambda message: workflow.journal.event("snapshots", message),
+            )
+            workflow._snapshots.prune()
+        else:
+            workflow._snapshots = None
+            workflow.journal.event(
+                "snapshots", f"checks measure {repo} as it is: not a git checkout"
+            )
+        return cls(workflow)
 
     def _features_through(self, unit: str) -> list[str]:
         """Features implemented once ``unit`` is assembled, in order.
@@ -174,6 +195,10 @@ class CheckRunner:
                 f"{escape_markup(reason)}[/bold yellow]",
                 log,
             )
+            if ledger.active() is not None:
+                # An acceptance never submits a check again on its own: what the lost job
+                # did is unconfirmed, and the operator decides whether to run it again.
+                raise _SessionLost(f"{label} was lost to its session and is unconfirmed: {reason}")
             if lost_in_a_row > SESSION_LOSS_RERUNS:
                 raise _SessionLost(
                     f"{label} was lost to its session {lost_in_a_row} times in a row, "

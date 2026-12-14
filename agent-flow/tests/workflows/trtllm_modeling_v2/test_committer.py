@@ -9,6 +9,7 @@ wrote, and a mock of git would test the mock.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 
 import pytest
@@ -77,3 +78,67 @@ def test_audit_commits_finds_every_kind_of_violation(repo):
     assert audit_commits(repo, f"{base}..HEAD", CommitPolicy(allow_co_authors=True)) != findings
     scoped = audit_commits(repo, f"{base}..HEAD", paths=("pkg/",))
     assert {f.sha for f in scoped} == {placeholder}
+
+
+def _set_first_entry_owner(repo, uid):
+    """Record another owner for the index's first entry, as a container's uid mapping shows it."""
+    index = repo / ".git" / "index"
+    data = bytearray(index.read_bytes()[:-20])
+    # After the 12-byte header: ctime, mtime (8 bytes each), dev, ino, mode, then uid.
+    data[40:44] = uid.to_bytes(4, "big")
+    index.write_bytes(bytes(data) + hashlib.sha1(bytes(data)).digest())
+
+
+def test_a_file_whose_owner_alone_changed_is_not_a_change(repo):
+    """The flow's git queries take a file whose owner alone changed for unchanged.
+
+    Under the default stat comparison git takes a new owner for a possible edit and reads the
+    file again; on a large checkout on network storage a status then takes minutes and a 15 s
+    query answers nothing. The flow's queries compare size and modification time only.
+    """
+    from agent_flow.workflows.trtllm_modeling_v2.infra.git import git_output
+
+    _git(repo, "update-index", "--refresh")
+    _set_first_entry_owner(repo, 0)
+    assert _git(repo, "diff-files", "--name-only").stdout.split() == ["seed.txt"]
+    assert git_output(repo, "diff-files", "--name-only") == ""
+    assert git_output(repo, "status", "--porcelain", "--untracked-files=all") == ""
+    (repo / "seed.txt").write_text("edited\n")
+    assert git_output(repo, "status", "--porcelain", "--untracked-files=all") == " M seed.txt\n"
+
+
+def test_link_native_includes_nested_generated_bindings(repo, tmp_path):
+    """Build-generated protobuf packages under tracked subpackages reach snapshots and worktrees."""
+    from agent_flow.workflows.trtllm_modeling_v2.infra.git import link_native, native_artifacts
+
+    (repo / ".gitignore").write_text(
+        "tensorrt_llm/libs/\n"
+        "tensorrt_llm/bindings.*.so\n"
+        "tensorrt_llm/contracts/engine/v1/_generated\n"
+        "__pycache__/\n"
+        "*.egg-info/\n"
+    )
+    _commit_raw(
+        repo,
+        "pkg\n\nSigned-off-by: Test <t@example.invalid>",
+        "tensorrt_llm/contracts/engine/v1/bindings.py",
+    )
+    (repo / "tensorrt_llm" / "libs").mkdir(parents=True)
+    (repo / "tensorrt_llm" / "bindings.cpython-312.so").write_bytes(b"so")
+    gen = repo / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    gen.mkdir(parents=True)
+    (gen / "disagg_pb2.py").write_text("X = 1\n")
+    (repo / "tensorrt_llm" / "contracts" / "__pycache__").mkdir()
+
+    assert set(native_artifacts(repo)) == {
+        "tensorrt_llm/libs",
+        "tensorrt_llm/bindings.cpython-312.so",
+        "tensorrt_llm/contracts/engine/v1/_generated",
+    }
+
+    tree = tmp_path / "tree"
+    (tree / "tensorrt_llm" / "contracts" / "engine" / "v1").mkdir(parents=True)
+    link_native(repo, tree)
+    assert (
+        tree / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated" / "disagg_pb2.py"
+    ).is_file()

@@ -802,6 +802,9 @@ def variant_spec(
     accuracy = dict(out.get("accuracy") or {})
     for key, value in list(accuracy.items()):
         if isinstance(value, dict) and unit in value:
+            if key == "boot" and name in value:
+                # A variant can supply its own prompts even when its base has a boot workload.
+                continue
             value[name] = copy.deepcopy(value[unit])
 
     if options_dir is not None:
