@@ -525,10 +525,12 @@ class _PreemptionBookkeeping:
     is_preemption_pending = KVCacheManagerV2.is_preemption_pending
     has_pending_preemption = KVCacheManagerV2.has_pending_preemption
     _release_preempted = KVCacheManagerV2._release_preempted
+    _count_as_placed = KVCacheManagerV2._count_as_placed
 
     def __init__(self, connector_manager) -> None:
         self.kv_connector_manager = connector_manager
         self.is_draft = False
+        self.num_locality_domains = 1
         self._pending_preemption = {}
         self.released = []
 
