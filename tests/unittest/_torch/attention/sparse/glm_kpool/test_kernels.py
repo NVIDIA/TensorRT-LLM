@@ -781,6 +781,28 @@ def test_merge_split_attention_matches_reference():
     assert torch.count_nonzero(actual[2]) == 0
 
 
+@pytest.mark.no_xdist
+def test_merge_split_attention_rows_past_int32():
+    """(tokens * splits - 1) * stride_out_row = 65551 * 32768 passes INT32_MAX: the
+    last token's chunks are read at int64 offsets."""
+    num_tokens, splits, heads, dim = 4097, 16, 64, 512
+    free, _ = torch.cuda.mem_get_info()
+    if free < 8e9:
+        pytest.skip(f"needs 8 GB of free GPU memory, {free / 1e9:.1f} GB free")
+    generator = torch.Generator(device="cuda").manual_seed(9)
+    out = torch.randn(
+        num_tokens * splits, heads, dim, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    lse = torch.randn(num_tokens * splits, heads, device="cuda", generator=generator) * 4
+
+    actual = merge_split_attention(out, lse, num_tokens, splits, heads)
+
+    last = slice((num_tokens - 1) * splits, num_tokens * splits)
+    weights = torch.softmax(lse[last], dim=0)
+    expected = (weights[..., None] * out[last].float()).sum(dim=0)
+    torch.testing.assert_close(actual[-1].float(), expected, atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("context", [False, True])
 def test_fp8_cache_storage_helpers_preserve_coalesced_pages(context):
     """Write FP8 payloads without disturbing coalesced pages or indexer pool keys."""

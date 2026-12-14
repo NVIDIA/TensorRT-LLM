@@ -842,8 +842,9 @@ def _merge_split_attention_kernel(
     SPLITS: tl.constexpr,
     DIM: tl.constexpr,
 ):
-    tok = tl.program_id(0)
-    head = tl.program_id(1)
+    # int64: (tok * SPLITS + s) * stride_out_row passes INT32_MAX on a long prefill.
+    tok = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, DIM)
     max_lse = float("-inf")
     for s in range(SPLITS):
