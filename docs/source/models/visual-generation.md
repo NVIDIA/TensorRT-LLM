@@ -501,8 +501,8 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
     - **Head grouping** (`ulysses_head_plan`): Setting a non-null plan requires
       `ulysses_size > 1`. With `async_ulysses: false`, the default `null` keeps the
       model's sync Ulysses path (NCCL, or MiniMax-H3 peer-write where eligible).
-      Set `auto` to select copy-engine head groups from the input shape
-      and GPU SM count, with native fallback when copy engines are ineligible. `whole`,
+      Set `auto` to select copy-engine head groups from the input shape and GPU SM
+      count, with fallback to the NCCL all-to-all when copy engines are ineligible. `whole`,
       `per_head`, and an explicit split request copy engines on supported attention paths
       and report an error if an eligible copy-engine call cannot run. With seven local
       heads, `whole` runs one group of seven, `per_head` runs seven groups of one, and
@@ -511,7 +511,7 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
       These examples describe plan syntax; valid splits also depend on the backend. For
       BF16 Vanilla attention, each split group must have at least four local heads:
       narrower groups changed PyTorch SDPA reduction and rounding on measured B300 H3
-      shapes. `auto` skips those splits and uses native Ulysses if it selects one whole
+      shapes. `auto` skips those splits and uses the NCCL all-to-all if it selects one whole
       group; an explicit narrow split fails when the layer is built. `whole` remains
       available with fewer than four local heads. Supported dense attention paths on
       single-node SM100/SM103 groups use copy engines in eager execution. V1 paths also
@@ -520,12 +520,16 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
       `torch_compile_config.enable_fullgraph: false`, the exchange runs outside the
       compiled graph while the surrounding block stays compiled. Full-graph compilation
       (`enable_fullgraph: true`) and Ulysses groups smaller than the distributed world
-      make copy engines ineligible. `auto` falls back to native Ulysses with one INFO log
+      make copy engines ineligible. `auto` falls back to the NCCL all-to-all with one INFO log
       when CE is ineligible. On a CE-capable layer, an ineligible call with an explicit
-      plan errors before the exchange. A backend without a copy-engine adapter uses native
-      Ulysses with one WARNING for an explicit plan.
-      With V1 CUDA graphs, warm up enough CE scratch for the largest request you intend to serve: captured pool addresses cannot grow. A later request needing more CE scratch falls back to native Ulysses for `auto` and errors with an explicit CE plan.
+      plan errors before the exchange. A backend without a copy-engine adapter uses the
+      NCCL all-to-all with one WARNING for an explicit plan.
+      With V1 CUDA graphs, warm up enough CE scratch for the largest request you intend to serve: captured pool addresses cannot grow. A later request needing more CE scratch falls back to the NCCL all-to-all for `auto` and errors with an explicit CE plan.
     - **Async Ulysses A2A pipeline** (`async_ulysses: true` in `parallel_config`): Overlaps per-rank V/Q/K projection compute with the cross-rank all-to-all on a dedicated side stream. Requires `ulysses_size > 1`, `ulysses_head_plan: null`, and an NVLink-connected GPU domain (uses PyTorch `_SymmetricMemory` with CUDA IPC for peer pushes; not currently supported across nodes without MNNVL). Currently wired for WAN, LTX-2 and MiniMax-H3 self-attention. MiniMax-H3 async is validated in BF16 only; FP8/NVFP4 combinations remain unvalidated.
+    - **MiniMax-H3 peer-write exchange** (sync Ulysses with `ulysses_head_plan: null`, selected by rule; `pipeline_config: {ulysses_peer_write: false}` keeps the all-to-all for every layer): an `FA4` layer whose Ulysses group is the whole world of 2, 4 or 8 ranks, all on GPUs of one architecture (SM100, SM103 or SM107), placed either on one node or on several nodes of one multi-node NVLink domain in which every rank can export and import fabric memory, writes Q/K/V and the attention output straight into its peers' receive buffers instead of running the all-to-all. Every other layer, group or call keeps the all-to-all. Across nodes, the receive buffers are reserved once at load for a fixed packed-row budget, set by the maximum output canvas and duration with room for keyframes and context, and do not grow; a longer sequence keeps the all-to-all. A rank that cannot export or import fabric memory is found before the memory is shared, and every rank then keeps the all-to-all. A driver error on one rank inside the sharing itself, while exporting or mapping memory, cannot be agreed: the other ranks wait until the process group's timeout (`init_process_group`; 10 minutes by default for NCCL) and the worker processes have to be restarted. A rank that fails alone during an exchange also requires a restart. A deployment that cannot accept these failure modes sets `pipeline_config: {ulysses_peer_write: false}`. The key belongs to the MiniMax-H3 pipelines, defaults to `true` and takes `true` or `false` only; other models reject it at load as an unknown `pipeline_config` key.
+
+      With the MiniMax-H3 BF16 configuration, the cross-host receive buffers reserve about 3.12 GiB per rank at Ulysses size 2, 1.56 GiB at size 4, and 0.78 GiB at size 8.
+
 - **Parallel VAE** (`parallel_vae_size: N`): Parallelizes the final VAE decode (constraint: `parallel_vae_size ≤ world_size`). WAN/Cosmos3 shard along a spatial axis; LTX-2, LTX-2.3, and MiniMax-H3 distribute independent tiles.
 - **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL` without DeCo-Attention, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
     - **Attention2D** (`attn2d_size: [N, M]`): Shards the sequence axis across an `N × M` device mesh (CP degree = `N · M`; total SP degree = `N · M · ulysses_size`).

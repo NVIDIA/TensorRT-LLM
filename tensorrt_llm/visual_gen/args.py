@@ -778,8 +778,9 @@ class ParallelConfig(StrictBaseModel):
         json_schema_extra={"pattern": _HEAD_PLAN.pattern},
         description=(
             "Head plan for copy-engine Ulysses on supported attention paths. None (default) uses "
-            "native Ulysses; 'auto' chooses groups from the shape and GPU, falling back to native "
-            "when copy engines are ineligible. 'whole', 'per_head', or ordered widths such as "
+            "the existing NCCL all-to-all; 'auto' chooses groups from the shape and GPU, "
+            "falling back to NCCL all-to-all when copy engines are "
+            "ineligible. 'whole', 'per_head', or ordered widths such as "
             "'2,3,2' request copy engines and fail if an eligible call cannot run. Widths must "
             "cover the local heads and may include one 'rest', as in '1,rest'. Requires "
             "ulysses_size > 1 and async_ulysses=False."
