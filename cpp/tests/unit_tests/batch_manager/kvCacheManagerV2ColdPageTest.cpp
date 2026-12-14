@@ -1931,6 +1931,57 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
     }
 
+    // Asymmetric multi-pool-group shrink and restore: when group B is pinned by a live tail page
+    // while group A shrinks, expanding back to the original quota must repay group A to its exact
+    // pre-shrink slot count instead of re-proportioning with the skewed post-shrink ratio.
+    {
+        KVCacheManagerConfig twoGroupCfg;
+        twoGroupCfg.tokensPerBlock = 16;
+        constexpr size_t kTwoGroupQuota = size_t{32} << 20;
+        twoGroupCfg.cacheTiers.emplace_back(GpuCacheTierConfig{kTwoGroupQuota});
+        // Two distinct pool groups (different slot sizes -> separate hot pool groups).
+        AttentionLayerConfig layerA;
+        layerA.layerId = LayerId{0};
+        layerA.buffers.push_back(BufferConfig{DataRole{"key"}, size_t{512} << 10});
+        twoGroupCfg.layers.emplace_back(std::move(layerA));
+
+        AttentionLayerConfig layerB;
+        layerB.layerId = LayerId{1};
+        layerB.slidingWindowSize = 64;
+        layerB.buffers.push_back(BufferConfig{DataRole{"key"}, size_t{512} << 10});
+        layerB.buffers.push_back(BufferConfig{DataRole{"value"}, size_t{512} << 10});
+        twoGroupCfg.layers.emplace_back(std::move(layerB));
+        twoGroupCfg.initialPoolRatio = std::vector<float>{0.5F, 0.5F};
+
+        auto mgr2 = std::make_shared<KvCacheManager>(std::move(twoGroupCfg));
+        auto const& st2 = mgr2->storage();
+        ASSERT_EQ(st2.numPoolGroups(kHotLevel), PoolGroupIndex{2});
+        PoolGroupIndex const pgA = st2.getPoolGroupIndex(kHotLevel, mgr2->getLayerGroupId(LayerId{0}));
+        PoolGroupIndex const pgB = st2.getPoolGroupIndex(kHotLevel, mgr2->getLayerGroupId(LayerId{1}));
+        ASSERT_NE(pgA, pgB);
+        SlotCount const initSlotsA = st2.getStatistics(kHotLevel, pgA).total;
+        SlotCount const initSlotsB = st2.getStatistics(kHotLevel, pgB).total;
+        size_t const initQuota2 = mgr2->getQuota(kHotLevel);
+
+        // Allocate all of group B so a live page sits in group B's tail while group A is smaller
+        // (group B uses 1 MiB/slot, group A uses 512 KiB/slot -> allocating initSlotsB - 1 blocks
+        // pins group B's tail while leaving group A's upper half free).
+        auto holdB = mgr2->createKvCache({}, {}, 10);
+        ASSERT_TRUE(holdB->resume(stream));
+        ASSERT_TRUE(holdB->resize(16 * static_cast<int>(initSlotsB - 1)));
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2 / 4, /*bestEfforts=*/true));
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+        EXPECT_LT(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+
+        // Repay back to the original quota: group A must recover its full pre-shrink slot count
+        // and group B must stay at its pre-shrink slot count (not grow past initSlotsB).
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2, /*bestEfforts=*/true));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), initQuota2);
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+        holdB->close();
+    }
+
     active->close();
 }
 

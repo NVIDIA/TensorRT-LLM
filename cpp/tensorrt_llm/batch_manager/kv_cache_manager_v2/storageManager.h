@@ -916,6 +916,11 @@ private:
     //! still satisfied.
     size_t mHostSparsePoolQuota = 0;
 
+    //! Per-level pre-shrink slot counts saved by adjustCacheLevelBestEfforts when a live shrink
+    //! runs, so a subsequent best-effort expand restores the exact pool groups and locality domains
+    //! that actually lent memory instead of re-proportioning with the post-shrink ratio.
+    std::map<CacheLevel, TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>>> mBestEffortRestoreTargets;
+
     // All GPU cache levels borrow this allocator. It must outlive mLevels.
     std::unique_ptr<PooledPhysMemAllocator> mGpuPhysMemAllocator;
     RetentionExpiryQueue mRetentionExpiries;

@@ -5668,6 +5668,42 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         return currentSlots;
     }
 
+    // Pre-allocate all temporary drop containers BEFORE mutating `allocator`, so an OOM while
+    // preparing the lists cannot leave `allocator` with a pending shrink.
+    std::vector<SharedPtr<Page>> toDrop;
+    toDrop.reserve(droppableTailPages.size());
+    for (auto& [local, page] : droppableTailPages)
+    {
+        if (local >= newNumSlots)
+        {
+            toDrop.push_back(std::move(page));
+        }
+    }
+    droppableTailPages.clear();
+
+    std::vector<SharedPtr<Page>> excluded;
+    excluded.reserve(toDrop.size());
+
+    // Hand off host pages (which may allocate or copy) before touching allocator state.
+    if (!toDrop.empty() && level != kHotLevel)
+    {
+        _handOffEvictedPages(toDrop, level, /*mayWait=*/false);
+    }
+
+    // From prepareForShrink through finishShrink, leaving an unfinished shrink would leave the
+    // allocator inconsistent for future allocations and resizes. Poison KVCM2 if an unexpected
+    // exception escapes before finishShrink completes.
+    bool shrinkCompleted = false;
+    auto shrinkGuard = FuncGuard(
+        [&]()
+        {
+            if (!shrinkCompleted)
+            {
+                Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
+                    "exception left SlotAllocator with an unfinished tail shrink");
+            }
+        });
+
     allocator.prepareForShrink(newNumSlots);
 
     // Reclaim unreserved retained copies in [newNumSlots, activeSlots).
@@ -5681,25 +5717,8 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         }
     }
 
-    // Collect and unlink DROPPABLE pages in [newNumSlots, activeSlots).
-    std::vector<SharedPtr<Page>> toDrop;
-    for (auto& [local, page] : droppableTailPages)
-    {
-        if (local >= newNumSlots)
-        {
-            toDrop.push_back(std::move(page));
-        }
-    }
-    droppableTailPages.clear();
-
     if (!toDrop.empty())
     {
-        if (level != kHotLevel)
-        {
-            _handOffEvictedPages(toDrop, level, /*mayWait=*/false);
-        }
-        std::vector<SharedPtr<Page>> excluded;
-        excluded.reserve(toDrop.size());
         for (auto& page : toDrop)
         {
             if (page->scheduledForEviction())
@@ -5716,6 +5735,8 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     }
 
     allocator.finishShrink();
+    shrinkCompleted = true;
+    shrinkGuard.cancel();
     pg.resizePools(newNumSlots, localityDomainId);
     return newNumSlots;
 }
@@ -5761,6 +5782,25 @@ bool StorageManager::adjustCacheLevelBestEfforts(
 
     if (targetQuota < beforeQuota)
     {
+        // Record the pre-shrink per-(poolGroup, domain) slot targets once before the first
+        // asymmetric shrink so a subsequent best-effort expand repays the exact groups that lent
+        // memory rather than computing targets from the skewed post-shrink ratio.
+        auto [restoreIt, inserted] = mBestEffortRestoreTargets.try_emplace(level);
+        if (inserted)
+        {
+            restoreIt->second.reserve(desiredSlots.size());
+            for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
+            {
+                TypedVec<LocalityDomainId, SlotCount> domainSlots;
+                domainSlots.reserve(LocalityDomainId{numDomains});
+                for (LocalityDomainId d{0}; d < numDomains; ++d)
+                {
+                    domainSlots.push_back(lvlStorage.numSlots(pgIdx, d));
+                }
+                restoreIt->second.push_back(std::move(domainSlots));
+            }
+        }
+
         // Shrink only: clamp each (poolGroup, domain) downward toward desiredSlots without
         // relocating any HELD/LOCKED page and without ever growing any group.
         for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
@@ -5780,13 +5820,17 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         }
         clearGpuPool.run();
         size_t const afterQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
+        if (afterQuota >= beforeQuota && inserted)
+        {
+            mBestEffortRestoreTargets.erase(restoreIt);
+        }
         return afterQuota <= targetQuota || afterQuota < beforeQuota;
     }
 
-    // Expand only: grow each (poolGroup, domain) upward toward desiredSlots without shrinking or
-    // relocating any group, and without letting the level total exceed the effective quota budget
-    // when another domain or pool group is still above its per-domain target from an earlier
-    // blocked shrink.
+    // Expand only: grow each (poolGroup, domain) upward without shrinking or relocating any group,
+    // and without letting the level total exceed the effective quota budget. If an earlier
+    // best-effort shrink saved per-(group, domain) pre-shrink targets, repay those deficit groups
+    // first before growing any group above its saved target.
     size_t const levelBudget = clampedPerDomain * static_cast<size_t>(numDomains);
     size_t currentTotal = beforeQuota;
     CacheTier const tier = lvlStorage.cacheTier();
@@ -5794,34 +5838,70 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     auto const secondBudget = _secondaryBudget(lvlStorage);
     auto const paidPools = CacheLevelStorage::poolsPaidByQuota(slotSizes, secondBudget);
 
-    for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
+    auto const expandToward = [&](PoolGroupIndex pgIdx, LocalityDomainId localityDomainId, SlotCount targetSlots)
     {
-        if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
-        {
-            continue;
-        }
         auto const& pg = lvlStorage.poolGroup(pgIdx);
-        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+        SlotCount const currentSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
+        if (targetSlots <= currentSlots || currentTotal >= levelBudget)
         {
-            SlotCount const currentSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
-            SlotCount targetSlots = desiredSlots[pgIdx];
-            if (targetSlots <= currentSlots || currentTotal >= levelBudget)
+            return;
+        }
+        size_t const curDomainBytes = pg.roundedBytesWith(currentSlots, tier);
+        size_t const remainingBudget = levelBudget - currentTotal;
+        size_t const maxDomainBytes = curDomainBytes + remainingBudget;
+        if (pg.roundedBytesWith(targetSlots, tier) > maxDomainBytes)
+        {
+            auto const [cappedSlots, _] = CacheLevelStorage::grainsToSlots(
+                maxDomainBytes / granularity, slotSizes[pgIdx], paidPools[pgIdx], granularity);
+            targetSlots = std::min(targetSlots, cappedSlots);
+        }
+        if (targetSlots > currentSlots)
+        {
+            SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
+            currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
+        }
+    };
+
+    bool repaidAllSavedTargets = true;
+    auto restoreIt = mBestEffortRestoreTargets.find(level);
+    if (restoreIt != mBestEffortRestoreTargets.end() && restoreIt->second.size() == desiredSlots.size())
+    {
+        for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
             {
                 continue;
             }
-            size_t const curDomainBytes = pg.roundedBytesWith(currentSlots, tier);
-            size_t const remainingBudget = levelBudget - currentTotal;
-            size_t const maxDomainBytes = curDomainBytes + remainingBudget;
-            if (pg.roundedBytesWith(targetSlots, tier) > maxDomainBytes)
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
             {
-                auto const [cappedSlots, _] = CacheLevelStorage::grainsToSlots(
-                    maxDomainBytes / granularity, slotSizes[pgIdx], paidPools[pgIdx], granularity);
-                targetSlots = std::min(targetSlots, cappedSlots);
+                SlotCount const savedTarget = restoreIt->second[pgIdx][localityDomainId];
+                expandToward(pgIdx, localityDomainId, savedTarget);
+                if (lvlStorage.numSlots(pgIdx, localityDomainId) < savedTarget)
+                {
+                    repaidAllSavedTargets = false;
+                }
             }
-            if (targetSlots > currentSlots)
+        }
+        if (repaidAllSavedTargets)
+        {
+            mBestEffortRestoreTargets.erase(restoreIt);
+        }
+    }
+
+    // If all saved pre-shrink targets were restored (or none were recorded) and budget remains,
+    // grow groups toward `desiredSlots` for requests above the prior baseline.
+    if (repaidAllSavedTargets && currentTotal < levelBudget)
+    {
+        auto const growSlots = slotCountsForLevel(level, clampedPerDomain, lvlStorage.ratioList());
+        for (PoolGroupIndex pgIdx{0}; pgIdx < growSlots.size(); ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
             {
-                SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
-                currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
+                continue;
+            }
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+            {
+                expandToward(pgIdx, localityDomainId, growSlots[pgIdx]);
             }
         }
     }
@@ -5838,6 +5918,7 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages)
 {
+    mBestEffortRestoreTargets.erase(level);
     auto& lvlStorage = *mLevels.at(level).storage;
     size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
     int const numDomains = lvlStorage.numLocalityDomains();
