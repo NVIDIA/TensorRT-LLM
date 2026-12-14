@@ -2969,17 +2969,14 @@ class SpecWorkerBase(nn.Module, ABC):
                                    batch_size,
                                    has_drafts=False)
 
-        manager = getattr(attn_metadata, "kv_cache_manager", None)
-        if (batch_size > num_contexts and getattr(
-                manager, "commits_every_generation_step", False) is True):
-            commit = getattr(manager, "on_speculative_acceptance", None)
-            if callable(commit):
-                acceptance = SpeculativeAcceptance(
-                    attn_metadata=attn_metadata,
-                    num_accepted_tokens=num_accepted_tokens,
-                    num_contexts=num_contexts,
-                    num_gens=batch_size - num_contexts)
-                commit(acceptance, SpeculativeAcceptancePhase.BASE_STATE)
+        manager = attn_metadata.kv_cache_manager
+        if (batch_size > num_contexts and manager is not None
+                and manager.commits_every_generation_step):
+            self._commit_accepted_base_state(
+                SpeculativeAcceptance(attn_metadata=attn_metadata,
+                                      num_accepted_tokens=num_accepted_tokens,
+                                      num_contexts=num_contexts,
+                                      num_gens=batch_size - num_contexts))
 
         next_draft_tokens = torch.zeros((batch_size, 0),
                                         dtype=torch.int,
