@@ -572,6 +572,20 @@ public:
         return mLevelFormat.at(level);
     }
 
+    //! Primary cold-page codec for external connectors (first configured compressed codec, else format 0).
+    [[nodiscard]] IKvCacheColdPageCodec& primaryColdPageCodec() noexcept
+    {
+        for (size_t f = 1; f < mColdLayouts.size(); ++f)
+        {
+            if (mColdLayouts[f].has_value())
+            {
+                return *mColdLayouts[f]->codec;
+            }
+        }
+        TLLM_CHECK_DEBUG(!mColdLayouts.empty() && mColdLayouts[0].has_value());
+        return *mColdLayouts[0]->codec;
+    }
+
     //! Number of distinct format slots allocated (0..numFormats()-1).
     [[nodiscard]] size_t numFormats() const noexcept
     {

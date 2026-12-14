@@ -379,16 +379,24 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             }
         }
         mColdLayouts.resize(layoutUsed.size());
+        bool anyLayoutPopulated = false;
         if (layoutUsed[0])
         {
             mColdLayouts[0].emplace(createDefaultKvCacheColdPageCodec());
+            anyLayoutPopulated = true;
         }
         for (size_t f = 1; f < layoutUsed.size(); ++f)
         {
             if (layoutUsed[f])
             {
                 mColdLayouts[f].emplace(std::move(coldPageCodecs[f - 1]));
+                anyLayoutPopulated = true;
             }
+        }
+        if (!anyLayoutPopulated)
+        {
+            // Keep the default lossless codec available for external connectors (KvCacheManager::coldPageCodec()).
+            mColdLayouts[0].emplace(createDefaultKvCacheColdPageCodec());
         }
     }
     else
