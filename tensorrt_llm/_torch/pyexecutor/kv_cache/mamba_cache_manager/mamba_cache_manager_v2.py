@@ -48,7 +48,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     Role,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    BufferConfig,
     BufferMapping,
+    SsmLayerConfig,
     by_head,
     sectioned,
     state_split,
@@ -69,12 +71,10 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BatchDesc,
-    BufferConfig,
     DataRole,
     KVCacheDesc,
     LayerId,
     PageIndexMode,
-    SsmLayerConfig,
     TokenIdExt,
     _KVCache,
 )

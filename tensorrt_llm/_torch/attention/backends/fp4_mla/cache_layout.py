@@ -18,7 +18,14 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Optional
 import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import NHD, by_head, derived, ring
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    NHD,
+    AttentionLayerConfig,
+    BufferConfig,
+    by_head,
+    derived,
+    ring,
+)
 from tensorrt_llm._torch.pyexecutor.resource_manager import DataType
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -28,8 +35,6 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-    AttentionLayerConfig,
-    BufferConfig,
     DataRole,
     KVCacheManagerConfig,
     LayerId,

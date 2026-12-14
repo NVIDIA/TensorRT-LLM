@@ -21,7 +21,6 @@ from kv_transfer_harness import (
     run_concurrent,
     run_kv_transfer_test,
 )
-from test_deepseek_v4_kv_transfer import _init_pool_data
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm import DisaggregatedParams
@@ -39,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
@@ -91,6 +91,66 @@ def _managers(
         )
         for rank in range(tp)
     ]
+
+
+def _init_pool_data(
+    managers: Sequence[CSA2CacheManager],
+    tp: int,
+    seed_base: int = 0,
+    fill_random: bool = True,
+) -> None:
+    """Initialize pool data for all managers.
+
+    Uses half-precision view of pool memory for initialization.
+    Since pools have mixed dtypes (BF16, FP32, FP8), we use HALF (2 bytes) as a
+    common element type that evenly divides all pool sizes.
+
+    Args:
+        managers: List of CSA2CacheManagers.
+        tp: TP size.
+        seed_base: Base seed offset (different for ctx vs gen to avoid collisions).
+        fill_random: If True fill with random data (ctx), if False fill with zeros (gen).
+    """
+    initialized_devices = set()
+    for rank, mgr in enumerate(managers):
+        pp_rank = rank // tp
+
+        # Collect unique pools (deduplicate by base_address)
+        unique_pools: dict[int, int] = {}
+        for pool in mgr.kv_layout().pools:
+            pool_bytes = pool.num_slots * pool.slot_stride_bytes
+            if (
+                pool.base_address not in unique_pools
+                or pool_bytes > unique_pools[pool.base_address]
+            ):
+                unique_pools[pool.base_address] = pool_bytes
+
+        # Use HALF (2 bytes) as element type - divides all pool sizes evenly
+        elem_bytes = 2  # sizeof(half)
+        for pool_base_ptr, pool_size in unique_pools.items():
+            pool_size_elements = pool_size // elem_bytes
+            pool_tensor = convert_to_torch_tensor(
+                TensorWrapper(pool_base_ptr, DataType.HALF, [pool_size_elements])
+            )
+            initialized_devices.add(pool_tensor.device)
+            if fill_random:
+                # Same seed for same pp_rank across TP ranks (kv_heads=1)
+                seed = seed_base + pp_rank
+                generator = torch.Generator(device=pool_tensor.device).manual_seed(seed)
+                random_values = torch.rand(
+                    pool_tensor.shape,
+                    dtype=pool_tensor.dtype,
+                    device=pool_tensor.device,
+                    generator=generator,
+                )
+                pool_tensor.copy_(random_values)
+            else:
+                pool_tensor.zero_()
+
+    # NIXL's worker streams do not inherit this torch stream's dependencies.
+    # Finish synthetic source writes and destination clearing before transfer.
+    for device in initialized_devices:
+        torch.cuda.current_stream(device).synchronize()
 
 
 def _init_csa2_pool_data(

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from dataclasses import asdict, dataclass, fields
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import msgpack
 
@@ -23,6 +23,9 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import Atte
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import KVLayout
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_size_in_bytes
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
@@ -122,7 +125,7 @@ class RankInfo:
     def from_kv_cache_manager(
         cls,
         instance_name: str,
-        kv_cache_manager: KVCacheManager,
+        kv_cache_manager: "Union[KVCacheManager, KVCacheManagerV2]",
         device_id: int,
         aux_buffer_meta: Optional[AuxBufferMeta] = None,
     ) -> "RankInfo":
@@ -164,6 +167,8 @@ class RankInfo:
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
             draft_kv_dtype = getattr(dtype, "name", str(dtype))
+        kv_layout_fn = getattr(kvm, "kv_layout", None)
+        kv_layout = kv_layout_fn() if callable(kv_layout_fn) else None
         return cls(
             instance_name=instance_name,
             instance_rank=m.rank,
@@ -189,7 +194,7 @@ class RankInfo:
                 is_mla=kvm.kv_factor == 1,
             ),
             aux_meta=aux_buffer_meta,
-            kv_layout=kvm.kv_layout(),
+            kv_layout=kv_layout,
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,

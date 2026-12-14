@@ -150,6 +150,10 @@ class UniversalSlotMapper(RegionMapperBase):
         return out
 
     def map(self, src_regions: SpecRegion, dst_regions: SpecRegion):
+        if not isinstance(src_regions.memory, MemRegionGroup) or not isinstance(
+            dst_regions.memory, MemRegionGroup
+        ):
+            raise TypeError("UniversalSlotMapper.map requires MemRegionGroup inputs")
         pairs = self.map_slots(src_regions.memory.ptrs, dst_regions.memory.ptrs)
         return pairs[0] if len(pairs) == 1 else pairs
 

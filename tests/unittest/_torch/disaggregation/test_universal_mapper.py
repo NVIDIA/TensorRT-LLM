@@ -124,12 +124,18 @@ def _ensure_runtime_deps() -> None:
 
 _ensure_runtime_deps()
 
+from tensorrt_llm._torch.disaggregation.base.region import (  # noqa: E402
+    MemRegion,
+    MemRegionGroup,
+    SpecRegion,
+)
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import (  # noqa: E402
     AttentionInfo,
 )
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar  # noqa: E402
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo  # noqa: E402
 from tensorrt_llm._torch.disaggregation.native.universal_mapper import (  # noqa: E402
+    UniversalSlotMapper,
     match_unified_pools,
     validate_unified_peer,
 )
@@ -1160,3 +1166,19 @@ def test_format_digest_states_every_transfer_shaping_field():
     assert digest != format_digest(pool._replace(slot_bytes=pool.slot_bytes + EB))
     packed = pool._replace(buffers=(buf._replace(pack_format="fp8_ds_mla"),))
     assert digest != format_digest(packed)
+
+
+def test_map_refuses_a_plain_mem_region():
+    """``map()`` needs ``MemRegionGroup`` slot arrays on both ends; a bare
+    ``MemRegion`` has no ``ptrs`` -- refuse it with ``TypeError`` up front."""
+    mapper = UniversalSlotMapper((1, 1, [CopySeg(0, 0, 0, 0, 8)]))
+    region = SpecRegion(memory=MemRegion(ptr=0, bytes=8))
+    group = SpecRegion(
+        memory=MemRegionGroup(ptrs=np.array([0], dtype=np.int64), bytes_per_region=8)
+    )
+    with pytest.raises(TypeError, match="MemRegionGroup"):
+        mapper.map(region, group)
+    with pytest.raises(TypeError, match="MemRegionGroup"):
+        mapper.map(group, region)
+    with pytest.raises(TypeError, match="MemRegionGroup"):
+        mapper.map(region, region)

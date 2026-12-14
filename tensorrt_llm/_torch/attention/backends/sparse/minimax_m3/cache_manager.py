@@ -48,6 +48,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
     HND,
     NHD,
+    AttentionLayerConfig,
+    BufferConfig,
     BufferMapping,
     by_head,
     replicated,
@@ -68,8 +70,6 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
-    AttentionLayerConfig,
-    BufferConfig,
     BufferId,
     DataRole,
     KVCacheManagerConfig,
