@@ -33,7 +33,9 @@ Scope: generation-only batches with a linear draft (``q_len = 1 + K`` tokens per
 MIN_Q_LEN``) of a dense GQA/MHA model on SM90 or SM100, bf16 paged KV cache of KV cache manager V2, no
 sliding window, sinks, custom masks, beam search or tree drafts. Every other batch is declined and
 the regular kernel runs. The draft layers run on the same metadata with the draft KV manager
-swapped in and are declined.
+swapped in. With the Triton kernels, their single-token steps take the shared path when the draft
+layer has the target's attention shape and the rows of a prompt share leading pages of the draft
+cache; otherwise, and with FlashAttention-4, they are declined.
 
 Planning (grouping, the prefix request tables) is host work in ``TrtllmAttentionMetadata.prepare``
 (``plan_step``); the groups change only when the batch's requests or their shared pages do. Each
@@ -64,6 +66,7 @@ import math
 import os
 import weakref
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
@@ -771,6 +774,17 @@ class _SamplingState:
     speculative decoding run on this metadata with the draft manager swapped in;
     they must not use the target's plan."""
     buffers: Optional[_StepBuffers] = None
+    draft_buffers: Optional[_StepBuffers] = None
+    """q_len = 1 variant of ``buffers`` for the draft layer's chained steps."""
+    draft_logged: bool = False
+    draft_manager_ref: Optional[weakref.ref] = None
+    """The separate draft KV-cache manager the draft buffers were planned from."""
+    draft_layout: Optional[tuple] = None
+    """(pool index, page scale, page divisor) of the draft manager's first layer."""
+    draft_grouping: Optional[_Grouping] = None
+    draft_pages: Optional[np.ndarray] = None
+    """[rows, pages] draft host block-table entries ``draft_grouping`` was built from."""
+    draft_table_rows: Optional[np.ndarray] = None
     plan: Optional[_SamplingPlan] = None
     grouping: Optional[_Grouping] = None
     grouping_pages: Optional[np.ndarray] = None
@@ -928,6 +942,102 @@ def _pages_unchanged(
     return bool(((offsets[table_rows, :width] == saved) | ~read).all())
 
 
+def _plan_draft_buffers(
+    state: "_SamplingState",
+    metadata: "TrtllmAttentionMetadata",
+    grouping: _Grouping,
+    kv_lens: np.ndarray,
+    q_len: int,
+    backend: str,
+    rows: int,
+    tokens_per_block: int,
+    device: torch.device,
+) -> None:
+    """Groups for the draft layer's single-token steps, from the DRAFT KV manager's own block table.
+
+    One-model speculative decoding with a separate draft cache runs the draft layer on its own
+    manager: other page ids, and no promise that the rows of a prompt share them. The groups are
+    therefore built again from that manager's host block table (the rows whose leading draft pages
+    are identical share), capped at the same page as the target step's groups (``q_len`` of the
+    target step, which is at or before every position a chained draft step attends from), and the
+    request tables are made for one query token per row. A step whose draft pages do not share is
+    left to the regular kernel."""
+    state.draft_manager_ref = None
+    draft_manager = getattr(metadata, "draft_kv_cache_manager", None)
+    if (
+        draft_manager is None
+        or draft_manager is metadata.kv_cache_manager
+        or not _is_v2_manager(draft_manager)
+        or not _kv_manager_supported(draft_manager)
+        or int(draft_manager.tokens_per_block) != tokens_per_block
+    ):
+        return
+    shim = SimpleNamespace(kv_cache_manager=draft_manager, request_ids=metadata.request_ids)
+    first_layer = min(draft_manager.layer_offsets)
+    layout = page_layout(shim, first_layer)
+    pool = draft_manager.get_buffers(first_layer, kv_layout="HND")
+    if pool is None or (int(pool.size(2)), int(pool.size(4))) != (state.shape[1], state.shape[2]):
+        return
+    table_rows = _table_rows(shim, rows).numpy()
+    offsets = draft_manager.host_kv_cache_block_offsets.numpy()[layout[0], :, 0, :]
+    last_pages = (kv_lens - 1) // tokens_per_block
+    private_from = (kv_lens - q_len) // tokens_per_block
+    old = state.draft_grouping
+    if (
+        old is None
+        or old.num_rows != rows
+        or not np.array_equal(state.draft_table_rows, table_rows)
+        or not _pages_unchanged(state.draft_pages, offsets, table_rows, old.last_pages)
+        or not np.array_equal(old.private_from, private_from)
+        or not np.array_equal(old.last_pages, last_pages)
+    ):
+        width = int(last_pages.max()) + 1
+        host_pages = offsets[table_rows, :width]
+        pages_all = np.clip(
+            host_pages.astype(np.int64) * layout[1] // layout[2], 0, int(pool.size(0)) - 1
+        )
+        state.grouping_counter += 1
+        built = _build_grouping(
+            state.grouping_counter,
+            table_rows,
+            pages_all,
+            kv_lens,
+            tokens_per_block,
+            max_sharing_groups=state.buffers.num_groups - 1,
+            padded_groups=state.buffers.num_groups,
+            q_len=q_len,
+            group_pays=_group_filter(1, state.shape),
+            groupable=_real_row_mask(metadata, rows),
+        )
+        state.draft_grouping = dataclasses.replace(
+            built, q_len=1, qo_indptr=(built.qo_indptr // q_len).astype(np.int32)
+        )
+        state.draft_pages = host_pages
+        state.draft_table_rows = table_rows
+    draft = state.draft_buffers
+    if draft is None or draft.rows != rows or draft.backend != backend:
+        draft = state.draft_buffers = _StepBuffers.create(
+            rows,
+            1,
+            state.shape,
+            _int_env(MAX_GROUPS_ENV, DEFAULT_MAX_GROUPS),
+            int(metadata.host_kv_cache_block_offsets.size(-1)),
+            tokens_per_block,
+            device,
+            backend,
+        )
+    if state.draft_grouping.version != draft.uploaded_version:
+        draft.upload(state.draft_grouping)
+    state.draft_layout = layout
+    state.draft_manager_ref = weakref.ref(draft_manager)
+    if not state.draft_logged:
+        g = state.draft_grouping
+        logger.info(
+            f"{LIB_NAME}: draft layer planned from the draft KV manager: {g.num_sharing} sharing "
+            f"groups, {g.num_placeholder_rows} rows without a shared prefix"
+        )
+
+
 def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
     """Plan an n-sample generation step: group the rows and derive the prefix tables.
 
@@ -1041,6 +1151,10 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
     state.plan = _SamplingPlan(step=state.step_counter, grouping=grouping)
     if grouping.version != buffers.uploaded_version:
         buffers.upload(grouping)
+    if q_len > 1 and backend == "triton":
+        _plan_draft_buffers(
+            state, metadata, grouping, kv_lens, q_len, backend, rows, tokens_per_block, device
+        )
     if not state.logged:
         state.logged = True
         logger.info(
@@ -1183,10 +1297,23 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         # one-model speculative decoding run on this metadata with the draft
         # manager swapped in (and with different token counts); they take the
         # regular kernel.
-        manager_ref = sampling_state.manager_ref
-        if manager_ref is None or manager_ref() is not metadata.kv_cache_manager:
-            return False
         attn = self.attn
+        draft_step = False
+        if (
+            sampling_state.draft_buffers is not None
+            and sampling_state.draft_manager_ref is not None
+            and sampling_state.plan.q_len > 1
+            and q.shape[0] == sampling_state.plan.num_rows
+            and sampling_state.draft_manager_ref() is metadata.kv_cache_manager
+        ):
+            # A chained draft step on the planned separate draft manager.
+            if page_layout(metadata, attn.layer_idx) != sampling_state.draft_layout:
+                return False
+            draft_step = True
+        if not draft_step:
+            manager_ref = sampling_state.manager_ref
+            if manager_ref is None or manager_ref() is not metadata.kv_cache_manager:
+                return False
         layer_shape = (attn.num_heads, attn.num_kv_heads, attn.head_dim)
         if layer_shape != sampling_state.shape:
             # A layer of another shape than the one the step buffers were sized for (a model with
@@ -1199,7 +1326,7 @@ class SamplingSharedPrefixFmha(PhasedFmha):
             )
             return False
         plan = sampling_state.plan
-        return q.shape[0] == plan.num_rows * plan.q_len
+        return draft_step or q.shape[0] == plan.num_rows * plan.q_len
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         self._bind_manager(metadata)
@@ -1225,12 +1352,20 @@ class SamplingSharedPrefixFmha(PhasedFmha):
                 "TrtllmAttentionMetadata.prepare() must run before the forward."
             )
         plan = state.plan
-        buffers = state.buffers
+        draft_step = (
+            state.draft_buffers is not None
+            and state.draft_manager_ref is not None
+            and state.draft_manager_ref() is metadata.kv_cache_manager
+            and plan.q_len > 1
+            and params.num_tokens == plan.num_rows
+        )
+        pool_index = state.draft_layout[0] if draft_step else state.pool_index
+        buffers = state.draft_buffers if draft_step else state.buffers
         num_heads = attn.num_heads
         num_kv_heads = attn.num_kv_heads
         head_dim = attn.head_dim
         rows = plan.num_rows
-        q_len = plan.q_len
+        q_len = 1 if draft_step else plan.q_len
         tokens = params.num_tokens
         if tokens != rows * q_len:
             raise RuntimeError(
@@ -1240,11 +1375,16 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         self._bind_manager(metadata)
         if self._layout is None:
             self._layout = page_layout(metadata, attn.layer_idx)
-        if self._layout != (state.pool_index, state.page_scale, state.page_div):
+        expected_layout = (
+            state.draft_layout
+            if draft_step
+            else (state.pool_index, state.page_scale, state.page_div)
+        )
+        if self._layout != expected_layout:
             raise RuntimeError(
                 f"{type(self).__name__} supports a single KV pool layout per model; layer "
                 f"{attn.layer_idx} uses (pool, scale, divisor) {self._layout} but the plan was "
-                f"built for {(state.pool_index, state.page_scale, state.page_div)}."
+                f"built for {expected_layout}."
             )
         tail = buffers.tail
         pool = self._pool_view(metadata)
@@ -1252,9 +1392,28 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         capturing = torch.cuda.is_current_stream_capturing()
         # Once per step, and recorded by the capture itself: an eager warmup forward of
         # the same step does not put it in the graph.
-        if state.tables_step != plan.step:
+        if draft_step:
+            # Every chained draft step has its own KV lengths: rebuild the tail tables on every
+            # call (device work, recorded by a capture).
+            tail.build_tables(
+                metadata.kv_cache_block_offsets[pool_index, :rows, 0],
+                buffers.perm,
+                buffers.shared,
+                kv_lens,
+                int(metadata.kv_cache_manager.kv_factor),
+                int(metadata.tokens_per_block),
+            )
+            if not state.draft_logged:
+                state.draft_logged = True
+                logger.info(
+                    f"{LIB_NAME}: first draft-layer shared-prefix call (layer {attn.layer_idx}, "
+                    f"{rows} rows, q_len 1, {buffers.backend} kernels)"
+                )
+        if not draft_step and state.tables_step != plan.step:
             _commit_shared(state)
-        if state.tables_step != plan.step or (capturing and not state.tables_captured):
+        if not draft_step and (
+            state.tables_step != plan.step or (capturing and not state.tables_captured)
+        ):
             tail.build_tables(
                 metadata.kv_cache_block_offsets[state.pool_index, :rows, 0],
                 buffers.perm,

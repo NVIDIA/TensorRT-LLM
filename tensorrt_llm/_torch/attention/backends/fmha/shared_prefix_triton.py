@@ -20,8 +20,9 @@ normalized outputs and natural-log LSEs, so grouping, tables, the query gather a
 shared with the FlashAttention-4 path. One kernel serves both halves: a request is a run of query
 tokens over the pages of its table, with an optional causal mask aligned to the end of the
 request's keys. It uses ``tl.dot`` (``mma.sync``), so it runs on every GPU Triton supports with
-bf16 tensor cores, including SM120. It has no split-KV: the grid is one program per
-(request, query tile, head).
+bf16 tensor cores, including SM120. The grid is one program per (request, query tile, head). The
+prefix call gets split-KV by cutting each group's pages into runs (``triton_prefix_splits``); the
+tail call has none.
 """
 
 import os

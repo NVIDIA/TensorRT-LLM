@@ -23,11 +23,15 @@ This feature is a prototype: its settings and metrics may change.
 
 - H100 (SM90) and GB200/B200 (SM100) GPUs run FlashAttention-4 kernels. Other NVIDIA GPUs with bf16
   tensor cores (SM80 and newer, such as RTX PRO 6000 Blackwell, SM120) run a Triton paged-attention
-  kernel without split-KV. The kernel is chosen automatically from the GPU.
+  kernel, with split-KV for the shared prefix and none for each sample's own tokens. The kernel
+  is chosen automatically from the GPU.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`), KV cache block
   reuse, bf16 KV cache.
 - Dense MHA/GQA models with head size 64 or 128 and no sliding window, such as Qwen2 and Qwen3.
-- Linear speculative decoding (for example EAGLE-3) with at least 3 draft tokens per step.
+- Linear speculative decoding (for example EAGLE-3) with at least 3 draft tokens per step. With
+  one-model speculative decoding on the Triton kernels, the draft layer's single-token steps also
+  share the prompt when the draft layer has the same number of attention heads and head size as the
+  target model; otherwise they use the regular kernel.
 - CUDA graphs and the overlap scheduler.
 - Decode-only steps. A step that also carries a prefill does not use shared-prefix attention.
 

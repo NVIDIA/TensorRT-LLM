@@ -1129,6 +1129,195 @@ def test_shared_prefix_attention_graph_replay_is_bit_exact(backend, q_len):
         assert torch.equal(pool, eager_pool)
 
 
+needs_triton_only = pytest.mark.skipif(
+    not (_triton_available() and not _fa4_available()),
+    reason="the draft layer shares the prompt on the Triton kernels, which this GPU does not select",
+)
+
+
+@needs_triton_only
+def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager():
+    """A chained draft step (one query token per row) on a separate draft KV manager, whose page
+    ids differ from the target's, matches a dense float32 reference: eager, in CUDA graph replay
+    with growing KV lengths, and after the sharing groups change."""
+    from tensorrt_llm.functional import PositionEmbeddingType
+
+    dev = torch.device("cuda")
+    heads = kv_heads = 20
+    head_dim, tpb, target_q_len = 128, 32, 9
+    groups, per_group = 2, 64
+    rows = groups * per_group
+    prefix, generated, private, max_blocks = 5312, 1000, 40, 220
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    gen = torch.Generator(device=dev).manual_seed(5)
+
+    prefix_pages = prefix // tpb
+    total_pages = groups * prefix_pages + rows * private + 16
+    pool = torch.randn(
+        total_pages, 2, kv_heads, tpb, head_dim, generator=gen, device=dev
+    ).bfloat16()
+    tables, kv_target = [], []
+    next_page = groups * prefix_pages
+    for g in range(groups):
+        for c in range(per_group):
+            kv = prefix + generated + c % 3  # the target step's KV length, with its 9 tokens
+            blocks = (kv + tpb - 1) // tpb
+            shared = list(range(g * prefix_pages, (g + 1) * prefix_pages))
+            tables.append(shared + list(range(next_page, next_page + blocks - prefix_pages)))
+            next_page += private
+            kv_target.append(kv)
+
+    def block_offsets(page_tables):
+        host = torch.zeros(1, rows, 2, max_blocks, dtype=torch.int32)
+        for r, t in enumerate(page_tables):
+            host[0, r, 0, : len(t)] = torch.tensor(t)
+        return host
+
+    host = block_offsets(tables)
+    offsets = (host * 2).to(dev)
+    kv_dev = torch.tensor(kv_target, dtype=torch.int32, device=dev)
+    # The draft manager has its own pool and its own page ids (a fixed shuffle of the target's).
+    draft_pool = torch.randn(
+        total_pages, 2, kv_heads, tpb, head_dim, generator=gen, device=dev
+    ).bfloat16()
+    shuffle = torch.randperm(total_pages, generator=torch.Generator().manual_seed(3))
+    draft_tables = [[int(shuffle[x]) for x in t] for t in tables]
+    draft_host = block_offsets(draft_tables)
+    draft_offsets = (draft_host * 2).to(dev)
+
+    class Manager(SimpleNamespace):  # a subclass takes the weak reference the library keeps
+        pass
+
+    def make_manager(layer, buffers, host_offsets=None):
+        fields = dict(
+            layer_offsets={layer: 0},
+            kv_factor=2,
+            max_beam_width=1,
+            index_mapper=SimpleNamespace(get_index=lambda rid: rid - 1),
+            layer_to_pool_mapping_dict={0: 0},
+            get_layer_page_index_scale=lambda li: 2,
+            get_buffers=lambda layer_idx, kv_layout: buffers,
+        )
+        if host_offsets is not None:
+            fields.update(tokens_per_block=tpb, host_kv_cache_block_offsets=host_offsets)
+        return Manager(**fields)
+
+    manager = make_manager(0, pool)
+    draft_manager = make_manager(40, draft_pool, draft_host)
+    caches = {}
+
+    class Attn(SimpleNamespace):  # weak-referenced by the library, like the managers
+        def out_head_size(self, is_gen_only):
+            return self.head_dim
+
+    attn = Attn(
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        layer_idx=40,
+        q_scaling=1.0,
+        is_mla_enable=False,
+        position_embedding_type=int(PositionEmbeddingType.learned_absolute),
+        rotary_cos_sin=None,
+    )
+    meta = SimpleNamespace(
+        draft_kv_cache_manager=draft_manager,
+        fmha_plan_caches=caches,
+        kv_cache_manager=manager,
+        request_ids=list(range(1, rows + 1)),
+        host_kv_cache_block_offsets=host,
+        kv_cache_block_offsets=offsets,
+        kv_lens_runtime=torch.tensor(kv_target),
+        kv_lens_cuda_runtime=kv_dev,
+        tokens_per_block=tpb,
+        num_generations=rows,
+        num_contexts=0,
+        num_tokens=rows * target_q_len,
+        seq_lens=torch.full((rows,), target_q_len, dtype=torch.int32),
+        is_cuda_graph=True,
+        max_num_heads_per_kv=1,
+    )
+    lib._plan_sampling_step(meta)
+    state = caches[lib.SAMPLING_KEY]
+    assert state.plan is not None
+    assert state.draft_buffers is not None and state.draft_manager_ref is not None
+    assert state.draft_grouping.num_sharing == groups
+
+    library = lib.SamplingSharedPrefixFmha(attn)
+    draft_meta = SimpleNamespace(**vars(meta))
+    draft_meta.kv_cache_manager = draft_manager
+    draft_meta.kv_cache_block_offsets = draft_offsets
+    draft_meta.host_kv_cache_block_offsets = draft_host
+    width = (heads + 2 * kv_heads) * head_dim
+    qkv = torch.zeros(rows, width, dtype=torch.bfloat16, device=dev)
+    out = torch.zeros(rows, heads * head_dim, dtype=torch.bfloat16, device=dev)
+
+    def params():
+        return SimpleNamespace(
+            qkv_input=qkv, attn=attn, meta=draft_meta, num_tokens=rows, output=out
+        )
+
+    def fresh_inputs():
+        qkv.copy_(torch.randn(rows, width, generator=gen, device=dev).bfloat16())
+
+    def max_error(kv_lens, page_tables):
+        q = qkv[:, : heads * head_dim].view(rows, heads, head_dim)
+        result = out.view(rows, heads, head_dim)
+        worst = 0.0
+        for r in range(0, rows, 7):  # a spread of rows from both groups
+            pages = torch.tensor(page_tables[r], device=dev)
+            kv = draft_pool[pages].permute(0, 3, 1, 2, 4).reshape(-1, 2, kv_heads, head_dim)
+            kv = kv[: kv_lens[r]].float()
+            qr = q[r].float().view(kv_heads, -1, head_dim)
+            scores = torch.einsum("kgd,tkd->kgt", qr, kv[:, 0]) * sm_scale
+            expected = torch.einsum("kgt,tkd->kgd", torch.softmax(scores, -1), kv[:, 1])
+            worst = max(
+                worst, (result[r].float() - expected.reshape(heads, head_dim)).abs().max().item()
+            )
+        return worst
+
+    tolerance = 2e-2
+    kv_draft = [k - 3 for k in kv_target]  # a chained draft step attends below the target step
+    kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+    fresh_inputs()
+    library.run_generation(params())
+    torch.cuda.synchronize()
+    assert max_error(kv_draft, draft_tables) < tolerance, "eager draft step"
+
+    graph = torch.cuda.CUDAGraph()
+    fresh_inputs()
+    with torch.cuda.graph(graph):
+        library.run_generation(params())
+    for step in range(1, 4):  # replay with growing KV lengths and fresh inputs
+        kv_draft = [k - 3 + step for k in kv_target]
+        kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+        fresh_inputs()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert max_error(kv_draft, draft_tables) < tolerance, f"graph replay {step}"
+
+    # The groups change: only the first group keeps a shared prompt; the other rows get unrelated
+    # page orders, so they share nothing.
+    rnd = np.random.default_rng(9)
+    tables2 = [list(t) for t in tables]
+    for r in range(per_group, rows):
+        head = tables2[r][:prefix_pages]
+        rnd.shuffle(head)
+        tables2[r][:prefix_pages] = head
+    draft_tables2 = [[int(shuffle[x]) for x in t] for t in tables2]
+    host.copy_(block_offsets(tables2))
+    draft_host.copy_(block_offsets(draft_tables2))
+    offsets.copy_(host * 2)
+    draft_offsets.copy_(draft_host * 2)
+    lib._plan_sampling_step(meta)
+    kv_draft = [k - 3 + 5 for k in kv_target]
+    kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+    fresh_inputs()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert max_error(kv_draft, draft_tables2) < tolerance, "replay after the groups changed"
+
+
 def test_fa4_prefix_splits_follow_the_grid():
     from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import fa4_prefix_splits
 
