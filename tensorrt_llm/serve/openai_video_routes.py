@@ -395,14 +395,17 @@ class _VideoRoutesMixin:
                 return path_error
 
             params = await self._parse_visual_gen_params(request)
-            # Synchronously validate the resolved params against the
-            # loaded pipeline's extra-param specs / declared defaults
-            # so unknown ``extra_params`` keys and similar engine-side
-            # rejections surface as HTTP 400 here instead of becoming
-            # a queued job whose background task later fails.
+            # Validate the resolved params against the loaded pipeline's
+            # extra-param specs / declared defaults before the job is
+            # queued, so unknown ``extra_params`` keys and similar
+            # engine-side rejections surface as HTTP 400 here instead of
+            # becoming a queued job whose background task later fails.
+            # Spec validators may inspect request media (for example
+            # demux camera videos), so this runs in a worker thread.
             from tensorrt_llm.visual_gen.params import validate_visual_gen_params
 
-            validate_visual_gen_params(
+            await asyncio.to_thread(
+                validate_visual_gen_params,
                 params,
                 declared_defaults=self.generator.executor.default_generation_params,
                 extra_param_specs=self.generator.executor.extra_param_specs,

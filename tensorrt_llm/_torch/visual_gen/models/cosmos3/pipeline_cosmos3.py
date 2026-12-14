@@ -82,7 +82,14 @@ from .defaults import (
     _normalize_condition_video_latent_indexes,
     find_closest_target_size,
 )
-from .guardrails import check_video_safety, download_guardrail_checkpoint
+from .guardrails import (
+    COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT,
+    COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT,
+    check_video_safety,
+    guardrail_offload_components,
+    is_text_blocked,
+    load_safety_checker,
+)
 from .negative_prompt import COSMOS3_VIDEO_NEGATIVE_PROMPT
 from .overrides import COSMOS3_OVERRIDES
 from .parameter_resolver import ParameterResolver, RequestParameters
@@ -232,10 +239,8 @@ TRTLLM_DISABLE_COSMOS3_GUARDRAILS = os.environ.get("TRTLLM_DISABLE_COSMOS3_GUARD
 # the small shared embeddings/projections/norms stay resident on GPU.
 COSMOS3_REASONER_OFFLOAD_COMPONENT = "reasoner"
 COSMOS3_GENERATOR_OFFLOAD_COMPONENT = "generator"
-# Opt-in guardrail offload components (rank 0 only): the Qwen3Guard text checker and
-# the RetinaFace video face-blur model. Kept out of the CPU defaults below.
-COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT = "text_guardrail"
-COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT = "video_guardrail"
+# The opt-in guardrail offload components (COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT,
+# COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT) are kept out of the CPU defaults below.
 _COSMOS3_DEFAULT_OFFLOAD_STAGES = (
     (COSMOS3_REASONER_OFFLOAD_COMPONENT,),
     (COSMOS3_GENERATOR_OFFLOAD_COMPONENT,),
@@ -405,7 +410,15 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         # from the checkpoint's scheduler.
         self.sampling = Cosmos3SamplingPolicy()
         self.use_native_flow_schedule = False
-        self.family = resolve_arch_recipe(primary_pretrained_config).name
+        recipe = resolve_arch_recipe(primary_pretrained_config)
+        if recipe.multiview:
+            raise ValueError(
+                "Cosmos3 multiview (camera-rig) checkpoints are served by "
+                "Cosmos3MultiviewPipeline, not Cosmos3OmniMoTPipeline. "
+                "Cosmos3MultiviewPipeline supports nvidia/Cosmos3-Nano-Transfer-Auto; other "
+                "camera-rig checkpoints, such as Cosmos3-Nano-Sim-Auto, are not supported."
+            )
+        self.family = recipe.name
         self._resolver: Optional[ParameterResolver] = None
         # Schedulers are identified by their resolved (grid, flow_shift, stream) recipe
         self._scheduler_cache: dict = {}
@@ -529,19 +542,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         if vae is not None:
             components[PipelineComponent.VAE.value] = vae
 
-        # Guardrails (rank 0 only). CosmosSafetyChecker is an nn.Module but its
-        # GuardrailRunner children are plain objects, so expose the real safety
-        # nn.Modules (Qwen3Guard, RetinaFaceFilter) wrapped in a ModuleList.
-        safety_checker = getattr(self, "safety_checker", None)
-        if safety_checker is not None:
-            for component_name, runner in (
-                (COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT, safety_checker.text_guardrail),
-                (COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT, safety_checker.video_guardrail),
-            ):
-                modules = [m for m in runner.models if isinstance(m, nn.Module)]
-                if modules:
-                    components[component_name] = nn.ModuleList(modules)
-
+        # Guardrails (rank 0 only).
+        components.update(guardrail_offload_components(getattr(self, "safety_checker", None)))
         return components
 
     def extra_offload_component_names(self) -> set[str]:
@@ -647,28 +649,10 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         global TRTLLM_DISABLE_COSMOS3_GUARDRAILS
         TRTLLM_DISABLE_COSMOS3_GUARDRAILS = guardrails_disabled
         if not TRTLLM_DISABLE_COSMOS3_GUARDRAILS:
-            # lazy import
-            try:
-                from cosmos_guardrail import CosmosSafetyChecker
-            except (ImportError, ModuleNotFoundError):
-                raise ValueError(
-                    "Cosmos Guardrail is not installed. This is in violation of the "
-                    "[NVIDIA Open Model License Agreement]"
-                    "(https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license). "
-                    "Please run the following installation commands or "
-                    "explicitly disable guardrails by setting TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1 "
-                    "(user is responsible for deploying the model without guardrails). "
-                    "- `pip install cosmos_guardrail==0.3.2 && pip uninstall opencv-python "
-                    "&& pip install opencv-python-headless`"
-                )
-            # Guardrails are only evaluated on rank 0; load them only there to avoid
-            # dead model weights occupying GPU memory on every other rank.
-            if self.rank == 0:
-                # the download guardrail checkpoint will bypass CosmosSafetyChecker's checkpoint download.
-                # Both will use HF_HOME as the cache directory.
-                download_guardrail_checkpoint()
-                self.safety_checker = CosmosSafetyChecker()
-                self.safety_checker.to(device)
+            # Raises on every rank if cosmos_guardrail is missing; loads on rank 0 only.
+            safety_checker = load_safety_checker(self.rank, device)
+            if safety_checker is not None:
+                self.safety_checker = safety_checker
 
         if self.vae_scale_factor_spatial is not None:
             self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
@@ -1853,21 +1837,17 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         use_guardrails: bool,
     ) -> bool:
         """Run the rank-zero text guardrail and broadcast its decision."""
-        text_blocked = torch.zeros((), device=self.device, dtype=torch.int32)
-        if self.rank == 0 and use_guardrails and self.safety_checker is not None:
-            prompts_to_check = list(prompt)
-            if negative_prompt is not None:
-                prompts_to_check.append(negative_prompt)
-            with self.offloader.context_if_requested(COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT):
-                for value in prompts_to_check:
-                    if not self.safety_checker.check_text_safety(value):
-                        logger.warning("Text guardrail blocked prompt")
-                        text_blocked.fill_(1)
-                        break
-
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.broadcast(text_blocked, src=0)
-        return bool(text_blocked.item())
+        prompts_to_check = list(prompt)
+        if negative_prompt is not None:
+            prompts_to_check.append(negative_prompt)
+        return is_text_blocked(
+            prompts_to_check,
+            self.safety_checker if self.rank == 0 and use_guardrails else None,
+            device=self.device,
+            offload_context=lambda: self.offloader.context_if_requested(
+                COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT
+            ),
+        )
 
     def _tokenize_request_prompts(
         self,
