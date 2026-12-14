@@ -1743,8 +1743,7 @@ def fused_router_gemm_quant_route(
         count_rows: Optional contiguous 1D int8 CUDA per-row count mask.
         count_row_offset: Non-negative starting global row index for warmup counting.
         unrouted_u8: Optional contiguous 1B-element CUDA mask (``numel >= M``) zeroing rows.
-        use_pdl: Accepted for callers sharing launch options. V4 requires serial launch
-            because overlapping grids can deadlock on 2-CTA TMEM allocation.
+        use_pdl: Accepted for compatibility. V4 uses stream ordering for successive 2-CTA grids.
         shared_nvfp4_sf: Optional 1B-element CUDA 128x4 swizzled NVFP4 scales (mutually exclusive
             with MXFP8 outputs).
         live_row_word: Optional 1-element int32 CUDA live-row word (``moe/live_rows.py``, requires

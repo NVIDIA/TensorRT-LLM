@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4 routing fused with NVFP4 input quantization against the unfused launches."""
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -69,25 +71,33 @@ def _assert_equal(actual, expected):
         torch.testing.assert_close(got, want, atol=0, rtol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("num_tokens", [768, 1025, 1536])
+@pytest.mark.parametrize(
+    ("num_tokens", "use_partials", "with_mx", "pdl"),
+    [
+        (768, True, True, True),
+        (768, False, True, True),
+        (1280, True, False, False),
+        (1536, False, True, True),
+    ],
+)
 @torch.inference_mode()
-def test_sm103_high_m_route_quant_v4_bitwise_and_graph(num_tokens, monkeypatch):
-    """Check default High-M dispatch, staged writes, counters and both quantized layouts."""
-    from tensorrt_llm._torch.custom_ops.router_logit_partials import applies, router_logit_partials
+def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
+    num_tokens: int, use_partials: bool, with_mx: bool, pdl: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check native dispatch and four-partial fallback against the CuTe graph outputs."""
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import router_logit_partials
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
 
     if not decode_moe.sm103_lowm_moe_supported():
         pytest.skip("Requires GB300 with native SM103 MoE kernels")
-    monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
+    monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", pdl)
 
     logits, bias, x, scale = _inputs(num_tokens, seed=17)
     logits[0].zero_()
-    bias[:16] = 20
-    x[1, :32] = 0
+    bias[::64] = 20
+    x[0].zero_()
     gate = torch.randn_like(x[:NUM_EXPERTS])
-    use_partials = applies(x, gate)
-    assert use_partials == (num_tokens <= 1280)
     bucket = num_tokens + 33
     mx_scale_bytes = ((num_tokens + 127) // 128) * 128 * HIDDEN // 32
     word = torch.tensor([(num_tokens << 16) | (num_tokens - 1)], device=x.device, dtype=torch.int32)
@@ -95,72 +105,59 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(num_tokens, monkeypatch):
     bound = torch.tensor([num_tokens], device=x.device, dtype=torch.int32)
     remap = torch.arange(NUM_EXPERTS, device=x.device, dtype=torch.int32).flip(0)
 
-    def make_buffers():
+    def run(native: bool) -> tuple[torch.Tensor, ...]:
         staged = (
             torch.full((bucket, TOP_K), 9, dtype=torch.int64, device=x.device),
             torch.empty((bucket, TOP_K), dtype=torch.float32, device=x.device),
             torch.empty((bucket, HIDDEN // 2), dtype=torch.uint8, device=x.device),
             torch.empty((bucket, HIDDEN // 16), dtype=torch.uint8, device=x.device),
         )
-        mx = (
-            torch.empty_like(x, dtype=torch.float8_e4m3fn),
-            torch.full((mx_scale_bytes,), 255, dtype=torch.uint8, device=x.device),
-        )
+        mx = None
+        if with_mx:
+            mx = (
+                torch.empty_like(x, dtype=torch.float8_e4m3fn),
+                torch.full((mx_scale_bytes,), 255, dtype=torch.uint8, device=x.device),
+            )
         hist = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device=x.device)
-        return staged, mx, hist
-
-    args = (x, scale, TOP_K, SCALING, torch.float32)
-
-    def run(buffers):
-        staged, mx, hist = buffers
-        hist.zero_()
         result = rq.dsv4_route_nvfp4_quant(
             router_logit_partials(x, gate) if use_partials else logits,
             bias,
-            *args,
+            x,
+            scale,
+            TOP_K,
+            SCALING,
+            torch.float32,
             staged=staged,
             mxfp8=mx,
             counters=(hist, present, bound, None, 0),
             slot_of_expert=remap,
             live_row_word=word,
+            native_sm103=native,
         )
         routed_weights = staged[1].flatten()[:NUM_EXPERTS].view(1, NUM_EXPERTS)
         downstream = rq.dsv4_route(routed_weights, bias, TOP_K, SCALING, torch.float32, HIDDEN)
-        return (*result[:4], *downstream[:2])
+        packed_mx = (mx[0].view(torch.uint8), mx[1]) if mx is not None else ()
+        return (*result[:4], *downstream[:2], staged[0], staged[1], hist, *packed_mx)
 
-    reference = make_buffers()
-    native = make_buffers()
-    native_calls = []
+    native_calls: list[bool] = []
     op = torch.ops.trtllm.sm103_lowm_route_quant
 
-    def spy(*args):
-        native_calls.append(args[-3])
-        return op(*args)
+    def spy(*op_args: Any) -> None:
+        native_calls.append(op_args[-3])
+        op(*op_args)
 
     monkeypatch.setattr(torch.ops.trtllm, "sm103_lowm_route_quant", spy)
-    run(native)
+    run(native=True)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = run(native)
+        actual = run(native=True)
     x[2, :32] = 1
     graph.replay()
-    assert native_calls == [True, True]
-    with monkeypatch.context() as mp:
-        mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda device=None: False)
-        expected = run(reference)
+    expected = run(native=False)
+    assert native_calls == ([True, True] if num_tokens >= 1280 else [])
 
     _assert_equal(actual, expected)
     assert torch.equal(actual[1].view(torch.int32), expected[1].view(torch.int32))
-    _assert_equal(
-        (native[0][0], native[0][1], native[1][0].view(torch.uint8), native[1][1], native[2]),
-        (
-            reference[0][0],
-            reference[0][1],
-            reference[1][0].view(torch.uint8),
-            reference[1][1],
-            reference[2],
-        ),
-    )
 
 
 @pytest.mark.parametrize("num_tokens", [1280, 32768])

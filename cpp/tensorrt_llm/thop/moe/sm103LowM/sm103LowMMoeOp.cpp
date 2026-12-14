@@ -372,14 +372,6 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
             "sm103_lowm_route_quant: live_row_word must be a single contiguous CUDA int32 element");
     }
 
-    if (useHighM)
-    {
-        TORCH_CHECK((splits == 1 || splits == 2 || splits == 4) && rowStride % 4 == 0 && splitStride % 4 == 0
-                && hiddenSize == 5120 && numExperts == 384 && topK == 6
-                && reinterpret_cast<uintptr_t>(parts.data_ptr()) % 16 == 0
-                && reinterpret_cast<uintptr_t>(bias.data_ptr()) % 16 == 0,
-            "SM103 high-M RouteQuant expects aligned logits with 1, 2, or 4 splits, E=384, H=5120 and topK=6");
-    }
     TORCH_CHECK(xMx.has_value() == xMxScale.has_value() && (useHighM || !xMx.has_value()),
         "RouteQuant requires both MXFP8 outputs on the high-M path");
     if (xMx.has_value())

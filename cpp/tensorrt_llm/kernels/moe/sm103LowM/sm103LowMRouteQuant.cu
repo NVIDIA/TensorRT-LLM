@@ -806,6 +806,11 @@ void runLowMRouteQuant(LowMRouteQuantParams const& params, cudaStream_t stream)
 
     if (params.useHighM)
     {
+        TLLM_CHECK_WITH_INFO(params.numExperts == kHighExperts && params.hiddenSize == kHighHidden
+                && params.topK == kHighTopK && params.rowStride % 4 == 0 && params.splitStride % 4 == 0
+                && reinterpret_cast<uintptr_t>(params.parts) % 16 == 0
+                && reinterpret_cast<uintptr_t>(params.bias) % 16 == 0,
+            "SM103 high-M RouteQuant requires aligned logits, E=384, H=5120 and topK=6");
         auto launch = [&](auto splits, auto pdl, auto mx)
         {
             launchRouteQuantImpl<decltype(splits)::value, 12, decltype(pdl)::value, true, decltype(mx)::value>(
@@ -826,7 +831,6 @@ void runLowMRouteQuant(LowMRouteQuantParams const& params, cudaStream_t stream)
         {
             switch (params.splits)
             {
-            case 4: dispatch(std::integral_constant<int, 4>{}, pdl); break;
             case 2: dispatch(std::integral_constant<int, 2>{}, pdl); break;
             case 1: dispatch(std::integral_constant<int, 1>{}, pdl); break;
             default: TLLM_THROW("SM103 high-M RouteQuant: unsupported splits=%d", params.splits);
