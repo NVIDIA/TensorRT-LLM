@@ -36,31 +36,28 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
         )
 
     reference()
+    op, cache = q.CSA2_FP8_QUERY_AUTOTUNED_OP, tuner.profiling_cache
+    shapes = tuple(t.shape for t in args)
 
     def key(runner: q.FP8QueryGemmRunner) -> tuple:
-        return tuner.profiling_cache.get_cache_key(
-            q.CSA2_FP8_QUERY_AUTOTUNED_OP,
-            runner,
-            tuple(t.shape for t in args),
-            runner.tuning_config,
-        )
+        return cache.get_cache_key(op, runner, shapes, runner.tuning_config)
 
     legacy_runner = q.FP8QueryGemmRunner(False, args[5].dtype)
     compiled = None
     compiled_key = (args[0].get_device(), args[5].dtype)
     if m != 1536:
         tmem_runner = q._TmemAQueryGemmRunner(False, args[5].dtype)
-        tuner.profiling_cache[key(tmem_runner)] = (1, q._TMEM_A_TACTIC_INDEX, 0.1)
+        cache[key(tmem_runner)] = (1, q._TMEM_A_TACTIC_INDEX, 0.1)
     if m == 16639:
         cold_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(cold_graph):
             assert q.fp8_query_gemm(*args, out, tune=False)
         cold_graph.replay()
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
-        tuner.profiling_cache[key(legacy_runner)] = (0, 6, 0.2)
+        cache[key(legacy_runner)] = (0, 6, 0.2)
         assert q.fp8_query_gemm(*args, out, tune=False)
         assert not qb_tmem_a_sm103._COMPILED
-        tuner.profiling_cache.drop_entry(key(legacy_runner))
+        cache.drop_entry(key(legacy_runner))
         warm_args = _problem(16384, 64, 1280, seed=16384)
         assert qb_tmem_a_sm103.run_qb_tmem_a_sm103(warm_args, out[:16384])
         compiled = qb_tmem_a_sm103._COMPILED[compiled_key]
@@ -73,7 +70,7 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
         tactic = q._HIGH_QUERY_TACTIC_INDEX
         assert tactic in runner.get_valid_tactics(list(args), None)
         assert key(runner)[:-1] == key(legacy_runner)
-        tuner.profiling_cache[key(runner)] = (0, tactic, 0.1)
+        cache[key(runner)] = (0, tactic, 0.1)
         amax_runner = q.FP8QueryGemmRunner(True, args[5].dtype, high_tactic=True)
         assert tactic not in amax_runner.get_valid_tactics(list(args), None)
         amax = torch.zeros(1, device=out.device, dtype=torch.int32)
@@ -118,31 +115,29 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     inputs = list(_problem(4096, 64, 1280, seed=63)[:4])
     native = ("trtllm_cutlass",)
+    tuning_backends = (*native, "cublaslt")
+    small_inputs = [inputs[0][:-128], inputs[1][: 3968 * (1280 // 32)], *inputs[2:]]
     backends = (*projection.projection_backends(4096, MXFP8_DEFAULT_BACKENDS), "cublaslt")
     runner = CSA2QbMXFP8GemmRunner(torch.bfloat16, backends)
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
-    key = tuner.profiling_cache.get_cache_key(
-        CSA2_QB_MXFP8_AUTOTUNED_OP, runner, tuple(x.shape for x in inputs), runner.tuning_config
-    )
+    op, cache = CSA2_QB_MXFP8_AUTOTUNED_OP, tuner.profiling_cache
+    key = cache.get_cache_key(op, runner, tuple(x.shape for x in inputs), runner.tuning_config)
     tactic = ("cublaslt", 0)
     assert tactic in runner.get_valid_tactics(inputs, None)
     for i in (1, 3):
-        scale = inputs[i]
         bad = inputs.copy()
-        bad[i] = scale.new_empty((scale.numel() + 1,))[1:].view_as(scale)
+        bad[i] = bad[i].new_empty((bad[i].numel() + 1,))[1:].view_as(bad[i])
         assert tactic not in runner.get_valid_tactics(bad, None)
-    tuner.profiling_cache.add_independent_op(
-        CSA2_QB_MXFP8_AUTOTUNED_OP, strategy=runner.tuning_config.distributed_tuning_strategy
-    )
-    tuner.profiling_cache[key] = (0, tactic, 0.1)
+    cache.add_independent_op(op, strategy=runner.tuning_config.distributed_tuning_strategy)
+    cache[key] = (0, tactic, 0.1)
     path = tmp_path / "qb-tactics.json"
-    tuner.profiling_cache.save_cache(path, rank=0)
+    cache.save_cache(path, rank=0)
 
     rank_1_cache = AutoTuner().profiling_cache
     rank_1_cache.load_cache(path, rank=1)
-    assert key not in rank_1_cache.get_specific_custom_op(CSA2_QB_MXFP8_AUTOTUNED_OP)
-    tuner.profiling_cache.load_cache(path, rank=0)
+    assert key not in rank_1_cache.get_specific_custom_op(op)
+    cache.load_cache(path, rank=0)
 
     attention = Mock(_fuse_q_norm_quant=True, _lowm_projects=Mock(return_value=False))
     attention._small_m.return_value = False
@@ -166,11 +161,11 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         run.reset_mock()
         with torch.cuda.graph(graph):
             captured = project()
-        run.assert_called_once()
         assert run.call_args.kwargs["tactic"] == 0
-        run.reset_mock()
         expected = project(native)
-        run.assert_not_called()
+        fallback = CSA2QbMXFP8GemmRunner(torch.bfloat16, tuning_backends)
+        assert torch.equal(fallback(small_inputs, tactic=tactic), fallback(small_inputs, tactic=-1))
+        run.assert_called_once()
         with pytest.raises(ValueError, match="Invalid MXFP8 allowed backends"):
             project(())
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
@@ -179,13 +174,14 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     expected = project(native)
     assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
 
-    small_inputs = [inputs[0][:-128], inputs[1][: 3968 * (1280 // 32)], *inputs[2:]]
+    profile_kernel = tuner._profile_single_kernel
     with (
         patch.object(tuner, "_is_distributed", return_value=True),
         patch.object(tuner, "_hit_on_all_ranks", side_effect=AssertionError("Q-B collective")),
+        patch.object(tuner, "_profile_single_kernel", wraps=profile_kernel) as profile,
         autotune(),
     ):
-        projection.mxfp8_query_gemm(
-            *small_inputs, allowed_backends=(*native, "cublaslt"), query_b=True
-        )
-    assert len(tuner.profiling_cache.get_specific_custom_op(CSA2_QB_MXFP8_AUTOTUNED_OP)) == 2
+        for tensors in (small_inputs, inputs):
+            projection.mxfp8_query_gemm(*tensors, allowed_backends=tuning_backends, query_b=True)
+    assert any(call.kwargs["tactic"] == tactic for call in profile.call_args_list)
+    assert len(cache.get_specific_custom_op(op)) == 3
