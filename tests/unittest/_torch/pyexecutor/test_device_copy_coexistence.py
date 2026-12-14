@@ -114,6 +114,7 @@ def test_a_static_input_copy_with_a_copier_is_merged_through_its_site():
     assert dst.tolist() == [0, 1, 2, 3]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_copier", [False, True])
 def test_helix_param_updates_route_through_device_copy_or_step_inputs(monkeypatch, use_copier):
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -146,6 +147,7 @@ def test_helix_param_updates_route_through_device_copy_or_step_inputs(monkeypatc
         assert calls == [("pack", 2), ("pack", 2), ("pack", 2)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_copier", [False, True])
 @pytest.mark.parametrize("adp_idle", [False, True])
 def test_token_inputs_coexistence_and_attention_dp_idle_unwritten_rows(
@@ -217,6 +219,7 @@ def test_token_inputs_coexistence_and_attention_dp_idle_unwritten_rows(
     assert zero_spans == ([] if adp_idle else [(2, 3)])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_copier", [False, True])
 def test_spec_batch_slot_ids_coexistence(monkeypatch, use_copier):
     from tensorrt_llm._torch.speculative import interface as spec_iface

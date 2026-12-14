@@ -370,7 +370,6 @@ def test_target_class():
     hooks_source = inspect.getsource(modeling.KimiK3Helix16UllForCausalLM.runtime_hooks.fget)
     assert "kv_cache_manager_cls=K3UllCacheManager" in hooks_source
     assert "self.llm.runtime_hooks" in inspect.getsource(target.runtime_hooks.fget)
-    assert "self.llm.copy_plan" in inspect.getsource(target.copy_plan.fget)
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common import (

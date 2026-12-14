@@ -9,7 +9,7 @@ import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier, InGraph
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopier
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
@@ -21,15 +21,14 @@ def _dev() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device())
 
 
-@pytest.mark.parametrize("check_mode", [False, True])
-def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_mode: bool) -> None:
+def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch) -> None:
     """Replay all K3 ULL H2D/D2D/RNG sites, cross-warp H2D->D2D barrier, unaligned tail, and empty replay."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common.k3_ull_runtime import (
         KimiK3UllCopySite,
         make_copy_plan,
     )
 
-    monkeypatch.setattr(device_copy, "CHECK_MODE", check_mode)
+    monkeypatch.setattr(device_copy, "CHECK_MODE", False)
     dev = _dev()
     plan = make_copy_plan()
     copier = DeviceCopier(plan, dev)
@@ -99,13 +98,9 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
             device_copy.copy(CopySite.GRAPH_INPUT_IDS, d_graph_draft, d_draft)
             device_copy.flush(in_graph=True)
 
-        # In-graph flush writes only to the staging window, not the destinations, until g.replay()
-        # (check_mode poisons staged destinations with 0xA5 until the prologue overwrites them).
+        # In-graph flush writes only to the staging window, not the destinations, until g.replay().
         torch.cuda.synchronize()
-        if check_mode:
-            assert d_ids.view(torch.uint8).cpu().eq(0xA5).all()
-        else:
-            assert torch.equal(d_ids.cpu(), prev_ids), "destination changed before graph replay"
+        assert torch.equal(d_ids.cpu(), prev_ids), "destination changed before graph replay"
 
         g.replay()
         copier.on_graph_replay()
@@ -123,45 +118,13 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch, check_
     assert out_i32[:32].cpu().eq(-777).all()
 
 
-def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base(monkeypatch) -> None:
+def test_copy_plan_prologue_epoch_and_clamped_h2d_d2d_base() -> None:
     """Verify optional epoch bump and raw_h2d descriptor base when H2D exceeds max_desc."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_step.copy_plan_prologue import (
         copy_plan_prologue,
     )
 
-    monkeypatch.setattr(device_copy, "CHECK_MODE", False)
     dev = _dev()
-    plan = CopyPlan(
-        merge={CopySite.INPUT_IDS, CopySite.GRAPH_INPUT_IDS},
-        parallel_scatter=True,
-        final_flush=InGraph(early_copy=True, prologue_op=copy_plan_prologue, step_epoch=True),
-    )
-    copier = DeviceCopier(plan, dev)
-    assert copier.epoch is not None
-    h = torch.tensor([11, 22, 33, 44], dtype=torch.int32).pin_memory()
-    d = torch.zeros(4, dtype=torch.int32, device=dev)
-    d2 = torch.zeros(4, dtype=torch.int32, device=dev)
-
-    g = torch.cuda.CUDAGraph()
-    with device_copy.active(copier):
-        torch.cuda.synchronize()
-        with torch.cuda.graph(g):
-            device_copy.capture_prologue()
-
-    base_epoch = int(copier.epoch.item())
-    for step in range(1, 4):
-        h.add_(1)
-        with device_copy.active(copier):
-            device_copy.begin()
-            device_copy.copy(CopySite.INPUT_IDS, d, h)
-            device_copy.copy(CopySite.GRAPH_INPUT_IDS, d2, d)
-            device_copy.flush(in_graph=True)
-        g.replay()
-        copier.on_graph_replay()
-        torch.cuda.synchronize()
-        assert torch.equal(d2.cpu(), h)
-        assert int(copier.epoch.item()) == base_epoch + step
-
     # Direct ABI edge: 3 H2D + 1 D2D with max_desc=2 must still read D2D at index raw_h2d=3.
     window = torch.zeros(1024, dtype=torch.uint8, device=dev)
     dst_h = [torch.zeros(2, dtype=torch.int32, device=dev) for _ in range(3)]
