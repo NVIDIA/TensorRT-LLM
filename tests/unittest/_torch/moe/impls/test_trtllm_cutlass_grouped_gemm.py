@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from _torch.helpers import isolate_autotuner_cache
+from _torch.helpers import assert_autotuned, assert_autotuner_cache_hit, isolate_autotuner_cache
 from _torch.moe.moe_test_utils import MoeModelConfig, MoeTestFamily
 from _torch.moe.quantize_utils import (
     W4A8AWQQuantizeUtil,
@@ -97,6 +97,8 @@ def test_sm107_bf16_moe_preserves_tuned_tactic(monkeypatch: pytest.MonkeyPatch) 
 
 
 class _W4A8Checkpoint(NamedTuple):
+    """A live MoE case with paired checkpoint and reference weights."""
+
     moe: MoE
     quantize_util: W4A8AWQQuantizeUtil
     weights: dict[str, torch.Tensor]
@@ -147,6 +149,12 @@ def _w4a8_checkpoint(
     pre_quant_scale: bool | None,
     shape: MoeModelConfig = MoeModelConfig(2, 1, 2048, 768),
 ) -> Iterator[_W4A8Checkpoint]:
+    """Build a case that preserves omitted metadata or rejects missing required scales.
+
+    None retains non-unit stored smoothing without declaring the field. Explicit
+    booleans omit stored vectors and use unit reference vectors; True exercises
+    the required-scale error, while False exercises the optional-scale forward.
+    """
     if not torch.cuda.is_available() or get_sm_version() not in (89, 90):
         pytest.skip("CUTLASS W4A8 ModelOpt scales require SM89 or SM90")
     if not collect_moe_environment().oss_cutlass_moe:
@@ -171,7 +179,6 @@ def _w4a8_checkpoint(
             hidden_size=shape.hidden_size,
             quant_config=quant_config,
         )
-        quantize_util.weight_loading_mode = MoEWeightLoadingMode.VANILLA
         model_config = _w4a8_model_config(
             num_experts=shape.num_experts,
             hidden_size=shape.hidden_size,
@@ -250,17 +257,18 @@ def _check_w4a8_forward(checkpoint: _W4A8Checkpoint) -> None:
     checkpoint.moe.post_load_weights()
     checkpoint.moe.cuda()
     reference = checkpoint.quantize_util.create_ref_module(checkpoint.moe.routing_method)
-    reference.moe_tp_size = checkpoint.moe.mapping.moe_tp_size
     reference.load_weights([checkpoint.reference_weights])
-    reference.cuda()
     with torch.inference_mode():
         expected = reference(checkpoint.inputs, checkpoint.router_logits)
     with torch.inference_mode(), autotune(cache_path=None):
         output = checkpoint.moe(checkpoint.inputs, checkpoint.router_logits)
         torch.cuda.synchronize()
         assert torch.isfinite(output).all()
+    assert_autotuned(AutoTuner.get())
     with torch.inference_mode():
-        output = checkpoint.moe(checkpoint.inputs, checkpoint.router_logits)
+        output = assert_autotuner_cache_hit(
+            AutoTuner.get(), lambda: checkpoint.moe(checkpoint.inputs, checkpoint.router_logits)
+        )
         torch.cuda.synchronize()
         assert torch.isfinite(output).all()
         reference.check_accuracy(output, expected)
@@ -308,32 +316,34 @@ def test_w4a8_reference_sm89_rounding(
 
 
 @pytest.mark.parametrize("fuse_swiglu_quantization", [False, True])
-@pytest.mark.parametrize("scalar_input_scale", [False, True])
 @pytest.mark.parametrize(
     "dtype,gate_scale,up_scale,input_scale,pre_quant_scale,expected_fused,expected_separate",
     [
         # BF16 unit guards early SwiGLU narrowing; combined guards separately rounded scales.
-        # BF16 separate guards backbone-rounded reciprocal multiplication. FP16 rows are
+        # BF16 separate guards FP32 activation multiplication with a scalar scale. FP16 rows are
         # dtype/shape controls, not division-versus-reciprocal rounding counterexamples.
-        pytest.param(torch.bfloat16, 0.4375, 0.125, 1.0, 1.0, 0.03515625, 0.03125, id="bf16-unit"),
         pytest.param(
-            torch.float16, 0.4375, 0.125, 1.0, 1.0, 0.03515625, 0.03515625, id="fp16-unit"
+            torch.bfloat16, 0.4375, 0.125, (1.0,), 1.0, 0.03515625, 0.03125, id="bf16-unit"
         ),
-        pytest.param(torch.bfloat16, 1.125, 1.25, 0.09375, 1.5, 1.5, 1.5, id="bf16-combined"),
-        pytest.param(torch.float16, 1.125, 1.25, 0.09375, 1.5, 1.5, 1.5, id="fp16-combined"),
         pytest.param(
-            torch.bfloat16, 2.75, 0.6875, 0.09375, 1.0, 1.6875, 1.6875, id="bf16-separate"
+            torch.float16, 0.4375, 0.125, (1.0,), 1.0, 0.03515625, 0.03515625, id="fp16-unit"
         ),
-        pytest.param(torch.float16, 2.75, 0.6875, 0.09375, 1.0, 1.6875, 1.6875, id="fp16-separate"),
+        pytest.param(torch.bfloat16, 1.125, 1.25, (0.09375,), 1.5, 1.5, 1.5, id="bf16-combined"),
+        pytest.param(torch.float16, 1.125, 1.25, (0.09375,), 1.5, 1.5, 1.5, id="fp16-combined"),
+        pytest.param(
+            torch.bfloat16, 2.75, 0.6875, 79 / 1024, 1.0, 1.6953125, 1.6953125, id="bf16-separate"
+        ),
+        pytest.param(
+            torch.float16, 2.75, 0.6875, (0.09375,), 1.0, 1.6875, 1.6875, id="fp16-separate"
+        ),
     ],
 )
 def test_w4a8_reference_sm89_swiglu_rounding(
     fuse_swiglu_quantization: bool,
-    scalar_input_scale: bool,
     dtype: torch.dtype,
     gate_scale: float,
     up_scale: float,
-    input_scale: float,
+    input_scale: float | tuple[float],
     pre_quant_scale: float,
     expected_fused: float,
     expected_separate: float,
@@ -357,12 +367,10 @@ def test_w4a8_reference_sm89_swiglu_rounding(
         weights[f"{prefix}.weight_scale"] = torch.full(
             (dim, 1), group_scale, dtype=torch.float32, device="cuda"
         )
-        weights[f"{prefix}.input_scale"] = torch.ones(
-            () if scalar_input_scale else (1,), dtype=torch.float32, device="cuda"
-        )
+        weights[f"{prefix}.input_scale"] = torch.ones(1, dtype=torch.float32, device="cuda")
         weights[f"{prefix}.weight_scale_2"] = torch.ones(1, dtype=torch.float32, device="cuda")
         weights[f"{prefix}.pre_quant_scale"] = torch.ones(dim, dtype=dtype, device="cuda")
-    weights["0.w2.input_scale"].fill_(input_scale)
+    weights["0.w2.input_scale"] = torch.tensor(input_scale, dtype=torch.float32, device="cuda")
     weights["0.w2.pre_quant_scale"].fill_(pre_quant_scale)
     reference.load_weights([weights])
     inputs = torch.ones((1, dim), dtype=dtype, device="cuda")
@@ -379,7 +387,11 @@ def test_w4a8_reference_sm89_swiglu_rounding(
 def test_cutlass_w4a8_without_pre_quant_scale(
     required_pre_quant_scale: bool, dtype: torch.dtype
 ) -> None:
-    with _w4a8_checkpoint(dtype, required_pre_quant_scale) as checkpoint:
+    with _w4a8_checkpoint(
+        dtype=dtype,
+        pre_quant_scale=required_pre_quant_scale,
+        shape=MoeModelConfig(2, 2, 2048, 768),
+    ) as checkpoint:
         if required_pre_quant_scale:
             with pytest.raises(KeyError, match=r"\.pre_quant_scale"):
                 checkpoint.moe.load_weights([checkpoint.weights])
@@ -390,7 +402,7 @@ def test_cutlass_w4a8_without_pre_quant_scale(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.usefixtures("isolated_autotuner")
 def test_cutlass_w4a8_undeclared_pre_quant_scale(dtype: torch.dtype) -> None:
-    with _w4a8_checkpoint(dtype, None) as checkpoint:
+    with _w4a8_checkpoint(dtype=dtype, pre_quant_scale=None) as checkpoint:
         _check_w4a8_forward(checkpoint)
 
 
@@ -640,7 +652,9 @@ def _check_cutlass_w4a8_sharded_vanilla_scales(
 def test_cutlass_w4a8_sm89_without_pre_quant_scale() -> None:
     if not torch.cuda.is_available() or get_sm_version() != 90:
         pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90 for test setup")
-    with _w4a8_checkpoint(torch.bfloat16, False, MoeModelConfig(8, 2, 512, 512)) as checkpoint:
+    with _w4a8_checkpoint(
+        dtype=torch.bfloat16, pre_quant_scale=False, shape=MoeModelConfig(8, 2, 512, 512)
+    ) as checkpoint:
         checkpoint.moe.load_weights([checkpoint.weights])
         assert checkpoint.moe.backend.sm_version == 90
         with (

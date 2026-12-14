@@ -2905,6 +2905,13 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         scaling_group_size: int = 128,
         fuse_swiglu_quantization: bool = True,
     ):
+        """Initialize the reference's checkpoint format and rounding behavior.
+
+        Args:
+            fuse_swiglu_quantization: On SM89, use CUTLASS's combined input-scale
+                rounding for both linear layers and its fused SwiGLU quantization.
+                False uses VanillaMoE's separate rounding. Other SMs ignore it.
+        """
         super().__init__()
         self.num_experts = num_experts
         self.routing_method = routing_method
@@ -2945,11 +2952,10 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         """
         Process a single layer with W4A8_AWQ quantization.
 
-        This implements the complete Q/DQ process:
-        1. Apply pre_quant_scale to activation (AWQ smoothing)
-        2. Quantize activation to FP8 (simulate quantization noise)
-        3. Dequantize weight using weight_scale
-        4. Compute matmul and scale output
+        SM89 uses FP16 group-scale storage and E4M3 operands, with FP32 alpha.
+        Its input rounding follows the selected CUTLASS or VanillaMoE path.
+        Other SMs apply smoothing separately and round the reciprocal input scale
+        to the backbone dtype before the FP8 Q/DQ and weight dequantization.
         """
         sm89 = get_sm_version() == 89
         if sm89:
@@ -2986,14 +2992,14 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
             quantized_weight = (weight.half() * normalized_scale).to(torch.float8_e4m3fn).float()
             return (torch.matmul(act.float(), quantized_weight) * output_scale).to(self.dtype)
 
-        # Step 3: Dequantize weight
+        # Dequantize weight
         weight = (
             weight.float() * weight_scale.repeat_interleave(self.scaling_group_size, dim=0).float()
         ).to(self.dtype)
         if weight_scale_2 is not None:
             weight = (weight / weight_scale_2).to(self.dtype)
 
-        # Step 4: Compute matmul and scale output
+        # Compute matmul and scale output
         output = torch.matmul(act, weight) * input_scale
         if weight_scale_2 is not None:
             output = output * weight_scale_2
