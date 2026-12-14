@@ -871,6 +871,10 @@ def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     monkeypatch.setattr(test_jobs, "record_at", record_at)
     check = delivered_tests(stage, report, run=True)
     assert check.passed and jobs == [("c0ffee1234567890", [test])]
+    # The scheduler judges the actual checkout after pytest has populated the cache.
+    monkeypatch.setattr(test_jobs, "record_at", lambda *a, **k: (results, 1, 217, "mixed_checkout"))
+    rejected = delivered_tests(stage, report, run=True)
+    assert not rejected.passed and "mixed_checkout" in rejected.detail
     heads = iter(["c0ffee1234567890", "a-new-head"])
     stage._git = lambda *args: next(heads)
     changed = delivered_tests(stage, report, run=True)

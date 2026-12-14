@@ -64,7 +64,7 @@ class CheckRunner:
         self._tests: dict[tuple[str, str], verification_mod.Test] | None = None
 
     @classmethod
-    def for_execution(cls, workflow) -> CheckRunner:
+    def for_execution(cls, workflow, *, pinned_commit: str | None = None) -> CheckRunner:
         """Prepare sparse commit snapshots shared by contract gates and delivery tests."""
         repo = Path(workflow.task_data["trtllm_repo_path"])
         if (repo / ".git").exists():
@@ -72,6 +72,7 @@ class CheckRunner:
                 repo,
                 workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
                 cone_paths=workflow._gate_inputs(repo),
+                pinned_commit=pinned_commit,
                 log=lambda message: workflow.journal.event("snapshots", message),
             )
             workflow._snapshots.prune()
@@ -398,20 +399,10 @@ class CheckRunner:
         workdir: Any,
         runner: Any,
     ) -> "check_result.GateResult":
-        """Run ``check``'s case of the target's generated e2e test, judged against its anchors.
+        """Run the generated case against its reference row or relative unit score.
 
-        A benchmark is judged against its references row, by the tree's runner,
-        but for two anchors the flow keeps (``validation/anchors.py``):
-
-        - a row that is a low placeholder (:data:`anchors.PLAUSIBLE_ANCHOR`): the
-          first score the feature measured on it at this member, once it has
-          one; the first pass keeps its score as that anchor;
-        - a configuration variant whose anchor is relative: its unit's score at
-          the same member on this target, for the benchmark its unit's ``e2e``
-          scores first, under the same protocol (``contract.relative_benchmark``).
-          The unit's verdict on this target gives it (the orchestrator runs that
-          check first: :attr:`~..contract.Check.after`); without one the unit's
-          check runs here first, on the same snapshot and devices.
+        A graph's first passing score replaces a placeholder on later revisions.
+        A relative variant uses its unit's measured score on this same target.
         """
         from ...checks import gate_cli
 
@@ -422,7 +413,9 @@ class CheckRunner:
         placeholders: list[str] = []
         relative = contract_mod.relative_benchmark(self.task_data, test, self._run_tests().values())
         for dataset in test.benchmarks:
-            if relative and dataset == relative:
+            # Only graph runs measure later revisions. A one-shot job must still
+            # render the original command after a crash before verdict publication.
+            if ledger.active() is not None or (relative and dataset == relative):
                 continue
             row = self._reference_row(unit, spec, dataset)
             plausible = anchors_mod.PLAUSIBLE_ANCHOR.get(dataset)

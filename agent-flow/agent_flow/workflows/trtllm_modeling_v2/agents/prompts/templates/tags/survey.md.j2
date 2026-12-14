@@ -70,7 +70,8 @@ and lifecycle delegation, following the README's naming conventions, the
 derived facts, the assembly units with `core` first, the gaps, the anchor,
 the envelope, and `## Open risks`.
 
-**`vocabulary.yaml`**, validated before the planner uses it:
+**`vocabulary.yaml`**, validated before the planner uses it. A queue `target` is
+`<category>/<name>` or `ops/<category>/<name>`, not a step's file path or unit:
 
 ```yaml
 verdict: assemblable | assemblable_after_additions | ceiling

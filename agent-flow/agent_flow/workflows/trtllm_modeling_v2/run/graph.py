@@ -109,7 +109,10 @@ class Task:
             goal=str(data.get("goal", "")),
             depends_on=[str(d) for d in data.get("depends_on") or []],
             depends_on_soft=[str(d) for d in data.get("depends_on_soft") or []],
-            touches=[str(t) for t in data.get("touches") or []],
+            touches=[
+                str(PurePosixPath(str(t))) + ("/" if str(t).endswith("/") else "")
+                for t in data.get("touches") or []
+            ],
             gpus=int(resources.get("gpus", data.get("gpus", 0)) or 0),
             est_minutes=int(resources.get("est_minutes", data.get("est_minutes", 60)) or 60),
             satisfies=[str(s) for s in data.get("satisfies") or []],
@@ -328,7 +331,10 @@ def validate(
         if unknown:
             errors.append(f"{where}: tags {unknown} are not among {list(WORKER_TAGS)}")
         for path in t.touches:
-            if not inside(path, allowed_paths):
+            rel = PurePosixPath(path)
+            if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+                errors.append(f"{where}: touches {path!r} must name a repository path")
+            elif not inside(path, allowed_paths):
                 errors.append(f"{where}: touches {path!r}, outside {list(allowed_paths)}")
         if t.gpus < 0:
             errors.append(f"{where}: resources.gpus cannot be negative")
@@ -596,6 +602,11 @@ def apply_revision(
     refused: list[str] = []
     for task in proposed.tasks:
         before = known.get(task.id)
+        if before is not None and before.status == "running":
+            # The worker holds this object and updates its checks when it lands. Its
+            # file and device reservations cannot change under a running turn.
+            merged.append(before)
+            continue
         task.attempts = before.attempts if before is not None else 1
         if before is not None and before.status == "failed" and task.status == "pending":
             unstarted = set((not_started_attempts or {}).get(task.id, ()))

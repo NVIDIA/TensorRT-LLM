@@ -97,7 +97,10 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
    for a recorded spool job that is still queued or running instead of submitting another. A job
    its session lost, a void measurement, or a record it cannot find in its spool is reported as
    unconfirmed and is never submitted again; decide yourself whether to start over in a new
-   directory. A changed HEAD, build, check input or task also needs a new directory.
+   directory. A changed HEAD, commit audit base, build, check input or task also needs a
+   new directory. Keep the original task and the workspace copy intact. For local model and
+   dataset directories, acceptance compares file paths, sizes and timestamps, not every
+   byte of the weights. Use immutable inputs throughout the run.
    A local process has no spool receipt. If interrupted, check that the previous process
    has stopped before starting a fresh local acceptance. Use the same flow version for
    the controller and watchers; formal jobs request `retry_on_loss=0`.
@@ -169,7 +172,7 @@ a container runtime, a shell). The run needs:
   or directory`) and an account. A step's shell is a fresh one, so `session render` also
   writes `session_env.sh`, the entry's exports and setup lines, which every step reads first:
   render again after changing either. A step's `PYTHONPATH` is its job's, so a directory the
-  ranks import from goes into `environment.env`. Multi-node steps append the node name
+  ranks import from goes into `environment.env`. Spool commands and steps append the node name
   to the selected `TRITON_CACHE_DIR` (default `$TMPDIR/triton-cache` when `TMPDIR` is set).
   The cache must allow running files, since Triton loads the
   kernels it compiles from there; a `noexec` mount such as `/dev/shm` on many hosts does not.

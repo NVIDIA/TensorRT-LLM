@@ -1458,6 +1458,14 @@ def test_a_check_runs_its_case_and_a_placeholder_row_becomes_its_first_score(tmp
         seen.append(command)
         return e2e_answer(command, score=88.0)
 
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+
+    # Losing the controller after scoring but before publication must reproduce the job.
+    for _ in range(2):
+        with ledger.JobLedger(workflow.workspace / "jobs").scope(check.key):
+            assert CheckRunner(workflow)._gate_call(check)(shell).passed
+    assert seen[0] == seen[1]
+    seen.clear()
     first = CheckRunner(workflow)._gate_call(check)(shell)
     assert first.passed and first.name == "e2e" and first.measured == 88.0, first.detail
     node = e2e.node_id(FAMILY, TARGET, "core", "e2e", "tep4")
@@ -1500,6 +1508,17 @@ def test_a_failing_dataset_fails_the_check_and_says_which(tmp_path):
     )
     assert not result.passed and "gsm8k FAILED (40" in result.detail
     assert result.floor == 81.7 and "accuracy_core" in result.floor_rule
+
+
+def test_an_explicit_corpus_does_not_bind_an_unused_missing_default(tmp_path):
+    spec = _spec(tmp_path)
+    spec["accuracy"]["dataset_path"] = str(tmp_path / "missing")
+    spec["verification"] = {"core": {"e2e": {"evaluator_kwargs": {"dataset_path": "/other/gsm8k"}}}}
+    data = _load(tmp_path, spec)
+    workflow = _workflow(tmp_path, data)
+    check = _contract(data)["core:e2e@tep4"]
+    result = CheckRunner(workflow)._gate_call(check)(lambda cmd, *_: e2e_answer(cmd))
+    assert result.passed, result.detail
 
 
 def test_a_check_with_no_result_lines_says_what_pytest_said(tmp_path):
@@ -1691,6 +1710,7 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path, suffix):
 
     def shell(command, env, timeout):
         assert "test_long[tep4]" in command and "MV2FLOW_MEMBER" in command
+        assert "-s" in shlex.split(command)
         model_core_records(command, TARGET + suffix, 4)
         _report(gates, "long_ctx", "core", "tep4").write_text(PASS)
         return CommandResult(returncode=0)

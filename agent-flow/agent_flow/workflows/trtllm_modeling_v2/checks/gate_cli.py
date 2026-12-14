@@ -50,10 +50,11 @@ from ..spec.task_schema import (
     validate_task,
     widest_world_size,
 )
+from . import acceptance, check_config, check_runtime, e2e, pytest_node, user_tests
 from . import boot as boot_checks
-from . import check_config, check_runtime, e2e, pytest_node, user_tests
 from . import verdict as check_result
 from .accuracy import DEFAULT_BENCHMARK
+from .harness import workload_io
 
 
 def _parse(argv: list[str]) -> argparse.Namespace:
@@ -354,6 +355,91 @@ def staged_models_root_env(
     return {e2e.MODELS_ROOT_ENV: chosen} if chosen and chosen != root else {}
 
 
+def _run_datasets(
+    environment: RunEnvironment,
+    test: verification_mod.Test,
+    spec: Mapping[str, Any],
+    member: str,
+    workdir: Path,
+    runner: Any,
+    family: str,
+    target_rel: str,
+    workspace: Path | None,
+    references: Mapping[str, float] | None,
+    datasets: Sequence[str],
+    resolve_relative: Callable[[str], tuple[Any, str]] | None,
+) -> tuple[check_result.GateResult, list[dict[str, Any]] | None]:
+    """Bind just the selected case's reference and offline data before launch."""
+    unit = test.feature
+    refs = dict(references or {})
+    if (
+        resolve_relative is not None
+        and test.benchmarks
+        and (not datasets or test.benchmarks[0] in datasets)
+        and test.benchmarks[0] not in refs
+    ):
+        dataset = test.benchmarks[0]
+        score, why = resolve_relative(dataset)
+        if isinstance(score, check_result.GateResult):
+            return score, None
+        if score is None:
+            return check_result.GateResult(
+                name=test.name,
+                member=member,
+                passed=False,
+                detail=f"{why}, so {unit}, whose {dataset} anchor is that score, has "
+                "nothing to be judged against",
+            ), None
+        refs[dataset] = float(score)
+    node = e2e.node_id(family, target_rel, unit, test.name, member)
+    selected = set(datasets) if datasets else None
+    reads = []
+    if "dataset_path" not in check_config.evaluator_kwargs(spec, test.evaluator_kwargs):
+        reads.extend(b for b in test.benchmarks if selected is None or b in selected)
+    test_root = str(
+        (test.env or {}).get(e2e.MODELS_ROOT_ENV) or environment.env.get(e2e.MODELS_ROOT_ENV) or ""
+    )
+    try:
+        if verification_mod.DATASET_ACCEPTANCE in test.datasets and (
+            selected is None or verification_mod.DATASET_ACCEPTANCE in selected
+        ):
+            benchmark = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
+            accuracy = spec.get("accuracy") or {}
+            workload = acceptance.resolve_acceptance_workload(accuracy, unit, benchmark=benchmark)
+            source = (workload.dataset or {}).get("source")
+            default = (workload_io.KNOWN_DATASETS.get(benchmark) or {}).get("source")
+            if source and source in (accuracy.get("dataset_path"), default):
+                reads.append(benchmark)
+        root_env = staged_models_root_env(
+            workspace,
+            spec,
+            reads,
+            base_root=test_root,
+            overlay_dir=workdir,
+        )
+    except (OSError, ValueError) as exc:
+        return check_result.GateResult(
+            name=test.name,
+            member=member,
+            passed=False,
+            detail=f"dataset binding: {exc}",
+            void=str(exc),
+        ), None
+    return e2e.run_e2e(
+        environment,
+        task_data=spec,
+        test=test,
+        member=member,
+        node=node,
+        workdir=workdir,
+        runner=runner,
+        references=refs,
+        env=root_env,
+        datasets=datasets,
+        target_rel=target_rel,
+    )
+
+
 def dispatch_test(
     environment: RunEnvironment,
     *,
@@ -383,73 +469,21 @@ def dispatch_test(
 
     unit = test.feature
     if test.runner == verification_mod.RUN_DATASETS:
-        refs = dict(references or {})
-        if (
-            resolve_relative is not None
-            and test.benchmarks
-            and (not datasets or test.benchmarks[0] in datasets)
-            and test.benchmarks[0] not in refs
-        ):
-            dataset = test.benchmarks[0]
-            score, why = resolve_relative(dataset)
-            if isinstance(score, check_result.GateResult):
-                return score if score.name == test.name else replace(score, name=test.name)
-            if score is None:
-                return check_result.GateResult(
-                    name=test.name,
-                    member=member,
-                    passed=False,
-                    detail=f"{why}, so {unit}, whose {dataset} anchor is that score, has "
-                    "nothing to be judged against",
-                )
-            refs[dataset] = float(score)
-        node = e2e.node_id(family, target_rel, unit, test.name, member)
-        selected = set(datasets) if datasets else None
-        reads = [
-            *(b for b in test.benchmarks if selected is None or b in selected),
-            *(
-                [verification_mod.DATASET_ACCEPTANCE]
-                if verification_mod.DATASET_ACCEPTANCE in test.datasets
-                and (selected is None or verification_mod.DATASET_ACCEPTANCE in selected)
-                else []
-            ),
-        ]
-        test_root = str(
-            (test.env or {}).get(e2e.MODELS_ROOT_ENV)
-            or environment.env.get(e2e.MODELS_ROOT_ENV)
-            or ""
-        )
-        bench_default = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
-        try:
-            root_env = staged_models_root_env(
-                workspace,
-                spec,
-                [bench_default if d == verification_mod.DATASET_ACCEPTANCE else d for d in reads],
-                base_root=test_root,
-                overlay_dir=workdir,
-            )
-        except (OSError, ValueError) as exc:
-            return check_result.GateResult(
-                name=test.name,
-                member=member,
-                passed=False,
-                detail=f"dataset binding: {exc}",
-                void=str(exc),
-            )
-        result, lines = e2e.run_e2e(
+        result, lines = _run_datasets(
             environment,
-            task_data=spec,
-            test=test,
-            member=member,
-            node=node,
-            workdir=workdir,
-            runner=runner,
-            references=refs,
-            env=root_env,
-            datasets=datasets,
-            target_rel=target_rel,
+            test,
+            spec,
+            member,
+            workdir,
+            runner,
+            family,
+            target_rel,
+            workspace,
+            references,
+            datasets,
+            resolve_relative,
         )
-        if on_e2e_lines is not None:
+        if on_e2e_lines is not None and lines is not None:
             result = on_e2e_lines(result, lines)
     elif test.runner == verification_mod.RUN_DISAGG:
         disagg_spec = disagg.DisaggSpec.from_test(test, spec)

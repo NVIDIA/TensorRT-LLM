@@ -157,6 +157,7 @@ def _kernel_writer_prompt(
             task_id=task.id if task else "",
             task_kind=task.kind if task else "kernel",
             tags=tuple(task.tags) if task else (),
+            touches=tuple(task.touches) if task else None,
             tier=row.get("tier"),
             landing=landing,
             paths=paths,

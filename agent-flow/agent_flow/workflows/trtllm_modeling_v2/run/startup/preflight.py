@@ -757,7 +757,7 @@ def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
         for s in sessions_from_task(task_data)
         if s.role in GATE_ROLES or s.spool == environment.get("spool")
     ]
-    if not any(s.time_limit_s for s in sessions):
+    if not sessions:
         return []
     world = widest_world_size(task_data, DEFAULT_UNIFIED_WORLD_SIZE)
     per_node = gpus_per_node(task_data)
@@ -792,13 +792,14 @@ def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
         elif test.runner == verification_mod.RUN_DISAGG:
             deployment = disagg_checks.DisaggSpec.from_test(test, task_data)
             if deployment:
-                nodes, wall = deployment.job_nodes(), deployment.wall_time()
-                width = deployment.device_count() or 0
+                nodes, layout = deployment.placement()
+                wall = deployment.wall_time()
+                width = max(max(slot.devices) + 1 for slot in layout.values())
         eligible = [
             s
             for s in sessions
             if s.nodes >= nodes
-            and (not s.gpus_per_node or s.gpus_per_node >= min(width, per_node or width))
+            and (s.gpus_per_node is None or s.gpus_per_node >= min(width, per_node or width))
         ]
         if not eligible:
             raise PreflightError(f"{key}: no gates session fits this layout ({nodes} node(s))")

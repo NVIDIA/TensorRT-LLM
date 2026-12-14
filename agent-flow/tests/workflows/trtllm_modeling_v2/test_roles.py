@@ -482,6 +482,8 @@ def test_kernel_prompt_protects_shared_tests_in_task_checkout(
     )
     landing, paths = kernel_task._landing(execution, item, task)
     text = kernel_task._kernel_writer_prompt(execution, item, task=task)
+    read_only = kernel_task._kernel_writer_prompt(execution, item, task=replace(task, touches=[]))
+    assert "Read-only verification" in read_only and "Start the variant" not in read_only
     if shared_landing:
         assert landing == item.target
         assert paths == (source, test)

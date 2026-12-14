@@ -185,6 +185,9 @@ def test_a_gate_longer_than_one_gates_allocation_is_refused_before_it_waits_for_
     )
     with pytest.raises(PreflightError, match="3480s"):
         preflight.check_gate_budgets(task)
+    task["environment"]["sessions"][1].update(nodes=2, gpus_per_node=0)
+    with pytest.raises(PreflightError, match="3480s"):
+        preflight.check_gate_budgets(task)
 
 
 def test_metrics_distinguish_uncovered_features_from_unproven_cells(tmp_path: Path) -> None:

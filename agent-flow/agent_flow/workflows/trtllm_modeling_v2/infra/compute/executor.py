@@ -163,7 +163,7 @@ class SpoolCommandExecutor(CommandExecutor):
         if len(self.pool) == 1:
             return self.root
         now = time.time() if now is None else now
-        live: list[tuple[int, Path]] = []
+        live: list[tuple[bool, int, Path]] = []
         ready: list[tuple[bool, int, Path]] = []
         for root in self.pool:
             if not self._alive(root, now):
@@ -172,8 +172,8 @@ class SpoolCommandExecutor(CommandExecutor):
             load = sum(1 for _ in paths.pending.glob("*.sh")) + sum(
                 1 for _ in paths.running.glob("*.sh")
             )
-            live.append((load, root))
             view = placement.assess(root, job, stale_s=WATCHER_STALE_S, now=now)
+            live.append((not view.can_take, load, root))
             if view.pickable:
                 # A job already waiting is seen at once; the watcher's free devices
                 # only on its next tick.
@@ -181,7 +181,7 @@ class SpoolCommandExecutor(CommandExecutor):
                 ready.append((not (view.starts_now and not waiting), load, root))
         if ready:
             return min(ready, key=lambda choice: choice[:2])[2]
-        return min(live, key=lambda choice: choice[0])[1] if live else self.root
+        return min(live, key=lambda choice: choice[:2])[2] if live else self.root
 
     def wait_for_session(self, timeout_s: float, *, poll_s: float | None = None) -> bool:
         """Wait at most ``timeout_s`` for a live watcher in the session pool."""
@@ -211,6 +211,16 @@ class SpoolCommandExecutor(CommandExecutor):
         if saved is None:
             if entry.exists():
                 raise ledger.JobUnknown(f"{entry} is unreadable")
+            for spool in self.pool:
+                paths = SpoolPaths(spool)
+                if (
+                    any(
+                        (folder / f"{name}.sh").exists()
+                        for folder in (paths.pending, paths.running, paths.done)
+                    )
+                    or paths.record(name).exists()
+                ):
+                    raise ledger.JobUnknown(f"{name}: existing spool job without its ledger entry")
             return None
         if saved.get("digest") != _digest(script):
             raise ledger.JobUnknown(f"{entry} recorded another command than this check's")
@@ -228,8 +238,12 @@ class SpoolCommandExecutor(CommandExecutor):
             if actual != script:
                 raise ledger.JobUnknown(f"{name}: pending or running script changed")
             return root
-        if (read_json(paths.record(name)) or {}).get("token") != token:
+        done = read_json(paths.record(name)) or {}
+        if done.get("token") != token or done.get("name") != name:
             raise ledger.JobUnknown(f"{entry} has no matching job or receipt for {name}")
+        finished = paths.done / f"{name}.sh"
+        if finished.exists() and finished.read_text(encoding="utf-8") != script:
+            raise ledger.JobUnknown(f"{name}: completed script changed")
         return root
 
     def execute(self, spec: CommandSpec) -> CommandResult:
@@ -245,7 +259,7 @@ class SpoolCommandExecutor(CommandExecutor):
             "owner": self.name_prefix,
             "token": token,
             "retry_on_loss": 0 if book else None,
-            "tree": self.tree if self.tree and not spec.cwd else None,
+            "tree": self.tree,
             "priority": self.priority or None,
         }
         script = spoolctl.render_job(spec.rendered, header=header, cwd=spec.cwd, env=spec.env)
@@ -273,7 +287,9 @@ class SpoolCommandExecutor(CommandExecutor):
                     # record its restart reports as unknown, never a second job.
                     entry.parent.mkdir(parents=True, exist_ok=True)
                     record = {"spool": str(root.resolve()), "name": name, "token": token}
-                    write_json_atomic(entry, {**record, "digest": _digest(script)})
+                    write_json_atomic(
+                        entry, {**record, "digest": _digest(script), "wall": header["wall"]}
+                    )
                 spoolctl.queue_job(
                     root, name, script, owner=self.name_prefix, require_watcher=book is not None
                 )

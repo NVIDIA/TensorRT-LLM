@@ -12,17 +12,26 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
+import os
 import re
 import shlex
+import time
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Sequence
 
 from ...checks import test_results
-from ...infra.compute import ledger
-from ...infra.compute.commands import CommandSpec
+from ...infra.compute import ledger, placement, provenance
+from ...infra.compute.commands import TIMEOUT_RETURNCODE, CommandSpec
 from ...infra.compute.executor import FEATURE, select_command_executor
-from ...infra.compute.scheduler import parse_duration
+from ...infra.compute.scheduler import (
+    HANDOVER_MARGIN_S,
+    RC_MIXED_CHECKOUT,
+    RESOLVE_HOOK_DIR,
+    WATCHER_STALE_S,
+    parse_duration,
+)
 from ...infra.compute.sessions import GATE_ROLES
+from ...infra.files import read_json
 
 #: Where the selections of test jobs go, under the workspace: ``<this>/<name>/``.
 SELECTIONS_DIRNAME = "test_jobs"
@@ -57,25 +66,31 @@ def job_timeout(environment: Any) -> int:
     A session's window is its ``scheduler.default_wall`` and its time limit less its hand-over
     lead (at least :data:`WINDOW_SLACK_S`), the shorter of those it declares: its scheduler holds
     a job its allocation cannot finish for the successor, so a job longer than every window never
-    starts. A session declaring neither is not counted.
+    starts. If hand-over covers the entire allocation, use its actual admission
+    margin and leave room for start-up. An unknown window imposes no cap.
     """
     if getattr(environment, "kind", "") != "session_spool":
         return JOB_TIMEOUT_S
     spool = Path(str(environment.spool or ""))
     windows = []
     for session in environment.sessions:
+        if session.gpus_per_node == 0:
+            continue
         if session.role not in GATE_ROLES and Path(str(session.spool)) != spool:
             continue
         bounds = []
-        if session.scheduler.get("default_wall"):
-            bounds.append(parse_duration(str(session.scheduler["default_wall"])))
+        if wall := parse_duration(str(session.scheduler.get("default_wall") or 0)):
+            bounds.append(wall)
         if session.time_limit_s:
             lead = max(session.handover_lead_s, WINDOW_SLACK_S)
+            if lead >= session.time_limit_s:
+                lead = WINDOW_SLACK_S
             bounds.append(session.time_limit_s - lead)
-        positive = [bound for bound in bounds if bound > 0]
-        if positive:
-            windows.append(min(positive))
-    return int(min(JOB_TIMEOUT_S, max(windows))) if windows else JOB_TIMEOUT_S
+        windows.append(min(bounds, default=JOB_TIMEOUT_S))
+    window = int(min(JOB_TIMEOUT_S, max(windows, default=JOB_TIMEOUT_S)))
+    if window <= 0:
+        raise ValueError("no gate session has time for a delivery test job")
+    return window
 
 
 def max_jobs(timeout_s: float) -> int:
@@ -108,18 +123,65 @@ class SessionJobs:
             note=self.note,
         )
         wall = self.timeout_s if timeout_s is None else min(self.timeout_s, timeout_s)
+        book = ledger.active()
+        if book and self.environment.kind == "session_spool":
+            wall = self._batch_wall(book, wall)
+        resolve = None
         local_env: dict[str, str] | None = None
         if getattr(self.environment, "kind", "") == "local":
             local_env = dict(getattr(self.environment, "launch_env", {}) or {})
+            if book:
+                book.directory.mkdir(exist_ok=True, parents=True)
+                resolve = book.job_path(1).with_suffix(".resolve.jsonl")
+                inherited = local_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+                local_env.update(
+                    MV2FLOW_RESOLVE_LOG=str(resolve),
+                    MV2FLOW_RESOLVE_MODULES="tensorrt_llm",
+                    PYTHONPATH=os.pathsep.join([str(RESOLVE_HOOK_DIR), str(tree), inherited]),
+                )
             devices = getattr(self.environment, "devices", ()) or ()
             if devices:
                 local_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in devices)
         done = executor.execute(
             CommandSpec(argv=command, cwd=str(tree), timeout_s=wall, env=local_env)
         )
-        if ledger.active() is not None and done.infrastructure:
+        if resolve is not None:
+            judged = provenance.check(provenance.read_records(resolve), tree=str(tree))
+            if not judged.ok:
+                return RC_MIXED_CHECKOUT, judged.message
+        if book and done.infrastructure:
             raise ledger.JobUnknown(done.infrastructure)
         return done.returncode, (done.stdout + done.stderr)[-2000:]
+
+    def _batch_wall(self, book: ledger.JobLedger, limit: float) -> int:
+        """Only delivery batches can shrink to fit a running allocation; pin the command on resume."""
+        path = book.job_path(1)
+        if path.exists():
+            wall = (read_json(path) or {}).get("wall")
+            if not isinstance(wall, int) or not 0 < wall <= limit:
+                raise ledger.JobUnknown(f"invalid test wall limit in {path}")
+            return wall
+        spools = {
+            self.environment.spool,
+            *(s.spool for s in self.environment.sessions if s.role in GATE_ROLES),
+        }
+        now = time.time()
+        windows = []
+        for spool in spools:
+            view = placement.assess(
+                spool, placement.JobNeeds(None, 1, True), stale_s=WATCHER_STALE_S, now=now
+            )
+            if view.can_take:
+                remaining = view.remaining_s
+                windows.append(
+                    limit
+                    if remaining is None
+                    else int(remaining - HANDOVER_MARGIN_S - WATCHER_STALE_S)
+                )
+        wall = int(min(limit, max(windows, default=limit)))
+        if wall <= 0:
+            raise ledger.JobUnknown("no time left for a delivery test job")
+        return wall
 
 
 def job_runner(workflow: Any, name: str) -> tuple[TreeAt, RunJob, str]:
@@ -210,6 +272,10 @@ def _run_unrun(
             if not selected or not set(selected).issubset(items):
                 raise ledger.JobUnknown(f"unexpected test selection in {listed}")
         else:
+            if book:
+                with book.scope(batch):
+                    if book.job_path(1).exists():
+                        raise ledger.JobUnknown(f"missing test selection {listed}")
             selected = results.unrun(items)
             if not selected:
                 break
@@ -223,6 +289,8 @@ def _run_unrun(
             code, tail = run_job(command, tree)
         jobs += 1
         results = test_results.recorded(cache_dir, commit, env_digest)
-        if len(results.unrun(items)) >= len(selected):
+        # Only a partial wall timeout can yield to another batch. A scheduler
+        # rejection after the last file was recorded overrides its cached pass.
+        if code not in (0, TIMEOUT_RETURNCODE) or len(results.unrun(items)) >= len(selected):
             break
     return results, jobs, code, tail

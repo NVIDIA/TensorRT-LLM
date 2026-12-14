@@ -76,9 +76,13 @@ class JobLedger:
     def entry(self) -> Path:
         """Where the scope's next job is recorded."""
         self._jobs += 1
+        return self.job_path(self._jobs)
+
+    def job_path(self, index: int) -> Path:
+        """The path of a job in this scope without advancing its sequence."""
         tag = hashlib.sha256(self._scope.encode("utf-8")).hexdigest()[:8]
         readable = re.sub(r"[^A-Za-z0-9._-]+", "_", self._scope)[:60]
-        return self.directory / f"{readable}.{tag}.{self._jobs:03d}.json"
+        return self.directory / f"{readable}.{tag}.{index:03d}.json"
 
 
 def active() -> JobLedger | None:

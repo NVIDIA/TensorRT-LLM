@@ -683,6 +683,11 @@ def test_a_job_lost_with_its_allocation_runs_again_once(_spool_requeue_spool, _s
     formal.write_text(formal.read_text().replace("#spool:", "#spool: retry_on_loss=0"))
     submitted = (SpoolPaths(_spool_requeue_spool).running / "free-r063-u1b.sh").stat().st_mtime
     sched = _spool_scheduler_make(_spool_requeue_spool, _spool_requeue_clock, session="w2")
+    lost_run(_spool_requeue_spool, _spool_requeue_clock, "free-unreadable")
+    missing = formal.with_name("free-unreadable.sh")
+    meta = json.loads(missing.with_suffix(".json").read_text())
+    meta["retry_on_loss"] = False
+    assert not sched._spec_of(missing.stem, missing.with_suffix(".missing"), meta).retry_on_loss
     sched._recover_orphans(_spool_requeue_clock.now, {})
     assert _spool_scheduler_record(_spool_requeue_spool, "free-formal")["reason"] == "node_lost"
     assert not (SpoolPaths(_spool_requeue_spool).pending / formal.name).exists()
@@ -753,6 +758,21 @@ def test_ranks_that_resolved_different_checkouts_are_refused(_spool_tree_spool, 
     assert record["reason"] == "mixed_checkout"
     assert "2 checkouts" in record["detail"]
     assert str(checkouts["main"]) in record["detail"] and str(checkouts["wt"]) in record["detail"]
+
+
+def test_delivery_cwd_does_not_hide_a_foreign_import(_spool_tree_spool, checkouts, monkeypatch):
+    spool = _spool_tree_spool
+    scheduler = _spool_tree_scheduler(spool)
+    original = spoolctl.wait_for_job
+
+    def wait(root, name, **kwargs):
+        _spool_scheduler_pump(scheduler, lambda: SpoolPaths(root).receipt(name).exists())
+        return original(root, name, **kwargs)
+
+    monkeypatch.setattr(spoolctl, "wait_for_job", wait)
+    executor = SpoolCommandExecutor(spool, tree=checkouts["wt"])
+    request = CommandSpec(argv=f"cd {checkouts['main']} && {IMPORT}", cwd=str(checkouts["wt"]))
+    assert executor.execute(request).returncode == RC_MIXED_CHECKOUT
 
 
 def test_a_spool_run_puts_its_commands_in_the_spool(tmp_path, task_file, monkeypatch):
@@ -984,6 +1004,40 @@ def test_the_gate_pool_skips_a_session_in_hand_over_for_one_that_can_take_the_jo
     assert executor._pick(gate) == busy
 
 
+def test_delivery_uses_remaining_time_but_reattaches_with_the_original_limit(tmp_path, monkeypatch):
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation.test_jobs import SessionJobs
+
+    spool = session(tmp_path, "short", left_s=1800)
+    jobs = SessionJobs(RunEnvironment("session_spool", "python", spool=str(spool)), "tests")
+    book = ledger.JobLedger(tmp_path / "jobs")
+    queued = []
+    real_queue = spoolctl.queue_job
+
+    def queue(root, name, script, **kwargs):
+        queued.append(name)
+        real_queue(root, name, script, **kwargs)
+        _finish(root, name)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    with pytest.raises(KeyboardInterrupt), book.scope("delivery:batch-1"):
+        jobs("test-batch", tmp_path)
+    session(tmp_path, "short", left_s=90)
+    with book.scope("delivery:batch-1"):
+        entry = book.job_path(1)
+        assert 0 < json.loads(entry.read_text())["wall"] < 1680
+        assert jobs("test-batch", tmp_path) == (0, "ran once\n")
+        entry.unlink()
+    with (
+        pytest.raises(ledger.JobUnknown, match="without its ledger"),
+        book.scope("delivery:batch-1"),
+    ):
+        session(tmp_path, "short", left_s=1800)
+        jobs("test-batch", tmp_path)
+    assert len(queued) == 1
+
+
 def test_gate_jobs_reach_any_sessions_but_not_work_ones():
     """An `any` session on another spool shares the gates; a `work` one keeps to its workers."""
     env = RunEnvironment(
@@ -1089,6 +1143,24 @@ def test_a_restarted_check_waits_for_the_job_it_submitted_instead_of_submitting_
     paths = SpoolPaths(spool)
     assert not list(paths.pending.glob("*.sh"))
     assert "retry_on_loss=0" in (paths.done / f"{queued[0]}.sh").read_text()
+    paths.receipt(queued[0]).write_text("217\n")
+    with pytest.raises(ledger.JobUnknown, match="receipt"):
+        attempt()
+    paths.receipt(queued[0]).unlink()
+    with monkeypatch.context() as patch:
+        clock = iter([time.time() + 0.01 * i for i in range(20)])
+        patch.setattr(spoolctl.time, "monotonic", lambda: next(clock))
+        patch.setattr(spoolctl.time, "sleep", lambda _: None)
+        with pytest.raises(spoolctl.SpoolError, match="receipt"):
+            spoolctl.wait_for_job(
+                spool,
+                queued[0],
+                strict_token=True,
+                grace_s=0.01,
+                token=json.loads(paths.record(queued[0]).read_text())["token"],
+                note=lambda _: pytest.fail("unexpected wait"),
+            )
+    paths.receipt(queued[0]).write_text("0\n")
     paths.record(queued[0]).write_text(json.dumps({"rc": 0}))
     with pytest.raises(ledger.JobUnknown, match="receipt"):
         attempt()

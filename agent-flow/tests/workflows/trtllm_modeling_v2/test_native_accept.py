@@ -10,6 +10,7 @@ import shlex
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -28,6 +29,9 @@ from ._helpers import _git, e2e_answer, healthy_smi
 
 def test_local_snapshot_observes_the_package_actually_loaded(tmp_path, monkeypatch):
     from agent_flow.workflows.trtllm_modeling_v2.checks.check_runtime import default_shell_runner
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import RunEnvironment
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation.test_jobs import SessionJobs
     from agent_flow.workflows.trtllm_modeling_v2.run.workspace.snapshots import CheckTree
 
     monkeypatch.delenv("MV2FLOW_RESOLVE_LOG", raising=False)
@@ -48,6 +52,10 @@ def test_local_snapshot_observes_the_package_actually_loaded(tmp_path, monkeypat
         )
         assert result.ok and pin.imported() == origin
         assert bool(pin.void()) == (origin == (str(other),))
+        jobs = SessionJobs(RunEnvironment("local", sys.executable), "delivery")
+        with ledger.JobLedger(tmp_path / "jobs").scope(code):
+            rc, _ = jobs(shlex.join([sys.executable, "-B", "-c", code]), target)
+            assert (rc == 0) == (not pin.void())
 
 
 @pytest.mark.parametrize("leftover", [contract.STATUS_FILENAME, "graph.yaml", "turns", "unknown"])
@@ -151,15 +159,25 @@ def test_accept_measures_only_the_generated_test_the_spec_gives(
 
 
 @pytest.mark.parametrize(
-    "case", ["pass", "no origin", "no score", "void", "tests failed", "no tests", "head moved"]
+    "case",
+    [
+        "pass",
+        "no origin",
+        "no score",
+        "void",
+        "tests failed",
+        "no tests",
+        "head moved",
+        "task changed",
+        "copy changed",
+        "base moved",
+        "snapshot edited",
+    ],
 )
 def test_cold_cli_uses_measured_snapshot_then_delivery(
     tmp_path: Path, repo: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # A single real contract check and a real Git snapshot. Stub only the device/command
-    # boundary and the delivered-test job; this exercises wiring, not model correctness.
     from agent_flow.workflows.trtllm_modeling_v2.checks.delivery import Check
-    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
     from agent_flow.workflows.trtllm_modeling_v2.run.orchestrator import GraphOrchestrator
 
     head = _integrated(repo, task_file)
@@ -197,10 +215,11 @@ def test_cold_cli_uses_measured_snapshot_then_delivery(
             )
         return CommandResult(returncode=0, stdout=text)
 
+    measured = Mock(side_effect=shell)
     monkeypatch.setattr(
         native_accept,
         "TrtllmModelingV2Workflow",
-        lambda path: workflow_cls(path, command_runner=healthy_smi(), shell_runner=shell),
+        lambda path: workflow_cls(path, command_runner=healthy_smi(), shell_runner=measured),
     )
     delivery_jobs = []
 
@@ -212,11 +231,23 @@ def test_cold_cli_uses_measured_snapshot_then_delivery(
             return None
         if case == "head moved":
             _git(repo, "commit", "--allow-empty", "-sm", "concurrent integration")
+        if case in ("task changed", "copy changed"):
+            path = task_file if case == "task changed" else workflow.task_path
+            data = yaml.safe_load(path.read_text())
+            data["environment"]["env"]["NCCL_ALGO"] = "Tree"
+            path.write_text(yaml.safe_dump(data))
+        if case == "base moved":
+            _git(repo, "branch", "-f", "main", head)
+        if case == "snapshot edited":
+            _, cases = e2e.generated_paths("gpt_oss", "gpt_oss_120b__sm_103__tp1")
+            (tree / cases).unlink()
+            (tree / cases).write_text("cases: []\n")
         return Check("tests", case != "tests failed", "test boundary")
 
     monkeypatch.setattr(completion, "tests_check", delivered_tests)
     with pytest.raises(SystemExit) as exit_code:
         cli.main(["accept", "--task", str(task_file), "--workspace", str(workspace)])
+    assert measured.call_count == 1
     ok_cases = {"pass", "no tests"}
     refused_cases = {"no origin", "void"}
     assert (exit_code.value.code == 0) == (case in ok_cases)
@@ -360,6 +391,23 @@ def test_two_node_accept_reattaches_to_its_job_after_the_process_is_lost(
         patch.setattr(workflow_cls, "_target_marker", lambda self: "different-build")
         with pytest.raises(ValueError, match="native build changed"):
             native_accept.accept(task_file, workspace)
+    # The same task path must not let a modified checkpoint or a different audit range through.
+    weights = Path(changed["checkpoint_path"]) / "model.safetensors"
+    weights.write_bytes(b"different checkpoint")
+    with pytest.raises(ValueError, match="inputs changed"):
+        native_accept.accept(task_file, workspace)
+    weights.unlink()
+    snapshot = workspace / "snapshots" / head
+    marker = snapshot / native_accept.snapshots.READY_FILENAME
+    marker.unlink()
+    with pytest.raises(ValueError, match="snapshot changed"):
+        native_accept.accept(task_file, workspace)
+    marker.write_text(head)
+    base = _git(repo, "rev-parse", "main")
+    _git(repo, "branch", "-f", "main", head)
+    with pytest.raises(ValueError, match="base"):
+        native_accept.accept(task_file, workspace)
+    _git(repo, "branch", "-f", "main", base)
     assert len(queued) == 1 and not session.ran
     with pytest.raises(SystemExit) as exit_code:
         cli.main(run)
@@ -369,6 +417,29 @@ def test_two_node_accept_reattaches_to_its_job_after_the_process_is_lost(
     assert (verdict.unit, verdict.gate, verdict.member) == ("core", "e2e", "tep8")
     assert verdict.passed and verdict.imported == [head]
     assert load_state(workspace / STATE_FILENAME).verdict == "delivered"
+
+
+def test_accept_refuses_uncommitted_bytes_even_when_size_and_seconds_match(
+    repo, task_file, tmp_path, monkeypatch
+):
+    import os
+
+    _integrated(repo, task_file)
+    file = next(repo.rglob("modeling.py"))
+    os.utime(file, (1000, 1000))
+    _git(repo, "update-index", "--really-refresh")
+    replacement = file.with_suffix(".tmp")
+    replacement.write_bytes(b"#" + file.read_bytes()[1:])
+    replacement.replace(file)
+    os.utime(file, (1000, 1000))
+    assert _git(repo, "-c", "core.checkStat=default", "status", "--porcelain")
+    monkeypatch.setattr(
+        native_accept.bootstrap,
+        "prepare_environment",
+        lambda *a: pytest.fail("probed a dirty target"),
+    )
+    with pytest.raises(ValueError, match="clean, integrated HEAD"):
+        native_accept.accept(task_file, tmp_path / "evidence")
 
 
 def test_two_node_accept_never_resubmits_a_job_its_session_lost(
@@ -473,29 +544,36 @@ def test_delivery_multi_batch_reattach_resumes_running_second_batch(tmp_path: Pa
         record_file("tests/test_c.py")
         return 0, "ok\n"
 
+    args = dict(
+        cache_dir=cache,
+        out=out,
+        tree_at=lambda _: contextlib.nullcontext(tree),
+        python="/venv/bin/python",
+    )
     with pytest.raises(KeyboardInterrupt), book.scope("delivery"):
-        test_jobs.record_at(
-            commit,
-            items,
-            cache_dir=cache,
-            out=out,
-            tree_at=lambda _c: contextlib.nullcontext(tree),
-            run_job=run_job,
-            python="/venv/bin/python",
-        )
-    # Restart in the same evidence directory: batch-1 and batch-2 reattach with identical commands,
-    # even though test_b already recorded into cache before the crash.
+        test_jobs.record_at(commit, items, run_job=run_job, **args)
+    # Restart after one file from batch 2 was already recorded.
     with book.scope("delivery"):
-        results, ran_jobs, code, _ = test_jobs.record_at(
-            commit,
-            items,
-            cache_dir=cache,
-            out=out,
-            tree_at=lambda _c: contextlib.nullcontext(tree),
-            run_job=run_job,
-            python="/venv/bin/python",
-        )
+        results, ran_jobs, code, _ = test_jobs.record_at(commit, items, run_job=run_job, **args)
     assert code == 0 and ran_jobs == 2
     assert test_results.head_results(results, items).verdict == "CLEAN"
     assert [c[0] for c in calls[:3]] == [c[0] for c in calls[3:]]
     assert [c[1] for c in calls[:3]] == [c[1] for c in calls[3:]]
+
+    # A terminal rejection cannot be erased by a later batch or by an already full cache.
+    def rejected(command, tree, timeout_s=None):
+        if "--environment" in command:
+            return run_job(command, tree, timeout_s)
+        assert "batch-1" in command
+        return 217, "mixed_checkout"
+
+    args["run_job"] = rejected
+    with book.scope("delivery"):
+        _, ran_jobs, code, _ = test_jobs.record_at(commit, items, **args)
+        assert (ran_jobs, code) == (1, 217)
+    (out / f"{commit[:12]}.batch-1.txt").unlink()
+    with book.scope("delivery"), book.scope("batch-1"):
+        book.directory.mkdir(exist_ok=True)
+        book.entry().write_text("{}")
+    with pytest.raises(ledger_mod.JobUnknown, match="selection"), book.scope("delivery"):
+        test_jobs.record_at(commit, items, **args)

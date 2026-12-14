@@ -143,6 +143,7 @@ class ExecutionStage:
             bringup=getattr(self.workflow, "_mark_bringup", None),
             delivery_files=lambda: deliver.delivery_failures(self.workflow),
             stage_notes=self._take_stage_notes,
+            validate_plan=self._dispatch_problems,
             narrow=getattr(self.workflow, "_narrowed", None),
             holds=getattr(self.workflow, "_verdict_holds", None),
             judge_digest=getattr(self.workflow, "_judge_digest", None),
@@ -539,29 +540,44 @@ class ExecutionStage:
             return PlannerAnswer(decision, summary, None)
         try:
             graph = graph_mod.Graph.load(proposed, strict=True)
-            problems = []
-            for task in graph.tasks:
-                if task.status != "pending":
-                    continue
-                if task.kind in ("assemble", "feature") and (task.ref or task.id) not in units:
-                    problems.append(f"{task.id}: ref must name a unit or variant: {units}")
-                if task.kind == "kernel" and task.ref.startswith("onboard:"):
-                    item = self._queue_item(task)
-                    if item is not None:
-                        _, paths = kernel_writer._landing(self, item, task)
-                        if paths and (
-                            not task.touches or not graph_mod.inside(paths[0], task.touches)
-                        ):
-                            problems.append(
-                                f"{task.id}: {task.ref} writes {paths[0]}; correct ref or touches"
-                            )
-            if problems:
-                return PlannerAnswer(decision, summary, None, problem="; ".join(problems))
         except (yaml.YAMLError, TypeError, ValueError, KeyError, AttributeError) as exc:
             # The planner's own mistake: refused and sent back, like an inadmissible graph.
             problem = f"{proposed.name} could not be read: {type(exc).__name__}: {exc}"
             return PlannerAnswer(decision or "", summary, None, problem=problem)
         return PlannerAnswer(decision or "", summary, graph)
+
+    def _dispatch_problems(self, graph: graph_mod.Graph) -> list[str]:
+        """Check the refs that would actually start, including survey rows."""
+        units = assembly_units(self.workflow.task_data) + list(
+            variants_mod.variants(self.workflow.task_data)
+        )
+        rows = None
+        problems = []
+        for task in graph.tasks:
+            if task.status != "pending":
+                continue
+            if task.kind in ("assemble", "feature") and (task.ref or task.id) not in units:
+                problems.append(f"{task.id}: ref must name a unit or variant: {units}")
+            if task.kind != "kernel":
+                continue
+            try:
+                if task.ref.isdecimal() and rows is None:
+                    rows = self._survey_rows()
+                item = self._queue_item(task, rows)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                problems.append(f"{task.id}: {exc}")
+                continue
+            if item is None:
+                problems.append(
+                    f"{task.id}: no survey row {task.ref!r}; use an existing row or a direct ref"
+                )
+            elif item.mode == "onboard":
+                _, paths = kernel_writer._landing(self, item, task)
+                if paths and (not task.touches or not graph_mod.inside(paths[0], task.touches)):
+                    problems.append(
+                        f"{task.id}: {task.ref} writes {paths[0]}; correct ref or touches"
+                    )
+        return problems
 
     # ---------------------------------------------------------------- workers
     def _envelope(self, task: graph_mod.Task, receipts: list[dict] | None = None) -> Path:
@@ -850,7 +866,15 @@ class ExecutionStage:
         )
         return f"its constituents, a kernel task each (`onboard:<entry>`): {rows}"
 
-    def _queue_item(self, task: graph_mod.Task) -> QueueItem | None:
+    def _survey_rows(self) -> dict[int, QueueItem]:
+        queue = load_vocabulary(
+            self.workflow.vocabulary_path, units=assembly_units(self.workflow.task_data)
+        )
+        return {q.n: q for q in queue}
+
+    def _queue_item(
+        self, task: graph_mod.Task, rows: dict[int, QueueItem] | None = None
+    ) -> QueueItem | None:
         """The kernel writer dispatch a kernel task names.
 
         ``ref`` is a vocabulary queue row number, ``<mode>:<entry>[@<site>]``
@@ -858,10 +882,7 @@ class ExecutionStage:
         (:func:`~...operators.coverage.queue_item_from_ref`).
         """
         if task.ref.isdecimal():
-            queue = load_vocabulary(
-                self.workflow.vocabulary_path, units=assembly_units(self.workflow.task_data)
-            )
-            return next((q for q in queue if q.n == int(task.ref)), None)
+            return (self._survey_rows() if rows is None else rows).get(int(task.ref))
         return queue_item_from_ref(task.ref, task.id, task.goal)
 
     # ------------------------------------------------------------- receipts

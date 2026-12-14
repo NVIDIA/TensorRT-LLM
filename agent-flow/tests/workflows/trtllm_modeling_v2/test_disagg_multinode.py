@@ -433,6 +433,9 @@ def test_a_job_across_nodes_is_run_once_by_the_lead_after_its_nodes_drained(site
     # A lead holds no device: the gate pool does not take it for a free node.
     job = placement.JobNeeds.from_script("x", "#spool: gpus=all nodes=2 lead=1\n")
     assert placement.assess(spool, job, stale_s=180, now=time.time()).devices == 4
+    watchers[2].config.ends_at = time.time() + 10
+    watchers[2].heartbeat()
+    assert not placement.assess(spool, job, stale_s=180, now=time.time()).can_take
     _scheduler(tmp_path / "alone", "batch", lead=True)
     alone = placement.assess(tmp_path / "alone", job, stale_s=180, now=time.time())
     assert alone.reasons == ["no watcher has ever heart-beat there"]
@@ -721,6 +724,11 @@ def test_preflight_refuses_what_no_gates_session_holds(site):
     short = {**site, "environment": {**site["environment"], "sessions": []}}
     with pytest.raises(preflight.PreflightError, match="needs 2 nodes in one session_spool"):
         preflight.check_disagg_placement(short, 4)
+    narrow = {**held, "name": "narrow", "spool": "/narrow", "gpus_per_node": 2, "time_limit": "8h"}
+    site["environment"]["sessions"] = [{**held, "nodes": 1, "time_limit": "8h"}, narrow]
+    with pytest.raises(preflight.PreflightError, match="disagg.*no gates session fits"):
+        preflight.check_gate_budgets(site)
+    site["environment"]["sessions"] = [held]
     # Explicit wide members and oversized module tests in verification are checked too.
     wide_custom = {
         **site,
@@ -1282,6 +1290,18 @@ def test_each_node_of_a_step_compiles_into_its_own_triton_cache(tmp_path):
             check=True,
         )
         seen[node] = done.stdout.split()
+        # A narrow member on a watcher must not set the cache back to the common root.
+        env = resolve_environment(
+            {"environment": {"kind": "session_spool", "env": {"TRITON_CACHE_DIR": str(shared)}}}
+        )
+        assert f"export {env.prefix.split()[-1]}" in env.describe()
+        command = env.command(["sh", "-c", 'printf "%s" "$TRITON_CACHE_DIR"'])
+        actual = subprocess.check_output(
+            ["bash", "-c", command],
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "HOSTNAME": node, "TRITON_CACHE_DIR": str(shared / node)},
+        )
+        assert actual == str(shared / node)
     assert seen == {
         "node-a": [str(shared / "node-a"), "ran"],
         "node-b": [str(shared / "node-b"), "ran"],

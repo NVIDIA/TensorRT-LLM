@@ -90,6 +90,18 @@ def test_strict_proposal_load_and_kernel_ref_validation_catch_schema_mistakes(tm
     assert any("'k2': kernel ref 'onboard:core'" in e for e in errs)
 
 
+def test_revision_cannot_reassign_live_workers_or_bypass_file_ownership():
+    active = _t("live", kind="assemble", status="running", touches=["models/a.py"])
+    stale = _t("live", kind="assemble", touches=["models/b.py"], gpus=0)
+    other = _t("other", kind="feature", touches=["models/a.py"])
+    adopted, errors = g.apply_revision(_graph(active), _graph(stale, other), "replan")
+    assert not errors and not g.next_to_start(adopted, free_gpus=2)
+    active.satisfies = ["core:boot@tp1"]
+    assert adopted.by_id()["live"].satisfies == active.satisfies
+    other.touches = ["models/../elsewhere/file.py"]
+    assert g.validate(_graph(other), allowed_paths=["models/"])
+
+
 def test_round_trip_preserves_every_field_and_an_unknown_version_is_rejected(tmp_path):
     path = tmp_path / "state.json"
     original = WorkflowState(

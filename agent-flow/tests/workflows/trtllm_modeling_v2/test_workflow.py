@@ -80,56 +80,35 @@ def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, s
 
     def planner(turn, prompt):
         assert "Contract keys for satisfies: core:e2e@tp1" in prompt
+        kernel = {"id": "certify-norm", "kind": "kernel", "goal": "Certify the new geometry"}
         if turn == 1 and survey:
-            write_graph(prompt, [survey_task])
+            tasks = [survey_task]
         elif turn == 2 and survey:
             assert "2 proposed kernel row(s)" in prompt
-            write_graph(
-                prompt,
-                [
-                    survey_task,
-                    {
-                        "id": "certify-norm",
-                        "kind": "kernel",
-                        "ref": "core",
-                        "goal": "Certify the new geometry",
-                    },
-                ],
-            )
+            tasks = [survey_task, {**kernel, "ref": "core"}]
         elif turn == 3 and survey:
             assert "kernel ref 'core'" in prompt
-            write_graph(
-                prompt,
-                [
-                    survey_task,
-                    {
-                        "id": "certify-norm",
-                        "kind": "kernel",
-                        "ref": "onboard:ops/norm/chosen",
-                        "goal": "Implement norm",
-                        "touches": [f"{TARGET_REL}/ops_norm_chosen.py"],
-                    },
-                ],
-            )
+            wrong = {**kernel, "ref": "onboard:ops/norm/chosen", "status": "running"}
+            typo = {"id": "typo", "kind": "assemble", "ref": "missing", "goal": "test"}
+            tasks = [
+                survey_task,
+                {**wrong, "touches": [f"{TARGET_REL}/ops_norm_chosen.py"]},
+                {**typo, "status": "done"},
+                {**kernel, "id": "no-row", "ref": "3"},
+                {**kernel, "id": "wrong-row", "ref": "1"},
+            ]
         elif turn == 1 + 3 * int(survey):
             tasks = unit_tasks(ws)
             if survey:
                 assert f"writes {TARGET_REL}/ops/norm/chosen.py" in prompt
+                assert "typo: ref must name a unit" in prompt and "no-row" in prompt
+                assert f"writes {TARGET_REL}/ops/norm/alternative.py" in prompt
                 tasks[0]["depends_on"] = ["certify-norm"]
-                tasks += [
-                    survey_task,
-                    {
-                        "id": "certify-norm",
-                        "kind": "kernel",
-                        "ref": "2",
-                        "goal": "Certify the new geometry",
-                        "touches": [f"{TARGET_REL}/ops/norm/chosen.py"],
-                        "depends_on": ["survey"],
-                    },
-                ]
-            write_graph(prompt, tasks)
+                chosen = {**kernel, "ref": "2", "touches": [f"./{TARGET_REL}/ops/norm/chosen.py"]}
+                tasks += [survey_task, {**chosen, "depends_on": ["survey"]}]
         else:
             return {"decision": "DONE", "summary": "check the contract"}
+        write_graph(prompt, tasks)
         return {"decision": "GRAPH_UPDATED", "summary": "plan required work"}
 
     def surveyor(turn, prompt):
@@ -173,7 +152,7 @@ def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, s
     kernels = [text for role, text in calls if role == "kernel_writer"]
     assert len(kernels) == int(survey)
     if survey:
-        assert "ops/norm/chosen" in kernels[0]
+        assert f"{TARGET_REL}/ops/norm/chosen.py" in kernels[0]
     else:
         assert not (ws / "vocabulary.yaml").exists()
     tasks = yaml.safe_load((ws / "graph.yaml").read_text())["tasks"]

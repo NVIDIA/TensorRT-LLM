@@ -117,7 +117,9 @@ def _judge(spool: Path, record: Mapping[str, Any], job: JobNeeds, now: float) ->
         reasons.append(
             f"the allocation ends in {span(remaining)}, before the job's {span(wall)} wall limit"
         )
-    if job.gpus is not None and job.gpus > devices:
+    if job.holds_gpus and not record.get("lead") and record.get("devices") == []:
+        reasons.append("this watcher has no devices")
+    elif job.gpus is not None and job.gpus > devices:
         reasons.append(f"the job asks for {job.gpus} GPU(s) and this session has {devices}")
     if not job.holds_gpus:
         starts_now = True
@@ -157,13 +159,26 @@ def assess(spool: str | Path, job: JobNeeds, *, stale_s: float, now: float) -> S
     records = [record for record in every if not record.get("lead")]
     live = [record for record in records if now - float(record["alive_epoch"]) <= stale_s]
     if live and (job.nodes > 1 or job.lead):  # one allocation runs it: its nodes, its lead
-        nodes = [record.get("slurm_job") for record in live]
+        # A single suitable watcher is not evidence for its peers. Check the
+        # same allocation, distinct hosts and enough wall time on every node.
+        hosts: dict[str, set[str]] = {}
+        for record in live:
+            host = record.get("host") or record.get("watcher")
+            allocation = record.get("slurm_job")
+            if host and allocation and _judge(root, record, job, now).can_take:
+                hosts.setdefault(allocation, set()).add(host)
         led = {
             r.get("slurm_job")
             for r in every
-            if r.get("lead") and now - float(r["alive_epoch"]) <= stale_s
+            if r.get("lead")
+            and now - float(r["alive_epoch"]) <= stale_s
+            and _judge(root, r, job, now).can_take
         }
-        eligible = {a for a in nodes if nodes.count(a) >= job.nodes and (a in led or not job.lead)}
+        eligible = {
+            a
+            for a, names in hosts.items()
+            if len(names) >= job.nodes and (a in led or not job.lead)
+        }
         live = [r for r in live if r.get("slurm_job") in eligible]
         if not live:
             asked = f"the job spans {job.nodes} nodes" + (" under a lead" if job.lead else "")

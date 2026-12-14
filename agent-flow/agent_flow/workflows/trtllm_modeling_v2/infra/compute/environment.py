@@ -144,8 +144,16 @@ class RunEnvironment:
         parts: list[str] = []
         if self.devices:
             parts.append("CUDA_VISIBLE_DEVICES=" + ",".join(str(d) for d in self.devices))
-        parts.extend(env_assignments(self.launch_env))
-        return " ".join(parts)
+        return " ".join([*parts, *self._assignments()])
+
+    def _assignments(self) -> list[str]:
+        # The command and worker exports run after the watcher sets up its
+        # environment. Neither should put the common cache path back.
+        env = self.launch_env
+        if self.kind != "session_spool" or not env.get("TRITON_CACHE_DIR"):
+            return env_assignments(env)
+        root = shlex.quote(env.pop("TRITON_CACHE_DIR").rstrip("/"))
+        return [*env_assignments(env), f'TRITON_CACHE_DIR={root}/"${{HOSTNAME:-$(hostname)}}"']
 
     def _scrub_and_exec(self, argv: str) -> str:
         """``argv`` behind a scrub of the MPI environment, in this process."""
@@ -286,7 +294,7 @@ class RunEnvironment:
         """The prompt block for a long-lived compute session watching a spool."""
         spool = self.spool or "<spool>"
         nodes = nodes_for_width(self.world_size, self.gpus_per_node)
-        exports = "\n".join(f"export {part}" for part in env_assignments(self.launch_env))
+        exports = "\n".join(f"export {part}" for part in self._assignments())
         if not exports:
             exports = "# no extra environment"
         submit = f"python3 {SPOOLCTL_PATH} submit"

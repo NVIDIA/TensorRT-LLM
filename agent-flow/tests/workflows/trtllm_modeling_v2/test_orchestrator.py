@@ -1122,6 +1122,8 @@ def test_test_jobs_fit_the_gate_sessions_and_keep_the_test_budget(tmp_path, monk
     )
     walled_env = RunEnvironment("session_spool", "p", spool="/g", sessions=(walled,))
     assert test_jobs.job_timeout(walled_env) == 4500
+    short = SessionSpec("g", "/g", time_limit_s=3600)
+    assert 0 < test_jobs.job_timeout(replace(walled_env, sessions=(short,))) < 3480
     assert test_jobs.job_timeout(RunEnvironment("local", "p")) == test_jobs.JOB_TIMEOUT_S
     # Only the sessions gate jobs reach size them: a longer `work` session on another spool
     # never receives one, while an `any` session on its own spool does.

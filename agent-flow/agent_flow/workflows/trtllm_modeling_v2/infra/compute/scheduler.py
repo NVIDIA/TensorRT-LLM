@@ -1679,6 +1679,7 @@ class Scheduler:
                 "started": utc_iso(now),
                 "started_epoch": now,
                 "wall_s": job.wall_s,
+                "retry_on_loss": spec.retry_on_loss,
                 "owner": spec.owner,
                 "token": spec.token,
                 "slurm_job": self.slurm_job,
@@ -1875,7 +1876,8 @@ class Scheduler:
             job.receipt_written = True
             return
         verdict = job.verdict or Verdict(RC_LAUNCH_FAILED, "launch_failed")
-        if verdict.reason == "exit":
+        if verdict.reason in ("exit", "wall_limit"):
+            # A partial timeout may still contribute completed files to delivery.
             verdict = self._judge_provenance(job, verdict)
             job.verdict = verdict
         record = self._record(
@@ -1913,7 +1915,7 @@ class Scheduler:
             return verdict
         self._log(job, f"mixed checkout: {judged.message}")
         return Verdict(
-            verdict.rc if verdict.rc != 0 else RC_MIXED_CHECKOUT,
+            RC_MIXED_CHECKOUT if verdict.rc in (0, RC_WALL_LIMIT) else verdict.rc,
             "mixed_checkout",
             f"{judged.message}. The processes of this job did not all run the code "
             f"under test, so its result describes no single tree.",
@@ -2076,6 +2078,9 @@ class Scheduler:
         except OSError:
             text, submitted = "", 0.0
         spec = job_spec_from_script(name, text, submitted=submitted)
+        # A missing header is not permission to repeat a job, even on an old spool.
+        if not text or spec.errors or (meta or {}).get("retry_on_loss") is False:
+            spec.retry_on_loss = False
         spec.owner = spec.owner or str((meta or {}).get("owner") or "")
         spec.token = spec.token or str((meta or {}).get("token") or "")
         return spec

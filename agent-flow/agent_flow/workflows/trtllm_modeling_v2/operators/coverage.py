@@ -210,6 +210,12 @@ def shared_entry_paths(target: str, repo_root: Path | str | None = None) -> tupl
     )
 
 
+def _entry_name(target: str) -> bool:
+    parts = target.split("/")
+    local = len(parts) == 3 and parts[0] == MODEL_OPS_DIRNAME
+    return (_is_shared(target) or local) and all(re.fullmatch(r"[A-Za-z0-9_]+", p) for p in parts)
+
+
 def _is_shared(target: str) -> bool:
     parts = target.strip().strip("/").split("/")
     return len(parts) == 2 and all(parts) and parts[0] != MODEL_OPS_DIRNAME
@@ -365,6 +371,36 @@ def _parse_site(row: Mapping[str, Any], index: int, target: str, errors: list[st
     return site
 
 
+def _check_queue_target(
+    target: str, mode: str, index: int, seen_targets: dict[str, str], errors: list[str]
+) -> None:
+    if VARIANT_SEPARATOR in target.rsplit("/", 1)[-1]:
+        errors.append(
+            f"queue[{index}].target {target!r} has `{VARIANT_SEPARATOR}` in its name, which "
+            f"marks a local variant. Name the entry itself; its row's dispatch lands the "
+            f"variant"
+        )
+    if not _entry_name(target):
+        errors.append(
+            f"queue[{index}].target {target!r} must be category/name or ops/category/name"
+        )
+    elif target in seen_targets and seen_targets[target] != mode:
+        errors.append(
+            f"queue[{index}] has {target!r} in both chapters "
+            f"({seen_targets[target]} and {mode}). An entry onboarded here is "
+            f"tested at this checkpoint's values by construction, so it never "
+            f"also needs verifying"
+        )
+    elif target in seen_targets and not target.startswith("ops/"):
+        errors.append(
+            f"queue[{index}] is a second {mode} row on {target!r}. Write one row per "
+            f"shared entry: every call site's shapes as its `cells` (and the sites in "
+            f"its `note`), so one kernel writer certifies them all and nothing is merged later"
+        )
+    elif target:
+        seen_targets[target] = str(mode)
+
+
 def _parse_queue(
     raw: Any, errors: list[str], units: Sequence[str] | None = None
 ) -> tuple[QueueItem, ...]:
@@ -383,6 +419,8 @@ def _parse_queue(
             errors.append(f"queue[{index}] must be a mapping, got {type(row).__name__}")
             continue
         try:
+            if not str(row["n"]).isdecimal():
+                raise ValueError
             n = int(row["n"])
         except (KeyError, TypeError, ValueError):
             errors.append(f"queue[{index}].n must be an integer dispatch number")
@@ -396,29 +434,7 @@ def _parse_queue(
             errors.append(f"queue[{index}].mode is {mode!r}; expected one of {_VALID_MODES}")
 
         target = str(row.get("target", "")).strip()
-        if VARIANT_SEPARATOR in target.rsplit("/", 1)[-1]:
-            errors.append(
-                f"queue[{index}].target {target!r} has `{VARIANT_SEPARATOR}` in its name, which "
-                f"marks a local variant. Name the entry itself; its row's dispatch lands the "
-                f"variant"
-            )
-        if not target:
-            errors.append(f"queue[{index}].target must name exactly one catalog entry")
-        elif target in seen_targets and seen_targets[target] != mode:
-            errors.append(
-                f"queue[{index}] has {target!r} in both chapters "
-                f"({seen_targets[target]} and {mode}). An entry onboarded here is "
-                f"tested at this checkpoint's values by construction, so it never "
-                f"also needs verifying"
-            )
-        elif target in seen_targets and not target.startswith("ops/"):
-            errors.append(
-                f"queue[{index}] is a second {mode} row on {target!r}. Write one row per "
-                f"shared entry: every call site's shapes as its `cells` (and the sites in "
-                f"its `note`), so one kernel writer certifies them all and nothing is merged later"
-            )
-        elif target:
-            seen_targets[target] = str(mode)
+        _check_queue_target(target, mode, index, seen_targets, errors)
 
         depends_raw = row.get("depends_on") or []
         if not isinstance(depends_raw, list):
@@ -635,15 +651,11 @@ def queue_item_from_ref(ref: str, task_id: str, goal: str = "") -> QueueItem | N
     target, _, site = rest.strip().partition("@")
     target, site = target.strip(), site.strip()
     n = REF_DISPATCH_BASE + zlib.crc32(task_id.encode("utf-8")) % REF_DISPATCH_SPAN
-    if mode not in _VALID_MODES or not target or target.startswith("/") or target.endswith("/"):
+    if mode not in _VALID_MODES:
         return None
     if "@" in rest and not site:
         return None
-    parts = target.split("/")
-    valid_local = len(parts) == 3 and parts[0] == MODEL_OPS_DIRNAME
-    if not (_is_shared(target) or valid_local):
-        return None
-    if any(p in ("", ".", "..") or not re.match(r"^[A-Za-z0-9_]+$", p) for p in parts):
+    if not _entry_name(target):
         return None
     if site and not (_SITE.match(site) and _is_shared(target)):
         return None

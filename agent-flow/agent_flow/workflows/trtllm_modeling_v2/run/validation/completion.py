@@ -97,10 +97,12 @@ def run_deliver_phase(
     state: WorkflowState,
     log,
     assessment: Callable[[Sequence[str]], Completion],
+    *,
+    audit_base: str = "",
 ) -> bool:
     """Run delivered tests, then re-read the same completion policy on the final tree."""
     print_rule("[bold magenta]deliver[/bold magenta]", log)
-    report = delivery_report(workflow, run_tests=True)
+    report = delivery_report(workflow, run_tests=True, audit_base=audit_base)
     workflow.journal.section("delivery checks", f"```\n{report.render()}\n```")
     coverage = requirements_mod.feature_checks(workflow.task_data, workflow._contract)
     workflow.journal.section(
@@ -167,13 +169,15 @@ def ci_waiver(task_data) -> str:
     return f"not owed by the {'/'.join(sorted(profiles))} profile"
 
 
-def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
+def delivery_report(workflow, *, run_tests: bool = False, audit_base: str = "") -> DeliveryReport:
     """The checks on disk and the delivered tests.
 
     Cheap, and safe to repeat, unless ``run_tests`` has the delivered tests
     run first (:func:`tests_check`).
     """
     commit_policy = CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace)
+    if audit_base:
+        commit_policy = replace(commit_policy, base_ref=audit_base)
     gate_env = getattr(workflow, "_gate_env", None)
     world_size = gate_env().world_size if callable(gate_env) else 1
     accuracy = workflow.task_data.get("accuracy") or {}
@@ -203,6 +207,9 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
         world_size=world_size,
         ci_nodes=ci_nodes,
     )
+    if audit_base and not any(c.name == "git:commit-hygiene" for c in report.checks):
+        missing = DeliveryCheck("git:commit-hygiene", False, "pinned commit audit unavailable")
+        report = DeliveryReport(checks=(*report.checks, missing))
     waiver = ci_waiver(workflow.task_data)
     if waiver:
         report = DeliveryReport(
@@ -228,7 +235,7 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
         report = DeliveryReport(checks=(extra_audit, *report.checks))
     tested = tests_check(workflow, report, run=run_tests)
     if run_tests:
-        report = delivery_report(workflow)
+        report = delivery_report(workflow, audit_base=audit_base)
         report = DeliveryReport(checks=tuple(c for c in report.checks if c.name != "tests"))
     return DeliveryReport(checks=(*report.checks, *((tested,) if tested else ())))
 
@@ -371,7 +378,7 @@ def tests_check(workflow, report: DeliveryReport, *, run: bool = False) -> Deliv
         )
         if (workflow._git(str(repo), "rev-parse", "HEAD") or "").strip() != head:
             return DeliveryCheck("tests", False, "HEAD changed while delivered tests ran")
-        if not results.env_digest:
+        if code or not results.env_digest:
             return DeliveryCheck("tests", False, f"INCOMPLETE (exit {code}): {tail}")
         ran = f"; delivery ran {jobs} test job(s) at {head[:10]}" if jobs else ""
     else:

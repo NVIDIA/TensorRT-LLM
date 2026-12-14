@@ -27,7 +27,7 @@ def _git(repo, *args, check=True):
 def repo(tmp_path):
     path = tmp_path / "repo"
     path.mkdir()
-    _git(path, "init", "-q")
+    _git(path, "init", "-q", "--object-format=sha1")
     _git(path, "config", "user.email", "t@example.invalid")
     _git(path, "config", "user.name", "Test")
     _git(path, "config", "commit.gpgsign", "false")
@@ -99,7 +99,7 @@ def test_a_file_whose_owner_alone_changed_is_not_a_change(repo):
     from agent_flow.workflows.trtllm_modeling_v2.infra.git import git_output
 
     _git(repo, "update-index", "--refresh")
-    _set_first_entry_owner(repo, 0)
+    _set_first_entry_owner(repo, (repo / "seed.txt").stat().st_uid ^ 1)
     assert _git(repo, "diff-files", "--name-only").stdout.split() == ["seed.txt"]
     assert git_output(repo, "diff-files", "--name-only") == ""
     assert git_output(repo, "status", "--porcelain", "--untracked-files=all") == ""

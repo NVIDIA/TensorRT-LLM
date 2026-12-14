@@ -83,10 +83,12 @@ class Snapshots:
         root: str | Path,
         *,
         cone_paths: Iterable[str] = (),
+        pinned_commit: str | None = None,
         log: Callable[[str], None] | None = None,
     ) -> None:
         self.repo = Path(repo)
         self.root = Path(root)
+        self.pinned_commit = pinned_commit
         #: What each snapshot checks out: a task worktree's cone and the
         #: directories of ``cone_paths`` (the files the gates read); None for
         #: the whole tree.
@@ -102,9 +104,13 @@ class Snapshots:
 
         Giving the lease back prunes what no check needs any more.
         """
+        if self.pinned_commit and commit != self.pinned_commit:
+            raise SnapshotError("HEAD changed during acceptance")
         tree = self.tree(commit)
         with self._locked(commit):
-            if not _ready(tree, commit):
+            if not ready(tree, commit):
+                if self.pinned_commit and tree.exists():
+                    raise SnapshotError("the acceptance snapshot is incomplete")
                 self._make(commit, tree)
             holder = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             lease = self.root / _LEASES / commit / holder
@@ -126,7 +132,11 @@ class Snapshots:
         head = (git_output(self.repo, "rev-parse", "HEAD") or "").strip()
         removed = []
         for tree in sorted(self.root.iterdir()):
-            if tree.name == head or not _COMMIT.match(tree.name) or not tree.is_dir():
+            if (
+                tree.name in (head, self.pinned_commit)
+                or not _COMMIT.match(tree.name)
+                or not tree.is_dir()
+            ):
                 continue
             with self._locked(tree.name, wait=False) as locked:
                 if not locked or self._held(tree.name):
@@ -447,7 +457,7 @@ def void_result(name: str, member: str | None, why: str) -> check_result.GateRes
     )
 
 
-def _ready(tree: Path, commit: str) -> bool:
+def ready(tree: Path, commit: str) -> bool:
     """Whether ``tree`` is ``commit``'s snapshot, made to the end."""
     try:
         return (tree / READY_FILENAME).read_text(encoding="utf-8").strip() == commit
@@ -483,5 +493,6 @@ __all__ = [
     "CheckTree",
     "SnapshotError",
     "Snapshots",
+    "ready",
     "void_result",
 ]

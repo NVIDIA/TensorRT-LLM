@@ -18,7 +18,6 @@ recorded.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import sys
 from pathlib import Path
@@ -26,23 +25,25 @@ from typing import Sequence
 
 import yaml
 
-from ..checks import check_runtime
+from ..checks import acceptance, check_config, check_runtime, e2e
 from ..infra.compute import ledger as ledger_mod
+from ..infra.compute.environment import resolve_environment
 from ..infra.files import read_json, write_json_atomic
-from ..infra.git import DEFAULT_BASE_REFS, resolve_base
+from ..infra.git import DEFAULT_BASE_REFS, git_checked, resolve_base, resolve_commit
+from ..spec import variants
 from ..spec.task_schema import (
     load_and_validate_task_yaml,
     parse_parallel_segment,
     widest_world_size,
 )
-from ..spec.verification import RUN_DISAGG
+from ..spec.verification import DATASET_ACCEPTANCE, RUN_DISAGG
 from .records.state import STAGE_EXECUTION, STATE_FILENAME, WorkflowState, load_state
 from .startup import bootstrap, e2e_tests
 from .startup.preflight import DEFAULT_UNIFIED_WORLD_SIZE
 from .validation import completion, contract
 from .validation.check_runner import CheckRunner
 from .workflow import TrtllmModelingV2Workflow
-from .workspace import ownership
+from .workspace import ownership, snapshots
 
 #: Why ``accept`` refuses the checkout; git also answers nothing when it does not answer in time.
 #: Measurements run on detached commit snapshots; the working-tree check guards against uncommitted work.
@@ -52,11 +53,123 @@ UNCLEAN = (
 )
 
 
-def _identity(task: dict, spec: contract.Contract) -> str:
-    # A task can itself live in the evidence directory. Comparing two reads of that
-    # file cannot detect in-place edits, or changes to files named by the task.
+def _input_dirs(task: dict, world: int) -> set[Path]:
+    """Model and corpus roots only, never the entire models mount or scratch space."""
+    roots = {Path(task["checkpoint_path"])}
+    env = resolve_environment(task, world_size=world)
+    for test in contract.run_tests(task, world):
+        if not test.whole_model:
+            continue
+        unit = test.feature
+        spec = (
+            check_config.variant_spec(task, unit, world_size=world)
+            if variants.is_variant(task, unit)
+            else task
+        )
+        accuracy = spec.get("accuracy") or {}
+        root = (test.env or {}).get(e2e.MODELS_ROOT_ENV) or e2e.models_root(spec)
+        paths = []
+        if test.benchmarks:
+            protocol = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
+            dataset = protocol.get("dataset_path", accuracy.get("dataset_path"))
+            if dataset:
+                paths.append(dataset)
+            elif root:
+                paths.extend(
+                    Path(root) / e2e.DATASET_DIRS[b]
+                    for b in test.benchmarks
+                    if b in e2e.DATASET_DIRS
+                )
+        if DATASET_ACCEPTANCE in test.datasets:
+            bench = test.benchmarks[0] if test.benchmarks else e2e.DEFAULT_BENCHMARK
+            workload = acceptance.resolve_acceptance_workload(accuracy, unit, benchmark=bench)
+            if workload.dataset:
+                source = workload.dataset["source"]
+                if root and bench in e2e.DATASET_DIRS and not Path(source).is_absolute():
+                    paths.append(Path(root) / e2e.DATASET_DIRS[bench])
+                else:
+                    paths.append(source)
+        members = contract.test_members(task, test, world)
+        if not members:
+            continue
+        member = members[0]
+        config = check_config.check_configuration(
+            spec, env, unit=unit, features=None, max_tokens=32, member=member
+        )
+        draft = (
+            check_config.merge_options(config["llm"], test.config or {}).get("speculative_config")
+            or {}
+        )
+        paths.extend([draft.get("speculative_model"), draft.get("speculative_model_dir")])
+        for path in paths:
+            if isinstance(path, (str, Path)) and str(path):
+                actual = (
+                    Path(str(path).replace(e2e.MODELS_ROOT_PREFIX, str(root)))
+                    if root
+                    else Path(path)
+                )
+                if actual.is_absolute():
+                    roots.add(actual)
+    return roots
+
+
+def _directory_versions(roots: set[Path]) -> list[tuple]:
+    """Version large inputs by resolved file, size and timestamps, not by re-reading weights."""
+    versions = []
+    seen = set()
+    pending = list(roots)
+    while pending:
+        path = pending.pop()
+        if not path.exists():
+            versions.append((str(path), "missing"))
+            continue
+        resolved = path.resolve(strict=True)
+        if path != resolved:
+            versions.append((str(path), str(resolved)))
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_dir():
+            pending.extend(
+                p for p in resolved.iterdir() if p.name not in (".cache", "__pycache__", ".git")
+            )
+        elif resolved.is_file():
+            stat = resolved.stat()
+            versions.append((str(resolved), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return sorted(versions)
+
+
+def _identity(task: dict, spec: contract.Contract, world: int) -> str:
     text = yaml.safe_dump([task, spec.as_dict()], sort_keys=True)
-    return hashlib.sha256(text.encode()).hexdigest()
+    digest = hashlib.sha256(text.encode())
+    for entry in _directory_versions(_input_dirs(task, world)):
+        digest.update(repr(entry).encode())
+    return digest.hexdigest()
+
+
+def _task(path: Path, workspace: Path) -> dict:
+    data = load_and_validate_task_yaml(path)
+    check_runtime.default_triton_cache(data, workspace)
+    return data
+
+
+def _clean(repo: Path, head: str, *, snapshot: bool = False) -> bool:
+    # Only the acceptance boundaries need full stat checks. In a UID-mapped
+    # container they can exceed the timeout of the graph's frequent git queries.
+    exclude = ("--", ".", f":(exclude){snapshots.READY_FILENAME}") if snapshot else ()
+    return (
+        bool(head)
+        and resolve_commit(repo) == head
+        and not git_checked(
+            repo,
+            "-c",
+            "core.checkStat=default",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            *exclude,
+        )
+    )
 
 
 def _check_scope(task: dict, world: int, spec: contract.Contract) -> None:
@@ -93,7 +206,7 @@ def _measure(workflow, spec, checks, state, jobs, head: str, marker: str) -> boo
             continue
         if check.after and not contract.verdict_on(status, check.after, marker):
             raise ValueError(f"{check.key}: missing prerequisite {check.after}")
-        with jobs.scope(f"check-{check.key}") if jobs else contextlib.nullcontext():
+        with jobs.scope(f"check-{check.key}"):
             result = checks._prioritized_check(check, None)
         if (result.name, result.member) != (check.gate, check.member):
             raise ValueError(f"{check.key}: result names a different check")
@@ -130,35 +243,43 @@ def _measure(workflow, spec, checks, state, jobs, head: str, marker: str) -> boo
     return True
 
 
-def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, resume: bool) -> bool:
+def _verify(
+    workflow: TrtllmModelingV2Workflow, state: WorkflowState, resume: bool, source: Path
+) -> bool:
     task = workflow.task_data
     repo = Path(task["trtllm_repo_path"]).resolve()
     head = workflow._head()
     if state.starting_commit != head:
         raise ValueError("HEAD changed since acceptance started; use a new evidence directory")
 
-    def clean() -> bool:
-        return (
-            bool(head)
-            and head == workflow._head()
-            and workflow._git(str(repo), "status", "--porcelain", "--untracked-files=all") == ""
-        )
-
-    if not clean():
+    if not _clean(repo, head):
         raise ValueError(UNCLEAN)
-    base = (task.get("commit_policy") or {}).get("base_ref")
-    if not resolve_base(repo, [base] if base else DEFAULT_BASE_REFS):
+    ref = (task.get("commit_policy") or {}).get("base_ref")
+    refs = [ref] if ref else DEFAULT_BASE_REFS
+    base = resolve_base(repo, refs)
+    if not base:
         raise ValueError("commit audit has no base; specify commit_policy.base_ref")
     world = widest_world_size(task, DEFAULT_UNIFIED_WORLD_SIZE)
     spec = contract.compile_contract(task, world)
     _check_scope(task, world, spec)
-    identity = _identity(task, spec)
+    identity = _identity(task, spec, world)
     pin = workflow.workspace / ownership.NATIVE
     saved = read_json(pin) if resume else None
     if resume and (not saved or saved.get("head") != head or saved.get("inputs") != identity):
         raise ValueError(
             "acceptance identity missing or task or check inputs changed; use a new directory"
         )
+    if saved and saved.get("base") != base:
+        raise ValueError("commit audit base changed since acceptance started; use a new directory")
+    if _task(workflow.task_path, workflow.workspace) != task:
+        raise ValueError("workspace task inputs changed; use a new directory")
+    tree = workflow.workspace / snapshots.SNAPSHOTS_DIRNAME / head
+    if (
+        resume
+        and (tree.exists() or state.stage == STAGE_EXECUTION)
+        and (not snapshots.ready(tree, head) or not _clean(tree, head, snapshot=True))
+    ):
+        raise ValueError("acceptance snapshot changed; use a new directory")
     stale = e2e_tests.stale(repo, head, task, spec)
     if stale:
         raise ValueError(
@@ -175,21 +296,18 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, resume: bo
         if saved.get("marker") != marker:
             raise ValueError("native build changed since acceptance started; use a new directory")
     else:
-        write_json_atomic(pin, {"head": head, "marker": marker, "inputs": identity})
+        write_json_atomic(pin, {"head": head, "base": base, "marker": marker, "inputs": identity})
     bootstrap._write_contract(workflow, None, spec)
-    jobs = (
-        ledger_mod.JobLedger(workflow.workspace / ledger_mod.JOBS_DIRNAME)
-        if env.environment.kind == "session_spool"
-        else None
-    )
-    with jobs.scope("processor") if jobs else contextlib.nullcontext():
+    jobs = ledger_mod.JobLedger(workflow.workspace / ledger_mod.JOBS_DIRNAME)
+    with jobs.scope("processor"):
         if not bootstrap._check_processor(workflow, env, None):
             return False
-    checks = CheckRunner.for_execution(workflow)
+    checks = CheckRunner.for_execution(workflow, pinned_commit=head)
     if workflow._snapshots is None:
         raise ValueError("no commit snapshot for acceptance")
-    state.stage = STAGE_EXECUTION
-    workflow._checkpoint(state)
+    with workflow._snapshots.lease(head):
+        state.stage = STAGE_EXECUTION
+        workflow._checkpoint(state)
     if not _measure(workflow, spec, checks, state, jobs, head, marker):
         return False
 
@@ -198,9 +316,15 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, resume: bo
         evaluated = contract.evaluate(spec, recorded, marker=marker)
         confirmed = contract.confirmed(spec, recorded, marker, workflow._verdict_holds)
         gaps = list(files)
-        if not clean() or marker != workflow._target_marker():
+        if not _clean(repo, head) or marker != workflow._target_marker():
             gaps.append("checkout or native build changed during acceptance")
-        if _identity(task, contract.compile_contract(task, world)) != identity:
+        if not snapshots.ready(tree, head) or not _clean(tree, head, snapshot=True):
+            gaps.append("snapshot changed during acceptance")
+        if resolve_base(repo, refs) != base:
+            gaps.append("commit audit base changed during acceptance")
+        if any(_task(path, workflow.workspace) != task for path in {source, workflow.task_path}):
+            gaps.append("task changed during acceptance")
+        if _identity(task, contract.compile_contract(task, world), world) != identity:
             gaps.append("check inputs changed during acceptance")
         if contract.measured_commit(recorded, evaluated, spec.required(), marker) != head:
             gaps.append("required measurements do not identify the accepted commit")
@@ -208,8 +332,8 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, resume: bo
             evaluated, files=gaps, unconfirmed="" if confirmed else spec.confirm
         )
 
-    with jobs.scope("delivery") if jobs else contextlib.nullcontext():
-        if not completion.run_deliver_phase(workflow, state, None, assessment):
+    with jobs.scope("delivery"):
+        if not completion.run_deliver_phase(workflow, state, None, assessment, audit_base=base):
             return False
     workflow._mark_correct(
         marker, contract.evaluate(spec, workflow._contract_status(), marker=marker)
@@ -237,8 +361,7 @@ def accept(task: Path, workspace: Path) -> bool:
                 )
             # Do not refresh the persisted spec from an unverified new input.
             workflow = TrtllmModelingV2Workflow(workspace)
-            workflow.task_data = load_and_validate_task_yaml(task)
-            check_runtime.default_triton_cache(workflow.task_data, workspace)
+            workflow.task_data = _task(task, workspace)
             if (workflow.task_data.get("environment") or {}).get("kind", "local") == "local":
                 raise ValueError(
                     "interrupted local acceptance cannot reattach; check processes and use a new directory"
@@ -257,7 +380,7 @@ def accept(task: Path, workspace: Path) -> bool:
             state = workflow._init_state(task, None)
             if state is None:
                 raise ValueError("not a new acceptance run")
-        return _verify(workflow, state, resume)
+        return _verify(workflow, state, resume, task)
 
 
 def main(argv: list[str]) -> int:

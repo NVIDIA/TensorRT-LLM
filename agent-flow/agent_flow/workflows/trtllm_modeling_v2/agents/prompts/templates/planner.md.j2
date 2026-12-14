@@ -31,7 +31,8 @@ Do not edit the current graph. Choose kinds according to the work needed:
   for shared entries (optional `@<site>` for a local variant), `onboard:ops/<category>/<name>`
   or `verify:ops/<category>/<name>` for target ops. Direct refs need no survey.
   A target op `ops/<category>/<name>` lives at `<target>/ops/<category>/<name>.py`;
-  include its implementation and test in the worker's `touches`.
+  include the files being written (implementation and any tests) in `touches`.
+  Read-only verification can leave `touches` empty.
 - `touches`: list of repository files the worker may commit. Same-file edits
   serialize; directory scopes do not. Workspace outputs never go in `touches`.
   A survey edits no source; only one can own `plan.md` and `vocabulary.yaml`.

@@ -168,6 +168,8 @@ class Services:
     #: What the stage has for the planner outside any task since last asked (the
     #: operator's messages): each an event of the next turn.
     stage_notes: Callable[[], list[str]] | None = None
+    #: Check pending dispatches after the orchestrator reconciles concurrent status changes.
+    validate_plan: Callable[[graph_mod.Graph], list[str]] | None = None
     #: What a gate result read of the tree, as the contract records it
     #: (:attr:`~.contract.Verdict.reads`, ``reads_marker``).
     narrow: Callable[[Any], tuple[str, str]] | None = None
@@ -974,6 +976,8 @@ class GraphOrchestrator:
                 max_attempts=self.max_attempts,
                 **self.validation,
             )
+            if not refusals and self.s.validate_plan is not None:
+                refusals = self.s.validate_plan(adopted)
             if not refusals:
                 self._consume_turn_events()
                 self.graph = adopted
