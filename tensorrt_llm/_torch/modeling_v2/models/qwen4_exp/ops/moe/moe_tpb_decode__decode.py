@@ -135,31 +135,42 @@ def _pdl(device_index: int) -> bool:
 
 
 def _cells():
-    eager = tuple(
+    qwen38 = (
         Cell(
-            why=f"decode routed experts at {r} rows, round-robin blocks of tep4 rank {rank}",
-            spec=dict(rows=r, rank=rank, capture=False, geometry="qwen38"),
-        )
-        for r, rank in ((1, 0), (8, 3))
-    )
-    captured = tuple(
+            why="decode routed experts at 1 row, round-robin blocks of tep4 rank 0",
+            spec=dict(rows=1, rank=0, capture=False, shared=False, geometry="qwen38"),
+        ),
         Cell(
-            why=f"captured decode routed experts at {r} rows, round-robin blocks, replayed twice",
-            spec=dict(rows=r, rank=2, capture=True, geometry="qwen38"),
-        )
-        for r in (3,)
+            why="decode routed experts at 8 rows, round-robin blocks of tep4 rank 3",
+            spec=dict(rows=8, rank=3, capture=False, shared=False, geometry="qwen38"),
+        ),
+        Cell(
+            why="captured decode routed experts at 3 rows, round-robin blocks, replayed twice",
+            spec=dict(rows=3, rank=2, capture=True, shared=False, geometry="qwen38"),
+        ),
+        Cell(
+            why="captured decode routed + folded shared expert at 6 rows, tep4 rank 1, replayed twice",
+            spec=dict(rows=6, rank=1, capture=True, shared=True, geometry="qwen38"),
+        ),
     )
     # Qwen4-35B-A3B's four blocks an expert: one block of every expert a rank, 8-CTA clusters at
-    # its MTP draft step's row and 4-CTA clusters at its MTP-3 verify step's four.
+    # its MTP draft step's row and 4-CTA clusters (with and without the folded shared expert) at
+    # its 3..8-row decode and MTP-3 verify steps.
     qwen4 = tuple(
         Cell(
-            why=f"Qwen4-35B-A3B decode routed experts at {r} rows, tep4 rank {rank}"
-            + (", captured and replayed twice" if capture else ""),
-            spec=dict(rows=r, rank=rank, capture=capture, geometry="qwen4"),
+            why=f"Qwen4-35B-A3B decode routed{' + folded shared' if shared else ''} experts at "
+            f"{r} rows, tep4 rank {rank}" + (", captured and replayed twice" if capture else ""),
+            spec=dict(rows=r, rank=rank, capture=capture, shared=shared, geometry="qwen4"),
         )
-        for r, rank, capture in ((1, 1, False), (4, 3, True), (8, 0, False))
+        for r, rank, capture, shared in (
+            (1, 1, False, False),
+            (4, 3, True, False),
+            (4, 2, True, True),
+            (8, 0, False, False),
+            (8, 1, False, True),
+        )
     )
-    return eager + captured + qwen4
+    return qwen38 + qwen4
 
 
 class MoeTpbDecode(OpWrapper):

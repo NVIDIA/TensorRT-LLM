@@ -872,16 +872,6 @@ def _check_gdn_cached_replay_cute(cell) -> None:
             bench.close()
 
 
-#: Geometries the FP8 ModelCores call the entry at: a tp4/tep4 rank's heads and a dep4 rank's
-#: (Qwen3.8-Flash-Next), Qwen4-35B-A3B's at tp1.
-_GRC_GEOMETRIES = {"tep4": (cr.RANK_K_HEADS, cr.RANK_V_HEADS), "dep4": (16, 48), "q4": (16, 32)}
-
-
-def _grc_rank_spec(geometry, **spec):
-    h, hv = _GRC_GEOMETRIES[geometry]
-    return dict(state_dtype=torch.bfloat16, H=h, HV=hv, **spec)
-
-
 # ------------------------------------------------ the replay history at slots of its own ---
 
 

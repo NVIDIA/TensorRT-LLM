@@ -14,9 +14,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_post_inje
     qwen4_exp_post_inject,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (  # noqa: E501
-    fp8_block_scale_moe_runner__cached_dispatch as _runner_mod,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (  # noqa: E501
     moe_prefill_grouped__prefill as _grouped,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (  # noqa: E501
@@ -24,9 +21,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (  # noqa: 
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_block_scale_moe_runner__cached_dispatch import (  # noqa: E501
     BLOCK,
-    WIDE_DECODE_MIN_ROWS,
-    WIDE_DECODE_SMALL_TACTICS,
-    WIDE_DECODE_TACTIC,
     fp8_block_scale_moe_runner,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_front_router_quant__decode import (  # noqa: E501
@@ -105,15 +99,6 @@ def _weights(hidden: int, inter: int, experts: int, seed: int):
     return _WEIGHTS[key]
 
 
-def _stack_window(
-    offset: int, width: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """`(w1, w1s, w2, w2s)` of experts `[offset, offset + width)` of the checkpoint-shape stack."""
-    win = slice(offset, offset + width)
-    w1, w1s, w2, w2s = (t[win] for t in _weights(2560, 640, 512, seed=2560 + 640 + 512))
-    return w1, w1s, w2, w2s
-
-
 def _kwargs(hs, hs_scale, weights, offset, local, num_experts=512, top_k=10, inter=640, **routing):
     w1, w1s, w2, w2s = weights
     # fmt: off
@@ -129,10 +114,6 @@ def _kwargs(hs, hs_scale, weights, offset, local, num_experts=512, top_k=10, int
     return dict(base, **routing)
 
 
-def _runner_kwargs(xq, xsf, offset, width, **routing) -> dict:
-    return _kwargs(xq, xsf, _stack_window(offset, width), offset, width, **routing)
-
-
 #: The block-major decode MoE's geometries (`moe_tpb_decode__decode.GEOMETRIES`) by cell name.
 _Q38 = _tpb.QWEN38_FLASH
 _Q4 = _tpb.QWEN4_A3B
@@ -140,14 +121,13 @@ _GEOMETRY = {"qwen38": _Q38, "qwen4": _Q4}
 
 
 def _geo_window(g, offset: int, width: int):
-    """`(w1, w1s, w2, w2s)` of experts `[offset, offset + width)` of geometry `g`'s stack
-    (Qwen3.8-Flash-Next's is `_stack_window`'s)."""
+    """`(w1, w1s, w2, w2s)` of experts `[offset, offset + width)` of geometry `g`'s stack."""
     stack = _weights(g.hidden, g.inter, g.experts, seed=g.hidden + g.inter + g.experts)
     return tuple(t[offset : offset + width] for t in stack)
 
 
 def _geo_runner_kwargs(g, xq, xsf, offset, width, **routing) -> dict:
-    """`_runner_kwargs` over geometry `g`'s stack."""
+    """Runner keyword arguments over geometry `g`'s expert window."""
     window = _geo_window(g, offset, width)
     return _kwargs(xq, xsf, window, offset, width, g.experts, g.top_k, g.inter, **routing)
 
@@ -314,69 +294,6 @@ def _check_front(cell):
     for got, want in zip(outs, moe_front_router_quant(x2, router)):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), "second replay"
     _front_check(x2, router, *[o.clone() for o in outs], label=f"{cell.why[:44]} (second replay)")
-
-
-def _coarse(logits: torch.Tensor) -> torch.Tensor:
-    """Three values a row: exact ties decide most of the ranking."""
-    return (logits.float().sign() * (logits.float().abs() > 0.5)).to(torch.bfloat16)
-
-
-def _runner_routes_as_renorm(rows, width, offset, ties):
-    """`routing_logits=` is bitwise the runner pre-routed by `renorm_moe_routing_op`."""
-    x, router = _front_operands(rows, 7 * rows + width + offset)
-    logits, xq, xsf = moe_front_router_quant(x, router)
-    if ties:
-        logits = _coarse(logits)
-    ids, weights = renorm_moe_routing_op(logits, topk=10, output_dtype=torch.bfloat16)
-    pre_routed = fp8_block_scale_moe_runner(
-        **_runner_kwargs(xq, xsf, offset, width, topk_weights=weights, topk_ids=ids)
-    )
-    routed = fp8_block_scale_moe_runner(
-        **_runner_kwargs(xq, xsf, offset, width, routing_logits=logits)
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(routed, pre_routed), (
-        f"{(routed != pre_routed).sum().item()} of {routed.numel()} elements differ"
-    )
-
-
-def _wide_tactic_under_skewed_routing(rows, offset):
-    """A logits-routed 256-expert window takes its pinned decode tactic for the row count, which
-    under skewed routing like a real decode batch's is bitwise the fallback and in the gate."""
-    x, router = _front_operands(rows, 17 * rows + offset)
-    logits = (x.float() @ router.float().t()).to(torch.bfloat16)
-    # MoE input is plain randn: `x`'s huge values saturate SiLU and make the RMS check unstable.
-    g = torch.Generator(device=DEV).manual_seed(19 * rows + offset)
-    moe_in = torch.randn(rows, 2560, device=DEV, generator=g).to(torch.bfloat16)
-    xq, xsf = fp8_quantize_1x128(moe_in, use_ue8m0=False)
-    hot = offset + 7
-    logits[:, hot] = logits.abs().amax() + 4.0
-    logits[: rows // 3, offset + 100] = logits.abs().amax() + 2.0
-    inputs = [logits, None, xq, xsf, *_stack_window(offset, 256), None, None]
-    geometry = (512, 10, 640, offset, 256, 1, 0, None, 8192, False)
-    saved = dict(_runner_mod._DISPATCH)
-    _runner_mod._DISPATCH.clear()
-    try:
-        runner, tactic = _runner_mod._dispatch(geometry, inputs)
-    finally:
-        _runner_mod._DISPATCH.clear()
-        _runner_mod._DISPATCH.update(saved)
-    fallback = [int(v) for v in runner.get_fallback_tactic(2560, rows)]
-    if rows >= WIDE_DECODE_MIN_ROWS:
-        want = WIDE_DECODE_TACTIC
-    else:
-        want = [t for start, t in WIDE_DECODE_SMALL_TACTICS if rows >= start][-1]
-    assert list(tactic) == list(want), (tactic, want)
-    out = runner.forward(inputs, tactic=list(tactic))
-    ref = runner.forward(inputs, tactic=fallback)
-    ids, weights = renorm_moe_routing_op(logits, topk=10, output_dtype=torch.bfloat16)
-    assert bool((ids == hot).any(dim=-1).all()), "the hot expert is not in every row's top-10"
-    exact = fp8_block_scale_moe_runner.reference(
-        **_runner_kwargs(xq, xsf, offset, 256, topk_weights=weights, topk_ids=ids)
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out, ref), "the chosen tactic changes the output"
-    _moe_compare(out, exact)
 
 
 # ------------------------------------------------ contiguous grouped prefill experts ---
@@ -639,32 +556,76 @@ def _check_tpb(cell):
     """Block-major decode experts in the gate of `reference`, deterministic, and replayable."""
     rows, rank = cell.spec["rows"], cell.spec["rank"]
     g = _GEOMETRY[cell.spec["geometry"]]
-    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(cell.why), geo=g)
+    seed = _seed(cell.why)
+    logits, args = _logits_args(rows, 0, g.experts, seed=seed, geo=g)
     blocks = _tpb_blocks(rank, g)
-    out = _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks)
-    _moe_compare(out, _tpb_call(_tpb.moe_tpb_decode.reference, logits, args, blocks))
-    assert torch.equal(out, _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks)), "a re-run"
+    sh = None
+    if cell.spec.get("shared", False):
+        x, gate, up, gl, dn = _tpb_shared(rows, seed + 10, g)
+        gu_r, dn_r = _tpb_shared_blocks(gate, up, dn, rank, g)
+        sh = _tpb.SharedBlocks(x, gu_r, gl, dn_r)
+    out = _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks, shared=sh)
+    with true_fp32_matmul():
+        ref = _tpb_call(_tpb.moe_tpb_decode.reference, logits, args, blocks, shared=sh)
+    _moe_compare(out, ref)
+    assert torch.equal(out, _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks, shared=sh)), (
+        "a re-run"
+    )
     if not cell.spec["capture"]:
         return
-    logits2, args2 = _logits_args(rows, 0, g.experts, seed=_seed(cell.why) + 1, geo=g)
-    eager2 = _tpb_call(_tpb.moe_tpb_decode, logits2, args2, blocks)
+    logits2, args2 = _logits_args(rows, 0, g.experts, seed=seed + 1, geo=g)
+    sh2, sh_cap, sx_sh, x2 = None, None, None, None
+    if sh is not None:
+        x2, _, _, _, _ = _tpb_shared(rows, seed + 11, g)
+        sh2 = _tpb.SharedBlocks(x2, sh.gu, sh.gl, sh.dn)
+        sx_sh = sh.x.clone()
+        sh_cap = _tpb.SharedBlocks(sx_sh, sh.gu, sh.gl, sh.dn)
+    eager2 = _tpb_call(_tpb.moe_tpb_decode, logits2, args2, blocks, shared=sh2)
     slog = logits.clone()
     sx = args["hidden_states"].clone()
     ssf = args["hidden_states_scale"].clone()
-    _warm_on_side_stream(lambda: _tpb.moe_tpb_decode(slog, sx, ssf, blocks))
+    _warm_on_side_stream(lambda: _tpb.moe_tpb_decode(slog, sx, ssf, blocks, shared=sh_cap))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = _tpb.moe_tpb_decode(slog, sx, ssf, blocks)
+        captured = _tpb.moe_tpb_decode(slog, sx, ssf, blocks, shared=sh_cap)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, out)
     slog.copy_(logits2)
     sx.copy_(args2["hidden_states"])
     ssf.copy_(args2["hidden_states_scale"])
+    if sx_sh is not None:
+        sx_sh.copy_(x2)
     graph.replay()
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, eager2)
+
+
+@pytest.mark.parametrize("geometry, rows", (("qwen38", 3), ("qwen4", 4)))
+def test_tpb_four_rank_sum(geometry: str, rows: int):
+    """The four tep4 ranks' partials sum to the whole-stack runner reference (plus the unfused
+    shared expert when `SharedBlocks` is folded in)."""
+    g = _GEOMETRY[geometry]
+    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(f"tpb-sum-{geometry}"), geo=g)
+    x, gate, up, gl, dn = _tpb_shared(rows, _seed(f"tpb-sh-{geometry}"), g)
+    routed_sum = sum(
+        _tpb_call(_tpb.moe_tpb_decode, logits, args, _tpb_blocks(r, g)).float() for r in range(4)
+    ).to(torch.bfloat16)
+    folded_sum = torch.zeros(rows, g.hidden, device=DEV)
+    for r in range(4):
+        gu_r, dn_r = _tpb_shared_blocks(gate, up, dn, r, g)
+        sh = _tpb.SharedBlocks(x, gu_r, gl, dn_r)
+        folded_sum += _tpb_call(
+            _tpb.moe_tpb_decode, logits, args, _tpb_blocks(r, g), shared=sh
+        ).float()
+    with true_fp32_matmul():
+        routed_ref = fp8_block_scale_moe_runner.reference(**args)
+    scale, shared = _unfused_shared(x, gate, up, gl, dn)
+    _moe_compare(routed_sum, routed_ref)
+    _moe_compare(
+        folded_sum.to(torch.bfloat16), (routed_ref.float() + scale * shared).to(torch.bfloat16)
+    )
 
 
 # ------------------------------------------------------------------ certified cells ---
