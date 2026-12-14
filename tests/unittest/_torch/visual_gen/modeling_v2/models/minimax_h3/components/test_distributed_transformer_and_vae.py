@@ -21,6 +21,9 @@ from tensorrt_llm._torch.visual_gen.config import (
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    ulysses_attention as h3_ulysses,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     H3CuteFMHAAttention,
     H3FA4Attention,
@@ -302,6 +305,19 @@ def _logic_h3_ulysses_and_parallel_vae(
                     assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
                 for lens, finite_grams in calls:
                     assert lens.tolist() == [8193] and finite_grams
+            elif ce_context is not None and backend == "VANILLA":
+                with patch.object(
+                    h3_ulysses,
+                    "ulysses_ce_exchange",
+                    wraps=h3_ulysses.ulysses_ce_exchange,
+                ) as ce_exchange:
+                    actual = candidate(**inputs)
+                masks = [call.kwargs["key_padding_mask"] for call in ce_exchange.call_args_list]
+                assert [mask.flatten().tolist() for mask in masks] == [
+                    [True, False],
+                    [True] * 5 + [False],
+                    [True] * 5 + [False],
+                ]
             else:
                 actual = candidate(**inputs)
     finally:
@@ -445,12 +461,19 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
         assert call.kwargs["attn_mask"].flatten().tolist() == [True] * valid + [False]
 
     # The H3 V2 catalog route remains active across a non-fullgraph compile break.
+    from torch._dynamo.testing import CompileCounterWithBackend
+
     group = dist.group.WORLD
     context = _PipelineUlyssesCEContext(torch.device("cuda", rank))
     exchange = context.get_exchange(group, "per_head")
     grouped = H3UlyssesAttention(_SumAttention(), group, ce_exchange=exchange, head_plan="per_head")
     other = H3UlyssesAttention(_SumAttention(), group, ce_exchange=exchange, head_plan="per_head")
     native = H3UlyssesAttention(_SumAttention(), group, None)
+    counter = CompileCounterWithBackend("eager")
+
+    def compiled_call(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return grouped.forward(q * 1, k, v) + 0
+
     context.prepare()
     try:
         torch.manual_seed(73 + rank)
@@ -460,7 +483,8 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
         ]
         with torch.inference_mode():
             expected = native.forward(q, k, v)
-            actual = torch.compile(grouped.forward, backend="eager", fullgraph=False)(q, k, v)
+            actual = torch.compile(compiled_call, backend=counter, fullgraph=False)(q, k, v)
+        assert counter.frame_count >= 1
         assert grouped._ce_warmed_shapes
         assert not other._ce_warmed_shapes
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)

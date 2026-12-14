@@ -31,8 +31,13 @@ from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
 
 
 def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-    # Depend on all three operands while keeping the reference bitwise comparable.
-    return q + k + v
+    # Every output row depends on both ranks' V rows, and weights expose row permutations.
+    seq_dim = 1 if q.shape[1] == kwargs["seq_len"] else 2
+    weights = torch.arange(1, kwargs["seq_len"] + 1, device=v.device, dtype=torch.float32)
+    shape = [1] * v.ndim
+    shape[seq_dim] = kwargs["seq_len"]
+    context = (v.float() * weights.view(shape)).mean(dim=seq_dim, keepdim=True).to(v.dtype)
+    return q + k + context
 
 
 def _run_cell(rank: int, world_size: int, rendezvous: str, spec: dict[str, Any]) -> None:
@@ -57,6 +62,7 @@ def _run_cell(rank: int, world_size: int, rendezvous: str, spec: dict[str, Any])
                 torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
                 for _ in range(3)
             ]
+            v.add_(8 * rank)
             per_rank = []
             for tensor in (q, k, v):
                 gathered = [torch.empty_like(tensor) for _ in range(world_size)]
