@@ -77,10 +77,12 @@ reference-faithful, unit-validated I/O stages.
 """
 
 import copy
+import gc
 import json
 import math
 import os
 import re
+import weakref
 from functools import lru_cache
 from typing import Callable, Dict, List, NamedTuple, Optional
 
@@ -1093,6 +1095,9 @@ def dspark_propose(
 # top-level ``norm.weight`` / ``hc_head_*``) are loaded by the target model.
 _DSPARK_MTP_RE = re.compile(r"^mtp\.(\d+)\.(.+)$")
 _DSPARK_LINEAR_BACKEND_ENV = "TRTLLM_DSPARK_LINEAR_BACKEND"
+# Opt-in: drop the drafter's own LM head once it is rebound to the target's (see
+# MLADSparkForCausalLM.load_weights_from_target_model).
+_DSPARK_RELEASE_DRAFT_LM_HEAD_ENV = "TLLM_DSPARK_RELEASE_DRAFT_LM_HEAD"
 
 
 def _use_dspark_bf16_linear(mapping) -> bool:
@@ -3009,9 +3014,8 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
     # _mla_block_decode_variant below.
     _uses_worker_attention_backend = False
     # CUTEDSL by default: 35.7% off the drafter region (947.50 -> 608.95
-    # us/iteration, jobs 3006025/3006026) at no cost in acceptance or accuracy,
-    # measured on both aggregated and disaggregated gsm8k (jobs 3006856/3006857,
-    # 3006673/3006684). It does not degrade to another backend: this drafter
+    # us/iteration) at no cost in acceptance or accuracy, measured on both
+    # aggregated and disaggregated gsm8k. It does not degrade to another backend: this drafter
     # needs a 288 GB Blackwell part to hold the target at all, so a build
     # without the cute-dsl kernel cannot run the model either, and raising in
     # __init__ names the reason instead of hiding it behind a slower path.
@@ -3416,7 +3420,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             # dim 0 as the leading (stride-1) dimension. contiguous() would make
             # it row-major, i.e. stride (B, 1), and the kernel rejects it with
             # "Expected strides[leading_dim] == 1, but got B" for every B > 1
-            # (probe job 3005553; B=1 passes by coincidence). The transposed
+            # (B=1 passes by coincidence). The transposed
             # view of a row-major (B, max_blocks) already has stride (1, max_blocks).
             fixup.page_tables_i32.t(),
             fixup.seq_lens_i32,
@@ -3940,7 +3944,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             # row, so that cat had a non-contiguous input and PyTorch dropped
             # off CatArrayBatchedCopy_alignedK_contig onto the generic kernel --
             # 17.3 us vs 1.6 us per launch, five launches per iteration
-            # (measured job 2986420). Mirrors fused_q in modules/mla.py
+            # (measured). Mirrors fused_q in modules/mla.py
             # forward_absorption_generation.
             query = torch.empty(
                 (batch, block_size, num_heads, self.kv_lora_rank + self.qk_rope_head_dim),
@@ -4192,11 +4196,42 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         embeddings it was not distilled against -- silently, at some acceptance
         cost. The GQA drafters ship no embedding and keep the base behavior.
         A context-KV-only drafter has no LM head.
+
+        The drafter's own LM head, built at construction, is orphaned by the
+        two assignments below but stays referenced by
+        ``draft_model_full.epilogue`` (a plain list), so its weight is never
+        freed: 2.19 GiB per GPU for K3 under attention DP. The checkpoint has
+        no ``lm_head``, so those bytes are never loaded, and nothing reads
+        them. With ``TLLM_DSPARK_RELEASE_DRAFT_LM_HEAD=1`` that last reference
+        is dropped here, before the KV cache is sized.
         """
         if self.context_kv_only:
             return
+        release = os.environ.get(_DSPARK_RELEASE_DRAFT_LM_HEAD_ENV, "0") == "1"
+        own_head = self.draft_model_full.lm_head if release else None
         self.draft_model_full.lm_head = target_model.lm_head
         self.lm_head = target_model.lm_head
+        if own_head is None or own_head is target_model.lm_head:
+            return
+        live = {id(p) for p in self.draft_model_full.parameters()}
+        if any(id(p) in live for p in own_head.parameters()):
+            # Tied to a live parameter (e.g. tie_word_embeddings): there is nothing to free.
+            logger.info("DSpark: the drafter's lm_head weight is shared; nothing released")
+            return
+        epilogue = getattr(self.draft_model_full, "epilogue", None)
+        if isinstance(epilogue, list):
+            # In place, via a comprehension, so no loop variable keeps the old head alive.
+            epilogue[:] = [target_model.lm_head if m is own_head else m for m in epilogue]
+        num_bytes = sum(p.numel() * p.element_size() for p in own_head.parameters())
+        own_ref = weakref.ref(own_head)
+        del own_head
+        gc.collect()
+        if own_ref() is None:
+            logger.info(f"DSpark: released the drafter's unused lm_head ({num_bytes} B)")
+        else:
+            logger.warning(
+                f"DSpark: the drafter's unused lm_head is still referenced; {num_bytes} B not freed"
+            )
 
 
 def draft_is_embedded_in_target(model_config) -> bool:

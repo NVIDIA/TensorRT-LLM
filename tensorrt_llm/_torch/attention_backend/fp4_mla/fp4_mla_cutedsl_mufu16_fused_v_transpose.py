@@ -26,6 +26,12 @@ from cutlass.cute.runtime import make_ptr
 from cutlass.experimental import cuda as cuda_tma
 from cutlass.experimental import primitives as prims
 
+from . import (
+    FP4_MLA_DATA_FREE_P_GLOBAL_SCALE,
+    FP4_MLA_DATA_FREE_SCALES,
+    check_fp4_mla_p_anchor_headroom,
+)
+
 nvvm_add_packed_f32x2 = partial(prims.add_packed_f32x2, rnd=prims.FPRoundingMode.RN)
 nvvm_mul_packed_f32x2 = partial(prims.mul_packed_f32x2, rnd=prims.FPRoundingMode.RN)
 nvvm_fma_packed_f32x2 = partial(prims.fma_packed_f32x2, rnd=prims.FPRoundingMode.RN)
@@ -310,6 +316,11 @@ if not 0.0 <= SMEM_P4_LAZY_ANCHOR_REBASE_LOG2 <= 8.0:
     raise ValueError(
         f"--lazy-anchor-threshold-log2 must be in [0, 8], got {SMEM_P4_LAZY_ANCHOR_REBASE_LOG2}"
     )
+if FP4_MLA_DATA_FREE_SCALES:
+    # Data-free global scales: the format-derived P global scale, which holds only while the
+    # lazy anchor keeps p within its headroom.
+    FP4_MLA_P_GLOBAL_SCALE = FP4_MLA_DATA_FREE_P_GLOBAL_SCALE
+    check_fp4_mla_p_anchor_headroom(SMEM_P4_LAZY_ANCHOR_REBASE_LOG2)
 SMEM_P4_PIPELINE_DIRECT_TARGET_PAGE_SIZE = 128
 RUBIN_TMEM_CAPACITY_KB = 288
 TMEM_BYTES_PER_COL = 512

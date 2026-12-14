@@ -2029,6 +2029,8 @@ MnnvlFusionPattern getMnnvlFusionPattern(AllReduceFusionOp fusionOp)
     case AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE: return MnnvlFusionPattern::kARRMSNormFP8BlockScale;
     case AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4:
         return MnnvlFusionPattern::kARRMSNormFP8BlockScaleR128c4;
+    case AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4:
+        return MnnvlFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4;
     case AllReduceFusionOp::RESIDUAL_RMS_NORM: return MnnvlFusionPattern::kARResidualRMSNorm;
     case AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_FP8: return MnnvlFusionPattern::kARResidualRMSNormFP8Quant;
     case AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_NVFP4: return MnnvlFusionPattern::kARResidualRMSNormFP4Quant;
@@ -2066,7 +2068,8 @@ bool hasMnnvlNormOutput(AllReduceFusionOp fusionOp)
 
 std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::optional<torch::Tensor> const& gamma,
     torch::optional<torch::Tensor> const& residual_in, torch::optional<double> epsilon, torch::Tensor& comm_buffer,
-    torch::Tensor& buffer_flags, bool rmsnorm_fusion, torch::optional<torch::Tensor> const& scale, int64_t fusion_op_)
+    torch::Tensor& buffer_flags, bool rmsnorm_fusion, torch::optional<torch::Tensor> const& scale, int64_t fusion_op_,
+    int64_t quant_rows)
 {
     auto* mcast_mem = tensorrt_llm::common::findMcastDevMemBuffer(comm_buffer.data_ptr());
     TORCH_CHECK(
@@ -2089,6 +2092,14 @@ std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::opt
         fusionOp = AllReduceFusionOp::RESIDUAL_RMS_NORM;
     }
     auto const pattern = getMnnvlFusionPattern(fusionOp);
+    bool const isResidualR128c4 = fusionOp == AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4;
+    TORCH_CHECK(quant_rows >= 0, "[mnnvlFusionAllReduce] quant_rows must be non-negative, got ", quant_rows);
+    TORCH_CHECK(quant_rows == 0 || isResidualR128c4,
+        "[mnnvlFusionAllReduce] quant_rows is only supported by RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4");
+    // Rows [0, quantRows) are quantized; 0 means all rows.
+    int64_t const quantRows = quant_rows == 0 ? numTokens : quant_rows;
+    TORCH_CHECK(quantRows <= numTokens, "[mnnvlFusionAllReduce] quant_rows (", quantRows,
+        ") must not exceed the number of rows (", numTokens, ")");
     bool const hasRmsNormFusion = fusionOp != AllReduceFusionOp::NONE;
 
     auto const dtype = tensorrt_llm::runtime::TorchUtils::dataType(input.scalar_type());
@@ -2183,17 +2194,18 @@ std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::opt
     // FP8 1x128 block-scale quant with R128c4 scales: shapes replicate fp8_quantize_1x128_cutedsl_ue8m0 (value
     // [T, hidden]; flat uint8 scales for T padded to 128 rows and ceil(hidden / 32) padded to 4 columns), so the
     // Rubin CuTe DSL MXFP8 GEMM consumes the outputs as it consumes the standalone quantizer's.
-    if (fusionOp == AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4)
+    // The residual variant sizes both outputs by the quantized rows only (quantRows <= numTokens).
+    if (fusionOp == AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 || isResidualR128c4)
     {
         TORCH_CHECK(hiddenDim % 128 == 0, "[mnnvlFusionAllReduce] FP8 block-scale quant needs hidden % 128 == 0, got ",
             hiddenDim);
         // The bit-exact reference (fp8_quantize_1x128_cutedsl_ue8m0) and the consumer take BF16 only.
         TORCH_CHECK(input.scalar_type() == torch::kBFloat16,
-            "[mnnvlFusionAllReduce] RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 needs BF16 input");
-        int64_t const tPadded128 = (numTokens + 127) / 128 * 128;
+            "[mnnvlFusionAllReduce] the FP8 block-scale R128C4 fusions need BF16 input");
+        int64_t const tPadded128 = (quantRows + 127) / 128 * 128;
         int64_t const sfCols = (hiddenDim / 32 + 3) / 4 * 4;
         scaleLeadingDim = tPadded128;
-        quantOut = at::detail::empty_cuda({numTokens, hiddenDim}, torch::kFloat8_e4m3fn, input.device(), std::nullopt);
+        quantOut = at::detail::empty_cuda({quantRows, hiddenDim}, torch::kFloat8_e4m3fn, input.device(), std::nullopt);
         sfBuf = at::detail::empty_cuda({tPadded128 * sfCols}, torch::kUInt8, input.device(), std::nullopt);
     }
 
@@ -2234,11 +2246,12 @@ std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::opt
         allreduce_params.scaleFactor = scale.value().data_ptr<float>();
     }
     else if (fusionOp == AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE
-        || fusionOp == AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4)
+        || fusionOp == AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 || isResidualR128c4)
     {
         allreduce_params.quantOut = quantOut.mutable_data_ptr();
         allreduce_params.scaleOut = sfBuf.mutable_data_ptr();
         allreduce_params.sfLeadingDim = static_cast<int>(scaleLeadingDim);
+        allreduce_params.quantRows = static_cast<int>(quantRows);
     }
 
     allreduce_params.rmsNormFusion = hasRmsNormFusion;
@@ -2279,6 +2292,7 @@ std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::opt
                 sfBuf.mutable_data_ptr(), {numTokens, numPackedSfK}, {1, scaleLeadingDim},
                 [keep = sfBuf](void*) mutable {}, sfBuf.options())};
     case AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4: return {quantOut, sfBuf};
+    case AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4: return {quantOut, sfBuf, residualOut};
     case AllReduceFusionOp::RESIDUAL_RMS_NORM: return {normOut, residualOut};
     case AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_FP8: return {quantOut, residualOut};
     case AllReduceFusionOp::RESIDUAL_RMS_NORM_OUT_QUANT_FP8: return {normOut, quantOut, residualOut};
@@ -2390,7 +2404,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "mnnvl_fusion_allreduce(Tensor input, Tensor? gamma, Tensor? residual, "
         "float? epsilon, Tensor(a!) comm_buffer, Tensor buffer_flags, bool rmsnorm_fusion, "
-        "Tensor? scale=None, int fusion_op=0) -> "
+        "Tensor? scale=None, int fusion_op=0, int quant_rows=0) -> "
         "Tensor[]");
     m.def(
         "allreduce("

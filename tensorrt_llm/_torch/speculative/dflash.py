@@ -1051,9 +1051,7 @@ class DFlashWorker(SpecWorkerBase):
         self._managed_cache_bindings = {}
         self._managed_request_ids = ()
 
-        self._resolved_block_size = getattr(draft_model, "block_size", None) or (
-            self.max_draft_len + 1
-        )
+        self._resolved_block_size = self._resolve_block_size(draft_model)
 
         # +block_size slack lets each backend append the per-iteration noise
         # K/V after the accumulated request context.
@@ -1086,6 +1084,8 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_paged = unified or use_paged
         if self._ctx_paged:
             pool = self._managed_ctx_pool(draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor)
+            if pool is not None and getattr(self, "_native_block_active", False):
+                self._check_native_block_headroom(draft_kv_cache_manager, unified)
             # The manager's page size wins when bound to it: its pool is already
             # carved, so the drafter adopts the geometry rather than imposing one.
             page_size = self._ctx_page_size if pool is None else pool[0].size(-2)
@@ -1966,6 +1966,43 @@ class DFlashWorker(SpecWorkerBase):
         drafter's weight dtype for an FP8 pool, whose stores quantize them."""
         dtype = self._ctx_kv_buf[0].dtype
         return draft_model.fc.weight.dtype if dtype == torch.float8_e4m3fn else dtype
+
+    def _check_native_block_headroom(self, manager, unified: bool) -> None:
+        """TLLM_DSPARK_NATIVE_BLOCK=1: the block writes ``_resolved_block_size`` latents past
+        the advanced context, so the per-request draft reserve must cover it; otherwise the
+        page-tail clamp silently shortens the drafter's context. Checked once, at init."""
+        block = int(self._resolved_block_size)
+        if unified:
+            have = getattr(manager, "_standalone_draft_reserve", None)
+            what = "unified draft-cache reserve"
+        else:
+            have = getattr(manager, "_generation_kv_capacity_headroom", None)
+            what = "draft KV capacity headroom"
+        if not getattr(self, "_native_headroom_logged", False):
+            self._native_headroom_logged = True
+            if have is None:
+                logger.info(
+                    f"TLLM_DSPARK_NATIVE_BLOCK=1: {what} check SKIPPED (manager "
+                    f"{type(manager).__name__} does not expose it); block width {block}"
+                )
+            else:
+                logger.info(
+                    f"TLLM_DSPARK_NATIVE_BLOCK=1: {what} {int(have)} tokens/request vs block "
+                    f"width {block} ({'ok' if int(have) >= block else 'TOO SMALL'})"
+                )
+        if have is not None and int(have) < block:
+            raise ValueError(
+                f"TLLM_DSPARK_NATIVE_BLOCK=1: the {what} is {int(have)} tokens per request, "
+                f"less than the drafter block width {block}; the block would overrun the "
+                "draft pages and shorten the drafter context. Use a larger max_draft_len "
+                "or unset TLLM_DSPARK_NATIVE_BLOCK."
+            )
+
+    def _resolve_block_size(self, draft_model) -> int:
+        """Slots of the drafter block: the checkpoint's ``block_size``, else K + 1
+        (anchor slot + K mask slots). :class:`DSparkWorker` overrides this for the
+        native-block gate."""
+        return getattr(draft_model, "block_size", None) or (self.max_draft_len + 1)
 
     def _fused_gen_prepare_applies(self, draft_model, spec_metadata) -> bool:
         """Whether ``_prepare_gen_drafter_inputs_fused`` covers this step: a

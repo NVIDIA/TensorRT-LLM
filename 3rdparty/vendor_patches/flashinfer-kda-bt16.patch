@@ -1,5 +1,5 @@
 diff --git a/kda_chunked_bt16_small_bh.py b/kda_chunked_bt16_small_bh.py
-index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e105909cef2e4 100644
+index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..1f1c4ad4abab25b5775121feb1a83b4177680f61 100644
 --- a/kda_chunked_bt16_small_bh.py
 +++ b/kda_chunked_bt16_small_bh.py
 @@ -1,4 +1,5 @@
@@ -8,7 +8,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
  # you may not use this file except in compliance with the License.
-@@ -12,7 +13,20 @@
+@@ -12,7 +13,32 @@
  # See the License for the specific language governing permissions and
  # limitations under the License.
  
@@ -21,15 +21,27 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 +offsets), reject unwarmed graph specializations, use the active device SM count
 +for scheduling, and replace K1's 16x16 Neumann-chain chunk inverse with the BT16
 +engine's FP16 block inverse (the chain is unstable on repeated tokens).
++``TRTLLM_K3_KDA_SMALLBH_ASYNC_FENCE=1`` (default ``0``) adds the missing proxy fence between K1's
++shared-memory writes of Qd/Kd and their TMA stores (compile-time flag, part of the compile-cache key).
++The switch also adds a writer-side fence before K2's O-tile TMA stores. It changes no arithmetic;
++with the switch unset the generated kernels are unchanged.
++``TRTLLM_K3_KDA_SMALLBH_O_STORE_WAIT=1`` (default ``0``) makes K2's store warp wait until the TMA
++store of an O stage has finished reading shared memory before it hands the stage back to the compute
++warpgroup (compile-time flag, part of the compile-cache key). It changes no arithmetic; with the
++switch unset the generated kernels are unchanged.
++Both switches are read and validated once, when this module is imported (the first Small-BH
++prefill, during warm-up); a later change of the environment has no effect. With either switch on,
++the first K1 / K2 launch of a process logs one INFO line that names both values.
 +The other K1/K2 arithmetic and the layouts are retained from upstream.
 +"""
 +
  import functools
 +import math
++import os
  from typing import Optional
  
  import cutlass
-@@ -24,7 +38,6 @@ from cutlass._mlir.dialects import llvm
+@@ -24,11 +50,41 @@ from cutlass._mlir.dialects import llvm
  from cutlass.cute.core import _pack_shape
  from cutlass.cute.nvgpu import cpasync, warp
  from cutlass.cutlass_dsl import dsl_user_op
@@ -37,7 +49,57 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
  
  
  RCP_LN2 = 1.4426950408889634
-@@ -282,6 +295,12 @@ class ChunkKdaFwdK1:
+ 
++ASYNC_FENCE_ENV = "TRTLLM_K3_KDA_SMALLBH_ASYNC_FENCE"
++O_STORE_WAIT_ENV = "TRTLLM_K3_KDA_SMALLBH_O_STORE_WAIT"
++
++
++def _read_switch(name: str) -> bool:
++    """Environment switch ``name``: ``0`` (default) or ``1``; any other value raises."""
++    value = os.environ.get(name, "0")
++    if value not in ("0", "1"):
++        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
++    return value == "1"
++
++
++# Read once, at import; the K1 / K2 launches pass these to the compile cache.
++ASYNC_FENCE = _read_switch(ASYNC_FENCE_ENV)
++O_STORE_WAIT = _read_switch(O_STORE_WAIT_ENV)
++
++# Whether the next K1 / K2 launch logs the switches (once per process, with either one on).
++_FENCE_LOG_PENDING = ASYNC_FENCE or O_STORE_WAIT
++
++
++def _log_fence_switches() -> None:
++    """Log both switch values: one INFO line at the first K1 / K2 launch with either one on."""
++    global _FENCE_LOG_PENDING
++    _FENCE_LOG_PENDING = False
++    from tensorrt_llm.logger import logger
++
++    logger.info(
++        f"K3 KDA Small-BH fence path engaged ({ASYNC_FENCE_ENV}={int(ASYNC_FENCE)}, "
++        f"{O_STORE_WAIT_ENV}={int(O_STORE_WAIT)}): first Small-BH K1 / K2 launch in this process"
++    )
++
+ 
+ def layout_separate(thr, src, ref):
+     lt = cute.make_layout(())
+@@ -152,12 +208,14 @@ class ChunkKdaFwdK1:
+         BT: int = 16,
+         gate_lower_bound: bool = False,
+         max_active_clusters: int = 152,
++        async_fence: bool = False,
+     ):
+         self.D = D
+         self.H = H
+         self.BT = BT
+         self.gate_lower_bound = gate_lower_bound
+         self.max_active_clusters = max_active_clusters
++        self.async_fence = async_fence
+ 
+         self.CT = 4
+         self.TT = self.CT * self.BT
+@@ -282,6 +340,12 @@ class ChunkKdaFwdK1:
              warp.MmaF16BF16Op(mQ.element_type, cutlass.Float32, (16, 8, 16)),
              permutation_mnk=(self.BT, self.BT, 16),
          )
@@ -50,7 +112,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
          copy_atom_QKd = cute.make_copy_atom(
              cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
              mQ.element_type,
-@@ -514,6 +533,7 @@ class ChunkKdaFwdK1:
+@@ -514,6 +578,7 @@ class ChunkKdaFwdK1:
              sAlog_layout,
              sQKd_layout_staged,
              tiled_mma,
@@ -58,7 +120,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
              tiled_copy_QKG,
              tiled_copy_dtBias,
              tiled_copy_Gk,
-@@ -560,6 +580,7 @@ class ChunkKdaFwdK1:
+@@ -560,6 +625,7 @@ class ChunkKdaFwdK1:
          sAlog_layout: cute.Layout,
          sQKd_layout_staged: cute.ComposedLayout,
          tiled_mma: cute.TiledMma,
@@ -66,7 +128,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
          tiled_copy_QKG: cute.TiledCopy,
          tiled_copy_dtBias: cute.TiledCopy,
          tiled_copy_Gk: cute.TiledCopy,
-@@ -957,6 +978,7 @@ class ChunkKdaFwdK1:
+@@ -957,6 +1023,7 @@ class ChunkKdaFwdK1:
              cute.arch.setmaxregister_increase(self.mma_register_requirement)
  
              thr_mma = tiled_mma.get_slice(lane_idx)
@@ -74,7 +136,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
              tAcA = thr_mma.partition_C(cute.make_identity_tensor((self.BT, self.BT)))
              a_shape_L = thr_mma.partition_shape_A((self.BT, self.BT))
              b_shape_L = thr_mma.partition_shape_B((self.BT, self.BT))
-@@ -1176,63 +1198,90 @@ class ChunkKdaFwdK1:
+@@ -1176,63 +1243,90 @@ class ChunkKdaFwdK1:
                      tArAqk_f16.store(tArAqk.load().to(tArAqk_f16.element_type))
                      cute.autovec_copy(tArAqk_f16, tAgMqk)
  
@@ -87,15 +149,6 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 -                    tArIL = thr_mma.make_fragment_A(a_shape_L)
 -                    tArIL.store(
 -                        self.add_identity(tArAkk, tCrI).load().to(tArIL.element_type)
--                    )
--                    tCrL.fill(0.0)
--                    cute.gemm(tiled_mma, tCrL, tArL, tBrL, tCrL)
--
--                    tArL.store(tCrL.load().to(tArL.element_type))
--                    self.transpose(tArL, tBrL)
--                    tArIL2 = thr_mma.make_fragment_A(a_shape_L)
--                    tArIL2.store(
--                        self.add_identity(tCrL, tCrI).load().to(tArIL2.element_type)
 +                    # (I - L)^-1 for the strictly lower L = tArAkk by the hierarchical
 +                    # block inverse of the BT16 engine (super_mma_stage_blockwise_inverse),
 +                    # on FP16 operands with FP32 accumulation:
@@ -133,6 +186,23 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 +                    tArID2.store(
 +                        self.add_identity(tCrP, tCrI).load().to(tArID2.element_type)
                      )
+-                    tCrL.fill(0.0)
+-                    cute.gemm(tiled_mma, tCrL, tArL, tBrL, tCrL)
+-
+-                    tArL.store(tCrL.load().to(tArL.element_type))
+-                    self.transpose(tArL, tBrL)
+-                    tArIL2 = thr_mma.make_fragment_A(a_shape_L)
+-                    tArIL2.store(
+-                        self.add_identity(tCrL, tCrI).load().to(tArIL2.element_type)
++                    tBrID2 = thr_mma_inv.make_fragment_B(_pack_shape(b_shape_L))
++                    self.transpose(tArID2, tBrID2)
++                    tCrP.fill(0.0)
++                    cute.gemm(tiled_mma_inv, tCrP, tArD2, tBrD2, tCrP)  # D^4
++
++                    tArID4 = thr_mma_inv.make_fragment_A(a_shape_L)
++                    tArID4.store(
++                        self.add_identity(tCrP, tCrI).load().to(tArID4.element_type)
+                     )
 -                    tBrIL2 = thr_mma.make_fragment_B(_pack_shape(b_shape_L))
 -                    self.transpose(tArIL2, tBrIL2)
 -                    tCrL.fill(0.0)
@@ -143,15 +213,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 -                    tArIL4 = thr_mma.make_fragment_A(a_shape_L)
 -                    tArIL4.store(
 -                        self.add_identity(tCrL, tCrI).load().to(tArIL4.element_type)
-+                    tBrID2 = thr_mma_inv.make_fragment_B(_pack_shape(b_shape_L))
-+                    self.transpose(tArID2, tBrID2)
-+                    tCrP.fill(0.0)
-+                    cute.gemm(tiled_mma_inv, tCrP, tArD2, tBrD2, tCrP)  # D^4
-+
-+                    tArID4 = thr_mma_inv.make_fragment_A(a_shape_L)
-+                    tArID4.store(
-+                        self.add_identity(tCrP, tCrI).load().to(tArID4.element_type)
-                     )
+-                    )
 -                    tCrIL8 = thr_mma.make_fragment_C(c_shape_L)
 -                    # cute.gemm(tiled_mma, tCrIL8, tArL4, tBrL, tCrI) # CuTe DSL bug not supporting different C and D
 -                    tCrIL8.fill(0.0)
@@ -174,13 +236,6 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 -                    cute.gemm(tiled_mma, tCrL, tArIL, tBrIL2, tCrL)
 -                    tArL12 = thr_mma.make_fragment_A(a_shape_L)
 -                    tArL12.store(tCrL.load().to(tArL12.element_type))
--
--                    tCrL.fill(0.0)
--                    cute.gemm(tiled_mma, tCrL, tArIL4, tBrIL8, tCrL)
--                    tArL48 = thr_mma.make_fragment_A(a_shape_L)
--                    tArL48.store(tCrL.load().to(tArL48.element_type))
--                    tBrL48 = thr_mma.make_fragment_B(_pack_shape(b_shape_L))
--                    self.transpose(tArL48, tBrL48)
 -
 +                    tCrP.fill(0.0)
 +                    cute.gemm(tiled_mma_inv, tCrP, tArID, tBrID2, tCrP)  # (I+D)(I+D^2)
@@ -206,6 +261,13 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 +                    tArT1.store(tCrP.load().to(tArT1.element_type))
 +                    tCrL = thr_mma_inv.make_fragment_C(c_shape_L)
                      tCrL.fill(0.0)
+-                    cute.gemm(tiled_mma, tCrL, tArIL4, tBrIL8, tCrL)
+-                    tArL48 = thr_mma.make_fragment_A(a_shape_L)
+-                    tArL48.store(tCrL.load().to(tArL48.element_type))
+-                    tBrL48 = thr_mma.make_fragment_B(_pack_shape(b_shape_L))
+-                    self.transpose(tArL48, tBrL48)
+-
+-                    tCrL.fill(0.0)
 -                    cute.gemm(tiled_mma, tCrL, tArL12, tBrL48, tCrL)
 +                    cute.gemm(tiled_mma_inv, tCrL, tArT1, tBrBinv, tCrL)  # Binv L21 Binv
 +                    # Binv is block diagonal and Binv L21 Binv lives in the lower-left
@@ -218,7 +280,44 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
                      self.sigmoid(tMrBeta_post_mn, tMrBeta_post_mn_f32)
                      tCrL_mn = cute.make_tensor(
                          tCrL.iterator, layout_acc_mn(tiled_mma, tCrL.layout)
-@@ -1803,6 +1852,7 @@ class ChunkKdaFwdK2:
+@@ -1652,6 +1746,14 @@ class ChunkKdaFwdK1:
+                 )
+ 
+         tma_full.release()
++        if cutlass.const_expr(self.async_fence):
++            # sQd / sKd were written by ordinary shared stores and are read next by the TMA
++            # stores of the MMA warpgroup (async proxy). Make this thread's writes visible to the
++            # async proxy before the stage is handed over (every one of the warpgroup's threads
++            # arrives on the stage barrier, so every writer fences). Without the fence the last
++            # rows written (r = nr - 1: tokens 7 and 15 of a 16-token chunk) can be read stale by
++            # the TMA store. Default off: the generated kernel is then unchanged.
++            cute.arch.fence_view_async_shared()
+         mma_empty.commit()
+         return tma_consumer, gate_mma_producer
+ 
+@@ -1766,12 +1868,20 @@ class ChunkKdaFwdK1:
+ 
+ class ChunkKdaFwdK2:
+     def __init__(
+-        self, D: int = 128, BT: int = 16, BV: int = 64, transpose_S: bool = False
++        self,
++        D: int = 128,
++        BT: int = 16,
++        BV: int = 64,
++        transpose_S: bool = False,
++        async_fence: bool = False,
++        o_store_wait: bool = False,
+     ):
+         self.D = D
+         self.BT = BT
+         self.BV = BV
+         self.transpose_S = transpose_S
++        self.async_fence = async_fence
++        self.o_store_wait = o_store_wait
+ 
+         self.CT = 4
+         self.TT = self.CT * self.BT
+@@ -1803,6 +1913,7 @@ class ChunkKdaFwdK2:
          mS_in: Optional[cute.Tensor] = None,  # (B, H, D, D)
          mS_out: Optional[cute.Tensor] = None,  # (B, H, D, D)
          mCuSeqlens: Optional[cute.Tensor] = None,  # (B + 1,)
@@ -226,7 +325,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
          stream=None,
      ):
          if cutlass.const_expr(mCuSeqlens is not None):
-@@ -2076,6 +2126,7 @@ class ChunkKdaFwdK2:
+@@ -2076,6 +2187,7 @@ class ChunkKdaFwdK2:
              mS_in,
              mS_out,
              mCuSeqlens,
@@ -234,7 +333,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
              sQK_layout_staged,
              sQKt_layout_staged,
              sV_layout_staged,
-@@ -2123,6 +2174,7 @@ class ChunkKdaFwdK2:
+@@ -2123,6 +2235,7 @@ class ChunkKdaFwdK2:
          mS_in: Optional[cute.Tensor],
          mS_out: Optional[cute.Tensor],
          mCuSeqlens: Optional[cute.Tensor],
@@ -242,7 +341,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
          sQK_layout_staged: cute.ComposedLayout,
          sQKt_layout_staged: cute.ComposedLayout,
          sV_layout_staged: cute.ComposedLayout,
-@@ -2148,6 +2200,9 @@ class ChunkKdaFwdK2:
+@@ -2148,6 +2261,9 @@ class ChunkKdaFwdK2:
          warpgroup_idx = cute.arch.make_warp_uniform(tidx // self.warpgroup_threads)
  
          v_idx, h_idx, b_idx = cute.arch.block_idx()
@@ -252,7 +351,22 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
  
          seq_len = cute.size(tma_tensor_Q, mode=[0])
          seq_offset = 0
-@@ -2475,11 +2530,11 @@ class ChunkKdaFwdK2:
+@@ -2458,6 +2574,14 @@ class ChunkKdaFwdK2:
+                     )
+                     store_pipeline.producer_commit()
+                     store_pipeline.producer_acquire()
++                if cutlass.const_expr(self.o_store_wait):
++                    # producer_acquire() leaves at most store_stages - 1 bulk groups pending,
++                    # and the TMA store just issued from this stage can be one of them.
++                    # Releasing the stage then lets the compute warpgroup rewrite it while that
++                    # store may still read it. Wait until every store this thread issued has
++                    # finished reading shared memory before the release (after the partial-tile
++                    # path, which issues no TMA store, this drains only older stores).
++                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                 tma_O_full.release()
+             store_pipeline.producer_tail()
+ 
+@@ -2475,11 +2599,11 @@ class ChunkKdaFwdK2:
              if cutlass.const_expr(mS_in is not None):
                  if cutlass.const_expr(self.transpose_S):
                      gS_in = cute.local_tile(
@@ -266,7 +380,18 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
                      )
                      gS_in = cute.make_tensor(
                          gS_in.iterator, cute.select(gS_in.layout, mode=[1, 0])
-@@ -2763,11 +2818,11 @@ class ChunkKdaFwdK2:
+@@ -2758,16 +2882,22 @@ class ChunkKdaFwdK2:
+                         tOsO_copy_view[None, None, None, ti],
+                     )
+ 
++                if cutlass.const_expr(self.async_fence):
++                    # Writer-side proxy fence: sO was written by ordinary shared stores of
++                    # every compute thread and is read next by the store warp's TMA store.
++                    # Every writer fences before it arrives on the stage barrier (the fence in
++                    # the store warp below is kept). Gated by the same switch as K1's fence.
++                    cute.arch.fence_view_async_shared()
+                 tma_O_empty.commit()
+ 
              if cutlass.const_expr(mS_out is not None):
                  if cutlass.const_expr(self.transpose_S):
                      gS_out = cute.local_tile(
@@ -280,7 +405,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
                      )
                      gS_out = cute.make_tensor(
                          gS_out.iterator, cute.select(gS_out.layout, mode=[1, 0])
-@@ -2808,12 +2863,12 @@ def _cute_dtype(dtype: torch.dtype):
+@@ -2808,12 +2938,12 @@ def _cute_dtype(dtype: torch.dtype):
      raise ValueError(f"unsupported dtype: {dtype}")
  
  
@@ -295,16 +420,18 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
      )
  
  
-@@ -2838,6 +2893,8 @@ def _compile_k1(
+@@ -2837,7 +2967,10 @@ def _compile_k1(
+     gate_lower_bound: bool,
      is_varlen: bool,
      max_active_clusters: int,
++    async_fence: bool = False,
  ):
 +    if torch.cuda.is_current_stream_capturing():
 +        raise RuntimeError("Warm Small-BH KDA before CUDA graph capture")
      cu_dtype = _cute_dtype(dtype)
      b, t, tp, nt = (cute.sym_int() for _ in range(4))
      feature: tuple[object, ...]
-@@ -2851,7 +2908,7 @@ def _compile_k1(
+@@ -2851,7 +2984,7 @@ def _compile_k1(
          beta_shape = (t, h)
          matrix = (nt, h, _BT, _BT)
          gate = (nt, h, d)
@@ -313,19 +440,29 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
      else:
          feature = (b, t, h, d)
          padded_feature = feature
-@@ -2904,7 +2961,11 @@ def _compile_k2(
+@@ -2868,6 +3001,7 @@ def _compile_k1(
+         BT=_BT,
+         gate_lower_bound=gate_lower_bound,
+         max_active_clusters=max_active_clusters,
++        async_fence=async_fence,
+     )
+     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+     return cute.compile(
+@@ -2904,7 +3038,13 @@ def _compile_k2(
      has_state_output: bool,
      transpose_state: bool,
      is_varlen: bool,
 +    state_row_divisibility: int | None,
 +    has_state_indices: bool,
++    async_fence: bool = False,
++    o_store_wait: bool = False,
  ):
 +    if torch.cuda.is_current_stream_capturing():
 +        raise RuntimeError("Warm Small-BH KDA before CUDA graph capture")
      cu_dtype = _cute_dtype(dtype)
      b, bs, t, tp, h, nt = (cute.sym_int() for _ in range(6))
      feature: tuple[object, ...]
-@@ -2917,7 +2978,7 @@ def _compile_k2(
+@@ -2917,7 +3057,7 @@ def _compile_k2(
          value = output = (t, h, d)
          matrix = (nt, h, _BT, _BT)
          gate = (nt, h, d)
@@ -334,7 +471,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
      else:
          feature = value = output = (b, t, h, d)
          matrix = (b, nt, h, _BT, _BT)
-@@ -2925,6 +2986,19 @@ def _compile_k2(
+@@ -2925,8 +3065,28 @@ def _compile_k2(
          cu_seqlens = None
      state = (b, h, d, d)
  
@@ -352,9 +489,19 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 +        )
 +
      q, k, kr = [_fake(cu_dtype, feature) for _ in range(3)]
-     kernel = ChunkKdaFwdK2(D=d, BT=_BT, BV=bv, transpose_S=transpose_state)
+-    kernel = ChunkKdaFwdK2(D=d, BT=_BT, BV=bv, transpose_S=transpose_state)
++    kernel = ChunkKdaFwdK2(
++        D=d,
++        BT=_BT,
++        BV=bv,
++        transpose_S=transpose_state,
++        async_fence=async_fence,
++        o_store_wait=o_store_wait,
++    )
      stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-@@ -2938,9 +3012,10 @@ def _compile_k2(
+     return cute.compile(
+         kernel,
+@@ -2938,9 +3098,10 @@ def _compile_k2(
          _fake(cu_dtype, matrix),
          _fake(cutlass.Float32, gate),
          _fake(cu_dtype, output),
@@ -367,7 +514,24 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
          stream,
          options="--enable-tvm-ffi",
      )
-@@ -3040,6 +3115,7 @@ def chunk_kda_fwd_k2(
+@@ -2995,6 +3156,8 @@ def chunk_kda_fwd_k1(
+         )
+     qd, kd, kr, mqk, mkk, gk = outputs
+ 
++    if _FENCE_LOG_PENDING:
++        _log_fence_switches()
+     compiled = _compile_k1(
+         q.dtype,
+         cu_seqlens.dtype if cu_seqlens is not None else torch.int32,
+@@ -3003,6 +3166,7 @@ def chunk_kda_fwd_k1(
+         gate_lower_bound,
+         is_varlen,
+         max_active_clusters,
++        ASYNC_FENCE,
+     )
+     compiled(
+         q,
+@@ -3040,6 +3204,7 @@ def chunk_kda_fwd_k2(
      output: torch.Tensor | None = None,
      state_input: torch.Tensor | None = None,
      state_output: torch.Tensor | None = None,
@@ -375,7 +539,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
      max_active_clusters: int = 152,
  ) -> tuple[torch.Tensor, torch.Tensor | None]:
      is_varlen = cu_seqlens is not None
-@@ -3062,6 +3138,14 @@ def chunk_kda_fwd_k2(
+@@ -3062,6 +3227,16 @@ def chunk_kda_fwd_k2(
          if state_output is not None
          else q.dtype
      )
@@ -387,19 +551,23 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
 +        if state_indices is not None
 +        else None
 +    )
++    if _FENCE_LOG_PENDING:
++        _log_fence_switches()
      compiled = _compile_k2(
          q.dtype,
          cu_seqlens.dtype if cu_seqlens is not None else torch.int32,
-@@ -3072,6 +3156,8 @@ def chunk_kda_fwd_k2(
+@@ -3072,6 +3247,10 @@ def chunk_kda_fwd_k2(
          has_output,
          transpose_state,
          is_varlen,
 +        state_row_divisibility,
 +        state_indices is not None,
++        ASYNC_FENCE,
++        O_STORE_WAIT,
      )
      compiled(
          q,
-@@ -3085,6 +3171,7 @@ def chunk_kda_fwd_k2(
+@@ -3085,6 +3264,7 @@ def chunk_kda_fwd_k2(
          state_input,
          state_output,
          cu_seqlens,
@@ -407,7 +575,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
      )
      return output, state_output
  
-@@ -3108,11 +3195,12 @@ def chunk_kda_fwd(
+@@ -3108,11 +3288,12 @@ def chunk_kda_fwd(
      output: torch.Tensor | None = None,
      state_input: torch.Tensor | None = None,
      state_output: torch.Tensor | None = None,
@@ -421,7 +589,7 @@ index e8bc9feb5ece3dbfe3156c90bb27e68fa5a4521a..0ef2dcbe0f62a33f101a6b4c215e1059
      qd, kd, kr, mqk, mkk, gk = chunk_kda_fwd_k1(
          q,
          k,
-@@ -3142,6 +3230,7 @@ def chunk_kda_fwd(
+@@ -3142,6 +3323,7 @@ def chunk_kda_fwd(
          output=output,
          state_input=state_input,
          state_output=state_output,

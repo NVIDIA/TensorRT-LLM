@@ -131,7 +131,8 @@ def _register_fake():
           buffer_flags,
           rmsnorm_fusion,
           scale=None,
-          fusion_op: int = 0):
+          fusion_op: int = 0,
+          quant_rows: int = 0):
         from tensorrt_llm.functional import AllReduceFusionOp
         op = AllReduceFusionOp(fusion_op)
         if op == AllReduceFusionOp.NONE and rmsnorm_fusion:
@@ -180,6 +181,17 @@ def _register_fake():
             return [
                 input.new_empty((m, hidden), dtype=torch.float8_e4m3fn),
                 input.new_empty((padded_m * sf_cols, ), dtype=torch.uint8)
+            ]
+        if op == AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4:
+            hidden = input.shape[-1]
+            m = input.numel() // hidden
+            q = quant_rows if quant_rows > 0 else m
+            padded_q = (q + 127) // 128 * 128
+            sf_cols = (hidden // 32 + 3) // 4 * 4
+            return [
+                input.new_empty((q, hidden), dtype=torch.float8_e4m3fn),
+                input.new_empty((padded_q * sf_cols, ), dtype=torch.uint8),
+                torch.empty_like(residual)
             ]
         return [torch.empty_like(input)]
 

@@ -28,7 +28,7 @@ except ImportError:
     from cuda import cudart
 
 from tensorrt_llm._utils import (CUASSERT, customized_gc_thresholds,
-                                 get_steady_clock_now_in_seconds,
+                                 get_env_flag, get_steady_clock_now_in_seconds,
                                  is_trace_enabled, mpi_comm, mpi_disabled,
                                  nvtx_range, set_thread_local_mpi_comm,
                                  trace_func)
@@ -628,6 +628,9 @@ class PyExecutor:
     # If the number of micro batches is too large, the executor will spend too much host memory (No additional GPU memory is required).
     # 1024 in-flight micro batches can avoid synchronization in most cases and keep host memory usage low.
     MIN_ASYNC_MICRO_BATCH_NUM = 1024
+    # The executor events of the opt-in Kimi K3 Helix16 generation-server
+    # target (TRTLLM_K3_ULL_GEN=1), read once at construction; None otherwise.
+    _k3_ull_executor_events = None
 
     def __init__(
             self,
@@ -688,6 +691,11 @@ class PyExecutor:
         # related modules
         self.resource_manager = resource_manager
         self.model_engine = model_engine
+        if get_env_flag("TRTLLM_K3_ULL_GEN", False):
+            # Opt-in Kimi K3 Helix16 generation-server target.
+            from ..modeling_v2.models.kimi_k3_vl.g2608.hooks import \
+                executor_events
+            self._k3_ull_executor_events = executor_events(model_engine.model)
         self._enable_adp_dummy_fixes = getattr(model_engine,
                                                "_enable_adp_dummy_fixes", False)
         self._enable_scheduler_aware_adp_dummy = getattr(
@@ -5511,6 +5519,9 @@ class PyExecutor:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
+        if self._k3_ull_executor_events is not None:
+            # Opt-in Kimi K3 Helix16 generation-server target: on this thread.
+            self._k3_ull_executor_events.before_overlap_loop()
         with self._profiler() as profile_step, self.hang_detector:
             iter_start_time = time.time()
             iter_stats = None
@@ -5521,6 +5532,8 @@ class PyExecutor:
             while True:
                 self.hang_detector.checkpoint()
                 profile_step()
+                if self._k3_ull_executor_events is not None:
+                    self._k3_ull_executor_events.on_iteration(self.iter_counter)
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
                 if phase_log is not None:

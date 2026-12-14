@@ -1,11 +1,41 @@
 import contextlib
 import math
+import os
 from dataclasses import dataclass
 from typing import Optional
 
 import torch
 
 from tensorrt_llm.logger import logger
+
+CUDA_GRAPH_SHARE_SCRATCH_ENV = "TRTLLM_CUDA_GRAPH_SHARE_SCRATCH"
+_cuda_graph_share_scratch_logged = False
+
+
+def cuda_graph_share_scratch_requested() -> bool:
+    """Whether ``TRTLLM_CUDA_GRAPH_SHARE_SCRATCH`` is the literal ``"1"`` (parse only, no log)."""
+    return os.environ.get(CUDA_GRAPH_SHARE_SCRATCH_ENV, "0") == "1"
+
+
+def cuda_graph_share_scratch_enabled() -> bool:
+    """Whether CUDA-graph metadata copies share their per-forward scratch (default off).
+
+    With ``TRTLLM_CUDA_GRAPH_SHARE_SCRATCH=1`` the decoder graphs keep one buffer per
+    scratch kind instead of one per captured key: the FP4 MLA split-KV workspaces of a
+    graph's attention metadata come from the runner's reserved ``cuda_graph_meta_buffers``
+    (one block per kind, sized by the largest request and viewed by every graph). They
+    are written and read inside one forward, and graphs replay one at a time on one
+    stream, so no graph needs its own copy. Read where the buffers are allocated (the
+    warmup that precedes capture).
+    """
+    global _cuda_graph_share_scratch_logged
+    enabled = cuda_graph_share_scratch_requested()
+    if enabled and not _cuda_graph_share_scratch_logged:
+        _cuda_graph_share_scratch_logged = True
+        logger.info(
+            f"{CUDA_GRAPH_SHARE_SCRATCH_ENV}=1: CUDA-graph metadata copies share "
+            "the FP4 MLA split-KV workspaces")
+    return enabled
 
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):

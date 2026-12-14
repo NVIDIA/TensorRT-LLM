@@ -10,5 +10,5 @@ vendors:
     - kda_chunked_bt16.py
     - kda_chunked_bt16_small_bh.py
     patch: 3rdparty/vendor_patches/flashinfer-kda-bt16.patch
-    patch_digest: sha256:8ed15c6d8626f920d93ecbc00ea30ee680e3e1acb19ee8b03d57175c83b601da
-    digest: sha256-tree-v1:e41dd0b752365efc25cb1ad5e538e9750a6e79bec6b24b53d2074f787d8d788c
+    patch_digest: sha256:6ee21913040acce55905eb29bdbe86ad64e9044c37edaa640ae04d7145f38436
+    digest: sha256-tree-v1:24ea9843de2143f4f7e1d286a78a65ebdadc013e0dfe4b127fcaff54c4d9c400

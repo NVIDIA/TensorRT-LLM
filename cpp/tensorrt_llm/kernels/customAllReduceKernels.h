@@ -87,6 +87,9 @@ enum class AllReduceFusionOp : int8_t
     //! 128x4-swizzled ("R128c4") uint8 layout of the Rubin CuTe DSL MXFP8 GEMM, each 1x128 scale
     //! replicated over its four 1x32 slots (as fp8_quantize_1x128_cutedsl_ue8m0 writes them).
     RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 = 11,
+    //! Same quantization as RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 on the residual-added RMSNorm output, with the
+    //! residual output kept. Only the first `quant_rows` rows are quantized; every row gets the residual sum.
+    RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 = 12,
 };
 
 inline std::ostream& operator<<(std::ostream& os, AllReduceFusionOp op)
@@ -107,6 +110,9 @@ inline std::ostream& operator<<(std::ostream& os, AllReduceFusionOp op)
     case AllReduceFusionOp::RMS_NORM: os << "RMS_NORM"; break;
     case AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE: os << "RMS_NORM_QUANT_FP8_BLOCKSCALE"; break;
     case AllReduceFusionOp::RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4: os << "RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4"; break;
+    case AllReduceFusionOp::RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4:
+        os << "RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4";
+        break;
     default: os << "UNKNOWN"; break;
     }
     return os;

@@ -51,10 +51,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <limits>
+#include <mutex>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -89,6 +91,35 @@ struct KdaParams
 typedef __nv_bfloat16 bf16;
 
 constexpr int MAXN = 64; // max items per CTA (schedule table)
+
+// NS = 5 PIPE bits
+constexpr int K5PIPE_GRAMBAR
+    = 1; // the token-Gram chain has its own completion barrier: group V reads the Gram back while MMA1 runs
+constexpr int K5PIPE_UW
+    = 2; // warp index made provably warp-uniform (shfl from lane 0): the role branches, MMA descriptors and
+         // elect predicates live in uniform registers
+constexpr int K5PIPE_ALL = K5PIPE_GRAMBAR | K5PIPE_UW;
+constexpr int K3PIPE_ALL
+    = K5PIPE_UW; // NS = 3: only the warp-uniform bit applies (its Gram is on CUDA cores, no Gram barrier)
+
+// Debug-only per-item phase timeline (compiled out unless KDA_TIMELINE is defined): SM clock stamps of designated
+// threads at the phase boundaries of every item, 32 slots per (CTA, item), read back through kdaTimelineBuffer().
+#ifdef KDA_TIMELINE
+constexpr int TL_SLOTS = 32;
+constexpr int TL_MAXCTA = 1024;
+__device__ unsigned long long g_kdaTimeline[TL_MAXCTA * MAXN * TL_SLOTS];
+#define TL_STAMP(slot, cond)                                                                                           \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (cond)                                                                                                      \
+            g_kdaTimeline[((size_t) blockIdx.x * MAXN + n) * TL_SLOTS + (slot)] = clock64();                           \
+    } while (0)
+#else
+#define TL_STAMP(slot, cond)                                                                                           \
+    do                                                                                                                 \
+    {                                                                                                                  \
+    } while (0)
+#endif
 
 struct KdaMaps
 {
@@ -658,10 +689,53 @@ __device__ __forceinline__ void store_conv_windows(KdaMaps const& m, uint32_t rb
     bulk_commit();
 }
 
+// NS = 5: token Gram (TMEM columns 64.., hi / lo halves of the stacked rows) -> Gm [NROWS][16] f32 in shared memory,
+// read by the 128 threads of group V (v = thread index in the group, wq = its warp); two named barriers.
+template <class C>
+__device__ __forceinline__ void gram_readback(uint32_t tmem, int wq, int lane, int v, float* misc)
+{
+    const uint32_t tl = tmem + ((uint32_t) (wq * 32) << 16);
+    float* Gm = misc + (C::M_GRAM >> 2);
+    float* Gp = misc + (C::M_GP >> 2);
+    if (!C::CG)
+    {
+        if (wq * 16 < 2 * C::NP)
+        {
+            uint32_t G0[32];
+            tmem_ld16(tl + 64, G0);
+            if (2 * C::KUR > 16)
+                tmem_ld16(tl + 80, G0 + 16);
+            tmem_wait_ld();
+            int const r = wq * 16 + lane; // stacked row: hi rows [0, NP), lo rows [NP, 2NP)
+            if (lane < 16 && r < 2 * C::NP)
+            {
+#pragma unroll
+                for (int q = 0; q < C::KUR; q += 4)
+                {
+                    float4 g4;
+                    g4.x = __uint_as_float(G0[q + 0]) + __uint_as_float(G0[C::KUR + q + 0]);
+                    g4.y = __uint_as_float(G0[q + 1]) + __uint_as_float(G0[C::KUR + q + 1]);
+                    g4.z = __uint_as_float(G0[q + 2]) + __uint_as_float(G0[C::KUR + q + 2]);
+                    g4.w = __uint_as_float(G0[q + 3]) + __uint_as_float(G0[C::KUR + q + 3]);
+                    *(float4*) (Gp + r * 16 + q) = g4;
+                }
+            }
+        }
+        named_bar(1, 128);
+        for (int i = v; i < C::NROWS * 16; i += 128)
+            Gm[i] = Gp[i] + Gp[C::NP * 16 + i];
+        named_bar(1, 128);
+    }
+}
+
 // ------------------------------------------------------------------ kernel
 #endif // SM10x
 
-template <int NS>
+// PIPE: 0 = the generated kernel as is. A bit set of the K5PIPE_* restructurings (NS = 5: K5PIPE_ALL, NS = 3:
+// K3PIPE_ALL), all exact: the same MMAs, K order, accumulators, epilogues and per-thread arithmetic, so every output
+// and in-place buffer is bitwise equal to PIPE = 0 (TRTLLM_K3_KDA_VERIFY_K5_PIPE=1 / TRTLLM_K3_KDA_VERIFY_K3_PIPE=1
+// select them).
+template <int NS, int PIPE = 0>
 __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__ KdaMaps maps, const KdaParams p)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1100) // SM10x
@@ -669,16 +743,21 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
     using C = Cfg<NS>;
     constexpr int NT = C::NT;
     extern __shared__ uint8_t smem_dyn[];
-    // 1024-B aligned base; pointer arithmetic on the __shared__ array keeps shared-space (LDS/STS) accesses
+    // 1024-B aligned base; pointer arithmetic on the __shared__ array keeps shared-space accesses
     uint8_t* smem = smem_dyn + ((1024u - (smem_u32(smem_dyn) & 1023u)) & 1023u);
     const uint32_t sb = smem_u32(smem);
-    int const tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int const tid = threadIdx.x, warp_ = tid >> 5, lane = tid & 31;
+    int const warp = ((PIPE & K5PIPE_UW) != 0) ? __shfl_sync(0xffffffffu, warp_, 0) : warp_;
     int const H = p.H;
     int const total = p.B * H;
     int const G = gridDim.x;
     int const cnt = (total - (int) blockIdx.x + G - 1) / G;
     const uint32_t bar_st0 = sb + C::OFF_MISC + C::M_BAR;
     const uint32_t bar_m1 = bar_st0 + 16, bar_m2 = bar_st0 + 24, bar_raw0 = bar_st0 + 32;
+    constexpr bool GB = (PIPE & K5PIPE_GRAMBAR) != 0;
+    static_assert(
+        !GB || (NS == 5 && !Cfg<NS>::CG && Cfg<NS>::NRAW == 1), "K5 PIPE variants are for the NS = 5 Gram-MMA layout");
+    const uint32_t bar_gram = bar_raw0 + 8; // NS = 5 has a single raw buffer: its second barrier is free
     float* misc = (float*) (smem + C::OFF_MISC);
     int4* sched = (int4*) (smem + C::OFF_MISC + C::M_SCHED);
     uint32_t* tmem_slot = (uint32_t*) (smem + C::OFF_MISC + C::M_TMEM);
@@ -818,6 +897,8 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
 
     for (int n = 0; n < cnt; ++n)
     {
+        TL_STAMP(0, tid == 0);
+        TL_STAMP(21, tid == 128);
         const int4 it = sched[n];
         int const slot = it.x, a = it.y, h = it.w;
         int const row0 = it.z * NT;
@@ -842,6 +923,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
             const float4 w4q = cw0;
             const float4 w4k = cw1;
             mbar_wait(bar_raw, raw_phase);
+            TL_STAMP(1, tid == 0);
             if (tid == C::PROD * 32)
                 store_conv_windows<NS>(maps, rbase, it); // committed windows straight from the raw rows
             float rq[3 + NT], rk[3 + NT];
@@ -918,6 +1000,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
             float const dtb = cdtb;
             float const eA = expa(ceA);
             mbar_wait(bar_raw, raw_phase);
+            TL_STAMP(2, tid == 128);
             if (c < NT)
                 sbeta[c] = sigm(bf2f(sraw[(C::R_BN >> 1) + c * 8 + (h & 7)]));
             else if (c >= 8 && c < 8 + NS)
@@ -1081,11 +1164,15 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                 }
             }
         }
+        TL_STAMP(3, tid == 0);
+        TL_STAMP(4, tid == 128);
         float4 nw0 = cw0, nw1 = cw1;
         float ndtb = cdtb, neA = ceA, nbet = cbet;
         if (n + 1 < cnt)
             load_item(sched[n + 1], nw0, nw1, ndtb, neA, nbet);
         __syncthreads(); // S1: X/Ku written, raw values consumed into registers / smem
+        TL_STAMP(5, tid == 0);
+        TL_STAMP(19, tid == 128);
 
         if (warp == 0)
         {
@@ -1097,9 +1184,15 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
             const uint64_t dK = desc_sw128(sb + C::OFF_KU);
             constexpr uint32_t idg = idesc_bf16(64, 2 * C::KUR);
             if (!C::CG)
+            {
                 mma_chain8<2 * C::XH, 2 * C::KUH, false>(tmem + 64, dX, dK, idg);
+                if (GB)
+                    mma_commit_w(bar_gram);
+            }
+            TL_STAMP(6, tid == 0);
             // ============ MMA1: P = S0 [X_hi; X_lo]^T (M=128, N=2NP)
             mbar_wait_w(bar_st0 + 8 * stage, (n >> 1) & 1);
+            TL_STAMP(7, tid == 0);
             tc_fence_after();
             const uint64_t dS = desc_sw128(sb + st_off);
             constexpr uint32_t id1 = idesc_bf16(128, 2 * C::NP);
@@ -1113,6 +1206,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                 constexpr uint32_t idI = idesc_bf16(128, 16);
                 mma_identity8(tmem + 128, dS, dI, idI);
             }
+            TL_STAMP(8, tid == 0);
         }
         if (C::PROD == 1 && warp == 1)
         {
@@ -1183,8 +1277,12 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
 #pragma unroll
             for (int pp = 0; pp < NS; ++pp)
                 p.kc[slot * p.kc_s + pp * p.kc_p + ch] = __float2bfloat16_rn(kn[pp + 1]);
+            TL_STAMP(25, tid == 32);
             // B2 row c (commit MMA B operand, K-major no swizzle): [Kc_hi | Kc_lo | Kc_hi | 0], aliases X: after MMA1
+            TL_STAMP(26, tid == 32);
             mbar_wait(bar_m1, n & 1);
+            TL_STAMP(9, tid == 0);
+            TL_STAMP(27, tid == 32);
             bf16 e[C::K2];
 #pragma unroll
             for (int q = 0; q < C::K2; ++q)
@@ -1210,6 +1308,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                 v.w = pack2(e[qc * 8 + 6], e[qc * 8 + 7]);
                 *(uint4*) (rowp + qc * 128) = v;
             }
+            TL_STAMP(28, tid == 32);
             fence_proxy_async();
         }
         else
@@ -1226,8 +1325,18 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                     p.gc[slot * p.gc_s + pp * p.gc_p + ch] = gn[pp + 1];
                 }
             }
+            TL_STAMP(22, tid == 128);
             // ============ solve (thread = value row v)
+            if (GB)
+            {
+                mbar_wait_w(bar_gram, n & 1);
+                TL_STAMP(23, tid == 128);
+                tc_fence_after();
+                gram_readback<C>(tmem, wq, lane, v, misc);
+                TL_STAMP(24, tid == 128);
+            }
             mbar_wait_w(bar_m1, n & 1);
+            TL_STAMP(10, tid == 128);
             tc_fence_after();
             float Pf[C::NP];
             const uint32_t tl = tmem + ((uint32_t) (wq * 32) << 16);
@@ -1242,37 +1351,11 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                 for (int e = 0; e < 8; ++e)
                     Pf[i * 8 + e] = __uint_as_float(hi8[e]) + __uint_as_float(lo8[e]);
             }
+            TL_STAMP(11, tid == 128);
+            if (!GB)
+                gram_readback<C>(tmem, wq, lane, v, misc);
+            TL_STAMP(12, tid == 128);
             float* Gm = misc + (C::M_GRAM >> 2);
-            float* Gp = misc + (C::M_GP >> 2);
-            if (!C::CG)
-            {
-                if (wq * 16 < 2 * C::NP)
-                {
-                    uint32_t G0[32];
-                    tmem_ld16(tl + 64, G0);
-                    if (2 * C::KUR > 16)
-                        tmem_ld16(tl + 80, G0 + 16);
-                    tmem_wait_ld();
-                    int const r = wq * 16 + lane; // stacked row: hi rows [0, NP), lo rows [NP, 2NP)
-                    if (lane < 16 && r < 2 * C::NP)
-                    {
-#pragma unroll
-                        for (int q = 0; q < C::KUR; q += 4)
-                        {
-                            float4 g4;
-                            g4.x = __uint_as_float(G0[q + 0]) + __uint_as_float(G0[C::KUR + q + 0]);
-                            g4.y = __uint_as_float(G0[q + 1]) + __uint_as_float(G0[C::KUR + q + 1]);
-                            g4.z = __uint_as_float(G0[q + 2]) + __uint_as_float(G0[C::KUR + q + 2]);
-                            g4.w = __uint_as_float(G0[q + 3]) + __uint_as_float(G0[C::KUR + q + 3]);
-                            *(float4*) (Gp + r * 16 + q) = g4;
-                        }
-                    }
-                }
-                named_bar(1, 128);
-                for (int i = v; i < C::NROWS * 16; i += 128)
-                    Gm[i] = Gp[i] + Gp[C::NP * 16 + i];
-                named_bar(1, 128);
-            }
             float uR[NS], uN[NT];
 #pragma unroll
             for (int s = 0; s < NS; ++s)
@@ -1339,10 +1422,13 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                     *(uint4*) (rowp + qc * 128) = vv;
                 }
             }
+            TL_STAMP(13, tid == 128);
             fence_proxy_async();
             tc_fence_before();
         }
         __syncthreads(); // S2: commit operands ready, P / Gram consumed
+        TL_STAMP(14, tid == 0);
+        TL_STAMP(20, tid == 128);
 
         if (warp < 4)
         {
@@ -1362,6 +1448,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
             // ============ commit epilogue (group QK, thread = state row): S = S0 * C_a + D' -> BF16 in place
             int const v = tid;
             mbar_wait_w(bar_m2, n & 1);
+            TL_STAMP(15, tid == 0);
             tc_fence_after();
             const uint32_t tl = tmem + ((uint32_t) (warp * 32) << 16) + 128;
 #pragma unroll
@@ -1403,6 +1490,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                     *(uint4*) sp = r;
                 }
             }
+            TL_STAMP(16, tid == 0);
             fence_proxy_async();
             tc_fence_before();
         }
@@ -1448,6 +1536,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
                 }
             }
         }
+        TL_STAMP(17, tid == 128);
         // S3 (group A only): committed rows in place; group B's RMSNorm / MXFP8 overlaps the store and the next item
         if (warp < 4)
             named_bar(6, 128);
@@ -1456,6 +1545,7 @@ __global__ void __launch_bounds__(256, 2) kda_mtp_kernel(const __grid_constant__
             tma_store_4d(tmap, sb + st_off, 0, h * 128, 0, slot);
             bulk_commit();
         }
+        TL_STAMP(18, tid == 0);
         cw0 = nw0;
         cw1 = nw1;
         cdtb = ndtb;
@@ -1579,10 +1669,10 @@ KdaMaps makeMaps(KdaParams const& p, int numSpec)
 // One wave of kCtasPerSm CTAs per SM while each CTA's items fit its schedule table (MAXN), else whole waves of
 // equally loaded CTAs. (The original launch_ns then took ceil(items / MAXN) CTAs: a nearly empty last wave that made
 // B * H just above MAXN * kCtasPerSm * SMs much slower.) CTA c takes items c, c + grid, ...
-template <int NS>
+template <int NS, int PIPE = 0>
 void launchNs(KdaParams const& p, KdaMaps const& maps, bool enablePdl, cudaStream_t stream)
 {
-    auto kernel = kda_mtp_kernel<NS>;
+    auto kernel = kda_mtp_kernel<NS, PIPE>;
     int const smem = Cfg<NS>::SMEM_BYTES;
     TLLM_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     int const total = p.B * p.H;
@@ -1604,12 +1694,60 @@ void launchNs(KdaParams const& p, KdaMaps const& maps, bool enablePdl, cudaStrea
     TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, maps, p));
 }
 
+// TRTLLM_K3_KDA_VERIFY_K5_PIPE=1 (default off, read per launch on the host, NS = 5 only): the launch uses the
+// K5PIPE_ALL instantiation (warp-uniform role branches and MMA descriptors, the token Gram's own completion barrier).
+// Results are bitwise equal to the default kernel.
+int pipeFlag(char const* name)
+{
+    char const* v = std::getenv(name);
+    return (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+}
+
+int k5PipeMode()
+{
+    return pipeFlag("TRTLLM_K3_KDA_VERIFY_K5_PIPE");
+}
+
+// TRTLLM_K3_KDA_VERIFY_K3_PIPE=1 (default off, read per launch on the host, NS = 3 only): the launch uses the
+// K3PIPE_ALL instantiation (warp-uniform role branches and MMA descriptors). Results are bitwise equal to the default
+// kernel.
+int k3PipeMode()
+{
+    return pipeFlag("TRTLLM_K3_KDA_VERIFY_K3_PIPE");
+}
+
+// Logs once per process (INFO) the first launch of the NS = 3 / NS = 5 pipe instantiation: the engagement line of
+// TRTLLM_K3_KDA_VERIFY_K3_PIPE / TRTLLM_K3_KDA_VERIFY_K5_PIPE, which are read per launch and report nothing else.
+void logPipeLaunchOnce(int numSpec)
+{
+    static std::once_flag ns3Logged;
+    static std::once_flag ns5Logged;
+    std::call_once(numSpec == 3 ? ns3Logged : ns5Logged,
+        [numSpec]
+        {
+            TLLM_LOG_INFO(
+                "Kimi K3 KDA verify: first NS=%d pipe kernel launch in this process (TRTLLM_K3_KDA_VERIFY_K%d_PIPE=1)",
+                numSpec, numSpec);
+        });
+}
+
 bool aligned(void const* ptr, uintptr_t bytes)
 {
     return reinterpret_cast<uintptr_t>(ptr) % bytes == 0;
 }
 
 } // namespace
+
+#ifdef KDA_TIMELINE
+//! Debug builds only: device address and size (bytes) of the per-(CTA, item) phase timeline (see TL_STAMP).
+void* kdaTimelineBuffer(size_t* bytes)
+{
+    void* ptr = nullptr;
+    TLLM_CUDA_CHECK(cudaGetSymbolAddress(&ptr, g_kdaTimeline));
+    *bytes = sizeof(g_kdaTimeline);
+    return ptr;
+}
+#endif
 
 bool isKimiK3KdaMtpVerifyKfSupported(KimiK3KdaMtpVerifyKfParams const& p, char const** reason)
 {
@@ -1761,7 +1899,20 @@ void invokeKimiK3KdaMtpVerifyKf(KimiK3KdaMtpVerifyKfParams const& params, bool e
     KdaMaps const maps = makeMaps(p, params.numSpec);
     if (params.numSpec == 3)
     {
-        launchNs<3>(p, maps, enablePdl, stream);
+        if (k3PipeMode() != 0)
+        {
+            launchNs<3, K3PIPE_ALL>(p, maps, enablePdl, stream);
+            logPipeLaunchOnce(3);
+        }
+        else
+        {
+            launchNs<3>(p, maps, enablePdl, stream);
+        }
+    }
+    else if (k5PipeMode() != 0)
+    {
+        launchNs<5, K5PIPE_ALL>(p, maps, enablePdl, stream);
+        logPipeLaunchOnce(5);
     }
     else
     {

@@ -32,6 +32,7 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
+from ..mla_plan_aux import wait_step_mla_plans
 from .phased import FmhaParams, PhasedFmha
 
 if TYPE_CHECKING:
@@ -800,6 +801,7 @@ class CuteDslMlaFmha(PhasedFmha):
 
         if not 0 < batch_size <= _SPLIT_PLAN_MAX_REQUESTS:
             return None
+        wait_step_mla_plans(meta)
         plan = getattr(meta, "_cute_dsl_mla_split_plan", None)
         capacity = max(int(getattr(meta, "max_num_requests", 0) or 0), batch_size)
         if plan is None or plan.numel() < batch_size or plan.device != cache_seqs.device:

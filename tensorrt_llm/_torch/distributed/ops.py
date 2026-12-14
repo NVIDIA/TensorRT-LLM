@@ -576,6 +576,7 @@ class MNNVLAllReduce(nn.Module):
         AllReduceFusionOp.RMS_NORM,
         AllReduceFusionOp.RMS_NORM_QUANT_FP8_BLOCKSCALE,
         AllReduceFusionOp.RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4,
+        AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4,
         AllReduceFusionOp.RESIDUAL_RMS_NORM,
         AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8,
         AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_NVFP4,
@@ -649,6 +650,8 @@ class MNNVLAllReduce(nn.Module):
             NVFP4 scale-factor output is 1-D), except the FP8 block-scale ops: they return a
             2-D [tokens, hidden] FP8 tensor and their scales (for
             RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 a 1-D uint8 R128c4 buffer).
+            RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 returns
+            (quant[quant_rows, hidden], r128c4 scales, residual_out[tokens, hidden]).
         """
 
         fusion_op = all_reduce_params.fusion_op
@@ -691,6 +694,7 @@ class MNNVLAllReduce(nn.Module):
             is_fusion,  # rmsnorm_fusion
             all_reduce_params.scale,  # scale
             int(fusion_op),
+            int(all_reduce_params.quant_rows),
         )
         # RMS_NORM returns norm_out alone; match AllReduce.forward's
         # "unwrap a single-element result" contract so callers see a tensor.

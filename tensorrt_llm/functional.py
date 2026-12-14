@@ -133,6 +133,9 @@ class AllReduceFusionOp(IntEnum):
     # Same quantization with the scales in the R128c4 (128x4-swizzled uint8) layout of the Rubin CuTe DSL MXFP8
     # GEMM, as fp8_quantize_1x128_cutedsl_ue8m0 writes them. MNNVL all-reduce only.
     RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 = 11
+    # Residual add + RMSNorm + the same R128c4 quantization, returning (quant, scales, residual_out). Only the first
+    # AllReduceParams.quant_rows rows are quantized (0 = all); every row gets the residual sum. MNNVL all-reduce only.
+    RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 = 12
 
 
 class AllReduceParams:
@@ -149,6 +152,7 @@ class AllReduceParams:
         eps: float = 1e-06,
         enable_allreduce: bool = True,
         trigger_completion_at_end: bool = True,
+        quant_rows: int = 0,
     ):
         self.strategy = strategy
         self.fusion_op = fusion_op
@@ -161,6 +165,8 @@ class AllReduceParams:
         # For torch path only, has no effect on TRT path
         self.enable_allreduce = enable_allreduce
         self.trigger_completion_at_end = trigger_completion_at_end
+        # RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4 only: number of leading rows to quantize (0 = all rows).
+        self.quant_rows = quant_rows
         assert fusion_op in (
             AllReduceFusionOp.NONE.value, AllReduceFusionOp.RMS_NORM.value,
             AllReduceFusionOp.RMS_NORM_QUANT_FP8_BLOCKSCALE.value,

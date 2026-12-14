@@ -30,13 +30,16 @@ from . import (
     _FP4_MLA_CUTEDSL_BACKEND,
     _FP4_MLA_K_RESIDUAL_BACKENDS,
     FP4_BLOCK_SIZE,
+    FP4_MLA_DATA_FREE_SCALES,
     FP4_MLA_K_RESIDUAL_DIM,
     FP4_MLA_TOKENS_PER_BLOCK,
     HP_BLOCK_SIZE,
     Fp4MlaVLayout,
     _fp4_mla_attention_backend,
+    fp4_mla_scale_mode_name,
     get_fp4_mla_v_scale_pool_size,
     resolve_fp4_mla_v_layout,
+    validate_fp4_mla_data_free_scales,
 )
 
 
@@ -184,6 +187,13 @@ class Fp4MlaV2CacheLayoutPolicy:
         manager.fp4_mla_v_layout = resolve_fp4_mla_v_layout(
             manager._fp4_mla_storage_backend, context_only=manager.fp4_mla_context_only_cache
         )
+        if FP4_MLA_DATA_FREE_SCALES:
+            validate_fp4_mla_data_free_scales(
+                manager._fp4_mla_storage_backend,
+                context_only=manager.fp4_mla_context_only_cache,
+            )
+            # Sent to the disaggregated peers, which must store their pages the same way.
+            manager.fp4_mla_scale_mode = fp4_mla_scale_mode_name()
         # Only a dual-copy CuTe DSL cache stores the V^T sidecar (MLA_V_PACKED).
         manager.mla_v_head_dim = (
             manager.mla_v_scale_head_dim

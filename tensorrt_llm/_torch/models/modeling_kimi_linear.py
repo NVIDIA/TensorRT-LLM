@@ -55,7 +55,8 @@ is row-sharded. The shared down projection reduces on the auxiliary stream
 while the routed expert chain runs on the main stream. After the streams join,
 the routed latent partial is reduced before its norm/up projection. With
 ``TRTLLM_K3_MERGED_MOE_AR=1`` the shared expert leaves its partial unreduced and
-one all-reduce over ``[latent partial | shared partial]`` serves both.
+one all-reduce over ``[latent partial | shared partial]`` serves both; with
+``TRTLLM_K3_MERGED_AR_QUANT=1`` that all-reduce also emits the FP8-quantized latent.
 Fused-communication routed backends already return a complete routed result and
 need no outer reduction. Under attention DP the shared experts stay replicated.
 ``lm_head`` uses the stock ``LMHead`` (vocab-sharded + gather), so logits are
@@ -112,6 +113,11 @@ from ...logger import logger
 from ...mapping import Mapping
 from ...models.modeling_utils import QuantAlgo, QuantConfig
 from ..attention_backend import AttentionMetadata
+from ..attention_backend.mla_plan_aux import (
+    join_step_mla_plans,
+    launch_step_mla_plans,
+    mla_plan_aux_enabled,
+)
 from ..distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from ..kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV, get_kimi_k3_fp8_kv_layer_ids
 from ..model_config import ModelConfig
@@ -179,6 +185,18 @@ _K3_DEFER_SHARED_AR_MIN_TOKENS = int(os.environ.get("TRTLLM_K3_DEFER_SHARED_AR_M
 # Token counts that take the merged all-reduce (TRTLLM_K3_MERGED_MOE_AR=1, up to TRTLLM_K3_MERGED_MOE_AR_MAX_TOKENS)
 # keep it: the merged route has precedence. Every call that stays unfused with this flag set says why, once.
 _K3_LATENT_AR_QUANT = os.environ.get("TRTLLM_K3_LATENT_AR_QUANT", "0") == "1"
+# TRTLLM_K3_MERGED_AR_QUANT=1: the merged MoE all-reduce (TRTLLM_K3_MERGED_MOE_AR=1) also quantizes the RMSNorm output
+# of its latent rows to FP8 1x128 with UE8M0 scales in its epilogue (R128c4, the layout of the Rubin CuTe DSL MXFP8
+# GEMM), and the latent up-projection reads it through ``forward_prequantized`` instead of running the standalone
+# 1x128 quantizer on the normed BF16 rows. Only the latent rows are quantized; every row, shared rows included, still
+# gets the residual sum. The kernel quantizes the same BF16 norm values with the same recipe as the standalone
+# quantizer, so the chain is bit-identical to the merged all-reduce followed by that quantizer. Default off: unset
+# keeps the merged all-reduce and the standalone quantizer exactly as they are.
+# Needs the MNNVL all-reduce, the FP8 weight read of the latent up-projection with the Rubin R128c4 GEMM
+# (KIMI_K3_FP8_WEIGHT_READ_MOE_MLP=1; there is no DeepGEMM variant), BF16, a latent width that is a multiple of 128,
+# and a token count within TRTLLM_K3_MERGED_MOE_AR_MAX_TOKENS. A call that cannot take it falls back to the plain
+# merged all-reduce and says why, once. Independent of TRTLLM_K3_LATENT_AR_QUANT, which the merged route preempts.
+_K3_MERGED_AR_QUANT = os.environ.get("TRTLLM_K3_MERGED_AR_QUANT", "0") == "1"
 
 # Zero residual operand of the merged MoE all-reduce, one per device, shared by every layer.
 # It only grows outside CUDA graph capture, and a replaced buffer is kept alive because
@@ -2804,16 +2822,47 @@ class KimiK3MoERuntime(nn.Module):
             return None
         return torch.empty_like(zero_residual), zero_residual
 
+    def _merged_quant_blocker(self, num_tokens: int, dtype: torch.dtype) -> Optional[str]:
+        """Why the merged all-reduce cannot emit the FP8 latent of the up-projection (``None``: it can).
+
+        Checked per call: the up-projection becomes an FP8 weight read only after weight loading, and only the
+        MNNVL all-reduce implements the quantized epilogue (R128c4, the Rubin CuTe DSL MXFP8 GEMM's layout).
+        """
+        if not _K3_MERGED_AR_QUANT:
+            return "TRTLLM_K3_MERGED_AR_QUANT is not set"
+        if dtype != torch.bfloat16:
+            return f"the merged buffer is {dtype}, not bfloat16"
+        if self.moe_hidden_size % 128 != 0:
+            return f"the latent width {self.moe_hidden_size} is not a multiple of 128"
+        if torch.compiler.is_compiling():
+            return "torch.compile is tracing"
+        if 0 < _K3_MERGED_MOE_AR_MAX_TOKENS < num_tokens:
+            return f"{num_tokens} tokens exceed TRTLLM_K3_MERGED_MOE_AR_MAX_TOKENS={_K3_MERGED_MOE_AR_MAX_TOKENS}"
+        if getattr(self.routed_experts.all_reduce, "mnnvl_allreduce", None) is None:
+            return "the MoE all-reduce is not MNNVL"
+        up_proj = self.routed_expert_up_proj
+        if not (
+            isinstance(up_proj, _Fp8BlockScaleWeightReadLinear)
+            and up_proj.supports_prequantized_input
+        ):
+            return (
+                "the latent up-projection is not the FP8 weight read with the Rubin R128c4 CuTe DSL MXFP8 GEMM "
+                "(KIMI_K3_FP8_WEIGHT_READ_MOE_MLP=1)"
+            )
+        return None
+
     def _merged_reduce(
         self, buffer: torch.Tensor, zero_residual: torch.Tensor, num_tokens: int
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         """All-reduce ``[routed latent partial | shared partial]`` in one collective.
 
         The buffer is viewed as rows of the latent width (a shared row spans
         ``hidden_size / moe_hidden_size`` of them) and reduced with the residual-RMSNorm fusion
         against a zero residual: the residual output is the plain sum of every row, and the norm
         output of the first ``num_tokens`` rows is ``routed_expert_norm`` of the reduced latent.
-        Returns ``(normed latent [M, moe_hidden_size], reduced shared [M, hidden_size])``.
+        Returns ``(normed latent [M, moe_hidden_size], None, reduced shared [M, hidden_size])``; with
+        ``TRTLLM_K3_MERGED_AR_QUANT`` and no blocker, ``(FP8 latent, R128c4 scales, reduced shared)`` instead,
+        the latent being quantized by the all-reduce epilogue.
         """
         latent = self.moe_hidden_size
         rows = buffer.numel() // latent
@@ -2822,6 +2871,28 @@ class KimiK3MoERuntime(nn.Module):
             f"Kimi K3 merged MoE all-reduce: M={num_tokens}, [{rows}, {latent}] rows",
             key=f"kimi_k3_merged_moe_allreduce_{num_tokens}",
         )
+        quant_blocker = self._merged_quant_blocker(num_tokens, buffer.dtype)
+        if quant_blocker is None:
+            latent_fp8, latent_scale, reduced = self.routed_experts.all_reduce(
+                buffer.view(rows, latent),
+                all_reduce_params=AllReduceParams(
+                    fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8_BLOCKSCALE_R128C4,
+                    residual=zero_residual.view(rows, latent),
+                    norm_weight=self.routed_expert_norm.weight,
+                    eps=float(self.routed_expert_norm.variance_epsilon),
+                    quant_rows=num_tokens,
+                ),
+            )
+            return (
+                latent_fp8,
+                latent_scale,
+                reduced[num_tokens:].view(num_tokens, self.hidden_size),
+            )
+        if _K3_MERGED_AR_QUANT:
+            logger.warning_once(
+                f"TRTLLM_K3_MERGED_AR_QUANT=1 but the merged MoE all-reduce stays unquantized: {quant_blocker}",
+                key=f"kimi_k3_merged_ar_quant_off_{quant_blocker}",
+            )
         normed, reduced = self.routed_experts.all_reduce(
             buffer.view(rows, latent),
             all_reduce_params=AllReduceParams(
@@ -2831,7 +2902,7 @@ class KimiK3MoERuntime(nn.Module):
                 eps=float(self.routed_expert_norm.variance_epsilon),
             ),
         )
-        return normed[:num_tokens], reduced[num_tokens:].view(num_tokens, self.hidden_size)
+        return normed[:num_tokens], None, reduced[num_tokens:].view(num_tokens, self.hidden_size)
 
     def _latent_ar_quant_blocker(
         self, moe_all_reduce: nn.Module, routed_partial: torch.Tensor
@@ -3207,8 +3278,8 @@ class KimiK3MoERuntime(nn.Module):
         # "no MoE implementation can serve this layer".
         #
         # W4A8_MXFP4_MXFP8 still excludes SM107, so MXFP4 + CUTLASS remains
-        # unavailable on Rubin. That path has an L1 smoke on the k3-latest tree
-        # (job 450060) but no GSM8K, so it is left closed until measured.
+        # unavailable on Rubin. That path has no GSM8K validation yet, so it is
+        # left closed until measured.
         supported_backends = {
             "TRTLLM",
             "MEGAMOE_DEEPGEMM",
@@ -3552,8 +3623,14 @@ class KimiK3MoERuntime(nn.Module):
             shared_out = self._shared_all_reduce()(shared_out)
         if merged is not None or self._reduce_routed_output:
             if merged is not None:
-                routed_latent, shared_out = self._merged_reduce(*merged, num_tokens)
-                routed_out = self._routed_projection(routed_latent, self.routed_expert_up_proj)
+                routed_latent, latent_scale, shared_out = self._merged_reduce(*merged, num_tokens)
+                if latent_scale is not None:
+                    # The all-reduce epilogue already quantized the latent rows (TRTLLM_K3_MERGED_AR_QUANT).
+                    routed_out = self.routed_expert_up_proj.forward_prequantized(
+                        routed_latent, latent_scale
+                    )
+                else:
+                    routed_out = self._routed_projection(routed_latent, self.routed_expert_up_proj)
             elif (
                 latent_quant_blocker := self._latent_ar_quant_blocker(moe_all_reduce, routed_out)
             ) is None:
@@ -4505,6 +4582,28 @@ class KimiLinearModel(DecoderModel):
                     )
         return self._l2pf
 
+    def _mla_plan_attentions(self):
+        """The first FP4-cache and first FP8-cache MLA attention modules (None when absent): the
+        shapes the step-start plan launch (``launch_step_mla_plans``) plans for."""
+        cached = getattr(self, "_mla_plan_attn_cache", None)
+        if cached is None:
+            fp4_attn = fp8_attn = None
+            for layer in self.layers:
+                if getattr(layer, "is_kda", True):
+                    continue
+                mqa = getattr(
+                    getattr(getattr(layer, "self_attn", None), "mixer", None), "mqa", None
+                )
+                if mqa is None:
+                    continue
+                if getattr(mqa, "uses_fp4_mla_attention", False):
+                    fp4_attn = fp4_attn or mqa
+                elif getattr(mqa, "has_fp8_kv_cache", False):
+                    fp8_attn = fp8_attn or mqa
+            cached = (fp4_attn, fp8_attn)
+            self._mla_plan_attn_cache = cached
+        return cached
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -4552,6 +4651,8 @@ class KimiLinearModel(DecoderModel):
         )
         lamport = self._oproj_lamport_plan(attn_metadata, num_tokens, spec_metadata, capture_set)
         l2pf = self._l2_prefetch_for_step()
+        if mla_plan_aux_enabled():
+            launch_step_mla_plans(attn_metadata, *self._mla_plan_attentions())
         try:
             for i, layer in enumerate(self.layers):
                 # DFlash/DSpark hidden-state capture. The drafter is distilled on
@@ -4571,11 +4672,13 @@ class KimiLinearModel(DecoderModel):
                     oproj_lamport=target,
                 )
         except BaseException as exc:
+            join_step_mla_plans(attn_metadata)
             # The mailbox state is unknown: poison the arena and stop the executor
             # (kimi_k3_oproj_lamport), unless this was a graph capture (nothing ran).
             if lamport is not None and not lamport.abort() and isinstance(exc, Exception):
                 raise RuntimeError(FORWARD_FAILED) from exc
             raise
+        join_step_mla_plans(attn_metadata)
         if lamport is not None:
             lamport.finish()
         if l2pf is not None:

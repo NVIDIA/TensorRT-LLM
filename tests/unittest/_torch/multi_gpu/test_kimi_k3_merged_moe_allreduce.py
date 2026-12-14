@@ -25,6 +25,11 @@ weight-read down projection), real MNNVL all-reduces and the real latent RMSNorm
   that also quantizes the normed latent to FP8 1x128 (R128c4 scales) must give the same bits as
   the all-reduce + RMSNorm followed by the up-projection's own quantization, eagerly and under
   CUDA graph replay.
+- ``TRTLLM_K3_MERGED_AR_QUANT`` (same up-projection): the merged all-reduce whose epilogue also
+  quantizes the latent rows must give the same bits as the merged all-reduce followed by the
+  up-projection's own quantization; the up-projection then reads the prequantized latent once per
+  layer and the standalone quantizer does not run. Without the Rubin up-projection it falls back to
+  the plain merged all-reduce.
 """
 
 import importlib.util
@@ -172,6 +177,13 @@ def _make_runtime(mkl, routed, shared, shared_down_all_reduce, up_proj):
     runtime.moe_shared_event = torch.cuda.Event()
     runtime.moe_routed_event = runtime.moe_latent_fork_event = None
     runtime.moe_latent_ready_event = None
+    # The rest of what ``KimiK3MoERuntime.__init__`` sets and ``forward`` reads, as __init__ sets it.
+    runtime._shared_low_m = None
+    runtime._l2pf_in_moe = None
+    front_prio = mkl._K3_FRONT_PRIO
+    runtime.router_stream = mkl._k3_front_streams()[1] if front_prio else None
+    runtime.moe_router_fork_event = torch.cuda.Event() if front_prio else None
+    runtime.moe_router_ready_event = torch.cuda.Event() if front_prio else None
     return runtime
 
 
@@ -418,9 +430,143 @@ def _latent_ar_quant_rank(world):
         torch.cuda.synchronize()
 
 
-def _rubin_prequantized_gemm_available():
-    """Two GPUs with the SM107 CuTe DSL MXFP8 GEMM, which reads the prequantized latent."""
-    if torch.cuda.device_count() < 2:
+def _merged_ar_quant_rank(world):
+    """``TRTLLM_K3_MERGED_AR_QUANT`` on vs off around the merged all-reduce and an FP8 weight-read up-projection
+    (2 ranks)."""
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    os.environ["TLLM_TEST_MNNVL"] = "1"
+    from tensorrt_llm._torch.models import modeling_kimi_linear as mkl
+
+    saved = (mkl._K3_MERGED_AR_QUANT, mkl._K3_MERGED_MOE_AR_MAX_TOKENS, mkl._K3_LATENT_AR_QUANT)
+    try:
+        from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+
+        mapping = Mapping(world_size=world, rank=rank, gpus_per_node=world, tp_size=world)
+        ar_routed = AllReduce(
+            mapping=mapping, strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16
+        )
+        ar_shared = AllReduce(
+            mapping=mapping, strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16
+        )
+        assert ar_routed.mnnvl_allreduce is not None
+
+        torch.manual_seed(0)
+        dense_up = torch.nn.Linear(LATENT, HIDDEN, bias=False, dtype=torch.bfloat16)
+        dense_up.weight.data = (torch.randn_like(dense_up.weight) * 0.02).cuda()
+        up_proj = mkl._Fp8BlockScaleWeightReadLinear.from_linear(dense_up)
+        assert up_proj.supports_prequantized_input
+        prequantized_rows = []
+        standalone_rows = []
+        forward_prequantized = up_proj.forward_prequantized
+        forward = up_proj.forward
+
+        def counting_forward_prequantized(activation, activation_scale):
+            prequantized_rows.append(activation.shape[0])
+            return forward_prequantized(activation, activation_scale)
+
+        def counting_forward(x, *args, **kwargs):
+            # The up-projection's own 1x128 quantizer runs inside forward.
+            standalone_rows.append(x.shape[0])
+            return forward(x, *args, **kwargs)
+
+        up_proj.forward_prequantized = counting_forward_prequantized
+        up_proj.forward = counting_forward
+        runtime = _make_runtime(
+            mkl,
+            _RoutedStandIn(ar_routed, honor_output=False),
+            _SharedStandIn(ar_shared, None),
+            None,
+            up_proj,
+        )
+        runtime._merge_moe_allreduce = True
+        mkl._K3_MERGED_MOE_AR_MAX_TOKENS = 0
+        mkl._K3_LATENT_AR_QUANT = False
+
+        def set_inputs(latent, shared):
+            runtime.routed_experts.partial = latent
+            runtime.shared_experts.partial = shared
+
+        def run(quantize, hidden, residual):
+            mkl._K3_MERGED_AR_QUANT = quantize
+            with with_multi_stream(True), torch.inference_mode():
+                return runtime(hidden, residual=residual)
+
+        for num_tokens in SEQ_LENS:
+            latents, shareds, _, residual = _rank_inputs(world, rank, num_tokens, num_tokens)
+            set_inputs(latents[rank], shareds[rank])
+            hidden = torch.zeros((num_tokens, HIDDEN), dtype=torch.bfloat16, device="cuda")
+            # Gate off: the merged all-reduce and the standalone quantizer, as before.
+            prequantized_rows.clear()
+            standalone_rows.clear()
+            unquantized = run(False, hidden, residual)
+            assert prequantized_rows == [] and standalone_rows == [num_tokens]
+            # Gate on: one prequantized read per layer, no standalone quantizer.
+            prequantized_rows.clear()
+            standalone_rows.clear()
+            fused = run(True, hidden, residual)
+            assert prequantized_rows == [num_tokens] and standalone_rows == []
+            # Same reduction, RMSNorm, FP8 bytes, scales and GEMM: the same bits.
+            assert torch.equal(fused, unquantized)
+
+            # CUDA graph: capture the gated path once, replay it on new partials.
+            static_lat = latents[rank].clone()
+            static_sh = shareds[rank].clone()
+            static_res = residual.clone()
+            set_inputs(static_lat, static_sh)
+            for _ in range(2):
+                run(True, hidden, static_res)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            mkl._K3_MERGED_AR_QUANT = True
+            captured_rows = len(prequantized_rows)
+            with with_multi_stream(True), torch.inference_mode(), torch.cuda.graph(graph):
+                graph_out = runtime(hidden, residual=static_res)
+            # The capture took the gated route (the spy runs while the graph is recorded), so the replays exercise
+            # the quantizing all-reduce and not a silent fallback to the unquantized merged all-reduce.
+            assert prequantized_rows[captured_rows:] == [num_tokens]
+            for step in range(3):
+                latents, shareds, _, residual = _rank_inputs(
+                    world, rank, num_tokens, 100 + 7 * step + num_tokens
+                )
+                static_lat.copy_(latents[rank])
+                static_sh.copy_(shareds[rank])
+                static_res.copy_(residual)
+                graph.replay()
+                torch.cuda.synchronize()
+                set_inputs(latents[rank], shareds[rank])
+                assert torch.equal(graph_out, run(False, hidden, residual))
+                set_inputs(static_lat, static_sh)
+            del graph
+
+        # A blocked call (here: an up-projection without the prequantized input) keeps the unquantized
+        # merged all-reduce.
+        num_tokens = SEQ_LENS[1]
+        latents, shareds, _, residual = _rank_inputs(world, rank, num_tokens, 5)
+        set_inputs(latents[rank], shareds[rank])
+        hidden = torch.zeros((num_tokens, HIDDEN), dtype=torch.bfloat16, device="cuda")
+        dense_proj = torch.nn.Linear(LATENT, HIDDEN, bias=False, dtype=torch.bfloat16).cuda()
+        dense_proj.weight.data.copy_(dense_up.weight)
+        runtime.routed_expert_up_proj = dense_proj
+        expected = run(False, hidden, residual)
+        mkl._K3_MERGED_AR_QUANT = True
+        assert runtime._merged_quant_blocker(num_tokens, torch.bfloat16) is not None
+        prequantized_rows.clear()
+        assert torch.equal(run(True, hidden, residual), expected)
+        assert prequantized_rows == []
+        return True
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        mkl._K3_MERGED_AR_QUANT, mkl._K3_MERGED_MOE_AR_MAX_TOKENS, mkl._K3_LATENT_AR_QUANT = saved
+        os.environ.pop("TLLM_TEST_MNNVL", None)
+        torch.cuda.synchronize()
+
+
+def _rubin_prequantized_gemm_available(min_gpus=2):
+    """``min_gpus`` GPUs with the SM107 CuTe DSL MXFP8 GEMM, which reads the prequantized latent."""
+    if torch.cuda.device_count() < min_gpus:
         return False
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 
@@ -466,5 +612,207 @@ def test_merged_moe_allreduce_fp8_shared_tp4(mpi_pool_executor):
 def test_latent_ar_quant_matches_unfused(mpi_pool_executor):
     world = mpi_pool_executor.num_workers
     results = mpi_pool_executor.map(_latent_ar_quant_rank, *zip(*[(world,)] * world))
+    for r in results:
+        assert r is True
+
+
+@pytest.mark.skipif(
+    not _rubin_prequantized_gemm_available(),
+    reason="needs 2 GPUs and the Rubin (SM107) CuTe DSL MXFP8 GEMM",
+)
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_merged_ar_quant_matches_unquantized(mpi_pool_executor):
+    world = mpi_pool_executor.num_workers
+    results = mpi_pool_executor.map(_merged_ar_quant_rank, *zip(*[(world,)] * world))
+    for r in results:
+        assert r is True
+
+
+# The published Kimi K3 TP8 settings that decide which quantizer and which launch order the layers use.
+_CHAIN_ENV = {
+    "TRTLLM_K3_QUANT_EARLY_TRIGGER": "2",
+    "TRTLLM_K3_LATENT_AR_QUANT": "1",
+    "KIMI_K3_FP8_WEIGHT_READ_MOE_MLP": "1",
+    "TRTLLM_K3_MERGED_MOE_AR": "1",
+    "TRTLLM_MNNVL_AR_ONESHOT_MAX_BYTES": "3145728",
+    "TRTLLM_ENABLE_PDL": "1",
+    "TLLM_TEST_MNNVL": "1",
+}
+_CHAIN_WORLD = 8
+_CHAIN_LAYERS = 5
+
+
+def _chain_topology_probe(_index):
+    import socket
+
+    comm = MPI.COMM_WORLD
+    local = comm.Split_type(MPI.COMM_TYPE_SHARED)
+    nodes = comm.allreduce(1 if local.Get_rank() == 0 else 0)
+    return comm.Get_size(), local.Get_size(), nodes, torch.cuda.device_count(), socket.gethostname()
+
+
+def _merged_ar_quant_chain_rank(world, num_tokens):
+    """A stack of MoE layers on one MNNVL workspace, CUDA-graph captured and replayed with PDL: the gated stack
+    (all-reduce epilogue quantizes the latent) must give the same bits as the ungated stack, layer after layer."""
+    rank = tensorrt_llm.mpi_rank()
+    local = MPI.COMM_WORLD.Split_type(MPI.COMM_TYPE_SHARED)
+    torch.cuda.set_device(local.Get_rank())
+    for name, value in _CHAIN_ENV.items():
+        assert os.environ.get(name) == value, name
+    from tensorrt_llm._torch.models import modeling_kimi_linear as mkl
+
+    saved = (mkl._K3_MERGED_AR_QUANT, mkl._K3_MERGED_MOE_AR_MAX_TOKENS)
+    try:
+        from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+
+        assert mkl._K3_LATENT_AR_QUANT and mkl._K3_MERGED_MOE_AR
+        assert mkl._k3_quant_early_trigger() == 2
+        mkl._K3_MERGED_MOE_AR_MAX_TOKENS = 0
+        mapping = Mapping(
+            world_size=world, rank=rank, gpus_per_node=local.Get_size(), tp_size=world
+        )
+        torch.manual_seed(100)
+        torch.cuda.manual_seed(100)
+        layers, spies = [], []
+        for _ in range(_CHAIN_LAYERS):
+            ar_routed = AllReduce(
+                mapping=mapping, strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16
+            )
+            ar_shared = AllReduce(
+                mapping=mapping, strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16
+            )
+            assert ar_routed.mnnvl_allreduce is not None
+            dense_up = torch.nn.Linear(LATENT, HIDDEN, bias=False, dtype=torch.bfloat16)
+            dense_up.weight.data = (torch.randn_like(dense_up.weight) * 0.02).cuda()
+            up_proj = mkl._Fp8BlockScaleWeightReadLinear.from_linear(dense_up)
+            assert up_proj.supports_prequantized_input
+            spy = {"prequantized": [], "standalone": []}
+            forward_prequantized, forward = up_proj.forward_prequantized, up_proj.forward
+
+            def counting_prequantized(a, b, _f=forward_prequantized, _s=spy):
+                _s["prequantized"].append(a.shape[0])
+                return _f(a, b)
+
+            def counting_forward(x, *args, _f=forward, _s=spy, **kwargs):
+                _s["standalone"].append(x.shape[0])
+                return _f(x, *args, **kwargs)
+
+            up_proj.forward_prequantized = counting_prequantized
+            up_proj.forward = counting_forward
+            runtime = _make_runtime(
+                mkl,
+                _RoutedStandIn(ar_routed, honor_output=False),
+                _SharedStandIn(ar_shared, None),
+                None,
+                up_proj,
+            )
+            runtime._merge_moe_allreduce = True
+            layers.append(runtime)
+            spies.append(spy)
+
+        def stack(h):
+            with with_multi_stream(True), torch.inference_mode():
+                for layer in layers:
+                    # Each rank's partials are a function of the layer input: the layers form a chain.
+                    layer.routed_experts.partial = (
+                        h[:, :LATENT].float() * (0.01 * (rank + 1))
+                    ).bfloat16()
+                    layer.shared_experts.partial = (h.float() * (0.005 * (rank + 2))).bfloat16()
+                    h = layer(h, residual=h)
+            return h
+
+        def reset():
+            for spy in spies:
+                spy["prequantized"].clear()
+                spy["standalone"].clear()
+
+        def new_input(seed):
+            gen = torch.Generator(device="cuda")
+            gen.manual_seed(seed)
+            return torch.randn((num_tokens, HIDDEN), generator=gen, device="cuda").bfloat16()
+
+        h0 = new_input(7)
+        # Eager: the gate decides which quantizer runs, once per layer.
+        mkl._K3_MERGED_AR_QUANT = False
+        reset()
+        eager_off = stack(h0)
+        assert all(s["prequantized"] == [] and s["standalone"] == [num_tokens] for s in spies)
+        mkl._K3_MERGED_AR_QUANT = True
+        reset()
+        eager_on = stack(h0)
+        assert all(s["prequantized"] == [num_tokens] and s["standalone"] == [] for s in spies)
+        assert torch.equal(eager_on, eager_off)
+
+        # CUDA graphs of the whole stack, one per gate value, sharing the workspace.
+        static_in = h0.clone()
+        graphs = {}
+        for gate in (False, True):
+            mkl._K3_MERGED_AR_QUANT = gate
+            for _ in range(2):
+                stack(static_in)
+            torch.cuda.synchronize()
+            reset()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = stack(static_in)
+            # The capture ran the gated route in every layer (the spies run while recording).
+            if gate:
+                assert all(
+                    s["prequantized"] == [num_tokens] and s["standalone"] == [] for s in spies
+                )
+            else:
+                assert all(
+                    s["prequantized"] == [] and s["standalone"] == [num_tokens] for s in spies
+                )
+            graphs[gate] = (graph, out)
+        for step in range(6):
+            static_in.copy_(new_input(100 + step))
+            # Alternate the replay order so each graph follows both kinds of predecessor on the Lamport buffers.
+            order = (False, True) if step % 2 == 0 else (True, False)
+            results = {}
+            for gate in order:
+                graphs[gate][0].replay()
+                results[gate] = graphs[gate][1].clone()
+            torch.cuda.synchronize()
+            assert torch.isfinite(results[False].float()).all()
+            assert torch.equal(results[True], results[False]), f"replay {step}"
+            mkl._K3_MERGED_AR_QUANT = False
+            assert torch.equal(results[True], stack(static_in)), f"eager vs replay {step}"
+        del graphs
+        return True
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        mkl._K3_MERGED_AR_QUANT, mkl._K3_MERGED_MOE_AR_MAX_TOKENS = saved
+        torch.cuda.synchronize()
+
+
+@pytest.fixture(scope="module")
+def chain_executor():
+    """8 MPI workers with the published Kimi K3 TP8 env; skipped unless 8 ranks on 2 nodes x 4 GPUs (or 1 x 8)."""
+    if not _rubin_prequantized_gemm_available(min_gpus=4):
+        pytest.skip("needs 4+ GPUs per node and the Rubin (SM107) CuTe DSL MXFP8 GEMM")
+    universe = MPI.COMM_WORLD.Get_attr(MPI.UNIVERSE_SIZE)
+    if universe is not None and universe < _CHAIN_WORLD:
+        pytest.skip(f"MPI universe size {universe} is below the {_CHAIN_WORLD} ranks of this test")
+    from mpi4py.futures import MPIPoolExecutor
+
+    with MPIPoolExecutor(_CHAIN_WORLD, env=_CHAIN_ENV) as executor:
+        probes = set(executor.map(_chain_topology_probe, range(_CHAIN_WORLD)))
+        shapes = {p[:3] for p in probes}
+        if shapes not in ({(8, 4, 2)}, {(8, 8, 1)}):
+            pytest.skip(f"needs 8 ranks as 2 nodes x 4 GPUs (or 1 x 8), got {shapes}")
+        if min(p[3] for p in probes) < next(iter(shapes))[1]:
+            pytest.skip("fewer visible GPUs than ranks per node")
+        yield executor
+
+
+# 6 is one-shot at the published 3 MiB cap, 24 and 112 are two-shot, 1100 is a prefill size.
+@pytest.mark.parametrize("num_tokens", [6, 24, 112, 1100])
+def test_merged_ar_quant_stack_graph_pdl_8ranks(chain_executor, num_tokens):
+    results = chain_executor.map(
+        _merged_ar_quant_chain_rank, *zip(*[(_CHAIN_WORLD, num_tokens)] * _CHAIN_WORLD)
+    )
     for r in results:
         assert r is True

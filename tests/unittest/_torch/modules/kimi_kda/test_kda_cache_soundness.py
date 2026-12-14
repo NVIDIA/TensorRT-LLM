@@ -100,6 +100,10 @@ def _make_inputs(total_tokens: int, seed: int, batch_size: int = 1) -> tuple[tor
     v = random_tensor(batch_size, total_tokens, NUM_HEADS, HEAD_DIM)
     g = random_tensor(batch_size, total_tokens, NUM_HEADS, HEAD_DIM)
     beta = random_tensor(batch_size, total_tokens, NUM_HEADS, dtype=torch.float32)
+    # prefill_chunk_kda requires L2-normalized q and k (per head). With raw Gaussian q / k the
+    # recurrence overflows in FP32, in the FLA reference too, so cosine / relative L2 are NaN.
+    q = torch.nn.functional.normalize(q.float(), p=2, dim=-1).to(q.dtype)
+    k = torch.nn.functional.normalize(k.float(), p=2, dim=-1).to(k.dtype)
     return q, k, v, g, beta
 
 

@@ -2929,6 +2929,42 @@ class DFlashDecodingConfig(DecodingBaseConfig):
         return TorchSpeculativeDecodingMode.DFLASH
 
 
+DSPARK_NATIVE_BLOCK_ENV = "TLLM_DSPARK_NATIVE_BLOCK"
+DSPARK_NATIVE_BLOCK_MAX = 8  # CuTe DSL block decode exercised up to 8
+
+
+def dspark_native_block_enabled() -> bool:
+    """``TLLM_DSPARK_NATIVE_BLOCK=1``: a standalone DSpark drafter runs
+    ``speculative_config.block_size`` slots (its trained width) while only
+    ``max_draft_len <= block_size`` drafts are proposed and verified. Default
+    off: ``block_size`` must then equal ``max_draft_len`` as before.
+
+    Scope: the standalone DSpark drafter served by ``DSparkWorker`` only. The
+    helix16 ``K3DSparkWorker`` ignores the gate (it already runs K = 7). In
+    disaggregated serving the env must be set on every server whose
+    speculative_config has ``block_size != max_draft_len`` (the published CTX
+    server has no speculative_config, so GEN only)."""
+    return os.environ.get(DSPARK_NATIVE_BLOCK_ENV, "0") == "1"
+
+
+def check_dspark_native_block_rows(block_size: Optional[int],
+                                   max_batch_size: Optional[int],
+                                   max_num_tokens: Optional[int]) -> None:
+    """TLLM_DSPARK_NATIVE_BLOCK=1: the drafter block runs ``max_batch_size x
+    block_size`` rows per step (per rank under attention DP), but the buffers
+    (e.g. the all-reduce prealloc) are sized from ``max_num_tokens``. A value
+    that is still None is not judged here (the engine re-checks after its
+    defaults resolve). Callers apply this only when the gate is on."""
+    if block_size is None or max_batch_size is None or max_num_tokens is None:
+        return
+    rows = int(max_batch_size) * int(block_size)
+    if rows > int(max_num_tokens):
+        raise ValueError(
+            f"{DSPARK_NATIVE_BLOCK_ENV}=1: the drafter block runs max_batch_size x "
+            f"block_size = {rows} rows per step, above max_num_tokens = "
+            f"{max_num_tokens}; set max_num_tokens >= {rows}")
+
+
 class DSparkDecodingConfig(DecodingBaseConfig):
     """Configuration for DSpark speculative decoding.
 
@@ -2965,7 +3001,10 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         default=None,
         description=
         "Number of draft positions produced per block. If None, read from the "
-        "draft model config (dspark_block_size). Should equal max_draft_len.")
+        "draft model config (dspark_block_size). Must equal max_draft_len, "
+        "unless TLLM_DSPARK_NATIVE_BLOCK=1 (standalone drafter only), which "
+        "allows block_size > max_draft_len: the drafter runs the full block "
+        "and only the first max_draft_len drafts are proposed and verified.")
 
     markov_rank: Optional[int] = Field(
         default=None,
@@ -6214,16 +6253,57 @@ class TorchLlmArgs(BaseLlmArgs):
                                                   "dspark_markov_rank")
                         if markov_rank is not None:
                             spec_cfg.markov_rank = markov_rank
+                block_size_was_set = spec_cfg.block_size is not None
                 if spec_cfg.block_size is None:
                     spec_cfg.block_size = spec_cfg.max_draft_len
                 if spec_cfg.block_size <= 0:
                     raise ValueError(
                         "DSpark block_size must be greater than zero")
-                if spec_cfg.block_size != spec_cfg.max_draft_len:
+                if dspark_native_block_enabled():
+                    # TLLM_DSPARK_NATIVE_BLOCK=1: the standalone drafter runs a
+                    # block of ``block_size`` slots (its trained width) while
+                    # only the first max_draft_len drafts are proposed and
+                    # verified. The embedded (DeepSeek-V4) drafter keeps the
+                    # equality (its worker also rejects a mismatch at load).
+                    if (spec_cfg.draft_is_embedded_in_target
+                            and spec_cfg.block_size != spec_cfg.max_draft_len):
+                        raise ValueError(
+                            f"{DSPARK_NATIVE_BLOCK_ENV}=1 is for the standalone "
+                            "DSpark drafter; the embedded drafter needs "
+                            "block_size == max_draft_len, got block_size="
+                            f"{spec_cfg.block_size} and max_draft_len="
+                            f"{spec_cfg.max_draft_len}")
+                    if not block_size_was_set:
+                        raise ValueError(
+                            f"{DSPARK_NATIVE_BLOCK_ENV}=1 needs an explicit "
+                            "speculative_config.block_size (the drafter's "
+                            "trained width, e.g. 7); it was neither set nor "
+                            "found in the drafter checkpoint config.")
+                    if spec_cfg.block_size > DSPARK_NATIVE_BLOCK_MAX:
+                        # The CuTe DSL MLA block decode has been exercised up
+                        # to block width 8 only.
+                        raise ValueError(
+                            f"{DSPARK_NATIVE_BLOCK_ENV}=1 supports block_size "
+                            f"<= {DSPARK_NATIVE_BLOCK_MAX}; got "
+                            f"{spec_cfg.block_size}")
+                    if spec_cfg.block_size < spec_cfg.max_draft_len:
+                        raise ValueError(
+                            f"{DSPARK_NATIVE_BLOCK_ENV}=1 needs block_size >= "
+                            f"max_draft_len; got block_size="
+                            f"{spec_cfg.block_size} and max_draft_len="
+                            f"{spec_cfg.max_draft_len}")
+                    # Last, so a structurally wrong config reports its real error.
+                    if not spec_cfg.draft_is_embedded_in_target:
+                        check_dspark_native_block_rows(spec_cfg.block_size,
+                                                       self.max_batch_size,
+                                                       self.max_num_tokens)
+                elif spec_cfg.block_size != spec_cfg.max_draft_len:
                     raise ValueError(
                         "DSpark block_size must equal max_draft_len; got "
                         f"block_size={spec_cfg.block_size} and "
-                        f"max_draft_len={spec_cfg.max_draft_len}")
+                        f"max_draft_len={spec_cfg.max_draft_len}. (A standalone "
+                        "drafter can run a wider block than it verifies with "
+                        f"{DSPARK_NATIVE_BLOCK_ENV}=1.)")
 
             if isinstance(self.speculative_config, SADecodingConfig):
                 pool_size = self.speculative_config.global_pool_size

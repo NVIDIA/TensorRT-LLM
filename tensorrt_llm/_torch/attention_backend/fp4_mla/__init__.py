@@ -19,10 +19,18 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import get_sm_version, prefer_pinned
+from tensorrt_llm._torch.memory_buffer_utils import (
+    CUDA_GRAPH_SHARE_SCRATCH_ENV,
+    cuda_graph_share_scratch_enabled,
+    cuda_graph_share_scratch_requested,
+    get_shared_pool,
+    get_size_in_byte,
+)
+from tensorrt_llm._utils import get_env_flag, get_sm_version, mpi_allgather, prefer_pinned
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
+from ..mla_plan_aux import wait_step_mla_plans
 from .fp4_mla_kernels import (
     _fp4_mla_chunked_cache_gather_kernel,
     _fp4_mla_context_cache_update_kernel,
@@ -42,6 +50,26 @@ FP4_MLA_Q_GLOBAL_SCALE: float = FP4_MLA_P_GLOBAL_SCALE / FP4_MLA_Q_STATIC_AMAX
 FP4_MLA_KV_GLOBAL_SCALE: float = FP4_MLA_P_GLOBAL_SCALE / FP4_MLA_KV_STATIC_AMAX
 # Max finite e4m3 magnitude for FP4 MLA block-scale clamping.
 FP4_MLA_E4M3_MAX: float = 448.0
+# Data-free global scales, opt in (read once, here). Off (default): the static constants above.
+# On: the Q and KV global scales are 1, so the per-16 E4M3 block scales that every cache write
+# computes from the live tensor carry the whole magnitude, and the P global scale comes from the
+# number formats instead of an offline amax. The KV pages store no global scale, so every rank
+# and both the context and the generation worker must use the same mode.
+FP4_MLA_DATA_FREE_SCALES_ENV = "TRTLLM_FP4_MLA_DATA_FREE_SCALES"
+# The CuTe DSL decode stores the PV block scale of softmax probabilities p as saturating E4M3:
+# (p_block_max / 6) * P_GLOBAL_SCALE / kv_global_scale. p is relative to the row's lazy anchor
+# and reaches at most 2 ** (rebase threshold), so with kv_global_scale 1 the largest P global
+# scale that never saturates is 448 * 6 / 2 ** headroom. The kernel modules check their
+# threshold against the headroom (check_fp4_mla_p_anchor_headroom).
+FP4_MLA_P_ANCHOR_HEADROOM_LOG2: float = 1.0
+FP4_MLA_DATA_FREE_P_GLOBAL_SCALE: float = (
+    FP4_MLA_E4M3_MAX * 6.0 / 2.0**FP4_MLA_P_ANCHOR_HEADROOM_LOG2
+)
+FP4_MLA_DATA_FREE_SCALES: bool = bool(get_env_flag(FP4_MLA_DATA_FREE_SCALES_ENV, False))
+if FP4_MLA_DATA_FREE_SCALES:
+    FP4_MLA_Q_GLOBAL_SCALE = 1.0
+    FP4_MLA_KV_GLOBAL_SCALE = 1.0
+    FP4_MLA_P_GLOBAL_SCALE = FP4_MLA_DATA_FREE_P_GLOBAL_SCALE
 FP4_MLA_Q_RESIDUAL_DIM: int = 64
 FP4_MLA_K_RESIDUAL_DIM: int = FP4_MLA_Q_RESIDUAL_DIM
 FP4_MLA_Q_PREFIX_DIM: int = 512
@@ -498,6 +526,87 @@ def _fp4_mla_cutedsl_kernel_module(v_layout: Fp4MlaVLayout) -> Any:
     from . import fp4_mla_cutedsl_mufu16
 
     return fp4_mla_cutedsl_mufu16
+
+
+# Data-free global scales (FP4_MLA_DATA_FREE_SCALES)
+
+
+def check_fp4_mla_p_anchor_headroom(rebase_threshold_log2: float) -> None:
+    """Raise if a lazy-anchor rebase threshold lets p exceed the data-free P headroom.
+
+    A no-op in the static mode, where the PV block scales stay far below the E4M3 limit.
+
+    Args:
+        rebase_threshold_log2: The decode kernel's lazy-anchor rebase threshold, in log2 units.
+    """
+    if FP4_MLA_DATA_FREE_SCALES and rebase_threshold_log2 > FP4_MLA_P_ANCHOR_HEADROOM_LOG2:
+        raise ValueError(
+            f"Lazy-anchor rebase threshold {rebase_threshold_log2} log2 exceeds the data-free "
+            f"P headroom {FP4_MLA_P_ANCHOR_HEADROOM_LOG2} log2: the PV block scale would "
+            f"saturate. Lower the threshold or unset {FP4_MLA_DATA_FREE_SCALES_ENV}."
+        )
+
+
+def fp4_mla_scale_mode_name() -> str:
+    """Return this process's FP4 MLA global-scale mode: ``"data_free"`` or ``"static"``."""
+    return "data_free" if FP4_MLA_DATA_FREE_SCALES else "static"
+
+
+def fp4_mla_scale_mode_fingerprint() -> tuple[str, float, float, float]:
+    """Return ``(mode, q_global_scale, kv_global_scale, p_global_scale)`` of this process."""
+    return (
+        fp4_mla_scale_mode_name(),
+        FP4_MLA_Q_GLOBAL_SCALE,
+        FP4_MLA_KV_GLOBAL_SCALE,
+        FP4_MLA_P_GLOBAL_SCALE,
+    )
+
+
+def check_fp4_mla_scale_mode_consistency(fingerprints: list[tuple]) -> None:
+    """Raise if the ranks of one worker disagree on the FP4 MLA global-scale mode.
+
+    Args:
+        fingerprints: One ``fp4_mla_scale_mode_fingerprint()`` per rank.
+    """
+    distinct = {tuple(fingerprint) for fingerprint in fingerprints}
+    if len(distinct) > 1:
+        raise RuntimeError(
+            f"FP4 MLA global-scale mode differs across ranks ({sorted(distinct)}); set "
+            f"{FP4_MLA_DATA_FREE_SCALES_ENV} identically on every rank and on both the context "
+            "and generation workers."
+        )
+
+
+def validate_fp4_mla_data_free_scales(backend: str, *, context_only: bool) -> None:
+    """Check a worker that runs the data-free global scales; call it only in that mode.
+
+    Logs the mode, compares it across the ranks of this worker (an MPI allgather, so every rank
+    must call this) and rejects the Triton decode: the data-free P global scale is derived from
+    the CuTe DSL decode's lazy anchor, and only that decode was validated with it. A context-only
+    cache runs no decode. The disaggregated peers compare the mode when they register
+    (``AttentionInfo.fp4_mla_scale_mode``).
+
+    Args:
+        backend: The FP4 MLA attention backend of this worker.
+        context_only: Whether the cache belongs to a context-only (disaggregated) worker.
+    """
+    fingerprint = fp4_mla_scale_mode_fingerprint()
+    mode, q_global_scale, kv_global_scale, p_global_scale = fingerprint
+    logger.info(
+        f"FP4 MLA global-scale mode: {mode} (q={q_global_scale:g}, kv={kv_global_scale:g}, "
+        f"p={p_global_scale:g}; {FP4_MLA_DATA_FREE_SCALES_ENV}). Context and generation "
+        "workers must use the same mode."
+    )
+    gathered = mpi_allgather(fingerprint)
+    if gathered is fingerprint:
+        # Without multi-device MPI the gather returns its argument, not a one-element list.
+        gathered = [fingerprint]
+    check_fp4_mla_scale_mode_consistency(gathered)
+    if not context_only and backend != _FP4_MLA_CUTEDSL_BACKEND:
+        raise ValueError(
+            f"{FP4_MLA_DATA_FREE_SCALES_ENV}=1 requires the cutedsl FP4 MLA decode backend, "
+            f"got {backend!r}."
+        )
 
 
 def _ceil_div(lhs: int, rhs: int) -> int:
@@ -2291,6 +2400,49 @@ def _materialize_fp4_mla_device_page_table_for_forward(
     )
 
 
+def _fp4_mla_step_plan_geometry(
+    metadata: Any,
+    num_tokens: int,
+    num_gen: int,
+    *,
+    num_heads: int,
+    device: torch.device,
+    use_helix: bool,
+) -> Optional[_PackedPlanGeometry]:
+    """The packed split plan geometry of this generation step (None: no heads or no packed path).
+
+    Sizes the plan buffer on the current stream when this step needs a larger one than any
+    earlier step. The step-start aux launch (``launch_step_mla_plans``) calls it on the main
+    stream before it forks, so the plan the decode reads is never allocated on the aux stream."""
+    if num_heads <= 0:
+        return None
+    return _fp4_mla_packed_plan_geometry(
+        metadata,
+        num_heads=num_heads,
+        query_len=num_tokens // num_gen,
+        num_requests=num_gen,
+        device=device,
+        helix_kv_bounds=_fp4_mla_helix_plan_bounds(metadata, num_tokens, use_helix=use_helix),
+    )
+
+
+def _fp4_mla_generation_step_metadata(
+    metadata: Any,
+    num_tokens: int,
+    num_gen: int,
+    plan_geometry: Optional[_PackedPlanGeometry],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The once-per-step generation metadata: the packed split plan (``plan_geometry``, from
+    ``_fp4_mla_step_plan_geometry``) fused with the generation lengths, then the device page
+    table. Idempotent within a step. The first FP4 MLA layer runs it, or the step-start aux
+    launch (``launch_step_mla_plans``) does."""
+    kv_lens_gen, gen_lens_gen = _fp4_mla_uniform_generation_lengths(
+        metadata, num_tokens, num_gen, plan_geometry=plan_geometry
+    )
+    _materialize_fp4_mla_device_page_table_for_forward(metadata, kv_lens_gen)
+    return kv_lens_gen, gen_lens_gen
+
+
 def _scatter_fp4_mla_kv_cache_2d_generation(
     metadata: Any,
     latent_cache: torch.Tensor,
@@ -2339,24 +2491,18 @@ def _scatter_fp4_mla_kv_cache_2d_generation(
     # true per-sequence lengths for the no-dequant kernel below (a no-op when the
     # aliases already match). As the first FP4 MLA kernel of the step, the same
     # launch also writes the packed split plan the decode layers reuse.
-    plan_geometry = None
-    if q_pe.ndim == 3 and q_pe.shape[1] > 0:
-        plan_geometry = _fp4_mla_packed_plan_geometry(
-            metadata,
-            num_heads=q_pe.shape[1],
-            query_len=num_tokens // num_gen,
-            num_requests=num_gen,
-            device=latent_cache.device,
-            helix_kv_bounds=_fp4_mla_helix_plan_bounds(
-                metadata,
-                num_tokens,
-                use_helix=helix_position_offsets is not None or helix_is_inactive_rank is not None,
-            ),
-        )
-    kv_lens_gen, gen_lens_gen = _fp4_mla_uniform_generation_lengths(
-        metadata, num_tokens, num_gen, plan_geometry=plan_geometry
+    wait_step_mla_plans(metadata)
+    plan_geometry = _fp4_mla_step_plan_geometry(
+        metadata,
+        num_tokens,
+        num_gen,
+        num_heads=q_pe.shape[1] if q_pe.ndim == 3 else 0,
+        device=latent_cache.device,
+        use_helix=helix_position_offsets is not None or helix_is_inactive_rank is not None,
     )
-    _materialize_fp4_mla_device_page_table_for_forward(metadata, kv_lens_gen)
+    kv_lens_gen, gen_lens_gen = _fp4_mla_generation_step_metadata(
+        metadata, num_tokens, num_gen, plan_geometry
+    )
 
     pool = getattr(metadata, "high_precision_kv_pool", None)
     if pool is None:
@@ -3385,6 +3531,90 @@ def _validate_fp4_mla_attention_q_shape(head_dim: int, q_residual_dim: int) -> N
         )
 
 
+# Split-KV scratch of the packed CuTe DSL decode: the split kernel writes it and the reduce
+# of the same call reads it; no call reads what an earlier call left. With
+# TRTLLM_CUDA_GRAPH_SHARE_SCRATCH=1 a CUDA-graph metadata takes these from its graph
+# runner's reserved buffers, so all captured keys view one block per kind instead of
+# each holding its own. The packed plan is not here: it carries a per-metadata key.
+_CUDA_GRAPH_SHARED_SCRATCH = frozenset(
+    (
+        "_fp4_mla_packed_split_partial",
+        "_fp4_mla_packed_split_maxima",
+        "_fp4_mla_packed_split_sums",
+    )
+)
+
+
+_CUDA_GRAPH_SHARED_SCRATCH_LOGGED: set[str] = set()
+
+
+def _log_shared_scratch_once(kind: str, message: str, *, warning: bool = False) -> None:
+    """One line per kind and process; called only where a split-KV scratch is allocated."""
+    if kind in _CUDA_GRAPH_SHARED_SCRATCH_LOGGED:
+        return
+    _CUDA_GRAPH_SHARED_SCRATCH_LOGGED.add(kind)
+    if warning:
+        logger.warning(message)
+    else:
+        logger.info(message)
+
+
+def _cuda_graph_shared_scratch(
+    metadata: Any,
+    attr_name: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """The runner-shared block for a CUDA-graph metadata's split-KV scratch, or None."""
+    if attr_name not in _CUDA_GRAPH_SHARED_SCRATCH:
+        return None
+    buffers = getattr(metadata, "cuda_graph_buffers", None)
+    if not getattr(metadata, "is_cuda_graph", False):
+        return None
+    if buffers is None:
+        # Sharing was requested but cannot apply: say so once instead of losing the saving silently.
+        if cuda_graph_share_scratch_requested():
+            _log_shared_scratch_once(
+                "no_buffers",
+                f"{CUDA_GRAPH_SHARE_SCRATCH_ENV}=1, but a CUDA-graph attention metadata has no "
+                "cuda_graph_buffers: its FP4 MLA split-KV scratch is allocated per graph.",
+            )
+        return None
+    device = torch.device(device)
+    if device.type != "cuda" or (
+        device.index is not None and device.index != torch.cuda.current_device()
+    ):
+        if cuda_graph_share_scratch_requested():
+            _log_shared_scratch_once(
+                "device",
+                f"{CUDA_GRAPH_SHARE_SCRATCH_ENV}=1, but an FP4 MLA split-KV scratch is requested "
+                f"on {device}, not on the current CUDA device: it is allocated per graph.",
+            )
+        return None
+    if not cuda_graph_share_scratch_enabled():
+        return None
+    name = f"fp4_mla_graph_scratch:{attr_name}"
+    blocks = getattr(buffers, "buffers", None)
+    blocks_before = len(blocks.get(name, ())) if isinstance(blocks, dict) else None
+    # Reserved: kept by clear_memory_buffers() and reused by the next executor's graphs.
+    tensor = buffers.get_buffer(list(shape), dtype, name, True)
+    if (
+        blocks_before is not None
+        and len(blocks.get(name, ())) > blocks_before
+        and get_shared_pool() is not None
+    ):
+        # A request larger than every warmup's added a block inside the active CUDA graph
+        # memory pool; being reserved, it stays there for the life of the process.
+        _log_shared_scratch_once(
+            "late_block",
+            f"{name}: a new reserved block of {get_size_in_byte(list(shape), dtype)} bytes was "
+            "allocated while a CUDA graph memory pool is active; it stays reserved in that pool.",
+            warning=True,
+        )
+    return tensor
+
+
 def _ensure_workspace_tensor(
     metadata: Any,
     attr_name: str,
@@ -3407,7 +3637,9 @@ def _ensure_workspace_tensor(
                 f"Cannot allocate {attr_name} while capturing a CUDA graph. "
                 "Run a warmup prepare/forward first."
             )
-        tensor = torch.empty(shape, dtype=dtype, device=device)
+        tensor = _cuda_graph_shared_scratch(metadata, attr_name, shape, dtype, device)
+        if tensor is None:
+            tensor = torch.empty(shape, dtype=dtype, device=device)
         setattr(metadata, attr_name, tensor)
 
     slices = tuple(slice(0, dim) for dim in shape)
@@ -4944,6 +5176,7 @@ def run_fp4_mla_attention_decode(
     # CUDA graph / one-engine MTP; recover the true total per sequence so the
     # per-query causal masking sees the full 1 + draft_len window (no-op when the
     # alias already matches).
+    wait_step_mla_plans(metadata)
     plan_geometry = _fp4_mla_packed_plan_geometry(
         metadata,
         num_heads=num_heads,

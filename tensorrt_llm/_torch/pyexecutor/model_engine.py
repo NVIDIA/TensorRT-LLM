@@ -22,9 +22,9 @@ import tensorrt_llm.bindings.internal.userbuffers as ub
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
 from tensorrt_llm._torch.utils import torch_multi_arange
-from tensorrt_llm._utils import (is_trace_enabled, maybe_pin_memory, nvtx_range,
-                                 prefer_pinned, release_gc, torch_dtype_to_str,
-                                 trace_func)
+from tensorrt_llm._utils import (get_env_flag, is_trace_enabled,
+                                 maybe_pin_memory, nvtx_range, prefer_pinned,
+                                 release_gc, torch_dtype_to_str, trace_func)
 from tensorrt_llm.bindings.internal import \
     batch_manager as batch_manager_bindings
 from tensorrt_llm.bindings.internal.runtime import TaskLayerModuleConfig
@@ -39,6 +39,7 @@ from tensorrt_llm.inputs.registry import (BaseMultimodalDummyInputsBuilder,
                                           create_input_processor_with_hash,
                                           get_multimodal_encoder_item_metadata)
 from tensorrt_llm.llmapi.llm_args import (CudaGraphConfig, DecodingBaseConfig,
+                                          DSparkDecodingConfig,
                                           EncodeCudaGraphConfig,
                                           MultimodalEncoderSchedulingPolicy,
                                           PrefillCudaGraphBackend,
@@ -369,6 +370,12 @@ def _configure_deep_gemm_pdl() -> None:
 
 
 class PyTorchModelEngine(ModelEngine):
+    # The decode prologue of the opt-in Kimi K3 Helix16 generation-server
+    # target (TRTLLM_K3_ULL_GEN=1), read once at construction; None otherwise.
+    _k3_ull_decode_prologue = None
+    # That target's check of its Helix steps for the batched input commit
+    # (TRTLLM_GEN_HOST_BUNDLE=1), read once at construction; None otherwise.
+    _k3_ull_helix_input_commit = None
 
     def __init__(
         self,
@@ -482,6 +489,7 @@ class PyTorchModelEngine(ModelEngine):
             spec_config.max_draft_len = 0
             spec_config.max_total_draft_tokens = 0
         self.spec_config = spec_config
+        self._check_dspark_native_block_rows()
         self.is_spec_decode = spec_config is not None
         self.sparse_attention_config = None if is_draft_model else llm_args.sparse_attention_config
         self.enable_spec_decode = self.is_spec_decode
@@ -541,6 +549,12 @@ class PyTorchModelEngine(ModelEngine):
             self.model_is_wrapped = True
         else:
             self.model_is_wrapped = False
+        if get_env_flag("TRTLLM_K3_ULL_GEN", False):
+            # Opt-in Kimi K3 Helix16 generation-server target.
+            from ..modeling_v2.models.kimi_k3_vl.g2608.hooks import (
+                decode_prologue, helix_input_commit)
+            self._k3_ull_decode_prologue = decode_prologue(self.model, self)
+            self._k3_ull_helix_input_commit = helix_input_commit(self.model)
         self.sparse_attention_config = self.model.model_config.sparse_attention_config
         # In case that some tests use stub models and override `_load_model`.
         if not hasattr(self.model, 'extra_attrs'):
@@ -647,6 +661,8 @@ class PyTorchModelEngine(ModelEngine):
         self._torch_compile_backend = None
         self.dtype = self.model.config.torch_dtype
         self._init_model_capacity()
+        # max_num_tokens may have been None until now (resolved from max_seq_len).
+        self._check_dspark_native_block_rows()
 
         self.cuda_graph_config = self.llm_args.cuda_graph_config
         self._is_encode_only = (self.llm_args.encode_only
@@ -3810,6 +3826,18 @@ class PyTorchModelEngine(ModelEngine):
         )
         return default_max_seq_len
 
+    def _check_dspark_native_block_rows(self):
+        """TLLM_DSPARK_NATIVE_BLOCK=1 (standalone DSpark): batch_size x block_size rows per
+        step (both per rank, also under attention DP) must fit max_num_tokens."""
+        from tensorrt_llm.llmapi.llm_args import (check_dspark_native_block_rows,
+                                                  dspark_native_block_enabled)
+        spec = self.spec_config
+        if (dspark_native_block_enabled()
+                and isinstance(spec, DSparkDecodingConfig)
+                and not spec.draft_is_embedded_in_target):
+            check_dspark_native_block_rows(spec.block_size, self.batch_size,
+                                           self.max_num_tokens)
+
     def _init_max_num_tokens(self):
         # Modified from tensorrt_llm/_bootstrap.py check_max_num_tokens
         if self.max_num_tokens is None:
@@ -3850,6 +3878,13 @@ class PyTorchModelEngine(ModelEngine):
         """
         Make some changes to the device inputs and avoid blocking the async data transfer
         """
+        if (self._k3_ull_decode_prologue is not None
+                and self._k3_ull_decode_prologue(inputs)):
+            # Opt-in Kimi K3 Helix16 generation-server target: its decode
+            # prologue wrote the step's head with one kernel.
+            if self.guided_decoder is not None:
+                self.guided_decoder.token_event.record()
+            return inputs
         attn_meta = inputs.get('attn_metadata')
         # Invalidate per-forward-pass caches so they are recomputed (and captured) on every _forward_step.
         if attn_meta is not None:
@@ -7491,6 +7526,12 @@ class PyTorchModelEngine(ModelEngine):
             reason = self._input_commit_skip_reason(
                 scheduled_requests, kv_cache_manager, attn_metadata,
                 can_run_graph, promoted_context_request_ids)
+            if (self._k3_ull_helix_input_commit is not None
+                    and reason == "helix"):
+                # Opt-in Kimi K3 Helix16 generation-server target: its Helix
+                # step was audited for the commit; the checks that follow.
+                reason = self._k3_ull_helix_input_commit(
+                    scheduled_requests, kv_cache_manager, attn_metadata)
         bundle_census().begin_step(live=not self.is_warmup, skipped=reason)
         return None if reason is not None else self._input_commit
 

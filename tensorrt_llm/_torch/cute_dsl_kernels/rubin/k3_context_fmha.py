@@ -81,6 +81,11 @@ class RubinFusedMultiHeadAttentionForward:
         enable_skip_correction: bool,
         use_tma_store: bool = True,
         split_k_dims: Optional[Tuple[int, int]] = None,
+        kv_stage: Optional[int] = None,
+        num_regs: Optional[Tuple[int, int, int]] = None,
+        allow_ex2_emulation: bool = False,
+        enable_correction_double_buffer: bool = False,
+        enable_sequence_barrier: bool = True,
     ):
         """Initializes the configuration for a Rubin Fused Multi-Head Attention (FMHA) kernel.
 
@@ -122,6 +127,18 @@ class RubinFusedMultiHeadAttentionForward:
         :type window_size_left: int
         :param window_size_right: Right-side sliding window size for attention masking
         :type window_size_right: int
+        :param kv_stage: Optional K/V shared-memory stage count override (default: dtype based).
+        :type kv_stage: Optional[int]
+        :param num_regs: Optional (softmax, correction, other) per-thread register split
+            override; the three warp roles must still fit the register file.
+        :type num_regs: Optional[Tuple[int, int, int]]
+        :param allow_ex2_emulation: Allow ``enable_ex2_emulation`` on SM103 and newer (an
+            approximation: polynomial exp2 for part of each row).
+        :type allow_ex2_emulation: bool
+        :param enable_correction_double_buffer: Double-buffer the correction rescale loop.
+        :type enable_correction_double_buffer: bool
+        :param enable_sequence_barrier: Keep the softmax0/softmax1 exp sequence barrier.
+        :type enable_sequence_barrier: bool
         """
 
         self.qk_acc_dtype = qk_acc_dtype
@@ -245,11 +262,28 @@ class RubinFusedMultiHeadAttentionForward:
         self.num_regs_softmax = 192
         self.num_regs_correction = 96
         self.num_regs_other = 32
+        if num_regs is not None:
+            softmax_regs, correction_regs, other_regs = num_regs
+            num_warps = len(self.softmax0_warp_ids) + len(self.softmax1_warp_ids)
+            used = self.threads_per_warp * (
+                num_warps * softmax_regs
+                + len(self.correction_warp_ids) * correction_regs
+                + 4 * other_regs
+            )
+            if any(r % 8 or not 24 <= r <= 256 for r in num_regs) or used > 65536:
+                raise ValueError(f"Invalid register split {num_regs} ({used} registers)")
+            self.num_regs_softmax = softmax_regs
+            self.num_regs_correction = correction_regs
+            self.num_regs_other = other_regs
+        self.kv_stage_override = kv_stage
+        self.ex2_emulation_override = bool(enable_ex2_emulation and allow_ex2_emulation)
+        self.correction_double_buffer_override = enable_correction_double_buffer
+        self.sequence_barrier_override = enable_sequence_barrier
         self.buffer_align_bytes = 1024
         self.arch = BaseDSL._get_dsl().get_arch_enum()
 
         if self.arch >= Arch.sm_103:
-            assert not self.enable_ex2_emulation, (
+            assert not self.enable_ex2_emulation or allow_ex2_emulation, (
                 f"Don't enable exp2 emulation for {self.arch}, it doesn't help performance"
             )
 
@@ -344,19 +378,21 @@ class RubinFusedMultiHeadAttentionForward:
         self.enable_sequence_barrier = False
         self.enable_sequence_barrier = True
         # Optional double buffering for correction rescale.
-        self.enable_correction_double_buffer = False
+        self.enable_correction_double_buffer = self.correction_double_buffer_override
 
         is_f16_bf16_qk = self.q_dtype in {cutlass.Float16, cutlass.BFloat16}
         is_f16_bf16_pv = self.v_dtype in {cutlass.Float16, cutlass.BFloat16}
         if not (is_f16_bf16_qk or is_f16_bf16_pv):
             self.kv_stage = 6
+        if self.kv_stage_override is not None:
+            self.kv_stage = self.kv_stage_override
         self.mma_inst_k = (
             16 if is_f16_bf16_qk else (32 if self.head_dim == 32 else self._MMA_INST_K)
         )
         self.pv_mma_inst_k = 16 if is_f16_bf16_pv else self._MMA_INST_K
-        # Always keep the sequence barrier on and ex2 emulation off.
-        self.enable_sequence_barrier = True
-        self.enable_ex2_emulation = False
+        # Sequence barrier on and ex2 emulation off unless the constructor overrides them.
+        self.enable_sequence_barrier = self.sequence_barrier_override
+        self.enable_ex2_emulation = self.ex2_emulation_override
 
     @cute.jit
     def __call__(

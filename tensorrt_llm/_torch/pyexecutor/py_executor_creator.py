@@ -209,6 +209,40 @@ def _check_dense_dwdp_launch(llm_args: TorchLlmArgs, mapping: Mapping) -> None:
         validate_dense_gate(llm_args, mapping)
 
 
+def _mla_chunked_prefill_buffer_batch(value: Optional[str]) -> Optional[int]:
+    """Parse ``TRTLLM_MLA_CHUNKED_PREFILL_BUFFER_BATCH``.
+
+    MLA chunked prefill walks the cached prefix of a context batch in loops of
+    ``max_num_tokens * n`` tokens, so a larger ``n`` means fewer loops per
+    iteration.
+
+    Args:
+        value: The raw environment value, or None when the variable is unset.
+
+    Returns:
+        None when the value is unset or blank, which keeps the default of
+        ``AttentionRuntimeFeatures.chunked_prefill_buffer_batch_size`` (4).
+        Otherwise the integer value; values below 1 become 1, with a warning.
+
+    Raises:
+        ValueError: The value is not a base-10 integer.
+    """
+    if value is None or not value.strip():
+        return None
+    try:
+        buffer_batch = int(value)
+    except ValueError:
+        raise ValueError(
+            "TRTLLM_MLA_CHUNKED_PREFILL_BUFFER_BATCH must be an integer, "
+            f"got {value!r}") from None
+    if buffer_batch < 1:
+        logger.warning(
+            f"TRTLLM_MLA_CHUNKED_PREFILL_BUFFER_BATCH={buffer_batch} is below 1; "
+            "using 1")
+        return 1
+    return buffer_batch
+
+
 def _set_model_engines_cache_reuse(model_engines, cache_reuse: bool):
     for engine in model_engines:
         if engine is None:
@@ -617,6 +651,12 @@ def _create_py_executor_impl(
         has_speculative_draft_tokens=has_draft_model_engine or has_spec_drafter,
         chunk_size=max_num_tokens,
     )
+    # TRTLLM_MLA_CHUNKED_PREFILL_BUFFER_BATCH=<n> (default unset = 4): MLA chunked prefill walks the cached
+    # prefix of the batch in loops of max_num_tokens * n tokens; a larger n means fewer loops per iteration.
+    buffer_batch = _mla_chunked_prefill_buffer_batch(
+        os.environ.get("TRTLLM_MLA_CHUNKED_PREFILL_BUFFER_BATCH"))
+    if buffer_batch is not None:
+        attn_runtime_features.chunked_prefill_buffer_batch_size = buffer_batch
     logger.info("ATTENTION RUNTIME FEATURES: ", attn_runtime_features)
 
     # Initialize DWDP Manager (only for context workers in disaggregated serving)

@@ -732,6 +732,11 @@ class AttentionPolicy:
     def check_peer_compatible(self, peer_ri: RankInfo) -> bool:
         a = self._ri.attention
         b = peer_ri.attention
+        if a.fp4_mla_scale_mode != b.fp4_mla_scale_mode:
+            # FP4 MLA pages store no global scale: the peer would dequantize every block of
+            # ours with another factor.
+            self._mismatch("fp4_mla_scale_mode", a.fp4_mla_scale_mode, b.fp4_mla_scale_mode)
+            return False
 
         return not (
             self._mismatch("is_mla", a.is_mla, b.is_mla)

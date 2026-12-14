@@ -1,5 +1,7 @@
 from typing import Generic, Optional, Type
 
+from tensorrt_llm._utils import get_env_flag
+
 from ..model_config import ModelConfig
 from ..utils import model_extra_attrs
 from .modeling_utils import (DecoderModelForCausalLM, TConfig, TModel,
@@ -24,6 +26,11 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
                 return None
             vision_encoder_cls, _ = vision_encoder_info
             return vision_encoder_cls
+
+        if get_env_flag("TRTLLM_K3_ULL_GEN", False):
+            # Opt-in Kimi K3 Helix16 generation-server target (modeling_v2).
+            from ..modeling_v2.models.kimi_k3_vl.g2608.hooks import model_class
+            return model_class(model_arch)
 
         # Hack to detect eagle3 checkpoints. TODO: should we provide
         # our own checkpoints with the correct arch? It would let us

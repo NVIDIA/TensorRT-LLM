@@ -26,8 +26,14 @@ import torch
 
 from tensorrt_llm.logger import logger
 
+from .. import k3_ctx_host_trim as _host_trim
 from ..mamba.causal_conv1d import causal_conv1d_fn
-from ..mamba.recurrent_state_cache import reset_recurrent_state_rows
+from ..mamba.recurrent_state_cache import (
+    plan_recurrent_state_rows_reset,
+    reset_recurrent_state_rows,
+    reset_recurrent_state_rows_planned,
+)
+from . import _kda_trusted_launch as _trusted_launch
 from ._kda_flashinfer_schedule import FLASHINFER_PREFILL_ENV, flashinfer_prefill_requested
 from ._kda_kernels import get_kda_sm_version, is_kda_optimized_supported
 
@@ -186,6 +192,36 @@ def can_use_indexed_flashinfer_prefill(
     return True
 
 
+_DIRECT_IMPLS: dict = {}
+
+
+def _kda_op(name: str):
+    """``torch.ops.trtllm.<name>``, or with ``KDA_DIRECT`` its registered CUDA implementation.
+
+    ``torch.library.custom_op`` registers its Python function as the CUDA kernel of the op and the
+    dispatcher's CUDA entry (``backend_impl``) calls exactly ``op._backend_fns["cuda"]``, so calling
+    that directly runs the same code on the same arguments. What the dispatcher adds around it is the
+    autograd / ADInplaceOrView bookkeeping (a version bump of the mutated pool and convolution
+    state, which nothing in the serving path reads) and the output aliasing check. Under
+    ``torch.compile`` the op must stay a graph node, so it is never bypassed there.
+    """
+    if _host_trim.KDA_DIRECT and not torch.compiler.is_compiling():
+        impl = _DIRECT_IMPLS.get(name)
+        if impl is None:
+            impl = False
+            try:
+                op = getattr(load_flashinfer_prefill_ops(), name)
+                fn = op._backend_fns.get("cuda")
+                if callable(fn):
+                    impl = fn
+            except (ImportError, AttributeError, TypeError):
+                impl = False
+            _DIRECT_IMPLS[name] = impl
+        if impl:
+            return impl
+    return getattr(torch.ops.trtllm, name)
+
+
 def _project_conv_input(
     mixer: KimiKDALinearAttention, x: torch.Tensor, x2d: torch.Tensor
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -216,7 +252,7 @@ def _convolve(
     assert mixer._packed_conv_weight is not None
     query_start_loc = mamba_metadata.query_start_loc[: num_prefills + 1]
     if mixer._kda_fi_fuse_conv:
-        return torch.ops.trtllm.kda_prefill_conv(
+        return _kda_op("kda_prefill_conv")(
             conv_input,
             mixer._packed_conv_weight,
             conv_pool,
@@ -258,6 +294,201 @@ def project_gate_beta(
     return g, beta
 
 
+class _PrefillPlan:
+    """Batch-metadata views and validation verdict shared by every KDA layer of one batch.
+
+    Built once per (metadata buffers, request count) by ``get_prefill_plan``. The slices are
+    views of the metadata's persistent buffers, so they follow the buffers' in-place updates;
+    ``ok`` only depends on the dtype, shape, contiguity and device of those views.
+    """
+
+    __slots__ = (
+        "state_indices",
+        "has_init",
+        "query_start_loc",
+        "query_start_loc_long",
+        "num_prefills",
+        "slot_indices",
+        "has_init_rows",
+        "cu_seqlens",
+        "cu_seqlens_conv",
+        "device",
+        "ok",
+        "seq_order",
+        "cu_chunks",
+        "conv_ok",
+        "conv_ptrs",
+        "fi_ok",
+        "fi_ptrs",
+    )
+
+
+def get_prefill_plan(mamba_metadata, num_prefills: int) -> Optional[_PrefillPlan]:
+    """The ``_PrefillPlan`` of this batch's metadata, or ``None`` when the base path must run.
+
+    The cache lives on ``mamba_metadata``. Its key holds strong references to the four metadata
+    buffers and the request count, compared by identity: the metadata creates new
+    ``query_start_loc`` views on every ``prepare``, so the plan is rebuilt once per batch and
+    shared by every layer of that batch, and a reallocated buffer can never match a stale plan.
+    """
+    if num_prefills <= 0:
+        return None
+    state_indices = mamba_metadata.state_indices
+    has_init = mamba_metadata.has_initial_states
+    qsl = mamba_metadata.query_start_loc
+    qsl_long = mamba_metadata.query_start_loc_long
+    seq_order = getattr(mamba_metadata, "kda_seq_order", None)
+    cu_chunks = getattr(mamba_metadata, "kda_cu_chunks", None)
+    plan = getattr(mamba_metadata, "_k3_ctx_trim_plan", None)
+    if (
+        plan is not None
+        and plan.state_indices is state_indices
+        and plan.has_init is has_init
+        and plan.query_start_loc is qsl
+        and plan.query_start_loc_long is qsl_long
+        and plan.seq_order is seq_order
+        and plan.cu_chunks is cu_chunks
+        and plan.num_prefills == num_prefills
+    ):
+        return plan if plan.ok else None
+    plan = _PrefillPlan()
+    plan.state_indices = state_indices
+    plan.has_init = has_init
+    plan.query_start_loc = qsl
+    plan.query_start_loc_long = qsl_long
+    plan.num_prefills = num_prefills
+    plan.seq_order = seq_order
+    plan.cu_chunks = cu_chunks
+    plan.ok = False
+    plan.conv_ok = False
+    plan.fi_ok = False
+    plan.conv_ptrs = plan.fi_ptrs = frozenset()
+    if qsl is not None and qsl_long is not None:
+        slot_indices = state_indices[:num_prefills]
+        has_init_rows = has_init[:num_prefills]
+        cu_seqlens = qsl_long[: num_prefills + 1]
+        plan.slot_indices = slot_indices
+        plan.has_init_rows = has_init_rows
+        plan.cu_seqlens = cu_seqlens
+        plan.cu_seqlens_conv = qsl[: num_prefills + 1]
+        plan.device = slot_indices.device
+        # The metadata-only checks of can_use_indexed_flashinfer_prefill.
+        plan.ok = (
+            cu_seqlens.dtype == torch.int64
+            and cu_seqlens.shape == (num_prefills + 1,)
+            and cu_seqlens.is_contiguous()
+            and slot_indices.ndim == 1
+            and slot_indices.shape[0] == num_prefills
+            and slot_indices.dtype == torch.int32
+            and slot_indices.is_contiguous()
+            and has_init_rows.ndim == 1
+            and has_init_rows.shape[0] == num_prefills
+            and has_init_rows.dtype == torch.bool
+            and has_init_rows.is_contiguous()
+            and slot_indices.device == has_init_rows.device
+        )
+        if plan.ok:
+            # The extra operand checks of the two ops (see _kda_trusted_launch.py).
+            starts = plan.cu_seqlens_conv
+            device = slot_indices.device
+            plan.conv_ok = (
+                starts.dtype == torch.int32
+                and starts.shape == (num_prefills + 1,)
+                and starts.is_contiguous()
+                and starts.device == device
+                and has_init_rows.device == device
+            )
+            plan.conv_ptrs = frozenset(
+                t.untyped_storage().data_ptr() for t in (starts, slot_indices, has_init_rows)
+            )
+            sched_ok = (seq_order is None) == (cu_chunks is None)
+            fi_ptrs = [slot_indices, cu_seqlens]
+            if seq_order is not None and cu_chunks is not None:
+                sched_ok = (
+                    sched_ok
+                    and seq_order.device == device
+                    and seq_order.dtype == torch.int32
+                    and seq_order.shape == (num_prefills,)
+                    and seq_order.is_contiguous()
+                    and cu_chunks.device == device
+                    and cu_chunks.dtype == torch.int32
+                    and cu_chunks.shape == (num_prefills + 1,)
+                    and cu_chunks.is_contiguous()
+                )
+                fi_ptrs += [seq_order, cu_chunks]
+            plan.fi_ok = sched_ok and cu_seqlens.device == device
+            plan.fi_ptrs = frozenset(t.untyped_storage().data_ptr() for t in fi_ptrs)
+    try:
+        mamba_metadata._k3_ctx_trim_plan = plan
+    except AttributeError:
+        return None
+    return plan if plan.ok else None
+
+
+def _pool_verdict(mixer: KimiKDALinearAttention, state_pool: torch.Tensor, device: torch.device):
+    """Reset plan of this layer's recurrent pool, or ``None`` when the pool cannot take the prefill.
+
+    The pool-only checks of ``can_use_indexed_flashinfer_prefill`` and of
+    ``reset_recurrent_state_rows`` read the dtype, shape, strides, device and the 16-byte
+    alignment of the base pointer, so the verdict is keyed on exactly those.
+    """
+    sig = (
+        state_pool.dtype,
+        state_pool.shape,
+        state_pool.stride(),
+        state_pool.device,
+        state_pool.data_ptr() & 15,
+    )
+    cached = mixer.__dict__.get("_k3_ctx_trim_pool")
+    if cached is None or cached[0] != sig:
+        reset_plan = None
+        if state_pool.dtype in (torch.bfloat16, torch.float32) and state_pool.ndim == 4:
+            _, H, V, K = state_pool.shape
+            if (
+                state_pool.stride()[1:] == (V * K, K, 1)
+                and (V, K) == (128, 128)
+                and state_pool.stride(0) >= H * V * K
+                and state_pool.stride(0) * state_pool.element_size() % 16 == 0
+                and state_pool.data_ptr() % 16 == 0
+            ):
+                try:
+                    reset_plan = plan_recurrent_state_rows_reset(state_pool)
+                except ValueError:
+                    reset_plan = None
+        cached = (sig, reset_plan)
+        mixer.__dict__["_k3_ctx_trim_pool"] = cached
+    if cached[1] is None or state_pool.device != device:
+        return None
+    return cached[1]
+
+
+def _bf16_operand(t: torch.Tensor) -> torch.Tensor:
+    """``t.to(torch.bfloat16)``; for a BF16 tensor that is ``t`` itself, so skip the call."""
+    if _host_trim.KDA_CONST and t.dtype == torch.bfloat16:
+        return t
+    return t.to(torch.bfloat16)
+
+
+def _f32_contiguous_operand(t: torch.Tensor) -> torch.Tensor:
+    """``t.float().contiguous()``; for an FP32 contiguous tensor that is ``t`` itself."""
+    if _host_trim.KDA_CONST and t.dtype == torch.float32 and t.is_contiguous():
+        return t
+    return t.float().contiguous()
+
+
+# Whether this process has logged that the context host trim engaged.
+_HOST_TRIM_LOGGED = False
+
+
+def _log_host_trim_engaged() -> None:
+    """Log once per process that a KDA prefill ran with ``TRTLLM_K3_CTX_HOST_TRIM=1``."""
+    global _HOST_TRIM_LOGGED
+    _HOST_TRIM_LOGGED = True
+    logger.info(
+        "K3 context host trim engaged (TRTLLM_K3_CTX_HOST_TRIM=1): first KDA prefill in this process"
+    )
+
+
 def run_prefill_core(
     mixer: KimiKDALinearAttention,
     conv_input: torch.Tensor,
@@ -270,6 +501,7 @@ def run_prefill_core(
     ssm_pool: torch.Tensor,
     layer_cache=None,
     num_tokens: Optional[int] = None,
+    plan: Optional[_PrefillPlan] = None,
 ) -> torch.Tensor:
     """The batch-dependent part of the FlashInfer prefill: reset, convolution, chunk recurrence.
 
@@ -279,7 +511,27 @@ def run_prefill_core(
     is padding: the unfused ``[3D, T]`` layout is not supported then. Returns the recurrence
     output ``[1, num_tokens, H, D]`` (BF16); the selected rows of the recurrent and convolution
     pools hold each request's state after its last token.
+
+    ``plan`` (``get_prefill_plan`` of ``mamba_metadata``) carries the metadata views and the
+    batch-level validation verdict; without it every call validates.
     """
+    if _host_trim.HOST_TRIM and not _HOST_TRIM_LOGGED:
+        _log_host_trim_engaged()
+    if plan is not None and plan.num_prefills == num_prefills and cu_seqlens is plan.cu_seqlens:
+        planned = _run_prefill_core_planned(
+            mixer,
+            conv_input,
+            g,
+            beta,
+            plan,
+            mamba_metadata,
+            conv_pool,
+            ssm_pool,
+            layer_cache,
+            num_tokens,
+        )
+        if planned is not None:
+            return planned
     # The metadata owns stable int32 slot indices; never convert per layer.
     slot_indices = mamba_metadata.state_indices[:num_prefills]
     has_init = mamba_metadata.has_initial_states[:num_prefills]
@@ -308,17 +560,17 @@ def run_prefill_core(
 
     a_log = mixer._A_log_f32 if mixer._A_log_f32 is not None else mixer.A_log
     dt_bias = mixer._dt_bias_f32 if mixer._dt_bias_f32 is not None else mixer.dt_bias
-    o = torch.ops.trtllm.kda_prefill_flashinfer(
+    o = _kda_op("kda_prefill_flashinfer")(
         q,
         k,
         v,
         g,
-        beta.to(torch.bfloat16),
+        _bf16_operand(beta),
         ssm_pool,
         slot_indices,
         cu_seqlens,
-        a_log.float().contiguous(),
-        dt_bias.float().contiguous(),
+        _f32_contiguous_operand(a_log),
+        _f32_contiguous_operand(dt_bias),
         mixer.head_k_dim**-0.5,
         mixer.gate_lower_bound,
         mixer._kda_fi_mode,
@@ -328,6 +580,108 @@ def run_prefill_core(
     )
     # Fused-verify replay caches: seed the committed conv window so the first verify
     # round convolves the correct history.
+    mixer._sync_kda_replay_conv_window(layer_cache, slot_indices, conv_pool)
+    return o
+
+
+def _run_prefill_core_planned(
+    mixer: KimiKDALinearAttention,
+    conv_input: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    plan: _PrefillPlan,
+    mamba_metadata,
+    conv_pool: torch.Tensor,
+    ssm_pool: torch.Tensor,
+    layer_cache,
+    num_tokens: Optional[int],
+) -> Optional[torch.Tensor]:
+    """``run_prefill_core`` with the batch and pool validation answered by cached verdicts.
+
+    Same state reset, convolution and recurrence launches with the same arguments. Returns
+    ``None`` (before any launch) whenever the base path has to decide: unsupported layout,
+    padded rows on the unfused convolution, or inconsistent row counts, so the base path raises
+    its own errors.
+    """
+    rows = g.shape[1]
+    if num_tokens is not None and num_tokens != rows:
+        if num_tokens > rows or not mixer._kda_fi_fuse_conv:
+            return None
+        rows = num_tokens
+    if rows == 0 or not mixer._kda_fi_fuse_conv:
+        return None
+    reset_plan = _pool_verdict(mixer, ssm_pool, plan.device)
+    if reset_plan is None:
+        return None
+    if rows != g.shape[1]:
+        conv_input = conv_input[:rows]
+        g = g[:, :rows]
+        beta = beta[:, :rows]
+    slot_indices = plan.slot_indices
+    has_init = plan.has_init_rows
+    # Fresh requests start from zero state; the recurrence then updates the rows in place.
+    reset_recurrent_state_rows_planned(ssm_pool, slot_indices, has_init, reset_plan)
+    assert mixer._packed_conv_weight is not None
+    conv_max_seqlen = getattr(mamba_metadata, "kda_max_seqlen", conv_input.shape[0])
+    qkv = (
+        _trusted_launch.convolve(mixer, conv_input, plan, conv_pool, conv_max_seqlen)
+        if _host_trim.KDA_LAUNCH
+        else None
+    )
+    if qkv is None:
+        qkv = _kda_op("kda_prefill_conv")(
+            conv_input,
+            mixer._packed_conv_weight,
+            conv_pool,
+            plan.cu_seqlens_conv,
+            slot_indices,
+            has_init,
+            conv_max_seqlen,
+        )
+    q, k, v = qkv
+    a_log = mixer._A_log_f32 if mixer._A_log_f32 is not None else mixer.A_log
+    dt_bias = mixer._dt_bias_f32 if mixer._dt_bias_f32 is not None else mixer.dt_bias
+    a_log = _f32_contiguous_operand(a_log)
+    dt_bias = _f32_contiguous_operand(dt_bias)
+    fi_max_seqlen = getattr(mamba_metadata, "kda_max_seqlen", 0)
+    beta = _bf16_operand(beta)
+    o = (
+        _trusted_launch.recurrence(
+            mixer,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_pool,
+            plan,
+            a_log,
+            dt_bias,
+            mixer._kda_fi_mode,
+            fi_max_seqlen,
+        )
+        if _host_trim.KDA_LAUNCH
+        else None
+    )
+    if o is None:
+        o = _kda_op("kda_prefill_flashinfer")(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_pool,
+            slot_indices,
+            plan.cu_seqlens,
+            a_log,
+            dt_bias,
+            mixer.head_k_dim**-0.5,
+            mixer.gate_lower_bound,
+            mixer._kda_fi_mode,
+            fi_max_seqlen,
+            getattr(mamba_metadata, "kda_seq_order", None),
+            getattr(mamba_metadata, "kda_cu_chunks", None),
+        )
     mixer._sync_kda_replay_conv_window(layer_cache, slot_indices, conv_pool)
     return o
 
@@ -354,17 +708,19 @@ def forward_prefill_flashinfer(
     x = x2d.unsqueeze(0)  # [1, T, hidden]
     conv_input, onorm_g = _project_conv_input(mixer, x, x2d)
     g, beta = project_gate_beta(mixer, x)
+    plan = get_prefill_plan(mamba_metadata, num_prefills) if _host_trim.KDA_VALIDATE else None
     o = run_prefill_core(
         mixer,
         conv_input,
         g,
         beta,
-        cu_seqlens,
+        cu_seqlens if plan is None else plan.cu_seqlens,
         mamba_metadata,
         num_prefills,
         conv_pool,
         ssm_pool,
         layer_cache,
+        plan=plan,
     )
     return mixer._output_gate_and_proj(x, o, onorm_g)
 

@@ -44,6 +44,12 @@ exclude = [
     "tensorrt_llm/_torch/cute_dsl_kernels/blackwell/kimi_k3_kda/kda_chunked_bt16.py",
     "tensorrt_llm/_torch/cute_dsl_kernels/blackwell/kimi_k3_kda/kda_chunked_bt16_small_bh.py",
     "tensorrt_llm/_torch/cute_dsl_kernels/cutedsl_megamoe/**",
+    # Vendored Kimi K3 Helix16 generation-server target and its kernel helpers, kept as vendored.
+    "tensorrt_llm/_torch/kernels/blackwell/utils.py",
+    "tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/common/**",
+    "tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/**",
+    "tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1/**",
+    "tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/ops/**",
     "triton_kernels/**",
 ]
 

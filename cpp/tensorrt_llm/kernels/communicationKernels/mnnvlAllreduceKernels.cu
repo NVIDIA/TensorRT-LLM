@@ -221,7 +221,8 @@ inline int getAccessGroupSize(ar_fusion::AllReduceFusionPattern pattern)
         return 2;
     }
     if (pattern == ar_fusion::AllReduceFusionPattern::kARRMSNormFP8BlockScale
-        || pattern == ar_fusion::AllReduceFusionPattern::kARRMSNormFP8BlockScaleR128c4)
+        || pattern == ar_fusion::AllReduceFusionPattern::kARRMSNormFP8BlockScaleR128c4
+        || pattern == ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4)
     {
         return 16;
     }
@@ -354,6 +355,9 @@ struct MnnvlAllReduceKernelParams
     // FP8 block-scale quant: uint32 elements per packed-sf_k row (DeepGEMM layout), or the 128-row padded token
     // count of the scale buffer (R128c4 layout).
     int sfLeadingDim = 0;
+    // R128c4 quant only: tokens [0, quantRows) are quantized, the others only get the residual sum. Sizes the quant
+    // outputs and the scale padding; the Lamport buffer sizes stay on numTokens.
+    int quantRows = 0;
     // One-shot only: trigger the dependent launch right after this rank's payload is published instead of after
     // the reduction (TRTLLM_MNNVL_AR_EARLY_TRIGGER). Dependents still wait for this grid's completion.
     bool earlyTrigger = false;
@@ -624,8 +628,8 @@ inline __device__ void quantizeEpilogue(PackedVec<PackedType, T> const& value,
                 *reinterpret_cast<uint32_t*>(sfBytes + r128c4Offset(token))
                     = static_cast<uint32_t>(ue8m0Scale.__x) * 0x01010101u;
             }
-            int const fillWorkers = params.numTokens * kThreadsPerQuantBlock;
-            for (int row = params.numTokens + token * kThreadsPerQuantBlock + laneInBlock; row < params.sfLeadingDim;
+            int const fillWorkers = params.quantRows * kThreadsPerQuantBlock;
+            for (int row = params.quantRows + token * kThreadsPerQuantBlock + laneInBlock; row < params.sfLeadingDim;
                  row += fillWorkers)
             {
                 *reinterpret_cast<uint32_t*>(sfBytes + r128c4Offset(row)) = 0u;
@@ -680,8 +684,13 @@ inline __device__ void writeEpilogueOutput(PackedVec<PackedType, T> const& value
     }
     if constexpr (ar_fusion::GetQuantType<Pattern> != ar_fusion::QuantType::kNone)
     {
-        quantizeEpilogue<Pattern, T, PackedType, kELTS_PER_THREAD>(
-            value, params, packedAccessIdx, accessIdInToken, token);
+        // Only the first quantRows tokens are quantized (R128c4 patterns). The token is uniform over the CTA/cluster,
+        // so the full-mask shuffles of the quant epilogue stay convergent.
+        if (token < params.quantRows)
+        {
+            quantizeEpilogue<Pattern, T, PackedType, kELTS_PER_THREAD>(
+                value, params, packedAccessIdx, accessIdInToken, token);
+        }
     }
 }
 
@@ -881,7 +890,8 @@ namespace
 bool isFp8BlockScalePattern(ar_fusion::AllReduceFusionPattern pattern)
 {
     return pattern == ar_fusion::AllReduceFusionPattern::kARRMSNormFP8BlockScale
-        || pattern == ar_fusion::AllReduceFusionPattern::kARRMSNormFP8BlockScaleR128c4;
+        || pattern == ar_fusion::AllReduceFusionPattern::kARRMSNormFP8BlockScaleR128c4
+        || pattern == ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4;
 }
 
 //! TRTLLM_MNNVL_AR_NORM_MAX_CLUSTER (read once): largest thread-block cluster for the RMSNorm-fused kernels. Their
@@ -965,6 +975,11 @@ void oneshotAllreduceFusionOp(AllReduceFusionParams const& params)
         TLLM_CHECK_WITH_INFO(params.tokenDim % 128 == 0 && params.sfLeadingDim > 0,
             "[MNNVL] FP8 block-scale quant needs tokenDim %% 128 == 0 and a scale leading dim");
     }
+    int const quantRows = params.quantRows > 0 ? params.quantRows : params.numTokens;
+    TLLM_CHECK_WITH_INFO(quantRows <= params.numTokens, "[MNNVL] quantRows must not exceed numTokens");
+    TLLM_CHECK_WITH_INFO(quantRows == params.numTokens
+            || params.pattern == ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4,
+        "[MNNVL] quantRows < numTokens is only supported by the residual R128c4 pattern");
 
     static int const kSMVersion = tensorrt_llm::common::getSMVersion();
     TLLM_CHECK_WITH_INFO(kSMVersion >= 90, "[MNNVL AllReduceOneShot] requires SM 90 or newer.");
@@ -1078,6 +1093,18 @@ void oneshotAllreduceFusionOp(AllReduceFusionParams const& params)
             TLLM_CHECK_WITH_INFO(false, "[MNNVL AllReduceOneShot] FP8 block-scale R128c4 quant needs BF16 input.");    \
         }                                                                                                              \
     }                                                                                                                  \
+    else if (params.pattern == ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4)               \
+    {                                                                                                                  \
+        if constexpr (std::is_same_v<T, __nv_bfloat16>)                                                                \
+        {                                                                                                              \
+            LAUNCH_ALLREDUCE_KERNEL(                                                                                   \
+                WORLD_SIZE, T, ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4);              \
+        }                                                                                                              \
+        else                                                                                                           \
+        {                                                                                                              \
+            TLLM_CHECK_WITH_INFO(false, "[MNNVL AllReduceOneShot] FP8 block-scale R128c4 quant needs BF16 input.");    \
+        }                                                                                                              \
+    }                                                                                                                  \
     else                                                                                                               \
     {                                                                                                                  \
         TLLM_CHECK_WITH_INFO(false, "[MNNVL AllReduceOneShot] Unsupported fusion pattern.");                           \
@@ -1096,7 +1123,7 @@ void oneshotAllreduceFusionOp(AllReduceFusionParams const& params)
         MnnvlAllReduceKernelParams<T> kernelParams{output, residualOut, input, residualIn, gamma, ucPtrs,
             reinterpret_cast<T*>(params.bufferPtrLocal), mcPtr, params.quantOut, params.scaleOut, params.scaleFactor,
             numTokens, tokenDim, params.nRanks, params.rank, static_cast<float>(params.epsilon), params.bufferFlags,
-            false, params.layout, params.sfLeadingDim};
+            false, params.layout, params.sfLeadingDim, quantRows};
         kernelParams.earlyTrigger = getEarlyTrigger();
 
         switch (params.nRanks)
@@ -1454,6 +1481,11 @@ void twoshotAllreduceFusionOp(AllReduceFusionParams const& params)
         TLLM_CHECK_WITH_INFO(params.tokenDim % 128 == 0 && params.sfLeadingDim > 0,
             "[MNNVL] FP8 block-scale quant needs tokenDim %% 128 == 0 and a scale leading dim");
     }
+    int const quantRows = params.quantRows > 0 ? params.quantRows : params.numTokens;
+    TLLM_CHECK_WITH_INFO(quantRows <= params.numTokens, "[MNNVL] quantRows must not exceed numTokens");
+    TLLM_CHECK_WITH_INFO(quantRows == params.numTokens
+            || params.pattern == ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4,
+        "[MNNVL] quantRows < numTokens is only supported by the residual R128c4 pattern");
     static int const kSMVersion = tensorrt_llm::common::getSMVersion();
     TLLM_CHECK_WITH_INFO(kSMVersion >= 90, "[MNNVL AllReduceTwoShot] requires SM 90 or newer.");
     int const numTokens = params.numTokens;
@@ -1496,7 +1528,7 @@ void twoshotAllreduceFusionOp(AllReduceFusionParams const& params)
             reinterpret_cast<T const*>(params.residualIn), reinterpret_cast<T const*>(params.gamma), ucPtrs,
             reinterpret_cast<T*>(params.bufferPtrLocal), mcastPtr, params.quantOut, params.scaleOut, params.scaleFactor,
             numTokens, tokenDim, params.nRanks, params.rank, static_cast<float>(params.epsilon), params.bufferFlags,
-            !params.rmsNormFusion, params.layout, params.sfLeadingDim};
+            !params.rmsNormFusion, params.layout, params.sfLeadingDim, quantRows};
         switch (params.nRanks)
         {
         case 2: LAUNCH_ALLREDUCE_KERNEL(2, T); return true;
@@ -1645,6 +1677,18 @@ void twoshotAllreduceFusionOp(AllReduceFusionParams const& params)
             TLLM_CHECK_WITH_INFO(false, "[MNNVL AllReduceTwoShot] FP8 block-scale R128c4 quant needs BF16 input.");    \
         }                                                                                                              \
     }                                                                                                                  \
+    else if (params.pattern == ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4)               \
+    {                                                                                                                  \
+        if constexpr (std::is_same_v<T, __nv_bfloat16>)                                                                \
+        {                                                                                                              \
+            RUN_RMSNORM_KERNEL(T, ar_fusion::AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4, USE_CGA,   \
+                LOADS_PER_THREAD);                                                                                     \
+        }                                                                                                              \
+        else                                                                                                           \
+        {                                                                                                              \
+            TLLM_CHECK_WITH_INFO(false, "[MNNVL AllReduceTwoShot] FP8 block-scale R128c4 quant needs BF16 input.");    \
+        }                                                                                                              \
+    }                                                                                                                  \
     else                                                                                                               \
     {                                                                                                                  \
         TLLM_CHECK_WITH_INFO(false, "[MNNVL AllReduceTwoShot] Unsupported RMSNorm fusion pattern.");                   \
@@ -1660,7 +1704,7 @@ void twoshotAllreduceFusionOp(AllReduceFusionParams const& params)
                 reinterpret_cast<T**>(params.bufferPtrsDev), reinterpret_cast<T*>(params.bufferPtrLocal),
                 reinterpret_cast<T*>(params.multicastPtr), params.quantOut, params.scaleOut, params.scaleFactor,
                 numTokens, tokenDim, params.nRanks, params.rank, static_cast<float>(params.epsilon), params.bufferFlags,
-                false, params.layout, params.sfLeadingDim};
+                false, params.layout, params.sfLeadingDim, quantRows};
             if (rnUseCGA)
             {
                 DISPATCH_RMSNORM_PATTERN(T, true, 1);

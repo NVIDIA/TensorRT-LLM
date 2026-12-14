@@ -21,8 +21,8 @@ import torch
 
 import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
-from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, prefer_pinned,
+from tensorrt_llm._utils import (confidential_compute_enabled, get_env_flag,
+                                 get_sm_version, is_sm_100f, prefer_pinned,
                                  str_dtype_to_binding, torch_dtype_to_binding,
                                  torch_dtype_to_str)
 from tensorrt_llm.bindings import DataType
@@ -35,7 +35,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheCompressionConfig, KvCacheConfig, MTPDecodingConfig,
     MultimodalEncoderSchedulingPolicy, PeftCacheConfig, SamplerType,
     SchedulerConfig, SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs,
-    WaitingQueuePolicy)
+    WaitingQueuePolicy, dspark_native_block_enabled)
 # isort: on
 from tensorrt_llm._torch.peft.lora.config import (
     LoraConfig, get_default_trtllm_modules_to_hf_modules)
@@ -179,6 +179,11 @@ def get_kv_cache_manager_cls(
             # Preserve KDA replay caches for fused verification. The KDA
             # subclass inherits the hybrid manager's FP4 MLA layout.
             if is_kimi_linear(config):
+                if get_env_flag("TRTLLM_K3_ULL_GEN", False):
+                    # Opt-in Kimi K3 Helix16 generation-server target.
+                    from ..modeling_v2.models.kimi_k3_vl.g2608.hooks import \
+                        kv_cache_manager_class
+                    return kv_cache_manager_class()
                 return KDAHybridCacheManagerV2
             return MambaHybridCacheManagerV2
 
@@ -1819,8 +1824,14 @@ class KvCacheCreator:
                 if self._mapping.has_cp_helix() else self._mapping)
 
     def _get_draft_scratch_tokens(self) -> int:
-        return 0 if self._is_embedded_dspark(
-        ) else self._speculative_config.max_draft_len + 1
+        if self._is_embedded_dspark():
+            return 0
+        scratch = self._speculative_config.max_draft_len + 1
+        if dspark_native_block_enabled():
+            # The native block writes block_size latents past the advanced
+            # context, so the reserve must cover it (TLLM_DSPARK_NATIVE_BLOCK).
+            scratch = max(scratch, int(self._speculative_config.block_size or 0))
+        return scratch
 
     def _get_unified_draft_cache_kwargs(self) -> dict:
         """Pass draft storage properties separately from its history requirements."""

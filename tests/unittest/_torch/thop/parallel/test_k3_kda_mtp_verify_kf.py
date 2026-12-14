@@ -538,6 +538,75 @@ def test_deterministic_graph_replay_and_pdl():
             assert torch.equal(graphed[name], eager[name]), name
 
 
+K5_PIPE_ENV = "TRTLLM_K3_KDA_VERIFY_K5_PIPE"
+K3_PIPE_ENV = "TRTLLM_K3_KDA_VERIFY_K3_PIPE"
+PIPE_GATES = {"k5": (K5_PIPE_ENV,), "k3": (K3_PIPE_ENV,), "both": (K5_PIPE_ENV, K3_PIPE_ENV)}
+K5_PIPE_BATCHES = [1, 2, 6, 12, 16, 20, 28, 33, 45, 64]
+
+
+def _assert_bitwise_equal(a_out, b_out, a_case, b_case, what, real=None):
+    """Outputs and every byte of every in-place buffer (padding and guards included) are identical. With `real` (the
+    first requests of a batch whose trailing requests share a slot, which race with each other) only those requests'
+    output rows and slots are compared."""
+    num_spec = a_case["num_spec"]
+    batch = a_case["ssm_state_indices"].shape[0]
+    real = batch if real is None else real
+    rows = real * (num_spec + 1)
+    heads = a_case["A_log"].shape[0]
+    offsets = _scale_offsets(batch * (num_spec + 1), heads)[:rows].flatten()
+    assert torch.equal(a_out[0].view(torch.uint8)[:rows], b_out[0].view(torch.uint8)[:rows]), (
+        f"{what}: out"
+    )
+    assert torch.equal(a_out[1][offsets], b_out[1][offsets]), f"{what}: out_scale"
+    slots = a_case["ssm_state_indices"][:real].long()
+    for name in MUTATED:
+        if real == batch:
+            same = torch.equal(_storage_bytes(a_case[name]), _storage_bytes(b_case[name]))
+        else:
+            same = torch.equal(a_case[name][slots], b_case[name][slots])
+        assert same, f"{what}: {name}"
+
+
+@pytest.mark.parametrize("batch", K5_PIPE_BATCHES)
+@pytest.mark.parametrize("gate", sorted(PIPE_GATES))
+@pytest.mark.parametrize(
+    "heads,num_spec,kvcm_v2,padded",
+    [
+        (96, 5, True, False),
+        (96, 5, True, True),
+        (96, 5, False, False),
+        (12, 5, True, False),
+        (96, 3, True, False),
+    ],
+)
+def test_pipe_gates_are_bitwise_neutral(batch, gate, heads, num_spec, kvcm_v2, padded, monkeypatch):
+    """TRTLLM_K3_KDA_VERIFY_K5_PIPE=1 (NS = 5 only) and TRTLLM_K3_KDA_VERIFY_K3_PIPE=1 (NS = 3 only) restructure the
+    kernel without changing any arithmetic: out, out_scale, state, k / v / g / beta caches and conv windows are
+    bit-identical to the default kernel over chained rounds; with CUDA-graph padding (trailing requests sharing one
+    slot) the real requests are compared; each gate ignores the other NS (the gate parameter covers K5, K3 and both)."""
+    base = _case(
+        heads, num_spec, batch, seed=7000 + heads + 100 * num_spec + batch, kvcm_v2=kvcm_v2
+    )
+    real = None
+    if padded and batch >= 8:
+        slots = base["ssm_state_indices"].clone()
+        slots[batch // 2 :] = slots[batch // 2 - 1]
+        base["ssm_state_indices"] = slots
+        real = batch // 2 - 1  # request batch // 2 - 1 shares its slot with the padding requests
+    off, on = _clone(base), _clone(base)
+    for rnd in range(3):
+        if rnd:
+            _next_round([off, on], seed=5000 * heads + 10 * batch + rnd)
+        for env in (K5_PIPE_ENV, K3_PIPE_ENV):
+            monkeypatch.delenv(env, raising=False)
+        off_out = _kf(off)
+        for env in PIPE_GATES[gate]:
+            monkeypatch.setenv(env, "1")
+        on_out = _kf(on)
+        torch.cuda.synchronize()
+        _assert_bitwise_equal(off_out, on_out, off, on, f"round {rnd}", real)
+
+
 def test_rejects_unsupported_inputs():
     base = _case(96, 3, 8, seed=17)
     with pytest.raises(RuntimeError):

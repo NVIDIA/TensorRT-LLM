@@ -3417,6 +3417,9 @@ class TransferWorker:
             config.device_id,
             self._aux_buffer.meta if self._aux_buffer is not None else None,
         )
+        if getattr(kvm, "fp4_mla_scale_mode", None) is not None:
+            # A non-default FP4 MLA global-scale mode; the peers check that theirs matches.
+            self._rank_info.attention.fp4_mla_scale_mode = kvm.fp4_mla_scale_mode
         self._setup_peer_infrastructure(kvm)
         self._setup_transfer_engine()
 

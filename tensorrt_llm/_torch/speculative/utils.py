@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
+from tensorrt_llm._utils import get_env_flag
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -450,6 +451,27 @@ def get_spec_metadata(spec_config,
             spec_config.spec_dec_mode.is_dspark()
             and not spec_config.draft_is_embedded_in_target):
         target_layer_ids = getattr(spec_config, 'target_layer_ids', None)
+        if (spec_config.spec_dec_mode.is_dspark()
+                and get_env_flag("TRTLLM_K3_ULL_GEN", False)):
+            # Opt-in Kimi K3 Helix16 generation-server target: its metadata
+            # class, with the arguments of the DFlash metadata below.
+            from ..modeling_v2.models.kimi_k3_vl.g2608.hooks import \
+                spec_metadata_class
+            return spec_metadata_class()(
+                max_draft_len=spec_config.max_draft_len,
+                max_total_draft_tokens=spec_config.tokens_per_gen_step - 1,
+                spec_dec_mode=spec_config.spec_dec_mode,
+                max_num_requests=max_num_requests,
+                layers_to_capture=target_layer_ids,
+                hidden_size=model_config.hidden_size,
+                max_num_tokens=max_num_tokens,
+                dtype=model_config.torch_dtype,
+                use_rejection_sampling=use_rejection_sampling,
+                advanced_sampling_mode=spec_config.advanced_sampling_mode,
+                vocab_size=vocab_size,
+                draft_vocab_size=draft_vocab_size,
+                num_seq_slots=num_seq_slots,
+            )
         return DFlashSpecMetadata(
             max_draft_len=spec_config.max_draft_len,
             max_total_draft_tokens=spec_config.tokens_per_gen_step - 1,

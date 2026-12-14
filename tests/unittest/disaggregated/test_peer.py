@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import asdict
+
 import numpy as np
 import pytest
 
@@ -1479,3 +1481,48 @@ def test_indexed_head_mismatch_inconsistent_slot_geometry_raises():
             self_buffers_per_layer=2,
             peer_buffers_per_layer=2,
         )
+
+
+def test_fp4_mla_scale_mode_is_not_exchanged_when_unset():
+    """With the default static FP4 MLA scales the peers exchange exactly the record they did."""
+    rank_info = make_rankinfo(is_mla=True, kv_heads_per_rank=1)
+    assert rank_info.attention.fp4_mla_scale_mode is None
+    assert rank_info.attention.to_dict() == asdict(rank_info.attention)
+    received = RankInfo.from_bytes(rank_info.to_bytes())
+    assert received.attention.fp4_mla_scale_mode is None
+    assert received == rank_info
+
+
+def test_fp4_mla_scale_mode_round_trips_through_the_rank_info_record():
+    rank_info = make_rankinfo(is_mla=True, kv_heads_per_rank=1)
+    rank_info.attention.fp4_mla_scale_mode = "data_free"
+    record = rank_info.attention.to_dict()
+    assert record == {**asdict(rank_info.attention), "fp4_mla_scale_mode": "data_free"}
+    received = RankInfo.from_bytes(rank_info.to_bytes())
+    assert received.attention.fp4_mla_scale_mode == "data_free"
+    assert received.attention == rank_info.attention
+
+
+@pytest.mark.parametrize(
+    "local_mode, peer_mode",
+    [(None, None), ("data_free", "data_free"), ("data_free", None), (None, "data_free")],
+)
+def test_peers_must_use_the_same_fp4_mla_scale_mode(local_mode, peer_mode):
+    """FP4 MLA pages store no global scale, so a peer with another scale mode is rejected."""
+    self_rankinfo = make_rankinfo(instance_name="local")
+    peer_ri = make_rankinfo(
+        instance_name="peer", instance_rank=1, layer_num_per_pp=[2], page_table=make_page_table()
+    )
+    if local_mode is not None:
+        self_rankinfo.attention.fp4_mla_scale_mode = local_mode
+    if peer_mode is not None:
+        peer_ri.attention.fp4_mla_scale_mode = peer_mode
+    peer_ri = RankInfo.from_bytes(peer_ri.to_bytes())  # as received
+    reg = _make_peer_registrar(self_rankinfo)
+    if local_mode == peer_mode:
+        assert AttentionPolicy(self_rankinfo).check_peer_compatible(peer_ri)
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    else:
+        assert not AttentionPolicy(self_rankinfo).check_peer_compatible(peer_ri)
+        with pytest.raises(ValueError, match="incompatible"):
+            reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)

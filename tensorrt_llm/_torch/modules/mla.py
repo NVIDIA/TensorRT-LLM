@@ -57,6 +57,7 @@ from ..utils import (
     compute_swizzled_sf_shape,
     maybe_compiled_copy_,
 )
+from . import k3_ctx_host_trim as _host_trim
 from . import mla_ctx_absorb
 from .attention import (
     _helix_cp_allgather_input,
@@ -1468,26 +1469,13 @@ class MLA(nn.Module):
             self._fp8_kv_split_k_capable = capable
         return capable
 
-    def forward_context_with_chunked_prefill_fp4(
+    def _compute_k3_ctx_fp4_flags(
         self,
+        trtllm_attention: TrtllmAttention,
         q: torch.Tensor,
-        compressed_kv: torch.Tensor,
-        latent_cache: torch.Tensor,
-        attn_metadata: TrtllmAttentionMetadata,
         output: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run FP4 or FP8 MLA chunked prefill through FP8 context partitions.
-
-        NVFP4 latent caches always come here. FP8 latent caches come here when the
-        Rubin K3 split-K context FMHA can serve the layer and the batch attends enough
-        KV tokens (see ``_fp8_kv_split_k_context_capable`` and
-        ``_k3_split_k_context_worthwhile``); this avoids materializing per-head K and
-        a BF16-to-FP8 copy of the expanded prefix.
-        """
-        trtllm_attention = cast(TrtllmAttention, self.mha)
-        if latent_cache is None:
-            raise RuntimeError("FP4 MLA chunked prefill requires latent_cache.")
-        fp4_kv_cache = trtllm_attention.uses_fp4_mla_attention
+    ) -> tuple[bool, bool]:
+        """``(use_fused_split_k_merge, use_fp8_kv_b)`` of the FP8 / FP4 latent-KV chunked prefill."""
         use_fused_split_k_merge = (
             q.dtype == torch.bfloat16
             and output.dtype == torch.bfloat16
@@ -1518,6 +1506,67 @@ class MLA(nn.Module):
             and getattr(self.kv_b_proj, "weight_scale", None) is not None
             and self.kv_b_proj.weight_scale.dtype == torch.uint8
         )
+        return use_fused_split_k_merge, use_fp8_kv_b
+
+    def _k3_ctx_fp4_flags(
+        self,
+        trtllm_attention: TrtllmAttention,
+        q: torch.Tensor,
+        output: torch.Tensor,
+    ) -> tuple[bool, bool]:
+        """``_compute_k3_ctx_fp4_flags``, evaluated once per layer when the host trim is on.
+
+        The flags read the Q / output dtypes, ``out_scale``, the kernel and device capability
+        (fixed after construction) and the ``kv_b_proj`` weight, its scale and their dtypes. The
+        memo is keyed on all of those, the module and weight objects by identity (the memo keeps
+        them alive), so any change recomputes.
+        """
+        if not _host_trim.MLA_STATIC:
+            return self._compute_k3_ctx_fp4_flags(trtllm_attention, q, output)
+        proj = self.kv_b_proj
+        weight = getattr(proj, "weight", None)
+        scale = getattr(proj, "weight_scale", None)
+        dtypes = (
+            q.dtype,
+            output.dtype,
+            None if weight is None else weight.dtype,
+            None if scale is None else scale.dtype,
+            self.out_scale is None,
+        )
+        memo = self.__dict__.get("_k3_ctx_fp4_memo")
+        if (
+            memo is not None
+            and memo[0] is proj
+            and memo[1] is weight
+            and memo[2] is scale
+            and memo[3] == dtypes
+        ):
+            return memo[4]
+        flags = self._compute_k3_ctx_fp4_flags(trtllm_attention, q, output)
+        self._k3_ctx_fp4_memo = (proj, weight, scale, dtypes, flags)
+        return flags
+
+    def forward_context_with_chunked_prefill_fp4(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        latent_cache: torch.Tensor,
+        attn_metadata: TrtllmAttentionMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run FP4 or FP8 MLA chunked prefill through FP8 context partitions.
+
+        NVFP4 latent caches always come here. FP8 latent caches come here when the
+        Rubin K3 split-K context FMHA can serve the layer and the batch attends enough
+        KV tokens (see ``_fp8_kv_split_k_context_capable`` and
+        ``_k3_split_k_context_worthwhile``); this avoids materializing per-head K and
+        a BF16-to-FP8 copy of the expanded prefix.
+        """
+        trtllm_attention = cast(TrtllmAttention, self.mha)
+        if latent_cache is None:
+            raise RuntimeError("FP4 MLA chunked prefill requires latent_cache.")
+        fp4_kv_cache = trtllm_attention.uses_fp4_mla_attention
+        use_fused_split_k_merge, use_fp8_kv_b = self._k3_ctx_fp4_flags(trtllm_attention, q, output)
 
         if not fp4_kv_cache and not use_fused_split_k_merge:
             raise RuntimeError("FP8-KV chunked prefill here requires the K3 split-K context FMHA.")
@@ -2112,7 +2161,12 @@ class MLA(nn.Module):
             # Compile the context-K kernel used by the chunked-prefill and
             # cached-kv paths before the first prefill that reuses cached KV,
             # so that prefill does not stall on the compile.
-            if trtllm_attention.has_cached_kv_for_mla_context_warmup(attn_metadata):
+            # The warm-ups below are idempotent per (layer, dtype, device): once one has run, the
+            # base path only re-evaluates its (memoized) conditions and calls a no-op.
+            warm_key = (q.dtype, q.device) if _host_trim.MLA_STATIC else None
+            if (
+                warm_key is None or self.__dict__.get("_k3_ctx_warm_cached_kv") != warm_key
+            ) and trtllm_attention.has_cached_kv_for_mla_context_warmup(attn_metadata):
                 self.cached_warmup_forward_context_with_cached_kv(
                     self.num_heads_tp,
                     self.qk_nope_head_dim,
@@ -2122,17 +2176,22 @@ class MLA(nn.Module):
                     q.dtype,
                     q.device,
                 )
+                if warm_key is not None:
+                    self._k3_ctx_warm_cached_kv = warm_key
             fp8_kv_split_k_capable = self._fp8_kv_split_k_context_capable(
                 trtllm_attention, q, output
             )
-            if fp8_kv_split_k_capable:
-                _warmup_k3_split_k_context_fmha(self.num_heads_tp, q.device.index)
-            elif self._fp8_kv_split_k_context_sm100_capable(trtllm_attention, q, output):
-                # JIT-compile both kernel variants at the first context forward (the engine warmup batch), so no
-                # real request pays the compile.
-                from ..attention_backend.fmha import mla_context_splitk as splitk
+            if warm_key is None or self.__dict__.get("_k3_ctx_warm_split_k") != warm_key:
+                if fp8_kv_split_k_capable:
+                    _warmup_k3_split_k_context_fmha(self.num_heads_tp, q.device.index)
+                elif self._fp8_kv_split_k_context_sm100_capable(trtllm_attention, q, output):
+                    # JIT-compile both kernel variants at the first context forward (the engine warmup batch), so no
+                    # real request pays the compile.
+                    from ..attention_backend.fmha import mla_context_splitk as splitk
 
-                splitk.warmup_once(q.device, self.num_heads_tp)
+                    splitk.warmup_once(q.device, self.num_heads_tp)
+                if warm_key is not None:
+                    self._k3_ctx_warm_split_k = warm_key
             if (
                 trtllm_attention.is_chunked_prefill_for_mla_context(attn_metadata)
                 and get_sm_version() >= 100

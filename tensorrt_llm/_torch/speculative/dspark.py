@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, List, Optional
 import torch
 
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.llmapi.llm_args import DSPARK_NATIVE_BLOCK_ENV, dspark_native_block_enabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -332,7 +333,8 @@ class DSv4DSparkWorker(SpecWorkerBase):
         if block_size != self.max_draft_len:
             raise ValueError(
                 "DSpark draft model block_size must equal worker max_draft_len; "
-                f"got block_size={block_size} and max_draft_len={self.max_draft_len}"
+                f"got block_size={block_size} and max_draft_len={self.max_draft_len} "
+                "(TLLM_DSPARK_NATIVE_BLOCK=1 is for the standalone drafter only)."
             )
 
         self._publish_position_ceiling(draft_model, attn_metadata, block_size)
@@ -932,6 +934,72 @@ class DSparkWorker(DFlashWorker):
                 "(d2t vocab mapping is not supported); drafter "
                 f"{type(draft_model).__name__} declares one."
             )
+
+    def _resolve_block_size(self, draft_model) -> int:
+        """Drafter block width (logged once per worker, in both modes).
+
+        Default: the base resolution (checkpoint ``block_size``, else K + 1).
+        With ``TLLM_DSPARK_NATIVE_BLOCK=1`` the block is
+        ``speculative_config.block_size`` (the drafter's trained width, e.g. 7)
+        and only the first ``max_draft_len`` slots are gathered, sampled and
+        verified (``_draft_slot_ids`` already picks K slots of a wider block; the
+        Markov chain, stored proposal rows and verifier all run over K).
+
+        Scope: the standalone drafter served by this worker. The helix16
+        ``K3DSparkWorker`` ignores the gate (it already runs K = 7). In
+        disaggregated serving the env is needed on every server whose
+        speculative_config has ``block_size != max_draft_len`` (the published
+        CTX server has none, so GEN only).
+        """
+        k = int(self.max_draft_len)
+        env = DSPARK_NATIVE_BLOCK_ENV
+        if not dspark_native_block_enabled():
+            # The gate is read in the API process (llm_args) and again on every rank: a rank
+            # without the env would silently draft at K+1 while validation accepted a wider
+            # block. Fail instead.
+            spec_block = getattr(self.spec_config, "block_size", None)
+            if spec_block is not None and int(spec_block) != k:
+                raise ValueError(
+                    f"speculative_config.block_size={spec_block} != max_draft_len={k} but {env} "
+                    f"is not set on this rank; the env must be set on every GEN rank."
+                )
+            block = super()._resolve_block_size(draft_model)
+            self._native_block_active = False
+            if not getattr(self, "_block_width_reported", False):
+                self._block_width_reported = True
+                src = (
+                    "checkpoint block_size"
+                    if getattr(draft_model, "block_size", None)
+                    else "max_draft_len+1"
+                )
+                logger.info(f"DSpark drafter block width {block} ({src}; {env} off)")
+            return block
+        block = int(self.spec_config.block_size)
+        if getattr(draft_model, "_kv_factor", 2) != 1:
+            raise NotImplementedError(
+                f"{env}=1 is implemented for the standalone MLA DSpark drafter only; the GQA "
+                "block decode paths are not validated for block_size > K."
+            )
+        ckpt = getattr(draft_model, "block_size", None)
+        if ckpt is not None and int(ckpt) != block:
+            raise ValueError(
+                f"{env}=1: speculative_config.block_size={block} differs from the drafter "
+                f"checkpoint's block_size={ckpt}; the block width must be the trained width."
+            )
+        shift_label = getattr(draft_model, "_dspark_shift_label", False)
+        if block < k + (0 if shift_label else 1):
+            raise ValueError(
+                f"{env}=1: block_size={block} cannot hold max_draft_len={k} draft slots "
+                f"(shift_label={shift_label})."
+            )
+        self._native_block_active = True
+        if not getattr(self, "_block_width_reported", False):
+            self._block_width_reported = True
+            logger.info(
+                f"{env}=1: DSpark drafter block width {block} (speculative_config.block_size), "
+                f"drafting K={k} (slots 0..{k - 1})"
+            )
+        return block
 
     def _draft_slot_ids(
         self, draft_model, num_gens: int, block_size: int, num_draft_tokens: int

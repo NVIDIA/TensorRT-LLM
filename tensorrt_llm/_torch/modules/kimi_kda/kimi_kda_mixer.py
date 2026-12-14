@@ -37,6 +37,7 @@ from ...model_config import ModelConfig
 from ...modules.multi_stream_utils import maybe_execute_in_parallel
 from ...pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 from ...utils import get_model_extra_attrs
+from .. import k3_ctx_host_trim as _host_trim
 from ..kimi_k3_oproj_lamport import K3LamportDelta
 from ..linear import Linear
 from ..mamba.causal_conv1d import causal_conv1d_fn
@@ -46,6 +47,7 @@ from ..mamba.recurrent_state_cache import reset_recurrent_state_rows
 from ._kda_flashinfer_prefill import (
     forward_prefill_flashinfer,
     forward_prefill_flashinfer_breakable,
+    get_prefill_plan,
     run_prefill_core,
     select_flashinfer_prefill,
 )
@@ -604,18 +606,24 @@ class KimiKDALinearAttention(nn.Module):
         mamba_metadata = attn_metadata.mamba_metadata
         layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
         num_tokens = attn_metadata.num_tokens
+        plan = get_prefill_plan(mamba_metadata, num_prefills) if _host_trim.KDA_VALIDATE else None
         o = run_prefill_core(
             self,
             conv_input,
             g,
             beta,
-            mamba_metadata.query_start_loc_long[: num_prefills + 1],
+            (
+                mamba_metadata.query_start_loc_long[: num_prefills + 1]
+                if plan is None
+                else plan.cu_seqlens
+            ),
             mamba_metadata,
             num_prefills,
             layer_cache.conv,
             layer_cache.temporal,
             layer_cache,
             num_tokens=num_tokens,
+            plan=plan,
         )
         output[:, :num_tokens].copy_(o)
 

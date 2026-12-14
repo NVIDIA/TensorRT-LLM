@@ -93,3 +93,54 @@ def reset_recurrent_state_rows(
         conv_states is not None,
         block_size,
     )
+
+
+def plan_recurrent_state_rows_reset(recurrent_states: torch.Tensor) -> tuple[int, int, int, int]:
+    """Validate a recurrent pool once for ``reset_recurrent_state_rows_planned``.
+
+    Runs the pool-only checks of ``reset_recurrent_state_rows`` (no convolution pool) and
+    returns ``(num_cache_lines, row_stride, row_size, grid_blocks)``, which depend only on the
+    pool's shape and strides. Raises the same errors for an invalid pool.
+    """
+    if recurrent_states.shape[0] == 0:
+        raise ValueError("recurrent state pool must have at least one cache line")
+    recurrent_state_size = recurrent_states.numel() // recurrent_states.shape[0]
+    if not recurrent_states[0].is_contiguous():
+        raise ValueError("recurrent state rows must be contiguous")
+    if recurrent_states.stride(0) < recurrent_state_size:
+        raise ValueError("recurrent state rows must not overlap")
+    return (
+        recurrent_states.shape[0],
+        recurrent_states.stride(0),
+        recurrent_state_size,
+        triton.cdiv(recurrent_state_size, 256),
+    )
+
+
+def reset_recurrent_state_rows_planned(
+    recurrent_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_states: torch.Tensor,
+    plan: tuple[int, int, int, int],
+) -> None:
+    """``reset_recurrent_state_rows`` without its per-call validation.
+
+    ``plan`` comes from ``plan_recurrent_state_rows_reset`` of a pool with the same shape and
+    strides; ``state_indices`` and ``has_initial_states`` are non-empty and of equal shape.
+    The launch and its arguments are those of ``reset_recurrent_state_rows`` without a
+    convolution pool.
+    """
+    num_cache_lines, row_stride, row_size, grid_blocks = plan
+    _reset_recurrent_state_rows_kernel[(state_indices.shape[0], grid_blocks)](
+        recurrent_states,
+        recurrent_states,
+        state_indices,
+        has_initial_states,
+        row_stride,
+        0,
+        num_cache_lines,
+        row_size,
+        0,
+        False,
+        256,
+    )

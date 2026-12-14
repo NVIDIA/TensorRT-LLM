@@ -22,11 +22,23 @@ Local changes add state-slot indirection and padded pool-row strides (64-bit row
 offsets), reject unwarmed graph specializations, use the active device SM count
 for scheduling, and replace K1's 16x16 Neumann-chain chunk inverse with the BT16
 engine's FP16 block inverse (the chain is unstable on repeated tokens).
+``TRTLLM_K3_KDA_SMALLBH_ASYNC_FENCE=1`` (default ``0``) adds the missing proxy fence between K1's
+shared-memory writes of Qd/Kd and their TMA stores (compile-time flag, part of the compile-cache key).
+The switch also adds a writer-side fence before K2's O-tile TMA stores. It changes no arithmetic;
+with the switch unset the generated kernels are unchanged.
+``TRTLLM_K3_KDA_SMALLBH_O_STORE_WAIT=1`` (default ``0``) makes K2's store warp wait until the TMA
+store of an O stage has finished reading shared memory before it hands the stage back to the compute
+warpgroup (compile-time flag, part of the compile-cache key). It changes no arithmetic; with the
+switch unset the generated kernels are unchanged.
+Both switches are read and validated once, when this module is imported (the first Small-BH
+prefill, during warm-up); a later change of the environment has no effect. With either switch on,
+the first K1 / K2 launch of a process logs one INFO line that names both values.
 The other K1/K2 arithmetic and the layouts are retained from upstream.
 """
 
 import functools
 import math
+import os
 from typing import Optional
 
 import cutlass
@@ -41,6 +53,37 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 
 RCP_LN2 = 1.4426950408889634
+
+ASYNC_FENCE_ENV = "TRTLLM_K3_KDA_SMALLBH_ASYNC_FENCE"
+O_STORE_WAIT_ENV = "TRTLLM_K3_KDA_SMALLBH_O_STORE_WAIT"
+
+
+def _read_switch(name: str) -> bool:
+    """Environment switch ``name``: ``0`` (default) or ``1``; any other value raises."""
+    value = os.environ.get(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+# Read once, at import; the K1 / K2 launches pass these to the compile cache.
+ASYNC_FENCE = _read_switch(ASYNC_FENCE_ENV)
+O_STORE_WAIT = _read_switch(O_STORE_WAIT_ENV)
+
+# Whether the next K1 / K2 launch logs the switches (once per process, with either one on).
+_FENCE_LOG_PENDING = ASYNC_FENCE or O_STORE_WAIT
+
+
+def _log_fence_switches() -> None:
+    """Log both switch values: one INFO line at the first K1 / K2 launch with either one on."""
+    global _FENCE_LOG_PENDING
+    _FENCE_LOG_PENDING = False
+    from tensorrt_llm.logger import logger
+
+    logger.info(
+        f"K3 KDA Small-BH fence path engaged ({ASYNC_FENCE_ENV}={int(ASYNC_FENCE)}, "
+        f"{O_STORE_WAIT_ENV}={int(O_STORE_WAIT)}): first Small-BH K1 / K2 launch in this process"
+    )
 
 
 def layout_separate(thr, src, ref):
@@ -165,12 +208,14 @@ class ChunkKdaFwdK1:
         BT: int = 16,
         gate_lower_bound: bool = False,
         max_active_clusters: int = 152,
+        async_fence: bool = False,
     ):
         self.D = D
         self.H = H
         self.BT = BT
         self.gate_lower_bound = gate_lower_bound
         self.max_active_clusters = max_active_clusters
+        self.async_fence = async_fence
 
         self.CT = 4
         self.TT = self.CT * self.BT
@@ -1701,6 +1746,14 @@ class ChunkKdaFwdK1:
                 )
 
         tma_full.release()
+        if cutlass.const_expr(self.async_fence):
+            # sQd / sKd were written by ordinary shared stores and are read next by the TMA
+            # stores of the MMA warpgroup (async proxy). Make this thread's writes visible to the
+            # async proxy before the stage is handed over (every one of the warpgroup's threads
+            # arrives on the stage barrier, so every writer fences). Without the fence the last
+            # rows written (r = nr - 1: tokens 7 and 15 of a 16-token chunk) can be read stale by
+            # the TMA store. Default off: the generated kernel is then unchanged.
+            cute.arch.fence_view_async_shared()
         mma_empty.commit()
         return tma_consumer, gate_mma_producer
 
@@ -1815,12 +1868,20 @@ class ChunkKdaFwdK1:
 
 class ChunkKdaFwdK2:
     def __init__(
-        self, D: int = 128, BT: int = 16, BV: int = 64, transpose_S: bool = False
+        self,
+        D: int = 128,
+        BT: int = 16,
+        BV: int = 64,
+        transpose_S: bool = False,
+        async_fence: bool = False,
+        o_store_wait: bool = False,
     ):
         self.D = D
         self.BT = BT
         self.BV = BV
         self.transpose_S = transpose_S
+        self.async_fence = async_fence
+        self.o_store_wait = o_store_wait
 
         self.CT = 4
         self.TT = self.CT * self.BT
@@ -2513,6 +2574,14 @@ class ChunkKdaFwdK2:
                     )
                     store_pipeline.producer_commit()
                     store_pipeline.producer_acquire()
+                if cutlass.const_expr(self.o_store_wait):
+                    # producer_acquire() leaves at most store_stages - 1 bulk groups pending,
+                    # and the TMA store just issued from this stage can be one of them.
+                    # Releasing the stage then lets the compute warpgroup rewrite it while that
+                    # store may still read it. Wait until every store this thread issued has
+                    # finished reading shared memory before the release (after the partial-tile
+                    # path, which issues no TMA store, this drains only older stores).
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
                 tma_O_full.release()
             store_pipeline.producer_tail()
 
@@ -2813,6 +2882,12 @@ class ChunkKdaFwdK2:
                         tOsO_copy_view[None, None, None, ti],
                     )
 
+                if cutlass.const_expr(self.async_fence):
+                    # Writer-side proxy fence: sO was written by ordinary shared stores of
+                    # every compute thread and is read next by the store warp's TMA store.
+                    # Every writer fences before it arrives on the stage barrier (the fence in
+                    # the store warp below is kept). Gated by the same switch as K1's fence.
+                    cute.arch.fence_view_async_shared()
                 tma_O_empty.commit()
 
             if cutlass.const_expr(mS_out is not None):
@@ -2892,6 +2967,7 @@ def _compile_k1(
     gate_lower_bound: bool,
     is_varlen: bool,
     max_active_clusters: int,
+    async_fence: bool = False,
 ):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm Small-BH KDA before CUDA graph capture")
@@ -2925,6 +3001,7 @@ def _compile_k1(
         BT=_BT,
         gate_lower_bound=gate_lower_bound,
         max_active_clusters=max_active_clusters,
+        async_fence=async_fence,
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
@@ -2963,6 +3040,8 @@ def _compile_k2(
     is_varlen: bool,
     state_row_divisibility: int | None,
     has_state_indices: bool,
+    async_fence: bool = False,
+    o_store_wait: bool = False,
 ):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm Small-BH KDA before CUDA graph capture")
@@ -3000,7 +3079,14 @@ def _compile_k2(
         )
 
     q, k, kr = [_fake(cu_dtype, feature) for _ in range(3)]
-    kernel = ChunkKdaFwdK2(D=d, BT=_BT, BV=bv, transpose_S=transpose_state)
+    kernel = ChunkKdaFwdK2(
+        D=d,
+        BT=_BT,
+        BV=bv,
+        transpose_S=transpose_state,
+        async_fence=async_fence,
+        o_store_wait=o_store_wait,
+    )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
         kernel,
@@ -3070,6 +3156,8 @@ def chunk_kda_fwd_k1(
         )
     qd, kd, kr, mqk, mkk, gk = outputs
 
+    if _FENCE_LOG_PENDING:
+        _log_fence_switches()
     compiled = _compile_k1(
         q.dtype,
         cu_seqlens.dtype if cu_seqlens is not None else torch.int32,
@@ -3078,6 +3166,7 @@ def chunk_kda_fwd_k1(
         gate_lower_bound,
         is_varlen,
         max_active_clusters,
+        ASYNC_FENCE,
     )
     compiled(
         q,
@@ -3146,6 +3235,8 @@ def chunk_kda_fwd_k2(
         if state_indices is not None
         else None
     )
+    if _FENCE_LOG_PENDING:
+        _log_fence_switches()
     compiled = _compile_k2(
         q.dtype,
         cu_seqlens.dtype if cu_seqlens is not None else torch.int32,
@@ -3158,6 +3249,8 @@ def chunk_kda_fwd_k2(
         is_varlen,
         state_row_divisibility,
         state_indices is not None,
+        ASYNC_FENCE,
+        O_STORE_WAIT,
     )
     compiled(
         q,

@@ -74,6 +74,9 @@ enum class AllReduceFusionPattern : int
     // Same quantization, scales in the 128x4-swizzled uint8 layout ("R128c4") consumed by the
     // Rubin CuTe DSL MXFP8 GEMM, each 1x128 scale replicated over its four 1x32 slots.
     kARRMSNormFP8BlockScaleR128c4 = 8,
+    // Same as kARRMSNormFP8BlockScaleR128c4 with the residual addition and the residual output kept. Only the first
+    // quantRows tokens are quantized; every token gets the residual sum.
+    kARResidualRMSNormFP8BlockScaleR128c4 = 9,
 };
 
 enum class QuantType : int
@@ -117,6 +120,8 @@ DEFINE_FUSION_PATTERN_TRAITS(
     AllReduceFusionPattern::kARRMSNormFP8BlockScale, false, false, false, true, false, QuantType::kFP8BlockScale);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARRMSNormFP8BlockScaleR128c4, false, false, false, true, false,
     QuantType::kFP8BlockScaleR128c4);
+DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormFP8BlockScaleR128c4, false, true, true, true,
+    false, QuantType::kFP8BlockScaleR128c4);
 #undef DEFINE_FUSION_PATTERN_TRAITS
 
 template <AllReduceFusionPattern Pattern>

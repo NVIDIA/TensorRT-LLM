@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -330,6 +331,138 @@ def _compute_tp_offsets(
         return 0, (self_tp_rank % ratio) * transfer_bytes
 
 
+# Opt-in interval-intersection mapping for TP-sharded recurrent state whose
+# ctx / gen shard counts do not divide each other (e.g. a TP12 context server
+# feeding a Helix16 generation server: 12 vs 16 shards). Default off: with the
+# gate unset, every code path below is the pre-existing one, byte for byte.
+INTERVAL_MAP_ENV = "TRTLLM_KV_MAMBA_INTERVAL_MAP"
+
+
+def _interval_map_enabled() -> bool:
+    return os.environ.get(INTERVAL_MAP_ENV, "0") == "1"
+
+
+def _interval_plan(
+    self_bytes: int,
+    self_shards: int,
+    self_rank: int,
+    peer_bytes: int,
+    peer_shards: int,
+    peer_rank: int,
+) -> Optional[Tuple[int, int, int]]:
+    """Overlap of two contiguous shards of one TP-sharded buffer.
+
+    Shard ``k`` of ``n`` shards holding ``b`` bytes each covers bytes
+    ``[k * b, (k + 1) * b)`` of the global (TP-aggregated) buffer; both sides
+    shard the same global buffer, so ``self_bytes * self_shards ==
+    peer_bytes * peer_shards`` (validated at peer registration). Returns
+    ``(self_offset, peer_offset, nbytes)`` of the intersection of self's and
+    peer's shard, or ``None`` when they do not overlap.
+
+    Shards are contiguous on the head axis (SSM ``[H, V, K]``) or on the
+    channel axis of each conv section, so both interval ends fall on shard
+    boundaries, i.e. on whole heads / channels. For nested layouts (one
+    shard count divides the other) the result equals ``_compute_tp_offsets``
+    with ``transfer_bytes = min(self_bytes, peer_bytes)`` on exactly the
+    ``paired`` rank pairs of ``build_mamba_frags``, and is ``None`` on all
+    others.
+    """
+    if self_bytes * self_shards != peer_bytes * peer_shards:
+        raise ValueError(
+            "global (TP-aggregated) state size differs: "
+            f"{self_bytes} x {self_shards} vs {peer_bytes} x {peer_shards}"
+        )
+    lo = max(self_rank * self_bytes, peer_rank * peer_bytes)
+    hi = min((self_rank + 1) * self_bytes, (peer_rank + 1) * peer_bytes)
+    if hi <= lo:
+        return None
+    return lo - self_rank * self_bytes, lo - peer_rank * peer_bytes, hi - lo
+
+
+class MambaIntervalMapper(RegionMapperBase):
+    """
+    ---- mapper_mamba_interval ----
+
+    Mapper for TP-sharded Mamba / KDA state (SSM or sectioned conv) when the
+    two sides' shard counts need not divide each other (``TRTLLM_KV_MAMBA_
+    INTERVAL_MAP=1``). Each plan entry is ``(src_offset_in_slot,
+    dst_offset_in_slot, nbytes)`` of one contiguous overlap (one per SSM
+    pool, one per conv section); entries without overlap are omitted.
+
+    Returns List[SpecRegionPair], one per plan entry (possibly empty), each
+    with ``transfer_layers`` ptrs and a fixed ``bytes_per_region``.
+    """
+
+    def __init__(
+        self,
+        transfer_layers: int,
+        src_layer_off: int,
+        dst_layer_off: int,
+        plans: List[Tuple[int, int, int]],
+    ):
+        self._transfer_layers = transfer_layers
+        self._src_layer_off = src_layer_off
+        self._dst_layer_off = dst_layer_off
+        self._plans = plans
+
+    @nvtx_range("MambaIntervalMapper.map")
+    def map(self, src_regions: SpecRegion, dst_regions: SpecRegion) -> List[SpecRegionPair]:
+        src_layer_ptrs = src_regions.memory.ptrs[
+            self._src_layer_off : self._src_layer_off + self._transfer_layers
+        ]
+        dst_layer_ptrs = dst_regions.memory.ptrs[
+            self._dst_layer_off : self._dst_layer_off + self._transfer_layers
+        ]
+        if src_layer_ptrs.size != dst_layer_ptrs.size:
+            raise ValueError(
+                f"Number of layer ptrs mismatch: src={src_layer_ptrs.size}, dst={dst_layer_ptrs.size}"
+            )
+        results: List[SpecRegionPair] = []
+        for src_off, dst_off, nbytes in self._plans:
+            results.append(
+                SpecRegionPair(
+                    src=SpecRegion(
+                        memory=MemRegionGroup(
+                            ptrs=src_layer_ptrs + src_off, bytes_per_region=nbytes
+                        ),
+                        spec=src_regions.spec,
+                    ),
+                    dst=SpecRegion(
+                        memory=MemRegionGroup(
+                            ptrs=dst_layer_ptrs + dst_off, bytes_per_region=nbytes
+                        ),
+                        spec=dst_regions.spec,
+                    ),
+                )
+            )
+        return results
+
+
+def _interval_plans(
+    self_section_bytes: List[int],
+    peer_section_bytes: List[int],
+    self_shards: int,
+    self_rank: int,
+    peer_shards: int,
+    peer_rank: int,
+) -> List[Tuple[int, int, int]]:
+    """Per-section interval plans with in-slot section base offsets."""
+    if len(self_section_bytes) != len(peer_section_bytes):
+        raise ValueError(
+            f"Section count mismatch: self={len(self_section_bytes)}, "
+            f"peer={len(peer_section_bytes)}"
+        )
+    plans = []
+    src_base = dst_base = 0
+    for self_sec, peer_sec in zip(self_section_bytes, peer_section_bytes):
+        p = _interval_plan(self_sec, self_shards, self_rank, peer_sec, peer_shards, peer_rank)
+        if p is not None:
+            plans.append((src_base + p[0], dst_base + p[1], p[2]))
+        src_base += self_sec
+        dst_base += peer_sec
+    return plans
+
+
 class MambaPolicy:
     """
     Dispatch mappers and build frags for Mamba state transfer.
@@ -492,6 +625,37 @@ class MambaPolicy:
                 dst_layer_off=0,
                 block_bytes_per_layer=self_pool.slot_bytes,
             )
+        if _interval_map_enabled():
+            if is_conv:
+                # One interval per [section], each sharded by channel.
+                self_sections = self_mlg.conv_section_bytes
+                peer_sections = peer_mlg.conv_section_bytes
+            else:
+                # One interval over the whole heads of the slot ([H, head_dim,
+                # d_state], heads outermost), as MambaHeadMismatchMapper.
+                self_sections = [
+                    self_pool.slot_bytes
+                    // self_mlg.ssm_bytes_per_head
+                    * self_mlg.ssm_bytes_per_head
+                ]
+                peer_sections = [
+                    peer_pool.slot_bytes
+                    // peer_mlg.ssm_bytes_per_head
+                    * peer_mlg.ssm_bytes_per_head
+                ]
+            return MambaIntervalMapper(
+                transfer_layers=transfer_layers,
+                src_layer_off=0,
+                dst_layer_off=0,
+                plans=_interval_plans(
+                    self_sections,
+                    peer_sections,
+                    self_mamba_tp,
+                    self_mamba_tp_rank,
+                    peer_mamba_tp,
+                    peer_mamba_tp_rank,
+                ),
+            )
         if is_conv:
             return ConvStateMismatchMapper(
                 transfer_layers=transfer_layers,
@@ -548,14 +712,19 @@ class MambaPolicy:
         # targets every gen rank) but the mappers below assume corresponding
         # mamba shards; unpaired senders must send nothing, or they
         # last-writer-win the receiver's slot with the wrong head range.
-        if self_mamba_tp <= peer_mamba_tp:
-            ratio = peer_mamba_tp // self_mamba_tp
-            paired = (peer_mamba_tp_rank // ratio) == self_mamba_tp_rank
-        else:
-            ratio = self_mamba_tp // peer_mamba_tp
-            paired = (self_mamba_tp_rank // ratio) == peer_mamba_tp_rank
-        if not paired:
-            return [], [], []
+        # With the interval map (TP mismatch only) the mapper itself emits
+        # only the exact overlap of the two shards and nothing when they are
+        # disjoint, so every receiver byte has exactly one writer and the
+        # pairing below does not apply.
+        if tp_match or not _interval_map_enabled():
+            if self_mamba_tp <= peer_mamba_tp:
+                ratio = peer_mamba_tp // self_mamba_tp
+                paired = (peer_mamba_tp_rank // ratio) == self_mamba_tp_rank
+            else:
+                ratio = self_mamba_tp // peer_mamba_tp
+                paired = (self_mamba_tp_rank // ratio) == peer_mamba_tp_rank
+            if not paired:
+                return [], [], []
 
         src_frags: List[int] = []
         dst_frags: List[int] = []
