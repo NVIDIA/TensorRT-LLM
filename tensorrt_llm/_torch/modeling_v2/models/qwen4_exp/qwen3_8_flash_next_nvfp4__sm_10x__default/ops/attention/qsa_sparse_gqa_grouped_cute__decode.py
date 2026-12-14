@@ -2734,6 +2734,16 @@ class QsaSparseGqaGroupedCute(OpWrapper):
             spec=_grouped(_TP1, 8, rows=4, **_TP1_ROW),
         ),
         Cell(
+            why="tp1 MTP-1 verify: 8 x 2 = 16 rows (T = 2 at the fewest groups), 24 q / 2 KV "
+            "heads, q and gate read off the 55-head projection row, gated",
+            spec=_grouped(_TP1, 8, rows=2, **_TP1_ROW),
+        ),
+        Cell(
+            why="tp1 MTP-2 verify: 8 x 3 = 24 rows (T = 3 at the fewest groups), 24 q / 2 KV "
+            "heads, q and gate read off the 55-head projection row, gated",
+            spec=_grouped(_TP1, 8, rows=3, **_TP1_ROW),
+        ),
+        Cell(
             why="tp1 mixed step's generation rows: 40 x 4 = 160 rows past 7 context rows, q off "
             "the projection row, a row slice of the selection, the three-split band, ungated",
             spec=_grouped(
@@ -2747,8 +2757,11 @@ class QsaSparseGqaGroupedCute(OpWrapper):
         ),
         Cell(
             why="tp1 MTP-3 verify: 96 x 4 = 384 rows, one CTA a unit past the first wave, the "
-            "last wave's units split and merged, one foreign row, q and gate off the row, gated",
-            spec=_grouped(_TP1, 96, rows=4, last=20000, step=150, foreign=True, **_TP1_ROW),
+            "last wave's units split and merged, a group spanning two requests, a row of no "
+            "request, q and gate off the row, gated",
+            spec=_grouped(
+                _TP1, 96, rows=4, last=20000, step=150, foreign=True, orphan=True, **_TP1_ROW
+            ),
         ),
         Cell(
             why="tep4 MTP-3 verify: 8 x 4 = 32 rows at a rank's 6 q / 1 KV head (24 MMA rows a "
@@ -2780,9 +2793,9 @@ class QsaSparseGqaGroupedCute(OpWrapper):
     request (P = 0 times NaN). A group's pool row `page * tokens_per_block + slot` is 32-bit
     (pools below 2^26 pages).
 
-    Not certified: groups spanning requests (the target calls none); T = 2 and 3; slots of other
-    than 24 role pages (the draft layer's own cache, the attention-DP trunk); at one KV head
-    launches past half a wave (the three-split band, the balanced and the tail plans).
+    Not certified: slots of other than 24 role pages (the draft layer's own cache, the
+    attention-DP trunk); at one KV head launches past half a wave (the three-split band, the
+    balanced and the tail plans).
     """
 
     serves = staticmethod(takes_grouped)

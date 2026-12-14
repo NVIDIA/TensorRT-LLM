@@ -26,8 +26,9 @@
 * **The q strides of the grouped calls.** The request-grouped kernel compiles per q strides,
   and the engine's warm-up runs decode steps only. Over an fp8 pool a mixed or draft-extend
   step's grouped call reads q with the strides the decode step at its layout reads q with, so it
-  runs the kernels that step's warm-up compiled. The kernels are stubbed over CPU tensors; the
-  grouped entry's own `serves` decides.
+  runs the kernels that step's warm-up compiled, and it takes the step's generation rows' q and
+  request indices. The kernels are stubbed over CPU tensors; the grouped entry's own `serves`
+  decides.
 """
 
 import contextlib
@@ -507,17 +508,26 @@ _NO_STREAM = SimpleNamespace(wait_stream=lambda other: None)
 _DRAFT_ATTN_IN = object()
 
 
+def _ids(rows: int, width: int) -> torch.Tensor:
+    """`[rows, width]` bf16, every element of row r equal to r: a row's identifier wherever it
+    goes (exact to 256 rows)."""
+    return torch.arange(rows).to(torch.bfloat16)[:, None].expand(rows, width).contiguous()
+
+
 def _gqa_stubs(monkeypatch) -> SimpleNamespace:
     """Stub the sparse GQA kernels the attention paths reach over an e4m3 pool: each returns
-    zeros, and `strides` collects the grouped calls' q row strides. The grouped entry keeps its
-    own `serves`, on SM103; CUDA streams are no-ops."""
-    rec = SimpleNamespace(strides=[])
+    zeros, and `strides`, `q` and `requests` collect the grouped calls' q row strides, q and
+    request indices. The grouped entry keeps its own `serves`, on SM103; CUDA streams are
+    no-ops."""
+    rec = SimpleNamespace(strides=[], q=[], requests=[])
 
     class Grouped:
         serves = staticmethod(M.qsa_sparse_gqa_grouped_cute.serves)
 
-        def __call__(self, q, *args):
+        def __call__(self, q, k, v, table, selected, request_indices, *args):
             rec.strides.append(q.stride(0))
+            rec.q.append(q.float().clone())
+            rec.requests.append(request_indices.clone())
             return torch.zeros(q.shape, dtype=q.dtype)
 
     class PerRow:
@@ -598,7 +608,7 @@ def _decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     rec = _gqa_stubs(monkeypatch)
     core, _ = _dsp_core(one_rank)
     rows = requests * rpr
-    proj = torch.zeros(rows, core.attn_in_width, dtype=torch.bfloat16)
+    proj = _ids(rows, core.attn_in_width)
     _selection_stubs(monkeypatch, rows)
     _stub(
         monkeypatch,
@@ -609,14 +619,14 @@ def _decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     )
     z = torch.zeros(rows, dtype=torch.int32)
     table = torch.zeros(64, 8, dtype=torch.int32)
-    qsa = (z, z.long(), z, z, z, z, table, _TPB, None, None, None, True)
+    req = torch.arange(rows, dtype=torch.int32)
+    qsa = (req, z.long(), z, z, z, z, table, _TPB, None, None, None, True)
     target = SimpleNamespace(core=core, _kv_probe=None, _attention_prologue=lambda *a: None)
     target._attention_one_rank = lambda *a: M.DecodeTarget._attention_one_rank(target, *a)
     bf16 = torch.bfloat16
     M.DecodeTarget._attention_block(
         target, torch.zeros(rows, 8, dtype=bf16), 0, _LAYER,
-        torch.zeros(rows, core.qkv_width, dtype=bf16),
-        torch.zeros(rows, core.index_scratch_width, dtype=bf16),
+        _ids(rows, core.qkv_width), torch.zeros(rows, core.index_scratch_width, dtype=bf16),
         torch.zeros(rows, core.q_width, dtype=bf16), qsa, {"predicted_tokens_per_seq": rpr}, False,
     )  # fmt: skip
     return rec
@@ -633,15 +643,14 @@ def _mixed_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     z = torch.zeros(rows, dtype=torch.int32)
     table = torch.zeros(64, 8, dtype=torch.int32)
     step = SimpleNamespace(
-        qsa=(z, z.long(), z, z, z, z, table, _TPB, None, True),
+        qsa=(torch.arange(rows, dtype=torch.int32), z.long(), z, z, z, z, table, _TPB, None, True),
         num_tokens=rows, stage=False, nvfp4_context=None, fp8_pages=None, live_cols=None,
         attn={"num_ctx_tokens": num_ctx, "predicted_tokens_per_seq": rpr},
     )  # fmt: skip
     target = SimpleNamespace(core=core, _layers=[None], _step=step, _kv_probe=None)
     t, bf16 = rows + 3, torch.bfloat16
     M.PrefillTarget._attention_core(
-        target, torch.zeros(t, core.attn_in_width, dtype=bf16),
-        torch.zeros(t, core.qkv_width, dtype=bf16),
+        target, _ids(t, core.attn_in_width), _ids(t, core.qkv_width),
         torch.zeros(t, core.index_scratch_width, dtype=bf16),
         torch.zeros(t, core.q_width, dtype=bf16), 0,
     )  # fmt: skip
@@ -653,9 +662,9 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
     (packed q, k, v rows and the interleaved gate, as `_mtp_qkv` returns them). Returns the
     step's metadata (`contexts`: the context requests' row counts) and the draft binding."""
     _selection_stubs(monkeypatch, rows)
-    proj = torch.zeros(rows, core.attn_in_width, dtype=torch.bfloat16)
-    qkv = torch.zeros(rows, core.qkv_width, dtype=torch.bfloat16)
-    qg = torch.zeros(rows, core.heads_q, 2 * _D, dtype=torch.bfloat16)
+    proj = _ids(rows, core.attn_in_width)
+    qkv = _ids(rows, core.qkv_width)
+    qg = _ids(rows, core.heads_q * 2 * _D).view(rows, core.heads_q, 2 * _D)
     _stub(
         monkeypatch,
         TrtllmAttentionMetadata=object,
@@ -676,7 +685,8 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
         num_ctx_tokens=sum(contexts), num_contexts=len(contexts), num_seqs=seqs, num_tokens=rows,
         kv_lens_runtime=torch.ones(seqs, dtype=torch.int32),
         seq_lens_cuda=torch.tensor(contexts + [rpr] * requests, dtype=torch.int32),
-        qsa_in_mtp_draft_loop=False, qsa_indexer_skip_topk=False, qsa_req_idx_per_token=z,
+        qsa_in_mtp_draft_loop=False, qsa_indexer_skip_topk=False,
+        qsa_req_idx_per_token=torch.arange(rows, dtype=torch.int32),
         qsa_logical_positions=z.long(), qsa_block_table=torch.zeros(64, 8, dtype=torch.int32),
         tokens_per_block=_TPB, qsa_topk_indices=z, qsa_visible_blocks=z, qsa_sequence_lengths=z,
         qsa_topk_row_starts=z,
@@ -727,12 +737,26 @@ def test_mixed_grouped_calls_read_q_with_the_decode_steps_strides(one_rank, monk
     """The grouped kernel compiles per q strides, and the engine's warm-up runs decode steps
     only: a mixed step's grouped call reads q with the strides of the decode step at its layout
     (off the projection row at one rank, off the packed rows elsewhere), the trunk's and the
-    draft layer's alike."""
+    draft layer's alike. Each grouped call takes its step's generation rows, q and request
+    indices alike (every row's inputs carry its row number): all rows of a decode step, the rows
+    past the 5 context rows of a mixed step, past the two context requests' 7 of a draft-extend
+    step."""
     core, _ = _dsp_core(one_rank)
     want = core.attn_in_width if one_rank else core.qkv_width
+    requests, rpr = 32, 4
+    rows = requests * rpr
+    first_gen = {_decode_step: 0, _mixed_step: 5, _draft_decode_step: 0, _draft_extend_step: 7}
     for decode, mixed in ((_decode_step, _mixed_step), (_draft_decode_step, _draft_extend_step)):
-        strides = [step(monkeypatch, one_rank, 32, 4).strides for step in (decode, mixed)]
+        recs = [step(monkeypatch, one_rank, requests, rpr) for step in (decode, mixed)]
+        strides = [rec.strides for rec in recs]
         assert strides == [[want], [want]], (decode.__name__, strides)
+        for step, rec in zip((decode, mixed), recs):
+            gen = torch.arange(first_gen[step], first_gen[step] + rows)
+            (q,), (req,) = rec.q, rec.requests
+            assert torch.equal(q, gen.float()[:, None, None].expand(rows, *q.shape[1:])), (
+                step.__name__
+            )
+            assert torch.equal(req.long(), gen), step.__name__
 
 
 @pytest.mark.cpu_only
