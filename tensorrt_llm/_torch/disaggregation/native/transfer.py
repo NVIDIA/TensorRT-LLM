@@ -5264,8 +5264,8 @@ class Receiver(ReceiverBase):
 
         self._ensure_fabric_export()
         while True:
-            # Agent recovery replaces the local descriptor and clears this cache under
-            # _sessions_lock; a registration that raced it is sent again.
+            # Collect every old reply before resending on fresh connections, so CTX
+            # cannot apply an outstanding registration after its replacement.
             with self._sessions_lock:
                 generation = self._local_agent_generation()
                 registration = self._registrar.self_rank_info.to_bytes()
@@ -5280,19 +5280,23 @@ class Receiver(ReceiverBase):
                     pending_dealers, deadline=deadline, blocking=blocking
                 ):
                     if response is None:
-                        yield registration_error
-                        if self._local_agent_generation() != generation:
-                            registration_error = None
-                            break
+                        yield (
+                            registration_error
+                            if self._local_agent_generation() == generation
+                            else None
+                        )
                         continue
                     endpoint, reply = response
                     if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
                         continue
                     if reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
-                        raise _record_incompatible(
-                            f"sender rank at '{endpoint}' rejected registration. "
-                            "See context worker logs."
-                        )
+                        with self._sessions_lock:
+                            if self._local_agent_generation() != generation:
+                                continue
+                            raise _record_incompatible(
+                                f"sender rank at '{endpoint}' rejected registration. "
+                                "See context worker logs."
+                            )
                     if registration_error is not None:
                         continue
                     if reply == [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]:
@@ -5323,15 +5327,20 @@ class Receiver(ReceiverBase):
                             f"Failed to stop registration dealer for endpoint "
                             f"'{dealer.endpoint}': {e}"
                         )
-            if registration_error is not None:
-                raise PeerRegistrationError(
-                    f"{registration_error} Retry the request and see context worker logs."
-                )
             with self._sessions_lock:
-                if self._local_agent_generation() == generation:
-                    self._incompatible_peers.pop(info_endpoint, None)
-                    self._sender_ep_instance_map[info_endpoint] = sender_info
-                    return sender_info
+                if self._local_agent_generation() != generation:
+                    if time.monotonic() >= deadline:
+                        raise PeerRegistrationError(
+                            "Peer registration timed out during agent recovery. Retry the request."
+                        )
+                    continue
+                if registration_error is not None:
+                    raise PeerRegistrationError(
+                        f"{registration_error} Retry the request and see context worker logs."
+                    )
+                self._incompatible_peers.pop(info_endpoint, None)
+                self._sender_ep_instance_map[info_endpoint] = sender_info
+                return sender_info
 
     def send_cancel_to_senders(
         self, unique_rid: int, sender_endpoints: set[str], *, nonblocking: bool = False
