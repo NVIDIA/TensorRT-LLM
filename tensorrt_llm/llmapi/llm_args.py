@@ -93,7 +93,8 @@ SERVE_CLI_CONFIG_FIELDS = {
         "kv_cache_dtype": "dtype",
     },
     "multimodal_config": {
-        "video_pruning_rate": "video_pruning_rate"
+        "video_pruning_rate": "video_pruning_rate",
+        "mm_preprocessor_cache_max_bytes": "preprocessor_cache_max_bytes",
     },
 }
 
@@ -951,6 +952,24 @@ class MultimodalConfig(StrictBaseModel):
         status="prototype",
     )
 
+    preprocessor_cache_max_bytes: NonNegativeInt = Field(
+        default=0,
+        description=(
+            "Capacity in bytes of the multimodal preprocessor cache of each "
+            "LLM instance; 0, the default, disables it. With a capacity, an "
+            "input processor that supports the cache keeps the preprocessed "
+            "form of each image that TRT-LLM decodes and reuses it when a "
+            "later request with the same cache_salt sends the same image. Each "
+            "trtllm-serve frontend process is an LLM instance with a cache of "
+            "its own, so a server holds up to num_serve_frontends times this "
+            "capacity. Memory is taken only as images are stored: a "
+            "preprocessed 1080p image takes about 24 MiB in a 16-bit model "
+            "dtype, so size it as sessions x images kept per session x item "
+            "size. Requests in flight hold their items outside this capacity. "
+            "String values such as '512MB' and '1GiB' use binary units."),
+        status="prototype",
+    )
+
     encoder_scheduling_policy: MultimodalEncoderSchedulingPolicy = Field(
         default=MultimodalEncoderSchedulingPolicy.DEFAULT,
         description=(
@@ -977,9 +996,11 @@ class MultimodalConfig(StrictBaseModel):
         status="prototype",
     )
 
-    @field_validator('encoder_cache_max_bytes', mode='before')
+    @field_validator('encoder_cache_max_bytes',
+                     'preprocessor_cache_max_bytes',
+                     mode='before')
     @classmethod
-    def parse_encoder_cache_max_bytes(cls, value):
+    def parse_cache_max_bytes(cls, value):
         return _parse_binary_byte_string(value)
 
     @field_validator('encoder_attention_backend', mode='before')
