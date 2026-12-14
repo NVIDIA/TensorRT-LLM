@@ -93,7 +93,6 @@ class RankInfo:
     # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
     # them with copy engines (native/fabric_writer.py). Serialized only when set.
     fabric_export: Optional[bytes] = None
-    standalone_draft_identity: Optional[dict] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -103,8 +102,6 @@ class RankInfo:
 
     def to_bytes(self) -> bytes:
         data = asdict(self)
-        if self.standalone_draft_identity is None:
-            data.pop("standalone_draft_identity")
         if not self.context_first_ownership:
             # Preserve the legacy wire shape for endpoints outside this profile.
             data.pop("context_first_ownership")
@@ -190,11 +187,6 @@ class RankInfo:
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
-            standalone_draft_identity=(
-                getattr(kvm, "get_draft_transfer_identity")()
-                if getattr(kvm, "_shared_draft_cache_enabled", False) is True
-                else None
-            ),
             draft_layers_reshard_across_tp=bool(draft_layer_ids)
             and getattr(kvm, "hosts_unified_draft_layers", False),
         )

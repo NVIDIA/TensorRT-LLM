@@ -390,7 +390,6 @@ def drafter(kind, num_slots=4):
     rows = num_slots + 1
     if kind == "dflash":
         worker = object.__new__(dflash.DFlashWorker)
-        worker._ctx_kv_manager = None
         worker._ctx_buf_inited, worker._req_ctx_pos, worker._dummy_slot = True, {}, num_slots
         worker._ctx_len_host = [0] * rows
         worker._batch_to_slot_buffer = DeviceCopyBuffer(torch.full((num_slots,), num_slots))

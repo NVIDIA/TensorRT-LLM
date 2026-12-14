@@ -720,9 +720,7 @@ def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyEx
         }
     )
     executor.sampler = SimpleNamespace(setup_sampler_step=record_batch("sampler"))
-    executor.model_engine = SimpleNamespace(
-        spec_config=SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.DFLASH)
-    )
+    executor.model_engine = SimpleNamespace()
     executor.draft_model_engine = None
     executor.enable_spec_decode = False
     executor._handle_errors = Mock()

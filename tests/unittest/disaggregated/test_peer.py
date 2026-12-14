@@ -2564,17 +2564,3 @@ def test_peer_registrar_accepts_hosted_draft_layers_across_tp_and_attention_dp(
         return
     reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
     assert reg.get_peer_rank_info("peer", 1) == peer_ri
-
-
-@pytest.mark.parametrize("peer_identity", [None, {"window_size": 8}, {"window_size": 16}])
-def test_peer_requires_matching_standalone_draft_retention(peer_identity):
-    local = make_rankinfo(instance_name="local")
-    peer = make_rankinfo(instance_name="peer", instance_rank=1, page_table=make_page_table())
-    local.standalone_draft_identity = {"window_size": 16}
-    peer.standalone_draft_identity = peer_identity
-    registrar = _make_peer_registrar(local)
-    if peer_identity != local.standalone_draft_identity:
-        with pytest.raises(ValueError, match="standalone draft KV retention or layout differs"):
-            registrar.validate_draft_layers_compatible(peer)
-    else:
-        registrar.validate_draft_layers_compatible(peer)
