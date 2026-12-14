@@ -9511,6 +9511,147 @@ def test_a_pair_with_a_vrf_at_one_end_tells_niql_at_both(monkeypatch) -> None:
     assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens("vrf_r1")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="NIQL binds into a VRF on Linux only")
+def test_a_dial_from_a_vrf_card_enters_the_screened_vrf_before_binding_its_address(
+    monkeypatch, tmp_path
+) -> None:
+    """NIQL for real, on a host where only lo, a port of the VRF vrf_r1, holds the cards' address
+    127.0.0.1, a plain bind of that address succeeds (as under net.ipv4.ip_nonlocal_bind=1), and
+    the main table's route is a never path while vrf_r1's is not. The leader screens its dial
+    inside vrf_r1 alone, from its card's address, and NIQL keeps the dial there: the follower's
+    listener and the leader's dial each enter vrf_r1 before they bind the address, and the dial
+    connects and proves the pair. NIQL reads the host from a tree (its sys_root); its test hooks
+    record each bind and stand in for the device bind and for the kernel's answer that vrf_r1 is
+    a VRF, since a real VRF needs privileges to create. Fail-before: NIQL bound each address
+    plainly first and entered its VRF only when that bind failed, so both sockets bound outside
+    vrf_r1, and the dial left by the main table's route, which the screen refuses."""
+    import ctypes
+    import struct
+    from unittest.mock import ANY
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    lib = _remote_library_or_skip()
+    hooks = ctypes.CDLL(os.environ.get(remote_wake._LIBRARY_ENV) or remote_wake._TH_COMMON_LIBRARY)
+    if not all(hasattr(hooks, f"niql_test_set_{name}") for name in ("tcp_bind", "bindtodevice")):
+        pytest.skip("needs NIQL's test hooks in the helper (a NIQL_TEST_HOOKS=1 build)")
+    (tmp_path / "sys/class/net/lo").mkdir(parents=True)
+    (tmp_path / "sys/class/net/vrf_r1").mkdir()
+    (tmp_path / "sys/class/net/lo/master").symlink_to("../../../devices/virtual/net/vrf_r1")
+    (tmp_path / "niql-ifaddrs").write_text("lo 127.0.0.1/8\n")
+    (tmp_path / "proc/sys/net/ipv4").mkdir(parents=True)
+    (tmp_path / "proc/sys/net/ipv4/ip_nonlocal_bind").write_text("1\n")
+    open_domain = lib.domain_open
+
+    def domain_open(options, handle):
+        options._obj.sys_root = str(tmp_path).encode()  # NIQL's /sys, /proc and addresses
+        return open_domain(options, handle)
+
+    helper = SimpleNamespace(**{**vars(lib), "domain_open": domain_open})
+    monkeypatch.setattr(remote_wake, "remote_library", lambda: helper)
+    card = _card("mlx5_0", link="roce", vrf="vrf_r1", address="127.0.0.1", netdevs=("lo",))
+    monkeypatch.setattr(
+        remote_wake, "topology", lambda *args, **kwargs: _topology(card, choice="mlx5_0")
+    )
+
+    def describe(*args, **kwargs):
+        raise OSError(errno.ENODEV, "no RDMA device")  # no verdict: the pair does not pin
+
+    monkeypatch.setattr(remote_wake, "describe", describe)
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        return None if oif == "vrf_r1" else "default-route on front0"
+
+    egress = Mock(side_effect=screen)
+    monkeypatch.setattr(remote_wake, "refused_egress", egress)
+    binds = {}
+
+    def record(what):
+        binds.setdefault(getattr(_RANK, "value", None), []).append(what)
+        return 0  # a bind goes on to the real one; a device bind stops here
+
+    def link_kind(request, length, reply, capacity, arg):
+        # RTM_GETLINK by IFLA_IFNAME, after the netlink header and struct ifinfomsg; the answer,
+        # RTM_NEWLINK, gives vrf_r1 an IFLA_LINKINFO (nested) whose IFLA_INFO_KIND is "vrf".
+        data = ctypes.string_at(request, length)
+        at, name = 32, b""
+        while at + 4 <= length and not name:
+            size, kind = struct.unpack_from("=HH", data, at)
+            name = data[at + 4 : at + size].rstrip(b"\0") if kind == 3 else b""
+            at += max(4, (size + 3) & ~3)
+        info = struct.pack("=HHHH", 12, 18 | 0x8000, 8, 1) + b"vrf\0" if name == b"vrf_r1" else b""
+        seq = struct.unpack_from("=I", data, 8)[0]
+        answer = struct.pack("=IHHII", 32 + len(info), 16, 0, seq, 0) + bytes(16) + info
+        ctypes.memmove(reply, answer, len(answer))
+        return len(answer)
+
+    # NIQL's hooks: fn(fd, attempt, arg) for each bind (attempt 1 inside a VRF), fn(fd, dev, arg)
+    # for SO_BINDTODEVICE, and fn(req, len, reply, cap, arg) for a link query.
+    c_int, c_ptr, c_size = ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t
+    bind_hook = ctypes.CFUNCTYPE(c_int, c_int, c_int, c_ptr)(
+        lambda fd, attempt, arg: record("bind inside the VRF" if attempt else "plain bind")
+    )
+    device_hook = ctypes.CFUNCTYPE(c_int, c_int, ctypes.c_char_p, c_ptr)(
+        lambda fd, device, arg: record(f"SO_BINDTODEVICE {device.decode()}")
+    )
+    kind_hook = ctypes.CFUNCTYPE(c_int, c_ptr, c_size, c_ptr, c_size, c_ptr)(link_kind)
+    # A library that asks the kernel for a master's kind takes vrf_r1's from this stand-in; one that
+    # takes any master for a VRF has no such hook.
+    set_kinds = getattr(hooks, "niql_test_set_rtnl_link", None)
+    world = _ThreadWorld(2)
+    tiers = [runtime.WakeTier.REMOTE] * 2
+    channels = []
+
+    def run(rank):
+        _RANK.value = rank
+        worker = IdleNotificationRuntime(
+            world.comm(rank),
+            "127.0.0.1" if rank else None,
+            tiers,
+            None,
+            remote=("tcp",),
+            card=("mlx5_0", "roce", "vrf_r1", 1) if rank else None,
+        )
+        # The leader's links, (follower, channel, key) each, or the follower's (channel, key).
+        state, failed, connected, _ = worker._setup_tcp(rank, [1])
+        channel = (state[0][1] if rank == 0 else state[0]) if state else None
+        if channel is not None:
+            channels.append(channel)
+        return failed, connected, channel
+
+    hooks.niql_test_set_tcp_bind(bind_hook, None)
+    hooks.niql_test_set_bindtodevice(device_hook, None)
+    if set_kinds is not None:
+        set_kinds(kind_hook, None)
+    try:
+        results = _run_ranks(2, run)
+        assert [result[:2] for result in results] == [({}, {1}), ({}, {1})]
+        entered = ["SO_BINDTODEVICE vrf_r1", "bind inside the VRF"]
+        assert binds == {1: entered, 0: entered}, (
+            f"each socket must enter vrf_r1 before it binds its address; NIQL's binds by rank: "
+            f"{binds}"
+        )
+        (_, _, dial), (_, _, listener) = results
+        for channel in (dial, listener):
+            info = channel.info()
+            assert (info["tcp_pin"], info["tcp_dev"]) == (1, "vrf_r1"), info
+        # The early screen, then the plain listener's by the port it took (NIQL closes the
+        # listener once it admits the dial): inside vrf_r1, from the card's address, and never the
+        # main table's route, which the screen refuses.
+        bound = ("127.0.0.1", "127.0.0.1", False)
+        calls = [(call.args, call.kwargs) for call in egress.call_args_list]
+        assert calls == [(bound, {"oif": "vrf_r1"}), (bound, {"oif": "vrf_r1", "port": ANY})], calls
+        assert calls[1][1]["port"] > 0
+    finally:
+        for channel in channels:
+            channel.close()
+        hooks.niql_test_set_tcp_bind(None, None)
+        hooks.niql_test_set_bindtodevice(None, None)
+        if set_kinds is not None:
+            set_kinds(None, None)
+
+
 def test_each_rail_pair_takes_the_leaders_card_on_that_rail(monkeypatch) -> None:
     """Followers on two rails, two of them on one: the leader describes each of its rail cards
     once, each follower takes its verdict from the leader's descriptor for its own rail (the same
