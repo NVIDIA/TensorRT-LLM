@@ -10,6 +10,8 @@ from typing import Dict, List, Union
 import yaml
 
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.pyexecutor.config_utils import (is_hybrid_linear,
+                                                         load_pretrained_config)
 from tensorrt_llm._torch.pyexecutor.model_loader import \
     validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
@@ -68,6 +70,41 @@ def _tuning_model_configs(model: str, model_path: Union[Path, None],
     return model_config, load_runtime_model_config(checkpoint)
 
 
+def _default_avg_seq_len(
+        kv_cache_config: dict, llm_args_dict: dict, params: dict,
+        dataset_metadata: DatasetMetadata, checkpoint: str,
+        checkpoint_format: Union[str, None]) -> Union[int, None]:
+    """Return the dataset's average ISL plus OSL for a hybrid linear model.
+
+    Hybrid Mamba and linear-attention models size their KV cache manager v2
+    pools from ``kv_cache_config.avg_seq_len``. The value is taken from the
+    dataset only when the user configures neither ``avg_seq_len`` nor
+    ``pool_ratio``, and it is capped at any user-provided ``max_seq_len``.
+    Mistral-native checkpoints hold no hybrid linear model and get no default.
+
+    Returns:
+        The default ``avg_seq_len``, or None when no default applies.
+    """
+    if "avg_seq_len" in kv_cache_config or kv_cache_config.get(
+            "pool_ratio") is not None:
+        return None
+    if checkpoint_format in (CheckpointFormat.MISTRAL,
+                             CheckpointFormat.MISTRAL_LARGE_3):
+        return None
+    avg_seq_len = dataset_metadata.avg_isl + dataset_metadata.avg_osl
+    if avg_seq_len < 1:
+        return None
+    pretrained_config = load_pretrained_config(checkpoint,
+                                               trust_remote_code=True)
+    if not is_hybrid_linear(pretrained_config):
+        return None
+    for max_seq_len in (params.get("max_seq_len"),
+                        llm_args_dict.get("max_seq_len")):
+        if max_seq_len is not None:
+            avg_seq_len = min(avg_seq_len, int(max_seq_len))
+    return avg_seq_len
+
+
 def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
                  model_path: Union[Path, None]) -> Dict[str, Union[str, int]]:
     """Retrieve basic runtime config for pytorch backend path
@@ -87,6 +124,7 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
     kv_cache_dtype = "auto"
     mamba_ssm_cache_dtype = params.get("mamba_ssm_cache_dtype", "auto")
     kv_cache_config = {}
+    llm_args_dict = {}
     if extra_llm_api_options:
         with open(extra_llm_api_options, 'r') as f:
             llm_args_dict = yaml.safe_load(f)
@@ -184,6 +222,15 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
 
     kv_cache_config["dtype"] = kv_cache_dtype
     kv_cache_config["mamba_ssm_cache_dtype"] = mamba_ssm_cache_dtype
+    checkpoint = str(model_path or model)
+    avg_seq_len = _default_avg_seq_len(kv_cache_config, llm_args_dict, params,
+                                       dataset_metadata, checkpoint,
+                                       checkpoint_format)
+    if avg_seq_len is not None:
+        kv_cache_config["avg_seq_len"] = avg_seq_len
+        logger.info(
+            f"Setting kv_cache_config.avg_seq_len to {avg_seq_len}, the "
+            "dataset's average ISL plus average OSL.")
 
     pyt_options = {
         "cuda_graph_config": cuda_graph_config,

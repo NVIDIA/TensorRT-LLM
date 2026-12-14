@@ -923,3 +923,70 @@ def test_report_reads_config_json_in_the_hugging_face_format(tmp_path):
     engine = _engine_report(checkpoint, None)
     assert engine["dtype"] == "bfloat16"
     assert engine["quantization"] is None
+
+
+_QWEN3_5_CONFIG = SimpleNamespace(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForCausalLM"])
+_LLAMA_CONFIG = SimpleNamespace(model_type="llama", architectures=["LlamaForCausalLM"])
+
+
+def _kv_cache_config(tmp_path, pretrained_config, yaml_text=None, **params):
+    """Run get_settings with explicit limits; return its kv_cache_config."""
+    params = {"tp": 1, "pp": 1, "ep": 1, "max_batch_size": 8, "max_num_tokens": 2048, **params}
+    if yaml_text is not None:
+        options = tmp_path / "extra_llm_api_options.yaml"
+        options.write_text(yaml_text)
+        params["extra_llm_api_options"] = str(options)
+    metadata = SimpleNamespace(max_isl=300, avg_isl=256, avg_osl=200)
+    with mock.patch(
+        "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config",
+        return_value=pretrained_config,
+    ):
+        settings = get_settings(params, metadata, "org/model", None)
+    return settings["performance_options"]["pytorch_config"]["kv_cache_config"]
+
+
+def test_hybrid_model_defaults_avg_seq_len_to_dataset_isl_plus_osl(tmp_path):
+    assert _kv_cache_config(tmp_path, _QWEN3_5_CONFIG)["avg_seq_len"] == 456
+
+
+def test_non_hybrid_model_leaves_avg_seq_len_unset(tmp_path):
+    assert "avg_seq_len" not in _kv_cache_config(tmp_path, _LLAMA_CONFIG)
+
+
+@pytest.mark.parametrize(
+    "yaml_text,expected",
+    [
+        ("kv_cache_config:\n  avg_seq_len: 1024\n", 1024),
+        ("kv_cache_config:\n  avg_seq_len: null\n", None),
+    ],
+)
+def test_hybrid_model_keeps_avg_seq_len_from_yaml(tmp_path, yaml_text, expected):
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, yaml_text)
+    assert kv_cache_config["avg_seq_len"] == expected
+
+
+def test_mistral_native_checkpoint_leaves_avg_seq_len_unset(tmp_path):
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, "checkpoint_format: mistral\n")
+    assert "avg_seq_len" not in kv_cache_config
+
+
+def test_hybrid_model_with_pool_ratio_leaves_avg_seq_len_unset(tmp_path):
+    kv_cache_config = _kv_cache_config(
+        tmp_path, _QWEN3_5_CONFIG, "kv_cache_config:\n  pool_ratio: [1.0]\n"
+    )
+    assert "avg_seq_len" not in kv_cache_config
+    assert kv_cache_config["pool_ratio"] == [1.0]
+
+
+@pytest.mark.parametrize(
+    "yaml_text,params,expected",
+    [
+        (None, {"max_seq_len": 400}, 400),
+        ("max_seq_len: 300\n", {}, 300),
+        ("max_seq_len: 300\n", {"max_seq_len": 350}, 300),
+        (None, {"max_seq_len": 4096}, 456),
+    ],
+)
+def test_hybrid_model_caps_avg_seq_len_at_max_seq_len(tmp_path, yaml_text, params, expected):
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, yaml_text, **params)
+    assert kv_cache_config["avg_seq_len"] == expected
