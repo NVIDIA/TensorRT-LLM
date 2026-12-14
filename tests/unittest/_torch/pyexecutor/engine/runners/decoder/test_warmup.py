@@ -68,6 +68,7 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
     DraftTargetDecodingConfig,
     MTPDecodingConfig,
+    NGramDecodingConfig,
     PARDDecodingConfig,
     PrefillCudaGraphBackend,
     SparseKvCacheOffloadConfig,
@@ -639,9 +640,14 @@ def test_attention_warmup_covers_enabled_request_phases(
     batch_shapes: dict[int, tuple[int, int]] = {}
 
     def create_request(
-        resource_manager: ResourceManager, *, num_tokens: int, num_gen_requests: int
+        resource_manager: ResourceManager,
+        *,
+        num_tokens: int,
+        num_gen_requests: int,
+        draft_len: int | None = None,
     ) -> ScheduledRequests | None:
         assert resource_manager is resources
+        assert draft_len == runtime_draft_len
         shape = (num_tokens, num_gen_requests)
         requested.append(shape)
         if cache_flag is not None and num_gen_requests:
@@ -693,8 +699,8 @@ def test_attention_warmup_covers_enabled_request_phases(
         forward_warmup=runner._forward_warmup,
     )
 
-    # As the warmup decides: a capturable guided decoder rules out the generation and mixed
-    # shapes only, so the context shape still compiles the per-query context path.
+    # As the warmup decides: a capturable guided decoder rules out the general warmup, and with
+    # it the mixed shape, while the generation-only and context shapes still compile.
     can_run_general_warmup = general_warmup and not guided
     can_run_context_warmup = general_warmup
     warmup._run_attention_warmup(
@@ -705,7 +711,7 @@ def test_attention_warmup_covers_enabled_request_phases(
 
     expected_shapes = []
     if trtllm_backend:
-        if not guided and cache_flag is None:
+        if cache_flag is None:
             expected_shapes.append((total_draft_tokens + 1, 1))
         if can_run_context_warmup:
             expected_shapes.append((1, 0))
@@ -717,6 +723,116 @@ def test_attention_warmup_covers_enabled_request_phases(
     assert sorted(released) == expected_shapes
     assert graphs.cuda_graph_runner.enabled
     assert not runner._trtllm_gen_jit_warmup
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config,expected",
+    [
+        # Static draft length: one generation shape, as before.
+        (DraftTargetDecodingConfig(max_draft_len=3, speculative_model="dummy"), [(3, True)]),
+        # One-engine draft-target runs a schedule's draft lengths, and zero past its largest batch
+        # size (13 > 4), with speculation still on.
+        (
+            DraftTargetDecodingConfig(
+                max_draft_len=3, speculative_model="dummy", draft_len_schedule={2: 3, 4: 1}
+            ),
+            [(3, True), (1, True), (0, True)],
+        ),
+        # A schedule that covers max_batch_size (13) reaches neither zero nor the draft lengths of
+        # larger batch sizes.
+        (
+            DraftTargetDecodingConfig(
+                max_draft_len=3,
+                speculative_model="dummy",
+                draft_len_schedule={4: 3, 13: 2, 32: 1},
+            ),
+            [(3, True), (2, True)],
+        ),
+        # One-engine MTP translates max_concurrency to a schedule.
+        (MTPDecodingConfig(max_draft_len=3, max_concurrency=2), [(3, True), (0, True)]),
+        # The acceptance-rate gate drops the draft length to zero for good.
+        (
+            DraftTargetDecodingConfig(
+                max_draft_len=3,
+                speculative_model="dummy",
+                acceptance_rate_window_size=8,
+                acceptance_rate_threshold=0.5,
+            ),
+            [(3, True), (0, True)],
+        ),
+        # A drafter pads its drafts back to the static length...
+        (NGramDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 4: 1}), [(3, True)]),
+        # ...and runs without speculation where its schedule gives zero,
+        (
+            NGramDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 4: 0}),
+            [(3, True), (0, False)],
+        ),
+        # below its smallest batch size,
+        (
+            NGramDecodingConfig(max_draft_len=3, draft_len_schedule={2: 3, 4: 1}),
+            [(3, True), (0, False)],
+        ),
+        # above its max_concurrency,
+        (NGramDecodingConfig(max_draft_len=3, max_concurrency=2), [(3, True), (0, False)]),
+        # or once the acceptance-rate gate closes.
+        (
+            NGramDecodingConfig(
+                max_draft_len=3, acceptance_rate_window_size=8, acceptance_rate_threshold=0.5
+            ),
+            [(3, True), (0, False)],
+        ),
+    ],
+    ids=[
+        "static",
+        "schedule",
+        "schedule-covers-batch",
+        "mtp-max-concurrency",
+        "acceptance",
+        "drafter-schedule",
+        "drafter-schedule-zero",
+        "drafter-schedule-below-smallest",
+        "drafter-max-concurrency",
+        "drafter-acceptance",
+    ],
+)
+def test_attention_warmup_runs_each_generation_draft_len(
+    spec_config: DecodingBaseConfig, expected: list[tuple[int, bool]]
+) -> None:
+    """The generation kernels a JIT warmup forward compiles follow its query width, so a
+    generation request runs at every draft length a step can take."""
+    config = decoder_config(spec_config=spec_config)
+    batch = ScheduledRequests()
+    forward_warmup = Mock()
+    requests = Mock()
+    requests.create_warmup_request.return_value = batch
+    requests.release_batch_context.side_effect = lambda request, resources: contextlib.nullcontext(
+        request
+    )
+    warmup = decoder_warmup(config, dummy_requests=requests, forward_warmup=forward_warmup)
+    kv_cache_manager = Mock(is_context_only_cache=False)
+    kv_cache_manager.get_num_available_tokens.return_value = 8
+    resource_manager = Mock()
+    resource_manager.get_resource_manager.return_value = kv_cache_manager
+
+    with patch.object(torch.cuda, "synchronize"):
+        warmup._run_attention_warmup(resource_manager, can_run_general_warmup=False)
+
+    num_tokens = 1 + config.max_total_draft_tokens
+    assert requests.create_warmup_request.call_args_list == [
+        call(resource_manager, num_tokens=num_tokens, num_gen_requests=1, draft_len=draft_len)
+        for draft_len, _ in expected
+    ]
+    assert forward_warmup.call_args_list == [
+        call(
+            batch,
+            resource_manager,
+            enable_spec_decode=enable_spec_decode,
+            runtime_draft_len=draft_len,
+            trtllm_gen_jit_warmup=True,
+        )
+        for draft_len, enable_spec_decode in expected
+    ]
 
 
 def _context_only_warmup_requests(context_only: bool) -> Mock:
