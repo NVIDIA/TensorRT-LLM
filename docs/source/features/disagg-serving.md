@@ -301,6 +301,68 @@ curl http://localhost:8000/v1/completions \
     }' -w "\n"
 ```
 
+#### Splitting a Qwen3.5 prompt across workers
+
+For a single prompt on the context-first OpenAI proxy, choose one of the
+following fields on `/v1/completions` or `/v1/chat/completions`. Omit both
+fields to prefill the entire prompt on the context worker.
+
+| Request field | Context worker | Generation worker |
+| --- | --- | --- |
+| `"context_token_count": 3` | First three prompt tokens | Remaining prompt tokens |
+| `"prefill_backoff": 2` | All but the last two prompt tokens | Last two prompt tokens |
+| `"prefill_backoff": "auto"` | All but the model's required suffix | Required suffix |
+
+For example, the generation worker processes tokens 104 and 105 before sampling.
+
+```json
+{"model":"qwen","prompt":[101,102,103,104,105],"prefill_backoff":2,"max_tokens":16}
+```
+
+For either numeric option, use a positive integer smaller than the expanded
+prompt length. Supplying both fields in one request is an error.
+The context worker resolves the boundary once and sends it to generation.
+For Qwen3.5 GDN, `"auto"` reserves one token for the final recurrent update.
+The shared MTP layer needs one known lookahead token even at draft depth three.
+Automatic backoff does not search for video markers. If exactly 54 tokens
+follow the final marker, use `"prefill_backoff": 54` to leave all 54 for
+generation. If the suffix varies, use its actual length or the prefix count.
+
+Count tokens **after** applying the chat template and expanding all media.
+For video captioning, count through the final `<|vision_end|>` token, including
+the marker. Check the rendered order. Some Qwen templates place media before
+all text in a user message. Put fixed instructions in a system message when
+they must precede the video. Leave at least one text token for generation.
+The suffix must fit the generation worker's prefill token budget.
+
+Prompt splitting supports text and multimodal inputs on Qwen3.5 VLM workers
+(`Qwen3_5ForConditionalGeneration` and `Qwen3_5MoeForConditionalGeneration`).
+The text-only architectures `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`
+do not support this feature. When calling workers directly, set `stream: false`
+on the context request and relay the returned `disaggregated_params` to generation,
+including `split_mtp_enabled`. The generation worker rejects missing or mismatched
+MTP flags. For split requests, the native receiver also checks that the workers
+have the same KV layer count before publishing receive buffers.
+Clients can still stream generation through the proxy.
+
+Use KV cache manager V2, NIXL, block reuse disabled,
+beam width one, and no pipelined transfer, PP, CP or attention DP. Context logits
+and prompt embeddings are unsupported. Use matching architecture, tokenizer,
+KV dtype, scales, layout and MTP settings on both workers. The weights can
+differ, for example NVFP4 on context and MXFP8 on generation with FP8 KV.
+The context worker transfers attention KV, recurrent and convolution state,
+and, with one-model MTP, the draft layer KV. Its final MTP input uses the
+first known suffix token. Only the generation worker samples output tokens.
+
+Only the proxy accepts `context_token_count`. For direct worker calls, send
+the **full** prompt to context. Set top-level
+`prefill_backoff` to the suffix length or `"auto"`. Alternatively, set
+`disaggregated_params.remote_tail_start` to the prefix length.
+Omit `prefill_backoff` on generation. Relay the
+full returned token IDs and handoff parameters to generation, including the
+multimodal decode state for chat. Change `request_type` from `context_only`
+to `generation_only`. Use the same request ID for both calls.
+
 #### Responses API
 
 The disaggregated server also serves `/v1/responses`, with both `context_first` and `generation_first` scheduling, and `/v1/models`, which it answers from a context worker. A streamed response carries the generation worker's events unchanged. Unlike a single `trtllm-serve` instance, the disaggregated server keeps no response history:

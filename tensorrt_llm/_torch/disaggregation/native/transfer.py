@@ -104,7 +104,7 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_unique_pool_memory_descs,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, PromptSplit
 from tensorrt_llm._utils import CUASSERT, nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.logprobs import Logprob
@@ -4693,6 +4693,7 @@ class KVRecvTask(_LogicalTask):
         self._legacy_published = False
         # Sent in this task's REQUEST_DATA; see RecvReqInfo.prompt_embeds_digest.
         self._prompt_embeds_digest: Optional[bytes] = None
+        self._prompt_split = False
 
     def fail(self, exc: Exception) -> None:
         """Mark the task ERROR.
@@ -5058,6 +5059,16 @@ class Receiver(ReceiverBase):
                 if cached_error is not None:
                     raise PeerIncompatibleError(cached_error)
             peer_infos: RankInfo = self._get_sender_info(params)
+            if task._prompt_split:
+                # Folded MTP layers count as target layers. A partial transfer
+                # would leave part of the prefix KV uninitialized on decode.
+                local = self._registrar.self_rank_info.layer_num_per_pp
+                remote = peer_infos.layer_num_per_pp
+                if local != remote:
+                    raise PeerIncompatibleError(
+                        "Prompt split requires matching KV layers and MTP settings "
+                        f"(context={remote}, generation={local})"
+                    )
             if protected_context_first:
                 try:
                     validate_context_first_peer(self._registrar.self_rank_info, peer_infos)
@@ -5698,11 +5709,13 @@ class RxSession(RxSessionBase):
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
         prompt_embeds_digest: Optional[bytes],
+        prompt_split: bool = False,
     ):
         super().__init__(receiver, SessionArgsBase(params, prompt_len=prompt_len))
         self._timeout_s = timeout_s
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
         self._prompt_embeds_digest = prompt_embeds_digest
+        self._prompt_split = prompt_split
         # The first accepted auxiliary SUCCESS's first-token logprobs.
         self._first_gen_log_probs: Optional[list] = None
         self._enforce_physical_ownership = Receiver.ownership_enabled(
@@ -6022,6 +6035,7 @@ class RxSession(RxSessionBase):
         task.bind_logical_outcomes(self._logical_outcomes)
         task._enforce_physical_ownership = self._enforce_physical_ownership
         task._prompt_embeds_digest = self._prompt_embeds_digest
+        task._prompt_split = self._prompt_split
         self._kv_tasks.append(task)
         self._receiver.dispatch_task(task)
 
@@ -6044,6 +6058,7 @@ class RxSession(RxSessionBase):
             task.bind_logical_outcomes(self._logical_outcomes)
             task._enforce_physical_ownership = self._enforce_physical_ownership
             task._prompt_embeds_digest = self._prompt_embeds_digest
+            task._prompt_split = self._prompt_split
             task.begin_publication()
             self._kv_tasks.append(task)
             if self._retirement is not None and chunk.is_last:
@@ -7115,6 +7130,7 @@ class TransferWorker:
             request_id=request.py_request_id,
             params=params,
             receiver=self._receiver,
+            prompt_split=isinstance(getattr(request, "py_prompt_split", None), PromptSplit),
             aux_buffer=self._aux_buffer,
             timeout_s=self._config.rx_timeout_s,
             prompt_len=request.prompt_len,

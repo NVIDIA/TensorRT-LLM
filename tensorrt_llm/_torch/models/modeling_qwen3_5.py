@@ -814,7 +814,22 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
+    def validate_prompt_suffix(self, suffix: list[int]) -> None:
+        """All visual inputs and their end markers must stay on context."""
+        if None in self._disagg_prefix_token_ids:
+            raise ValueError("Prompt split requires configured visual token IDs")
+        if any(token in suffix for token in self._disagg_prefix_token_ids):
+            raise ValueError("Prompt split must follow the last vision end token")
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
+        # The VLM wrapper switches to the text config during initialization.
+        config = model_config.pretrained_config
+        self._disagg_prefix_token_ids = (
+            getattr(config, "image_token_id", None),
+            getattr(config, "video_token_id", None),
+            getattr(config, "vision_start_token_id", None),
+            getattr(config, "vision_end_token_id", None),
+        )
         kwargs["vision_model_class"] = Qwen3VisionModel
         kwargs["disable_fuse_rope"] = kwargs.get("disable_fuse_rope", False)
         super().__init__(model_config, *args, **kwargs)

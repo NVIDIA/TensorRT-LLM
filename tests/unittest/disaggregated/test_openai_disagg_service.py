@@ -79,6 +79,13 @@ from tensorrt_llm.serve.postprocess_handlers import (
     chat_response_post_processor,
     completion_response_post_processor,
 )
+from tensorrt_llm.serve.prompt_split import (
+    apply_prefill_backoff,
+    attach_split_state,
+    prepare_prompt_split,
+    resolve_prompt_split,
+    validate_split_media,
+)
 from tensorrt_llm.serve.responses_utils import _format_sse_event
 from tensorrt_llm.serve.router import KvCacheAwareRouter, Router
 
@@ -337,6 +344,178 @@ async def _mock_streaming_response(chunks):
         yield chunk
 
 
+@pytest.mark.asyncio
+async def test_prompt_split_requires_context_first(monkeypatch) -> None:
+    request = CompletionRequest(model="test-model", prompt=[1, 2], context_token_count=1)
+    with pytest.raises(HTTPException) as error:
+        await _make_service("generation_first")._send_disagg_request_gen_first(request)
+    assert error.value.status_code == 400
+    monkeypatch.setenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", "1")
+    with pytest.raises(HTTPException) as error:
+        await _make_service("context_first")._check_gen_only_disagg(request)
+    assert error.value.status_code == 400
+    assert request.disaggregated_params is None
+    with pytest.raises(ValueError, match="context_token_count"):
+        CompletionRequest(model="test-model", prompt=[1, 2], context_token_count=0)
+
+
+def test_prefill_backoff_validation() -> None:
+    for invalid in (True, 0, -1, 1.5, "2", "vision_end"):
+        with pytest.raises(ValueError, match="prefill_backoff"):
+            CompletionRequest(model="test", prompt=[1, 2], prefill_backoff=invalid)
+    with pytest.raises(ValueError, match="only one"):
+        ChatCompletionRequest(
+            model="test", messages=[], context_token_count=1, prefill_backoff="auto"
+        )
+    with pytest.raises(ValueError, match="single prompt"):
+        CompletionRequest(model="test", prompt=["one", "two"], prefill_backoff=1)
+    with pytest.raises(ValueError, match="single prompt"):
+        CompletionRequest(model="test", prompt=[[1, 2], [3, 4]], context_token_count=1)
+    with pytest.raises(ValueError, match="single prompt"):
+        CompletionRequest(
+            model="test",
+            prompt=["one", "two"],
+            disaggregated_params={"request_type": "context_only", "remote_tail_start": 1},
+        )
+    with pytest.raises(ValueError, match="does not support prompt_embeds"):
+        CompletionRequest(model="test", prompt_embeds="AA==", prefill_backoff="auto")
+    params = LlmDisaggregatedParams(request_type="context_only")
+    with pytest.raises(ValueError, match="nonempty"):
+        apply_prefill_backoff(params, 2, 2)
+    apply_prefill_backoff(params, 5, 2)
+    assert params.remote_tail_start == 3
+    with pytest.raises(ValueError, match="remote_tail_start"):
+        apply_prefill_backoff(params, 5, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backoff", [2, "auto"])
+async def test_prefill_backoff_handoff(backoff: int | str) -> None:
+    service = _make_service("context_first")
+    request = ChatCompletionRequest(
+        model="test", messages=[{"role": "user", "content": "describe"}], prefill_backoff=backoff
+    )
+    assert await service._check_conditional_disagg(request, 42) == (None, True)
+    with pytest.raises(HTTPException) as error:
+        await _make_service("generation_first")._send_disagg_request_gen_first(request)
+    assert error.value.status_code == 400
+    ctx = service._get_ctx_request(request, 42)
+    assert ctx.prefill_backoff == backoff
+    assert ctx.disaggregated_params.remote_tail_start is None
+    response = _make_chat_response("length")
+    response.usage.prompt_tokens = 3
+    params = response.choices[0].disaggregated_params
+    params.remote_tail_start = None if backoff == "auto" else 2
+    with pytest.raises(HTTPException) as error:
+        service._get_gen_request(request.model_copy(), response, 42)
+    assert error.value.status_code == 502
+    params.remote_tail_start = 2 if backoff == "auto" else 1
+    params.first_gen_tokens = []
+    gen = service._get_gen_request(request, response, 42)
+    assert request.prefill_backoff == backoff
+    assert request.disaggregated_params is None
+    assert params.request_type == "context_only"
+    assert service._get_ctx_request(request, 43).prefill_backoff == backoff
+    assert gen.prefill_backoff is None
+    assert gen.disaggregated_params.remote_tail_start == (2 if backoff == "auto" else 1)
+
+
+@pytest.mark.parametrize("source_mtp", [False, True])
+def test_split_worker_contract(source_mtp: bool) -> None:
+    config = SimpleNamespace(model_type="qwen3_5")
+    request = ChatCompletionRequest(model="test", messages=[], prefill_backoff="auto", stream=True)
+    service = _make_service("context_first")
+    ctx = service._get_ctx_request(request, 42)
+    assert prepare_prompt_split(ctx, config, mtp_enabled=source_mtp) == 1
+    with pytest.raises(ValueError, match="supported"):
+        prepare_prompt_split(ctx, SimpleNamespace(model_type="qwen3_5_text"), mtp_enabled=False)
+    ctx.stream = True
+    with pytest.raises(ValueError, match="stream=False"):
+        prepare_prompt_split(ctx, config, mtp_enabled=source_mtp)
+    response = _make_chat_response("length")
+    response.usage.prompt_tokens = 3
+    params = response.choices[0].disaggregated_params
+    params.remote_tail_start = 2
+    attach_split_state(response, mtp_enabled=source_mtp, decode_state={"x": 1})
+    gen = service._get_gen_request(request, response, 42)
+    assert gen.stream
+    assert gen.disaggregated_params.multimodal_decode_state == {"x": 1}
+    assert prepare_prompt_split(gen, config, mtp_enabled=source_mtp) is None
+    with pytest.raises(ValueError, match="matching MTP"):
+        prepare_prompt_split(gen, config, mtp_enabled=not source_mtp)
+    gen.disaggregated_params.split_mtp_enabled = None
+    with pytest.raises(ValueError, match="matching MTP"):
+        prepare_prompt_split(gen, config, mtp_enabled=source_mtp)
+
+
+def test_split_media_requires_portable_positions() -> None:
+    config = SimpleNamespace(model_type="qwen3_5", vision_start_token_id=10, vision_end_token_id=12)
+    request = ChatCompletionRequest(model="test", messages=[], prefill_backoff="auto")
+    service = _make_service("context_first")
+    ctx = service._get_ctx_request(request, 42)
+    with pytest.raises(ValueError, match="context preprocessing"):
+        validate_split_media(ctx, config, can_preprocess=False, has_media=True)
+    response = _make_chat_response("length", prompt_token_ids=[10, 11, 12, 3])
+    response.usage.prompt_tokens = 4
+    response.choices[0].disaggregated_params.remote_tail_start = 3
+    attach_split_state(response, mtp_enabled=False)
+    gen = service._get_gen_request(request, response, 42)
+    with pytest.raises(ValueError, match="Missing multimodal_decode_state"):
+        validate_split_media(gen, config, can_preprocess=True, has_media=False)
+    gen.disaggregated_params.multimodal_decode_state = {"mrope_config": {}}
+    with pytest.raises(ValueError, match="Cannot restore"):
+        validate_split_media(gen, config, can_preprocess=False, has_media=False)
+    validate_split_media(gen, config, can_preprocess=True, has_media=False)
+    gen.disaggregated_params.multimodal_decode_state = None
+    gen.prompt_token_ids = [1, 2, 3, 4]
+    validate_split_media(gen, config, can_preprocess=True, has_media=False)
+
+
+def test_missing_split_handoff() -> None:
+    response = _make_chat_response("length")
+    response.choices[0].disaggregated_params = None
+    with pytest.raises(ValueError, match="Missing disaggregated_params"):
+        attach_split_state(response, mtp_enabled=False, decode_state={"x": 1})
+    response.choices.clear()
+    with pytest.raises(ValueError, match="Missing disaggregated_params"):
+        attach_split_state(response, mtp_enabled=False)
+
+
+def test_split_chat_relays_boundary_and_multimodal_state() -> None:
+    service = _make_service("context_first")
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "describe"}],
+        context_token_count=2,
+    )
+    ctx = service._get_ctx_request(request, 42)
+    with pytest.raises(ValueError, match="proxy"):
+        resolve_prompt_split(request, None, None)
+    assert ctx.context_token_count is None
+    assert ctx.disaggregated_params.remote_tail_start == 2
+    response = _make_chat_response("length")
+    params = response.choices[0].disaggregated_params
+    with pytest.raises(HTTPException) as error:
+        service._get_gen_request(request.model_copy(), response, 42)
+    assert error.value.status_code == 502
+    with pytest.raises(ValueError, match="Unexpected multimodal decode state"):
+        type(params).model_validate(dict(params.model_dump(), multimodal_decode_state={"x": 1}))
+    params.remote_tail_start = 2
+    params.multimodal_decode_state = {"mrope_config": {}}
+    params.first_gen_tokens = []
+    assert service._need_gen(response)
+    gen = service._get_gen_request(request, response, 42)
+    assert gen.context_token_count is None
+    assert gen.prompt_token_ids == [1, 2, 3]
+    assert (
+        type(params)
+        .model_validate_json(gen.disaggregated_params.model_dump_json())
+        .remote_tail_start
+        == 2
+    )
+    assert gen.disaggregated_params.multimodal_decode_state == {"mrope_config": {}}
+
+
 def test_get_gen_request_uses_ctx_response_prompt_token_ids_for_chat():
     service = _make_service("context_first")
     ctx_prompt_token_ids = [101, 102, 103]
@@ -434,6 +613,9 @@ def test_get_ctx_request_isolates_subagent_affinity_from_gen():
     service._strip_gen_subagent_affinity(gen_req)
 
     assert gen_req.conversation_params.subagent_affinity_id is None
+    assert (
+        service._get_ctx_request(request, 43).conversation_params.subagent_affinity_id == "parent"
+    )
     # Stripping gen did not disturb the ctx copy's parent pin.
     assert ctx_request.conversation_params.subagent_affinity_id == "parent"
 
@@ -1263,6 +1445,13 @@ def test_generation_chat_postprocessor_rewrites_usage_from_output_disaggregated_
 
 class TestVerifyCtxResponseDiagnostics:
     """Test enriched error messages in _verify_ctx_response (TRTLLM-11123)."""
+
+    @pytest.mark.asyncio
+    async def test_empty_context_choices(self):
+        response = _make_chat_response("length")
+        response.choices.clear()
+        with pytest.raises(ValueError, match="no choices"):
+            await _make_service("context_first")._verify_ctx_response(response)
 
     @pytest.mark.asyncio
     async def test_missing_disagg_params_includes_finish_reason(self):

@@ -1424,3 +1424,17 @@ def test_k31_strict_required_arguments(arguments, accepted):
         )
         == accepted
     )
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+def test_qwen_prompt_backoff_uses_mtp_layers_not_draft_depth(model_type: str) -> None:
+    extension = serving_extensions.get_serving_extension(model_type)
+
+    config = SimpleNamespace(text_config=SimpleNamespace(mtp_num_hidden_layers=1))
+    assert extension.prefill_backoff(config, mtp_enabled=False) == 1
+    assert extension.prefill_backoff(config, mtp_enabled=True) == 1
+    del config.text_config.mtp_num_hidden_layers
+    assert extension.prefill_backoff(config, mtp_enabled=True) == 1
+    config.text_config.mtp_num_hidden_layers = 2
+    with pytest.raises(ValueError, match="single shared MTP"):
+        extension.prefill_backoff(config, mtp_enabled=True)

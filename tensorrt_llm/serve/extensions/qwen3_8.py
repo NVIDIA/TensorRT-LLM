@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Serving extension for Qwen3.8 checkpoints (``qwen3_5_moe_text`` and Jinja ``qwen4_exp``)."""
+"""Serving extensions for Qwen3.5 VLMs and Qwen3.8 checkpoints."""
 
 from typing import Any, Dict, Optional
 
@@ -68,6 +68,29 @@ def apply_qwen38_chat_extensions(request: ChatCompletionRequest) -> None:
     if changed:
         request.chat_template_kwargs = kwargs
         request.injected_chat_template_kwargs = sorted(set(injected) & set(kwargs)) or None
+
+
+@register_serving_extension(model_types=("qwen3_5", "qwen3_5_moe"))
+class Qwen35VLServingExtension(ServingExtension):
+    """Full-layer prompt handoff for Qwen3.5 vision-language checkpoints."""
+
+    supports_prompt_split = True
+
+    def requires_split_decode_state(self, model_config: Any, token_ids: list[int]) -> bool:
+        # Media placeholder IDs can be expanded, but vision delimiters survive expansion.
+        return any(
+            token_id in token_ids
+            for token_id in (model_config.vision_start_token_id, model_config.vision_end_token_id)
+        )
+
+    def prefill_backoff(self, model_config: Any, *, mtp_enabled: bool) -> int:
+        """Leave one GDN update and enough known tokens for MTP lookahead."""
+        # Qwen3Next reuses one MTP layer at every draft step. Older configs
+        # can omit the layer count. GDN and MTP both need the same last token.
+        text_config = getattr(model_config, "text_config", None) or model_config
+        if mtp_enabled and getattr(text_config, "mtp_num_hidden_layers", 1) != 1:
+            raise ValueError("Prompt split requires a single shared MTP layer")
+        return 1
 
 
 @register_serving_extension(

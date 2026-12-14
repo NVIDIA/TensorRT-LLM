@@ -47,7 +47,7 @@ from openai.types.responses.response import IncompleteDetails, ToolChoice
 from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import ReasoningEffort
-from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
+from pydantic import (AliasChoices, BaseModel, ConfigDict, Field, JsonValue,
                       NonNegativeInt, PositiveInt, PrivateAttr, field_validator,
                       model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
@@ -330,6 +330,13 @@ class DisaggregatedParams(OpenAIBaseModel):
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None
     ctx_usage: Optional[UsageInfo] = None
+    split_mtp_enabled: Optional[bool] = Field(
+        default=None,
+        strict=True,
+        description="Whether a split context handoff includes shared MTP KV.")
+    multimodal_decode_state: Optional[Dict[str, JsonValue]] = Field(
+        default=None,
+        description="Portable position metadata for split multimodal prompts.")
     remote_tail_start: Optional[NonNegativeInt] = Field(
         default=None,
         description=
@@ -355,6 +362,15 @@ class DisaggregatedParams(OpenAIBaseModel):
 
     @model_validator(mode="after")
     def validate_multimodal_spans(self) -> "DisaggregatedParams":
+        if self.split_mtp_enabled is not None and (
+                self.remote_tail_start is None or self.request_type
+                not in ("context_only", "generation_only")):
+            raise ValueError("Unexpected split MTP metadata")
+        if self.multimodal_decode_state is not None and (
+                not self.multimodal_decode_state
+                or self.remote_tail_start is None or self.request_type
+                not in ("context_only", "generation_only")):
+            raise ValueError("Unexpected multimodal decode state")
         if (self.multimodal_positions is None) != (self.multimodal_lengths
                                                    is None):
             raise ValueError(
@@ -803,7 +819,29 @@ def _record_sampling_params_request_fields(
         if getattr(request, field_name, None) is not None)
 
 
-class CompletionRequest(OpenAIBaseModel):
+class _PromptSplitRequest(OpenAIBaseModel):
+    context_token_count: Optional[int] = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        description="Disaggregated proxy only. Number of expanded prompt "
+        "tokens to prefill on the context worker. Leave a nonempty text suffix."
+    )
+    prefill_backoff: Optional[Union[Annotated[
+        int, Field(strict=True, gt=0)], Literal["auto"]]] = Field(
+            default=None,
+            description="Number of expanded prompt tokens left for generation, "
+            "or 'auto' for the model's recurrent and MTP requirements.")
+
+    @model_validator(mode="after")
+    def validate_prompt_split(self) -> "_PromptSplitRequest":
+        if self.prefill_backoff is not None and self.context_token_count is not None:
+            raise ValueError(
+                "Set only one of prefill_backoff and context_token_count")
+        return self
+
+
+class CompletionRequest(_PromptSplitRequest):
     kv_hints: Optional[KvHintsEnvelope] = Field(
         default=None,
         repr=False,
@@ -1035,6 +1073,19 @@ class CompletionRequest(OpenAIBaseModel):
         if data.get("suffix"):
             raise ValueError("suffix is not supported")
         return data
+
+    @model_validator(mode="after")
+    def check_split_prompt(self) -> "CompletionRequest":
+        if (self.prefill_backoff is None and self.context_token_count is None
+                and (self.disaggregated_params is None
+                     or self.disaggregated_params.remote_tail_start is None)):
+            return self
+        if self.prompt_embeds is not None:
+            raise ValueError("Prompt split does not support prompt_embeds")
+        if (isinstance(self.prompt, list) and len(self.prompt) > 1
+                and not isinstance(self.prompt[0], int)):
+            raise ValueError("Prompt split requires a single prompt")
+        return self
 
     @model_validator(mode="after")
     def check_prompt_embeds(self) -> "CompletionRequest":
@@ -1333,7 +1384,7 @@ class ChatCompletionThinkingParam(OpenAIBaseModel):
     effort: Optional[Literal["low", "high", "max"]] = None
 
 
-class ChatCompletionRequest(OpenAIBaseModel):
+class ChatCompletionRequest(_PromptSplitRequest):
     kv_hints: Optional[KvHintsEnvelope] = Field(
         default=None,
         repr=False,

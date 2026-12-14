@@ -88,6 +88,16 @@ class ServingExtension:
     # a server-level ``chat_template`` is ignored with a warning.
     ignores_server_chat_template: bool = False
 
+    supports_prompt_split = False
+
+    def requires_split_decode_state(self, model_config: Any, token_ids: List[int]) -> bool:
+        """Whether a split prompt needs position metadata on the generation worker."""
+        return False
+
+    def prefill_backoff(self, model_config: Any, *, mtp_enabled: bool) -> Optional[int]:
+        """Return the minimum known suffix length, or None when automatic backoff is unavailable."""
+        return None
+
     def render_prompt(
         self, request: "ChatCompletionRequest", res: Any = None
     ) -> Optional[List[int]]:

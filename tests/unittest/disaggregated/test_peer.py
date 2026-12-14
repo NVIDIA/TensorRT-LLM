@@ -769,6 +769,62 @@ def test_receiver_rejects_view_mismatch_before_registration(
         receiver.shutdown()
 
 
+@pytest.mark.parametrize("source_layers, destination_layers", [(64, 65), (65, 64)])
+def test_prompt_split_rejects_missing_or_extra_folded_mtp_layer(
+    monkeypatch: pytest.MonkeyPatch, source_layers: int, destination_layers: int
+) -> None:
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        PeerIncompatibleError,
+        TaskStatus,
+        TransferWorker,
+    )
+    from tensorrt_llm._torch.pyexecutor.llm_request import PromptSplit
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+
+    local = make_rankinfo(tp_size=1, layer_num_per_pp=[destination_layers])
+    peer = make_rankinfo(instance_name="source", tp_size=1, layer_num_per_pp=[source_layers])
+    receiver, _, _ = _make_receiver_for_view_validation(
+        monkeypatch, _make_peer_registrar(local), {}, False
+    )
+    monkeypatch.setattr(receiver, "_get_sender_info", lambda params: peer)
+    worker = SimpleNamespace(
+        _receiver=receiver, _aux_buffer=None, _config=SimpleNamespace(rx_timeout_s=10)
+    )
+    request = SimpleNamespace(
+        py_request_id=1,
+        prompt_len=3,
+        py_prompt_split=PromptSplit("destination", 2),
+        py_disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            disagg_request_id=1,
+            ctx_dp_rank=0,
+            schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+            remote_tail_start=2,
+        ),
+    )
+    chunk = Chunk(
+        block_ids_per_layer_groups=[np.array([0], dtype=np.int64)],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=2),
+        is_last=True,
+    )
+    try:
+        session = TransferWorker.create_rx_session(worker, request)
+        try:
+            session.receive(chunk)
+            (task,) = session._kv_tasks
+            assert task.status == TaskStatus.ERROR
+            assert isinstance(task._exception, PeerIncompatibleError)
+            assert "MTP settings" in str(task._exception)
+            receiver._request_sender_data.assert_not_called()
+        finally:
+            session.close()
+    finally:
+        receiver.shutdown()
+
+
 def _make_mamba_stage_page_table(
     *,
     attn_global_ids: list[int],

@@ -33,7 +33,9 @@ from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    PromptSplit,
     get_draft_token_length,
+    get_remote_tail_mode,
     rewind_context_after_cache_drop,
 )
 from . import ctx_decoder_batch
@@ -374,6 +376,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             and not enable_recompute_pause
             and not (isinstance(pp_size, int) and pp_size > 1)
         )
+        self._last_batch_prefix_only = False
         # Context request ids scheduled in the last two passes. The overlap
         # executor schedules a pass while the previous pass's batch may still run
         # on the GPU (a batch that cannot queue under attention DP does not run
@@ -729,7 +732,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         req: LlmRequest, defer_remote_tail_context: bool, exclusive_remote_mode
     ) -> bool:
         """The pass-invariant phase 2 filters a request must clear to be offered a chunk."""
-        remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
+        remote_mode = get_remote_tail_mode(req)
         if defer_remote_tail_context and remote_mode is not None:
             return False
         return exclusive_remote_mode is None or remote_mode == exclusive_remote_mode
@@ -749,7 +752,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         An atomic destination replay and a pre-grown SWA chunk must run at their
         exact size, so the fairness cap leaves them to the token budget alone.
         """
-        if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
+        if get_remote_tail_mode(req) == "destination":
             return False
         return self._pregrown_context_tokens(req) == 0
 
@@ -810,7 +813,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             if not req.is_attention_dp_dummy
             and req.state_value == self._context_init_state_value
             and req.request_id not in inflight_ids
-            and req.py_csa2_remote_tail_mode is None
+            and get_remote_tail_mode(req) is None
         ]
         if self._ctx_demote_uncached_tokens:
             kept, demoted = [], []
@@ -939,6 +942,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         ) = self._schedule_loop(
             active_requests, inflight_request_ids, transfer_held_requests=held_requests
         )
+        split = getattr(scheduled_ctx[0], "py_prompt_split", None) if scheduled_ctx else None
+        self._last_batch_prefix_only = isinstance(split, PromptSplit) and split.mode == "source"
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
         if self._ctx_only_preempt:
@@ -1092,21 +1097,33 @@ class KVCacheV2Scheduler(RequestScheduler):
         requests_list = self._filter_remote_tail_phase_requests(list(active_requests))
         if self._gen_paused_ids:
             requests_list = self._filter_paused_requests(requests_list)
+        prefer_regular = False
         exclusive_remote_mode = None
         if not defer_remote_tail_context and self.remote_tail_phase is not RemoteTailPhase.DECODE:
             # Only context requests can carry an exclusive mode, so test the state
             # first: during decode every request fails it, one cheap compare each.
             context_init_state_value = self._context_init_state_value
-            exclusive_remote_mode = next(
+            source = next(
                 (
-                    getattr(req, "py_csa2_remote_tail_mode", None)
+                    req
                     for req in requests_list
                     if req.state_value == context_init_state_value
-                    and getattr(req, "py_csa2_remote_tail_mode", None) == "source"
+                    and get_remote_tail_mode(req) == "source"
                     and req.request_id not in inflight_request_ids
                 ),
                 None,
             )
+
+            if source is not None:
+                # Alternate isolated prefix batches with regular work under sustained load.
+                # CSA2 and synchronized remote-tail phases retain their own ordering.
+                prefer_regular = (
+                    self.remote_tail_phase is None
+                    and self._last_batch_prefix_only
+                    and isinstance(getattr(source, "py_prompt_split", None), PromptSplit)
+                )
+                if not prefer_regular:
+                    exclusive_remote_mode = "source"
 
         # Opt-in: prioritize disagg-gen first-token requests (see __init__).
         # py_decoding_iter == 0 covers DISAGG_GENERATION_INIT /
@@ -1390,6 +1407,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if self._ctx_shortest_first and len(pending_ctx) > 1:
             pending_ctx = self._order_ctx_shortest_first(pending_ctx)
+        if prefer_regular and len(pending_ctx) > 1:
+            pending_ctx = sorted(pending_ctx, key=lambda r: get_remote_tail_mode(r) == "source")
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
@@ -1503,7 +1522,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if req.py_request_id in preempted_ids:
                     uncount(req)
                     continue
-                remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
+                remote_mode = get_remote_tail_mode(req)
+                if scheduled_gen and remote_mode == "source":
+                    uncount(req)
+                    continue
                 if defer_remote_tail_context and remote_mode is not None:
                     continue
                 if exclusive_remote_mode is not None and remote_mode != exclusive_remote_mode:
@@ -2627,7 +2649,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
         # a longer chunk would grow the capacity again before the history catches up.
         pregrown = self._pregrown_context_tokens(req)
-        destination = req.py_csa2_remote_tail_mode == "destination"
+        destination = get_remote_tail_mode(req) == "destination"
         limit = None if pregrown > 0 or destination else self._context_chunk_limit()
         sizing_budget = (
             hard_budget
@@ -3552,7 +3574,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         return (
             req.is_context_only_request is True
             and req.is_context_init_state
-            and getattr(req, "py_csa2_remote_tail_mode", None) is None
+            and get_remote_tail_mode(req) is None
             and rid not in self._ctx_scheduled_last
             and rid not in self._ctx_scheduled_prev
             and rid not in self._ctx_launched

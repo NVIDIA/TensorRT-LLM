@@ -152,6 +152,7 @@ from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+    get_remote_tail_start,
     rewind_context_after_cache_drop,
 )
 from ..resource_manager import (
@@ -8639,7 +8640,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Disaggregated helix requests carry the rank-local strided slice in
         # prompt_len; total_input_len_cp holds the full prompt under both
         # helix modes, so the global ledger sizes off it.
-        remote_tail_start = getattr(req, "py_csa2_remote_tail_start", None)
+        remote_tail_start = get_remote_tail_start(req)
         history_len = (
             remote_tail_start
             if remote_tail_start is not None

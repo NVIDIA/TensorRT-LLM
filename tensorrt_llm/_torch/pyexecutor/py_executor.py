@@ -151,8 +151,9 @@ from .kv_cache_stats import (ConversationActivityStats,
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           ExecutorRequest, LlmRequest, LlmRequestState,
                           LlmResponse, MultimodalEncoderRequestError,
-                          SequenceGroupState, generation_progress,
+                          PromptSplit, SequenceGroupState, generation_progress,
                           get_draft_token_length, get_mm_pending_items,
+                          get_remote_tail_mode, get_remote_tail_start,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -785,6 +786,10 @@ class _ADPLoopHeadResult:
     any_timeout: bool
     rank_states: List
     timed_out_requests: List[LlmRequest]
+
+
+class _PrefixOnlyState(SampleState):
+    """Completion event for a context batch that produced KV without sampling."""
 
 
 @dataclasses.dataclass
@@ -10569,6 +10574,50 @@ class PyExecutor:
                 f"the limit value ({min(limits.values())}) of one encoder "
                 f"iteration ({details}).")
 
+    def _configure_prompt_split(self, request: LlmRequest, start: int) -> None:
+        """Schedule an explicit full-layer prefix and a text-only suffix."""
+        params = request.py_disaggregated_params
+        validate_suffix = getattr(self.model_engine.model,
+                                  "validate_prompt_suffix", None)
+        if validate_suffix is None:
+            raise ValueError("Model does not support an explicit prompt split")
+        if not 0 < start < request.prompt_len:
+            raise ValueError(
+                f"remote_tail_start must be between 1 and {request.prompt_len - 1}"
+            )
+        if (params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                or self.kv_cache_transceiver is None
+                or self.kv_cache_transceiver.pipeline_transfer_enabled
+                or not self._is_kv_manager_v2 or self.enable_kv_cache_reuse
+                or self.dist.pp_size > 1 or self.dist.cp_size > 1
+                or self.enable_attention_dp):
+            raise ValueError(
+                "Prompt split requires context-first KV V2 transfer without "
+                "block reuse, pipelined transfer, PP, CP or attention DP")
+        if (request.py_beam_width != 1 or request.py_return_context_logits
+                or getattr(request, "py_prompt_embeds", None) is not None):
+            raise ValueError(
+                "Prompt split requires beam width 1 without context logits or prompt embeddings"
+            )
+        spec = self.model_engine.spec_config
+        if spec is not None and not spec.spec_dec_mode.is_mtp_eagle_one_model():
+            raise ValueError("Prompt split supports only one-model MTP")
+        suffix = request.get_tokens_range(0, start, request.prompt_len)
+        validate_suffix(suffix)
+        if request.is_context_only_request:
+            mode = "source"
+        elif request.is_generation_only_request:
+            if params.first_gen_tokens or params.draft_tokens:
+                raise ValueError("Prompt split cannot include generated tokens")
+            mode = "destination"
+            for limit in (self.max_num_tokens,
+                          getattr(self.scheduler, "max_context_length", None)):
+                if limit is not None and request.prompt_len - start > limit:
+                    raise ValueError("Prompt suffix exceeds the prefill budget")
+        else:
+            raise ValueError("Prompt split requires a disaggregated request")
+        request.py_prompt_split = PromptSplit(mode=mode, start=start)
+
     def _configure_csa2_remote_tail(self, request: LlmRequest) -> None:
         """Attach the model-derived remote-tail contract to a disagg request."""
         causal_model = getattr(self.model_engine, "model", None)
@@ -10638,6 +10687,9 @@ class PyExecutor:
             params.remote_tail_start = max(0, request.prompt_len - window)
 
         if request_type == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY:
+            if params.remote_tail_start is not None:
+                raise ValueError(
+                    "CSA2 replay does not accept an explicit prompt split")
             mode = "source"
             remote_tail_start = max(0, request.prompt_len - window)
         elif (request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
@@ -10727,6 +10779,10 @@ class PyExecutor:
 
             validate_confidence_request(self.model_engine.spec_config, request)
         self._configure_csa2_remote_tail(request)
+        params = request.py_disaggregated_params
+        if (params is not None and params.remote_tail_start is not None
+                and request.py_csa2_remote_tail_mode is None):
+            self._configure_prompt_split(request, params.remote_tail_start)
         retention = request.kv_cache_retention_config
         if self._is_kv_manager_v2 and retention is not None:
             if retention.transfer_mode != KvCacheTransferMode.DRAM:
@@ -13757,11 +13813,13 @@ class PyExecutor:
     def _activate_completed_remote_tails(self) -> None:
         """Make completed generation-side handoffs schedulable as local context."""
         for req in self.active_requests:
-            if (getattr(req, "py_csa2_remote_tail_mode", None) != "destination"
+            if (get_remote_tail_mode(req) != "destination"
                     or not req.is_disagg_generation_transmission_complete):
                 continue
             req.state = LlmRequestState.CONTEXT_INIT
-            req.context_current_position = req.py_csa2_remote_tail_start
+            start = get_remote_tail_start(req)
+            assert start is not None
+            req.context_current_position = start
             req.context_chunk_size = 0
             req.decoding_iter = 0
             req.py_decoding_iter = 0
@@ -13937,7 +13995,7 @@ class PyExecutor:
         completed_receives = self.disagg.completed_gen_receives(scheduled_batch)
         cache_trans_complete_requests = [
             req for req in completed_receives
-            if getattr(req, "py_csa2_remote_tail_mode", None) != "destination"
+            if get_remote_tail_mode(req) != "destination"
         ]
         if not cache_trans_complete_requests:
             return
@@ -13959,7 +14017,7 @@ class PyExecutor:
                                        cache_trans_complete_requests)
 
         for req in completed_receives:
-            if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
+            if get_remote_tail_mode(req) == "destination":
                 raise RuntimeError(
                     "remote-tail request reached generation scheduling before activation"
                 )
@@ -14607,8 +14665,26 @@ class PyExecutor:
                       batch_outputs) -> SampleState | None:
         """Handle model outputs and submit asynchronous token sampling."""
         self._maybe_record_hang_diagnostic_phase("sampling", scheduled_batch)
+        contexts = scheduled_batch.context_requests if batch_outputs is not None else []
+        prefix_only = bool(contexts) and contexts[0].py_is_disagg_prefix_only
+        if prefix_only and (scheduled_batch.generation_requests
+                            or not all(req.py_is_disagg_prefix_only
+                                       for req in contexts)):
+            self._maybe_record_hang_diagnostic_phase("sampling_error",
+                                                     scheduled_batch)
+            self._handle_errors(
+                "Prefix-only sampling requires an isolated batch",
+                requests=scheduled_batch.all_requests(),
+                charge_budget=False)
+            return None
         try:
             if batch_outputs is not None:
+                if prefix_only:
+                    event = torch.cuda.Event()
+                    event.record()
+                    return _PrefixOnlyState(
+                        requests=[],
+                        sampler_event=SamplerEvent(cuda_event=event))
                 num_context_logits_prefix_sum = [0]
                 prefix_sum = 0
                 num_context_tokens = 0
@@ -14674,6 +14750,9 @@ class PyExecutor:
                          resource_manager: Optional[ResourceManager] = None):
         """Apply sampled results and route sampling errors to the executor."""
         try:
+            if isinstance(sample_state, _PrefixOnlyState):
+                sample_state.sampler_event.synchronize()
+                return
             self.sampler.update_requests(sample_state, resource_manager)
             failing = self._nonfinite_failing_ids(sample_state)
             for request in sample_state.requests if failing else ():
@@ -16189,8 +16268,8 @@ class PyExecutor:
                 # token has already been emitted previously
                 if request.is_disagg_generation_transmission_in_progress or (
                         not self.disable_overlap_scheduler
-                        and getattr(request, "py_csa2_remote_tail_mode", None)
-                        != "destination" and request.py_decoding_iter <= 1):
+                        and get_remote_tail_mode(request) != "destination"
+                        and request.py_decoding_iter <= 1):
                     if perf_metrics_enabled:
                         self.perf_manager.append_step_metrics(
                             request,

@@ -6034,9 +6034,41 @@ def test_parked_connector_load_keeps_kv_pressure_retryable() -> None:
     assert output.recompute_paused_requests == []
 
 
-@pytest.mark.parametrize("remote_mode", [None, "source", "destination"])
+@pytest.mark.parametrize("with_decode", [False, True])
+def test_continuous_prompt_splits_allow_regular_context_and_decode(with_decode: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import PromptSplit
+
+    scheduler = make_scheduler(make_kv_cache_manager(), max_num_tokens=256)
+    decoding = [make_gen_request(0)] if with_decode else []
+    regular = make_ctx_request(1, context_remaining_length=32)
+    sources = [make_ctx_request(i, context_remaining_length=128) for i in (2, 3)]
+    for source in sources:
+        source.py_prompt_split = PromptSplit("source", 128)
+
+    first = scheduler.schedule_request([sources[0], regular, *decoding], set())
+    assert ids(first.context_requests) == [2]
+    assert not first.generation_requests
+    second = scheduler.schedule_request([sources[1], regular, *decoding], set())
+    assert ids(second.context_requests) == [1]
+    assert ids(second.generation_requests) == ids(decoding)
+    third = scheduler.schedule_request([sources[1], *decoding], set())
+    assert ids(third.context_requests) == [3]
+    assert not third.generation_requests
+
+
+@pytest.mark.parametrize(
+    "remote_mode,explicit",
+    [
+        (None, False),
+        ("source", False),
+        ("destination", False),
+        ("source", True),
+        ("destination", True),
+    ],
+)
 def test_remote_tail_source_defers_generation_and_destination_mixes(
     remote_mode: str | None,
+    explicit: bool,
 ) -> None:
     """Only a source-only batch must clear the deferred decode's overlap state."""
     manager = make_kv_cache_manager()
@@ -6044,7 +6076,13 @@ def test_remote_tail_source_defers_generation_and_destination_mixes(
     decoding = make_gen_request(0)
     decoding.py_batch_idx = 7
     replay = make_ctx_request(1, context_remaining_length=128)
-    replay.py_csa2_remote_tail_mode = remote_mode
+    if explicit:
+        from tensorrt_llm._torch.pyexecutor.llm_request import PromptSplit
+
+        assert remote_mode in ("source", "destination")
+        replay.py_prompt_split = PromptSplit(remote_mode, 128)
+    else:
+        replay.py_csa2_remote_tail_mode = remote_mode
 
     first = scheduler.schedule_request([decoding, replay], set())
     assert ids(first.context_requests) == [1]

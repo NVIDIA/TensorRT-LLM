@@ -658,6 +658,24 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                       draft_model,
                       resource_manager=None):
 
+        if spec_metadata.is_prefix_only:
+            # Qwen's shared MTP layer needs exactly one pass, pairing each
+            # target hidden state with the following known prompt token.
+            lookahead = spec_metadata.context_prompt_lookahead_tokens
+            if not self.is_mtp_eagle or lookahead is None:
+                raise ValueError("Prefix-only MTP requires prompt lookahead")
+            inputs = self.prepare_1st_drafter_inputs(
+                input_ids, position_ids.squeeze(0), hidden_states,
+                lookahead[:attn_metadata.num_contexts,
+                          None], attn_metadata, spec_metadata, draft_model)
+            with self.draft_kv_cache_context(
+                    attn_metadata,
+                    self.get_draft_kv_cache_manager(resource_manager),
+                    enable_draft_locality_domain_forkjoin=True) as draft_attn:
+                inputs["attn_metadata"] = draft_attn
+                self._run_draft_forward(draft_model, inputs, spec_metadata, 0)
+            return {"logits": logits}
+
         runtime_draft_len = spec_metadata.runtime_draft_len
         # skip the draft forward if the runtime draft length is 0
         if runtime_draft_len == 0:
