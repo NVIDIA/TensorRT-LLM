@@ -1501,6 +1501,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                                   client_id))
             except AsyncQueue.EventLoopShutdownError:
                 continue
+            except Exception as e:
+                logger.warning(
+                    f"Failed to deliver shutdown error to request {client_id}: {e}"
+                )
 
     def _stop_dispatch_thread(self, *, drain: bool) -> bool:
         """Join the result dispatcher before its socket is closed.

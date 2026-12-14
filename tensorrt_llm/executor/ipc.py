@@ -103,6 +103,33 @@ class ZeroMqQueue:
                 "use_hmac_encryption HMAC encryption is always required. Turning off HMAC encryption risks security vulnerability of unauthorized data serialization and deserialization. "
             )
 
+        recv_timeout_ms: Optional[int] = None
+        if recv_timeout is not None:
+            max_rcvtimeo_ms = (1 << 31) - 1
+            if isinstance(recv_timeout,
+                          bool) or not isinstance(recv_timeout, (int, float)):
+                raise ValueError("recv_timeout must be non-negative and finite")
+            if isinstance(recv_timeout, int):
+                if recv_timeout < 0 or recv_timeout * 1000 > max_rcvtimeo_ms:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and within int32 milliseconds"
+                    )
+                recv_timeout_ms = recv_timeout * 1000
+            else:
+                if not math.isfinite(recv_timeout) or recv_timeout < 0:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and finite")
+                if recv_timeout > max_rcvtimeo_ms / 1000:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and within int32 milliseconds"
+                    )
+                timeout_ms = math.ceil(recv_timeout * 1000)
+                if timeout_ms > max_rcvtimeo_ms:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and within int32 milliseconds"
+                    )
+                recv_timeout_ms = timeout_ms
+
         self.socket_type = socket_type
         self.address_endpoint = address[
             0] if address is not None else "tcp://127.0.0.1:*"
@@ -118,10 +145,8 @@ class ZeroMqQueue:
         if socket_options:
             for option, value in socket_options.items():
                 self.socket.setsockopt(option, value)
-        if recv_timeout is not None:
-            if recv_timeout < 0:
-                raise ValueError("recv_timeout must be non-negative")
-            self.socket.setsockopt(zmq.RCVTIMEO, math.ceil(recv_timeout * 1000))
+        if recv_timeout_ms is not None:
+            self.socket.setsockopt(zmq.RCVTIMEO, recv_timeout_ms)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None

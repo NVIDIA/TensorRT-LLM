@@ -203,7 +203,6 @@ l0_a100:
     - unittest/executor/test_spec_dec_stats_pairing.py
     - unittest/executor/test_spec_decode_stats_payload.py
     - unittest/executor/test_proxy_postproc_terminate.py
-    - unittest/executor/test_proxy_fast_death.py
     - unittest/executor/test_proxy_profile_sync.py
     # trtllm-serve CPU-only
     - unittest/llmapi/apps/test_encode_batcher.py

@@ -38,6 +38,8 @@ from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_engine_dead_error_is_importable_and_carries_root_cause():
     cause = RuntimeError("MPI worker exited unexpectedly")
@@ -687,7 +689,6 @@ def test_shutdown_bounds_wait_on_worker_that_never_finishes(monkeypatch):
     assert proxy.workers_started is False
 
 
-@pytest.mark.cpu_only
 def test_shutdown_skips_result_socket_close_without_raising_timeout_error() -> None:
     """If a dispatcher still fails to exit, shutdown warns without raising TimeoutError."""
     proxy = _teardown_proxy(engine_dead=True)
@@ -705,7 +706,6 @@ def test_shutdown_skips_result_socket_close_without_raising_timeout_error() -> N
     assert proxy.workers_started is False
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "block_site", ["normal_batch", "raising_batch", "after_task_error", "after_sentinel_log"]
 )
@@ -795,7 +795,6 @@ def test_slow_dispatcher_settles_pending_requests_when_exiting_after_join_timeou
             proxy.dispatch_result_thread.join(timeout=5)
 
 
-@pytest.mark.cpu_only
 def test_submit_rejects_new_work_during_shutdown() -> None:
     """Submitting after shutdown starts fails fast without registering or starting threads."""
     from tensorrt_llm.executor.request import GenerationRequest
@@ -810,7 +809,6 @@ def test_submit_rejects_new_work_during_shutdown() -> None:
     assert not proxy._results
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("engine_dead,send_tail", [(True, False), (False, True), (False, False)])
 def test_shutdown_joins_real_dispatcher_before_socket_close(
     tmp_path, monkeypatch, engine_dead, send_tail
@@ -907,7 +905,6 @@ def test_shutdown_joins_real_dispatcher_before_socket_close(
         proxy.workers_started = False
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("trailing_raises", [False, True])
 def test_dispatch_final_batch_notifies_async_waiter_before_sentinel(
     tmp_path, monkeypatch, trailing_raises: bool
@@ -1385,3 +1382,44 @@ def test_non_ready_status_during_init_does_not_abort_borrowed_session():
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_not_called()
     proxy.mpi_session.release_exit_joins.assert_called_once_with()
+
+
+def test_finish_pending_requests_isolates_per_result_queue_error() -> None:
+    """A failing queue.put on one result must not block notifying remaining waiters."""
+    proxy = _bare_proxy()
+    bad_result = _FakeResult()
+    bad_result.queue = _Mock()
+    bad_result.queue.put.side_effect = RuntimeError("broken queue")
+    good_result = _FakeResult()
+    proxy._results = {1: bad_result, 2: good_result}
+
+    proxy._finish_pending_requests()
+
+    assert proxy._results == {}
+    assert good_result.queue.get_nowait().client_id == 2
+    assert good_result.queue.empty()
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("nan"), float("inf"), float("-inf"), -0.1, True, 2147483.648, 1e308, 10**400],
+)
+def test_ipc_queue_rejects_non_finite_or_negative_recv_timeout_before_socket_creation(
+    monkeypatch, bad_timeout
+) -> None:
+    """Invalid recv_timeout must fail fast before creating a ZMQ context or socket."""
+    import zmq
+
+    from tensorrt_llm.executor.ipc import IpcQueue
+
+    ctx_called = False
+
+    def fail_context(*args, **kwargs):
+        nonlocal ctx_called
+        ctx_called = True
+        raise AssertionError("zmq.Context should not be created on invalid recv_timeout")
+
+    monkeypatch.setattr(zmq, "Context", fail_context)
+    with pytest.raises(ValueError, match="recv_timeout"):
+        IpcQueue(is_server=True, recv_timeout=bad_timeout)
+    assert not ctx_called
