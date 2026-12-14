@@ -294,9 +294,8 @@ Rules:
   raises `ValueError`. A non-tensor argument is allowed but runs that call eagerly.
 - Every declared input must be passed on every call, with the declared dtype and shape.
   To omit one, pass zeros.
-- These checks apply only to calls that can use a graph. Multi-item scoring runs
-  eagerly if the extra input names differ from the declared set or per-token
-  inputs would need padding.
+- On a captured multi-item layout, declared inputs must match their specs even
+  when extra arguments or per-token padding cause the call to run eagerly.
 - Pass tensors where they already live, on the host or on the device.
 - `input_ids`, `position_ids`, `seq_lens`, `multi_item_part_lens`, `attn_metadata` and
   `return_context_logits` are managed by the runtime and cannot be declared.

@@ -447,14 +447,34 @@ def test_multi_item_graph_pads_whole_items(parts: list[int], padding: list[int])
     )
 
 
+def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name="score_bias", shape=("batch_size",), dtype="float32")
+    ]
+    graph.multi_item_graph_metadata = Mock(
+        return_value=(Mock(), encoder_module.MultiItemEncoderKey((19, 20)))
+    )
+    batch = PackedInputs(
+        list(range(39)), [19, 20], [[3, 5, 8], [6, 12]], gather_context_logits=True
+    )
+
+    with pytest.raises(ValueError, match="missing model_kwargs.*score_bias"):
+        runner._prepare_inputs(batch)
+    batch.model_inputs.update(some_flag=True, score_bias=torch.ones(2, dtype=torch.int32))
+    with pytest.raises(ValueError, match="score_bias.*dtype mismatch"):
+        runner._prepare_inputs(batch)
+    batch.model_inputs["score_bias"] = torch.ones(2)
+    runner._prepare_inputs(batch)
+    assert runner._prepare_encoder_batch.call_args.kwargs["model_inputs"] is batch.model_inputs
+    assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+
+
 @pytest.mark.parametrize("key", [None, encoder_module.MultiItemEncoderKey((4,))])
-def test_multi_item_batch_skips_extra_input_validation(
+def test_multi_item_batch_runs_eagerly_with_undeclared_tensor(
     key: encoder_module.MultiItemEncoderKey | None,
 ) -> None:
-    """A multi-item batch always runs eagerly, so undeclared tensor inputs pass through.
-
-    This applies to the undeclared-input case exercised here.
-    """
     runner = _graph_enabled_runner()
     runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(
         return_value=(Mock() if key is not None else None, key)
