@@ -238,11 +238,14 @@ def prepare_sparse_runtime_params(
     """Predict all sparse inputs for one attention call.
 
     Runs the ``sparse_kv_predict``, ``sparse_attn_predict`` and
-    ``block_sparse_attn_predict`` hooks once each and returns a new
-    ``SparseRuntimeParams`` built from ``forward_args.sparse_runtime_params``
-    plus the hook results. Fields a backend writes into that carrier outside
-    the hooks, such as an auxiliary pool pointer, are carried over. SkipSoftmax
-    backends receive their threshold schedule last.
+    ``block_sparse_attn_predict`` hooks once each. When ``SkipSoftmax`` is not
+    active and all predicted inputs and ``indices_block_size`` match
+    ``forward_args.sparse_runtime_params``, returns that carrier directly;
+    otherwise returns a new ``SparseRuntimeParams`` carrying over non-hook
+    fields (such as ``aux_kv_cache_pool_ptr``) and applying the ``SkipSoftmax``
+    threshold schedule last. Treat the returned carrier as borrowed: callers
+    that need to reassign fields while preserving the original values must copy
+    it first with ``dataclasses.replace(result)``.
     """
     kv_indices, kv_offsets = backend.sparse_kv_predict(q, k, metadata, forward_args)
     attn_indices, attn_offsets = backend.sparse_attn_predict(q, k, metadata, forward_args)
