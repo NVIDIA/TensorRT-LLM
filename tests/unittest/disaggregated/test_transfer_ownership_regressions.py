@@ -1082,6 +1082,7 @@ def test_profiled_direct_legacy_receive_cancel(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=_LegacyReceiverProbe(),
         timeout_s=0.05,
+        prompt_embeds_digest=None,
     )
     owner, _ = _legacy_cancel_transceiver(rid, session)
     req = owner._recv_reqs[rid]

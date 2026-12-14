@@ -509,6 +509,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
         req.request_id,
         DisaggregatedParams(disagg_request_id=17, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST),
         sender,
+        prompt_embeds_digest=None,
         overall_timeout_s=5.0,
         retirement_watchdog=watchdog,
     )
@@ -586,6 +587,7 @@ def test_v2_legacy_send_cancellation_preserves_retirement_outcome(
         req.request_id,
         DisaggregatedParams(disagg_request_id=17, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST),
         sender,
+        prompt_embeds_digest=None,
     )
     request.addfinalizer(session.close)
     assert session._retirement is None
@@ -679,7 +681,7 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
         clear_session=Mock(),
         send_cancel_to_receivers=Mock(),
     )
-    session = TxSession(req.request_id, params, sender)
+    session = TxSession(req.request_id, params, sender, prompt_embeds_digest=None)
     request.addfinalizer(session.close)
     first = KVSendTask(None, params, slice_id=0)
     pending = KVSendTask(None, params, slice_id=1)
@@ -1432,6 +1434,21 @@ def test_wrapper_overrides_every_public_transceiver_method(
     }
     missing = public_members - vars(type(wrapper)).keys()
     assert not missing, f"Wrapper inherits transceiver defaults: {sorted(missing)}"
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_execution_stream_registration_reaches_v2_worker(
+    monkeypatch: pytest.MonkeyPatch, accepted: bool
+) -> None:
+    """Forward the executor's stream even outside a profiling window."""
+    backend = _v2_owner()
+    register = Mock(return_value=accepted)
+    backend._transfer_worker = SimpleNamespace(set_scatter_order_stream=register)
+    wrapper = _wrap(backend, monkeypatch)
+    stream = SimpleNamespace(cuda_stream=0x5150)
+
+    assert wrapper.set_execution_stream(stream) is accepted
+    register.assert_called_once_with(stream.cuda_stream)
 
 
 def test_context_peer_readiness_tracks_backend_session(monkeypatch: pytest.MonkeyPatch) -> None:
