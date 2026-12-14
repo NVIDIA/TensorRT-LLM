@@ -143,8 +143,8 @@ def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 100,
-    reason="MiniMax-H3 CuTe-DSL QKV epilogue requires SM100",
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
+    reason="MiniMax-H3 CuTe-DSL QKV epilogue requires SM100 or SM103",
 )
 @pytest.mark.parametrize("cell", h3_qkv_qk_norm_rope.CELLS, ids=lambda cell: cell.why)
 def test_h3_qkv_qk_norm_rope_matches_reference(cell, monkeypatch):
@@ -182,3 +182,55 @@ def test_h3_qkv_qk_norm_rope_matches_reference(cell, monkeypatch):
     torch.testing.assert_close(q, q_ref, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(k, k_ref, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(v, v_ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("capability", "supported"),
+    (((10, 0), True), ((10, 3), True), ((10, 7), True), ((9, 0), False), ((12, 0), False)),
+)
+def test_qkv_qk_rope_cute_admits_sm100_sm103_and_sm107(monkeypatch, capability, supported):
+    monkeypatch.setattr(qkv_qk_rope_cute_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        qkv_qk_rope_cute_module.torch.cuda, "get_device_capability", lambda device=None: capability
+    )
+    assert qkv_qk_rope_cute_module._is_supported_device(torch.device("cuda", 0)) is supported
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 107,
+    reason="the exact reduction tree is compiled for SM107",
+)
+@pytest.mark.parametrize("tokens", (257, 9478))
+def test_h3_qkv_qk_norm_rope_sm107_is_byte_identical_to_unfused_path(tokens, monkeypatch):
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn((tokens, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
+    w = (
+        torch.randn((N_QKV, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
+        * K_DIM**-0.5
+    )
+    wq = (
+        1.0 + 0.25 * torch.randn((HEAD_DIM,), dtype=torch.float32, device="cuda", generator=gen)
+    ).to(torch.bfloat16)
+    wk = (
+        1.0 + 0.25 * torch.randn((HEAD_DIM,), dtype=torch.float32, device="cuda", generator=gen)
+    ).to(torch.bfloat16)
+    angles = torch.randn((tokens, ROT), dtype=torch.float32, device="cuda", generator=gen)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+
+    cute_calls = 0
+    orig_cute_run = qkv_qk_rope_cute_module.run
+
+    def _spy_cute_run(*args, **kwargs):
+        nonlocal cute_calls
+        result = orig_cute_run(*args, **kwargs)
+        cute_calls += 1
+        return result
+
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "run", _spy_cute_run)
+    assert h3_qkv_qk_norm_rope.available(x.device)
+    q, k, v = h3_qkv_qk_norm_rope(x, w, wq, wk, cos, sin)
+    assert cute_calls == 1
+    q_ref, k_ref, v_ref = qkv_qk_rope_cute_module._fallback_qkv_qk_epilogue(x, w, wq, wk, cos, sin)
+    for out, ref in ((q, q_ref), (k, k_ref), (v, v_ref)):
+        assert torch.equal(out.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8))

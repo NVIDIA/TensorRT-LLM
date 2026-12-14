@@ -41,6 +41,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.TunableRunner",
     f"{_TORCH}.autotuner.TuningConfig",
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_AVAILABLE",
+    f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE",
     f"{_TORCH}.distributed.AllReduce",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",

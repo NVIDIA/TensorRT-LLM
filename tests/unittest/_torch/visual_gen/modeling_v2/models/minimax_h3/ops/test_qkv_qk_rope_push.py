@@ -309,7 +309,7 @@ def test_push_operator_raises_and_latches_on_a_rank_local_failure(monkeypatch) -
     monkeypatch.setattr(push_module, "qkv_qk_rope_push_available", lambda device=None: False)
     with pytest.raises(
         RuntimeError,
-        match=r"cannot run on rank 0: the SM100 CuTe-DSL kernel .* decline_reason .* "
+        match=r"cannot run on rank 0: the CuTe-DSL PUSH kernel .* decline_reason .* "
         r"Restart the worker processes\.$",
     ):
         push(exchanges[0])

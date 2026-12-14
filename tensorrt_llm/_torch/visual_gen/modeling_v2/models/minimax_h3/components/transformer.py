@@ -37,6 +37,7 @@ from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
 from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
 from ..ops.adaln import h3_adaln_supported
 from ..ops.adaln import norm_mod as h3_norm_mod
+from ..ops.u8_projection_bundle import u8_projection_bundle_enabled
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
@@ -520,6 +521,10 @@ class MiniMaxH3TransformerBlock(nn.Module):
         attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
+        vgm = model_config.visual_gen_mapping
+        self.u8_projection_bundle = u8_projection_bundle_enabled(
+            vgm.ulysses_size if vgm is not None else 1
+        )
         self.norm1 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
         )
@@ -547,6 +552,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             layer_idx=layer_idx,
             reduce_output=model_config.mapping.tp_size > 1,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
+            u8_projection_bundle=self.u8_projection_bundle,
         )
         self.adaln_proj = MiniMaxH3AdaLayerNormModulation(
             time_embed_dim=time_embed_dim,
@@ -1299,8 +1305,6 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
         if hidden_states_are_local:
             packed_hidden_states = local_rows
-        # Reached only when the rows are not local, so video_embeds and audio_embeds are bound
-        # from here on; the type checker cannot follow that across the two tests of the flag.
         elif (
             layout_info is not None
             and layout_info.pack_kind == "t2va"

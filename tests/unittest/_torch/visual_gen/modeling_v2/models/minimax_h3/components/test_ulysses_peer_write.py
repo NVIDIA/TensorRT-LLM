@@ -9,6 +9,7 @@ The kernel tests run the Triton kernels' own program text against a pure-torch s
 on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 """
 
+import os
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
@@ -803,9 +804,10 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
 
 
 def test_prepare_declines_by_rule() -> None:
-    """``prepare`` admits a group of 2, 4 or 8 SM100 ranks that is the whole world, sits on one
-    node and can store into its peers. Every other group stays unavailable on every rank, and
-    rank 0 reports the reason in one line."""
+    """``prepare`` admits a group of 2, 4 or 8 SM100, SM103 or SM107 ranks that is the whole
+    world and can store into its peers: on one node, or on nodes of one multi-node NVLink
+    domain. Every other group stays unavailable on every rank, and rank 0 reports the reason in
+    one line."""
     eligible = dict(
         size=2,
         world=2,
@@ -815,7 +817,9 @@ def test_prepare_declines_by_rule() -> None:
         peer_access=True,
         atomics="",
         verdicts=None,
+        domains=None,
         probe=(True, ""),
+        multi_node=(False, False),
     )
 
     def prepare(rank: int = 0, **changes) -> SimpleNamespace:
@@ -825,10 +829,20 @@ def test_prepare_declines_by_rule() -> None:
 
         def gather(out, mine, group):
             gathers.append(mine)
-            if isinstance(mine, tuple):
+            if isinstance(mine, tuple) and len(mine) == 2:
+                # Ranks on several hosts: every rank's multi-node NVLink domain. A case names
+                # them when they differ between the ranks.
+                out[:] = facts["domains"] or [mine] * size
+            elif isinstance(mine, tuple):
                 # Round one: the node, GPU, architecture and local error of every rank.
                 out[:] = [
-                    (facts["hosts"][peer], f"GPU-{peer}", facts["archs"][peer], "")
+                    (
+                        facts["hosts"][peer],
+                        f"GPU-{peer}",
+                        facts["archs"][peer],
+                        "",
+                        facts["multi_node"][peer % len(facts["multi_node"])],
+                    )
                     for peer in range(size)
                 ]
                 out[rank] = mine
@@ -856,7 +870,14 @@ def test_prepare_declines_by_rule() -> None:
             patch.object(torch.cuda, "can_device_access_peer", return_value=facts["peer_access"]),
             patch.object(peer_write_module, "_peer_atomics_error", lambda uuids: facts["atomics"]),
             patch.object(
+                peer_write_module, "_fabric_domain", lambda device, uuid: ("cluster/0", "")
+            ),
+            patch.object(
                 peer_write_module, "probe_symmetric_memory", lambda *args, **kwargs: facts["probe"]
+            ),
+            patch.dict(
+                os.environ,
+                {peer_write_module.MULTI_NODE_ENV: "1" if facts["multi_node"][rank] else "0"},
             ),
             patch.object(logger, "log", wraps=logger.log) as emitted,
         ):
@@ -888,6 +909,12 @@ def test_prepare_declines_by_rule() -> None:
     for size in (4, 8):
         hosts, archs = ("node",) * size, ((10, 0),) * size
         assert prepare(size=size, world=size, hosts=hosts, archs=archs).available
+    for arch in ((10, 3), (10, 7)):
+        assert prepare(archs=(arch, arch)).available
+    # Two nodes of one multi-node NVLink domain, every rank opted in: one more collective, for
+    # the domains.
+    spanning = prepare(hosts=("node", "other"), multi_node=(True, True))
+    assert spanning.available and spanning.collectives == 3
 
     declines = (
         # what differs from the eligible group, the reason, collectives before the verdict
@@ -896,9 +923,37 @@ def test_prepare_declines_by_rule() -> None:
         (dict(size=16, world=16), "validated for groups of (2, 4, 8) ranks, the group has 16", 0),
         (dict(world=4), "symmetric memory does not support this subgroup", 0),
         (dict(device="cpu"), "rank 0: device cpu is not a CUDA device", 1),
-        (dict(hosts=("node", "other")), "ranks must be on one node", 1),
-        (dict(archs=((10, 3), (10, 3))), "validated on SM100 only, the ranks have [(10, 3)]", 1),
-        (dict(archs=((10, 0), (9, 0))), "validated on SM100 only, the ranks have", 1),
+        # Spanning hosts is opt-in, and every rank must opt in; the ranks agree from round one.
+        (dict(hosts=("node", "other")), "the multi-node exchange is opt-in", 1),
+        (
+            dict(hosts=("node", "other"), multi_node=(True, False)),
+            "the multi-node exchange is opt-in",
+            1,
+        ),
+        (
+            dict(
+                hosts=("node", "other"),
+                multi_node=(True, True),
+                domains=[("", "no fabric")] * 2,
+            ),
+            "ranks span hosts without a multi-node NVLink fabric: rank 0: no fabric",
+            2,
+        ),
+        (
+            dict(
+                hosts=("node", "other"),
+                multi_node=(True, True),
+                domains=[("a/0", ""), ("b/0", "")],
+            ),
+            "ranks span hosts in different multi-node NVLink domains",
+            2,
+        ),
+        (
+            dict(archs=((9, 0), (9, 0))),
+            "validated on SM100, SM103, SM107 only, the ranks have [(9, 0)]",
+            1,
+        ),
+        (dict(archs=((10, 0), (10, 3))), "validated on SM100, SM103, SM107 only, the ranks", 1),
         (dict(peer_access=False), "rank 0: no peer access to the GPU of rank 1", 2),
         # One rank alone reports the failure: the others read it from the collective.
         (dict(verdicts=("", "no peer access to the GPU of rank 0")), "rank 1: no peer access", 2),

@@ -7,7 +7,9 @@ from tensorrt_llm._utils import get_sm_version
 
 from ....catalog.activation.swiglu import swiglu
 from ....catalog.activation.swiglu_block_fp8 import swiglu_block_fp8
+from ..kernels.ffn_swiglu_cute_u8 import ffn_swiglu_cute_u8, ffn_swiglu_cute_u8_available
 from ..ops.ffn_swiglu import h3_gate_up_swiglu
+from ..ops.u8_projection_bundle import u8_projection_rows_ok
 from .linear import Linear, projection_shard_bounds
 
 
@@ -23,6 +25,7 @@ class GatedMLP(nn.Module):
         reduce_output=True,
         layer_idx=None,
         fuse_bf16_gate_up_swiglu=False,
+        u8_projection_bundle=False,
     ):
         super().__init__()
         mapping = config.mapping
@@ -69,6 +72,11 @@ class GatedMLP(nn.Module):
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
         self._sm_supports_swiglu_block_fp8 = get_sm_version() != 107
+        self.u8_projection_bundle = bool(
+            u8_projection_bundle
+            and self._fuse_gate_up_swiglu_static
+            and ffn_swiglu_cute_u8_available()
+        )
 
     def _can_fuse_gate_up_swiglu_bf16(self, x):
         return h3_gate_up_swiglu.can_use(
@@ -77,9 +85,14 @@ class GatedMLP(nn.Module):
             x=x,
         )
 
+    def _gate_up_swiglu(self, x2d):
+        if self.u8_projection_bundle and u8_projection_rows_ok(x2d.shape[0]):
+            return ffn_swiglu_cute_u8(x2d, self.gate_up_proj.weight)
+        return h3_gate_up_swiglu(x2d, self.gate_up_proj.weight)
+
     def forward(self, x):
         if self._can_fuse_gate_up_swiglu_bf16(x):
-            h = h3_gate_up_swiglu(x.reshape(-1, x.shape[-1]), self.gate_up_proj.weight)
+            h = self._gate_up_swiglu(x.reshape(-1, x.shape[-1]))
             return self.down_proj(h.reshape(*x.shape[:-1], h.shape[-1]))
         h = self.gate_up_proj(x)
         if (

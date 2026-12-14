@@ -67,6 +67,8 @@ from .._peer_write_fixtures import (
     rank_inputs,
     rank_launcher,
     released_on_success,
+    skip_without_ce_output,
+    skip_without_push,
 )
 
 
@@ -279,7 +281,8 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
         # With two heads a rank the layers would return their first head by copy engine. At
         # these few rows the last head apart takes one more FA4 round, so every call keeps
         # the single attention call and the store kernel.
-        assert all(wrapper.ce_output for wrapper in wrappers)
+        sm107 = torch.cuda.get_device_capability(device) == (10, 7)
+        assert all(wrapper.ce_output == (not sm107) for wrapper in wrappers)
         assert exchange.ce_outputs == 0, exchange.facts()
         dist.barrier()
 
@@ -362,6 +365,7 @@ def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
     ids=lambda cell: f"{cell.spec['ranks']}gpu-{cell.spec['rows']}rows",
 )
 def test_qkv_push_stores_the_local_kernels_bits_into_the_head_owners(cell, run_ranks) -> None:
+    skip_without_push()
     run_ranks(cell.spec["ranks"], _logic_qkv_push, cell.spec["rows"])
 
 
@@ -437,6 +441,7 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
 def test_attention_layer_with_push_matches_the_all_to_all_exchange(
     world_size: int, run_ranks
 ) -> None:
+    skip_without_push()
     run_ranks(world_size, _logic_attention_layer_push)
 
 
@@ -511,6 +516,8 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
             declined = fa4_module._splits_keys(
                 local_heads, sequence, sequence, sms
             ) or fa4_module._apart_adds_a_round(local_heads, main, sms)
+            if torch.cuda.get_device_capability(device) == (10, 7):
+                declined = False  # Rubin transports views after one full attention call.
             if push:
                 # The layer input and the projection weights stand in for Q/K/V; the all-to-all
                 # exchange gets the Q/K/V of the local fused kernel.
@@ -576,4 +583,7 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
     ids=["2gpu-peer_write", "4gpu-push", "8gpu-push"],
 )
 def test_ce_output_matches_the_store_kernel(world_size: int, push: bool, run_ranks) -> None:
+    skip_without_ce_output()
+    if push:
+        skip_without_push()
     run_ranks(world_size, _logic_ce_output, push)

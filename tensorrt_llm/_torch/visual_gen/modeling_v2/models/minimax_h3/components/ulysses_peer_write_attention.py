@@ -11,8 +11,9 @@ for the others:
 * layer (``wrap_peer_write_attention``, at construction): an FA4 adapter and a runtime that
   owns the exchange;
 * group (``UlyssesPeerWrite.prepare``, collective, once the weights are loaded): the Ulysses
-  group is the world group, on one node, with 2, 4 or 8 ranks, SM100 on every rank, peer
-  access, native peer atomics and symmetric memory;
+  group is the world group with 2, 4 or 8 ranks, SM100, SM103 or SM107 on every rank, on one
+  node with peer access and native peer atomics or on nodes of one multi-node NVLink domain,
+  and symmetric memory;
 * call (``_peer_write_decline``): BF16, batch 1, heads divisible by the ranks, a power-of-two
   head dimension, no autograd, no adapter input besides the key-padding mask.
 
@@ -459,6 +460,8 @@ def _select_ce_output(inner: Any) -> bool:
     Args:
         inner: Local-head H3 attention adapter.
     """
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7):
+        return False
     return type(inner) is H3FA4Attention and inner.num_heads >= 2
 
 

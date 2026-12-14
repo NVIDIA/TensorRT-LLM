@@ -480,8 +480,8 @@ def rank_launcher(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., No
         if torch.cuda.device_count() < world_size:
             pytest.skip(f"H3 peer-write Ulysses with {world_size} ranks needs {world_size} GPUs")
         caps = {torch.cuda.get_device_capability(rank) for rank in range(world_size)}
-        if caps != {(10, 0)}:
-            pytest.skip("H3 peer-write Ulysses requires SM100 GPUs")
+        if len(caps) != 1 or not caps <= set(peer_write_module._SUPPORTED_ARCHS):
+            pytest.skip("H3 peer-write Ulysses requires SM100, SM103 or SM107 GPUs")
         uuids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in range(world_size)]
         for rank in range(world_size):
             with torch.cuda.device(rank):
@@ -492,6 +492,18 @@ def rank_launcher(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., No
         mp.spawn(_run_rank, args=(world_size, rendezvous, check, args), nprocs=world_size)
 
     return launch
+
+
+def skip_without_push() -> None:
+    """Skip a case that stores Q/K/V from the QKV GEMM where that kernel does not run."""
+    if not push_module.qkv_qk_rope_push_available(torch.device("cuda", 0)):
+        pytest.skip("the PUSH kernel does not run on this GPU")
+
+
+def skip_without_ce_output() -> None:
+    """Require a supported FA4 copy-engine output architecture."""
+    if torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("FA4 copy-engine output requires SM100, SM103 or SM107")
 
 
 def prepared_exchange(runtime: H3AttentionRuntime, group) -> UlyssesPeerWrite:

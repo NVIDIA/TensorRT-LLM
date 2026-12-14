@@ -6,14 +6,24 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import swiglu
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     ffn_swiglu_cute as ffn_swiglu_cute_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
+    gate_up_swiglu_sm107 as rubin_gate_up_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_op_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.ffn_swiglu import (
+    I_DIM,
+    K_DIM,
+    SM107_MIN_ROWS,
+    ffn_swiglu_rubin_cute,
+    ffn_swiglu_rubin_shape_ok,
     h3_gate_up_swiglu,
 )
 from tensorrt_llm._utils import get_sm_version
@@ -248,3 +258,121 @@ def test_h3_gate_up_swiglu_matches_reference(cell, monkeypatch):
         assert quack_calls == 1 and cute_calls == 0
     expected = h3_gate_up_swiglu.reference(x, w)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+def _aligned_cpu_bf16(rows: int, cols: int) -> torch.Tensor:
+    raw = torch.zeros((rows * cols + 256,), dtype=torch.bfloat16)
+    off = ((256 - (raw.data_ptr() % 256)) % 256) // 2
+    t = raw[off : off + rows * cols].view(rows, cols)
+    assert t.is_contiguous() and t.data_ptr() % 256 == 0
+    return t
+
+
+@pytest.mark.cpu_only
+def test_sm107_row_floor_and_layout_contract_cpu():
+    """SM107 takes at least SM107_MIN_ROWS rows of the H3 shape in its layout; the rest keep the stock path."""
+    w_buf = _aligned_cpu_bf16(2 * I_DIM, K_DIM)
+    assert SM107_MIN_ROWS == 16
+    for rows in (16, 17, 202, 300, 4097, 4739, 9478, 18956, 37912):
+        assert ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(rows, K_DIM), w_buf, check_ptr=True)
+    for rows in (1, 2, 8, 15):
+        assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(rows, K_DIM), w_buf, check_ptr=True)
+
+    x_noncontig = _aligned_cpu_bf16(K_DIM, 9478).t()
+    assert not ffn_swiglu_rubin_shape_ok(x_noncontig, w_buf, check_ptr=True)
+
+    raw = _aligned_cpu_bf16(9478, K_DIM + 1).view(-1)
+    x_unaligned = raw[1 : 1 + 9478 * K_DIM].view(9478, K_DIM)
+    assert x_unaligned.is_contiguous() and x_unaligned.data_ptr() % 256 != 0
+    assert not ffn_swiglu_rubin_shape_ok(x_unaligned, w_buf, check_ptr=True)
+    # Under tracing the pointer is unknown; the custom op checks it again at run time.
+    assert ffn_swiglu_rubin_shape_ok(x_unaligned, w_buf, check_ptr=False)
+
+    w_other = _aligned_cpu_bf16(2 * I_DIM, K_DIM - 64)
+    assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(4739, K_DIM - 64), w_other)
+
+    # Verify fallback inside _fallback_rubin_gate_up_swiglu matches reference on CPU.
+    g = torch.Generator().manual_seed(7)
+    x_small = torch.randn((3, 64), dtype=torch.bfloat16, generator=g)
+    w_small = torch.randn((128, 64), dtype=torch.bfloat16, generator=g) * (64**-0.5)
+    out_fb = ffn_swiglu_op_module._fallback_rubin_gate_up_swiglu(x_small, w_small)
+    gate, up = F.linear(x_small, w_small).float().chunk(2, dim=-1)
+    ref_fb = (F.silu(gate) * up).bfloat16()
+    assert torch.equal(out_fb, ref_fb)
+
+
+# Small, uneven and tile-boundary row counts, and the served per-rank DiT rows at U8, U4, U2 and U1.
+SM107_KERNEL_ROWS = (
+    16, 17, 64, 127, 128, 129, 202, 255, 256, 257, 300, 511, 512, 513, 1000, 1023, 1024, 1025,
+    2047, 2048, 2049, 4095, 4096, 4097, 4735, 4739, 8191, 8192, 8193, 9470, 9478, 12000,
+    18940, 18959, 24576, 37880, 37918, 40000,
+)  # fmt: skip
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="MiniMax-H3 GateUp+SwiGLU parity requires an SM107 GPU",
+)
+def test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below(monkeypatch):
+    """On SM107, the kernel runs and matches the stock path bit for bit at and above the floor; below it,
+    and for misaligned input, the stock path runs."""
+    device = torch.device("cuda")
+    assert h3_gate_up_swiglu.available(device)
+    proj = SimpleNamespace(
+        has_any_quant=False,
+        tp_size=1,
+        has_bias=False,
+        in_features=K_DIM,
+        out_features=2 * I_DIM,
+        weight=torch.empty((2 * I_DIM, K_DIM), dtype=torch.bfloat16, device=device),
+    )
+    assert h3_gate_up_swiglu.supports_projection(proj)
+    compiled_before = len(rubin_gate_up_module._compiled)
+    assert compiled_before >= 1
+
+    gate_up_launches = 0
+    orig_get_compiled = rubin_gate_up_module.get_compiled
+
+    def _spy_get_compiled(dev_idx):
+        fn = orig_get_compiled(dev_idx)
+
+        def _wrapped(*args):
+            nonlocal gate_up_launches
+            gate_up_launches += 1
+            return fn(*args)
+
+        return _wrapped
+
+    monkeypatch.setattr(rubin_gate_up_module, "get_compiled", _spy_get_compiled)
+
+    gen = torch.Generator(device=device).manual_seed(20261210)
+    w = (
+        torch.randn((2 * I_DIM, K_DIM), dtype=torch.bfloat16, device=device, generator=gen)
+        * (K_DIM**-0.5)
+    ).contiguous()
+    assert w.data_ptr() % 256 == 0
+
+    x_pool = torch.randn(
+        (max(SM107_KERNEL_ROWS) + 16, K_DIM), dtype=torch.bfloat16, device=device, generator=gen
+    ).contiguous()
+    assert x_pool.data_ptr() % 256 == 0
+
+    with torch.inference_mode():
+        for rows in SM107_KERNEL_ROWS:
+            x = x_pool[:rows]
+            assert h3_gate_up_swiglu.can_use(enabled=True, weight=w, x=x)
+            before_calls = gate_up_launches
+            actual = h3_gate_up_swiglu(x, w)
+            assert gate_up_launches == before_calls + 1, f"no SM107 launch at rows={rows}"
+            base = swiglu(F.linear(x, w), None)
+            assert torch.equal(actual, base), f"bit mismatch vs the stock path at rows={rows}"
+            assert len(rubin_gate_up_module._compiled) == compiled_before
+
+        x_misaligned = x_pool.view(-1)[1 : 1 + 9478 * K_DIM].view(9478, K_DIM)
+        assert x_misaligned.is_contiguous() and x_misaligned.data_ptr() % 256 != 0
+        for x_stock in (x_pool[:1], x_pool[:8], x_pool[:15], x_misaligned):
+            assert not h3_gate_up_swiglu.can_use(enabled=True, weight=w, x=x_stock)
+            before_calls = gate_up_launches
+            out = ffn_swiglu_rubin_cute(x_stock, w)
+            assert gate_up_launches == before_calls
+            assert torch.equal(out, swiglu(F.linear(x_stock, w), None))

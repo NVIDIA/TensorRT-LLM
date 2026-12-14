@@ -158,8 +158,9 @@ group it waits for a rank that does not arrive, for as long as the group's timeo
 Lifecycle and allocation
 ------------------------
 ``prepare`` is collective and reserves nothing: the ranks agree there whether the group can use
-the exchange (2, 4 or 8 ranks that are all ranks of the default group, on one node, SM100 on
-every rank, peer access, native peer atomics, symmetric memory; the symmetric-memory probe
+the exchange (2, 4 or 8 ranks that are all ranks of the default group, SM100, SM103 or SM107
+on every rank, on one node with peer access and native peer atomics between its GPUs or on
+several nodes of one multi-node NVLink domain, symmetric memory; the symmetric-memory probe
 allocates one small block per rank and frees it again). The first exchange of a shape
 that does not fit reserves the pool collectively (every rank reaches it at the same call,
 because the shape is the same on every rank), with headroom so that a slightly longer prompt
@@ -177,6 +178,8 @@ refuses to reserve under capture. Prepare an exchange only for a model that runs
 graphs.
 """
 
+import ctypes
+import os
 import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -184,8 +187,10 @@ from dataclasses import dataclass
 from itertools import count
 from weakref import WeakValueDictionary
 
+import pynvml
 import torch
 import torch.distributed as dist
+from cuda.bindings import driver as cu
 
 from tensorrt_llm.logger import logger
 
@@ -208,7 +213,11 @@ from .symm_mem_pool import (
     probe_symmetric_memory,
 )
 
-__all__ = ["UlyssesPeerWrite"]
+__all__ = ["MULTI_NODE_ENV", "UlyssesPeerWrite"]
+
+# Ranks on several hosts exchange through a multi-node NVLink fabric only when every rank opts in:
+# no test yet covers the barrier's signals across hosts.
+MULTI_NODE_ENV = "TRTLLM_ULYSSES_PEER_WRITE_MULTI_NODE"
 
 _QKV_CHANNEL = 0
 _OUTPUT_CHANNEL = 1
@@ -218,7 +227,45 @@ _CHANNELS = 2
 # one node with peer access. Widen a tuple together with a multi-GPU run of the exchange on
 # the new size or architecture; a caller with kernels of its own gates those itself.
 _SUPPORTED_SIZES = (2, 4, 8)
-_SUPPORTED_ARCHS = ((10, 0),)
+_SUPPORTED_ARCHS = ((10, 0), (10, 3), (10, 7))
+
+
+def _fabric_domain(device: torch.device, uuid: str) -> tuple[str, str]:
+    """This GPU's multi-node NVLink domain (fabric cluster UUID and clique) and, without one, why.
+
+    Ranks on different hosts map each other's memory through CUDA fabric handles, which needs
+    fabric-handle support and a completed fabric registration in one cluster on every GPU.
+    """
+    try:
+        (err,) = cu.cuInit(0)
+        if int(err) != 0:
+            return "", f"cuInit failed ({err})"
+        err, dev = cu.cuDeviceGet(device.index)
+        if int(err) != 0:
+            return "", f"cuDeviceGet failed ({err})"
+        err, supported = cu.cuDeviceGetAttribute(
+            cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, dev
+        )
+        if int(err) != 0 or not supported:
+            return "", "the GPU does not support CUDA fabric handles"
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid}".encode())
+            info = pynvml.c_nvmlGpuFabricInfo_v3_t()
+            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
+        finally:
+            pynvml.nvmlShutdown()
+        if info.state != pynvml.NVML_GPU_FABRIC_STATE_COMPLETED:
+            return "", f"the GPU's fabric registration is not complete (state {info.state})"
+        if info.status != pynvml.NVML_SUCCESS:
+            return "", f"the GPU's fabric registration failed (status {info.status})"
+        if not any(info.clusterUuid):
+            return "", "the GPU is in no fabric cluster"
+        return f"{bytes(info.clusterUuid).hex()}/{info.cliqueId}", ""
+    except Exception as exc:  # noqa: BLE001 - includes pynvml.NVMLError; all ranks agree on it
+        return "", f"cannot query the GPU fabric: {type(exc).__name__}: {exc}"
+
+
 # The slot is carved in quarters: three for Q, K and V, one for the output.
 _QUARTER_ALIGN = 256
 # Shapes whose views stay cached; a pipeline alternates between a few.
@@ -386,6 +433,7 @@ class UlyssesPeerWrite:
         if reason:
             return reason
         hostname, uuid, arch, error = "", "", (None, None), ""
+        multi_node = os.environ.get(MULTI_NODE_ENV, "0") == "1"
         try:
             hostname = socket.gethostname()
             if self.device.type != "cuda":
@@ -397,13 +445,11 @@ class UlyssesPeerWrite:
                 uuid, arch = str(props.uuid), (props.major, props.minor)
         except (OSError, RuntimeError, AttributeError, AssertionError) as exc:
             error = f"cannot inspect the local node or device: {type(exc).__name__}: {exc}"
-        members = [("", "", (None, None), "")] * self.size
-        dist.all_gather_object(members, (hostname, uuid, arch, error), group=self.group)
+        members = [("", "", (None, None), "", False)] * self.size
+        dist.all_gather_object(members, (hostname, uuid, arch, error, multi_node), group=self.group)
         for rank, member in enumerate(members):
             if member[3]:
                 return f"rank {rank}: {member[3]}"
-        if len({member[0] for member in members}) != 1:
-            return "ranks must be on one node"
         archs = {member[2] for member in members}
         if len(archs) != 1 or not archs <= set(_SUPPORTED_ARCHS):
             names = ", ".join(f"SM{major * 10 + minor}" for major, minor in _SUPPORTED_ARCHS)
@@ -411,9 +457,30 @@ class UlyssesPeerWrite:
                 f"the exchange is validated on {names} only, the ranks have "
                 f"{sorted(archs, key=str)}"
             )
-        uuids = [member[1] for member in members]
-        # Peer stores and the barrier's peer atomics need direct access between all members.
-        error = self._local_peer_error(uuids)
+        if len({member[0] for member in members}) != 1:
+            if not all(member[4] for member in members):
+                return (
+                    f"ranks span hosts; the multi-node exchange is opt-in ({MULTI_NODE_ENV}=1 on "
+                    "every rank)"
+                )
+            # Ranks on several hosts need one multi-node NVLink domain. The symmetric-memory
+            # probe below proves stores through the mapped peer memory and checks the signal pad's
+            # capacity; it does not exercise the barrier's signals across hosts. Every rank saw
+            # the same host names, so every rank enters this gather.
+            domains = [("", "")] * self.size
+            dist.all_gather_object(domains, _fabric_domain(self.device, uuid), group=self.group)
+            missing = [
+                f"rank {rank}: {why}" for rank, (domain, why) in enumerate(domains) if not domain
+            ]
+            if missing:
+                return "ranks span hosts without a multi-node NVLink fabric: " + "; ".join(missing)
+            if len({domain for domain, _ in domains}) != 1:
+                return "ranks span hosts in different multi-node NVLink domains"
+        # Peer stores and the barrier's peer atomics need direct access between the members on
+        # this rank's host; on one host, that is every member.
+        error = self._local_peer_error(
+            [(rank, member[1]) for rank, member in enumerate(members) if member[0] == hostname]
+        )
         verdicts = [""] * self.size
         dist.all_gather_object(verdicts, error, group=self.group)
         failures = [f"rank {rank}: {why}" for rank, why in enumerate(verdicts) if why]
@@ -422,7 +489,8 @@ class UlyssesPeerWrite:
         ok, reason = probe_symmetric_memory(self.group, self.device, min_channels=_CHANNELS)
         return "" if ok else f"the symmetric-memory probe declined: {reason}"
 
-    def _local_peer_error(self, uuids: list[str]) -> str:
+    def _local_peer_error(self, peers: list[tuple[int, str]]) -> str:
+        """Why this rank cannot store into and signal ``peers`` (rank, GPU UUID) on its host."""
         try:
             visible = {
                 str(torch.cuda.get_device_properties(i).uuid): i
@@ -431,7 +499,7 @@ class UlyssesPeerWrite:
             current = torch.cuda.current_device()
             if self.device.index != current:
                 return f"device {self.device} is not the current CUDA device (cuda:{current})"
-            for rank, uuid in enumerate(uuids):
+            for rank, uuid in peers:
                 index = visible.get(uuid)
                 if index is None:
                     return f"the GPU of rank {rank} is not visible to this rank"
@@ -439,7 +507,10 @@ class UlyssesPeerWrite:
                     return f"no peer access to the GPU of rank {rank}"
         except (RuntimeError, AttributeError, AssertionError) as exc:
             return f"cannot query peer access: {type(exc).__name__}: {exc}"
-        return _peer_atomics_error(uuids)
+        error = _peer_atomics_error([uuid for _, uuid in peers])
+        if error and len(peers) < self.size:
+            error = f"{error} (among ranks {[rank for rank, _ in peers]} on this host)"
+        return error
 
     # --- eligibility ------------------------------------------------------------------------
 
