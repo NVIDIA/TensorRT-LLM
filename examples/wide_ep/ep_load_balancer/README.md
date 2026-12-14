@@ -399,13 +399,13 @@ rows per expert  =  EP * b * (1 + draft) * topk / E
    Kimi K3.1:   E = 896, topk = 16, draft = 4 (DFlash2 k4; the Kimi NVFP4 targets always run DFlash2)
 ```
 
-For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points ran with the routing launch's slot map (`route_slot_map`, above 256 rows per launch), the GB300 and VR200 points on earlier revisions.
+For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 91 and 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points (`b = 22` to `102` per rank) ran with the routing launch's slot map (`route_slot_map`), the GB300 and VR200 points on earlier revisions.
 
 | Platform, model, speculative decoding | Off (rows per expert) | On (rows per expert) | Setting |
 |---|---|---|---|
 | GB300 (SM103) DeepSeek-V4, EP16 or EP32, MTP 3 | 16 (+0.3 % at EP16); 32 (-2.0 % to -3.5 %, not consistent across rounds) | 64 to 256 (-7.9 % to -25.4 % step time) | off at 32 or below; on from 64 |
 | VR200 DeepSeek-V4, EP16 or EP32, MTP 3 | 16 (+0.3 % at EP16); 32 (-0.6 % at EP16, -2.7 % at EP32) | 64 to 256 (-6.4 % to -17.1 %) | off at 32 or below; on from 64 |
-| Rubin (SM107) Kimi K3.1, EP16, DFlash2 k4, overlap scheduler on | 31 (b = 22 per rank; +0.1 %) | 46 to 146 (b = 32 to 102; -2.5 % to -4.2 %) | gains measured from 46 rows per expert. With the overlap scheduler off, 46 to 146 stayed within the run-to-run variation of about ±2 % |
+| Rubin (SM107) Kimi K3.1, EP16, DFlash2 k4, overlap scheduler on | none measured (smallest: 31) | 31 to 146 (b = 22 to 102; -1.0 % mean / -1.9 % median at 31; -2.7 % to -3.9 % across 46 to 146, with one 91-row run at +0.1 % untrimmed mean and -1.1 % median) | gains measured from 31 rows per expert (-1.0 % at 31; -2.7 % to -3.9 % from 46). With the overlap scheduler off, 46 to 146 stayed within the run-to-run variation of about ±2 % |
 
 ## Modeling V2 targets
 
