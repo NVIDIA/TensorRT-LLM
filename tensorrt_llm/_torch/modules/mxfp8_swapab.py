@@ -67,7 +67,6 @@ class _CuTeGemmConfig(NamedTuple):
     pdl_prefetch_a: int = 0
     pdl_prefetch_b: int = 0
     split_k: int = 1
-    prewait_weight_k: int = 0
     stream_k: bool = False
     stream_k_planes: int = 3
 
@@ -120,7 +119,6 @@ _CSA2_OB_CONFIG = _CuTeGemmConfig(
     b_evict_first=True,
     early_pdl_mode=1,
     pdl_prefetch_b=4,
-    prewait_weight_k=2,
 )
 
 CSA2_STREAMK_ROWS = (16, 32)
@@ -328,8 +326,6 @@ def _gemm_cache_key(cfg, device_index, clusters, m_exec, n, k, defer_streamk):
         device_index,
         clusters,
     )
-    if cfg.prewait_weight_k:
-        key = (*key, cfg.prewait_weight_k)
     if cfg.stream_k:
         key = (*key, "streamk", cfg.stream_k_planes, defer_streamk)
         if cfg.swap_ab and not defer_streamk:
@@ -429,7 +425,6 @@ def _run_cutedsl_mxfp8_gemm(
             early_pdl_mode=cfg.early_pdl_mode if cfg.early_pdl_mode > 0 else 1,
             pdl_prefetch_a=cfg.pdl_prefetch_a,
             pdl_prefetch_b=cfg.pdl_prefetch_b,
-            prewait_weight_k=cfg.prewait_weight_k,
             stream_k=cfg.stream_k,
             stream_k_planes=cfg.stream_k_planes,
         )

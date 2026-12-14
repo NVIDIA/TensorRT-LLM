@@ -273,7 +273,6 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         argmax_gumbel: bool = False,
         wide_argmax_epi: bool = False,
         argmax_mslots: int = 8,
-        prewait_weight_k: int = 0,
         stream_k: bool = False,
         stream_k_planes: int = 3,
     ):
@@ -331,8 +330,6 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             early_pdl_mode (int): Early PDL mode (1 or 2) when ``early_pdl=True``.
             pdl_prefetch_b (int): Number of initial K-blocks of B/SFB to TMA-prefetch into
                 L2 before ``griddepcontrol_wait`` (valid only when B is static weights).
-            prewait_weight_k (int): Number of initial K-blocks of static B/SFB to load
-                into the mainloop's SMEM pipeline before the PDL wait.
             pdl_prefetch_a (int): Number of initial K-blocks of A/SFA to TMA-prefetch into
                 L2 before ``griddepcontrol_wait`` (valid only when A is static weights).
             argmax_out (bool): Fuse row-wise BF16 argmax into the epilogue and
@@ -360,12 +357,6 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 f"early_pdl_mode must be 1 or 2, got {early_pdl_mode}")
         if pdl_prefetch_a < 0 or pdl_prefetch_b < 0:
             raise ValueError("pdl_prefetch_a and pdl_prefetch_b must be >= 0")
-        if prewait_weight_k and (prewait_weight_k < 0 or split_k != 1
-                                 or not b_evict_first or early_pdl_mode == 2
-                                 or use_prefetch):
-            raise ValueError(
-                "Incompatible mainloop options for pre-wait B loads")
-        self.prewait_weight_k = prewait_weight_k if TRTLLM_ENABLE_PDL else 0
         self.use_sm107_mma = use_sm107_mma
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -423,9 +414,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         if (mxfp8_out or q_rope_fusion) and split_k > 1:
             raise ValueError(
                 "The MXFP8 and Q-RoPE epilogues do not support split-K")
-        if stream_k and (split_k != 1 or prewait_weight_k or indexer_q_fusion
-                         or q_rope_fusion or mxfp8_out or self.q_fp8_only
-                         or self.argmax_out):
+        if stream_k and (split_k != 1 or indexer_q_fusion or q_rope_fusion
+                         or mxfp8_out or self.q_fp8_only or self.argmax_out):
             raise ValueError(
                 "Stream-K requires the plain FP32 partial epilogue")
         self.stream_k = stream_k
@@ -1504,8 +1494,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         pre_sn = (pre_mnl[1] // 2 if cutlass.const_expr(
                             self.cta_tile_shape_mnk[1] == 64) else pre_mnl[1])
                         pre_sfb_slice = tBgSFB[(None, pre_sn, None, pre_mnl[2])]
-                        for pf_k in cutlass.range(min(self.prewait_weight_k,
-                                                      self.num_ab_stage),
+                        for pf_k in cutlass.range(0,
                                                   min(self.pdl_prefetch_b,
                                                       pre_kcnt),
                                                   unroll=1):
@@ -1528,11 +1517,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             cute.prefetch(tma_atom_sfa,
                                           pre_sfa_slice[(None, pf_kc)])
 
-        if cutlass.const_expr(self.prewait_weight_k):
-            if warp_idx != self.tma_warp_id:
-                griddepcontrol_wait()
-        else:
-            griddepcontrol_wait()
+        griddepcontrol_wait()
         if cutlass.const_expr(self.early_pdl and self.early_pdl_mode == 2):
             griddepcontrol_launch_dependents()
 
@@ -1636,35 +1621,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             tBgSFB_slice[(None, pf_k_coord)],
                         )
 
-                # Fill the first tile's B/SFB stages while the producer of A drains.
+                # Peek (try_wait) AB buffer empty for k_block = prefetch_k_block_cnt
                 ab_producer_state.reset_count()
-                preload_k = cutlass.Int32(0)
-                if cutlass.const_expr(self.prewait_weight_k):
-                    if tile_sched.num_tiles_executed == 0:
-                        preload = pipeline.make_pipeline_state(
-                            pipeline.PipelineUserType.Producer,
-                            self.num_ab_stage)
-                        preload_k = min(
-                            tile_k_block_cnt,
-                            min(self.prewait_weight_k, self.num_ab_stage))
-                        for k_block in cutlass.range(preload_k):
-                            ab_pipeline.producer_acquire(preload)
-                            barrier = ab_pipeline.producer_get_barrier(preload)
-                            cute.copy(tma_atom_b,
-                                      tBgB_slice[(None, k_block)],
-                                      tBsB[(None, preload.index)],
-                                      tma_bar_ptr=barrier,
-                                      mcast_mask=b_full_mcast_mask,
-                                      cache_policy=b_cache_policy)
-                            cute.copy(tma_atom_sfb,
-                                      tBgSFB_slice[(None, k_block)],
-                                      tBsSFB[(None, preload.index)],
-                                      tma_bar_ptr=barrier,
-                                      mcast_mask=sfb_full_mcast_mask,
-                                      cache_policy=b_cache_policy)
-                            preload.advance()
-                        griddepcontrol_wait()
-                # The barrier for a preloaded stage already expects the full A/B byte count.
                 peek_ab_empty_status = cutlass.Boolean(1)
                 if ab_producer_state.count < tile_k_block_cnt:
                     peek_ab_empty_status = ab_pipeline.producer_try_acquire(
@@ -1673,9 +1631,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 # Tma load loop
                 #
                 for k_block in cutlass.range(0, tile_k_block_cnt, 1, unroll=1):
-                    if k_block >= preload_k:
-                        ab_pipeline.producer_acquire(ab_producer_state,
-                                                     peek_ab_empty_status)
+                    # Conditionally wait for AB buffer empty
+                    ab_pipeline.producer_acquire(ab_producer_state,
+                                                 peek_ab_empty_status)
 
                     k_coord = ab_producer_state.count
                     if cutlass.const_expr(self.split_k > 1 or self.stream_k):
@@ -1693,16 +1651,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             mcast_mask=a_full_mcast_mask,
                             cache_policy=a_cache_policy,
                         )
-                        if k_block >= preload_k:
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB_slice[(None, k_coord)],
-                                tBsB[(None, ab_producer_state.index)],
-                                tma_bar_ptr=ab_pipeline.producer_get_barrier(
-                                    ab_producer_state),
-                                mcast_mask=b_full_mcast_mask,
-                                cache_policy=b_cache_policy,
-                            )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, k_coord)],
+                            tBsB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=b_full_mcast_mask,
+                            cache_policy=b_cache_policy,
+                        )
                         cute.copy(
                             tma_atom_sfa,
                             tAgSFA_slice[(None, k_coord)],
@@ -1712,16 +1669,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             mcast_mask=sfa_full_mcast_mask,
                             cache_policy=a_cache_policy,
                         )
-                        if k_block >= preload_k:
-                            cute.copy(
-                                tma_atom_sfb,
-                                tBgSFB_slice[(None, k_coord)],
-                                tBsSFB[(None, ab_producer_state.index)],
-                                tma_bar_ptr=ab_pipeline.producer_get_barrier(
-                                    ab_producer_state),
-                                mcast_mask=sfb_full_mcast_mask,
-                                cache_policy=b_cache_policy,
-                            )
+                        cute.copy(
+                            tma_atom_sfb,
+                            tBgSFB_slice[(None, k_coord)],
+                            tBsSFB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=sfb_full_mcast_mask,
+                            cache_policy=b_cache_policy,
+                        )
                     else:
                         cute.copy(
                             tma_atom_a,
