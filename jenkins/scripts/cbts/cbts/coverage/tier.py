@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import math
-import re
 import shutil
 from collections import Counter
 from dataclasses import dataclass, field
@@ -31,10 +30,11 @@ from cbts.blocks import (
     YAMLIndex,
     _avg_duration,
     _entry_applies_to_waive,
-    _entry_target,
+    _entry_in_filter_subtree,
     _estimate_entries_seconds,
-    _target_in_filter_subtree,
     block_matches_stage,
+    find_context_files,
+    write_context_file,
 )
 from cbts.coverage.selection.selector import (  # noqa: F401
     DEFAULT_NO_DATA_POLICY,
@@ -60,22 +60,13 @@ class CoverageTierResult:
     detail: dict[str, object] = field(default_factory=dict)
 
 
-# Mirrors L0_Test.groovy multiGpuJobs: pre-merge stages with N_GPUs token.
-_MULTI_GPU_RE = re.compile(r"\d+_GPUs")
-
-
-def _is_multi_gpu(stage_name: str) -> bool:
-    return bool(_MULTI_GPU_RE.search(stage_name)) and "Post-Merge" not in stage_name
-
-
 def _rule_kept_entries(block, prefix_to_waives: dict[str, set[str]]) -> set[str]:
     """Entries a rule's block_filters would keep."""
     kept: set[str] = set()
     for t in block.tests:
-        target = _entry_target(t)
         matched: set[str] = set()
         for prefix, waives in prefix_to_waives.items():
-            if _target_in_filter_subtree(target, prefix):
+            if _entry_in_filter_subtree(t, prefix):
                 matched |= waives
         if matched and any(_entry_applies_to_waive(t, w) for w in matched):
             kept.add(t)
@@ -140,8 +131,12 @@ def _build_narrowing(
             if s.yaml_stem == block.yaml_stem and block_matches_stage(block, s)
         ]
         served_families = sorted({stage_family(name) for name in served})
-        # shared-block rule: prune only when every served stage is instrumented
-        if not served or any(f not in instrumented for f in served_families):
+        # Shared blocks must preserve multi-node cases, even if the DB has rows.
+        if (
+            not served
+            or any("_Nodes" in name for name in served)
+            or any(f not in instrumented for f in served_families)
+        ):
             continue
         key = (block.yaml_stem, block.block_index)
         keep_rule = rule_kept.get(key, set())
@@ -157,7 +152,7 @@ def _build_narrowing(
 
     dropped: set[str] = set()
     for name, stage in stages.items():
-        if stage_family(name) not in instrumented:
+        if "_Nodes" in name or stage_family(name) not in instrumented:
             continue
         total = kept = 0
         for block in yaml_index.blocks:
@@ -185,8 +180,8 @@ def coverage_preflight(
     if not residual:
         return residual, "coverage tier skipped: no residual (all files handled by rules)"
     for path in residual:
-        if not (path.endswith(".py") and path.startswith("tensorrt_llm/")):
-            return residual, f"coverage tier declined: non-core-Python residual file: {path}"
+        if not path.endswith(".py"):
+            return residual, f"coverage tier declined: non-Python residual file: {path}"
     return residual, ""
 
 
@@ -240,11 +235,6 @@ def apply_coverage_tier(
     removed, dropped, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, rule_block_filters, known, untrusted
     )
-    # exclude multi-GPU and post-merge stages from the drop set (not coverage's to decide)
-    dropped = {s for s in dropped if not _is_multi_gpu(s)}
-    if not pr.post_merge:
-        dropped = {s for s in dropped if "Post-Merge" not in s}
-
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -252,7 +242,7 @@ def apply_coverage_tier(
         reason = (
             f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted forced-run; "
-            f"removed {n_removed} case(s), dropped {len(dropped)} single-GPU stage(s){nd}"
+            f"removed {n_removed} case(s), dropped {len(dropped)} single-node stage(s){nd}"
         )
     else:
         reason = (
@@ -260,8 +250,7 @@ def apply_coverage_tier(
             f"{cov.n_untrusted} untrusted; nothing removable (all impacted / untrusted / not-in-DB){nd}"
         )
     result = CoverageTierResult(
-        # single-GPU only; multi-GPU re-added in Groovy under MULTI_GPU_FILE_CHANGED gate
-        affected_stages=({s for s in stages if not _is_multi_gpu(s)} - dropped)
+        affected_stages=(set(stages) - dropped)
         | {stage for _, rule in pairs for stage in rule.affected_stages},
         removed=removed,
         dropped=dropped,
@@ -295,9 +284,10 @@ def write_coverage_test_db(
     # Clear first: a leftover YAML from an earlier run would ship in the artifact.
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    context_files = find_context_files(src_dir)
     for stem in sorted({stem for stem, _ in removed}):
-        src = src_dir / f"{stem}.yml"
-        if not src.exists():
+        src = context_files.get(stem)
+        if src is None:
             continue
         data = yaml.safe_load(src.read_text()) or {}
         blocks = data.get(stem)
@@ -310,9 +300,7 @@ def write_coverage_test_db(
             if not rm:
                 continue
             block_data["tests"] = [t for t in (block_data.get("tests") or []) if t not in rm]
-        (out_dir / src.name).write_text(
-            yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
-        )
+        write_context_file(out_dir, data, stem, blocks)
 
 
 def compute_coverage_stage_counts(

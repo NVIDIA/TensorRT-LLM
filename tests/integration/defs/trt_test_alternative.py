@@ -229,7 +229,7 @@ if is_linux():
                 pass
         p.kill()
 
-elif is_windows():
+elif sys.platform == "win32":
     import pywintypes
     import win32api
     import win32job
@@ -426,7 +426,7 @@ def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
                                                process.args,
                                                output=stdout,
                                                stderr=stderr)
-    return stdout.decode()
+    return stdout.decode() if isinstance(stdout, bytes) else stdout
 
 
 def make_clean_dirs(path):

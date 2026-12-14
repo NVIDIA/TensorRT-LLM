@@ -15,19 +15,19 @@
 """MTP-Eagle one-model dynamic tree speculative decoding (greedy only)."""
 
 import math
+from functools import partial
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
 import triton
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, nvtx_range
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.ops import allgather
 from ..model_config import ModelConfig
 from ..pyexecutor.llm_request import LlmRequest
-from ..pyexecutor.resource_manager import BaseResourceManager
+from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
 from ..pyexecutor.scheduler import ScheduledRequests
 from .eagle3 import MTPEagleWorker
 
@@ -46,6 +46,9 @@ if TYPE_CHECKING:
 
 class MTPEagleDynamicTreeWorker(MTPEagleWorker):
     """MTP-Eagle worker with dynamic-tree draft and greedy verify."""
+
+    # Tree verification reads the target logits of every tree node itself.
+    verifies_on_target_shard = False
 
     def __init__(
         self,
@@ -195,10 +198,10 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
             self._saved_packed_mask = None
         if attn_metadata.spec_decoding_position_offsets is not None:
             self._saved_position_offsets = attn_metadata.spec_decoding_position_offsets.clone()
-            self._saved_position_offsets_cpp = attn_metadata.spec_decoding_position_offsets_cpp
+            self._saved_spec_decoding_query_len = attn_metadata.spec_decoding_query_len
         else:
             self._saved_position_offsets = None
-            self._saved_position_offsets_cpp = None
+            self._saved_spec_decoding_query_len = None
         if attn_metadata.spec_decoding_generation_lengths is not None:
             self._saved_generation_lengths = attn_metadata.spec_decoding_generation_lengths[
                 :batch_size
@@ -225,9 +228,9 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
             self._saved_packed_mask = None
         if self._saved_position_offsets is not None:
             attn_metadata.spec_decoding_position_offsets.copy_(self._saved_position_offsets)
-            attn_metadata.spec_decoding_position_offsets_cpp = self._saved_position_offsets_cpp
+            attn_metadata.spec_decoding_query_len = self._saved_spec_decoding_query_len
             self._saved_position_offsets = None
-            self._saved_position_offsets_cpp = None
+            self._saved_spec_decoding_query_len = None
         if self._saved_generation_lengths is not None:
             batch_size = self._saved_generation_lengths.shape[0]
             attn_metadata.spec_decoding_generation_lengths[:batch_size].copy_(
@@ -253,9 +256,9 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
     # Helpers                                                            #
     # ------------------------------------------------------------------ #
     def _apply_spec_metadata(self, attn_metadata, batch_size, query_len):
-        """Set spec-dec gen lengths and refresh the C++ position-offset view."""
+        """Set the current speculative query lengths and position-offset layout."""
         attn_metadata.spec_decoding_generation_lengths[:batch_size] = query_len
-        attn_metadata.update_position_offsets_for_cpp(query_len)
+        attn_metadata.spec_decoding_query_len = query_len
 
     def _refresh_blackwell_tree_mask_metadata(self, attn_metadata):
         if not getattr(attn_metadata, "use_spec_decoding", False):
@@ -692,20 +695,20 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
             self._relocate_kv_eagerly(attn_metadata, batch_size)
 
         # Dynamic-tree Mamba states are stored by tree-node position.
-        if self._is_mamba_hybrid_cache is None:
-            self._is_mamba_hybrid_cache = isinstance(
-                attn_metadata.kv_cache_manager, MambaHybridCacheManager
-            )
-        if num_gens > 0 and self._is_mamba_hybrid_cache:
-            accepted_leaf_positions = self._accepted_leaf_intermediate_positions(
-                num_accepted_tokens, num_contexts, num_gens
-            )
-            attn_metadata.kv_cache_manager.update_mamba_states(
+        self._commit_accepted_base_state(
+            SpeculativeAcceptance(
                 attn_metadata=attn_metadata,
                 num_accepted_tokens=num_accepted_tokens,
-                state_indices=attn_metadata.mamba_metadata.state_indices,
-                accepted_leaf_positions=accepted_leaf_positions,
+                num_contexts=num_contexts,
+                num_gens=num_gens,
+                leaf_positions=partial(
+                    self._accepted_leaf_intermediate_positions,
+                    num_accepted_tokens,
+                    num_contexts,
+                    num_gens,
+                ),
             )
+        )
 
         # Save attn/spec metadata before the draft loop mutates it. Stashed on
         # self so _ensure_spec_dec_state_restored can undo the mutation if the

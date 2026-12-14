@@ -24,7 +24,8 @@
 namespace tensorrt_llm::executor::kv_cache::bounce
 {
 
-ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int deviceId, bool useZeroCopyArguments)
+ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int deviceId, bool useZeroCopyArguments,
+    BounceConfig::StreamPriority priority, bool blockingSyncEvents)
     : mDeviceId(deviceId)
 {
     TLLM_CHECK_WITH_INFO(count > 0, "ExecPool: count must be > 0");
@@ -37,6 +38,12 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
     int leastPriority = 0;
     int greatestPriority = 0;
     TLLM_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority));
+    int streamPriority = 0;
+    switch (priority)
+    {
+    case BounceConfig::StreamPriority::kGreatest: streamPriority = greatestPriority; break;
+    case BounceConfig::StreamPriority::kDefault: streamPriority = 0; break;
+    }
     mCtxs.resize(count);
     // A mid-loop TLLM_CUDA_CHECK throw would skip the destructor (the object is not fully
     // constructed), leaking every stream/event/buffer allocated so far -> clean up and rethrow.
@@ -60,8 +67,9 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
             {
                 TLLM_CUDA_CHECK(cudaHostGetDevicePointer(&c.hostPinnedDev, c.hostPinned, 0));
             }
-            TLLM_CUDA_CHECK(cudaStreamCreateWithPriority(&c.stream, cudaStreamNonBlocking, greatestPriority));
-            TLLM_CUDA_CHECK(cudaEventCreateWithFlags(&c.event, cudaEventDisableTiming));
+            TLLM_CUDA_CHECK(cudaStreamCreateWithPriority(&c.stream, cudaStreamNonBlocking, streamPriority));
+            TLLM_CUDA_CHECK(cudaEventCreateWithFlags(
+                &c.event, cudaEventDisableTiming | (blockingSyncEvents ? cudaEventBlockingSync : 0u)));
             mFree.push_back(i);
         }
     }

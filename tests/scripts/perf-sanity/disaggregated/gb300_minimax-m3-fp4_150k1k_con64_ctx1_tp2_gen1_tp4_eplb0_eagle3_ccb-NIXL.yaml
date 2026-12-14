@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# MiniMax-M3 NVFP4 + EAGLE3-GQA decode at a fixed long context, for the
-# gen_only_no_context lane: one TP4 gen worker on one GB300 node decodes 64 requests
+# MiniMax-M3 NVFP4 + EAGLE3-GQA decode at a fixed long context. In the
+# gen_only_no_context lane, one TP4 gen worker on one GB300 node decodes 64 requests
 # of exactly 153600 input / 1024 output random tokens. This is the "TP4, 150K
 # context, B64" decode proxy of the MiniMax-M3 ctx-only / gen-only optimization
 # study, on that study's base2 gen worker: MSA sparse attention with an FP8 indexer,
@@ -14,12 +14,12 @@
 # the yaml, the retired max_tokens_in_buffer is dropped, three env vars main does
 # not read are left out and TLLM_LOG_LEVEL=INFO is added, as in every perf-sanity
 # config. The ctx section (the study's TP2 prefill worker) is not started by
-# gen_only_no_context.
+# gen_only_no_context; the e2e lane runs it in front of the gen worker.
 #
 # modeling_v2 is pinned `off` on the gen worker: at B=64 #20306's MiniMax-M3 TP4
 # target took 47.5 ms per decode step here against 45.6 ms for the built-in model
 # (median, same wheel, GB300), so this lane keeps the built-in model. The con1
-# lane, where that target is faster, uses `auto`.
+# lane, where that target is faster, requires it.
 #
 # On the ctx worker, block reuse and its 180 GiB host tier (the study's AgentX prefix
 # reuse) are off: the fixed random prompts share no prefix, and with reuse on the
@@ -66,7 +66,7 @@ environment:
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.78 TRTLLM_NIXL_BOUNCE_ENABLE=1
     TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES=32MiB TRTLLM_NIXL_BOUNCE_MAX_INFLIGHT_CHUNKS_PER_REQUEST=8 TRTLLM_NIXL_BOUNCE_COPY_STREAM_COUNT=8
     TRTLLM_NIXL_BOUNCE_SCATTER_WORKER_COUNT=4 TRTLLM_NIXL_BOUNCE_MIN_DESCRIPTOR_COUNT=1024 TRTLLM_NIXL_BOUNCE_MAX_AVERAGE_DESCRIPTOR_SIZE_BYTES=16KiB
-    TRTLLM_NIXL_BOUNCE_ENABLE_EAGER_GATHER=1 TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS=1 TLLM_ENABLE_CACHE_TRANSFER_PERF_INFO=1
+    TRTLLM_NIXL_BOUNCE_ENABLE_EAGER_GATHER=1 TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS=1 TLLM_ENABLE_CACHE_TRANSFER_PERF_INFO=1 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   gen_worker_env_var: TRTLLM_ENABLE_TRTLLMGEN_MOE_ROUTING_RENORM_PDL=0
   server_env_var: TRTLLM_SERVER_DISABLE_GC=1
 profiling:
@@ -115,7 +115,6 @@ worker_config:
       transceiver_runtime: PYTHON
       kv_transfer_timeout_ms: 600000
       kv_cache_bounce_size_mb: 1024
-      agent_bounce_buffer_enable: true
     scheduler_config:
       capacity_scheduler_policy: MAX_UTILIZATION
     return_perf_metrics: false
@@ -136,6 +135,7 @@ worker_config:
     max_seq_len: 1048576
     num_postprocess_workers: 8
     reasoning_parser: minimax_m3
+    cuda_graph_config: null
     torch_compile_config:
       enable_fullgraph: true
       enable_inductor: false
@@ -171,5 +171,4 @@ worker_config:
       transceiver_runtime: PYTHON
       kv_transfer_timeout_ms: 600000
       kv_cache_bounce_size_mb: 1024
-      agent_bounce_buffer_enable: true
     moe_expert_parallel_size: 1

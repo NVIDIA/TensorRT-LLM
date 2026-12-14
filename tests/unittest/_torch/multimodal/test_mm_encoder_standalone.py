@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import functools
 import json
 import os
@@ -20,19 +21,25 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Generator
+from types import SimpleNamespace
+from typing import Any, Generator, Optional
 
+import numpy as np
 import pytest
 import torch
+from test_common.moe_tactics import fp8_block_scales_moe_config
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5_VLModel
+from tensorrt_llm._torch.models.modeling_qwen3vl import (
+    Qwen3VLInputProcessorBase, Qwen3VLModelBase)
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs import TextPrompt, default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import apply_mm_hashes
-from tensorrt_llm.llmapi import (CacheTransceiverConfig, DisaggregatedParams,
-                                 KvCacheConfig, MoeConfig)
+from tensorrt_llm.inputs.multimodal_data import VideoData
+from tensorrt_llm.llmapi import (CacheTransceiverConfig, CompletionOutput,
+                                 DisaggregatedParams, KvCacheConfig)
 from tensorrt_llm.llmapi.llm import LLM, SamplingParams
 
 test_data_root = Path(
@@ -46,6 +53,7 @@ example_images = [
 _QWEN_3_VL_DIR = llm_models_root() / "Qwen3" / "Qwen3-VL-2B-Instruct"
 _QWEN_3_VL_30B_A3B_FP8_DIR = llm_models_root(
 ) / "Qwen3" / "Qwen3-VL-30B-A3B-Instruct-FP8"
+_QWEN_2_5_VL_3B_DIR = llm_models_root() / "Qwen2.5-VL-3B-Instruct"
 
 _FAKE_QWEN3_VL_30B_A3B_FP8_SENTINEL = "qwen3_vl_30b_a3b_fp8_fake"
 _FAKE_CHECKPOINT_MARKER = ".tllm_fake_checkpoint"
@@ -88,7 +96,7 @@ def _create_llm(
         model=model_dir,
         backend='pytorch',
         kv_cache_config=kv_cache_config,
-        moe_config=_get_moe_config_for_blackwell(),
+        moe_config=fp8_block_scales_moe_config(),
         trust_remote_code=True,
         cache_transceiver_config=cache_transceiver_cfg,
         disable_overlap_scheduler=disable_overlap_scheduler,
@@ -200,12 +208,6 @@ def _is_fake_checkpoint(model_dir: Path) -> bool:
     return (model_dir / _FAKE_CHECKPOINT_MARKER).exists()
 
 
-def _get_moe_config_for_blackwell() -> MoeConfig:
-    if get_sm_version() >= 100:
-        return MoeConfig(backend="DEEPGEMM")
-    return MoeConfig()
-
-
 @pytest.mark.parametrize(
     "prompts,expected_num_duplicates",
     [
@@ -245,7 +247,7 @@ def test_kv_event_mm_keys_with_reuse(prompts, expected_num_duplicates):
         event_buffer_max_size=1024,  # Enable KV cache events
         use_kv_cache_manager_v2=True,
     )
-    moe_config = _get_moe_config_for_blackwell()
+    moe_config = fp8_block_scales_moe_config()
 
     llm = LLM(model=encoder_model_dir,
               backend='pytorch',
@@ -278,6 +280,89 @@ def test_kv_event_mm_keys_with_reuse(prompts, expected_num_duplicates):
     assert num_duplicates == expected_num_duplicates, (
         f"Expected {expected_num_duplicates} duplicate mm_keys offsets, "
         f"got {num_duplicates}. Offsets: {mm_keys_offsets}")
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_attached_embeddings_reuse_only_identical_embeddings() -> None:
+    """Prompts that differ only in their attached image embeddings must not
+    share image KV blocks, while an identical request still reuses them."""
+    with open(_QWEN_3_VL_DIR / "config.json") as f:
+        config = json.load(f)
+    # Random rows stand in for encoder output: the prompt layout depends only
+    # on their shape and grid, and the two images differ only in content.
+    width = config["text_config"]["hidden_size"] * (
+        1 + len(config["vision_config"]["deepstack_visual_indexes"]))
+    side = 16 * config["vision_config"]["spatial_merge_size"]
+    generator = torch.Generator().manual_seed(0)
+    embeddings = [{
+        "mm_embeddings":
+        torch.randn(256, width, generator=generator).to(torch.bfloat16).cuda(),
+        "image_grid_thw": [1, side, side],
+    } for _ in range(2)]
+    kv_cache_config = KvCacheConfig(
+        enable_block_reuse=True,
+        free_gpu_memory_fraction=0.2,
+        use_kv_cache_manager_v2=True,
+    )
+    with LLM(model=_QWEN_3_VL_DIR,
+             kv_cache_config=kv_cache_config,
+             max_batch_size=1) as llm:
+        first, second = _load_inputs(llm, ["Describe the image."] * 2,
+                                     media=None,
+                                     mm_embeddings=embeddings)
+        sampling_params = SamplingParams(max_tokens=16)
+        llm.generate([first], sampling_params=sampling_params)
+        second_after_first = llm.generate([second],
+                                          sampling_params=sampling_params)[0]
+        first_again = llm.generate([first], sampling_params=sampling_params)[0]
+        tokens_per_block = llm.args.kv_cache_config.tokens_per_block
+
+    prompt_token_ids = list(first_again.prompt_token_ids)
+    assert list(second_after_first.prompt_token_ids) == prompt_token_ids
+    first_image_token = prompt_token_ids.index(config["image_token_id"])
+    assert second_after_first.cached_tokens <= first_image_token
+    reusable_tokens = (len(prompt_token_ids) -
+                       1) // tokens_per_block * tokens_per_block
+    assert first_again.cached_tokens >= reusable_tokens
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_attached_embedding_digest_does_not_depend_on_device(
+        dtype: torch.dtype) -> None:
+    """A CUDA embedding hashes through a host copy to the CPU digest."""
+    embedding = torch.arange(24, dtype=torch.float32).reshape(4, 6).to(dtype)
+
+    on_cuda = apply_mm_hashes({"image": [embedding.cuda()]}).hashes
+    on_cpu = apply_mm_hashes({"image": [embedding]}).hashes
+
+    assert on_cuda == on_cpu
+
+
+@pytest.mark.parametrize("model_cls", [Qwen2_5_VLModel, Qwen3VLModelBase])
+def test_device_prompt_positions_are_bounded_at_admission(
+        model_cls: type) -> None:
+    """Positions handed over on the device are checked like host positions."""
+    model = object.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(text_config=SimpleNamespace(
+        max_position_embeddings=1000))
+    positions = torch.zeros(3, 1, 4, dtype=torch.long, device="cuda")
+
+    def request(highest: int, generation_only: bool = False) -> SimpleNamespace:
+        """A request whose prompt positions reach ``highest``."""
+        positions[:, :, -1] = highest
+        return SimpleNamespace(is_generation_only_request=generation_only,
+                               py_multimodal_data={
+                                   "mrope_config": {
+                                       "mrope_position_ids": positions
+                                   }
+                               })
+
+    model.validate_request(request(999))
+    with pytest.raises(ValueError, match="outside the model's rotary table"):
+        model.validate_request(request(1000))
+    # Its prefill worker checked a generation-only request.
+    model.validate_request(request(1000, generation_only=True))
 
 
 @pytest.fixture(
@@ -313,7 +398,7 @@ def _expected_mm_event_hashes(inp: TextPrompt,
 @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
 @pytest.mark.parametrize("use_uuids", [False, True])
 def test_kv_event_mm_keys_with_uuid(use_uuids, use_kv_cache_manager_v2):
-    """V2 emits item digests; V1 preserves the optional UUID event label."""
+    """V2 emits digest plus UUID; V1 preserves the UUID as its hash label."""
     encoder_model_dir = _QWEN_3_VL_DIR
 
     max_tokens = 16
@@ -370,6 +455,10 @@ def test_kv_event_mm_keys_with_uuid(use_uuids, use_kv_cache_manager_v2):
     assert len(mm_keys_found) > 0, "Expected mm_keys in stored events"
 
     assert {mm_key["hash"] for mm_key in mm_keys_found} == expected_hashes
+    expected_uuids = {test_uuid
+                      } if use_uuids and use_kv_cache_manager_v2 else set()
+    assert {mm_key["uuid"]
+            for mm_key in mm_keys_found if "uuid" in mm_key} == expected_uuids
 
 
 def _load_inputs_with_uuids(llm: LLM, prompts, media, uuids):
@@ -446,17 +535,23 @@ def test_kv_event_mm_keys_with_partial_uuids(uuids, use_kv_cache_manager_v2):
 
     # Collect all unique mm_key hashes from stored events
     mm_key_hashes = set()
+    mm_key_uuids = set()
     for event in events:
         if event and event.get("data", {}).get("type") == "stored":
             for block in event["data"].get("blocks", []):
                 if block.get("mm_keys"):
                     for mm_key in block["mm_keys"]:
                         mm_key_hashes.add(mm_key["hash"])
+                        if "uuid" in mm_key:
+                            mm_key_uuids.add(mm_key["uuid"])
 
     # Verify we got mm_keys
     assert len(mm_key_hashes) > 0, "Expected mm_keys in stored events"
 
     assert mm_key_hashes == expected_hashes
+    assert mm_key_uuids == ({uuid
+                             for uuid in uuids if uuid is not None}
+                            if use_kv_cache_manager_v2 else set())
 
 
 @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
@@ -512,22 +607,26 @@ def test_kv_event_mm_keys_with_uuid_multiple_prompts(use_kv_cache_manager_v2):
 
     # Collect all unique mm_key hashes from stored events
     mm_key_hashes = set()
+    mm_key_uuids = set()
     for event in events:
         if event and event.get("data", {}).get("type") == "stored":
             for block in event["data"].get("blocks", []):
                 if block.get("mm_keys"):
                     for mm_key in block["mm_keys"]:
                         mm_key_hashes.add(mm_key["hash"])
+                        if "uuid" in mm_key:
+                            mm_key_uuids.add(mm_key["uuid"])
 
     # Verify we got mm_keys
     assert len(mm_key_hashes) > 0, "Expected mm_keys in stored events"
 
     assert mm_key_hashes == expected_hashes
+    assert mm_key_uuids == (set(uuids) if use_kv_cache_manager_v2 else set())
 
 
 @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
 def test_kv_event_mm_keys_with_very_long_uuid(use_kv_cache_manager_v2):
-    """Long UUIDs remain intact in V1 labels and contribute to V2 digests."""
+    """Long UUIDs remain intact in V1 labels and V2 UUID fields."""
     encoder_model_dir = _QWEN_3_VL_DIR
 
     max_tokens = 16
@@ -591,17 +690,21 @@ def test_kv_event_mm_keys_with_very_long_uuid(use_kv_cache_manager_v2):
 
     # Collect all unique mm_key hashes from stored events
     mm_key_hashes = set()
+    mm_key_uuids = set()
     for event in events:
         if event and event.get("data", {}).get("type") == "stored":
             for block in event["data"].get("blocks", []):
                 if block.get("mm_keys"):
                     for mm_key in block["mm_keys"]:
                         mm_key_hashes.add(mm_key["hash"])
+                        if "uuid" in mm_key:
+                            mm_key_uuids.add(mm_key["uuid"])
 
     # Verify we got mm_keys
     assert len(mm_key_hashes) > 0, "Expected mm_keys in stored events"
 
     assert mm_key_hashes == expected_hashes
+    assert mm_key_uuids == (set(uuids) if use_kv_cache_manager_v2 else set())
 
 
 @pytest.fixture(scope="module",
@@ -674,7 +777,7 @@ def llm_and_chunked_llm(
             enable_block_reuse=False,
             free_gpu_memory_fraction=0.2,
         ),
-        moe_config=_get_moe_config_for_blackwell(),
+        moe_config=fp8_block_scales_moe_config(),
         trust_remote_code=True,
         max_batch_size=1,
         enable_chunked_prefill=True,
@@ -861,6 +964,313 @@ def test_single_request_chat_multiple_images(
             if hasattr(ref_gen, 'logprobs') and hasattr(test_gen, 'logprobs'):
                 assert ref_gen.logprobs == test_gen.logprobs, \
                     f"Log probabilities don't match for output {i}, generation {j}"
+
+
+@pytest.mark.parametrize("model_dir", [pytest.param(_QWEN_3_VL_DIR)],
+                         indirect=True)
+@pytest.mark.parametrize("pd_disagg", [False], indirect=True)
+@pytest.mark.parametrize("frame_counts", [(8, ), (40, ), (8, 8)])
+@pytest.mark.threadleak(enabled=False)
+def test_video_encoder_handoff_preserves_timestamps(llms_and_encoder,
+                                                    frame_counts):
+    """E/PD must consume the same timestamped prompt as aggregated inference."""
+    (llm, _), encoder = llms_and_encoder
+    videos = []
+    for count in frame_counts:
+        indices = np.linspace(0, 239, count).astype(int).tolist()
+        frames = []
+        for index in indices:
+            frame = np.zeros((224, 224, 3), dtype=np.uint8)
+            frame[:, :, 0 if index < 120 else 2] = 255
+            frames.append(frame)
+        videos.append(
+            VideoData(frames=frames,
+                      metadata={
+                          "fps": 24.0,
+                          "total_num_frames": 240,
+                          "duration": 10.0,
+                          "frames_indices": indices,
+                      }))
+    prompt = llm.tokenizer.apply_chat_template(
+        [{
+            "role":
+            "user",
+            "content": [
+                *({
+                    "type": "video"
+                } for _ in videos),
+                {
+                    "type": "text",
+                    "text": "Describe the events and their times in seconds."
+                },
+            ]
+        }],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    inputs = {
+        "prompt": prompt,
+        "multi_modal_data": {
+            "video": videos
+        },
+        "mm_processor_kwargs": {
+            "do_sample_frames": False
+        }
+    }
+    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=64)
+    reference = llm.generate_async(copy.deepcopy(inputs),
+                                   sampling_params=sampling).result()
+    encoded = encoder.generate_async(copy.deepcopy(inputs)).result()
+    handoff = encoded.disaggregated_params
+    assert handoff.multimodal_input_layout.prompt_token_ids == reference.prompt_token_ids
+    assert handoff.mrope_position_ids_handle["tensor_size"][-1] == len(
+        reference.prompt_token_ids)
+    # Exercise a wire round trip without resending the raw video to prefill.
+    handoff = DisaggregatedParams(
+        **json.loads(json.dumps(dataclasses.asdict(handoff))))
+    handoff.request_type = "context_and_generation"
+    output = llm.generate_async({
+        "prompt": prompt
+    },
+                                sampling_params=sampling,
+                                disaggregated_params=handoff).result()
+    assert output.prompt_token_ids == reference.prompt_token_ids
+    assert output.outputs[0].token_ids == reference.outputs[0].token_ids
+
+
+def _synthetic_videos(frame_counts: tuple[int, ...]) -> list[VideoData]:
+    """Red-then-blue clips sampled from a 240-frame, 24 fps source."""
+    videos = []
+    for count in frame_counts:
+        indices = np.linspace(0, 239, count).astype(int).tolist()
+        frames = []
+        for index in indices:
+            frame = np.zeros((224, 224, 3), dtype=np.uint8)
+            frame[:, :, 0 if index < 120 else 2] = 255
+            frames.append(frame)
+        videos.append(
+            VideoData(frames=frames,
+                      metadata={
+                          "fps": 24.0,
+                          "total_num_frames": 240,
+                          "duration": 10.0,
+                          "frames_indices": indices,
+                      }))
+    return videos
+
+
+def _video_inputs(llm: LLM, videos: list[VideoData]) -> dict:
+    """Chat prompt with one placeholder per video, plus the raw videos."""
+    # Older Qwen2.5-VL checkpoints ship a text-only tokenizer chat template;
+    # the processor loads the multimodal one from chat_template.json.
+    input_processor: Any = llm.input_processor
+    prompt = input_processor.processor.apply_chat_template(
+        [{
+            "role":
+            "user",
+            "content": [
+                *({
+                    "type": "video"
+                } for _ in videos),
+                {
+                    "type": "text",
+                    "text": "Describe the events and their times in seconds."
+                },
+            ]
+        }],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    return {
+        "prompt": prompt,
+        "multi_modal_data": {
+            "video": videos
+        },
+        "mm_processor_kwargs": {
+            "do_sample_frames": False
+        }
+    }
+
+
+def _external_video_inputs(llm: LLM, encoder: MultimodalEncoder,
+                           inputs: dict) -> dict:
+    """The same request with the encoder's video embeddings and metadata.
+
+    Opens every handle the encoder exports once, and checks the attached
+    request's MRoPE positions against the encoder's.
+    """
+    videos = inputs["multi_modal_data"]["video"]
+    params = encoder.generate_async(
+        copy.deepcopy(inputs)).result().disaggregated_params
+    embeddings = [
+        SharedTensorContainer.from_dict(handle).get_local_view().clone()
+        for handle in params.multimodal_embedding_handles
+    ]
+    encoder_mrope = {
+        name: SharedTensorContainer.from_dict(handle).get_local_view().cpu()
+        for name, handle in (("mrope_position_ids",
+                              params.mrope_position_ids_handle),
+                             ("mrope_position_deltas",
+                              params.mrope_position_deltas_handle))
+    }
+    video_grid_thw, second_per_grid_ts = _raw_video_grids(llm, inputs)
+    assert len(embeddings) == len(videos) == video_grid_thw.shape[0]
+    is_qwen3 = isinstance(llm.input_processor, Qwen3VLInputProcessorBase)
+    items = []
+    for index, (video, embedding) in enumerate(zip(videos, embeddings)):
+        item = {
+            "mm_embeddings": embedding,
+            "video_grid_thw": video_grid_thw[index].tolist(),
+        }
+        if is_qwen3:
+            item["fps"] = video.metadata["fps"]
+            item["frames_indices"] = video.metadata["frames_indices"]
+        elif second_per_grid_ts is not None:
+            item["second_per_grid_ts"] = float(second_per_grid_ts[index])
+        items.append(item)
+    external = {
+        "prompt": inputs["prompt"],
+        "multi_modal_embeddings": {
+            "video": items
+        }
+    }
+    processor: Any = llm.input_processor
+    request = copy.deepcopy(external)
+    _, extra = processor.attach_multimodal_embeddings(
+        request, request["multi_modal_embeddings"], SamplingParams())
+    attached_mrope = extra["multimodal_data"]["mrope_config"]
+    for name, encoded in encoder_mrope.items():
+        assert encoded.tolist() == attached_mrope[name].tolist(), name
+    return external
+
+
+def _raw_video_grids(llm: LLM, inputs: dict) -> tuple[torch.Tensor, object]:
+    """Video grids and seconds per grid the raw-media path feeds MRoPE."""
+    processor: Any = llm.input_processor
+    captured = {}
+    get_mrope_config = processor.get_mrope_config
+
+    def capture(input_ids: torch.Tensor,
+                image_grid_thw: Optional[torch.Tensor],
+                video_grid_thw: Optional[torch.Tensor],
+                attention_mask: Optional[torch.Tensor],
+                second_per_grid_ts: Optional[torch.Tensor] = None) -> dict:
+        captured.update(video_grid_thw=video_grid_thw,
+                        second_per_grid_ts=second_per_grid_ts)
+        return get_mrope_config(input_ids, image_grid_thw, video_grid_thw,
+                                attention_mask, second_per_grid_ts)
+
+    processor.get_mrope_config = capture
+    try:
+        processor(copy.deepcopy(inputs), SamplingParams())
+    finally:
+        del processor.get_mrope_config
+    return captured["video_grid_thw"], captured["second_per_grid_ts"]
+
+
+@pytest.mark.parametrize("model_dir", [
+    pytest.param(_QWEN_3_VL_DIR, id="qwen3_vl"),
+    pytest.param(_QWEN_2_5_VL_3B_DIR, id="qwen2_5_vl"),
+],
+                         indirect=True)
+@pytest.mark.parametrize("pd_disagg", [False], indirect=True)
+@pytest.mark.threadleak(enabled=False)
+def test_external_video_embeddings_match_raw_video(
+        llms_and_encoder: tuple[tuple[LLM, LLM | None],
+                                MultimodalEncoder]) -> None:
+    """Precomputed embeddings + metadata of two videos reproduce the raw request."""
+    (llm, _), encoder = llms_and_encoder
+    videos = _synthetic_videos((8, 12))
+    inputs = _video_inputs(llm, videos)
+    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=48)
+    reference = llm.generate_async(copy.deepcopy(inputs),
+                                   sampling_params=sampling).result()
+
+    output = llm.generate_async(_external_video_inputs(llm, encoder, inputs),
+                                sampling_params=sampling).result()
+    assert output.prompt_token_ids == reference.prompt_token_ids
+    assert output.outputs[0].token_ids == reference.outputs[0].token_ids
+
+
+def _greedy_tokens_before_first_tie(output: CompletionOutput,
+                                    min_margin: float = 0.25) -> list[int]:
+    """Greedy tokens generated before the first top-2 logprob near-tie."""
+    tokens = []
+    for token, candidates in zip(output.token_ids, output.logprobs):
+        assert isinstance(candidates, dict)
+        best, runner_up = sorted((c.logprob for c in candidates.values()),
+                                 reverse=True)[:2]
+        if best - runner_up < min_margin:
+            break
+        tokens.append(token)
+    return tokens
+
+
+@pytest.fixture(scope="module")
+def chunked_reuse_llm(model_dir: Path) -> Generator[LLM, None, None]:
+    """Chunked prefill with small chunks and KV block reuse enabled."""
+    with LLM(
+            model=model_dir,
+            backend="pytorch",
+            kv_cache_config=KvCacheConfig(enable_block_reuse=True,
+                                          free_gpu_memory_fraction=0.2),
+            trust_remote_code=True,
+            max_batch_size=1,
+            enable_chunked_prefill=True,
+            max_num_tokens=64,
+            **_get_fake_checkpoint_kwargs(model_dir),
+    ) as llm:
+        yield llm
+
+
+@pytest.mark.parametrize("model_dir", [pytest.param(_QWEN_3_VL_DIR)],
+                         indirect=True)
+@pytest.mark.parametrize("pd_disagg", [False], indirect=True)
+@pytest.mark.threadleak(enabled=False)
+def test_external_video_embeddings_chunked_prefill_and_reuse(
+        llms_and_encoder: tuple[tuple[LLM, LLM | None], MultimodalEncoder],
+        chunked_reuse_llm: LLM) -> None:
+    """Chunked prefill and KV reuse key attached video by content.
+
+    Small chunks split frame groups; a replay reuses the cached prompt; a
+    different embedding with the identical prompt text reuses nothing past
+    the text before the video.
+    """
+    (llm, _), encoder = llms_and_encoder
+    videos = _synthetic_videos((8, ))
+    inputs = _video_inputs(llm, videos)
+    external = _external_video_inputs(llm, encoder, inputs)
+    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=32, logprobs=2)
+
+    reference = chunked_reuse_llm.generate_async(
+        copy.deepcopy(inputs), sampling_params=sampling).result()
+    # 64-token chunks over a ~250-token prompt end inside frame groups.
+    assert len(reference.prompt_token_ids) > 2 * 64
+    first = chunked_reuse_llm.generate_async(copy.deepcopy(external),
+                                             sampling_params=sampling).result()
+    second = chunked_reuse_llm.generate_async(
+        copy.deepcopy(external), sampling_params=sampling).result()
+
+    assert first.prompt_token_ids == reference.prompt_token_ids
+    # The answer's timestamps include exact bf16 ties between digits, which
+    # either input may break differently; greedy tokens match up to the first.
+    untied = _greedy_tokens_before_first_tie(reference.outputs[0])
+    assert len(untied) >= 4
+    assert first.outputs[0].token_ids[:len(untied)] == untied
+    # KV before the first embedding slot does not depend on the video.
+    text_prefix = reference.prompt_token_ids.index(
+        llm.input_processor.config.video_token_id)
+    # The replay reuses KV past the text before the video.
+    assert second.cached_tokens > text_prefix
+    assert second.outputs[0].token_ids[:len(untied)] == untied
+    item = external["multi_modal_embeddings"]["video"][0]
+    changed_content = copy.deepcopy(external)
+    changed_content["multi_modal_embeddings"]["video"][0]["mm_embeddings"] = (
+        item["mm_embeddings"] * 1.01)
+    result = chunked_reuse_llm.generate_async(
+        changed_content, sampling_params=sampling).result()
+    assert result.prompt_token_ids == reference.prompt_token_ids
+    assert result.cached_tokens <= text_prefix
 
 
 @pytest.mark.parametrize("model_dir", [pytest.param(_QWEN_3_VL_DIR)],
@@ -1330,3 +1740,46 @@ def test_pd_disagg_multimodal_no_reuse_when_disabled():
             assert len(decode_outputs[0].outputs) > 0
             text = decode_outputs[0].outputs[0].text
             assert len(text) > 0, f"[req {req_num}] empty output"
+
+
+def _encode_images(model_dir: Path, attn_backend: str,
+                   media: list[list[str]]) -> list[torch.Tensor]:
+    encoder = MultimodalEncoder(model=model_dir,
+                                attn_backend=attn_backend,
+                                max_batch_size=len(media))
+    with encoder:
+        inputs = _load_inputs(encoder, ["Describe the image."] * len(media),
+                              media)
+        outputs = encoder.generate(inputs)
+        embeddings = []
+        for output in outputs:
+            handles = output.disaggregated_params.multimodal_embedding_handles
+            assert handles is not None
+            embeddings.append(
+                torch.cat([
+                    SharedTensorContainer.from_dict(
+                        handle).get_local_view().float().cpu()
+                    for handle in handles
+                ]))
+    return embeddings
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_encoder_flashinfer_attention_matches_trtllm():
+    """The encoder-only engine runs with FLASHINFER attention and matches TRTLLM."""
+    # get_attention_backend() falls back to TRTLLM when FlashInfer cannot be
+    # imported, which would turn this test into a TRTLLM self-comparison.
+    pytest.importorskip("flashinfer")
+    if not _QWEN_2_5_VL_3B_DIR.is_dir():
+        pytest.skip(f"Checkpoint not found: {_QWEN_2_5_VL_3B_DIR}")
+    media = [[image] for image in example_images]
+    reference = _encode_images(_QWEN_2_5_VL_3B_DIR, "TRTLLM", media)
+    flashinfer = _encode_images(_QWEN_2_5_VL_3B_DIR, "FLASHINFER", media)
+
+    assert len(flashinfer) == len(reference) == len(media)
+    for ref, test in zip(reference, flashinfer):
+        assert test.shape == ref.shape
+        cos = torch.nn.functional.cosine_similarity(ref.flatten(),
+                                                    test.flatten(),
+                                                    dim=0)
+        assert cos.item() > 0.99, f"cosine similarity {cos.item():.6f}"
