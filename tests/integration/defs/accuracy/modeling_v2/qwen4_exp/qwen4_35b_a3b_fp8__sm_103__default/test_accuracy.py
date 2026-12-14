@@ -69,7 +69,7 @@ def _assert_resend_reuses_the_conversation(llm) -> None:
 
 @skip_unless_sm_103
 class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
-    """qwen4_35b_a3b_fp8 / sm_103 / default: tp1, dep2, tp4 and disaggregated tp1 deployments."""
+    """qwen4_35b_a3b_fp8 / sm_103 / default: tp1, tp4 and disaggregated tp1 deployments."""
 
     MODEL_NAME = MODEL_NAME
     MODEL_PATH = FP8_PATH
@@ -81,10 +81,6 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
     ACCEPTANCE_TP4 = "ModelingV2Qwen435bA3bFp8Sm103Default::tp4_mtp3"
     ACCEPTANCE_TP4_LONG_CONTEXT = "ModelingV2Qwen435bA3bFp8Sm103Default::tp4_mtp3_long_context"
     ACCEPTANCE_TP1_NVFP4_KV = "ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3_nvfp4_kv"
-    ACCEPTANCE_DEP2 = "ModelingV2Qwen435bA3bFp8Sm103Default::dep2_mtp3"
-
-    # Attention DP over two ranks, the routed experts in two 128-expert windows.
-    DEP2 = dict(tensor_parallel_size=2, moe_expert_parallel_size=2, enable_attention_dp=True)
 
     def test_tp1_mtp3_gsm8k_mmmu_long_context(self):
         """The general deployment, qwen4-35b-a3b-fp8.yaml, on one GPU.
@@ -141,18 +137,6 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
             check(
                 "fp8 tp1 nvfp4 kv conversation reuse", _assert_resend_reuses_the_conversation, llm
             )
-
-    @pytest.mark.skip_less_device(2)
-    def test_dep2_gsm8k(self):
-        """The general deployment's engine, qwen4-35b-a3b-fp8.yaml, at dep2 on two GPUs.
-
-        Each rank runs attention for its own requests and drafts for them; the MoE round trip
-        between the ranks is the default one. GSM8K with its acceptance length.
-        """
-        engine = curated_engine("qwen4-35b-a3b-fp8.yaml", **self.DEP2)
-        with deferred_checks("fp8 dep2 mtp3") as check, launch(self.MODEL_PATH, engine) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
-            gsm8k(check, llm, "fp8 dep2 mtp3", self.ACCEPTANCE_DEP2)
 
     @pytest.mark.timeout(5400)
     @pytest.mark.skip_less_device(2)

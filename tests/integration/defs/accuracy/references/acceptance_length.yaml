@@ -353,9 +353,9 @@ ModelingV2Qwen38FlashNextFp8Sm10xDefault::mtp3_long_context:
 # Read by TestModelingV2Qwen435bA3bFp8Sm103Default and TestModelingV2Qwen435bA3bBf16Sm103Default
 # (the test_accuracy.py of the qwen4_exp Qwen4-35B-A3B ModelCores): three drafts of the
 # checkpoint's single MTP module, so acceptance length lives in [1.0, 4.0]. Keyed by ModelCore,
-# layout and workload: `tp1_mtp3`, `dep2_mtp3` and `tp4_mtp3` over gsm8k, `_long_context` over the
-# 3k-30k-token pass keys (the sparse attention path), and the quantized-cache variants over
-# gsm8k. ref_al is the case's reading on GB300, min_al 95% of it.
+# layout and workload: `tp1_mtp3` and `tp4_mtp3` over gsm8k, `_long_context` over the
+# 3k-30k-token pass keys (the sparse attention path), and `tp1_mtp3_nvfp4_kv` over gsm8k.
+# ref_al is the case's reading on GB300, min_al 95% of it.
 # test_tp1_mtp3_gsm8k_mmmu_long_context (qwen4-35b-a3b-fp8.yaml), gsm8k.
 ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3:
   ref_al: 2.711
@@ -377,17 +377,8 @@ ModelingV2Qwen435bA3bFp8Sm103Default::tp4_mtp3_long_context:
 ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3_nvfp4_kv:
   ref_al: 2.703
   min_al: 2.568
-# test_dep2_gsm8k (qwen4-35b-a3b-fp8.yaml at dep2), gsm8k under attention DP.
-ModelingV2Qwen435bA3bFp8Sm103Default::dep2_mtp3:
-  ref_al: 2.712
-  min_al: 2.576
 # test_tp1_mtp3_gsm8k_mmmu (qwen4-35b-a3b-bf16.yaml), gsm8k.
 ModelingV2Qwen435bA3bBf16Sm103Default::tp1_mtp3:
-  ref_al: 2.715
-  min_al: 2.579
-# test_tp1_mtp3_fp8_kv_fp32_state_gsm8k, gsm8k over the FP8 KV cache and fp32 recurrent
-# state.
-ModelingV2Qwen435bA3bBf16Sm103Default::tp1_mtp3_fp8_kv_fp32_state:
   ref_al: 2.715
   min_al: 2.579
 

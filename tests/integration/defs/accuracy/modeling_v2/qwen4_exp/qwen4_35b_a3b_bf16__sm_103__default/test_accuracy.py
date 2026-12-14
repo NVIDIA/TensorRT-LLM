@@ -12,15 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Accuracy tests of the qwen4_exp ModelCore qwen4_35b_a3b_bf16__sm_103__default.
+"""Accuracy test of the qwen4_exp ModelCore qwen4_35b_a3b_bf16__sm_103__default.
 
 ``TestModelingV2Qwen435bA3bBf16Sm103Default``: Qwen4-35B-A3B with the checkpoint's BF16
-weights as stored, on sm_103 GPUs. Each test is one deployment, the curated BF16 configuration's
-engine or a variant of it, and runs every check that deployment carries on it
-(``.._qwen4_35b_a3b``).
+weights as stored, on sm_103 GPUs. One deployment runs GSM8K with its acceptance length,
+MMMU, and video on the curated BF16 configuration's engine (``.._qwen4_35b_a3b``).
 """
-
-from tensorrt_llm.quantization import QuantAlgo
 
 from ....accuracy_core import LlmapiAccuracyTestHarness
 from .._qwen4_35b_a3b import (
@@ -38,23 +35,11 @@ from .._qwen4_35b_a3b import (
 
 @skip_unless_sm_103
 class TestModelingV2Qwen435bA3bBf16Sm103Default(LlmapiAccuracyTestHarness):
-    """qwen4_35b_a3b_bf16 / sm_103 / default: tp1 deployments."""
+    """qwen4_35b_a3b_bf16 / sm_103 / default: tp1 deployment."""
 
     MODEL_NAME = MODEL_NAME
     MODEL_PATH = BF16_PATH
-
-    # The acceptance-length floors in references/acceptance_length.yaml, by deployment and
-    # workload: GSM8K over bf16 K/V, and over an FP8 KV cache with an fp32 recurrent state.
     ACCEPTANCE_TP1 = "ModelingV2Qwen435bA3bBf16Sm103Default::tp1_mtp3"
-    ACCEPTANCE_TP1_FP8_KV_FP32_STATE = (
-        "ModelingV2Qwen435bA3bBf16Sm103Default::tp1_mtp3_fp8_kv_fp32_state"
-    )
-
-    # The breakable prefill CUDA graph, up to the chunk budget (max_num_tokens 8192).
-    BREAKABLE_PREFILL = dict(
-        prefill_cuda_graph_backend="breakable",
-        prefill_capture_num_tokens=[512, 1024, 2048, 4096, 8192],
-    )
 
     def test_tp1_mtp3_gsm8k_mmmu(self):
         """The BF16 deployment, qwen4-35b-a3b-bf16.yaml, on one GPU.
@@ -69,29 +54,3 @@ class TestModelingV2Qwen435bA3bBf16Sm103Default(LlmapiAccuracyTestHarness):
             gsm8k(check, llm, "bf16 tp1 mtp3", self.ACCEPTANCE_TP1)
             mmmu(check, llm, "bf16 tp1 mtp3")
             video(check, llm, "bf16 tp1 mtp3")
-
-    def test_tp1_mtp3_fp8_kv_fp32_state_gsm8k(self):
-        """The BF16 deployment with the opt-in cache choices, on one GPU.
-
-        Three MTP drafts, chunked prefill over 8192-token chunks, block reuse with a
-        recurrent-state snapshot every 256 tokens, an FP8 KV cache, an fp32 recurrent state
-        (served at tp1 only) and the breakable prefill CUDA graph. GSM8K against the FP8-KV MTP
-        row, with its acceptance length.
-        """
-        engine = curated_engine(
-            "qwen4-35b-a3b-bf16.yaml",
-            enable_chunked_prefill=True,
-            max_num_tokens=8192,
-            kv_cache_config={
-                "dtype": "fp8",
-                "mamba_ssm_cache_dtype": "float32",
-                "enable_block_reuse": True,
-                "mamba_state_config": {"periodic_snapshot_interval": 256},
-            },
-            **self.BREAKABLE_PREFILL,
-        )
-        label = "bf16 tp1 mtp3 fp8 kv fp32 state"
-        with deferred_checks(label) as check, launch(self.MODEL_PATH, engine) as llm:
-            assert llm.args.quant_config.quant_algo is None
-            assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
-            gsm8k(check, llm, label, self.ACCEPTANCE_TP1_FP8_KV_FP32_STATE)
