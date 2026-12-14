@@ -645,6 +645,9 @@ class UlyssesAttention(AttentionBackend):
         if exchange.plan == "auto" and len(groups) == 1:
             self._ce_unavailable("the planner selected one head group")
             return None
+        if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
+            self._ce_unavailable(reason)
+            return None
         capturing = torch.cuda.is_current_stream_capturing()
         signature = (q.shape, kwargs.get("key_padding_mask") is not None)
         # An unmanaged graph may replay concurrently with another user of the scratch pool.
@@ -736,13 +739,24 @@ class UlyssesAttention(AttentionBackend):
             return None
         if type(backend) is not CuTeDSLAttention:
             return f"{type(backend).__name__} has no CE head-group adapter"
+        return None
+
+    def _fp8_head_group_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        kwargs: dict[str, Any],
+        groups: tuple[int, ...],
+    ) -> str | None:
+        backend = self.inner_backend
+        if type(backend) is not CuTeDSLAttention:
+            return None
         quant = backend.quant_attention_config
         # With one group, CuTe sees exactly the same per-rank tensor (and dynamic amax)
         # as the NCCL path. Splitting heads requires fixed per-tensor Q/K/V scales.
-        plan = self._ce_exchange.plan if self._ce_exchange is not None else "auto"
-        whole = plan in ("whole", str(self.sharded_num_heads))
+        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
+        single_group = len(groups) == 1
         if quant is None or all(
-            (whole and scale is None)
+            (single_group and scale is None)
             or (
                 isinstance(scale, torch.Tensor)
                 and scale.numel() == 1
@@ -752,7 +766,7 @@ class UlyssesAttention(AttentionBackend):
             for scale in (kwargs.get(s) for s in scales)
         ):
             return None
-        return "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for unscaled whole"
+        return "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for one group"
 
     def _supports_packed_self_attention(
         self,

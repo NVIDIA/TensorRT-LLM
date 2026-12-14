@@ -439,14 +439,19 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
     graph_call = runner.wrap(attention)
     unmanaged = None
     try:
+        transport = context.get_exchange(dist.group.WORLD, "auto").transport
+        assert transport is not None
         with patch.object(
             F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
         ) as sdpa:
             # Keep the first output live while the second call reuses the exchange buffers.
             actual = [attention(*qkv, **kwargs) for qkv in inputs]
-            with patch.object(
-                _wait_many, "wait_signal_words", wraps=_wait_many.wait_signal_words
-            ) as batches:
+            with (
+                patch.object(
+                    _wait_many, "wait_signal_words", wraps=_wait_many.wait_signal_words
+                ) as batches,
+                patch.object(transport, "wait_ready", wraps=transport.wait_ready) as native_waits,
+            ):
                 captured_output = graph_call(*inputs[0], **kwargs)
         assert [call.args[0].shape[1] for call in sdpa.call_args_list] == list(groups) * (
             runner.WARMUP_STEPS + 3
@@ -454,17 +459,19 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
         # A single source still uses the native wait. All output groups share one final wait.
         peers = world_size - 1
         input_waits = [peers] * len(groups) if peers > 1 else []
-        assert [int((call.args[1] >= 0).sum()) for call in batches.call_args_list] == [
-            *input_waits,
-            peers * len(groups),
-        ] * (runner.WARMUP_STEPS + 1)
+        if transport.fused_waits:
+            assert [int((call.args[1] >= 0).sum()) for call in batches.call_args_list] == [
+                *input_waits,
+                peers * len(groups),
+            ] * (runner.WARMUP_STEPS + 1)
+        else:
+            batches.assert_not_called()
+            assert native_waits.call_count == (2 * peers * len(groups) * (runner.WARMUP_STEPS + 1))
         actual.append(captured_output.clone())
         actual.append(graph_call(*inputs[1], **kwargs))
         for output, reference in zip(actual, expected * 2, strict=True):
             torch.testing.assert_close(output, reference)
 
-        transport = context.get_exchange(dist.group.WORLD, "auto").transport
-        assert transport is not None
         with (
             patch.object(transport, "_fused_waits", False),
             patch.object(transport, "push", wraps=transport.push) as pushes,
@@ -622,23 +629,42 @@ def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
         SimpleNamespace(_ulysses_ce_context=context), (runner,)
     )
     wrapped = runner.wrap(attention.forward)
-    stream_a, stream_b = torch.cuda.Stream(), torch.cuda.Stream()
+    stream_a, stream_b, release_stream = (torch.cuda.Stream() for _ in range(3))
     stream_a.wait_stream(torch.cuda.current_stream())
     stream_b.wait_stream(torch.cuda.current_stream())
     try:
         # The first call warms and captures the VisualGen graph.
         torch.testing.assert_close(wrapped(*inputs[0]), references[0])
         assert runner.graphs
+        gate_a, gate_b = torch.cuda.Event(), torch.cuda.Event()
+        released_a, done_b, released_b, done_a = (
+            torch.cuda.Event(enable_timing=True) for _ in range(4)
+        )
         with torch.cuda.stream(stream_a):
             replay_a = wrapped(*inputs[0]).clone()
-        assert exchange._last_stream == stream_a
+        with torch.cuda.stream(release_stream):
+            torch.cuda._sleep(100_000_000)
+            gate_a.record()
+        with torch.cuda.stream(stream_a):
+            stream_a.wait_event(gate_a)
+            released_a.record()
         with torch.cuda.stream(stream_b):
             eager_b = attention(*inputs[1]).clone()
-        assert exchange._last_stream == stream_b
+            done_b.record()
+        with torch.cuda.stream(release_stream):
+            torch.cuda._sleep(100_000_000)
+            gate_b.record()
+        with torch.cuda.stream(stream_b):
+            stream_b.wait_event(gate_b)
+            released_b.record()
         with torch.cuda.stream(stream_a):
             replay_after_eager = wrapped(*inputs[0]).clone()
-        assert exchange._last_stream == stream_a
+            done_a.record()
+        # A removed stream handoff lets the next request finish before the
+        # preceding stream's delayed release event.
         torch.cuda.synchronize()
+        assert released_a.elapsed_time(done_b) >= 0
+        assert released_b.elapsed_time(done_a) >= 0
         for actual, reference in (
             (replay_a, references[0]),
             (eager_b, references[1]),
@@ -712,9 +738,50 @@ def _logic_whole_group_dynamic_fp8(rank: int, world_size: int) -> None:
             ulysses_head_plan="per_head",
             ulysses_ce_context=context,
         )
-        assert split._head_group_ineligibility_reason(q, k, v, {}) == (
-            "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for unscaled whole"
+        assert split._fp8_head_group_ineligibility_reason(q, {}, (1, 1)) == (
+            "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for one group"
         )
+        with pytest.raises(RuntimeError, match="CuTe FP8 head groups need FP32 scalar"):
+            split(q, k, v)
+        scales = {
+            "static_q_scale": torch.tensor(0.5, device="cuda", dtype=torch.float32),
+            "static_k_scale": torch.tensor(1.0, device="cuda", dtype=torch.float32),
+            "static_v_scale": torch.tensor(2.0, device="cuda", dtype=torch.float32),
+        }
+        scaled_reference = split._forward_unfused(q, k, v, **scales)
+        with patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as grouped:
+            scaled_output = split(q, k, v, **scales)
+        assert [call.kwargs["q"].shape[2] for call in grouped.call_args_list] == [1, 1]
+        assert all(
+            call.kwargs[name] is scale
+            for call in grouped.call_args_list
+            for name, scale in scales.items()
+        )
+        torch.testing.assert_close(scaled_output, scaled_reference)
+
+        context.close()
+        context = _PreparedCEContext()
+        single_head_inner = CuTeDSLAttention(
+            num_heads=1,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+        )
+        single_head = UlyssesAttention(
+            single_head_inner,
+            dist.group.WORLD,
+            ulysses_head_plan="per_head",
+            ulysses_ce_context=context,
+        )
+        single_qkv = tuple(x[:, :, :world_size].contiguous() for x in (q, k, v))
+        assert single_head._fp8_head_group_ineligibility_reason(single_qkv[0], {}, (1,)) is None
+        single_reference = single_head._forward_unfused(*single_qkv)
+        with patch.object(
+            single_head_inner, "forward_head_group", wraps=single_head_inner.forward_head_group
+        ) as grouped:
+            single_output = single_head(*single_qkv)
+        assert grouped.call_count == 1
+        torch.testing.assert_close(single_output, single_reference, rtol=0, atol=0)
     finally:
         context.close()
 
@@ -1025,6 +1092,8 @@ def _logic_ce_first_cause_log_once(rank: int, world_size: int) -> None:
     ):
         for _ in range(2):
             assert exchange.acquire(q, (1, 1), capturing=False) is None
+            assert exchange.unavailable_reason is not None
+            assert "symmetric-memory allocation failed" in exchange.unavailable_reason
             log_ulysses_ce_fallback("auto", dist.group.WORLD, exchange.unavailable_reason)
     check_first_reason(emitted, "symmetric-memory allocation failed")
 
