@@ -90,6 +90,7 @@ class Attention(nn.Module):
         enable_sequence_parallel: bool = True,
         async_ulysses: bool = False,
         separate_qkv_is_self_attention: bool = False,
+        cross_attention_layer: bool = False,
     ):
         super().__init__()
 
@@ -137,9 +138,11 @@ class Attention(nn.Module):
         is_separate_qkv_cross_attention = (
             self.qkv_mode == QKVMode.SEPARATE_QKV and not separate_qkv_is_self_attention
         )
+        # Projection mode is not enough to identify cross-attention: Cosmos3 fuses
+        # generated Q/K/V but also attends replicated text K/V.
         # A FUSE_KV layer projects K and V from the encoder states when it gets them, so it is
         # cross-attention as well unless the caller marks it self-attention.
-        is_cross_attention_layer = (
+        is_cross_attention_layer = cross_attention_layer or (
             self.qkv_mode != QKVMode.FUSE_QKV and not separate_qkv_is_self_attention
         )
         self._is_cross_attention_layer = is_cross_attention_layer
@@ -402,8 +405,8 @@ class Attention(nn.Module):
             and getattr(self, "_is_cross_attention_layer", False)
             and parallel_kwargs.get("use_ulysses")
         ):
-            # This CE exchange requires equal Q/K/V sequence lengths. Cross-attention
-            # still needs Ulysses, but its K/V sequence may differ from Q.
+            # CE head groups handle self-attention only. Cross-attention may have
+            # different K/V lengths or additional replicated K/V prefixes.
             logger.warning_once(
                 f"Ulysses CE head plan {head_plan!r} applies to self-attention; "
                 f"cross-attention {self.module_name} uses the existing NCCL all-to-all.",

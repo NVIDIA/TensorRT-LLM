@@ -845,6 +845,7 @@ class Cosmos3CrossAttention(Attention):
                 layer_idx=layer_idx,
                 module_name=module_name,
                 enable_sequence_parallel=True,
+                cross_attention_layer=True,
             )
         finally:
             model_config.attention.backend = original_backend
