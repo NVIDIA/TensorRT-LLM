@@ -1689,30 +1689,91 @@ class GroupedOutputMXFP8Runner(TunableRunner):
         )
 
 
-def grouped_output_mxfp8_ready(
-    device: torch.device, rows: int, weight: torch.Tensor, quantize_output: bool
-) -> bool:
-    """Whether ``grouped_output_mxfp8`` can run without compiling during CUDA graph capture."""
-    if not torch.cuda.is_current_stream_capturing():
-        return True
-    groups, rank, depth = weight.shape
-    runner = GroupedOutputMXFP8Runner(quantize_output)
+def _select_grouped_output_tactic(
+    device_index: int | None,
+    rows: int,
+    weight_shape: tuple[int, ...],
+    weight_scale_shape: tuple[int, ...],
+    alpha_shape: tuple[int, ...],
+    quantize_output: bool,
+    *,
+    capturing: bool,
+    runner: GroupedOutputMXFP8Runner | None = None,
+    prequantized_shapes: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+) -> int | None:
+    """Resolve the cached/default grouped O-A tactic; returns None if capture would compile."""
+    groups, rank, depth = weight_shape
+    if runner is None:
+        runner = GroupedOutputMXFP8Runner(quantize_output)
+    sf_rows = triton.cdiv(rows, 128) * 128
+    input_shapes = (
+        (groups, rows, depth) if prequantized_shapes is None else prequantized_shapes[0],
+        (groups * sf_rows * depth // 32,)
+        if prequantized_shapes is None
+        else prequantized_shapes[1],
+        weight_shape,
+        weight_scale_shape,
+        alpha_shape,
+    )
+    hit, _, cached_tactic, _ = AutoTuner.get().profiling_cache.search_cache(
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        [runner],
+        input_shapes,
+        runner.tuning_config,
+        apply_map_to_tuning_buckets=False,
+    )
+    tactic: int = cached_tactic if hit else -1
+    if not capturing:
+        return tactic
+    cfg = _default_grouped_output_tactic(rows) if tactic == -1 else _GROUPED_OUTPUT_TACTICS[tactic]
     store = (
         runner.kernel_cache
         if isinstance(runner.kernel_cache, jit_share.SharedKernelCache)
         else _COMPILED
     )
-    for cfg in (
-        _default_grouped_output_tactic(rows),
-        *(
-            _GROUPED_OUTPUT_TACTICS[i]
-            for i in _valid_grouped_output_tactics(rows, rank, quantize_output)
-        ),
-    ):
-        _, key = _grouped_output_lookup(device.index, cfg, rank, depth, groups, quantize_output)
-        if key is not None and key in store:
-            return True
-    return False
+    _, key = _grouped_output_lookup(device_index, cfg, rank, depth, groups, quantize_output)
+    if key is not None and key in store:
+        return tactic
+    # If no exact-row profile existed (e.g. warmup pass skipped), reuse any already
+    # compiled valid tactic for this shape instead of failing capture.
+    if tactic == -1:
+        for cand_idx in _valid_grouped_output_tactics(rows, rank, quantize_output):
+            _, cand_key = _grouped_output_lookup(
+                device_index,
+                _GROUPED_OUTPUT_TACTICS[cand_idx],
+                rank,
+                depth,
+                groups,
+                quantize_output,
+            )
+            if cand_key is not None and cand_key in store:
+                return cand_idx
+    return None
+
+
+def grouped_output_mxfp8_ready(
+    device: torch.device,
+    rows: int,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    quantize_output: bool,
+) -> bool:
+    """Whether ``grouped_output_mxfp8`` can run without compiling during CUDA graph capture."""
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    return (
+        _select_grouped_output_tactic(
+            device.index,
+            rows,
+            weight.shape,
+            weight_scale.shape,
+            alpha.shape,
+            quantize_output,
+            capturing=True,
+        )
+        is not None
+    )
 
 
 def grouped_output_mxfp8(
@@ -1801,71 +1862,33 @@ def grouped_output_mxfp8(
     tuner = AutoTuner.get()
     tactic: int = -1
     if not tune:
-        sf_rows = triton.cdiv(rows, 128) * 128
-        input_shapes = (
-            (groups, rows, depth) if prequantized is None else prequantized[0].shape,
-            (groups * sf_rows * depth // 32,) if prequantized is None else prequantized[1].shape,
+        # Check kernel compilation BEFORE running inverse_rope_mxfp8 so capture misses do not
+        # record discarded inverse-RoPE kernels into the CUDA graph.
+        selected = _select_grouped_output_tactic(
+            output.device.index,
+            rows,
             weight.shape,
             weight_scale.shape,
             alpha.shape,
+            quantize_output,
+            capturing=capturing,
+            runner=runner,
+            prequantized_shapes=(
+                None if prequantized is None else (prequantized[0].shape, prequantized[1].shape)
+            ),
         )
-        hit, _, cached_tactic, _ = tuner.profiling_cache.search_cache(
-            CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
-            [runner],
-            input_shapes,
-            runner.tuning_config,
-            apply_map_to_tuning_buckets=False,
-        )
-        if hit:
-            tactic = cached_tactic
-        # Check kernel compilation BEFORE running inverse_rope_mxfp8 so capture misses do not
-        # record discarded inverse-RoPE kernels into the CUDA graph.
-        if capturing:
-            cfg = (
-                _default_grouped_output_tactic(rows)
-                if tactic == -1
-                else _GROUPED_OUTPUT_TACTICS[tactic]
+        if selected is None:
+            logger.warning(
+                "[CSA2] Skipping grouped_output_mxfp8 during CUDA graph capture: "
+                "no compiled tactic for shape=(rows=%d, groups=%d, rank=%d, depth=%d, quant=%s)",
+                rows,
+                groups,
+                rank,
+                depth,
+                quantize_output,
             )
-            store = (
-                runner.kernel_cache
-                if isinstance(runner.kernel_cache, jit_share.SharedKernelCache)
-                else _COMPILED
-            )
-            _, key = _grouped_output_lookup(
-                output.device.index, cfg, rank, depth, groups, quantize_output
-            )
-            if key is None or key not in store:
-                # If no exact-row profile existed (e.g. warmup pass skipped), reuse any already
-                # compiled valid tactic for this shape instead of failing capture.
-                fallback_tactic: int | None = None
-                if tactic == -1:
-                    for cand_idx in _valid_grouped_output_tactics(rows, rank, quantize_output):
-                        _, cand_key = _grouped_output_lookup(
-                            output.device.index,
-                            _GROUPED_OUTPUT_TACTICS[cand_idx],
-                            rank,
-                            depth,
-                            groups,
-                            quantize_output,
-                        )
-                        if cand_key is not None and cand_key in store:
-                            fallback_tactic = cand_idx
-                            break
-                if fallback_tactic is not None:
-                    tactic = fallback_tactic
-                else:
-                    logger.warning(
-                        "[CSA2] Skipping grouped_output_mxfp8 during CUDA graph capture: "
-                        "tactic=%s not compiled for shape=(rows=%d, groups=%d, rank=%d, depth=%d, "
-                        "quant=%s)",
-                        tactic,
-                        rows,
-                        groups,
-                        rank,
-                        depth,
-                        quantize_output,
-                    )
-                    return None
+            return None
+        tactic = selected
     quantized, scales = (
         prequantized
         if prequantized is not None

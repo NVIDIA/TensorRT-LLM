@@ -2355,13 +2355,16 @@ class DeepseekV41Attention(nn.Module):
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
         direct_h8_mxfp8 = None
+        o_a_mxfp8_scale = getattr(self, "_o_a_mxfp8_scale", None)
+        fp8_alpha = getattr(self, "_fp8_alpha", None)
         if (
             direct
             and not rotated_back
             and attn_metadata.num_ctx_tokens == 0
             and q.dtype == torch.bfloat16
             and extra_width in (0, 512)
-            and getattr(self, "_o_a_mxfp8_scale", None) is not None
+            and o_a_mxfp8_scale is not None
+            and fp8_alpha is not None
             and (
                 self.num_heads_tp,
                 self.n_local_groups,
@@ -2382,7 +2385,12 @@ class DeepseekV41Attention(nn.Module):
             from .projection import grouped_output_mxfp8_ready
 
             if h8_sm103_enabled(q.get_device()) and grouped_output_mxfp8_ready(
-                q.device, q.shape[0], self.o_a_proj, self._o_b_quantizes_mxfp8()
+                q.device,
+                q.shape[0],
+                self.o_a_proj,
+                o_a_mxfp8_scale,
+                fp8_alpha,
+                self._o_b_quantizes_mxfp8(),
             ):
                 direct_h8_mxfp8 = (
                     q.new_empty((1, q.shape[0], 4096), dtype=torch.float8_e4m3fn),

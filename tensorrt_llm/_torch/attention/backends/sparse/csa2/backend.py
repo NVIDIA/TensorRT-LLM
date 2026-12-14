@@ -247,9 +247,10 @@ class CSA2TrtllmAttention(TrtllmAttention):
             dev = torch.device("cuda", torch.cuda.current_device())
             if h8_sm103_enabled(dev.index):
                 row_bytes = main_rows_bytes(8, _SWA_TILE, 512, dev)
-                reserve += min(H8_MAX_ROWS, max_num_tokens) * row_bytes
+                direct_rows = min(H8_MAX_ROWS, max_num_tokens)
+                reserve += direct_rows * row_bytes
                 if enable_cuda_graph:
-                    reserve += min(H8_MAX_ROWS, query_capacity) * row_bytes
+                    reserve += direct_rows * row_bytes
         return reserve
 
     def __init__(

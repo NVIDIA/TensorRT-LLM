@@ -3408,6 +3408,55 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             cold_ref = run(False)
         torch.testing.assert_close(cold_out, cold_ref, atol=0, rtol=0)
         assert torch.isfinite(cold_out).all() and cold_out.abs().max().item() > 0
+        # Cached uncompiled AutoTuner winner falls back to BF16 during capture even when
+        # an alternate tactic is compiled in cache.
+        from tensorrt_llm._torch.autotuner import AutoTuner
+
+        groups, rank, depth = model.o_a_proj.shape
+        quantize_out = model._o_b_quantizes_mxfp8()
+        runner = projection.GroupedOutputMXFP8Runner(quantize_out)
+        store = (
+            runner.kernel_cache
+            if isinstance(runner.kernel_cache, projection.jit_share.SharedKernelCache)
+            else projection._COMPILED
+        )
+        uncached = next(
+            i
+            for i in projection._valid_grouped_output_tactics(rows, rank, quantize_out)
+            if projection._grouped_output_lookup(
+                hidden.device.index,
+                projection._GROUPED_OUTPUT_TACTICS[i],
+                rank,
+                depth,
+                groups,
+                quantize_out,
+            )[1]
+            not in store
+        )
+        cache = AutoTuner.get().profiling_cache
+        orig_search = cache.search_cache
+
+        def _search_uncached(op_name, *args, **kwargs):
+            if op_name == projection.CSA2_GROUPED_OUTPUT_AUTOTUNED_OP:
+                return True, None, uncached, None
+            return orig_search(op_name, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cache, "search_cache", _search_uncached)
+            uncached_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(uncached_graph):
+                uncached_captured = run(True)
+            assert seen_preq[-1] is None
+            hidden.neg_()
+            positions.add_(1)
+            uncached_graph.replay()
+            torch.cuda.synchronize()
+            uncached_out = uncached_captured.clone()
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_o_a_mxfp8_scale", None)
+            uncached_ref = run(False)
+        torch.testing.assert_close(uncached_out, uncached_ref, atol=0, rtol=0)
+        assert torch.isfinite(uncached_out).all() and uncached_out.abs().max().item() > 0
     finally:
         for r in reqs:
             manager.free_resources(r)

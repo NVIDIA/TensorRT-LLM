@@ -690,9 +690,14 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @torch.inference_mode()
-def test_sm103_h8_backend_explicit_widths_and_reuse_handoff() -> None:
+def test_sm103_h8_backend_explicit_widths_and_reuse_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Layout-free backend checks actual explicit widths (>16 rows) and Full->Reuse hands off rows."""
     _require_sm103()
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
         CSA2ForwardState,
@@ -737,6 +742,59 @@ def test_sm103_h8_backend_explicit_widths_and_reuse_handoff() -> None:
     args_r.sparse_backend_args.state = state
     reuse_attn.forward(wide[0].flatten(1), None, None, tile_r, forward_args=args_r)
     assert torch.equal(_bits(args_r.output.view_as(wide[0])), _bits(full_out))
+
+    # runtime_workspace_fixed_bytes matches _exported_slots' graph direct_rows capacity
+    # even when query_capacity < H8_MAX_ROWS <= max_num_tokens.
+    dev = wide[0].device
+    row_bytes = direct_decode.main_rows_bytes(8, 128, 512, dev)
+    small = _case(16, 8, 128, 512, mapped=True, seed=133, main_stride=288)
+    source_g = CSA2TrtllmMetadata(max_num_requests=16, max_num_tokens=128)
+    source_g.is_cuda_graph = True
+    source_g.num_contexts = 0
+    source_g.reset_routing()
+    state_g = CSA2ForwardState(metadata=source_g, swa_kv=small[0].new_empty((16, 512)))
+    tile_g = CSA2TrtllmMetadata.for_query_tile(small[0], 512, staging_dtype=torch.float8_e4m3fn)
+    args_g = _generation_args(small)
+    args_g.sparse_backend_args.state = state_g
+    full_attn.forward(small[0].flatten(1), None, None, tile_g, forward_args=args_g)
+    graph_buf = source_g._csa2_buffers[
+        ("direct_rows", (direct_decode.H8_MAX_ROWS, row_bytes), torch.uint8, True)
+    ]
+    assert graph_buf.nbytes == direct_decode.H8_MAX_ROWS * row_bytes
+
+    cfg = SimpleNamespace(
+        num_attention_heads=64,
+        compress_ratios=(1, 1),
+        kv_source_layer_ids=(0,),
+        index_source_layer_ids=(0,),
+        candidate_source_layer_id=None,
+        candidate_topk_blocks=2048,
+        candidate_block_size=8,
+        index_topk=512,
+        sliding_window=128,
+    )
+    mc = SimpleNamespace(pretrained_config=cfg, spec_config=None)
+    mp = SimpleNamespace(tp_size=8, enable_attention_dp=False)
+    for enable_graph, mult in ((False, 1), (True, 2)):
+        with_h8 = CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+            mc,
+            mp,
+            max_batch_size=16,
+            max_num_tokens=128,
+            max_seq_len=1024,
+            enable_cuda_graph=enable_graph,
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(direct_decode, "h8_sm103_enabled", lambda _idx: False)
+            without_h8 = CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+                mc,
+                mp,
+                max_batch_size=16,
+                max_num_tokens=128,
+                max_seq_len=1024,
+                enable_cuda_graph=enable_graph,
+            )
+        assert with_h8 - without_h8 == mult * direct_decode.H8_MAX_ROWS * row_bytes
 
 
 @pytest.mark.parametrize("rows", [1, 24, 48, 64])
