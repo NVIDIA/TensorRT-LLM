@@ -518,8 +518,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
                 torch.cuda.empty_cache()
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
+            ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
             with nccl_window_graph_capture(graph, graph_pool):
                 output = fn(*static_args, **static_kwargs)
+            self._record_ce_capture(key, ce_before)
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -530,7 +532,7 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
             self._shared_pool.handle = self.memory_pool
 
     def replay(self, key, args, kwargs):
-        self._prepare_replay()
+        self._prepare_replay(key)
         static_args, static_kwargs = self.static_inputs[key]
         for i, arg in enumerate(args):
             static_args[i] = self._copy_value(static_args[i], arg)

@@ -198,6 +198,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_warmup.py::test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset
   - unittest/_torch/visual_gen/test_warmup.py::test_ce_context_reuses_one_exchange_per_group_and_pipeline
   - unittest/_torch/visual_gen/test_warmup.py::test_ce_use_count_includes_acquire_and_managed_graph_replay
+  - unittest/_torch/visual_gen/test_warmup.py::test_ce_replay_tracks_only_exchanges_used_by_capture_key
   - unittest/_torch/visual_gen/test_warmup.py::test_ce_stream_handoff_cuda_failure_is_terminal
   - unittest/_torch/visual_gen/test_warmup.py::test_ulysses_ce_pre_boundary_oom_is_terminal
   - unittest/_torch/visual_gen/test_warmup.py::test_ce_node_id_uses_physical_host_identity

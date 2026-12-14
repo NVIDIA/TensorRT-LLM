@@ -4,6 +4,8 @@
 """Tests for VisualGen warmup configuration, plan resolution, and shape validation."""
 
 import contextlib
+import inspect
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -14,7 +16,12 @@ from pydantic import ValidationError
 
 import tensorrt_llm._torch.visual_gen.cuda_graph_runner as graph_runner_module
 import tensorrt_llm._torch.visual_gen.pipeline as pipeline_module
-from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+    BlockCUDAGraphRunner,
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    ModelForwardContext,
+)
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm.functional import AllReduceStrategy
@@ -43,6 +50,83 @@ def test_graph_capture_warmups_discard_outputs(monkeypatch):
     runner.capture((), lambda marker: marker, (1,), {})
 
     assert len(discarded) == runner.WARMUP_STEPS
+
+
+def _mock_cuda_capture(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    state = SimpleNamespace(capturing=False)
+
+    @contextlib.contextmanager
+    def capture(*_args: object):
+        state.capturing = True
+        try:
+            yield
+        finally:
+            state.capturing = False
+
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "CUDAGraph", MagicMock)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "graph_pool_handle", lambda: (1, 2))
+    monkeypatch.setattr(graph_runner_module, "nccl_window_graph_capture", capture)
+    monkeypatch.setattr(graph_runner_module.gc, "collect", lambda: None)
+    state.capture = capture
+    return state
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("runner_kind", ("standard", "block", "ltx2"))
+def test_ce_replay_tracks_only_exchanges_used_by_capture_key(
+    monkeypatch: pytest.MonkeyPatch, runner_kind: str
+) -> None:
+    """A native graph and warmup calls cannot inherit another key's CE handoff."""
+    state = _mock_cuda_capture(monkeypatch)
+    context = pipeline_module._PipelineUlyssesCEContext(torch.device("cpu"))
+    exchanges = [MagicMock(ce_use_count=0), MagicMock(ce_use_count=0)]
+    context._exchanges = {object(): exchange for exchange in exchanges}
+
+    def forward(value: torch.Tensor, plan: str) -> torch.Tensor:
+        if plan == "ce_first" or (plan == "native" and not state.capturing):
+            exchanges[0].ce_use_count += 1
+        if plan == "ce_second":
+            exchanges[1].ce_use_count += 1
+        return value + 1
+
+    if runner_kind == "block":
+        runner = BlockCUDAGraphRunner(
+            CUDAGraphRunnerConfig(use_cuda_graph=True),
+            inspect.signature(forward),
+            weakref.WeakValueDictionary(),
+            ModelForwardContext(),
+        )
+    elif runner_kind == "ltx2":
+        import tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 as ltx2_module
+
+        monkeypatch.setattr(ltx2_module, "nccl_window_graph_capture", state.capture)
+        runner = ltx2_module._LTX2CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    else:
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    if runner_kind != "block":
+        runner.register_extra_key_fn("plan", lambda value, plan: plan)
+    runner.set_ce_replay_hook(context.before_graph_replay, use_counts=context.ce_use_counts)
+    wrapped = runner.wrap(forward)
+    value = torch.tensor(1)
+
+    wrapped(value, "ce_first")
+    assert exchanges[0].before_graph_replay.call_count == 1
+    assert exchanges[1].before_graph_replay.call_count == 0
+    wrapped(value, "native")
+    assert exchanges[0].before_graph_replay.call_count == 1
+    assert exchanges[1].before_graph_replay.call_count == 0
+    wrapped(value, "ce_second")
+    assert exchanges[0].before_graph_replay.call_count == 1
+    assert exchanges[1].before_graph_replay.call_count == 1
+    wrapped(value, "ce_first")
+    assert exchanges[0].before_graph_replay.call_count == 2
+    assert exchanges[1].before_graph_replay.call_count == 1
+
+    assert len(runner._graph_ce_exchanges) == 3
+    runner.clear()
+    assert not runner._graph_ce_exchanges
 
 
 @pytest.mark.cpu_only

@@ -9,6 +9,7 @@ import inspect
 import weakref
 from dataclasses import dataclass, field
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -32,6 +33,9 @@ from tensorrt_llm.logger import logger
 from ..nccl_window_graph import nccl_window_graph_capture
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..utils import make_weak_ref
+
+if TYPE_CHECKING:
+    from .ulysses_ce_context import HeadChunkedUlysses
 
 # Extra-key values the runner resolved host-side for the call it is currently
 # capturing. CUDA-graph capture forbids device-to-host syncs, so anything a
@@ -172,16 +176,35 @@ class CUDAGraphRunner:
         # graph use before static inputs are copied and the graph is launched.
         self.before_replay: Optional[Callable[[], None]] = None
         self._ce_replay_hook: Optional[Callable[[], None]] = None
+        self._ce_use_counts: Optional[Callable[[], Dict["HeadChunkedUlysses", int]]] = None
+        self._graph_ce_exchanges: Dict[KeyType, Tuple["HeadChunkedUlysses", ...]] = {}
 
-    def set_ce_replay_hook(self, hook: Callable[[], None]) -> None:
-        """Register the pipeline's CE scratch handoff before graph capture."""
+    def set_ce_replay_hook(
+        self,
+        hook: Callable[[], None],
+        *,
+        use_counts: Optional[Callable[[], Dict["HeadChunkedUlysses", int]]] = None,
+    ) -> None:
+        """Register CE scratch handoff and optional per-exchange capture accounting."""
         self._ce_replay_hook = hook
+        self._ce_use_counts = use_counts
 
-    def _prepare_replay(self) -> None:
+    def _record_ce_capture(self, key: KeyType, before: Dict["HeadChunkedUlysses", int]) -> None:
+        if self._ce_use_counts is not None:
+            after = self._ce_use_counts()
+            self._graph_ce_exchanges[key] = tuple(
+                exchange for exchange, count in after.items() if count > before.get(exchange, 0)
+            )
+
+    def _prepare_replay(self, key: KeyType) -> None:
         if self.before_replay is not None:
             self.before_replay()
         if self._ce_replay_hook is not None:
-            self._ce_replay_hook()
+            if self._ce_use_counts is None:
+                self._ce_replay_hook()
+            else:
+                for exchange in self._graph_ce_exchanges[key]:
+                    exchange.before_graph_replay()
 
     def register_extra_key_fn(
         self, name: str, fn: ExtraKeyFn, *, max_graphs: Optional[int] = None
@@ -296,8 +319,10 @@ class CUDAGraphRunner:
                     torch.cuda.empty_cache()
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
+            ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
             with nccl_window_graph_capture(graph, graph_pool):
                 output = fn(*static_args, **static_kwargs)
+            self._record_ce_capture(key, ce_before)
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -315,7 +340,7 @@ class CUDAGraphRunner:
         args: Tuple[Any, ...],
         kwargs: Dict[str, Any],
     ) -> Any:
-        self._prepare_replay()
+        self._prepare_replay(key)
         static_args, static_kwargs = self.static_inputs[key]
 
         for i, arg in enumerate(args):
@@ -361,6 +386,7 @@ class CUDAGraphRunner:
 
     def clear(self):
         """Releases all captured graphs and the associated memory pool."""
+        self._graph_ce_exchanges.clear()
         if not self.graphs:
             return
         for graph in self.graphs.values():
@@ -579,7 +605,7 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         return output
 
     def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        self._prepare_replay()
+        self._prepare_replay(key)
         static_args, _ = self.static_inputs[key]
         copies = [  # a chained input already is the graph's buffer
             (static, arg) for arg, static in zip(args, static_args) if not arg.is_set_to(static)

@@ -372,6 +372,10 @@ class _PipelineUlyssesCEContext:
         """Count CE uses, including graph replays, since this pipeline was created."""
         return sum(exchange.ce_use_count for exchange in self._exchanges.values())
 
+    def ce_use_counts(self) -> dict["HeadChunkedUlysses", int]:
+        """Snapshot each exchange separately so graphs track only their own CE users."""
+        return {exchange: exchange.ce_use_count for exchange in self._exchanges.values()}
+
     def prepare(self) -> None:
         for exchange in self._exchanges.values():
             exchange.prepare()
@@ -749,7 +753,9 @@ class BasePipeline(nn.Module):
         context = self._ulysses_ce_context
         if context is not None:
             for runner in runners:
-                runner.set_ce_replay_hook(context.before_graph_replay)
+                runner.set_ce_replay_hook(
+                    context.before_graph_replay, use_counts=context.ce_use_counts
+                )
 
     @contextlib.contextmanager
     def transformer_quant_stage(self, *, ignore_steps_offset: int) -> Iterator[None]:
