@@ -219,6 +219,11 @@ class ServeTestEnv:
                 "vision_config": {"model_type": "moonvit"},
             },
         }
+        configs["kimi_k31"] = {
+            **configs["kimi_k3"],
+            "model_type": "kimi_k31",
+            "architectures": ["KimiK31ForConditionalGeneration"],
+        }
         config = dict(configs[model_type])
         if hidden_size is not None:
             config["hidden_size"] = hidden_size

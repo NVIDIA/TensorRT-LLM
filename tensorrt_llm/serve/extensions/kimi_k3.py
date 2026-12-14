@@ -25,6 +25,7 @@ binds tool results to their calls.
 
 import os
 import re
+from itertools import groupby
 from typing import Any, Dict, List, Optional, Union
 
 from tensorrt_llm.logger import logger
@@ -57,7 +58,6 @@ def enforce_kimi_param_policy(request: Union[ChatCompletionRequest, ResponsesReq
     """
     if os.getenv("TRTLLM_KIMI_PARAM_POLICY", "0") != "1":
         return
-    declared = type(request).model_fields
     if request.top_p is None or request.top_p == 1.0:
         # None would fall back to 1.0 in to_sampling_params; an explicit 1.0
         # is the OpenAI SDK default many clients send unconditionally. Coerce
@@ -69,15 +69,17 @@ def enforce_kimi_param_policy(request: Union[ChatCompletionRequest, ResponsesReq
         )
     if request.top_p is not None and request.top_p != 0.95:
         raise ValueError(f"top_p is fixed at 0.95 for this model; got {request.top_p}.")
-    if "presence_penalty" in declared and request.presence_penalty:
+    if not isinstance(request, ChatCompletionRequest):
+        return
+    if request.presence_penalty:
         raise ValueError(
             f"presence_penalty is fixed at 0 for this model; got {request.presence_penalty}."
         )
-    if "frequency_penalty" in declared and request.frequency_penalty:
+    if request.frequency_penalty:
         raise ValueError(
             f"frequency_penalty is fixed at 0 for this model; got {request.frequency_penalty}."
         )
-    if "n" in declared and request.n != 1:
+    if request.n != 1:
         raise ValueError(f"n is fixed at 1 for this model; got {request.n}.")
 
 
@@ -173,45 +175,59 @@ def _orphan_tool_result_note(message: ChatCompletionMessageParam) -> ChatComplet
 def _settle_orphan_tool_results(
     messages: List[ChatCompletionMessageParam],
 ) -> List[ChatCompletionMessageParam]:
-    """Keep the K3 renderer from rejecting a tool result it cannot bind to a call.
+    """Preserve the call index of each result when replaying a K3 conversation.
 
-    The renderer binds each run of tool results to the most recent assistant
-    message's ``tool_calls`` by id, falls back to position when any result in
-    the run is unmatched, and raises when a result then has no call at all. A
-    client that replays its whole history every turn would fail every later
-    turn of the session on one result without a call (its call compacted away,
-    or a late result for a turn the client abandoned), and the positional
-    fallback pins the wrong call's name on a result when it does not raise.
-
-    A result whose ``tool_call_id`` matches no call of the assistant message in
-    front of it, the renderer's own test, is therefore replayed as a user note
-    carrying its output, placed after its run of results so the rest of the run
-    still binds by id. Nothing the client sent is dropped, and the conversion is
-    deterministic, so the replayed history stays a stable prompt prefix.
+    K3 sorts each run by the position of the call matched by ID, but numbers
+    results by counting tool messages since the last assistant turn. Fill gaps
+    before a matched result with empty results for the missing calls. Leave
+    trailing calls open and keep unmatched outputs as user notes after their
+    run, where they cannot trigger the renderer's positional fallback.
     """
-    settled: List[ChatCompletionMessageParam] = []
-    notes: List[ChatCompletionMessageParam] = []
-    call_ids: set = set()
+    settled: list[ChatCompletionMessageParam] = []
+    call_ids: list[str] = []
+    positions: dict[str, int] = {}
+    result_count = 0
     orphans = 0
-    for message in messages:
-        if message.get("role") == "tool":
-            call_id = message.get("tool_call_id")
-            if call_id is not None and str(call_id) in call_ids:
-                settled.append(message)
-            else:
-                notes.append(_orphan_tool_result_note(message))
-                orphans += 1
+    for role, run in groupby(messages, key=lambda message: message.get("role")):
+        if role != "tool":
+            settled.extend(run)
+            if role == "assistant":
+                result_count = 0
+                positions = {}
+                call_ids = []
+                for call in settled[-1].get("tool_calls") or []:
+                    call_id = call.get("id") if isinstance(call, dict) else None
+                    if call_id is not None:
+                        positions.setdefault(str(call_id), len(call_ids))
+                    call_ids.append(str(call_id) if call_id is not None else "")
             continue
+
+        matched: dict[int, ChatCompletionMessageParam] = {}
+        notes: list[ChatCompletionMessageParam] = []
+        for message in run:
+            call_id = message.get("tool_call_id")
+            position = positions.get(str(call_id)) if call_id is not None else None
+            if position is None:
+                notes.append(_orphan_tool_result_note(message))
+            else:
+                matched[position] = message
+
+        # Inspect the whole run before filling gaps. An earlier call's result
+        # may already be present later in the run.
+        missing = set(range(result_count, max(matched, default=-1))) - matched.keys()
+        if missing:
+            for position in missing:
+                matched[position] = {
+                    "role": "tool",
+                    "tool_call_id": call_ids[position],
+                    "content": "",
+                }
+            settled.extend(matched[position] for position in sorted(matched))
+        else:
+            settled.extend(matched.values())
+        result_count += len(matched)
         settled.extend(notes)
-        notes = []
-        if message.get("role") == "assistant":
-            call_ids = {
-                str(call["id"])
-                for call in message.get("tool_calls") or []
-                if isinstance(call, dict) and call.get("id") is not None
-            }
-        settled.append(message)
-    settled.extend(notes)
+        orphans += len(notes)
     if orphans:
         logger.warning_once(
             "Responses API: a tool result matched no tool call in the conversation; "
@@ -289,7 +305,7 @@ def validate_kimi_dynamic_tools(request: ChatCompletionRequest) -> None:
 class KimiK3ServingExtension(ServingExtension):
     """Kimi/Moonshot API semantics for kimi_k3 chat and Responses requests."""
 
-    render_version = 4
+    render_version = 5
 
     # The reference renderer keeps unparsable tool-call argument strings verbatim and renders a
     # system message's tools as an in-conversation tool declaration.
@@ -478,11 +494,10 @@ class KimiK3ServingExtension(ServingExtension):
                     if isinstance(existing_injected, (list, tuple, set, frozenset))
                     else ()
                 )
-                request.injected_chat_template_kwargs = sorted({*existing_keys, *injected})
-            request.chat_template_kwargs = {
-                **derived,
-                **explicit_dict,
-            }
+                setattr(
+                    request, "injected_chat_template_kwargs", sorted({*existing_keys, *injected})
+                )
+            setattr(request, "chat_template_kwargs", {**derived, **explicit_dict})
 
     def prepare_responses_history(
         self, messages: List[ChatCompletionMessageParam]
@@ -491,9 +506,8 @@ class KimiK3ServingExtension(ServingExtension):
 
         The renderer numbers a run of tool results by counting result messages
         and rejects a result it cannot bind to a call, so each call gets at
-        most one result message per run (``_merge_split_tool_results``) and a
-        result no call claims becomes a user note carrying its output
-        (``_settle_orphan_tool_results``).
+        most one result message per run. Empty results preserve gaps in call
+        order and a result no call claims becomes a user note carrying its output.
         """
         return _settle_orphan_tool_results(_merge_split_tool_results(messages))
 

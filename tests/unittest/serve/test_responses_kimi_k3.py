@@ -836,6 +836,40 @@ class TestExtensionHooksDirectly:
         assert prepared is not messages
         assert [m.get("content") for m in prepared if m.get("role") == "tool"] == ["A1\nA2"]
 
+    @pytest.mark.parametrize(
+        ("result_ids", "expected", "orphan_ids"),
+        [
+            pytest.param(["x", "b"], [("a", ""), ("b", "B")], ["x"], id="orphan_before_b"),
+            pytest.param(
+                ["x", "y", "b"], [("a", ""), ("b", "B")], ["x", "y"], id="multiple_orphans"
+            ),
+            pytest.param(["b"], [("a", ""), ("b", "B")], [], id="missing_a"),
+            pytest.param(["a", "b"], [("a", "A"), ("b", "B")], [], id="ordered"),
+            pytest.param(["b", "a"], [("b", "B"), ("a", "A")], [], id="out_of_order"),
+            pytest.param(["a"], [("a", "A")], [], id="missing_trailing_result"),
+        ],
+    )
+    def test_tool_results_preserve_call_indices(
+        self, result_ids: list[str], expected: list[tuple[str, str]], orphan_ids: list[str]
+    ) -> None:
+        assistant = _assistant_calls("a", "b")
+        results = [_tool(key, key.upper()) for key in result_ids]
+
+        prepared = self.extension.prepare_responses_history([assistant, *results])
+
+        assert prepared[0] == assistant
+        assert prepared[1 : 1 + len(expected)] == [_tool(*pair) for pair in expected]
+        notes = prepared[1 + len(expected) :]
+        assert [note["role"] for note in notes] == ["user"] * len(orphan_ids)
+        assert [note["content"][1]["text"] for note in notes] == [key.upper() for key in orphan_ids]
+
+    def test_result_count_continues_across_user_messages(self) -> None:
+        messages = [_assistant_calls("a", "b", "c"), _tool("a", "A"), USER, _tool("c", "C")]
+
+        prepared = self.extension.prepare_responses_history(messages)
+
+        assert prepared == [*messages[:3], _tool("b", ""), _tool("c", "C")]
+
     def test_the_note_follows_its_run_so_the_run_still_binds_by_id(self) -> None:
         messages = [
             USER,
