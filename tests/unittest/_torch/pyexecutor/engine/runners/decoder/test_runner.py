@@ -1423,3 +1423,43 @@ def test_full_context_rows_reach_their_own_requests() -> None:
     for requests, expected in (([plain], False), ([plain, guided], True)):
         batch = SimpleNamespace(context_requests=requests, all_requests=lambda r=requests: r)
         assert decoder_runner_module._needs_sampling_row_copy(batch) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rank", [0, 1])
+def test_helix_logits_processor_publishes_full_vocab(monkeypatch, rank):
+    engine, *_ = _make_decoder_runner(None)
+    group = SimpleNamespace(tp_rank=rank, tp_size=2)
+    engine._mapping = SimpleNamespace(
+        is_last_pp_rank=lambda: True,
+        enable_attention_dp=True,
+        helix_adp_local_tp=True,
+        repurpose_helix_cp_to_tp=lambda: group,
+    )
+    engine._model.lm_head = SimpleNamespace(num_embeddings=4)
+
+    def gather(shard, mapping, dim):
+        assert mapping is group and dim == -1
+        return torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+
+    monkeypatch.setattr("tensorrt_llm._torch.distributed.allgather", gather)
+
+    def processor(req_id, logits, token_ids, stream, client):
+        logits[..., 0] = 10
+
+    request = SimpleNamespace(
+        py_request_id=1,
+        context_chunk_size=1,
+        py_return_context_logits=False,
+        py_logits_post_processors=[processor],
+        is_last_context_chunk=True,
+        py_orig_prompt_len=1,
+        get_tokens=lambda beam: [1],
+    )
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [request]
+    outputs = {"logits": torch.tensor([[1.0, 2.0]]), "logits_vocab_shard": True}
+    DecoderRunner._execute_logit_post_processors(engine, batch, outputs)
+    assert outputs["logits"].shape == (1, 4)
+    assert outputs["logits"].argmax(-1).item() == 0
+    assert outputs["logits_vocab_shard"] is False

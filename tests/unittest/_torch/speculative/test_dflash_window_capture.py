@@ -147,6 +147,8 @@ def test_plan_capture_window_guards():
     )
     worker = _make_worker(window=4, retention=4)
 
+    worker._plan_capture_window(SimpleNamespace(), md, attn_md)
+    assert md._capture_window_plan is not None
     worker._plan_capture_window(SimpleNamespace(window_taps=False), md, attn_md)
     assert md._capture_window_plan is None
 
@@ -170,3 +172,26 @@ def test_plan_capture_window_guards():
     )
     worker._plan_capture_window(SimpleNamespace(), md, short_attn)
     assert md._capture_window_plan is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("residual", [False, True])
+def test_padded_capture_uses_the_retained_rows(monkeypatch, residual):
+    monkeypatch.setattr(torch, "addmm", _cpu_addmm)
+    md = _make_metadata(16, 4, 3, [1])
+    md._project_capture_tap = None
+    worker = _make_worker(window=4, retention=4)
+    attn = SimpleNamespace(
+        is_cuda_graph=False, num_generations=0, num_contexts=2, num_ctx_tokens=12, _seq_lens=[9, 3]
+    )
+    worker._plan_capture_window(SimpleNamespace(), md, attn)
+    hidden = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+    extra = torch.ones_like(hidden) if residual else None
+    md.maybe_capture_hidden_states(1, hidden, extra)
+    kept = torch.cat([hidden[5:9], hidden[9:12]])
+    if residual:
+        kept = kept + 1
+    expected = kept @ md._capture_projection[0].t()
+    torch.testing.assert_close(md.get_projected_captures(12), expected)
+    with pytest.raises(ValueError, match="fewer rows"):
+        md.maybe_capture_hidden_states(1, hidden[:10], None)

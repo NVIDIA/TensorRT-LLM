@@ -432,6 +432,51 @@ class UnifiedDraftCacheMixin:
             )
         return _draft_cache_kwargs(draft_model, draft_config, spec_config)
 
+    @classmethod
+    def get_cache_size_per_token(
+        cls,
+        model_config,
+        mapping,
+        *,
+        max_batch_size: int,
+        draft_num_layers: int = 0,
+        draft_num_kv_heads: int = 0,
+        draft_head_dim: int = 0,
+        draft_dtype: DataType = DataType.BF16,
+        draft_kv_factor: int = 2,
+        draft_scratch_tokens: int = 0,
+        draft_window_size: Optional[int] = None,
+        tokens_per_block: int = 32,
+        **kwargs,
+    ) -> tuple[int, int]:
+        """Include retained standalone draft pages and next-forward scratch in static sizing."""
+        sizes = draft_layer_sizes(
+            draft_num_layers=draft_num_layers,
+            draft_num_kv_heads=draft_num_kv_heads,
+            draft_head_dim=draft_head_dim,
+            draft_dtype=draft_dtype,
+            draft_kv_factor=draft_kv_factor,
+        )
+        slope, fixed = super().get_cache_size_per_token(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            tokens_per_block=tokens_per_block,
+            **kwargs,
+        )
+        if not sizes:
+            return slope, fixed
+        _, generation, per_request = estimate_draft_cache_size_components(
+            sizes,
+            tokens_per_block,
+            generation_capacity_headroom=draft_scratch_tokens,
+            scratch_tokens=draft_scratch_tokens,
+            window_size=draft_window_size,
+        )
+        return slope + generation, fixed + max_batch_size * (
+            per_request + draft_scratch_tokens * slope
+        )
+
     # Draft layers through the engine manager: the methods that lay out, describe, size, cost and release them.
 
     def _lay_out_regions(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:

@@ -152,7 +152,7 @@ def _make_creator(
     )
     c._model_engine = Mock(cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False)
 
-    c._kv_cache_manager_cls = Mock()
+    c._kv_cache_manager_cls = Mock(unified_draft_cache_kwargs=Mock(return_value={}))
     c._is_kv_cache_manager_v2 = False
     c._kv_cache_manager_cls.get_cache_size_per_token = Mock(
         return_value=(target_kv_per_token, target_kv_intercept)

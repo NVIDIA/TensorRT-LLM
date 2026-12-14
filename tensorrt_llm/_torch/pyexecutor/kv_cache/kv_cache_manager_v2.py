@@ -2660,6 +2660,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
+    # Only this manager's constructor opts into shared standalone layer allocation and accounting.
+    _shared_draft_cache_enabled: bool = False
     _draft_cp_size: int = 1
     _standalone_draft_reserve: int = 0
     cp_as_tp_layer_ids: frozenset[int] = frozenset()
@@ -2702,9 +2704,8 @@ class KVCacheManagerV2(BaseResourceManager):
         ``num_extra_kv_tokens`` is the position-side count; a shared drafter's
         block must also fit in the allocation.
         """
-        return (
-            max(self.num_extra_kv_tokens, self._shared_draft_block_width)
-            + self._standalone_draft_reserve
+        return max(self.num_extra_kv_tokens, self._shared_draft_block_width) + (
+            self._standalone_draft_reserve if self._shared_draft_cache_enabled else 0
         )
 
     # Mixed-precision state as seen by instances built without __init__;
@@ -2917,6 +2918,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._remote_donor = remote_donor
             if remote_config is not None and remote_config.donor is not None:
                 self._planned_donation = remote_config
+        self._shared_draft_cache_enabled = bool(draft_num_layers)
         if draft_num_layers:
             if kv_cache_config.enable_swa_scratch_reuse:
                 raise ValueError(
@@ -4854,7 +4856,7 @@ class KVCacheManagerV2(BaseResourceManager):
             layer_specs=self.layer_specs,
             scratch_group_keys=self._get_runtime_cache_size_scratch_group_keys(),
         )
-        if self._draft_layer_sizes:
+        if self._shared_draft_cache_enabled and self._draft_layer_sizes:
             context, generation, fixed = _estimate_draft_cache_size_components(
                 self._draft_layer_sizes,
                 self.tokens_per_block,
@@ -4916,12 +4918,9 @@ class KVCacheManagerV2(BaseResourceManager):
         :meth:`_get_quota_from_max_tokens`.
         """
         assert self._draft_layer_sizes
-        if self._helix_cp_size > 1:
-            # Each target ledger block retains all of its draft subpages.
+        if self._has_cp_helix:
             max_tokens = (
-                math.ceil(max_tokens / self._ledger_tokens_per_block)
-                * self._ledger_tokens_per_block
-                // self._draft_cp_size
+                math.ceil(max_tokens / self._ledger_tokens_per_block) * self.tokens_per_block
             )
         context_size, generation_size, per_request_size = _estimate_draft_cache_size_components(
             self._draft_layer_sizes,
@@ -4929,6 +4928,7 @@ class KVCacheManagerV2(BaseResourceManager):
             generation_capacity_headroom=self._generation_kv_capacity_headroom,
             scratch_tokens=self._standalone_draft_reserve,
             window_size=self.draft_window_size,
+            helix_cp_size=self._draft_page_expansion,
         )
         context_tokens = (
             max_tokens if self.max_num_tokens is None else min(max_tokens, self.max_num_tokens)
@@ -7432,7 +7432,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if cache is None or not cache.is_active:
                 raise ValueError(f"Standalone draft request {request_id} has no active cache")
         # Under Helix, a block holds several physical draft pages.
-        expanded = self._helix_cp_size > 1
+        expanded = self._draft_page_expansion > 1
         layer_idx = self._standalone_draft_layer_ids[0]
         batch_indices = self.get_batch_cache_indices(request_ids, layer_idx, raw_indices=expanded)
         if expanded:
@@ -7478,6 +7478,8 @@ class KVCacheManagerV2(BaseResourceManager):
         batch_indices = self.get_draft_block_indices(request_ids, histories)
         table = torch.zeros((len(request_ids), self.draft_max_blocks_per_seq), dtype=torch.int32)
         for row, indices in enumerate(batch_indices):
+            if request_ids[row] in self._draft_dummy_request_ids:
+                indices = [index for index in indices if index != BAD_PAGE_INDEX]
             table[row, : len(indices)] = torch.tensor(indices, dtype=torch.int32)
         return table
 

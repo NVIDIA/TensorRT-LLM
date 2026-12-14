@@ -928,7 +928,16 @@ class DFlashSpecMetadata(SpecMetadata):
             if i is None:
                 return
             plan = getattr(self, "_capture_window_plan", None)
-            if plan is not None and hidden_states.shape[0] == plan.total_ctx_tokens:
+            if plan is not None:
+                if hidden_states.shape[0] < plan.total_ctx_tokens:
+                    raise ValueError("Capture tap has fewer rows than the context window plan")
+                hidden_states = hidden_states[: plan.total_ctx_tokens]
+                if residual is not None:
+                    if residual.shape[0] < plan.total_ctx_tokens:
+                        raise ValueError(
+                            "Capture residual has fewer rows than the context window plan"
+                        )
+                    residual = residual[: plan.total_ctx_tokens]
                 if plan.total_kept == 0:
                     return
                 to_save = hidden_states + residual if residual is not None else hidden_states
@@ -1451,7 +1460,12 @@ class DFlashWorker(SpecWorkerBase):
                 elif self._history_window is not None:
                     # A windowed history keeps its last valid_length entries before position;
                     # the context is numbered by position, which addresses the pages.
-                    updates[slot] = history.position
+                    held = min(history.position, self._history_window)
+                    updates[slot] = (
+                        history.valid_length
+                        if history.valid_length < held
+                        else min(history.position, self._max_ctx)
+                    )
                 else:
                     updates[slot] = history.valid_length
                 self._req_ctx_pos[request_id] = history.position if history is not None else 0

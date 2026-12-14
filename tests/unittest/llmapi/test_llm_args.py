@@ -8038,3 +8038,38 @@ class TestDwdpLaunch:
         assert message.startswith("Dense DWDP (dwdp_config.enable_dense) ")
         assert message.endswith("Change the launch configuration or set "
                                 "dwdp_config.enable_dense=False.")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("capable,explicit", [(True, True), (False, True),
+                                              (False, False)])
+def test_standalone_dspark_helix_sampling_uses_resolved_target(
+        tmp_path, capable, explicit):
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
+        DFlashRuntimePolicy, RuntimeHooks)
+    (tmp_path / "config.json").write_text('{"model_type":"llama"}')
+    spec = DSparkDecodingConfig(max_draft_len=3,
+                                speculative_model=tmp_path,
+                                **({
+                                    "use_rejection_sampling": True
+                                } if explicit else {}))
+    spec.use_rejection_sampling = True
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        modeling_v2="auto",
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="HELIX"),
+                        speculative_config=spec)
+    assert args.speculative_config.use_rejection_sampling
+    target = SimpleNamespace(runtime_hooks=RuntimeHooks(
+        dflash_policy=DFlashRuntimePolicy(
+            supports_helix_rejection_sampling=capable)))
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=target)
+    if not capable and explicit:
+        with pytest.raises(ValueError, match="target does not support sampled"):
+            args._validate_dflash_target(config)
+    else:
+        args._validate_dflash_target(config)
+        assert args.speculative_config.use_rejection_sampling is capable

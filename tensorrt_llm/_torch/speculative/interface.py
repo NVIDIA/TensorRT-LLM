@@ -2706,7 +2706,9 @@ class SpecWorkerBase(nn.Module, ABC):
                 f"group; got {tuple(new_tokens.shape)} for drafts "
                 f"{tuple(drafts.shape)}")
         from ..distributed.ops import allgather
-        agreed = allgather(drafts.contiguous(), mapping, dim=0)[:rows]
+        gathered = allgather(drafts.contiguous(), mapping, dim=0)
+        assert isinstance(gathered, torch.Tensor)
+        agreed = gathered[:rows]
         outputs["next_draft_tokens"] = agreed
         if new_tokens is not None:
             outputs["next_new_tokens"] = torch.cat(

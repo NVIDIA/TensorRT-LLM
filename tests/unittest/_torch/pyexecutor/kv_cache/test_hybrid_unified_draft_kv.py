@@ -576,22 +576,22 @@ def test_base_manager_hooks_read_appended_draft_specs():
     assert manager.get_layer_cache_spec(6) == _draft_spec(6)
 
 
-def test_fp4_mla_transfer_ids_of_appended_draft_layers():
-    # Target layer 0 is recurrent, 1 is FP4 MLA (HP ring at virtual layer 4),
-    # 2 is an FP8 fallback layer, local 3 is draft layer 6.
+@pytest.mark.parametrize("draft_local", [3, 5])
+def test_fp4_mla_transfer_ids_of_appended_draft_layers(draft_local):
     layout = SimpleNamespace(
         _manager=SimpleNamespace(
-            pp_layers=[0, 1, 2, 6],
-            _appended_draft_layer_specs={3: _draft_spec(6)},
+            pp_layers=[0, 1, 2, 6] if draft_local == 3 else [0, 1, 2],
+            _appended_draft_layer_specs={draft_local: _draft_spec(6)},
         ),
         _cache_manager_layer_ids=[1],
         _fp4_mla_compact_to_local=[1],
         _fp8_mla_manager_layer_ids=[2],
         _hp_manager_layer_ids=[4],
     )
-    ids = [Fp4MlaCacheLayout._fp4_mla_disagg_global_layer_id(layout, layer) for layer in range(5)]
-
-    assert ids == [None, 2, 4, 12, 3]
+    ids = [Fp4MlaCacheLayout._fp4_mla_disagg_global_layer_id(layout, layer) for layer in range(6)]
+    expected = [None, 2, 4, None, 3, None]
+    expected[draft_local] = 12
+    assert ids == expected
 
 
 @pytest.mark.parametrize("reads_helix_pages", [True, False])

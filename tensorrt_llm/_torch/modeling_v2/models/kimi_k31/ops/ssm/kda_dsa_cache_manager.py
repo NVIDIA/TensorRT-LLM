@@ -248,6 +248,10 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
             fixed_cost += (
                 max_batch_size * mapping.pp_size * tokens_per_block * index_bytes_per_token
             )
+        if kwargs.get("draft_num_layers", 0):
+            fixed_cost += (
+                max_batch_size * kwargs.get("draft_scratch_tokens", 0) * index_bytes_per_token
+            )
         return slope + index_bytes_per_token, fixed_cost
 
     def get_primary_pool_page_index_params(self, local_layer_idx: int) -> tuple[int, int]:

@@ -992,6 +992,21 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             excluded_pool_views = exclude(self._page_table, remote_tail_split)
 
         is_gen_only = req.is_generation_only_request
+        manager = self._kv_cache_manager
+        if (
+            not is_gen_only
+            and getattr(manager, "_shared_draft_cache_enabled", False) is True
+            and req.context_remaining_length == 0
+        ):
+            metadata = manager.export_draft_history(req.py_request_id)
+            expected_length = (
+                transfer_len
+                if manager.draft_window_size is None
+                else min(transfer_len, manager.draft_window_size)
+            )
+            if metadata["position"] != transfer_len or metadata["valid_length"] != expected_length:
+                raise ValueError("Cannot transfer incomplete standalone draft history")
+            manager.get_draft_block_table([req.py_request_id])
         cached_per_lg = (
             adapter.get_cached_token_count_per_layer_group(req, layer_groups)
             if is_gen_only

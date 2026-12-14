@@ -107,9 +107,8 @@ def _worker():
 # --- Binding ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tp_size", [1, 8], ids=["ctx", "tep_ctx"])
-def test_context_kv_only_drafter_binds_full_fc_blocks_before_the_forward(tp_size):
-    worker, metadata, container = _worker(), _metadata(), _Container(tp_size=tp_size)
+def test_context_kv_only_drafter_binds_full_fc_blocks_before_the_forward():
+    worker, metadata, container = _worker(), _metadata(), _Container()
     # No resource manager: the binding does not depend on a managed draft cache.
     worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
 

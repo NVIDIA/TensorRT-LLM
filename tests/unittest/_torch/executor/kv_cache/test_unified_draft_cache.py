@@ -19,7 +19,6 @@ contract, the draft storage cost, the KvCacheCreator gating and kwargs, and
 the engine hooks that publish the draft history after sampling.
 """
 
-from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -46,9 +45,6 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
-
-_K31_PACKAGE = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
-
 
 pytestmark = pytest.mark.cpu_only
 
@@ -187,15 +183,9 @@ def test_static_cache_cost_adds_unified_draft_layers(monkeypatch, window):
         extra_attrs={},
     )
     manager_cls = KimiK3DSAHybridCacheManager
-    if not hasattr(KimiK3DSAHybridCacheManager, "_extra_attention_bytes_per_token"):
-        runtime = find_spec(f"{_K31_PACKAGE}.runtime")
-        if runtime is None or runtime.submodule_search_locations is None:
-            pytest.skip("Requires K3.1 family scratch sizing for DSA index pages")
-
     monkeypatch.setattr(
-        KimiK3DSAHybridCacheManager,
-        "_extra_attention_bytes_per_token",
-        staticmethod(lambda *_: index_slope),
+        f"{manager_cls.__module__}._get_indexer_k_cache_size_per_token",
+        lambda *_: index_slope,
     )
 
     def cost(**draft_kwargs):
@@ -257,7 +247,9 @@ def test_unified_cache_requires_persistent_windowed_pages(window, scratch_reuse,
 
 def _manager(*, window=None, capacity=100, draft_layers=(61,)):
     manager = object.__new__(KVCacheManagerV2)
+    manager._shared_draft_cache_enabled = True
     manager.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=capacity)}
+    manager._draft_dummy_request_ids = set()
     manager.draft_history = {}
     manager.draft_window_size = window
     manager._standalone_draft_layer_ids = tuple(draft_layers)
@@ -353,6 +345,7 @@ def test_draft_history_restore_rejects_another_layout():
 @pytest.mark.parametrize("draft_cp_size, expansion, draft_cp_rank", [(8, 1, 3), (1, 8, 0)])
 def test_draft_pages_under_helix(draft_cp_size, expansion, draft_cp_rank):
     manager = object.__new__(KVCacheManagerV2)
+    manager._shared_draft_cache_enabled = True
     manager.mapping = SimpleNamespace(tp_rank=1)
     manager._helix_cp_size = 8
     manager._helix_cp_rank = 3
@@ -584,7 +577,7 @@ def test_executor_publishes_draft_history_after_updating_requests():
         update_requests=lambda state, resource_manager: events.append("update_requests")
     )
     update = SimpleNamespace(publish=lambda: events.append("publish"))
-    state = SimpleNamespace(requests=[], draft_history_update=update)
+    state = SimpleNamespace(requests=[], nonfinite_requests=[], draft_history_update=update)
     executor._update_requests(state)
     assert events == ["update_requests", "publish"]
     assert state.draft_history_update is None
@@ -601,7 +594,8 @@ def test_disagg_gen_init_sets_draft_history_for_long_prompts(monkeypatch, has_cp
     def _resize(cap, hist_len):
         cache.capacity = cap
         cache.history_length = hist_len
-        cache.num_blocks = (cap + page_size - 1) // page_size
+        width = page_size * (4 if has_cp_helix else 1)
+        cache.num_blocks = (cap + width - 1) // width
         return True
 
     cache.resize = _resize
@@ -612,8 +606,9 @@ def test_disagg_gen_init_sets_draft_history_for_long_prompts(monkeypatch, has_cp
     manager._has_cp_helix = has_cp_helix
     manager.num_extra_kv_tokens = 0
     manager.tokens_per_block = page_size
-    manager.max_blocks_per_seq = num_blocks + 2
-    manager._helix_cp_size = manager._draft_cp_size = 1
+    manager.max_blocks_per_seq = num_blocks // (4 if has_cp_helix else 1) + 2
+    manager._helix_cp_size = 4 if has_cp_helix else 1
+    manager._draft_cp_size = 1
     manager._stream = None
     manager._disagg_receive_ready = {}
     manager._fill_fresh_kv_pages = lambda req_id: None
@@ -650,4 +645,105 @@ def test_disagg_gen_init_sets_draft_history_for_long_prompts(monkeypatch, has_cp
     evicted = 0 if window is None else (prompt_len - window) // page_size
     pages = [kvm2.BAD_PAGE_INDEX] * evicted + list(range(100, 100 + num_blocks - evicted))
     monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    if has_cp_helix:
+        manager.layer_offsets = {61: 0}
+
+        def convert(indices, mode):
+            assert mode == kvm2.PageIndexMode.SHARED
+            return pages
+
+        manager.impl = SimpleNamespace(get_page_index_converter=lambda *args: convert)
+        monkeypatch.setattr(
+            manager, "get_batch_cache_indices", lambda *a, **kw: [[0] * cache.num_blocks]
+        )
     assert manager.get_draft_block_indices([7]) == [pages]
+    table = KVCacheManagerV2.get_draft_block_table(manager, [7])
+    assert table.shape[1] == manager.max_blocks_per_seq * (4 if has_cp_helix else 1)
+    pages[-1] = kvm2.BAD_PAGE_INDEX
+    with pytest.raises(ValueError, match="missing pages"):
+        manager.get_draft_block_indices([7])
+
+
+@pytest.mark.parametrize("length", [0, 5, 16])
+def test_windowed_restore_readback_keeps_valid_history(length):
+    manager = _manager(window=16)
+    manager.set_draft_history(7, length, 40)
+    worker = DFlashWorker(DFlashDecodingConfig(max_draft_len=3), Mapping())
+    worker._ctx_kv_manager = manager
+    worker._history_window = 16
+    worker._max_ctx = 100
+    worker._dummy_slot = 1
+    worker._graph_dummy_id_floor = 1000
+    worker._req_to_slot = {7: 0}
+    worker._ctx_len_host = [0, 0]
+    worker._ctx_len = torch.zeros(2, dtype=torch.long)
+    worker._ctx_position_offset = torch.zeros(2, dtype=torch.long)
+    worker._managed_snapshot_slots = torch.zeros(2, dtype=torch.long)
+    worker._assign_slot = lambda *args: 0
+    worker._rebuild_batch_to_slot = lambda *args: None
+    worker._write_ctx_len = lambda updates: worker._ctx_len.copy_(
+        torch.tensor([updates.get(0, 0), 0])
+    )
+    worker._prepare_managed_history([7])
+    worker.snapshot_managed_draft_history().issue().publish()
+    assert manager.get_draft_history(7) == StandaloneDraftHistory(length, 40)
+
+
+def test_restore_rejects_a_missing_required_page(monkeypatch):
+    manager = _manager(window=16)
+    del manager.get_draft_block_table
+    manager.tokens_per_block = 8
+    manager.max_blocks_per_seq = 6
+    manager._helix_cp_size = manager._draft_cp_size = 1
+    manager.kv_cache_map[7].num_blocks = 6
+    manager._standalone_draft_layer_ids = (61,)
+    pages = [kvm2.BAD_PAGE_INDEX] * 4 + [5, 6]
+    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *a, **kw: [pages])
+    metadata = {"valid_length": 16, "position": 40, "layout": manager.get_draft_transfer_identity()}
+    with pytest.raises(ValueError, match="missing pages"):
+        manager.restore_draft_history(7, metadata)
+    assert manager.get_draft_history(7) is None
+
+
+@pytest.mark.parametrize("dummy", [False, True])
+def test_draft_table_keeps_real_positions_and_compacts_warmup(monkeypatch, dummy):
+    manager = _manager(window=8)
+    del manager.get_draft_block_table
+    manager.tokens_per_block = 8
+    manager.max_blocks_per_seq = 4
+    manager._helix_cp_size = manager._draft_cp_size = 1
+    manager.kv_cache_map[7].num_blocks = 4
+    manager.set_draft_history(7, 8, 24)
+    if dummy:
+        manager._draft_dummy_request_ids.add(7)
+    monkeypatch.setattr(
+        manager,
+        "get_batch_cache_indices",
+        lambda *a, **kw: [[kvm2.BAD_PAGE_INDEX, kvm2.BAD_PAGE_INDEX, 5, 6]],
+    )
+    table = manager.get_draft_block_table([7])
+    assert table[0].tolist() == (
+        [5, 6, 0, 0] if dummy else [kvm2.BAD_PAGE_INDEX, kvm2.BAD_PAGE_INDEX, 5, 6]
+    )
+
+
+@pytest.mark.parametrize("draft_cp", [1, 4])
+def test_draft_quota_uses_the_combined_helix_token_cap(draft_cp):
+    manager = _manager(window=16)
+    manager._draft_layer_sizes = (8,)
+    manager._standalone_draft_reserve = 8
+    manager._helix_cp_size, manager._draft_cp_size = 4, draft_cp
+    manager._has_cp_helix = True
+    manager.tokens_per_block = 32
+    manager._ledger_tokens_per_block = 128
+    manager.max_num_tokens = 128
+    manager._generation_kv_capacity_headroom = 8
+    manager._get_generation_request_capacity = lambda: 2
+    manager._get_runtime_cache_size_layer_components = lambda: ([], [])
+    manager.enable_swa_scratch_reuse = False
+    manager.layer_specs = None
+    manager._get_runtime_cache_size_scratch_group_keys = lambda: None
+    for capacity in (256, 1024):
+        assert manager._get_draft_quota_from_max_tokens(
+            capacity
+        ) == manager._get_quota_from_max_tokens(capacity)

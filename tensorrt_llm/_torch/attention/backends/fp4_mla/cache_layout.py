@@ -1064,7 +1064,8 @@ class Fp4MlaCacheLayout:
         """
         internal_layer = int(internal_layer)
         if internal_layer in self._manager._appended_draft_layer_specs:
-            return 2 * int(self._manager.pp_layers[internal_layer])
+            spec = self._manager._appended_draft_layer_specs[internal_layer]
+            return 2 * int(spec.global_layer_id)
         for compact_layer, layer_id in enumerate(self._cache_manager_layer_ids):
             if int(layer_id) == internal_layer:
                 local_layer = self._fp4_mla_compact_to_local[compact_layer]

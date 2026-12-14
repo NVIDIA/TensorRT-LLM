@@ -26,7 +26,7 @@ def _make_worker(fast_store, block_tables, page_size=4) -> DFlashWorker:
     worker._history_retention = 4
     worker._req_ctx_pos = {}
     worker._req_to_slot = {}
-    worker._free_slots = [1, 0]
+    worker._free_slots = [0, 1]
     worker._ctx_len_host = [0, 0]
     worker._dspark_ctx_store = fast_store
     worker._ctx_kv_manager = None
@@ -107,7 +107,7 @@ def test_store_prefill_context_generic_store(monkeypatch, store_mode):
         torch.tensor([[10, 11]], dtype=torch.int32),
         page_size=4,
     )
-    worker._store_context_kv_paged = lambda k, v, rows, pos: eager_called.append((k, v, pos))
+    worker._store_context_kv_paged = lambda k, v, rows, pos: eager_called.append((k, v, rows, pos))
     # Keep torch.full on CPU during this CPU-only unit test.
     orig_full = torch.full
     monkeypatch.setattr(
@@ -145,7 +145,36 @@ def test_store_prefill_context_generic_store(monkeypatch, store_mode):
     worker._store_prefill_context(draft, spec_md, attn_md, torch.arange(3), 3)
     assert not fast_called
     assert len(eager_called) == 1
-    keys, values, positions = eager_called[0]
+    keys, values, rows, positions = eager_called[0]
+    assert rows.tolist() == [0, 0, 0]
     torch.testing.assert_close(keys, hs)
     torch.testing.assert_close(values, hs + 1)
     assert positions.tolist() == [0, 1, 2]
+
+
+@pytest.mark.cpu_only
+def test_prefill_respects_each_host_allocation():
+    worker = _make_worker(lambda *args: None, torch.tensor([[10, 11], [20, 21]]))
+    worker._ctx_block_counts_host = [1, 1]
+    worker._ctx_alloc_tokens = lambda *args: pytest.fail("host counts must avoid device readback")
+    writes = []
+
+    class Draft:
+        def project_target_hidden(self, hidden):
+            return hidden
+
+        def store_projected_context(self, store, proj, positions, pages, offsets, mask):
+            writes.append((proj, positions, pages))
+
+    hidden = torch.arange(9, dtype=torch.float32).reshape(9, 1)
+    metadata = SimpleNamespace(
+        request_ids=[101, 102],
+        host_position_ids=list(range(5)) + list(range(4)),
+        get_hidden_states=lambda total: hidden,
+    )
+    attn = SimpleNamespace(num_contexts=2, num_ctx_tokens=9, _seq_lens=[5, 4])
+    worker._store_prefill_context(Draft(), metadata, attn, torch.arange(9), 9)
+    assert len(writes) == 1
+    torch.testing.assert_close(writes[0][0], hidden[5:])
+    assert writes[0][1].tolist() == [0, 1, 2, 3]
+    assert writes[0][2].tolist() == [20] * 4

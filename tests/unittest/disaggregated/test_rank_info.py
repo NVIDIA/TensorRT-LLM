@@ -272,6 +272,11 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
     manager.get_layer_buffer_roles = lambda _: draft_roles
     # The drafter declares an FP8 pool (draft_kv_dtype); the target keeps HALF.
     manager.get_layer_dtype = lambda layer_id: bindings.DataType.FP8
+    manager._shared_draft_cache_enabled = bool(expected)
+    manager.get_draft_transfer_identity = lambda: {
+        "window_size": 128,
+        "dtype": "torch.float8_e4m3fn",
+    }
 
     info = RankInfo.from_kv_cache_manager("ctx", manager, device_id=0)
 
@@ -282,8 +287,10 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
     # Without shared draft layers the wire shape is unchanged, and only a hosting
     # manager's peers carry the reshard flag.
     assert ("draft_kv_dtype" in payload) == bool(expected)
+    assert ("standalone_draft_identity" in payload) == bool(expected)
     assert ("draft_layers_reshard_across_tp" in payload) is reshards
     restored = RankInfo.from_bytes(info.to_bytes())
+    assert restored.standalone_draft_identity == info.standalone_draft_identity
     assert (
         restored.num_draft_layers,
         restored.draft_kv_dtype,

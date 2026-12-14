@@ -83,6 +83,7 @@ def test_dflash_ctx_store_start_follows_the_pool_numbering(
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_block_tables = object() if bound_to_pool else None
     worker._ctx_reuse_addressable = reuse_addressable
     worker._ctx_reads_rebased_view = reads_rebased_view
@@ -104,6 +105,7 @@ def test_slot_from_zero_cannot_store_a_chunk_past_the_trail_on_a_windowed_pool(
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_block_tables = object()
     worker._ctx_reuse_addressable = False
     worker._ctx_reads_rebased_view = False
@@ -126,6 +128,7 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_block_tables = object()
     worker._ctx_block_counts = torch.tensor([300])
     worker._ctx_page_size = 64
@@ -194,6 +197,7 @@ def test_dflash_ctx_base_for_store(
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_page_size = 64
     worker._ctx_reuse_addressable = reuse_addressable
     assert worker._ctx_base_for_store(cur, start) == expected
@@ -260,6 +264,7 @@ def test_dflash_rebased_ctx_view_writes_the_block_into_an_owned_page(
 
     page_size, block_size, draft_len, window_pages = 64, 3, 3, 64
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_page_size = page_size
     worker._ctx_reuse_addressable = False
     base = worker._ctx_base_for_store(0, first_pos)
@@ -307,6 +312,7 @@ def test_dflash_write_ctx_len_zero_length_reset_wins_over_a_pending_base() -> No
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_len_host = [0, 512, 64]
     worker._ctx_base_host = [0, 8, 1]
     worker._ctx_len = torch.tensor(worker._ctx_len_host)
@@ -363,6 +369,7 @@ def test_dflash_generation_slot_seed_is_absolute_with_a_base(
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_block_tables = object() if bound_to_pool else None
     worker._ctx_unified_cache = unified
     worker._ctx_reuse_addressable = reuse_addressable
@@ -382,6 +389,7 @@ def test_dflash_assign_slot_resets_the_base_of_a_reused_slot() -> None:
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._req_to_slot = {7: 0}
     worker._free_slots = deque()
     updates, bases = {}, {}
@@ -399,6 +407,7 @@ def test_dflash_rollback_restores_the_base_pages() -> None:
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_len_host = [0, 512, 64]
     worker._ctx_base_host = [0, 8, 0]
     worker._ctx_len = torch.tensor(worker._ctx_len_host)
@@ -406,6 +415,7 @@ def test_dflash_rollback_restores_the_base_pages() -> None:
     worker._req_ctx_pos = {}
     worker._saved_ctx_len = worker._ctx_len.clone()
     worker._saved_ctx_len_host = list(worker._ctx_len_host)
+    worker._saved_ctx_position_offset = None
     worker._saved_ctx_base = worker._ctx_base_pages.clone()
     worker._saved_ctx_base_host = list(worker._ctx_base_host)
     worker._saved_req_ctx_pos = {}
@@ -449,6 +459,7 @@ def test_warmup_reseeds_generation_slots_from_the_batch_positions() -> None:
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._max_ctx = 1000
     worker._req_to_slot = {5: 3, 7: 0, 8: 1, ATTENTION_DP_DUMMY_REQUEST_ID: 2}
     worker._ctx_len = torch.tensor([900, 900, 900, 900, 0])
@@ -495,6 +506,7 @@ def test_prepare_reseeds_the_slots_of_a_cuda_graph_warmup_batch(
             self.values = values.tolist()
 
     worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_manager = None
     worker._ctx_buf_inited = True
     worker._ctx_unified_cache = unified
     worker._max_ctx = 1000

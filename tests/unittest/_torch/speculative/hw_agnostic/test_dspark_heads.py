@@ -14,6 +14,8 @@
 # limitations under the License.
 """Unit tests for the DSpark draft-network heads (hardware-agnostic, CPU)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -186,3 +188,32 @@ def test_markov_head_tolerates_out_of_vocab_anchor():
     # Invalid anchor -> no step-0 bias; the valid neighbour still gets one.
     assert torch.allclose(corrected[0, 0], base[0, 0], atol=1e-5)
     assert not torch.allclose(corrected[1, 0], base[1, 0], atol=1e-5)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mnnvl, candidate_mnnvl, expected",
+    [
+        (False, False, ["NCCL"]),
+        (True, True, ["AUTO"]),
+        (True, False, ["AUTO", "NCCL"]),
+    ],
+)
+def test_vocab_head_selects_exact_pair_exchange(monkeypatch, mnnvl, candidate_mnnvl, expected):
+    from tensorrt_llm._torch.speculative import vocab_parallel as vp
+
+    calls = []
+
+    def exchange(mapping, strategy):
+        calls.append(strategy.name)
+        return SimpleNamespace(
+            all_reduce=SimpleNamespace(mnnvl_allreduce=object() if candidate_mnnvl else None)
+        )
+
+    monkeypatch.setattr(vp.MNNVLAllReduce, "is_mnnvl", lambda *args: mnnvl)
+    monkeypatch.setattr(vp, "tp_pair_exchange", exchange)
+    head = SimpleNamespace(
+        mapping=SimpleNamespace(tp_rank=0, tp_size=2), num_embeddings=8, out_features=4
+    )
+    vp.VocabParallelHead(head)
+    assert calls == expected

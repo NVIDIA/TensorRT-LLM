@@ -807,3 +807,22 @@ class TestTransceiverContextManager:
         tc.shutdown()
         tc.shutdown()  # second call short-circuits after completed teardown.
         tc._transfer_worker.shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize("length", [0, 4, 8])
+def test_sender_refuses_incomplete_standalone_draft_history(length):
+    transceiver, req = _build_transceiver_for_kv_slice(0, 32)
+    req.context_remaining_length = 0
+    manager = transceiver._kv_cache_manager
+    manager._shared_draft_cache_enabled = True
+    manager.draft_window_size = 8
+    manager.export_draft_history = lambda request_id: {"valid_length": length, "position": 32}
+    checked = []
+    manager.get_draft_block_table = lambda ids: checked.append(ids)
+    if length < 8:
+        with pytest.raises(ValueError, match="incomplete standalone draft history"):
+            transceiver._create_chunk(req)
+        assert not checked
+    else:
+        transceiver._create_chunk(req)
+        assert checked == [[req.py_request_id]]

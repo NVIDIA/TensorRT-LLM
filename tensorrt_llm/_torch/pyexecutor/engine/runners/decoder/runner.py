@@ -1450,12 +1450,16 @@ class DecoderRunner(ScheduledModelRunner):
             gather_mapping = (
                 self._mapping.repurpose_helix_cp_to_tp() if local_helix_tp else self._mapping
             )
-            logits_tensor = allgather(logits_tensor, gather_mapping, dim=-1).float()
+            gathered_logits = allgather(logits_tensor, gather_mapping, dim=-1)
+            assert isinstance(gathered_logits, torch.Tensor)
+            logits_tensor = gathered_logits.float()
             # Drop the vocabulary's TP padding, as the LM head's own gather
             # does.
             vocab_size = getattr(getattr(self._model, "lm_head", None), "num_embeddings", None)
             if vocab_size is not None:
                 logits_tensor = logits_tensor[..., :vocab_size]
+            outputs["logits"] = logits_tensor
+            outputs["logits_vocab_shard"] = False
 
         beam_histories: dict[int, list[list[int]]] = {}
         if pending_beam_histories is not None:

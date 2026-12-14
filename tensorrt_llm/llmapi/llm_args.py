@@ -10867,7 +10867,8 @@ class TorchLlmArgs(BaseLlmArgs):
                     draft = _draft_checkpoint_config(
                         self.speculative_config.speculative_model)
                     defer_helix = draft is None or _is_mla_dflash_drafter(draft)
-                elif (spec_mode.is_dspark() and self.modeling_v2 != "off"
+                elif (isinstance(self.speculative_config, DSparkDecodingConfig)
+                      and self.modeling_v2 != "off"
                       and self.context_parallel_size > 1
                       and self.cp_config is not None
                       and self.cp_config.cp_type == CpType.HELIX):

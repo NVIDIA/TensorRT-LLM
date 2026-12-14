@@ -1061,9 +1061,9 @@ def test_windowed_standalone_draft_needs_an_isolated_pool() -> None:
         manager.shutdown()
 
 
-@pytest.mark.parametrize("expansion,heads", [(1, 1), (4, 4), (16, 1)])
+@pytest.mark.parametrize("expansion,heads,draft_cp", [(1, 1, 1), (1, 1, 4), (4, 4, 1), (16, 1, 1)])
 def test_standalone_draft_views_address_allocated_pages(
-    monkeypatch: pytest.MonkeyPatch, expansion: int, heads: int
+    monkeypatch: pytest.MonkeyPatch, expansion: int, heads: int, draft_cp: int
 ) -> None:
     """The draft table must address the same K and V pages as the native allocator."""
     if not torch.cuda.is_available():
@@ -1078,9 +1078,12 @@ def test_standalone_draft_views_address_allocated_pages(
     )
     page_size = 64
     mapping = Mapping()
-    if expansion > 1:
+    if expansion * draft_cp > 1:
         mapping = Mapping(
-            world_size=expansion, cp_size=expansion, rank=0, cp_config={"cp_type": "HELIX"}
+            world_size=expansion * draft_cp,
+            cp_size=expansion * draft_cp,
+            rank=0,
+            cp_config={"cp_type": "HELIX"},
         )
     manager = KVCacheManagerV2(
         KvCacheConfig(max_gpu_total_bytes=32 << 20, enable_block_reuse=False),
@@ -1095,6 +1098,7 @@ def test_standalone_draft_views_address_allocated_pages(
         mapping=mapping,
         dtype=DataType.FP8,
         draft_num_layers=2,
+        draft_cp_size=draft_cp,
         draft_num_kv_heads=heads,
         draft_head_dim=64,
         draft_dtype=DataType.BF16,
@@ -1105,7 +1109,7 @@ def test_standalone_draft_views_address_allocated_pages(
         request_id = 7
         cache = manager._create_kv_cache(request_id, None, None)
         assert cache.resume(manager._stream.cuda_stream)
-        assert cache.resize(2 * expansion * page_size, 0)
+        assert cache.resize(2 * expansion * draft_cp * page_size, 0)
         table = manager.get_draft_block_table([request_id])
         assert manager.get_draft_num_blocks(request_id) == 2 * expansion
         assert len(manager.draft_layer_ids) == 2

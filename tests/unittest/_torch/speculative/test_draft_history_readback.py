@@ -151,8 +151,9 @@ def test_deferred_readback_matches_the_reference(hold_side):
             # Departures and a replaced cache instance between the snapshot and its publication.
             for m in (engine, reference):
                 m.kv_cache_map.pop(102, None)
-                if step == 9:
+                if step == 7:
                     m.kv_cache_map[103] = SimpleNamespace(is_active=True)
+                    m.set_draft_history(103, 2, 123456789)
         for m in (engine, reference):
             for rid in rids:
                 m.kv_cache_map.setdefault(rid, SimpleNamespace(is_active=True))
@@ -194,6 +195,9 @@ def test_deferred_readback_matches_the_reference(hold_side):
             b.publish()
             assert torch.equal(a.values_host, b.values_host)
             assert engine.history == reference.history
+            if step == 7:
+                assert engine.history[103].position == 123456789
+                assert engine.history[103].valid_length == 2
             checked += 1
     for a, b in pending:
         a.publish()

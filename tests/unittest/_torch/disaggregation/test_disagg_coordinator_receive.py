@@ -40,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_h
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.executor import (
@@ -719,7 +720,9 @@ def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyEx
         }
     )
     executor.sampler = SimpleNamespace(setup_sampler_step=record_batch("sampler"))
-    executor.model_engine = SimpleNamespace()
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.DFLASH)
+    )
     executor.draft_model_engine = None
     executor.enable_spec_decode = False
     executor._handle_errors = Mock()
@@ -800,7 +803,10 @@ def test_receive_tail_sets_the_first_draft_tokens(
     executor = _executor_over(h.coordinator, events)
     executor.enable_spec_decode = True
     executor.model_engine = SimpleNamespace(
-        spec_config=SimpleNamespace(use_rejection_sampling=rejection), max_total_draft_tokens=3
+        spec_config=SimpleNamespace(
+            use_rejection_sampling=rejection, spec_dec_mode=SpeculativeDecodingMode.DFLASH
+        ),
+        max_total_draft_tokens=3,
     )
     request = _GenRequest(
         1,

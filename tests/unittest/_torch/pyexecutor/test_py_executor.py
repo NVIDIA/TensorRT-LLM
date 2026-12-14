@@ -93,6 +93,7 @@ from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
+    DFlashDecodingConfig,
     EncodeCudaGraphConfig,
     KvCacheConfig,
     MTPDecodingConfig,
@@ -1752,7 +1753,9 @@ def test_disagg_generation_model_state_is_prepared_after_first_token(
         prepare_disagg_generation_request=lambda req: events.append(("draft", req))
     )
     executor = object.__new__(PyExecutor)
-    executor.model_engine = types.SimpleNamespace(model=target, max_total_draft_tokens=0)
+    executor.model_engine = types.SimpleNamespace(
+        model=target, max_total_draft_tokens=0, spec_config=DFlashDecodingConfig(max_draft_len=3)
+    )
     executor.enable_spec_decode = enable_spec_decode
     executor.draft_model_engine = types.SimpleNamespace(model=draft)
     executor.resource_manager = types.SimpleNamespace(
@@ -1815,6 +1818,7 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward(
         ),
     )
     executor = object.__new__(PyExecutor)
+    executor.model_engine = types.SimpleNamespace(spec_config=DFlashDecodingConfig(max_draft_len=3))
     executor.enable_spec_decode = enable_spec_decode
     executor.resource_manager = types.SimpleNamespace(
         resource_managers={
