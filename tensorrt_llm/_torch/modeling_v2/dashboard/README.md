@@ -21,3 +21,5 @@ $$\text{Score} = \frac{\text{Models using it}}{\text{Total Models (13)}} + \frac
 | 4. Load Balance | [`load_balance/`](load_balance/static.md) | [static.md](load_balance/static.md) |
 
 See [Kernel Optimizations Module Breakdown](kernel_optimizations/README.md) for the per-module taxonomy (`attention`, `linear`, `moe`, `mhc`, `topk`, `communication`, `speculative_and_sampling`) separating `standard_ops.md` from per-axis subdirectories (`algorithm_and_instruction_selection/`, `overlap/`, `memory_access_pattern/`, `memory_access_elimination/`, `weight_preprocessing/`) and [unclassified items](kernel_optimizations/unclassified.md).
+
+See [Consolidated `catalog/` Operator Roadmap & Per-Target Standard Ops Audit](catalog_roadmap.md) for the prioritized `catalog/` addition plan (`P0 -> P1 -> P2`) and the full 49-target standard-op inventory.

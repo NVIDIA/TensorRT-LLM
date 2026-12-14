@@ -3,7 +3,7 @@
 
 # Kernel Optimizations Dashboard
 
-Contains both the [summary ranking statistics](static.md) and a fine-grained breakdown organized by operator module, optimization-axis directory, and per-technique Markdown documents (with target adoption and active shape/row ranges).
+Contains the [summary ranking statistics](static.md), the [Consolidated `catalog/` Operator Roadmap & Per-Target Standard Ops Audit](../catalog_roadmap.md), and a fine-grained breakdown organized by operator module, optimization-axis directory, and per-technique Markdown documents (with target adoption and active shape/row ranges).
 
 ## Module Breakdown
 

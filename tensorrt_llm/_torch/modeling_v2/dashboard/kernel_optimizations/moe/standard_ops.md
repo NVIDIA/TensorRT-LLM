@@ -20,6 +20,8 @@ Uses the [MoE Dashboard](README.md) to separate `moe/` optimizations into existi
 
 | Proposed `catalog/` Op | Target Spectrum (`M`, `Parallelism`, `Arch`) | Dashboard Evidence | Currently Duplicated Implementations |
 |---|---|---|---|
+| `catalog/moe/fp8_block_scale_moe_runner` | `M = 1..>512`, `torch.ops.trtllm.fp8_block_scale_moe_runner` (already compiled in engine) | `glm5_next`, `qwen4_exp` | `glm5_next` (`fp8_tp4`), `qwen4_exp` (`fp8`/`nvfp4`) |
+| `catalog/moe/moe_routing` | `M = 1..>512`, `renorm_moe_routing_op` & `default_moe_routing_op` | `mistral_large4`, `qwen4_exp` | `mistral_large4` (6), `qwen4_exp` (2) |
 | `catalog/moe/fused_router_topk_quant` | `M = 1..256+`, NVFP4/MXFP8/FP8 (`sigmoid+bias+top-k+sort+quant`) | **23/48** Targets (**6** Models) | `kimi_k31` (`moe_prologue`, `rubin_route_tail`, `noaux_tc_mxfp8_quant`), `kimi_k3_vl` (`k3_route_quant`), `deepseek_v41` (`dsv4_route_nvfp4_quant`), `glm_moe_dsa` (`glmNoAuxTcFp4Quant`), `minimax_m3` (`m3_router_tc`/`gemv_fp4`), `qwen4_exp` (`moe_front_router_quant`) |
 | `catalog/moe/small_m_persistent_fc12_moe` | `M <= 8..64`, SM100/103/107 persistent single-launch `FC1+Act+FC2` | **24/44** Targets (**6** Models) | `kimi_k31` (`rubin_fc12`), `kimi_k3_vl` (`fc12_kernel`, `k3_moe_kernel`), `minimax_m3` (`m3_moe_engine`, `m3_moe16_engine`), `glm5_next` (`decode_moe`), `glm_moe_dsa` (`routed_moe`), `qwen4_exp` (`moe_tpb_decode`) |
 | `catalog/moe/rubin_dual_die_expert_sharding` | `SM107` dual-die alternating/split-N placement & tile claim | **9/25** SM107 Targets (**3** Models) | `kimi_k31` (`rubin_die_locality`, `rubin_fc12_claim`), `kimi_k3_vl` (`die_locality`, `fc12`), `minimax_m3` (`local_moe`, `tp4c1/expert_shards`) |
