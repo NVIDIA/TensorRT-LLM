@@ -125,6 +125,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     SsmLayerConfig,
     SwaScratchReuseConfig,
     TokenIdExt,
+    _introspection,
     _KVCache,
     exact_div,
     gen_multimodal_cache_key_tokens,
@@ -1376,16 +1377,8 @@ def _derive_request_windows_from_layer_types(
 
 
 def _gpu_alloc_granularity(quota: int) -> int:
-    """GPU pool allocation granularity for a given quota.
-
-    Mirrors ``CacheLevelManager::cacheTierGranularity`` (storageManager.cpp):
-    2 MiB physical chunks, doubled up to 32 MiB as the quota grows past
-    multiples of 1 GiB.
-    """
-    page = 2 << 20
-    ratio = quota // (page * 512)
-    exponent = 0 if ratio == 0 else min(4, int(math.log2(ratio)))
-    return page << exponent
+    """Return the native GPU pool allocation unit for ``quota`` bytes."""
+    return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
 
 
 def _get_static_cache_size_layer_components(
@@ -5642,6 +5635,8 @@ class KVCacheManagerV2(BaseResourceManager):
         quota-growth ratio, and keeps in-place expansion on ties. For example,
         5 GiB already mapped at an 8 MiB unit growing to 50 GiB needs 5760
         additional chunks versus 1600 fresh 32 MiB chunks, so it rebuilds.
+        Accepted expansion retains the construction unit, so the serving pools
+        may contain more chunks than a fresh build at the final quota.
         On GPU or host resize
         rejection (for example when the requested quota is below the tier's
         ``min_slots`` floor where construction clamps upward), rolls back the
@@ -5687,7 +5682,8 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         if not can_resize_gpu:
             logger.info(
-                "KVCacheManagerV2: in-place growth needs more GPU allocation chunks than rebuild; "
+                "KVCacheManagerV2: in-place growth on at least one rank needs more GPU allocation "
+                "chunks than rebuild; "
                 "rebuilding instead of expanding the estimation pools."
             )
             return False
@@ -12174,7 +12170,7 @@ class KVCacheManagerV2(BaseResourceManager):
             math.ceil((retained // tokens_per_block) / resume_util) * tokens_per_block * layer_size
             for layer_size, retained, _ in entries
         ]
-        granularity = _gpu_alloc_granularity(sum(layer_bytes))
+        granularity = _gpu_alloc_granularity(int(sum(layer_bytes)))
         quota = sum(math.ceil(bytes_ / granularity) * granularity for bytes_ in layer_bytes)
         return quota if quota > 0 else None
 
