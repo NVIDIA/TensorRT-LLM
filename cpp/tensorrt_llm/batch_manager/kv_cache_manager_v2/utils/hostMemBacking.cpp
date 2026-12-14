@@ -435,6 +435,7 @@ void HostMemBacking::commitUpTo(size_t end, bool populated)
     }
 
     size_t const begin = mCommitted;
+    size_t const beginReg = mRegisteredEnd;
     mCommitted = end;
     try
     {
@@ -442,8 +443,10 @@ void HostMemBacking::commitUpTo(size_t end, bool populated)
     }
     catch (...)
     {
-        // A failed step must take nothing, so what it populated goes back.
-        decommitFrom(begin);
+        // A failed step must take nothing, so what it populated goes back. Roll back to the
+        // pre-step registration boundary `beginReg` so we never call cuMemHostRegister on a
+        // speculative range under OOM and poison KVCM2.
+        decommitFrom(begin, beginReg);
         throw;
     }
 }
@@ -614,7 +617,7 @@ void HostMemBacking::unregisterFrom(size_t end) noexcept
     }
 }
 
-void HostMemBacking::decommitFrom(size_t end) noexcept
+void HostMemBacking::decommitFrom(size_t end, std::optional<size_t> exactRegEnd) noexcept
 {
     if (mAddr == 0 || end >= mCommitted)
     {
@@ -623,7 +626,18 @@ void HostMemBacking::decommitFrom(size_t end) noexcept
     // Order matters and nothing enforces it: registration does not hold the
     // pages, so discarding them first destroys memory the GPU still has
     // registered, with every call reporting success.
-    unregisterFrom(end);
+    if (exactRegEnd.has_value())
+    {
+        // Drop only whole registrations strictly above *exactRegEnd (never re-registering).
+        while (mRegisteredEnd > *exactRegEnd)
+        {
+            dropInnermostRegistration();
+        }
+    }
+    else
+    {
+        unregisterFrom(end);
+    }
     auto const [dropAddr, dropSize] = pagesWithin(mAddr + end, mCommitted - end);
     mCommitted = end;
     if (dropSize == 0)

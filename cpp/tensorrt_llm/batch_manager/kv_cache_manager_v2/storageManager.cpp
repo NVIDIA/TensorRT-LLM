@@ -5506,6 +5506,7 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         allocator.prepareForShrink(safeTarget);
         allocator.finishShrink();
         pg.shrinkPoolsLive(safeTarget, localityDomainId);
+        KVCM2_REJECT_IF_POISONED();
         shrinkCompleted = true;
         shrinkGuard.cancel();
         return safeTarget;
@@ -5566,139 +5567,169 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         }
     }
 
-    // Fixed-point cutoff search: any tail candidate whose destruction would prune a page below the
-    // current cutoff (or outside this droppable tail) is promoted to immovable, which raises the
-    // cutoff and may in turn require keeping an ancestor whose child now sits below the cutoff.
-    // Subtree eligibility is memoized bottom-up per pass so shared prefix chains are checked in
-    // O(N) instead of O(N^2).
-    SlotCount newNumSlots = minTargetSlots;
-    std::unordered_map<Block const*, bool> subtreeOkMemo;
+    // Precompute once per block the minimum local slot in its radix-tree subtree (or -1 if any
+    // page in the subtree is immovable / outside this pool group/level/domain). This lets cutoff
+    // propagation run in O(N log N) without re-walking radix subtrees on every cutoff raise.
+    constexpr SlotCount kImmovableSubtree = -1;
+    std::unordered_map<Block const*, SlotCount> subtreeMinSlot;
     std::vector<std::pair<Block const*, bool>> dfsStack;
-    for (;;)
+    auto const computeSubtreeMinSlot = [&](Block const* root) -> SlotCount
     {
-        for (SlotCount local = activeSlots - 1; local >= newNumSlots; --local)
+        if (auto it = subtreeMinSlot.find(root); it != subtreeMinSlot.end())
         {
-            if (allocator.isOccupiedLocal(LocalSlotIndex{local})
-                && !isDroppableTail[slotCountToSizeT(local - minTargetSlots)])
-            {
-                newNumSlots = local + 1;
-                break;
-            }
+            return it->second;
         }
-        newNumSlots = snapShrinkCutoff(newNumSlots);
-        if (newNumSlots >= currentSlots)
+        dfsStack.clear();
+        dfsStack.emplace_back(root, false);
+        while (!dfsStack.empty())
         {
-            return currentSlots;
-        }
-
-        subtreeOkMemo.clear();
-        auto const blockSubtreeOk = [&](Block const* root) -> bool
-        {
-            if (auto it = subtreeOkMemo.find(root); it != subtreeOkMemo.end())
+            auto const [curr, childrenDone] = dfsStack.back();
+            dfsStack.pop_back();
+            if (subtreeMinSlot.find(curr) != subtreeMinSlot.end())
             {
-                return it->second;
+                continue;
             }
-            dfsStack.clear();
-            dfsStack.emplace_back(root, false);
-            while (!dfsStack.empty())
+            if (!childrenDone)
             {
-                auto const [curr, childrenDone] = dfsStack.back();
-                dfsStack.pop_back();
-                if (subtreeOkMemo.find(curr) != subtreeOkMemo.end())
+                SlotCount selfMin = activeSlots;
+                bool ok = true;
+                for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
                 {
+                    CommittedPage const* other = curr->storage[lcIdx];
+                    if (other == nullptr)
+                    {
+                        continue;
+                    }
+                    if (other->cacheLevel != level || getPoolGroupIndex(level, other->lifeCycle) != pgIdx
+                        || other->status() != PageStatus::DROPPABLE || !inScope(*other))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    auto const otherLocal = allocator.localIndexOf(other->slotId());
+                    if (!otherLocal.has_value() || *otherLocal < minTargetSlots || *otherLocal >= activeSlots
+                        || !isDroppableTail[slotCountToSizeT(SlotCount{otherLocal->value()} - minTargetSlots)])
+                    {
+                        ok = false;
+                        break;
+                    }
+                    selfMin = std::min(selfMin, SlotCount{otherLocal->value()});
+                }
+                if (!ok)
+                {
+                    subtreeMinSlot.emplace(curr, kImmovableSubtree);
                     continue;
                 }
-                if (!childrenDone)
+                if (curr->next.empty())
                 {
-                    bool selfOk = true;
-                    for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
+                    subtreeMinSlot.emplace(curr, selfMin);
+                    continue;
+                }
+                dfsStack.emplace_back(curr, true);
+                for (auto const& [_, child] : curr->next)
+                {
+                    if (subtreeMinSlot.find(child.get()) == subtreeMinSlot.end())
                     {
-                        CommittedPage const* other = curr->storage[lcIdx];
-                        if (other == nullptr)
-                        {
-                            continue;
-                        }
-                        if (other->cacheLevel != level || getPoolGroupIndex(level, other->lifeCycle) != pgIdx
-                            || other->status() != PageStatus::DROPPABLE || !inScope(*other))
-                        {
-                            selfOk = false;
-                            break;
-                        }
+                        dfsStack.emplace_back(child.get(), false);
+                    }
+                }
+            }
+            else
+            {
+                SlotCount minVal = activeSlots;
+                for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
+                {
+                    CommittedPage const* other = curr->storage[lcIdx];
+                    if (other != nullptr)
+                    {
                         auto const otherLocal = allocator.localIndexOf(other->slotId());
-                        if (!otherLocal.has_value() || *otherLocal < newNumSlots || *otherLocal >= activeSlots
-                            || !isDroppableTail[slotCountToSizeT(SlotCount{otherLocal->value()} - minTargetSlots)])
-                        {
-                            selfOk = false;
-                            break;
-                        }
-                    }
-                    if (!selfOk)
-                    {
-                        subtreeOkMemo.emplace(curr, false);
-                        continue;
-                    }
-                    if (curr->next.empty())
-                    {
-                        subtreeOkMemo.emplace(curr, true);
-                        continue;
-                    }
-                    dfsStack.emplace_back(curr, true);
-                    for (auto const& [_, child] : curr->next)
-                    {
-                        if (subtreeOkMemo.find(child.get()) == subtreeOkMemo.end())
-                        {
-                            dfsStack.emplace_back(child.get(), false);
-                        }
+                        minVal = std::min(minVal, SlotCount{otherLocal->value()});
                     }
                 }
-                else
+                for (auto const& [_, child] : curr->next)
                 {
-                    bool allChildrenOk = true;
-                    for (auto const& [_, child] : curr->next)
+                    auto it = subtreeMinSlot.find(child.get());
+                    if (it == subtreeMinSlot.end() || it->second == kImmovableSubtree)
                     {
-                        auto it = subtreeOkMemo.find(child.get());
-                        if (it == subtreeOkMemo.end() || !it->second)
-                        {
-                            allChildrenOk = false;
-                            break;
-                        }
+                        minVal = kImmovableSubtree;
+                        break;
                     }
-                    subtreeOkMemo.emplace(curr, allChildrenOk);
+                    minVal = std::min(minVal, it->second);
                 }
-            }
-            return subtreeOkMemo[root];
-        };
-
-        bool raised = false;
-        for (auto const& [local, page] : droppableTailPages)
-        {
-            if (local < newNumSlots || !isDroppableTail[slotCountToSizeT(SlotCount{local.value()} - minTargetSlots)])
-            {
-                continue;
-            }
-            if (!page->isCommitted())
-            {
-                continue;
-            }
-            auto const& committed = static_cast<CommittedPage const&>(*page);
-            Block const* blk = committed.block;
-            if (blk == nullptr || blk->isOrphan())
-            {
-                continue;
-            }
-            if (!Block::unlinkRemovesSubtree(*blk, mLifeCycles.getLifeCycle(page->lifeCycle)))
-            {
-                continue;
-            }
-            if (!blockSubtreeOk(blk))
-            {
-                isDroppableTail[slotCountToSizeT(SlotCount{local.value()} - minTargetSlots)] = false;
-                raised = true;
+                subtreeMinSlot.emplace(curr, minVal);
             }
         }
-        if (!raised)
+        return subtreeMinSlot[root];
+    };
+
+    // Collect (minDescendantSlot, candidateLocalSlot) for candidates whose unlink removes a
+    // subtree. Sorting by minDescendantSlot ascending allows single-pass sweep propagation as
+    // `newNumSlots` rises monotonically: once minDescendantSlot < newNumSlots, candidateLocalSlot
+    // becomes immovable (raising newNumSlots to at least candidateLocalSlot + 1).
+    std::vector<std::pair<SlotCount, SlotCount>> subtreeConstraints;
+    for (auto const& [local, page] : droppableTailPages)
+    {
+        if (!page->isCommitted())
         {
+            continue;
+        }
+        auto const& committed = static_cast<CommittedPage const&>(*page);
+        Block const* blk = committed.block;
+        if (blk == nullptr || blk->isOrphan())
+        {
+            continue;
+        }
+        if (!Block::unlinkRemovesSubtree(*blk, mLifeCycles.getLifeCycle(page->lifeCycle)))
+        {
+            continue;
+        }
+        SlotCount const minDesc = computeSubtreeMinSlot(blk);
+        if (minDesc == kImmovableSubtree)
+        {
+            isDroppableTail[slotCountToSizeT(SlotCount{local.value()} - minTargetSlots)] = false;
+        }
+        else if (minDesc < local.value())
+        {
+            subtreeConstraints.emplace_back(minDesc, SlotCount{local.value()});
+        }
+    }
+    std::sort(subtreeConstraints.begin(), subtreeConstraints.end());
+
+    // Initial cutoff from inherently immovable occupied slots.
+    SlotCount newNumSlots = minTargetSlots;
+    for (SlotCount local = activeSlots - 1; local >= minTargetSlots; --local)
+    {
+        if (allocator.isOccupiedLocal(LocalSlotIndex{local})
+            && !isDroppableTail[slotCountToSizeT(local - minTargetSlots)])
+        {
+            newNumSlots = local + 1;
             break;
+        }
+    }
+    newNumSlots = snapShrinkCutoff(newNumSlots);
+    if (newNumSlots >= currentSlots)
+    {
+        return currentSlots;
+    }
+
+    // Single linear sweep over sorted subtreeConstraints: every constraint is visited at most once.
+    for (size_t idx = 0; idx < subtreeConstraints.size() && subtreeConstraints[idx].first < newNumSlots;)
+    {
+        SlotCount nextCutoff = newNumSlots;
+        while (idx < subtreeConstraints.size() && subtreeConstraints[idx].first < newNumSlots)
+        {
+            SlotCount const candLocal = subtreeConstraints[idx].second;
+            isDroppableTail[slotCountToSizeT(candLocal - minTargetSlots)] = false;
+            nextCutoff = std::max(nextCutoff, candLocal + 1);
+            ++idx;
+        }
+        if (nextCutoff > newNumSlots)
+        {
+            newNumSlots = snapShrinkCutoff(nextCutoff);
+            if (newNumSlots >= currentSlots)
+            {
+                return currentSlots;
+            }
         }
     }
 
@@ -5775,6 +5806,7 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
 
     allocator.finishShrink();
     pg.shrinkPoolsLive(newNumSlots, localityDomainId);
+    KVCM2_REJECT_IF_POISONED();
     shrinkCompleted = true;
     shrinkGuard.cancel();
     return newNumSlots;
@@ -5938,9 +5970,14 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     auto const paidPools = CacheLevelStorage::poolsPaidByQuota(slotSizes, secondBudget);
     bool grewAnySlots = false;
     bool restoreProbeFailed = false;
+    std::exception_ptr expandFailure;
 
     auto const expandToward = [&](PoolGroupIndex pgIdx, LocalityDomainId localityDomainId, SlotCount targetSlots)
     {
+        if (expandFailure != nullptr)
+        {
+            return;
+        }
         auto const& pg = lvlStorage.poolGroup(pgIdx);
         SlotCount const currentSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
         // Allow free-run slot growth when currentTotal == levelBudget (adds 0 primary-tier bytes).
@@ -5959,16 +5996,28 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         }
         if (targetSlots > currentSlots)
         {
-            SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
-            if (achieved < targetSlots)
+            try
             {
+                SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
+                if (achieved < targetSlots)
+                {
+                    restoreProbeFailed = true;
+                }
+                if (achieved > currentSlots)
+                {
+                    grewAnySlots = true;
+                }
+                currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
+            }
+            catch (...)
+            {
+                if (Poison::poisoned())
+                {
+                    throw;
+                }
+                expandFailure = std::current_exception();
                 restoreProbeFailed = true;
             }
-            if (achieved > currentSlots)
-            {
-                grewAnySlots = true;
-            }
-            currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
         }
     };
 
@@ -5976,13 +6025,14 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     auto restoreIt = mBestEffortRestoreTargets.find(level);
     if (restoreIt != mBestEffortRestoreTargets.end() && restoreIt->second.size() == desiredSlots.size())
     {
-        for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
+        for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size() && expandFailure == nullptr; ++pgIdx)
         {
             if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
             {
                 continue;
             }
-            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains && expandFailure == nullptr;
+                 ++localityDomainId)
             {
                 SlotCount const savedTarget = restoreIt->second[pgIdx][localityDomainId];
                 expandToward(pgIdx, localityDomainId, savedTarget);
@@ -5992,7 +6042,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
                 }
             }
         }
-        if (repaidAllSavedTargets)
+        if (expandFailure == nullptr && repaidAllSavedTargets)
         {
             mBestEffortRestoreTargets.erase(restoreIt);
         }
@@ -6000,25 +6050,36 @@ bool StorageManager::adjustCacheLevelBestEfforts(
 
     // If all saved pre-shrink targets were restored (or none were recorded) and budget remains,
     // grow groups toward `desiredSlots` for requests above the prior baseline.
-    if (repaidAllSavedTargets && currentTotal < levelBudget)
+    if (expandFailure == nullptr && repaidAllSavedTargets && currentTotal < levelBudget)
     {
         auto const growSlots = slotCountsForLevel(level, clampedPerDomain, lvlStorage.ratioList());
-        for (PoolGroupIndex pgIdx{0}; pgIdx < growSlots.size(); ++pgIdx)
+        for (PoolGroupIndex pgIdx{0}; pgIdx < growSlots.size() && expandFailure == nullptr; ++pgIdx)
         {
             if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
             {
                 continue;
             }
-            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains && expandFailure == nullptr;
+                 ++localityDomainId)
             {
                 expandToward(pgIdx, localityDomainId, growSlots[pgIdx]);
             }
         }
     }
     clearGpuPool.run();
+    KVCM2_REJECT_IF_POISONED();
     size_t const afterQuota = lvlStorage.roundedNumBytes(tier);
-    return (afterQuota <= levelBudget)
+    bool const succeeded = (afterQuota <= levelBudget)
         && ((afterQuota >= targetQuota && !restoreProbeFailed) || afterQuota > beforeQuota || grewAnySlots);
+    if (succeeded)
+    {
+        return true;
+    }
+    if (expandFailure != nullptr)
+    {
+        std::rethrow_exception(expandFailure);
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

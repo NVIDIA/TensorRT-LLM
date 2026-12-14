@@ -8867,6 +8867,7 @@ class TestResizeQuota(TestKVCacheManagerV2):
             self.assertTrue(seed.resize(capacity))
         seed.commit(seed_tokens)
         seed.close()
+        self.assertEqual(self.manager.probe_reuse(input_tokens=seed_tokens), len(seed_tokens))
 
         self.assertTrue(self.manager.resize(gpu_level, 16 << 20, best_efforts=True))
         shrunk_quota = self.manager.get_quota(gpu_level)
@@ -8874,6 +8875,11 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.assertLessEqual(shrunk_quota, 16 << 20)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
         _assert_slot0_intact()
+        # Tail reusable blocks above the shrink cutoff are dropped, while prefix blocks below the
+        # cutoff remain reusable.
+        retained_reuse = self.manager.probe_reuse(input_tokens=seed_tokens)
+        self.assertGreater(retained_reuse, 0)
+        self.assertLess(retained_reuse, len(seed_tokens))
 
         # Best-effort expand restores quota while the cache remains ACTIVE.
         self.assertTrue(self.manager.resize(gpu_level, initial_quota, best_efforts=True))

@@ -233,7 +233,9 @@ private:
     void commitUpTo(size_t end, bool populated = false);
 
     //! Release from `end`, which must be at or below mCommitted.
-    void decommitFrom(size_t end) noexcept;
+    //! When `exactRegEnd` is provided (for rolling back a failed grow step), drops only
+    //! registrations above `exactRegEnd` without attempting to re-register any speculative subrange.
+    void decommitFrom(size_t end, std::optional<size_t> exactRegEnd = std::nullopt) noexcept;
 
     //! Extend registration towards the last whole register unit at or below `end`.
     //! Unless `allowPartialChunk`, stops at the last whole chunk boundary so the
