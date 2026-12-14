@@ -1204,7 +1204,7 @@ async def test_remote_guides_follow_engine_updates() -> None:
     assert llm.generate_kwargs is None
 
 
-@pytest.mark.parametrize("role", ["encode", "consume", "invalid", "nixl", "none"])
+@pytest.mark.parametrize("role", ["encode", "consume", "invalid", "nixl", "none", "text_only"])
 def test_remote_encoder_cache_is_never_initialized(
     role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1212,7 +1212,10 @@ def test_remote_encoder_cache_is_never_initialized(
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
     monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_TRANSFER", "nixl" if role == "nixl" else "")
-    monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
+    if role == "text_only":
+        monkeypatch.delenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(
         encoder_nixl, "NixlEncoderCache", lambda *args, **kwargs: pytest.fail("NIXL initialized")
     )
@@ -1222,9 +1225,12 @@ def test_remote_encoder_cache_is_never_initialized(
         support_mm_disagg=role != "invalid", config=SimpleNamespace(model_type="qwen3_vl")
     )
     llm.args.mm_encoder_only = role in ("encode", "invalid")
-    llm.args.disable_mm_encoder = role == "consume"
-    if role == "none":
-        assert OpenEngineInferenceServicer(llm, "test-model")._encoder_cache is None
+    llm.args.disable_mm_encoder = role in ("consume", "text_only")
+    if role in ("none", "text_only"):
+        servicer = OpenEngineInferenceServicer(llm, "test-model")
+        assert servicer._encoder_cache is None
+        assert servicer.encoder_role == ""
+        assert not servicer.supported_media_modalities
     else:
         with pytest.raises(ValueError, match="Remote OpenEngine"):
             OpenEngineInferenceServicer(llm, "test-model")

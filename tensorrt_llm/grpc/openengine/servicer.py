@@ -216,7 +216,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             if (
                 encoder_transport == "nixl"
                 or getattr(llm.args, "mm_encoder_only", False)
-                or encoder_role(llm, object())
+                or (cache_directory and encoder_role(llm, cache_directory))
             ):
                 raise ValueError("Remote OpenEngine does not support multimodal encoder roles")
         elif encoder_transport == "nixl":
