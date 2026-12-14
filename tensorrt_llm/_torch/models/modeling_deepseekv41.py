@@ -1756,6 +1756,7 @@ class DeepseekV41Model(DeepseekV4Model):
             sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
             sm103_lowm_route_quant=True,
             sm103_fast_shared_fc1=True,
+            sm103_fast_shared_fc2=True,
         )
         # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
         model_config.extra_attrs["moe_dynamic_ep"] = True

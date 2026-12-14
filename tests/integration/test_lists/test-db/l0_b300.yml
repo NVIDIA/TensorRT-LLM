@@ -31,6 +31,7 @@ l0_b300:
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
   - unittest/_torch/moe/test_dsv4_route_quant.py
+  - unittest/_torch/moe/test_sm103_shared_fc2.py
   - unittest/_torch/moe/test_dsv4_fused_router_quant.py
   # The MegaMoE route staging and the adaptive route of the dispatch routers against its definition.
   - unittest/_torch/moe/test_megamoe_stage_routes.py

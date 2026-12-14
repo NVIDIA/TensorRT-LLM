@@ -39,6 +39,7 @@ from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
 from utils.util import skip_pre_blackwell
 
+from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv4
 from tensorrt_llm._torch.models.modeling_deepseekv4 import (
@@ -52,7 +53,10 @@ from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVL
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cutlass import CutlassFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import TrtllmGenFusedMoEBase
+from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
+from tensorrt_llm._torch.moe.kernels.sm103_shared_expert import SharedFc2FastCtasRunner
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import AuxStreamType, Fp4QuantizedTensor
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
@@ -233,6 +237,16 @@ def _run_shared_moe(
         else nullcontext(),
     ):
         env.setenv("TRTLLM_FORCE_COMM_METHOD", comm_method)
+        # Exercise the V4.1 options on the six-row TP4 piece. Keep the other cases on stock.
+        fast_pair = (
+            moe_backend == "TRTLLM"
+            and ep_size == 1
+            and all(mpi_comm().allgather(sm103_lowm_moe_supported()))
+        )
+        if fast_pair:
+            model_config.extra_attrs[MOE_DECODE_OPTIONS] = MoEDecodeOptions(
+                sm103_fast_shared_fc1=True, sm103_fast_shared_fc2=True
+            )
         torch.manual_seed(1701)
         moe = DeepseekV4MoE(
             num_experts=parallel_moe._NUM_EXPERTS,
@@ -402,6 +416,39 @@ def _run_shared_moe(
                     lambda *_: shared_expert_streams.append(torch.cuda.current_stream())
                 )
 
+                options = {"use_sm103_fast_fc1": fast_pair, "use_sm103_fast_fc2": fast_pair}
+                applied = []
+                selected = None
+                if fast_pair:
+                    weights = moe._full_tp_shared(x)
+                    assert weights is not None and weights[2].shape == (5120, 576)
+                    tuner = AutoTuner(warmup=1, repeat=3)
+                    tuner.setup_distributed_state(mapping)
+                    env.setattr(AutoTuner, "_instance", tuner)
+                    with autotune(True, skip_dynamic_tuning_buckets=True, quiet=True):
+                        # Simulate a rank without an eligible piece during warmup.
+                        if rank != 0:
+                            full_tp_shared_expert_forward(
+                                x, weights, parallel_moe._CLAMP, **options
+                            )
+                    if rank == 0:
+                        assert not tuner.profiling_cache.get_specific_custom_op(
+                            SharedFc2FastCtasRunner.op_name
+                        )
+                    tuner.post_tune_merge_tactics()
+                    cache = tuner.profiling_cache.get_specific_custom_op(
+                        SharedFc2FastCtasRunner.op_name
+                    )
+                    assert all(peer == cache for peer in mpi_comm().allgather(cache))
+                    ((_, selected, _),) = cache.values()
+                    assert selected != -1
+                    forward = SharedFc2FastCtasRunner.forward
+
+                    def record_tactic(self, inputs, *, tactic=-1, **kwargs):
+                        applied.append(tactic)
+                        return forward(self, inputs, tactic=tactic, **kwargs)
+
+                    env.setattr(SharedFc2FastCtasRunner, "forward", record_tactic)
                 piece_kwargs = []
 
                 def run_piece(*args, **kwargs):
@@ -415,10 +462,12 @@ def _run_shared_moe(
                     moe.eager_overlap_min_tokens = counts[rank] + 1
                 actual = moe(x, all_rank_num_tokens=all_rank_num_tokens, **routed_input)
                 torch.cuda.synchronize()
+                if fast_pair:
+                    assert applied == [selected]
                 if not attention_dp and moe._full_tp_shared(x) is not None:
-                    assert piece_kwargs == [{"use_sm103_fast_fc1": False}]
+                    assert piece_kwargs == [options]
                 else:
-                    assert all(kw == {"use_sm103_fast_fc1": False} for kw in piece_kwargs)
+                    assert all(kw == options for kw in piece_kwargs)
                 assert shared_expert_streams == [torch.cuda.current_stream()], (
                     "the serial forward forked"
                 )
