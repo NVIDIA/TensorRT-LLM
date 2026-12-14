@@ -305,7 +305,8 @@ def _gram(
     rows_q: cute.Tensor,
     rows_k,
     bh: Int32,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -313,6 +314,7 @@ def _gram(
     NK: Int32,
     gram_weight: Float32,
     lens,
+    HEAD_GROUPS: cutlass.Constexpr,
     smoothing=None,
 ):
     """Stage in VH the weighted sum 2 w Gq / tr(Gq) + 2 (1 - w) Gk / tr(Gk) (w = gram_weight) of the
@@ -321,13 +323,14 @@ def _gram(
     * The MMAs sum parts of GRAM_PART_ROWS rows; with more rows than one part, a second pair of TMEM matrices takes
       the sum of the parts (_close_part).
 
-    * QP, KP: the bytes between consecutive tokens of q and of k (256 H for a contiguous tensor).
-    * rows_q (NQ rows) gives the tokens of Gq; rows_k (the global address of NK rows) those of Gk, or None: the
-      tokens of rows_q.
+    * QP, KP: the bytes between consecutive tokens of q and of k (256 heads for a contiguous tensor).
+    * HEAD_GROUPS: the Q heads per head of k: head h samples head h // HEAD_GROUPS of k.
+    * rows_q (NQ rows) gives the tokens of Gq among the SQ of q; rows_k (the global address of NK rows) those of Gk
+      among the SK of k, or None: the tokens of rows_q.
     * All 288 threads participate (eight warps stage, four read TMEM rows); the step's last barrier publishes VH.
     * lens: None, or (the global address of the valid prefix lengths, rows per sample, mapped rows). With rows per
       sample a row argument is [B, rows] and the batch element uses its own row; a row r of a batch element of n valid
-      tokens stands for token floor(r n / S) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
+      tokens stands for token floor(r n / SQ) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
       is 0).
     * smoothing: None, or (records, hadamard, write_record, skip_vh) for fused Q/K smoothing.
     """
@@ -357,7 +360,7 @@ def _gram(
         nk = NK if cutlass.const_expr(rows_k is not None) else NQ
         live = Int32(1)
         if cutlass.const_expr(lens is not None):
-            live = Int32(valid_len(lens[0], batch, S) > 0)
+            live = Int32(valid_len(lens[0], batch, SQ) > 0)
         row_sum = cute.make_rmem_tensor((8,), Float32)
         for e in cutlass.range_constexpr(8):
             row_sum[e] = Float32(0.0)
@@ -375,26 +378,26 @@ def _gram(
                 sample = ch * 256 + st.tidx
                 cute.arch.store(
                     sptr(Uint32, st.rbb + st.tidx * 4),
-                    _sampled_token(Int64(rows_q.iterator.toint()), NQ, sample, batch, S, lens),
+                    _sampled_token(Int64(rows_q.iterator.toint()), NQ, sample, batch, SQ, lens),
                 )
                 if cutlass.const_expr(rows_k is not None):
                     cute.arch.store(
                         sptr(Uint32, tok_k + st.tidx * 4),
-                        _sampled_token(rows_k, NK, sample, batch, S, lens),
+                        _sampled_token(rows_k, NK, sample, batch, SK, lens),
                     )
             cute.arch.sync_threads()
             if st.tidx < 256:
                 # a batch element without valid tokens copies zeros: its rows stand for no token
                 alive = Int32(1)
                 if cutlass.const_expr(lens is not None):
-                    alive = Int32(valid_len(lens[0], batch, S) > 0)
+                    alive = Int32(valid_len(lens[0], batch, SQ) > 0)
                 for j in cutlass.range_constexpr(16):
                     it = st.tidx + 256 * j
                     tt = it >> 4
                     cc = it & 15
                     tok = Int32(cute.arch.load(sptr(Uint32, st.rbb + tt * 4), Uint32))
                     nb = Int32(16) * Int32((ch * 256 + tt) < NQ) * alive
-                    row = Int64(batch) * Int64(S) + Int64(tok)
+                    row = Int64(batch) * Int64(SQ) + Int64(tok)
                     off = Int64(head * 256 + cc * 16)
                     dst = (
                         (tt >> 3) * 2048
@@ -406,7 +409,8 @@ def _gram(
                     if cutlass.const_expr(rows_k is not None):
                         tok = Int32(cute.arch.load(sptr(Uint32, tok_k + tt * 4), Uint32))
                         nb = Int32(16) * Int32((ch * 256 + tt) < NK) * alive
-                        row = Int64(batch) * Int64(S) + Int64(tok)
+                        row = Int64(batch) * Int64(SK) + Int64(tok)
+                    off = Int64((head // HEAD_GROUPS) * 256 + cc * 16)
                     cp_async16(st.zbb + dst, kb + row * Int64(KP) + off, nb)
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
@@ -1707,7 +1711,8 @@ def _eig_body(
     rows_k,
     hadamard,
     uT,
-    S,
+    SQ,
+    SK,
     H,
     QP,
     KP,
@@ -1718,6 +1723,7 @@ def _eig_body(
     lens,
     SEPARATE,
     grams,
+    HEAD_GROUPS,
     smoothing=None,
 ):
     """Solve one eigenproblem per CTA: CTA c writes basis c of uT, U^T [B, H, DIRECTIONS, 128] of the weighted Gram
@@ -1751,7 +1757,25 @@ def _eig_body(
     # VH, whose first reflector is written only after all paired-row math threads have loaded their register tiles.
     if cutlass.const_expr(grams is None):
         sm_arg = (smoothing[0], hadamard, write_record, skip_vh) if smoothing is not None else None
-        _gram(st, qtens, ktens, rows_q, rows_k, bh, S, H, QP, KP, NQ, NK, gram_weight, lens, sm_arg)
+        _gram(
+            st,
+            qtens,
+            ktens,
+            rows_q,
+            rows_k,
+            bh,
+            SQ,
+            SK,
+            H,
+            QP,
+            KP,
+            NQ,
+            NK,
+            gram_weight,
+            lens,
+            HEAD_GROUPS,
+            sm_arg,
+        )
     else:
         sm_arg = (
             (smoothing[0], smoothing[1], hadamard, write_record, skip_vh)
@@ -1820,7 +1844,8 @@ def eig_kernel(
     rows_k: Int64,
     hadamard: cute.Tensor,
     uT: cute.Tensor,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -1833,6 +1858,7 @@ def eig_kernel(
     TWO_ROW_SETS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
     GRAMS: cutlass.Constexpr,
+    HEAD_GROUPS: cutlass.Constexpr,
 ):
     """Run the eigensolver CTA (_eig_body) of DIRECTIONS directions.
 
@@ -1843,6 +1869,7 @@ def eig_kernel(
       not read).
     * SEPARATE: the grid holds two CTAs per (batch, head) and gram_weight is not read.
     * GRAMS: rows_q carries the two input Gram matrices and the CTA skips sampled-row accumulation.
+    * HEAD_GROUPS: the Q heads per head of ktens (_gram).
     """
     lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
     _eig_body(
@@ -1852,7 +1879,8 @@ def eig_kernel(
         rows_k if TWO_ROW_SETS else None,
         hadamard,
         uT,
-        S,
+        SQ,
+        SK,
         H,
         QP,
         KP,
@@ -1863,6 +1891,7 @@ def eig_kernel(
         lens_arg,
         SEPARATE,
         rows_q if GRAMS else None,
+        HEAD_GROUPS,
     )
 
 
@@ -1874,7 +1903,8 @@ def eig_smooth_kernel(
     rows_k: Int64,
     hadamard: cute.Tensor,
     uT: cute.Tensor,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -1889,9 +1919,11 @@ def eig_smooth_kernel(
     TWO_ROW_SETS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
     GRAMS: cutlass.Constexpr,
+    HEAD_GROUPS: cutlass.Constexpr,
 ):
     """Run _eig_body with fused Q/K smoothing, writing per-(batch, head) records at `records`. When DIRECTIONS == 0,
-    writes records and skips the eigensolve. With GRAMS, reads the caller's K means, FP32 [B, H, 128], from `k_mean`."""
+    writes records and skips the eigensolve. With GRAMS, reads the caller's K means, FP32 [B, H, 128], from `k_mean`.
+    The other arguments as in eig_kernel."""
     lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
     _eig_body(
         qtens,
@@ -1900,7 +1932,8 @@ def eig_smooth_kernel(
         rows_k if TWO_ROW_SETS else None,
         hadamard,
         uT,
-        S,
+        SQ,
+        SK,
         H,
         QP,
         KP,
@@ -1911,5 +1944,6 @@ def eig_smooth_kernel(
         lens_arg,
         SEPARATE,
         rows_q if GRAMS else None,
+        HEAD_GROUPS,
         (records, k_mean),
     )

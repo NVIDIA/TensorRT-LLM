@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import MISSING, asdict, fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
@@ -38,7 +38,12 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import get_enabled_fmh
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
+    AttentionMetadata,
     PredefinedAttentionMask,
+)
+from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
+    DSACacheManager,
+    DSACacheManagerV2,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
@@ -89,6 +94,8 @@ class _TensorSpec:
 
 
 class _Attention:
+    _ensure_rope_table_size: Mock
+    get_local_layer_idx: Callable[[AttentionMetadata], int]
     out_head_size = TrtllmAttention.out_head_size
 
     def __init__(
@@ -128,15 +135,25 @@ class _Attention:
         self.rotary_cos_sin = None
 
 
-def _make_v1_manager(**attributes: object) -> KVCacheManager:
-    manager = object.__new__(KVCacheManager)
+def _make_v1_manager(*, mla_kv_cache_residual_dim: int = 0, **attributes: object) -> KVCacheManager:
+    if mla_kv_cache_residual_dim:
+        manager = object.__new__(DSACacheManager)
+        manager.mla_kv_cache_residual_dim = mla_kv_cache_residual_dim
+    else:
+        manager = object.__new__(KVCacheManager)
     for name, value in attributes.items():
         setattr(manager, name, value)
     return manager
 
 
-def _make_v2_manager(**attributes: object) -> KVCacheManagerV2:
-    manager = object.__new__(KVCacheManagerV2)
+def _make_v2_manager(
+    *, mla_kv_cache_residual_dim: int = 0, **attributes: object
+) -> KVCacheManagerV2:
+    if mla_kv_cache_residual_dim:
+        manager = object.__new__(DSACacheManagerV2)
+        manager.mla_kv_cache_residual_dim = mla_kv_cache_residual_dim
+    else:
+        manager = object.__new__(KVCacheManagerV2)
     manager._use_per_layer_page_tables = False
     for name, value in attributes.items():
         setattr(manager, name, value)
@@ -261,6 +278,7 @@ def _support_result(
         kv_lens = [3, 128]
     if use_kv_cache_v2:
         kv_cache_manager = _make_v2_manager(
+            mla_kv_cache_residual_dim=mla_kv_cache_residual_dim,
             dtype=kv_dtype,
             impl=SimpleNamespace(get_page_index_upper_bound=lambda *args: 128),
             enable_swa_scratch_reuse=enable_swa_scratch_reuse,
@@ -270,6 +288,7 @@ def _support_result(
         )
     else:
         kv_cache_manager = _make_v1_manager(
+            mla_kv_cache_residual_dim=mla_kv_cache_residual_dim,
             dtype=kv_dtype,
             impl=SimpleNamespace(),
             num_local_layers=1,
@@ -279,7 +298,6 @@ def _support_result(
                 dtype=torch.int32,
             ),
         )
-    kv_cache_manager.mla_kv_cache_residual_dim = mla_kv_cache_residual_dim
     metadata = SimpleNamespace(
         helix_position_offsets=_TensorSpec((num_tokens,), torch.int32) if helix else None,
         helix_context_local_slots=None,

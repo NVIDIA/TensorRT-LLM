@@ -20,7 +20,7 @@ import torch
 import zmq
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness
-from fake_dist import FakeDistGroup
+from fake_dist import FakeDistGroup, FakeDistRank
 from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
@@ -135,8 +135,7 @@ def _request(
     return request
 
 
-@pytest.fixture
-def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
+def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     """Build the real cancellation path with controlled external boundaries.
 
     Args:
@@ -226,6 +225,23 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     return engine
 
 
+@pytest.fixture
+def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
+    return _make_executor(monkeypatch)
+
+
+def _require_v2_transceiver(executor: PyExecutor) -> KvCacheTransceiverV2:
+    transceiver = executor.kv_cache_transceiver
+    assert isinstance(transceiver, KvCacheTransceiverV2)
+    return transceiver
+
+
+def _require_fake_dist(executor: PyExecutor) -> FakeDistRank:
+    dist = executor.dist
+    assert isinstance(dist, FakeDistRank)
+    return dist
+
+
 def _enable_context_first(executor: PyExecutor, request: LlmRequest) -> None:
     """Select the existing protected BF16 context-first capability in the harness.
 
@@ -237,7 +253,7 @@ def _enable_context_first(executor: PyExecutor, request: LlmRequest) -> None:
         disagg_request_id=request.py_request_id,
         schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
     )
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = False
     transceiver._context_first_ownership = True
 
@@ -305,7 +321,7 @@ def test_queued_cancellation_remains_gated_before_activation(
     """Only qualified runtimes remove queued aborts before a model batch."""
     request = _request(1)
     _admit(executor, request)
-    executor.kv_cache_transceiver._fp4_mla_bridge_enabled = bridge_enabled
+    _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     executor.waiting_queue.add_requests([RequestQueueItem(1), RequestQueueItem(2)])
     _abort(executor, request)
 
@@ -325,11 +341,11 @@ def test_worker_abort_settles_waiting_request_without_model_batch(
     """Duplicate aborts settle idle work once and preserve a healthy sibling."""
     cancelled, healthy = _request(1, context=context), _request(2, context=context)
     _admit(executor, cancelled)
-    executor.kv_cache_transceiver._fp4_mla_bridge_enabled = bridge_enabled
+    _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     executor.active_requests = [cancelled, healthy]
     executor.waiting_queue.add_request(RequestQueueItem(1))
     if context:
-        executor.kv_cache_transceiver._wait_reqs = {1: cancelled, 2: healthy}
+        _require_v2_transceiver(executor)._wait_reqs = {1: cancelled, 2: healthy}
     worker = _abort(executor, cancelled, repeats=2)
 
     remaining = executor._cancel_waiting_disagg_requests([cancelled, healthy])
@@ -340,7 +356,7 @@ def test_worker_abort_settles_waiting_request_without_model_batch(
     assert executor.canceled_req_ids == []
     assert not healthy.is_finished
     if context:
-        assert executor.kv_cache_transceiver._wait_reqs == {2: healthy}
+        assert _require_v2_transceiver(executor)._wait_reqs == {2: healthy}
     _assert_released_once(executor, cancelled)
     queue = executor.executor_request_queue
     assert cancelled.py_request_id not in queue._inflight_request_ids
@@ -365,7 +381,7 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
     for request in (cancelled, healthy):
         request.state = LlmRequestState.CONTEXT_INIT
     executor.active_requests = [cancelled, healthy]
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = bridge_enabled
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = False
@@ -436,7 +452,7 @@ def test_post_batch_error_preservation_stays_in_the_qualified_path(
     executor: PyExecutor, runtime: str
 ) -> None:
     """Keep legacy cancellation when idle transfer-error cleanup is unsupported."""
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = runtime in ("bridge", "context_bridge", "connector")
     if runtime == "cpp":
         transceiver = object.__new__(BindKvCacheTransceiver)
@@ -515,7 +531,9 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
         )
         return [responses, remote]
 
-    executor.dist.tp_gather = Mock(side_effect=gather)
+    assert isinstance(executor.dist, SimpleNamespace)
+    tp_gather = Mock(side_effect=gather)
+    executor.dist.tp_gather = tp_gather
     executor.dist.allgather = Mock(side_effect=gather)
     response_gather = (
         executor.dist.allgather if executor.gather_all_responses else executor.dist.tp_gather
@@ -561,7 +579,7 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
             assert executor._pending_response_terminations == []
         if not should_flush:
             assert executor._response_channel.responses == {}
-            executor.dist.tp_gather.assert_not_called()
+            tp_gather.assert_not_called()
             executor.dist.allgather.assert_not_called()
         else:
             (response,) = executor._response_channel.responses[1]
@@ -599,7 +617,7 @@ def test_existing_compute_request_keeps_post_batch_cancellation(
     """Model-active work retains the existing post-sampler cancel boundary."""
     request = _request(1, context=context)
     _admit(executor, request)
-    executor.kv_cache_transceiver._fp4_mla_bridge_enabled = bridge_enabled
+    _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     request.state = (
         LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
     )
@@ -682,8 +700,8 @@ def test_model_request_cancels_between_batches_without_another_forward(
         request.context_chunk_size = 4
         request.move_to_next_context_chunk()
         assert request.context_remaining_length == 4
-        executor.kv_cache_transceiver._wait_reqs[1] = request
-    executor.kv_cache_transceiver._fp4_mla_bridge_enabled = bridge_enabled
+        _require_v2_transceiver(executor)._wait_reqs[1] = request
+    _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     executor.active_requests = [request, healthy]
     worker = _abort(executor, request, repeats=2)
 
@@ -692,7 +710,7 @@ def test_model_request_cancels_between_batches_without_another_forward(
     assert executor.active_requests == [healthy]
     assert not healthy.is_finished
     assert executor.canceled_req_ids == []
-    assert executor.kv_cache_transceiver._wait_reqs == {}
+    assert _require_v2_transceiver(executor)._wait_reqs == {}
     assert executor._pending_response_terminations == [request]
     executor.resource_manager.free_resources.assert_not_called()
     _assert_released_once(executor, request)
@@ -945,6 +963,7 @@ def test_overlap_marker_changes_only_after_previous_sample_is_harvested(
         executor.enable_attention_dp = True
         executor.dist.tp_size = executor.dist.world_size = 2
         executor.dist.mapping.tp_group = [0, 1]
+        assert isinstance(executor.dist, SimpleNamespace)
         executor.dist.tp_gather = Mock(side_effect=lambda responses: [responses, []])
         batch.generation_requests = [request]
     executor._prepare_and_schedule_batch = Mock(side_effect=[(batch, None), (None, None)])
@@ -1009,7 +1028,7 @@ def test_model_cancellation_keeps_unqualified_scheduler_paths_unchanged(
     executor.scheduler = Mock()
     executor.scheduler.schedule_request.side_effect = _ReachedScheduler
     if unsupported == "bridge_disabled":
-        executor.kv_cache_transceiver._fp4_mla_bridge_enabled = False
+        _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = False
     elif unsupported == "cpp":
         executor.kv_cache_transceiver = object.__new__(BindKvCacheTransceiver)
     elif unsupported == "connector":
@@ -1074,7 +1093,7 @@ def test_disabled_bridge_preserves_unqualified_cancellation_paths(
     """Session-free CTX support does not enable other unqualified paths."""
     request = _request(1, context=case.startswith("context"))
     _admit(executor, request)
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = False
     session = Mock()
     if case == "published_generation":
@@ -1108,7 +1127,7 @@ def test_idle_cancellation_preserves_unhandled_queued_abort(
     executor: PyExecutor, runtime: str
 ) -> None:
     """Keep queued cancellation pending even when an eligible CTX wait retires."""
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = False
     if runtime == "cpp":
         transceiver = object.__new__(BindKvCacheTransceiver)
@@ -1197,7 +1216,7 @@ def _published_receive(
         watchdog is None
         and getattr(executor.kv_cache_transceiver, "_context_first_ownership", False) is True
     ):
-        watchdog = executor.kv_cache_transceiver._transfer_worker._retirement_watchdog
+        watchdog = _require_v2_transceiver(executor)._transfer_worker._retirement_watchdog
     receiver = SimpleNamespace(
         _enforce_physical_ownership=True,
         _registrar=SimpleNamespace(
@@ -1216,6 +1235,7 @@ def _published_receive(
         aux,
         timeout_s=1.0 if watchdog is not None else None,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:
@@ -1240,7 +1260,7 @@ def _published_receive(
             is_last=True,
         )
     )
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._recv_sessions[request.py_request_id] = session
     transceiver._recv_reqs[request.py_request_id] = request
     transceiver._ever_had_recv_session = True
@@ -1389,7 +1409,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
     clock = [0.0]
     containment = Mock()
     watchdog = RetirementWatchdog(containment, clock=lambda: clock[0])
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._transfer_worker._retirement_watchdog = watchdog
     transceiver.request_and_receive_async = Mock()
     ready = Mock(spec=["query"])
@@ -1494,7 +1514,7 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     watchdog = RetirementWatchdog(Mock(), clock=lambda: 0.0)
     session, aux = _published_receive(executor, request, watchdog=watchdog)
     handle = TaskHandle(session, session._kv_tasks[0], token_end=8)
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._ever_had_recv_session = True
     transceiver._mapping = SimpleNamespace(enable_attention_dp=True, pp_size=1)
     transceiver._dist = executor.dist
@@ -1603,7 +1623,7 @@ def test_committed_receive_timeout_survives_either_cancellation_order(
     watchdog = RetirementWatchdog(Mock(), clock=lambda: clock[0])
     session, aux = _published_receive(executor, request, watchdog=watchdog)
     executor.disagg._started_gen_receives[request.py_request_id] = request
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
 
     # The 1 s receive deadline commits a timeout; the writer settles within the grace.
     clock[0] = 1.5
@@ -1700,7 +1720,7 @@ def test_worker_cancel_retains_published_kv_and_aux_until_both_settle(
     _assert_released_once(executor, request)
     assert executor.disagg._retiring_gen_receives == {}
     assert isinstance(handle.poll(), Cancelled)
-    assert not executor.kv_cache_transceiver._recv_sessions
+    assert not _require_v2_transceiver(executor)._recv_sessions
     aux.free_slot.assert_called_once_with(0)
     complete(last_resource)
     queue = executor.executor_request_queue
@@ -1865,7 +1885,7 @@ def test_transient_receive_cancellation_handoff_recovers_without_publication(
     ready.query.return_value = True
     executor.disagg._defer_unready_gen_receives = True
     executor.disagg._unpublished_gen_receives[1] = (request, ready)
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     real_cancel = transceiver.cancel_gen_logically
     transceiver.cancel_gen_logically = Mock(side_effect=RuntimeError("transient handoff"))
     transceiver.request_and_receive_async = Mock()
@@ -1908,7 +1928,7 @@ def test_receive_progress_does_not_hide_notification_programming_error(
     session, aux = _published_receive(executor, request)
     session.cancel_local()
     session.notify_cancel = Mock(side_effect=TypeError("invalid notification"))
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
 
     with pytest.raises(TypeError, match="invalid notification"):
         transceiver._collect_done(transceiver._recv_sessions, transceiver._recv_reqs)
@@ -1979,7 +1999,7 @@ def test_cancelled_unpublished_receive_retains_local_fence_with_fixed_grace(
     clock = [0.0]
     containment = Mock()
     watchdog = RetirementWatchdog(containment, clock=lambda: clock[0])
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._transfer_worker._retirement_watchdog = watchdog
     transceiver.request_and_receive_async = Mock()
     ready = Mock(spec=["query"])
@@ -2051,7 +2071,7 @@ def test_cancelled_receive_shutdown_preserves_roots_until_fence_settles(
     _admit(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     executor.active_requests = [request]
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     worker = transceiver._transfer_worker
     worker.request_shutdown = Mock()
     worker.shutdown = Mock()
@@ -2159,7 +2179,7 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
 ) -> None:
     """Physical retirement survives the final error response, including on a vote-only rank."""
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [_request(1), _request(1)]
     for rank, (engine, request) in enumerate(zip(engines, requests)):
         _enable_context_first(engine, request)
@@ -2168,7 +2188,7 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
         dist = group.rank(rank)
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = engine.disagg._dist = dist
-        transceiver = engine.kv_cache_transceiver
+        transceiver = _require_v2_transceiver(engine)
         transceiver._dist = dist
         transceiver._mapping = dist.mapping
         transceiver._gen_need_sync = True
@@ -2203,7 +2223,7 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
             for _ in range(2):
                 group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
             for engine in engines:
-                record = engine.kv_cache_transceiver._cancelled_gen_receives[1]
+                record = _require_v2_transceiver(engine)._cancelled_gen_receives[1]
                 assert record.outcome is ReceiveCancellation.FAILED
 
     for engine in engines:
@@ -2214,7 +2234,7 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
         engine.resource_manager.free_resources.assert_not_called()
     group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
     for engine in engines:
-        record = engine.kv_cache_transceiver._cancelled_gen_receives[1]
+        record = _require_v2_transceiver(engine)._cancelled_gen_receives[1]
         assert record.outcome is ReceiveCancellation.FAILED
         assert not engine.should_stop_processing
         engine.resource_manager.free_resources.assert_not_called()
@@ -2235,7 +2255,7 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
     group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
     for engine, request in zip(engines, requests):
         assert engine.should_stop_processing
-        assert not engine.kv_cache_transceiver._cancelled_gen_receives
+        assert not _require_v2_transceiver(engine)._cancelled_gen_receives
         assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
         assert engine.disagg.transfer_outcomes == (0, expected_errors, 0)
         engine.resource_manager.free_resources.assert_called_once_with(request)
@@ -2446,7 +2466,7 @@ def test_preparation_applies_worker_cancel_before_publication_or_scheduling(
         cancelled.state = LlmRequestState.CONTEXT_INIT
     executor.active_requests = [cancelled, healthy]
     _abort(executor, cancelled)
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = bridge_enabled
     transceiver.prepare_context_requests = Mock()
     transceiver.request_and_receive_async = Mock()
@@ -2668,7 +2688,8 @@ def test_legacy_tp_cancel_waits_for_peer_retirement_and_retries_while_idle(
         for rank, engine in enumerate(engines)
     )
     assert all(
-        [name for name, _ in engine.dist.calls] == ["tp_allgather"] * 3 for engine in engines
+        [name for name, _ in _require_fake_dist(engine).calls] == ["tp_allgather"] * 3
+        for engine in engines
     )
 
 
@@ -2789,7 +2810,7 @@ def test_replicated_cancel_counts_the_group_outcome_once_on_every_rank(
             for rank, engine in enumerate(engines):
                 # The poll vote spreads rank 1's observed deadline to rank 0.
                 assert engine.disagg.transfer_outcomes == expected
-                assert engine.kv_cache_transceiver._recv_sessions == {}
+                assert _require_v2_transceiver(engine)._recv_sessions == {}
                 assert requests[rank].py_kv_transfer_timed_out
                 assert requests[rank].state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
         for engine in engines:
@@ -2855,7 +2876,7 @@ def test_legacy_tp_cancel_with_request_missing_on_peer(
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     if peer_owns_receive:
         assert not request.is_finished
-        engines[1].kv_cache_transceiver._recv_reqs.clear()
+        _require_v2_transceiver(engines[1])._recv_reqs.clear()
     if not request.is_finished:
         group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     assert request.is_finished_due_to_cancellation
@@ -2976,7 +2997,7 @@ def test_legacy_tp_cp_cancel_vote_covers_cp_ranks_with_missing_replica(
         not request.is_finished for rank, request in enumerate(requests) if rank != missing_replica
     )
     for engine in engines:
-        assert "tp_cp_allgather" in [name for name, _ in engine.dist.calls]
+        assert "tp_cp_allgather" in [name for name, _ in _require_fake_dist(engine).calls]
 
     # Vote two, still not ready: the propagated owner attempts cancellation but stays
     # unretired, so retirement cannot slip past an unready CP owner.
@@ -2996,7 +3017,7 @@ def test_legacy_tp_cp_cancel_vote_covers_cp_ranks_with_missing_replica(
             assert request.is_finished_due_to_cancellation
         assert engine.canceled_req_ids == []
     for engine in engines:
-        assert "tp_cp_allgather" in [name for name, _ in engine.dist.calls]
+        assert "tp_cp_allgather" in [name for name, _ in _require_fake_dist(engine).calls]
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
@@ -3196,7 +3217,7 @@ def test_pending_rank_info_timeout_precedes_later_user_cancellation(
 ) -> None:
     """An executor timeout wins before native publication or a later cancel vote."""
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [_request(1), _request(1)]
     now = [0.0]
     monkeypatch.setattr(coordinator_mod.time, "monotonic", lambda: now[0])
@@ -3211,7 +3232,7 @@ def test_pending_rank_info_timeout_precedes_later_user_cancellation(
         engine.perf_manager = Mock()
         engine.active_requests = [request]
         request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-        transceiver = engine.kv_cache_transceiver
+        transceiver = _require_v2_transceiver(engine)
         transceiver._dist = dist
         transceiver._mapping = dist.mapping
         transceiver._gen_need_sync = True
@@ -3232,7 +3253,7 @@ def test_pending_rank_info_timeout_precedes_later_user_cancellation(
             engine._handle_responses()
         assert request.py_kv_transfer_timed_out
         assert request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-        assert not engine.kv_cache_transceiver._pending_rank_info_admissions
+        assert not _require_v2_transceiver(engine)._pending_rank_info_admissions
         _abort(engine, request)
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for engine, request in zip(engines, requests):
@@ -3245,7 +3266,9 @@ def test_pending_rank_info_timeout_precedes_later_user_cancellation(
         assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
         assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
         assert not request.is_finished_due_to_cancellation
-        engine.kv_cache_transceiver._start_async_receive.assert_not_called()
+        start_receive = _require_v2_transceiver(engine)._start_async_receive
+        assert isinstance(start_receive, Mock)
+        start_receive.assert_not_called()
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
     for engine, request in zip(engines, requests):
         engine._flush_pending_transfer_responses()
@@ -3285,7 +3308,7 @@ def test_context_first_repeat_cancel_preserves_the_outcome_boundary(
     request = _request(1)
     _enable_context_first(executor, request)
     session, aux = _published_receive(executor, request)
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     initial_state = request.state
     assert executor.disagg.cancel_gen_logically(request) is ReceiveCancellation.PENDING
     if commit_first:
@@ -3333,7 +3356,7 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
         prior_failure: Record an earlier backend error or peer cancellation on one rank.
     """
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [_request(1), _request(1)]
     resources = []
     for rank, (engine, request) in enumerate(zip(engines, requests)):
@@ -3344,7 +3367,7 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
         engine.disagg._dist = dist
         _admit(engine, request)
         engine._fatal_error = None
-        transceiver = engine.kv_cache_transceiver
+        transceiver = _require_v2_transceiver(engine)
         transceiver._dist = dist
         transceiver._mapping = dist.mapping
         transceiver._gen_need_sync = True
@@ -3390,7 +3413,7 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
     assert [len(group.rank(rank).calls) - before_progress[rank] for rank in range(2)] == [2, 2]
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for engine, request in zip(engines, requests):
-        record = engine.kv_cache_transceiver._cancelled_gen_receives[1]
+        record = _require_v2_transceiver(engine)._cancelled_gen_receives[1]
         assert record.outcome is (
             ReceiveCancellation.FAILED if prior_failure else ReceiveCancellation.CANCELLED
         )
@@ -3427,7 +3450,7 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
     settle(0)
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
     for engine in engines:
-        assert engine.kv_cache_transceiver._recv_reqs[1].py_request_id == 1
+        assert _require_v2_transceiver(engine)._recv_reqs[1].py_request_id == 1
         engine.resource_manager.free_resources.assert_not_called()
     if resources[0][0] is not None:
         resources[0][1].free_slot.assert_not_called()
@@ -3441,15 +3464,15 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
         assert request.py_kv_receive_cancel_outcome is (
             ReceiveCancellation.FAILED if prior_failure else ReceiveCancellation.CANCELLED
         )
-        assert engine.kv_cache_transceiver._recv_reqs == {}
-        assert engine.kv_cache_transceiver._recv_sessions == {}
-        assert engine.kv_cache_transceiver._cancelled_gen_receives == {}
+        assert _require_v2_transceiver(engine)._recv_reqs == {}
+        assert _require_v2_transceiver(engine)._recv_sessions == {}
+        assert _require_v2_transceiver(engine)._cancelled_gen_receives == {}
         engine.resource_manager.free_resources.assert_called_once_with(request)
         assert not engine.active_requests[0].is_finished
         assert engine.active_requests[0].py_request_id == 2
         for _ in range(2):
             assert engine.disagg.request_cancellation(request)
-        assert not engine.kv_cache_transceiver._cancelled_gen_receives
+        assert not _require_v2_transceiver(engine)._cancelled_gen_receives
         engine.kv_cache_transceiver.request_and_receive_async(request)
     (response,) = engines[0].await_responses(timeout=timedelta(0))
     assert (response.error_msg is not None) is (prior_failure is not None)
@@ -3483,7 +3506,7 @@ def test_context_first_logical_gen_cancel_keeps_the_existing_profile_gate(
     request.py_disaggregated_params = DisaggregatedParams(
         disagg_request_id=request_id, schedule_style=style
     )
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._context_first_ownership = enabled
     assert transceiver.supports_group_receive_cancellation() is enabled
     assert transceiver._supports_group_receive_cancellation(request) is expected
@@ -3498,7 +3521,7 @@ def test_fp4_init_and_unpublished_receive_keep_their_cancellation_paths(
         monkeypatch.setenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", "1")
     unadmitted, unpublished = _request(1), _request(2)
     _admit(executor, unadmitted)
-    assert executor.kv_cache_transceiver._fp4_mla_bridge_enabled
+    assert _require_v2_transceiver(executor)._fp4_mla_bridge_enabled
     assert unadmitted.py_disaggregated_params.schedule_style is DisaggScheduleStyle.GENERATION_FIRST
     executor.active_requests = [unadmitted, unpublished]
     _abort(executor, unadmitted)
@@ -3638,7 +3661,7 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
     executor.disagg.reap_gen_receives(0)
     expected = ReceiveCancellation.FAILED if peer_first else ReceiveCancellation.CANCELLED
     if context_first:
-        assert executor.kv_cache_transceiver._cancelled_gen_receives[1].outcome is expected
+        assert _require_v2_transceiver(executor)._cancelled_gen_receives[1].outcome is expected
     executor._handle_canceled_requests()
     assert executor.canceled_req_ids == [1]
     assert not request.is_finished_due_to_cancellation
@@ -3690,7 +3713,7 @@ def test_moving_connector_does_not_save_reaped_fp4_failure(executor: PyExecutor)
     assert session.resources_drained()
     _abort(executor, request)
     executor.disagg.reap_gen_receives(0)
-    assert request.py_request_id not in executor.kv_cache_transceiver._recv_sessions
+    assert request.py_request_id not in _require_v2_transceiver(executor)._recv_sessions
 
     executor._handle_canceled_requests()
     for _ in range(2):
@@ -3729,7 +3752,7 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
     )
     manager.has_pending_preemption.return_value = False
     manager.is_request_active.side_effect = {1, 2}.__contains__
-    executor.kv_cache_transceiver._kv_cache_manager = manager
+    _require_v2_transceiver(executor)._kv_cache_manager = manager
     scheduler = KVCacheV2Scheduler(
         max_batch_size=1,
         max_num_tokens=16,
@@ -3746,7 +3769,7 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
 
     if context_first:
         _enable_context_first(executor, request)
-    watchdog = executor.kv_cache_transceiver._transfer_worker._retirement_watchdog
+    watchdog = _require_v2_transceiver(executor)._transfer_worker._retirement_watchdog
     session, _ = _published_receive(executor, request, watchdog=watchdog)
     if not context_first:
         session.process_aux_agent_result(0, AgentResult.SUCCESS)
@@ -3803,7 +3826,7 @@ def test_context_first_failed_fence_handoff_contains_without_release(
     ready.query.return_value = False
     executor.disagg._defer_unready_gen_receives = True
     executor.disagg._unpublished_gen_receives[1] = (destination, ready)
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     worker = transceiver._transfer_worker
     containment = Mock()
     watchdog = RetirementWatchdog(containment, clock=lambda: 0.0)
@@ -3873,7 +3896,7 @@ def test_context_first_cancel_emits_settlement_only_after_session_close(
     _admit(executor, request)
     _enable_context_first(executor, request)
     executor.active_requests = [request]
-    transceiver = executor.kv_cache_transceiver
+    transceiver = _require_v2_transceiver(executor)
     transceiver._mapping = Mapping()
     transceiver._instance_name = "gen"
     transceiver._dp_rank = 0
@@ -3992,7 +4015,7 @@ def test_latched_timeout_wins_before_first_user_cancel_vote(
     cancel()
     executor.disagg.reap_gen_receives(0)
     assert (
-        executor.kv_cache_transceiver._cancelled_gen_receives[1].outcome
+        _require_v2_transceiver(executor)._cancelled_gen_receives[1].outcome
         is ReceiveCancellation.FAILED
     )
     cancel()
@@ -4018,7 +4041,7 @@ def test_taking_peer_cancel_intents_detaches_the_previous_poll(executor: PyExecu
     Args:
         executor: Executor fixture with isolated receive ownership state.
     """
-    tc = executor.kv_cache_transceiver
+    tc = _require_v2_transceiver(executor)
     tc._progress_cancelled_gen_receives([{17: ReceiveCancellationVote(True, False)}])
     first = tc.take_receive_cancellation_intents()
     assert tc.take_receive_cancellation_intents() == {}
@@ -4033,7 +4056,7 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
 ) -> None:
     """A peer with no local cancellation record must still join the physical votes."""
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [_request(1), _request(1)]
     for rank, (engine, request) in enumerate(zip(engines, requests)):
         _enable_context_first(engine, request)
@@ -4045,13 +4068,13 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
         dist = group.rank(rank)
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = engine.disagg._dist = dist
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         tc._dist, tc._mapping = dist, dist.mapping
         tc._gen_need_sync = True
         tc._gen_allgather = dist.tp_allgather
         tc._init_gen_idle_poll(True)
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
-    assert all(engine.kv_cache_transceiver._gen_idle_agreed for engine in engines)
+    assert all(_require_v2_transceiver(engine)._gen_idle_agreed for engine in engines)
     ready = Mock(query=Mock(return_value=False))
     if origin == "client-abort":
         _abort(engines[0], requests[0])
@@ -4066,7 +4089,7 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
         # A receive reap can also run before the next loop-head cancellation
         # boundary. Do not let the newly enrolled rank enter that poll alone.
         group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
-        assert all(engine.kv_cache_transceiver._gen_idle_agreed for engine in engines)
+        assert all(_require_v2_transceiver(engine)._gen_idle_agreed for engine in engines)
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for _ in range(2):
         group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
@@ -4078,7 +4101,7 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
         return
     for engine in engines:
         assert not engine.canceled_req_ids
-        record = engine.kv_cache_transceiver._cancelled_gen_receives[1]
+        record = _require_v2_transceiver(engine)._cancelled_gen_receives[1]
         assert record.outcome is ReceiveCancellation.FAILED
         engine.resource_manager.free_resources.assert_not_called()
     ready.query.return_value = True
@@ -4099,7 +4122,7 @@ def test_post_poll_alignment_uses_this_iterations_global_cancel_ids(
         monkeypatch: Fixture used to construct the two independent executor ranks.
     """
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     for rank, engine in enumerate(engines):
         _enable_context_first(engine, _request(1))
         engine.dist = engine.disagg._dist = group.rank(rank)
@@ -4124,9 +4147,9 @@ def test_post_poll_alignment_uses_this_iterations_global_cancel_ids(
     for expected in (2, 1):
         group.run(prepare)
         for engine in engines:
-            assert [op for op, _ in engine.dist.calls] == ["tp_allgather"] * expected
+            assert [op for op, _ in _require_fake_dist(engine).calls] == ["tp_allgather"] * expected
             assert not engine.canceled_req_ids
-            engine.dist.calls.clear()
+            _require_fake_dist(engine).calls.clear()
 
 
 def test_protected_tp_cancel_with_capacity_connector_never_enters_receive_admission(
@@ -4134,7 +4157,7 @@ def test_protected_tp_cancel_with_capacity_connector_never_enters_receive_admiss
 ) -> None:
     """Admit the healthy TP2 receive while the protected cancellation stays unpublished."""
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [_request(1), _request(1)]
 
     def start_receive(request: LlmRequest) -> None:
@@ -4150,7 +4173,7 @@ def test_protected_tp_cancel_with_capacity_connector_never_enters_receive_admiss
         engine.dist = dist
         engine.disagg._dist = dist
         _admit(engine, request)
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         tc._dist, tc._mapping = dist, dist.mapping
         tc._gen_need_sync = True
         tc._gen_allgather = dist.tp_allgather
@@ -4209,9 +4232,9 @@ def test_protected_tp_cancel_with_capacity_connector_never_enters_receive_admiss
         assert engine.disagg._started_gen_receives == {2: healthy}
         assert not healthy.is_finished
         engine.kv_connector_manager.release_unstarted_prefix_loads.assert_called()
-        assert engine.dist.calls
-    assert [name for name, _ in engines[0].dist.calls] == [
-        name for name, _ in engines[1].dist.calls
+        assert _require_fake_dist(engine).calls
+    assert [name for name, _ in _require_fake_dist(engines[0]).calls] == [
+        name for name, _ in _require_fake_dist(engines[1]).calls
     ]
 
 
@@ -4227,7 +4250,7 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
     """
     monkeypatch.setattr(coordinator_mod.time, "monotonic", lambda: 0.5)
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [
         make_llm_request(
             1,
@@ -4255,7 +4278,7 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
         engine._first_token_timer = None
         engine.sampler.max_seq_len = 64
         engine.resource_manager.resource_managers = {}
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         tc._dist, tc._mapping = dist, dist.mapping
         tc._gen_need_sync = True
         tc._gen_allgather = dist.tp_allgather
@@ -4281,7 +4304,7 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
     assert len(sessions) == 2
     for rank, (engine, request) in enumerate(zip(engines, requests)):
-        assert not engine.kv_cache_transceiver._pending_rank_info_admissions
+        assert not _require_v2_transceiver(engine)._pending_rank_info_admissions
         engine.disagg._flag_transfer_timeout(
             request, "generation", 1000, current_time=2.0 if timed_out and rank == 0 else 0.5
         )
@@ -4309,12 +4332,12 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
             ReceiveCancellation.FAILED if timed_out else None
         )
         assert not engine.active_requests
-        assert not engine.kv_cache_transceiver._recv_reqs
+        assert not _require_v2_transceiver(engine)._recv_reqs
         engine.resource_manager.free_resources.assert_called_once_with(request)
         if not timed_out:
             engine.kv_cache_transceiver.commit_blocks_for_reuse.assert_called_once_with(request)
-    assert [name for name, _ in engines[0].dist.calls] == [
-        name for name, _ in engines[1].dist.calls
+    assert [name for name, _ in _require_fake_dist(engines[0]).calls] == [
+        name for name, _ in _require_fake_dist(engines[1]).calls
     ]
 
 
@@ -4332,7 +4355,7 @@ def test_fp4_receive_cancellation_disposition_survives_retry_and_retirement(
     """
     request = _request(1)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-    tc = executor.kv_cache_transceiver
+    tc = _require_v2_transceiver(executor)
     ready = None
     session = aux = None
     if published:
@@ -4405,7 +4428,7 @@ def test_fp4_prior_failure_keeps_writer_rooted_at_fatal_error(
         session.process_aux_agent_result(0, AgentResult.SUCCESS)
         executor.disagg.poll_gen_transfers()
         assert executor.should_stop_processing
-        assert not executor.kv_cache_transceiver._cancelled_gen_receives
+        assert not _require_v2_transceiver(executor)._cancelled_gen_receives
         executor.resource_manager.free_resources.assert_called_once_with(request)
         aux.free_slot.assert_called_once_with(0)
 
@@ -4416,7 +4439,7 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
 ) -> None:
     """Keep TP progress and ownership while an unsent notification must retry."""
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     cancelled_sessions, sockets, auxiliary = [], [], []
     requests, healthy_requests = [], []
     for rank, engine in enumerate(engines):
@@ -4426,7 +4449,7 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
         dist = group.rank(rank)
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = engine.disagg._dist = dist
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         tc._dist, tc._mapping = dist, dist.mapping
         tc._gen_need_sync = True
         tc._gen_allgather = dist.tp_allgather
@@ -4478,10 +4501,10 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
     assert sockets[0].send_multipart.call_count == int(pressure == "dealer-full")
     for engine, request, healthy, aux in zip(engines, requests, healthy_requests, auxiliary):
         assert (
-            engine.kv_cache_transceiver._cancelled_gen_receives[1].outcome
+            _require_v2_transceiver(engine)._cancelled_gen_receives[1].outcome
             is ReceiveCancellation.CANCELLED
         )
-        assert engine.kv_cache_transceiver._recv_reqs == {1: request}
+        assert _require_v2_transceiver(engine)._recv_reqs == {1: request}
         assert healthy.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
         assert request.py_kv_receive_cancel_outcome is None
         aux.free_slot.assert_not_called()
@@ -4500,10 +4523,10 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
     assert [socket.send_multipart.call_count for socket in sockets] == notification_counts
     for engine, request, aux in zip(engines, requests, auxiliary):
         assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED
-        assert not engine.kv_cache_transceiver._recv_reqs
+        assert not _require_v2_transceiver(engine)._recv_reqs
         aux.free_slot.assert_called_once_with(0)
-    assert [name for name, _ in engines[0].dist.calls] == [
-        name for name, _ in engines[1].dist.calls
+    assert [name for name, _ in _require_fake_dist(engines[0]).calls] == [
+        name for name, _ in _require_fake_dist(engines[1]).calls
     ]
 
 
@@ -4569,7 +4592,7 @@ def test_receive_peer_cancellation_preserves_the_winning_disposition(
     assert (
         executor.kv_cache_transceiver.cancel_gen_logically(request, prior_failure=True) is expected
     )
-    assert not executor.kv_cache_transceiver._recv_reqs
+    assert not _require_v2_transceiver(executor)._recv_reqs
     aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_called_once_with(request)
 
@@ -4578,12 +4601,12 @@ def _gen_cancel_rank(
     monkeypatch: pytest.MonkeyPatch, group: FakeDistGroup, rank: int
 ) -> PyExecutor:
     """Wire a real executor's receive and cancellation collectives to its test rank."""
-    engine = executor.__wrapped__(monkeypatch)
+    engine = _make_executor(monkeypatch)
     engine._fatal_error = None
     dist = group.rank(rank)
     dist.mapping = Mapping(world_size=group.world_size, rank=rank, tp_size=group.tp_size)
     engine.dist = engine.disagg._dist = dist
-    tc = engine.kv_cache_transceiver
+    tc = _require_v2_transceiver(engine)
     tc._dist, tc._mapping = dist, dist.mapping
     tc._gen_need_sync = group.tp_size > 1
     tc._gen_allgather = dist.tp_allgather
@@ -4642,7 +4665,9 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
     for engine, (request, next_request, aux) in zip(engines, requests):
         assert engine.disagg.transfer_outcomes == (0, int(backend_failure), 0)
         assert engine.canceled_req_ids == [request.py_request_id]
-        assert engine.kv_cache_transceiver._recv_reqs == {next_request.py_request_id: next_request}
+        assert _require_v2_transceiver(engine)._recv_reqs == {
+            next_request.py_request_id: next_request
+        }
         aux.free_slot.assert_called_once_with(0)
 
     # The first boundary can enroll the abort, the next poll can agree it, and a later
@@ -4662,7 +4687,8 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
     (response,) = engines[0].await_responses(timeout=timedelta(0))
     assert (response.error_msg is not None) is failed
     assert all(
-        [op for op, _ in engine.dist.calls] == [op for op, _ in engines[0].dist.calls]
+        [op for op, _ in _require_fake_dist(engine).calls]
+        == [op for op, _ in _require_fake_dist(engines[0]).calls]
         for engine in engines
     )
 
@@ -4681,7 +4707,7 @@ def test_fp4_reaped_receive_keeps_first_outcome(
     executor._fatal_error = None
     executor.enable_attention_dp = executor.disagg._enable_attention_dp = True
     executor.active_requests = [request, next_request]
-    tc = executor.kv_cache_transceiver
+    tc = _require_v2_transceiver(executor)
     session, aux = _published_receive(executor, request)
     assert session.cancel_local(by_peer=peer_first)
     if queue_abort:
@@ -4748,7 +4774,7 @@ def test_fp4_receive_uses_committed_failure_not_drain_status(
 def test_receive_failure_vote_is_independent_of_agent_readiness(
     executor: PyExecutor, agent_ready: bool
 ) -> None:
-    tc = executor.kv_cache_transceiver
+    tc = _require_v2_transceiver(executor)
     # A peer-first cancellation is a client error, not backend-failure evidence.
     result = tc._consensus_outcome(
         [17, 23],
@@ -4780,10 +4806,10 @@ def test_keyed_start_failure_without_session_on_one_rank_survives_queued_abort(
         other.state = LlmRequestState.GENERATION_IN_PROGRESS
         engine.active_requests = [request, other]
         # Keyed peer admission has passed; neither rank has started a receive yet.
-        engine.kv_cache_transceiver._pending_rank_info_admissions = {1: (request, None)}
+        _require_v2_transceiver(engine)._pending_rank_info_admissions = {1: (request, None)}
         request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
 
-    engines[0].kv_cache_transceiver._start_async_receive = Mock(
+    _require_v2_transceiver(engines[0])._start_async_receive = Mock(
         side_effect=RuntimeError("receive setup failed before session creation")
     )
     published: list[tuple[RxSession, Mock]] = []
@@ -4791,13 +4817,13 @@ def test_keyed_start_failure_without_session_on_one_rank_survives_queued_abort(
     def publish(request: LlmRequest) -> None:
         published.append(_published_receive(engines[1], request))
 
-    engines[1].kv_cache_transceiver._start_async_receive = publish
+    _require_v2_transceiver(engines[1])._start_async_receive = publish
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
     ((session, aux),) = published
-    assert not engines[0].kv_cache_transceiver._recv_sessions
+    assert not _require_v2_transceiver(engines[0])._recv_sessions
     assert session.status is SessionStatus.ERROR and not session.resources_drained()
     for engine, request in zip(engines, requests):
-        assert engine.kv_cache_transceiver._rank_info_start_failures == {1: request}
+        assert _require_v2_transceiver(engine)._rank_info_start_failures == {1: request}
         assert request.py_kv_receive_cancel_outcome is None
         engine.resource_manager.free_resources.assert_not_called()
         assert engine.await_responses(timeout=timedelta(0)) == []
@@ -4838,7 +4864,7 @@ def test_post_vote_owner_close_refusal_enters_existing_rank_crash_protocol(
     _enable_context_first(executor, request)
     executor.active_requests = [request]
     executor.dist.world_size = executor.dist.tp_size = 2
-    tc = executor.kv_cache_transceiver
+    tc = _require_v2_transceiver(executor)
     tc._gen_need_sync = True
     tc._gen_allgather = lambda payload: [payload, payload]
     tc._init_gen_idle_poll(True)
@@ -4893,7 +4919,7 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
         fatal_after_settlement: Expire a different owner after accepting local evidence.
     """
     group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [executor.__wrapped__(monkeypatch) for _ in range(2)]
+    engines = [_make_executor(monkeypatch) for _ in range(2)]
     requests = [_request(1), _request(1)]
     ready = [
         Mock(query=Mock(side_effect=[True, RuntimeError("accepted fence was queried again")])),
@@ -4908,7 +4934,7 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = engine.disagg._dist = dist
         engine.active_requests = [request]
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         tc._dist, tc._mapping = dist, dist.mapping
         tc._gen_need_sync = True
         tc._gen_allgather = dist.tp_allgather
@@ -4920,13 +4946,13 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
 
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
     for engine, request in zip(engines, requests):
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         assert tc._cancelled_gen_receives[1].outcome is ReceiveCancellation.CANCELLED
         assert tc._recv_reqs == {1: request}
         assert request.py_kv_receive_cancel_outcome is None
         engine.resource_manager.free_resources.assert_not_called()
     ready[0].query.assert_called_once_with()
-    first_owner = engines[0].kv_cache_transceiver._cancelled_receive_fences[1][1].owner
+    first_owner = _require_v2_transceiver(engines[0])._cancelled_receive_fences[1][1].owner
     assert first_owner.can_retire()
 
     if fatal_after_settlement:
@@ -4941,7 +4967,7 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
     ready[0].query.assert_called_once_with()
     assert ready[1].query.call_count == 2
     for engine, request in zip(engines, requests):
-        tc = engine.kv_cache_transceiver
+        tc = _require_v2_transceiver(engine)
         if fatal_after_settlement:
             assert tc._recv_reqs == {1: request}
             assert tc._cancelled_gen_receives[1].outcome is ReceiveCancellation.CANCELLED
@@ -4953,8 +4979,8 @@ def test_context_first_receive_keeps_accepted_fence_evidence(
             assert request.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED
             tc._transfer_worker._retirement_watchdog.require_retired()
         engine.resource_manager.free_resources.assert_not_called()
-    assert [name for name, _ in engines[0].dist.calls] == [
-        name for name, _ in engines[1].dist.calls
+    assert [name for name, _ in _require_fake_dist(engines[0]).calls] == [
+        name for name, _ in _require_fake_dist(engines[1]).calls
     ]
 
 
@@ -5348,7 +5374,7 @@ def test_gen_failure_stops_unpublished_sampling_sibling(
         engine.disagg._transfer_outcomes = [0, 0, 0]
         engine.disagg._started_gen_receives[parent.py_request_id] = parent
         if source in ("rank-info-rejected", "start-failure"):
-            tc = engine.kv_cache_transceiver
+            tc = _require_v2_transceiver(engine)
             error = "incompatible peer" if source == "rank-info-rejected" and rank == 0 else None
             tc._pending_rank_info_admissions = {parent.py_request_id: (parent, error)}
             parent.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -5377,7 +5403,7 @@ def test_gen_failure_stops_unpublished_sampling_sibling(
     expected_publications = {"rank-info-rejected": set(), "start-failure": {1}}
     assert set(published) == expected_publications.get(source, {0, 1})
     if source == "rank-info-rejected":
-        engines[0].kv_cache_transceiver._start_async_receive.assert_not_called()
+        _require_v2_transceiver(engines[0])._start_async_receive.assert_not_called()
     for engine, (_, child, healthy) in zip(engines, requests):
         assert not engine.canceled_req_ids
         engine.ctx_decoder_batcher = engine.kv_cache_manager = None

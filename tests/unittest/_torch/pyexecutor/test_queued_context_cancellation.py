@@ -776,6 +776,7 @@ def test_accepted_group_reuse_reaches_both_publishing_ranks(
     root_get_requests = executor.executor_request_queue.get_from_request_queue
     group, _ = _checked_tp_fetch_pair(executor, peer)
     executor.executor_request_queue.get_from_request_queue = root_get_requests
+    peer._staged_responses = None
 
     for engine in engines:
         engine.enable_attention_dp = True
@@ -839,7 +840,7 @@ def test_accepted_group_reuse_reaches_both_publishing_ranks(
     for engine in engines:
         engine._start_response_staging_iteration()
     assert request_id not in executor.executor_request_queue._inflight_request_ids
-    assert len(peer._staged_responses) == int(stage_responses)
+    assert len(peer._staged_responses or ()) == int(stage_responses)
     first_delivery = [
         engine.await_responses(request_id, datetime.timedelta(0)) for engine in engines
     ]
@@ -2287,6 +2288,7 @@ def test_replicated_queue_cancellation_preserves_response_collective(
     executor.dist.rank = executor.dist.tp_rank = rank
     executor.dist.tp_size = executor.dist.world_size = 2
     executor.dist.mapping.tp_group = [0, 1]
+    assert isinstance(executor.dist, SimpleNamespace)
     executor.dist.tp_gather = Mock(side_effect=lambda responses: [responses, []])
     executor.dist.allgather = Mock(side_effect=lambda responses: [responses, []])
     executor._enqueue_responses = Mock(wraps=executor._enqueue_responses)

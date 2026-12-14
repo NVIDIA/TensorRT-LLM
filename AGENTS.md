@@ -130,7 +130,7 @@ Encoder and LLM forward Params are execution views.
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/PAGE_TABLE_SPEC_GUIDE.md` | The page table spec each KV cache manager states for disaggregated transfer and KV cache sharing — **read before changing a KV cache manager's roles, layer naming or page table spec** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md` | KV cache regions: persistent state declared with a life cycle of its own and laid out as native regions — **read before adding model- or backend-specific state to the KV cache managers** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/mamba_cache_manager/RECURRENT_STATE_DEVELOPER_GUIDE.md` | Recurrent state (Mamba2, GDN, KDA): the state a model declares, how shared runtime code finds the declaration, and what a family provides to its cache manager — **read before adding a recurrent family or a check on a recurrent model or cache manager** |
-| `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md` | What Modeling V2 code has to satisfy when it merges: rules, suggestions and allowed exceptions per layer — **read when a Modeling V2 pull request is cleaned up for merging or reviewed, not while the code is being explored**; the `modeling-v2-code-rules` skill says when they apply and what has to be true at the end |
+| `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md` | What Modeling V2 code has to satisfy when it merges: rules, suggestions and allowed exceptions per layer, plus support-matrix update requirements — **read when a Modeling V2 pull request is cleaned up for merging or reviewed, not while the code is being explored**; the `modeling-v2-code-rules` skill says when they apply and what has to be true at the end |
 | `CODING_GUIDELINES.md` | C++ and Python coding standards (referenced throughout, must read before contributing) |
 
 ## Design Patterns
@@ -242,7 +242,7 @@ lists are selected from each configuration's `project-includes`; full-project mo
 runs both passes.
 `[tool.pyrefly-exclusions]` defines additional symbol exclusions for the wrapper.
 Pyrefly is pinned in `requirements-dev.txt`. Missing imports are reported except for
-PyTorch, generated bindings, and configured third-party libraries. In test file-list
+generated bindings and configured third-party libraries. In test file-list
 mode, missing imports of declared dependencies that are not installed are also
 filtered; full-project scans retain them. Release-Check installs pytest so that
 `pytest.skip()` remains recognizable as a terminating call.

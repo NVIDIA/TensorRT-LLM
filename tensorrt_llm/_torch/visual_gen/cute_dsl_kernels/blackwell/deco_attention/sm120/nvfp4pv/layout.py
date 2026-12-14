@@ -21,7 +21,7 @@ The preparation writes every tile of a (batch, head) into one image of STAGE byt
 launch its K' part, the V pass the rest):
     * K' codes, the B operand of the QK MMA (m16n8k64: n = keys, k = channels): one 16-byte row per key and 32-channel
       chunk, the rows of an array in n-tile order. Key r = 64 s + 32 h + 8 t + 2 i + e of the tile is column 2 t + e
-      of n-tile 8 s + 4 h + i; the rows of the keys past S are zero.
+      of n-tile 8 s + 4 h + i; the rows of the keys past SK are zero.
     * K' scales: the three 512-byte atoms of the tile (the four UE4M3 bytes of key r and 64-channel step a at
       512 a + 16 (r % 32) + 4 (r // 32)).
     * V' codes, the B operand of the PV MMA (n = channels, k = keys): one 16-byte row per channel and 32-key chunk.

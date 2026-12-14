@@ -158,6 +158,13 @@ class MockBenchmarkExecutor:
     production logic without needing a fully-initialised executor.
     """
 
+    previous_batch: object | None
+    executor_request_queue: Mock
+    _benchmark_stage_index: int
+    _benchmark_stages: list[BenchmarkRequestStage]
+    _benchmark_stage_started: bool
+    _benchmark_stage_vote_pending: bool
+
     def __init__(
         self,
         benchmark_req_queues_size: int = 0,

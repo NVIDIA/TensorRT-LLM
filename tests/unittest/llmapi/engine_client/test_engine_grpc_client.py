@@ -12,6 +12,7 @@ import json
 import struct
 import threading
 import time
+from collections.abc import AsyncIterator
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -850,7 +851,7 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
         class _SessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -961,8 +962,10 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
             load = await ctrl.get_load()
             assert load_info_proto_to_iteration_stat(load)["numActiveRequests"] == 2
             stats_resp = await ctrl.get_iteration_stats()
+            assert isinstance(stats_resp, pb.control_pb2.GetIterationStatsResponse)
             assert iteration_stats_proto_to_native(stats_resp.stats[0])["iter"] == 7
             cap_resp = await ctrl.get_kv_capacity()
+            assert isinstance(cap_resp, pb.control_pb2.KvCapacityResponse)
             assert cap_resp.tokens_per_block == 32
 
             sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
@@ -1028,7 +1031,7 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
         class _ZeroBatchSeqSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1162,7 +1165,7 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
         class _SinkSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1306,7 +1309,10 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
                 cancelled_on_server
             )
             drained_stats = sess.drain_iteration_stats()
-            assert len(drained_stats) == 1 and int(drained_stats[0].iter) == 1
+            assert len(drained_stats) == 1
+            stat = drained_stats[0]
+            assert isinstance(stat, pb.stats_pb2.IterationStats)
+            assert int(stat.iter) == 1
         finally:
             if sess is not None:
                 await sess.close(cancel_inflight=True)
@@ -1421,6 +1427,7 @@ def test_finalize_step_responses_direct_and_parity() -> None:
 
     ok_rsp, ok_proxy = finalized[0], via_proxy[0]
     assert ok_rsp.client_id == ok_proxy.client_id == 11
+    assert not isinstance(ok_rsp, ErrorResponse) and not isinstance(ok_proxy, ErrorResponse)
     assert ok_rsp.result is not None and ok_proxy.result is not None
     assert ok_rsp.result.is_final is True and ok_proxy.result.is_final is True
     assert ok_rsp.result.output_token_ids == ok_proxy.result.output_token_ids == [[5, 6]]
@@ -1434,6 +1441,7 @@ def test_finalize_step_responses_direct_and_parity() -> None:
 
     beam_rsp, beam_proxy = finalized[2], via_proxy[2]
     assert beam_rsp.client_id == beam_proxy.client_id == 13
+    assert not isinstance(beam_rsp, ErrorResponse) and not isinstance(beam_proxy, ErrorResponse)
     assert beam_rsp.result is not None and beam_proxy.result is not None
     assert (
         beam_rsp.result.output_token_ids
@@ -1457,7 +1465,7 @@ def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> N
         class _BadFinishSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -3009,13 +3017,13 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     )
     with pytest.raises(EngineRequestError) as row_exc:
         res_row.result(timeout=5.0)
-    assert isinstance(row_exc.value, RequestError)
     assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert row_exc.value.field == "sampling.top_k"
     assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
     assert row_exc.value.engine_message == error_code_to_public_message(
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     )
+    assert isinstance(row_exc.value, RequestError)
     assert "10.23.45.67" not in str(row_exc.value)
     assert "/run/private/engine.sock" not in str(row_exc.value)
     assert isinstance(res_row.error, str) and "sampling.top_k" in res_row.error
@@ -3079,6 +3087,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     proxy_unspec = _make_proxy()
     res_unspec = _register(proxy_unspec, 1, 501)
     unspec_row = _error_row(501, engine_fatal=False)
+    assert isinstance(unspec_row.extra, pb.output_pb2.RowExtra)
     unspec_row.extra.error.code = pb.common_pb2.ERROR_CODE_UNSPECIFIED
     unspec_row.extra.error.ClearField("field")
     proxy_unspec._on_frame_rows(1, [unspec_row])
@@ -3981,7 +3990,7 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     multi_err_rows = decoder.decode(f_err_and_sibling)
     assert [r.seq for r in multi_err_rows] == [0, 1]
     assert multi_err_rows[1].is_request_done is True
-    assert multi_err_rows[1].error is not None
+    assert isinstance(multi_err_rows[1].error, pb.common_pb2.ErrorInfo)
     assert multi_err_rows[1].error.message == "seq 1 done"
     assert multi_err_rows[1].all_token_ids == [42]
     assert decoder.get_state(24, 0) is None
@@ -4341,8 +4350,6 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
             ),
             validate=True,
         )
-    assert isinstance(cap_exc.value, RequestError)
-    assert isinstance(cap_exc.value, ValueError)
     assert cap_exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
     assert cap_exc.value.http_status == HTTPStatus.BAD_REQUEST
     assert cap_exc.value.field == "guided.structural_tag"
@@ -4352,6 +4359,8 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert cloned_val.code == cap_exc.value.code
     assert cloned_val.field == cap_exc.value.field
     assert str(cloned_val) == str(cap_exc.value)
+    assert isinstance(cap_exc.value, RequestError)
+    assert isinstance(cap_exc.value, ValueError)
 
     # Unregistered logits_processors and unsupported kv.hints.protocol_version errors must not
     # reflect untrusted remote Capabilities strings (engine_name / kv.hints.versions).
@@ -4418,7 +4427,7 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
         class _FailHandshakeSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 await request_iterator.__anext__()
@@ -4484,7 +4493,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
         class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -4545,6 +4554,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
             s1 = sess.submit(req1, validate=False)
             s2 = sess.submit(req2, validate=False)
 
+            assert isinstance(sess.state.limits, pb.session_pb2.SessionLimits)
             tight_limit = req1.ByteSize() // 2
             sess.state.limits.max_submit_bytes = tight_limit
 
@@ -4661,7 +4671,7 @@ def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
         class _HandshakeFailSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 nonlocal attempts
