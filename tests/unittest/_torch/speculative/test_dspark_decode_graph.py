@@ -83,7 +83,6 @@ def test_multistep_reservation_uses_graph_boundary_and_rolls_back_rank_failure(
                             4 if peer_queues else -1,
                             0,
                             42 if peer_reserved else 0,
-                            1,
                         ],
                     ]
                 )
@@ -122,7 +121,10 @@ def test_multistep_reservation_uses_graph_boundary_and_rolls_back_rank_failure(
         PyExecutor._prepare_multistep_decode(typed_executor, cast(ScheduledRequests, batch), True)
         == expected
     )
-    executor.dist.tp_allgather_int64.assert_called_once()
+    if previous_context:
+        executor.dist.tp_allgather_int64.assert_not_called()
+    else:
+        executor.dist.tp_allgather_int64.assert_called_once()
     if threshold is not None or previous_context or cancelled:
         kv_cache.reserve_generation_graph.assert_not_called()
     else:
@@ -136,9 +138,9 @@ def test_multistep_reservation_uses_graph_boundary_and_rolls_back_rank_failure(
 @pytest.mark.parametrize("can_queue", [False, True])
 def test_multistep_admission_votes_on_empty_rank_or_reservation_exception(can_queue):
     request = SimpleNamespace(py_request_id=4)
-    vote = Mock(side_effect=lambda row, **_: torch.tensor([row, [1, 4, 0, 42, 1]]))
+    vote = Mock(side_effect=lambda row, **_: torch.tensor([row, [1, 4, 0, 42]]))
     executor = SimpleNamespace(
-        previous_batch=object(),
+        previous_batch=SimpleNamespace(scheduled_requests=SimpleNamespace(context_requests=[])),
         dist=SimpleNamespace(tp_allgather_int64=vote),
         _reserve_multistep_decode=Mock(side_effect=RuntimeError("KV reservation failed")),
     )
@@ -148,7 +150,7 @@ def test_multistep_admission_votes_on_empty_rank_or_reservation_exception(can_qu
     assert PyExecutor._prepare_multistep_decode(
         cast(PyExecutor, executor), cast(ScheduledRequests, batch), can_queue
     ) == (can_queue, 0)
-    vote.assert_called_once_with([int(can_queue), 4 if can_queue else -1, 0, 0, 1], prefer_cpu=True)
+    vote.assert_called_once_with([int(can_queue), 4 if can_queue else -1, 0, 0], prefer_cpu=True)
 
 
 def test_multistep_pending_request_stays_active_on_kv_pressure():

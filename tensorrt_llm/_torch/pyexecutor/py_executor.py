@@ -10879,6 +10879,12 @@ class PyExecutor:
     def _prepare_multistep_decode(self, batch: ScheduledRequests,
                                   can_queue: bool) -> tuple[bool, int]:
         """Align the batch and KV admission before any rank starts the forward."""
+        # Pure TP shares the previous forward. Let the ordinary overlap path
+        # publish the first token before adding a vote.
+        previous = self.previous_batch
+        if previous is None or previous.scheduled_requests.context_requests:
+            return can_queue, 0
+
         request = next(iter(batch.all_requests())) if can_queue else None
         reserved = 0
         if request is not None:
@@ -10894,7 +10900,6 @@ class PyExecutor:
             request.py_request_id if request is not None else -1,
             context_tokens,
             reserved,
-            int(self.previous_batch is not None),
         ],
                                             prefer_cpu=True)
         aligned = bool((rows[:, :3] == rows[0, :3]).all())
@@ -10908,10 +10913,6 @@ class PyExecutor:
             logger.info_once(
                 "DSpark multi-step graph could not reserve the full KV window",
                 key="dspark_multistep_kv_window_unavailable")
-        if not aligned and not bool(rows[:, 4].all()):
-            raise RuntimeError(
-                "TP ranks scheduled different DSpark batches without pending samples"
-            )
         return can_queue and aligned, 0
 
     def _reserve_multistep_decode(self, batch: ScheduledRequests) -> int:
@@ -10920,10 +10921,9 @@ class PyExecutor:
         from .sampler.sampler_features import max_token_room
 
         if (self.previous_batch is None or batch.context_requests
-                # Let the normal overlap path publish the prefill's first token.
-                or self.previous_batch.scheduled_requests.context_requests or
-                len(batch.generation_requests) != 1 or self.runtime_draft_len
-                == 0 or self.runtime_draft_len != self.max_draft_len):
+                or len(batch.generation_requests) != 1
+                or self.runtime_draft_len == 0
+                or self.runtime_draft_len != self.max_draft_len):
             return 0
         request = batch.generation_requests[0]
         width = self.runtime_draft_len + 1
