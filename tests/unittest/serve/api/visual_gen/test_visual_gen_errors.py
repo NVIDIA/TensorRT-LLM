@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from pydantic import ValidationError
 
-from tensorrt_llm.serve._visual_gen_errors import render_visual_gen_validation_error
+from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
 

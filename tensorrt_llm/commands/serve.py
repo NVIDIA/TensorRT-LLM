@@ -95,7 +95,6 @@ from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
 from tensorrt_llm.serve.tool_parser import ToolParserFactory
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
     MODEL_TYPE_TO_TOOL_PARSER, resolve_auto_tool_parser)
-from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
@@ -1218,6 +1217,9 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
+    from tensorrt_llm.serve.api.visual_gen.utils import \
+        check_path_response_policy
+
     # Refuse a misconfigured path-response switch before the model loads.
     check_path_response_policy()
 
