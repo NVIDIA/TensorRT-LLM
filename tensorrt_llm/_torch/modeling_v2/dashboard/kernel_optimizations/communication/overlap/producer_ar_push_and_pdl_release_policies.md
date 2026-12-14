@@ -25,6 +25,13 @@ Overlaps collective communication with producer GEMM/MoE epilogues (`AR_PUSH`), 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `mistral_large4/kernels/_lamport.py`: requires `"output_safe"` instead of `"entry"` PDL release on Lamport collectives to prevent cross-rank deadlock.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Collective Latency Behind Producer Epilogue**: Pushing outputs straight into peer Lamport slots during GEMM/MoE epilogue overlaps NVLink writes with tile completion and removes a local HBM store+load.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **`"output_safe"` Deadlock Guard & `M` Cap**: Releasing PDL at `"entry"` instead of `"output_safe"` risks cross-rank collective deadlock (`mistral_large4/_lamport.py`); `O(M * TP)` wire traffic degrades past `M ~ 32..64`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

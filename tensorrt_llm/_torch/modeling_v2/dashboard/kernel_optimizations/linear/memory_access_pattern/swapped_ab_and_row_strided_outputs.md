@@ -30,6 +30,13 @@ Orients A/B operands in persistent MMA loops for higher tensor-core utilization 
 - **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **6/22** | `SM107`: **12/26** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining targets (30): write standard contiguous `[M, N]` outputs or slice/concatenate in Python (**30**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Transpose & Staging Copies**: Writing column-major Swap-AB outputs directly in row-major `[M, N]` or into strided slice destinations removes extra transpose launches and staging HBM round-trips.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Non-Coalesced Narrow Stride Risk & Epilogue Register Pressure**: Strided/transposed stores require wider epilogue SMEM staging or careful vector alignment when `N` or slice stride is misaligned.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

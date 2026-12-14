@@ -22,6 +22,13 @@ Reuses Top-K selections across ADP ranks on common long prefill chunks or across
 - **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **3/18** | `SM107`: **5/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Independent per-rank and per-step Top-K selection (**31**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Skips Entire Scoring + Top-K Passes**: Reusing draft step-0 Top-K indices or sharing prefix ADP indices removes `[M, C]` MQA logit and Top-K compute completely for follower steps/ranks.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Approximation Risk on Divergent Draft Tokens**: Reusing step-0 indices assumes later speculative tokens attend to nearly identical context pages; ADP sharing applies only to identical prefix chunks.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

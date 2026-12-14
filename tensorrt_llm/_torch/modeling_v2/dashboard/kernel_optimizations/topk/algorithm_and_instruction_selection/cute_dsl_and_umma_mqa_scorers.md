@@ -24,6 +24,13 @@ Replaces or supplements DeepGEMM MQA scoring with custom Blackwell CuTe DSL, UMM
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen4_exp`: CuTe scorer kicks in at `rows >= 8 * rpr` (`_INDEX_SCORES_CUTE_MIN_GROUPS=8`); `deepseek_v41`: `_TILE_ELEMS_CAP = 1<<28`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Tensor Core UMMA Scoring Throughput**: Running paged MQA index logits on Blackwell `tcgen05` UMMA tiles (FP8 or FP4) with `split_rows` / causal-max metadata saturates Tensor Cores across both low-M decode (`rpr > 1`) and prefill.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **High Score-Buffer Footprint & Tile Caps**: Needs scratch space bounded by `_TILE_ELEMS_CAP` (`1<<28`), and tiny batches (`rows < 8 * rpr`) can under-fill UMMA tiles without row splitting.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

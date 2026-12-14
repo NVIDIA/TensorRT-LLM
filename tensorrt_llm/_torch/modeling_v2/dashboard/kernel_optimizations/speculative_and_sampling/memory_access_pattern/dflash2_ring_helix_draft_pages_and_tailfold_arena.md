@@ -22,6 +22,13 @@ Stores drafter context latents in sliding-window rings inside unified KV manager
 - **Stratified by Architecture**: `SM100`: **2/4** | `SM103`: **4/10** | `SM107`: **10/18** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard engine `SpecWorker` draft KV page table copies (**16**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero-Copy Draft Arenas & Rotating Draft KV Pages**: Rotating `DFlash2` rings, Helix draft pages, and `TAILFOLD` (`MEMCPY86K`) zero-copy arenas eliminate host/D2D page-table and tensor staging copies.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Static Draft Buffer Footprint & Max DraftLen Limits**: Pre-allocates ring/arena memory for max `draft_len <= 7` and assumes fixed speculative step geometries.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

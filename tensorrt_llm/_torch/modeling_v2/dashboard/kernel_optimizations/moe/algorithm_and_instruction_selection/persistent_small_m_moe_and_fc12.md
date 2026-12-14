@@ -25,6 +25,14 @@ Executes small-batch MoE (`FC1 + activation + FC2`, and often routing, shared ex
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3`: `m3_moe_engine` runs `M <= 8`; `m3_moe16_engine` extends to `M = 9..13` on `tp4` / `sm_103_tp4`; `glm5_next/fp8_tp4` `decode_moe` caps at `M <= 4`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates `[M * topk, I]` HBM Round-Trips**: Persistent `FC1 + Act + FC2` keeps intermediate expert activations inside SMEM/TMEM while streaming each active expert's weights once.
+  - **Removes Multi-Kernel MoE Launch Overhead**: Collapses `gather + FC1 + act + FC2 + finalize` launches into one persistent grid at `M <= 8..64`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **SMEM/TMEM `M` Cap & Expert Imbalance**: Intermediate `[M, I]` capacity strictly caps `M` (`<= 4..16` for single-pass `m3_moe`/`decode_moe`, `<= 64` for `FC12`), and skewed routing leaves some persistent CTAs idle.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

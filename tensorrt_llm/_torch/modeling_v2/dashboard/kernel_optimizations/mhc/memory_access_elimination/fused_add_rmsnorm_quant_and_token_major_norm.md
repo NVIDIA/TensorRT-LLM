@@ -41,6 +41,13 @@ Fuses residual add + RMSNorm/Gemma-RMSNorm with NVFP4/MXFP8 quantization, or eva
 - **Stratified by Architecture**: `SM100`: **5/10** | `SM103`: **7/8** | `SM107`: **7/12** | `SM120`: **1/1**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `kimi_k3_vl` & `glm5_next` NVFP4: fold gated norm into KDA verify/decode kernels or run FLA `RMSNormGated` (**10**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Removes `[M, H]` Norm-to-Quant & Transpose Passes**: Fusing `Add+RMSNorm+Quant` writes `128x4`/`R128c4`/`LINEAR` scales directly without storing BF16; token-major gated norm avoids `[heads, T, D]` transposes.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Inline PTX Bit-Parity & Scale Format Binding**: Requires exact `rcp.approx.ftz`/`cvt` bit parity with `fp4_quantize`/`mxfp8_quantize` and commits to Dense vs. MoE scale layout inside the norm kernel.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

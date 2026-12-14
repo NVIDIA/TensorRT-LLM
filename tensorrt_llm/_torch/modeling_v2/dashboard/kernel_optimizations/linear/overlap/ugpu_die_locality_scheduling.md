@@ -30,6 +30,13 @@ Explicitly models two 100-SM uGPU domains (+ 12 remainder SMs) on SM107 Rubin GP
 - **Observed Hardware Constraints & Measured Caveats**:
   - Models physical SM107 geometry (`2 x 100` uGPU domains + `12` remainder SMs); does not apply to monolithic SM100/SM103/SM120 dies.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Local-Die HBM Stack Affinity**: Steering CTA grids to SM107's dual `100`-SM uGPU domains (`+ 12` remainder SMs) keeps weight streaming local to each die's HBM stack, reducing cross-die interconnect traffic.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **SM107 Physical Topology Lock-In & Remainder Imbalance**: Applicable only to Rubin SM107 dual-die chips; imperfect tile divisibility across `2 x 100 + 12` SMs can create tail waves if `N`-tiles do not match domain counts.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

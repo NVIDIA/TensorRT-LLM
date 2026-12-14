@@ -25,6 +25,13 @@ Eliminates intermediate router-logit and quantized-activation round-trips by com
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/dep`: skips router fusion to use zero-copy `router_operand` directly; `glm_moe_dsa/ht`: direct staging runs `M <= 64`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Collapses 4 Memory-Bound Prologue Ops into 1 Kernel**: Eliminates `[M, E]` router logit and `[M, H]` quantized activation HBM writes by computing sigmoid/bias, Top-K, `moe_sort`, and NVFP4/MXFP8 quant in registers/SMEM.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **SMEM/Register Pressure & Fixed `E` / `Top-K` Templates**: Register-resident sorting ties the kernel to specific `(E, top_k)` shapes (e.g. `256/8` or `896/16`) and can spill once `M` grows large.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

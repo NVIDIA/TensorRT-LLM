@@ -24,6 +24,13 @@ Overlaps acceptance-independent drafter prep with verification via `aux_stream`,
 - **Observed Hardware Constraints & Measured Caveats**:
   - `dspark_tailfork` applies at `FC_AFTER_HEAD_MAX_ROWS = 8` (`tp8`: `16`), `m31_capture_fork` on all 6 M3.1 targets.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Eagle3 Capture Copies & Draft Tail Latency**: Forking hidden-state capture copies (`cudaMemcpy2DAsync`) and dual-request draft FMHA (`B <= 2`) onto `aux_stream` with device counters masks draft-step overhead inside CUDA graphs.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **CUDA Graph Stream Synchronization Complexity**: Forking capture copies off PDL critical paths requires careful event/counter guards (`m31_capture_fork`) to prevent stale reads.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

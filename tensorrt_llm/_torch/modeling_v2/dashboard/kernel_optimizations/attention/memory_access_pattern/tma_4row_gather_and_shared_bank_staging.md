@@ -22,6 +22,13 @@ Stages sparse KV rows using Blackwell 4-row TMA gathers or bank-conflict-free sh
 - **Stratified by Architecture**: `SM100`: **0/6** | `SM103`: **3/14** | `SM107`: **0/10** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `FlashMLA` / `TRTLLM-Gen` / `cp.async` paged KV staging (**21**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hardware 4-Row TMA & Bank-Conflict-Free SMEM Staging**: Uses Blackwell 4-row TMA descriptor gathers for `H=96, top_k=2048` decode and bank-aligned SMEM staging (`stage_shared_rows`) in prefill.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **High SMEM Footprint & Descriptor Setup Cost**: Bank-free staging consumes large SMEM per CTA (reducing occupancy) and assumes Blackwell/Rubin TMA (`!sm120`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

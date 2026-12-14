@@ -50,6 +50,14 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
 - **Stratified by Architecture**: `SM100`: **0/12** | `SM103`: **2/22** | `SM107`: **7/26** | `SM120`: **0/1**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `torch.nn.functional.embedding` + `RMSNorm` / `HC` setup (**40**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Local `[M, H]` HBM Write+Reload (`AR_PUSH`)**: Multicast/peer stores in GEMM epilogue push BF16 results straight into peer Lamport slots (`-0.0 -> +0.0` sanitized), cutting 1 launch and 2 local HBM passes.
+  - **Removes Layer-0 Embedding Buffer (`Embed+FirstNorm`)**: Computes RMSNorm directly on gathered embedding vectors in registers at low `M`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **`O(M * TP)` Wire Amplification & Split-K/PDL Constraints**: One-shot peer multicast saturates NVLink once `M` grows past `8..48` (`TP`-dependent); requires `split <= 4` reduced to 1 owner CTA and strict `"output_safe"` PDL release + parity pre-load (`PO_EARLY_PARITY`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -16,6 +16,13 @@ Precomputes sinusoidal RoPE tables, mixed-precision GDN/attention weight layouts
 - **Stratified by Architecture**: `SM100`: **1/12** | `SM103`: **2/22** | `SM107`: **9/26** | `SM120`: **1/1**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Dynamic per-step RoPE table indexing inside `catalog/attention` / FlashInfer ops (**36**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Removes Runtime `cos/sin` Math & Scale Setup**: Materializing FP32 RoPE tables and constant descriptors at init skips runtime trigonometric/scale calculations in decode kernels.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Static Max-SeqLen & VRAM Overhead**: Precomputed tables tie memory footprint to maximum sequence length and require load-time recipe generation.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -23,6 +23,13 @@ Uses warp-level die-local tile claims on dual-die GPUs (SM107) and device-bound 
 - **Stratified by Parallelism**: `DEP/EP-All`: **1/17** | `TP/TEP`: **3/26** | `Helix/Ctx`: **3/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard static persistent tile scheduling or hardware CTA work distribution (note `minimax_m3` uses `local_moe` split-N pools) (**41**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Dynamic Die-Aware Load Balancing**: Warp-level `tile_claim` prioritizes expert tiles resident on each SM107 die's local HBM before stealing across dies, minimizing cross-die bandwidth under skewed routing.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Atomic Claim Contention & SM107 Coupling**: Shared tile-counter atomics add slight scheduling overhead at very high CTA counts, and die-local claiming targets SM107 dual-die hardware.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

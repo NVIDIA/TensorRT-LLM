@@ -16,6 +16,13 @@ Packs `phi_pre`/`phi_post`/`phi_res` projection tensors and biases, builds AttnR
 - **Stratified by Architecture**: `SM100`: **6/10** | `SM103`: **9/11** | `SM107`: **11/13** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `qwen4_exp` & `glm5_next` SM100 defaults: build HC weights lazily in Python layers (**4**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Per-Step Mixer Packing & Snapshot Indexing**: Pre-packing `phi` mixers, AttnRes group lookup tables, and folded hoist post-norms simplifies hot-loop addressing.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Load-Time Coupling**: Ties pre-packed weight layouts to fixed stream count (`4`) and snapshot group schedules.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

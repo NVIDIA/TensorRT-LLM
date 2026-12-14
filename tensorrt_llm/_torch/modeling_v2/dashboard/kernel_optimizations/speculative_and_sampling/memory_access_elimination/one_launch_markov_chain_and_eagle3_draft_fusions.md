@@ -24,6 +24,13 @@ Runs multi-step Markov draft loops in a single launch, fuses Eagle3 hidden-state
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/tp2`: `MARKOV16` runs up to `M <= 16`; `kimi_k3_vl` DSpark Markov runs up to `M <= 16`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Collapses Sequential Draft Sub-Kernels into 1 Launch**: Fusing `embed+fc_norm+concat` (`draft_input`) or multi-step Markov verify+accept+draft keeps small `[B * draft_len, H]` tensors in registers/SMEM (`M <= 8..16`).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Strict `M <= 16` SMEM Cap**: Markov chain fusion runs out of SMEM/registers as `B * draft_len` exceeds `8..16`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

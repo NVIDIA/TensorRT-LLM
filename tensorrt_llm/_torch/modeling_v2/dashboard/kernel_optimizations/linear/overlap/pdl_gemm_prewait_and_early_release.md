@@ -30,6 +30,15 @@ Launches dependent linear GEMMs/GEMVs ahead of upstream norm/quant completion (`
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen4_exp/mid_rows_mm.py` (`17..256`): releases TMEM allocation permit immediately after allocation so two CTAs of consecutive GEMMs co-reside on an SM and overlap weight prefetch.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Cold Weight Load Latency**: Launching weights via TMA (`EVICT_FIRST`) prior to `griddepcontrol.wait()` overlaps static weight fetches with the tail of the upstream norm/quant kernel.
+  - **Co-Resident SM Overlap (`mid_rows_mm`)**: Releasing TMEM allocation permits early lets two consecutive GEMM CTAs co-reside on an SM and overlap weight prefetch.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **L2 / Memory Port Contention**: Pre-waiting weights too aggressively (`M` too large or `split` high) can evict active upstream working sets from L2 or starve concurrent kernels.
+  - **Strict PDL Release Ordering Risks**: Early `launch_dependents()` before `"output_safe"` (especially with collectives/Lamport) risks reading stale buffers or cross-rank deadlocks.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

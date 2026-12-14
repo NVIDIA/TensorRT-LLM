@@ -44,6 +44,13 @@ Pre-packs `lm_head` into 12-bit fragments, builds per-kernel NVFP4/FP8 weight re
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen3_5`: `_nvfp4_recipes.py` prepares separate CUDA-core GEMV, Marlin W4A16, and SM120 W4A4 weight layouts at load time for different `M` tiers.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Tailored Per-Kernel Optimal Layouts**: Pre-building kernel-specific weight fragments (`12-bit`, `CUDA-core`, `Marlin`, `SM120 W4A4`, concatenated projections) removes all runtime weight layout conversion overhead.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Increased Host/GPU Weight Memory & Load Time**: Multi-recipe weight copies (`_nvfp4_recipes.py`) increase static VRAM usage; `12-bit` round-trip checks and packing extend model load latency.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

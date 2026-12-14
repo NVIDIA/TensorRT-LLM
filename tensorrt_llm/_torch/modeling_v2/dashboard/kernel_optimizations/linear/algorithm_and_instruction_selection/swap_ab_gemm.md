@@ -31,6 +31,15 @@ Swaps MMA operands A and B (`C^T = B @ A^T`) so the tiny runtime activation dime
   - `deepseek_v41/csa2_mxfp8_linear.py`: engine autotuner selects non-swap CuTe DSL GEMM in warm L2, whereas under cold-L2 decode streaming `cutedsl_swap_ab` is fastest up to `_SWAP_AB_MAX_ROWS = 256` on GB300.
   - `minimax_m3_1/tp2` `dspark_draft_head_fp4.py`: FlashInfer SM103/SM107 FP4 Swap-AB rejects `m % 8 != 0` (`M=7` or `14`), falling back to `swap_ab=False` or MXFP8 Swap-AB (`tile_n=16`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates M-Tile Padding Waste**: Swapping `C^T = B @ A^T` puts small `M` (`16..256`) on the flexible N-tile (`16/32/64`) and large `N` on the 128-row M-tile, avoiding 128/256-row padding.
+  - **Cold-L2 Streaming Advantage & Zero Transpose**: Outperforms standard autotuned CuTe DSL tactics under cold-L2 decode (`M <= 256` in `csa2_mxfp8_linear.py`) and emits row-major `[M, N]` directly from column-major epilogues.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Alignment & Tiny-M Floor**: SM103/SM107 FP4 Swap-AB kernels reject `m % 8 != 0` (`M=7`/`14` in `dspark_draft_head_fp4.py`), and below `M <= 8..16` custom `tcgen05`/CUDA-core GEMVs still win.
+  - **Warm-vs-Cold Autotuner Mismatch**: Standard warm-L2 autotuning mis-picks non-swapped tactics (`deepseek_v41`), requiring explicit cold-L2 row cutoffs (`_SWAP_AB_MAX_ROWS=256`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

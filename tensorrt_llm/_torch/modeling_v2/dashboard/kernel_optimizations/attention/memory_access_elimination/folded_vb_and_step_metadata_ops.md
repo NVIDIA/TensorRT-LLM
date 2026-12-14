@@ -24,6 +24,13 @@ Folds `v_b` up-projection inside sparse MLA decode, merges per-step indexer/KV m
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm_moe_dsa/ll`: `LATENT_MAX_TOKENS = 22`; `deepseek_v41`: `_PAGED_MAX_ROWS = 4096`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Separate `v_b` BMM & Python Metadata Launches**: Folding `v_b` into `o_proj` removes a full `[M, H, 512]` BMM + HBM pass at `M <= 22`; fusing step metadata ops cuts host-CPU launch gaps.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Increased `o_proj` Weight/Compute & Low-M Cap**: Absorbing `v_b` into `o_proj` grows projection size once `M` rises (`LATENT_MAX_TOKENS = 22`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

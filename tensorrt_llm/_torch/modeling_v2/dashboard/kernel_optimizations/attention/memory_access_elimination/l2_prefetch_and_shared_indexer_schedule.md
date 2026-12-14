@@ -43,6 +43,13 @@ Boosts L2 cache hit rate on paged KV / index-K reads and computes DeepGEMM/spars
 - **Stratified by Architecture**: `SM100`: **0/8** | `SM103`: **3/18** | `SM107`: **0/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Per-layer independent indexer schedule (**34**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Warms Sparse Pages in L2 & Deduplicates Schedule Metadata**: Index-K/KDA L2 prefetch hides initial pointer-chasing latency; broadcasting one `csa2_consumer_schedule` eliminates redundant metadata passes across sharing layers.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **L2 Eviction & Cross-Layer Coupling**: Prefetching beyond ~`16..32` rows crowds out active cache lines; shared schedules assume uniform page sharing across the layer group.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

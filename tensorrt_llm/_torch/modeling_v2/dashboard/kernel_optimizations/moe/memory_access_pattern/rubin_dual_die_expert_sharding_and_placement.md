@@ -25,6 +25,13 @@ Places routed experts alternatingly across SM107 Rubin dual-die HBM stacks or sh
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1`: split-N die-local `local_moe` pools apply at `M <= 8` (`TP2WC_DIE_LOCAL_ROWS = 8`, `TP4WC_HOIST_ROWS = 8`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Local HBM Stack Bandwidth on Rubin SM107**: Alternating experts or splitting expert `N` columns across SM107's two HBM stacks keeps expert weight reads off the inter-die fabric.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Weight Layout Re-Sharding & Small-M Limit**: Split-N (`local_moe`) narrows per-die `N` tiles (capping `M <= 8` in `m3_1`), and die-aware placement is specific to SM107 dual-die GPUs.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

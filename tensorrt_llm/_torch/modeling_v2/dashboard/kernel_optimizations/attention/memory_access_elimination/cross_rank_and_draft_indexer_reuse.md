@@ -22,6 +22,13 @@ Eliminates redundant indexer/attention work across identical prefix chunks on at
 - **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **3/18** | `SM107`: **9/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Recompute full indexer scores independently per rank/step (**27**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Redundant Indexer Compute**: Sharing prefix Top-K pages across identical ADP prefill chunks (`kimi_k31/dep`) and reusing draft step-0 Top-K indices across verify/draft steps skips entire MQA-logit + Top-K passes.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Stale Index Approximation & Cross-Rank Sync**: Draft reuse assumes step-0 sparse selections stay accurate for subsequent draft tokens; ADP sharing requires identical prefix chunks and cross-rank metadata exchange.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

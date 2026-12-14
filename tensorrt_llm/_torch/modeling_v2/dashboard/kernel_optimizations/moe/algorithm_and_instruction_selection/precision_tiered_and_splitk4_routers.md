@@ -25,6 +25,13 @@ Dispatches MoE routing GEMMs across precision and parallelism tiers (`M=1` FP32 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `kimi_k31` (`_MOE_ROUTER_EXACT_MAX_M=16`): uses bit-exact FP32 router after KDA layers at `M <= 16` before switching to `router_first` (`<= 64` / `97..256`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Precision & Parallelism Matched to `(M, E)`**: Tiny `E <= 512` routers at `M <= 16` avoid MMA padding via FP32 CUDA-core GEMVs (preserving bit-exact tie-breaking), TF32 TC accelerates `M=17..48`, and Split-K4 saturates SMs in `65..8192`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Bucket Maintenance & Strict Alignment**: Requires explicit `M` thresholds per `(N=E, K=H)` and Split-K reduction buffers; exact FP32 CUDA-core paths lose throughput once `M > 16..32`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

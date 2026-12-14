@@ -23,6 +23,13 @@ Eliminates separate dispatch/combine barriers or attention reduction passes by f
 - **Stratified by Parallelism**: `Attn-TP>1`: **1/8** | `DEP/ADP`: **6/10** | `Helix-CP`: **4/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate `NVLinkOneSided` A2A + `CUTEDSL` MoE / standard `HelixAllToAllNative` (**11**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Removes Intermediate A2A Combine & Helix Staging**: Fusing EP combine into FC2 or merging Helix KV-fold + V-proj + A2A + LSE merge eliminates extra launches and `[M, H]` staging buffers.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Topology & Buffer Coupling**: Binds MoE/Attention kernels directly to symmetric EP/Helix workspaces, making standalone fallback paths harder to swap.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

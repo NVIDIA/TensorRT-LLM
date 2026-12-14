@@ -22,6 +22,13 @@ Aligns 4-stream hyper-connection buffers for vectorized collapse/expand, partiti
 - **Stratified by Architecture**: `SM100`: **6/10** | `SM103`: **8/11** | `SM107`: **3/12** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Remaining `kimi_k31` & `kimi_k3_vl` targets: use standard snapshot list / HBM AttnRes buffers (**12**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Coalesced 4-Stream Vectorization & Direct Mailbox Reads**: `[T, 4, H]` layout vectorizes 4 residual streams in 1 pass; reading Lamport mailboxes directly into AttnRes avoids an intermediate HBM AR output copy.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **4× Residual Memory Footprint (`[T, 4, H]`)**: 4-stream hyper-connections multiply residual activation memory and bandwidth by 4× vs. standard 1-stream residuals.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

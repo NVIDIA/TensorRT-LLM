@@ -22,6 +22,13 @@ Organizes sparse indexer keys into 4-token pooled states (`kpool`) or ahead-of-t
 - **Stratified by Architecture**: `SM100`: **4/8** | `SM103`: **4/18** | `SM107`: **9/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: 1-token index granularity (`deepseek_v41`, `glm_moe_dsa`, `kimi_k31`, `mistral_large4`, `qwen4_exp`) (**22**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **4× Smaller Index Pool (`kpool=4`) & Coalesced Context (`k2q` CSR)**: Grouping 4 KV tokens per index vector cuts indexer scoring compute & bandwidth by 4×; AOT reverse `k2q` CSR converts scattered sparse KV gathers into sequential page reads.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Coarser Selection Granularity & AOT CSR Build Cost**: `kpool=4` forces 4-token selection blocks (slight sparsity loss if attention is spiky); `k2q` CSR adds host/GPU pre-pass cost suited to prefill (`M >= 65`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -25,6 +25,13 @@ Selects between one-shot Lamport, two-shot Lamport, 8-CTA multicast clusters (`m
 - **Observed Hardware Constraints & Measured Caveats**:
   - Observed one-shot -> two-shot thresholds: `M > 64` (`glm_moe_dsa/tep4`), `M > 512` (`glm5_next/fp8_tp4`), `M > 3072` (`mistral_large4`, stock above `32768`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Latency vs. Bandwidth Crossover Switching**: One-shot Lamport/multimem eliminates the 2-step barrier of ReduceScatter+AllGather at small `M`; switching to two-shot cuts NVLink write traffic from `O(M * TP)` to `O(M)` at larger `M`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Symmetric Memory & Flag/Barrier Sensitivity**: Requires pre-allocated symmetric Lamport/MNNVL workspaces and strict crossover tuning (`64` vs `512` vs `3072` rows depending on `H` and `TP`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

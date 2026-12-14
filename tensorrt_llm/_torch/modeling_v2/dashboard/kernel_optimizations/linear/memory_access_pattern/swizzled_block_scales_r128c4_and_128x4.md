@@ -40,6 +40,13 @@ Separately tracks **weight load-time scale swizzling** (`128x4` / K-major / `32x
   - `128x4` swizzle pads rows to multiples of 128 (`pad_up(rows, 128)`), inflating decode scale bytes and coupling rows across 128-row tiles vs. per-token `LINEAR` indexing in MoE gather/AllToAll.
   - Dense BF16 / `1x128` DeepGEMM FP8 targets (`kimi_k31/sm_103` [3], `mistral_large4/sm_103` [3], `glm5_next/fp8` [1], `qwen4_exp/fp8` [1]) and low-M `W4A16/W8A16` routes (`qwen3_5 <=32`) do not produce MXFP8/NVFP4 activation scales.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hardware MMA Scale Atom Alignment**: Storing scales in `128x4` / `R128c4` / `32x4x4` layout matches `tcgen05.cp` bulk scale loads directly into TMEM, avoiding per-tile runtime scale transpose/scatter.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **128-Row Padding Amplification & Gather Incompatibility**: Padding rows to multiples of 128 (`pad_up(M, 128)`) inflates decode scale memory at `M = 1..32` and couples rows across 128-row tiles—making it incompatible with per-token routed MoE gather/AllToAll (`LINEAR` required).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Weight Swizzle | Activation Swizzle & Shape Range | Implementation & Notes |

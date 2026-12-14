@@ -24,6 +24,13 @@ Applies specialized recurrent/attention algorithms: mixed FP32/BF16 64x64 `akk_i
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen3_5`: `_XQA_SHARED_PREFIX_MIN_BATCH = 8`; `qwen4_exp/nvfp4`: QSA rowtile triggers at `M >= 2048` (`> 256` NVFP4).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Matches Arithmetic Precision & Head Parallelism**: Segment-parallel KDA fills SMs when `heads/rank` are few on long sequences; 64×64 lower-triangular inversion and log-position scaling (`ssmax`) optimize accuracy/throughput; SM120 XQA accelerates `shared_prefix >= 8`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Segment Sync Overhead & Narrow Applicability**: Segment-parallel splits add inter-CTA state merge overhead on short sequences (`kimi_k31/tep` only), and XQA prefix fusion helps only when `shared_prefix >= 8`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

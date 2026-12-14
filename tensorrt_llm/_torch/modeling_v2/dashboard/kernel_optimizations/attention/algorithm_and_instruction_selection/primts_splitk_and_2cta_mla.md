@@ -24,6 +24,13 @@ Replaces generic single-CTA FMHA with Blackwell 2-CTA (`cta_group::2`) or PrimTS
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/tp4`: runs on dense layers `0..2` (`M <= 48`, `kv_len <= FULLCTX_DECODE_MAX_KV_LEN`); `tp8` caps `M <= 32` (`kv_len <= 2^21`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Persistent Split-KV Concurrency Up to `kv_len = 2^21`**: Splitting KV cache blocks dynamically (`T * nsplit <= 2 * SMs`) and sharing operands via `cta_group::2` keeps SMs busy during long-context low-`M` decode.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Split-KV LSE Reduction Workspace**: High `nsplit` factors require an intermediate partial-LSE reduction pass and workspace allocation, losing efficiency once `M` rises past `32..48`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

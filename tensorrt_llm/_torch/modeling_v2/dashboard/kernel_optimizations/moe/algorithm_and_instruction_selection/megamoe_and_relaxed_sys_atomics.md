@@ -25,6 +25,13 @@ Runs persistent CuTe DSL MegaMoE (`MEGAMOE_CUTEDSL`) over NVLink symmetric memor
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm_moe_dsa/ht`: splits `GenphaseTokenComm` ahead of `block_scaled_swap_ab_mega_moe_kernel_gen_specialized` (`_DIRECT_STAGE_MAX_TOKENS=64`, deferred reduce buckets `64/128/192`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Single-Kernel Dispatch + Grouped MMA + Combine**: Eliminates separate `NVLinkOneSided` dispatch/combine kernel launches and global staging buffers; `st_relaxed_sys_b64` trims heavy release fences on system-scope NVLink flags.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Symmetric Heap Memory & Static Warmup Constraints**: Requires pre-allocated NVLink symmetric heaps sized per bucket, static EP warmup placement, and careful memory-ordering fences around relaxed system atomics.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

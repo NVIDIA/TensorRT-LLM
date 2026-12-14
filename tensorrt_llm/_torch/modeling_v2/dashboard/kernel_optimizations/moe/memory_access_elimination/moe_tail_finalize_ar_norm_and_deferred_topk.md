@@ -25,6 +25,13 @@ Folds routed expert Top-K finalize, shared expert addition, TP/EP collective red
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/dep` & `glm_moe_dsa/ht`: defer Top-K sum into the next layer's `fused_add_rmsnorm`; `kimi_k31` ULL tail caps at `M <= 32`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Removes `[M, H]` Post-MoE HBM Passes**: Merging Top-K finalize, shared-expert add, TP AllReduce (or DEP deferred Top-K sum), and next-layer RMSNorm eliminates 2–3 `[M, H]` global passes and launches.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Numerical Rounding Sensitivity & Cross-Layer Coupling**: Changing summation order (`(prefix + routed) + shared`) can break bitwise parity unless exact BF16/FP32 ordering is enforced (`rubin_moe_residual`); deferred Top-K couples MoE tail to the next layer's norm.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

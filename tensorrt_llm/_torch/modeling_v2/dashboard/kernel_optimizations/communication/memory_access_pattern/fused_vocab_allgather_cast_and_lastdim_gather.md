@@ -23,6 +23,13 @@ Gathers sharded `[M, V/TP]` BF16 logits directly into coalesced `[M, V]` FP32 fu
 - **Stratified by Parallelism**: `Attn-TP>1`: **12/33** | `DEP/ADP`: **1/10** | `Helix-CP`: **1/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `catalog/comm/allgather` + `logits.float()`, or vocab-sharded argmax/sample skipping gather (**33**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Intermediate `[M, V]` BF16 Gather Buffer**: Gathering `[M, V/TP]` BF16 shards directly into `[M, V]` FP32 buffers via multicast NVLink cuts 1 `[M, V]` HBM write+read and 1 cast launch.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **`4×` FP32 Network/Write Scaling at High `M`**: Writing FP32 directly over large `V` saturates bandwidth once `M` grows past `~32..64`, where vocab-sharded sampling (`argmax`/Gumbel) avoids gathering `[M, V]` entirely.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

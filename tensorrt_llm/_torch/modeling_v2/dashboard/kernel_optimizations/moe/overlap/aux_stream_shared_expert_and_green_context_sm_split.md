@@ -26,6 +26,13 @@ Overlaps shared-expert computation with routed MoE execution via `aux_stream`, f
   - `minimax_m3_1/dep`: `33 <= M <= 64` uses `corun_band`; `65 <= M <= 128` switches to `se_side` (`184/28` SM Green Context partition on 212-SM SM107).
   - `glm5_next/nvfp4_tp4` forks shared expert only from `T >= 512`; `deepseek_v41/dep2` forks from `M >= 12288`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Shared Expert Behind Routed MoE Wave Tails**: Executing the shared expert on `aux_stream` (or dedicated `28`-SM Green Context partition alongside `184`-SM routed MoE) fills idle SMs left by routed expert wave tails (`M = 33..512+`).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **SM Contention at Low `M` & Stream Sync Overhead**: At tiny `M` (`<= 32`), cross-stream event sync or SM sharing can hurt routed/shared latency (`se_side` helps specifically at `65..128` wave tail; `T >= 512` in `glm5_next`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

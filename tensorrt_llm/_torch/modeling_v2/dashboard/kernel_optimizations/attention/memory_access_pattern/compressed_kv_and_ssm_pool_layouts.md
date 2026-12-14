@@ -18,6 +18,13 @@ Repacks KV, index-K, or recurrent state pools into low-bitwidth or cross-layer s
 - **Observed Hardware Constraints & Measured Caveats**:
   - `deepseek_v41`: `_WINDOW_ROWS = 128`, `_PAGED_MAX_ROWS = 4096`; `mistral_large4`: NoPE layers `>= 35`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **2×–4× KV/State HBM Bandwidth Reduction**: Compressing KV/Index-K/GDN pools (`NVFP4`, `Q8KV4`, `int16`-in-`int8`) directly accelerates bandwidth-bound decode and raises max batch/context capacity; cold-page sharding balances TP reads.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Dequantization ALU Overhead & Quantization Accuracy**: Unpacking 4-bit/8-bit KV cache in-kernel adds bit/scale ops and requires careful per-head/block calibration to protect long-context accuracy.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

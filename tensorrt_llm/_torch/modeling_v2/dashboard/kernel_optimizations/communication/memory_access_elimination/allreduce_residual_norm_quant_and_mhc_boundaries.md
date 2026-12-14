@@ -23,6 +23,13 @@ Merges TP/SP all-reduce collectives (including `AR_PUSH` direct peer writes and 
 - **Stratified by Parallelism**: `Attn-TP>1`: **26/33** | `DEP/ADP`: **6/10** | `Helix-CP`: **4/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Context/default targets without AR+norm boundary fusion (`beam`, `inkling2`, `deepseek_v41/dep2`, `glm5_next` defaults, `kimi_k31` defaults, `mistral_large4/dep`, `qwen4_exp/nvfp4`) (**11**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Multiple `[M, H]` Boundary Passes**: Merging AllReduce, residual add, RMSNorm/mHC/AttnRes, and FP4/MXFP8 quantization removes 2–4 full `[M, H]` HBM round-trips and launches per sublayer.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Complex Register Pressure & Numerical Alignment**: Fusing norm + quant + collective increases register pressure and demands strict bit-exactness with downstream quantization scales and Lamport parity rules.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

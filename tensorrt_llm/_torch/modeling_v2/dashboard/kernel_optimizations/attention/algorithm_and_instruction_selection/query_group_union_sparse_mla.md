@@ -24,6 +24,13 @@ Computes sparse MLA decode across the union of Top-K selections of a request's v
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm_moe_dsa/tep4`: `M <= 64` for `MTP 1..6` (`H=16, topk=2048`); `glm5_next/nvfp4_tp4`: `dt <= 8`, cluster decode `T <= 12`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Amortizes KV Page Reads Across MTP Verify Tokens**: Taking the union of selected pages across `1 + draft_len` tokens of the same sequence reads shared KV blocks once per Tensor Core Q-tile instead of `1 + draft_len` separate times.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Union Page Bloat if Drafts Diverge**: If speculative tokens attend to disjoint pages, the union size grows toward `(1 + draft_len) * top_k`, diluting sparse compute savings.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

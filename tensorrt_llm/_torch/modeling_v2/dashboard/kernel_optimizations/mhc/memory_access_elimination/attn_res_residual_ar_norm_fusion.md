@@ -23,6 +23,13 @@ Combines layer-group softmax attention-residual mixing with incoming residual ad
 - **Observed Hardware Constraints & Measured Caveats**:
   - Fused Lamport/MoE variants (`_FUSED_ATTN_RES_MAX_TOKENS=32`) target decode; persistent grid spans `33..4096` (`_X_MAX_ROWS=4096`), chunked up to `16384`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates `[M, H]` Writes Across Collective + AttnRes + Norm**: Fusing TP/Lamport AllReduce (or MoE tail) with AttnRes softmax mixing, RMSNorm, and MXFP8 quantization removes 2–3 `[M, H]` HBM passes.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Snapshot Stack Read Bandwidth & `M <= 32` Collective Cap**: AttnRes softmax grows linearly with layer snapshot depth (`k <= 8`); Lamport-coupled variants cap at `_FUSED_ATTN_RES_MAX_TOKENS=32`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

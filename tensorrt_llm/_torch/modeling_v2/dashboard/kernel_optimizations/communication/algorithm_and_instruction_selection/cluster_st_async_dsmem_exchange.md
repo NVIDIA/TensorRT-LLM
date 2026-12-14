@@ -24,6 +24,13 @@ Uses inline PTX `mapa.shared::cluster.u32` and `st.async.shared::cluster.mbarrie
 - **Observed Hardware Constraints & Measured Caveats**:
   - Consumers must use `mbarrier.test_wait` polling (acquire at cluster scope) rather than `try_wait`, which can wake late on remote `st.async` completion.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero HBM Transit & No Full-Cluster Barrier**: `st.async.shared::cluster` + `mbarrier.complete_tx` transfers SMEM partials directly between cluster CTAs while producer warps continue immediately without `barrier.cluster` stalls.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Cluster Scope Ordering & SMEM Mailbox Footprint**: Requires `mapa.shared::cluster`, cluster-scope `mbarrier.test_wait` polling (never `try_wait`), and SMEM mailbox reservations that reduce max `M` per CTA (`!sm120`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

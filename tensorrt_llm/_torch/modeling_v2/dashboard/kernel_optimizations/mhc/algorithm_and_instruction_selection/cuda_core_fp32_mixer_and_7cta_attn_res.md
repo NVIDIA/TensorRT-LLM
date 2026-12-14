@@ -24,6 +24,13 @@ Selects FP32 CUDA-core FMAs for tall-skinny 4-stream mHC mixers, 7-CTA clusters 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `kimi_k31`: `rubin_attn_res_persistent_x` activates across `33 <= M <= 4096` (`k <= 8`), chunked up to `16384`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Matches Narrow/Reduction Hardware Strengths**: FP32 CUDA-core FMAs avoid padded Tensor Core waste on `[T, 4]` mHC mixers; `7x1024` 7-CTA clusters split `H=7168` cleanly across SMs for low-`M` AttnRes.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Fixed `H` Cluster Geometry & `M` Crossover**: 7-CTA slicing (`7x1024`) assumes `H=7168` and saturates only at small `M`; larger `M` (`33..4096`) must switch to persistent AttnRes.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

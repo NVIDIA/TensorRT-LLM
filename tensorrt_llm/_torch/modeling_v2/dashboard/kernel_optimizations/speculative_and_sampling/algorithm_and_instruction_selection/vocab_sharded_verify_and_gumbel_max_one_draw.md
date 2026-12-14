@@ -25,6 +25,13 @@ Avoids gathering `[M, vocab]` across TP ranks by picking local `(value, index)` 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3`: `SHARD_ACCEPT` / `SAMPLED_ACCEPT` capped at `M <= 48`; `glm5_next/nvfp4_tp4`: `head <= 1`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates `[M, V]` Vocab AllGather**: Reducing `[M, V/TP]` to 8-byte `(val, idx)` or Gumbel-max pairs per rank cuts cross-GPU gather traffic by `~10000×` at `M <= 48`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Restricted to Greedy / Gumbel-Max / Temperature Sampling**: Cannot directly compute exact full-vocab Top-P truncation without gathering filtered probabilities or running distributed Top-P (`M <= 48`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -16,6 +16,13 @@ Pre-folds indexer projections (`wk`/`weights_proj`/`wq_b`) into adjacent MLA mat
 - **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **11/18** | `SM107`: **15/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Dynamic per-step projection & window index construction (**13**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Runtime Window Masking & Single Activation Read**: Precomputing static SWA / `init_blocks` / `local_blocks` tables and folding `wk/wp` into `kv_a` removes per-step mask setup and redundant projection reads.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Static Window Assumption & Load-Time Coupling**: Assumes fixed sliding-window / anchor block policies across steps.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

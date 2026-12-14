@@ -25,6 +25,13 @@ Moves MoE routing earlier onto the `o_proj` grid, overlaps shared-expert CTAs as
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/tp4`: router hoist requires exact `TP4WC_HOIST_ROWS = 8` arena staging and `router_exchange` multicast slots.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Critical-Path Router Latency**: Embedding router CTAs inside the `o_proj` grid or turning shared-expert CTAs into pipeline triggers hides router GEMM + Top-K entirely behind `o_proj` / shared expert execution.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Extreme Shape/Topology Rigidity**: Requires exact batch buckets (`TP4WC_HOIST_ROWS = 8`), custom `router_exchange` multicast slots, and steals SMs from `o_proj` if `o_proj` itself is wide.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

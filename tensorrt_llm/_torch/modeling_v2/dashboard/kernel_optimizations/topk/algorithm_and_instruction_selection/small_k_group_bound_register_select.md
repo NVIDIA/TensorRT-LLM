@@ -24,6 +24,13 @@ Selects ascending Top-16 block indices using a 384-thread CTA (`12` warps, multi
 - **Observed Hardware Constraints & Measured Caveats**:
   - Covers `blocks = 129..9216` (`4/11/24` items/thread); `FSEL_MAX_ROWS = 8` (`48` on `tp2`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Global Histogram Passes for `K=16`**: Holding `4–24` block scores per thread in registers across 384 threads prunes `129..9216` blocks via 16-group upper bounds in a single kernel launch.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Hard `K_select` & Block-Count Ceiling**: Breaks down if `K_select` grows past ~`16..32` or block count exceeds `9216` (register spill / thread item overflow).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

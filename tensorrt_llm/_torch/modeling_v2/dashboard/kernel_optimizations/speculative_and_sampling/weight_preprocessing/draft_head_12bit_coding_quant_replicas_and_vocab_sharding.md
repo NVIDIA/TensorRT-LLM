@@ -17,6 +17,13 @@ Packs BF16 draft heads into 12-bit lossless fragments, generates MXFP8/NVFP4 dra
 - **Stratified by Vocab Sharding**: `TP-Sharded Vocab`: **21/30** | `Replicated Vocab (DEP/Helix/TP1)`: **9/15**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard BF16 draft-head loading (`deepseek_v3`, `deepseek_v41`, `mistral_large4`, etc.) (**15**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **25%–50% Draft-Head Bandwidth Cut & Zero Runtime Sharding**: `12-bit`, `MXFP8`, and `NVFP4` draft-head replicas shrink `M <= 8` streaming bandwidth; pre-sharding `[V/TP, H]` and slicing MTP `eh_proj` aligns weights at load.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Extra VRAM Weight Copies & Round-Trip Checks**: Storing quantized draft-head replicas duplicates weights in VRAM; `12-bit` coding requires lossless round-trip verification at load.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

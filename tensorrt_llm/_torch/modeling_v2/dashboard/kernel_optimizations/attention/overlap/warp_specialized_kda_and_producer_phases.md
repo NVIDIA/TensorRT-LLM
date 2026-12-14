@@ -24,6 +24,13 @@ Overlaps heterogeneous work inside a single attention kernel or co-schedules con
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3/tp8`: `TP2_ROWS=8`; `glm_moe_dsa/ll`: `LATENT_MAX_TOKENS=22`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Overlaps TMA Loads, Math & Epilogue Inside 1 Kernel**: Warp specialization in KDA/QKV producers hides memory latency behind compute warps, while SM co-sharing lets full-context decode run beside `q_b` / Top-K.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Register Allocation Split & Low-`M` Restriction**: Dedicating warp roles shrinks active math warps per CTA and caps `M` (`<= 8..22`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

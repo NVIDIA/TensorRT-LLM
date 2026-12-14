@@ -24,6 +24,13 @@ Fuses causal short convolution (`width=4`), SiLU, gated delta recurrence state u
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen3_5`: `_GDN_CONV_FUSED_MAX_ROWS = 3`; `qwen4_exp`: fused `in_proj+conv` verify `rows <= 16` (NVFP4) / `<= 8` (FP8).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Recurrent State HBM Round-Trips**: Keeps `[B, H, D, D]` KDA/GDN state updates and causal conv1d buffers on-chip across conv, delta-rule recurrence, and gated RMSNorm in one launch.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **High Register/SMEM State Pressure**: Holding `D x D` recurrent state in registers/SMEM constrains thread-block size and caps `in_proj+conv` fusion at `M <= 3..16`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

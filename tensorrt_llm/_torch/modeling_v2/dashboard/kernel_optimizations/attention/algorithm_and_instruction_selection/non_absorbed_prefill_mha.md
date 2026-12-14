@@ -22,6 +22,13 @@ Executes context/prefill attention in non-absorbed multi-head form (`d=256` or e
 - **Stratified by Architecture**: `SM100`: **0/9** | `SM103`: **4/15** | `SM107`: **8/15** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Engine TRTLLM-Gen / FlashInfer / FlashMLA context MHA backends (`deepseek_v3`, `deepseek_v41`, `glm5_next`, `kimi_k31`, etc.) (**20**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Tensor Core Efficiency on Compute-Bound Prefill**: Expanding `k_nope` + `v` into standard MHA (`d=128/256`) leverages dense Tensor Core GEMM/FMHA throughput when `M` is large, instead of repeating absorbed MQA projections.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Extra KV Workspace Allocation**: Materializing uncompressed `[M, H, d]` keys/values inflates intermediate HBM workspace in context chunks (unviable for decode where memory bandwidth dominates).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

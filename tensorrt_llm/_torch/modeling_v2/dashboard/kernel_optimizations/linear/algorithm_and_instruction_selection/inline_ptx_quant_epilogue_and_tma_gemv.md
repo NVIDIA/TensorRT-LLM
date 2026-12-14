@@ -30,6 +30,15 @@ Applies instruction-level optimizations inside linear kernels: inline PTX NVFP4/
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4`: `gemv_tma` `o_proj` active only `<= 4` (`kOprojTmaMaxTokens=4`), `gemv_pipe` `5..8`, `vc_head <= 7`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Exact PTX Instruction Efficiency & FMA Narrow-N Fit**: Inline PTX (`cvt.rn.satfinite`, `rcp.approx.ftz`, `ex2.approx`) removes compiler fast-math/conversion overhead, while FP32 CUDA-core FMAs match `N=4` mixers (`mhc_gemm_sqrsum`) far better than padded Tensor Core tiles.
+  - **C++ TMA Pipeline Dispatch**: Custom `.cu` TMA GEMVs cut Python/Triton launch jitter at `M <= 8`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **High Maintenance & Arch Coupling**: Hand-tuned inline PTX and `.cu` kernels tie tightly to specific SASS/PTX semantics (`sm_100`/`103`/`107`) and exact row limits (`kOprojTmaMaxTokens=4`, `vc_head <= 7`).
+  - **N-Tile & Precision Boundaries**: Narrow-N CUDA-core paths saturate only tiny `N`, and inline PTX quantization requires matching upstream rounding conventions bit-for-bit.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

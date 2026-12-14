@@ -17,6 +17,13 @@ Pre-allocates symmetric NVLink/multicast arenas and exchanges IPC handles once a
 - **Stratified by Parallelism**: `Attn-TP>1`: **20/33** | `DEP/ADP`: **6/10** | `Helix-CP`: **1/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Runtime-managed `MnnvlWorkspace` / `torch.distributed` handles (**20**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Per-Step IPC Handle/Hash Overhead**: Exchanging IPC/multicast handles and building Engram prime-hash tables once at init removes runtime handle lookups and dynamic allocations.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Static Memory Reservation**: Pre-carves fixed-capacity IPC arenas at startup regardless of runtime batch size.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -24,6 +24,13 @@ Triggers `griddepcontrol.launch_dependents()` mid-kernel right after reading row
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3`: `SELECT_LONG_TRIGGER_MAX_ROWS = 8`; `glm_moe_dsa/ll`: `M <= 8` beside `q_b` (`18 CTAs`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Top-K Tail & Fills Idle SMs at `M <= 8`**: Firing `early_trigger` releases dependent sparse-MLA gather early; co-scheduling Top-K beside `q_b` (`18 CTAs`) fills leftover SMs during tiny decode.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **SM Contention & Strict `M <= 8` Window**: Only beneficial when `q_b` and Top-K each use a fraction of total SMs (`M <= 8`); causes resource contention at larger `M`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

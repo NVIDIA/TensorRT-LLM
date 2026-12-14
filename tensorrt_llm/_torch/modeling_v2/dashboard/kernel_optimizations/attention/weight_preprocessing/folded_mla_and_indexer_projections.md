@@ -16,6 +16,13 @@ Concatenates separate checkpoint projection weights (`kv_a_proj_with_mqa + wk + 
 - **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **4/14** | `SM107`: **6/15** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Separate attention and indexer projection tensors (`deepseek_v41`, `glm5_next`, `mistral_large4`, `kimi_k31` Rubin, etc.) (**19**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Single GEMM Input Read Across Attention + Indexer + KDA**: Concatenating weights (`kv_a+wk+wp`, `q_b+wq_b`, `[q,k,v,g]`) reads `[M, H]` once and cuts launch count; folding `gamma` into `q_b` skips a norm multiply.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Coupled Quantization Scales & Reduced Flexibility**: Packed projections must share activation quantization format/scales and prevent running separate per-branch tactics.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

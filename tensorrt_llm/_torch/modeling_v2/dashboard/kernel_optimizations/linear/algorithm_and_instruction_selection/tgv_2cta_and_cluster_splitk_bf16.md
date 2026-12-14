@@ -37,6 +37,15 @@ Replaces cuBLAS at small decode/verify row counts with Blackwell CuTe DSL TGV (p
   - `kimi_k31/low_m_plans.py`: non-monotonic switching observed on GB300 (`WQ_B` uses TGV 2-CTA at `M<=8`, cuBLAS at `M=16`, TGV 2-CTA again at `M=32`); `7168x384` TEP16 runs faster standalone in TGV but slower behind a PDL producer than cuBLAS.
   - `kimi_k31/tgv_gemm.py`: 2-CTA `tcgen05.dealloc.cta_group::2` requires pair cluster-barrier synchronization before and after dealloc to avoid `cluster target block not present` SM CGA faults.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Higher SM Occupancy & HBM Bandwidth Parallelism**: Splitting `K` across a CTA cluster multiplies active CTAs when small `M` and narrow/standard `N` otherwise under-fill Blackwell/Rubin SMs.
+  - **2-CTA DSMEM Operand Sharing (`cta_group::2`)**: Halves per-CTA weight/SMEM pressure across paired CTAs and raises TMA efficiency; `chunked_tgv` fixes accumulator reduction order for exact split-K parity.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Cluster Reduction & Teardown Overhead**: `split_k > 1` adds DSMEM/mailbox reduction latency and requires pre/post `tcgen05.dealloc.cta_group::2` pair-barrier sync (`tgv_gemm.py`), slowing down once `M` exceeds ~`32..64`.
+  - **Hardware & Non-Monotonic Constraints**: Blackwell/Rubin SM100/103/107 only (`!sm120`); cold-L2 + producer PDL interactions cause non-monotonic `(M, N, K)` crossovers vs. `cuBLAS` (`low_m_plans.py`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

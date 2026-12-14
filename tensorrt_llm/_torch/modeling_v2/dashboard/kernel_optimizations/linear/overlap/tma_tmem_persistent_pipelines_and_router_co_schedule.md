@@ -37,6 +37,15 @@ Overlaps asynchronous TMA weight transfers, Tensor Memory (TMEM) weight staging,
   - `minimax_m3_1/tp4` `fused_o_proj` router co-scheduling applies specifically at `TP4WC_HOIST_ROWS = 8` (requires co-located MoE router downstream of `o_proj`).
   - `kimi_k3_vl/splitk_tmem` covers `B <= 32` (`<= 896` K staged in TMEM) and `splitk_tmem64` at `B = 64`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **TMEM Weight Staging (`splitk_tmem`) & Persistent CLC**: Staging full short-`K` weights (`<= 896`) in TMEM frees SMEM stages and eliminates ring refilling; persistent mainloops eliminate inter-wave CTA launch bubbles.
+  - **Grid Co-Scheduling (`fused_o_proj` + Router)**: Hides MoE router latency entirely inside leftover SMs of the `o_proj` GEMV grid.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **TMEM/SMEM Occupancy Pressure**: Persistent TMA/TMEM staging lowers CTA occupancy and strictly caps max `K` (`<= 896`) or `B` (`<= 32/64`).
+  - **Brittle Fixed-Bucket Grid Coupling**: `tp4c1` router co-scheduling works only at exact `TP4WC_HOIST_ROWS = 8` and fixed arena layouts.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

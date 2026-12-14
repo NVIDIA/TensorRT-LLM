@@ -22,6 +22,13 @@ Reorders selected Top-K positions into ascending key order (pushing `-1` padding
 - **Stratified by Architecture**: `SM100`: **4/6** | `SM103`: **7/14** | `SM107`: **6/10** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Direct unsorted Top-K page table indices (`deepseek_v41`, `mistral_large4`, `glm_moe_dsa/tp8+ht`) (**13**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Coalesces Scattered KV Cache Gathers**: Sorting selected KV page IDs in ascending physical order turns random HBM page reads into cache-friendly ascending bursts; compact row packing drops unselected `kpool` rows.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Sorting/Remap Pass Overhead**: Adds an extra sort/scatter step on `K=512/2048` indices, worthwhile only when downstream KV gather savings exceed sort cost.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

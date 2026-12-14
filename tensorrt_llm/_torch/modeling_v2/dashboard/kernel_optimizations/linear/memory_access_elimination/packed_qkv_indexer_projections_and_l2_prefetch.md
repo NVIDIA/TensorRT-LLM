@@ -36,6 +36,13 @@ Reads input activations once for multiple projections (`qkva + wk + wp`, `q_b + 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4` (`csrc/step.cpp`): KDA L2 prefetch enabled specifically inside `13 <= T <= 32` (`kL2pfKdaMinTokens=13..32`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Single `[M, K]` Activation Read & Higher Weight L2 Hit Rate**: Concatenating co-located projections (`qkva+wk+wp`, `q_b+wq_b`) reads `x` once and cuts launch count; explicit L2 prefetches warm decode weights ahead of MMA use.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Weight Layout Coupling & L2 Cache Eviction Risk**: Requires loading concatenated weights (limiting per-projection independent quantization/tactics); prefetching weights larger than L2 capacity or outside sweet-spot `M` (`13 <= T <= 32`) can thrash L2.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

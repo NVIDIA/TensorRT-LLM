@@ -23,6 +23,13 @@ Prefetches routed-expert FC1 weights into L2 cache ahead of grouped GEMMs, or pa
 - **Stratified by Parallelism**: `DEP/EP-All`: **2/17** | `TP/TEP`: **4/26** | `Helix/Ctx`: **0/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard on-demand TMA expert loads & explicit buffer routing (**42**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Warms Expert Weights in L2 & Drops Copies**: Prefetching cold routed-expert FC1 weights hides HBM latency at low `M`, while zero-copy router/NVFP4 handoffs eliminate staging buffers.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **L2 Eviction Risk Under Large Active Expert Counts**: When many experts fire in a batch, expert weight footprints far exceed L2 size and aggressive prefetching can evict useful activations.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -47,6 +47,13 @@ Fuses MoE latent projection + routing + shared `gate_up` (`moe_front`) or FC1 to
 - **Observed Hardware Constraints & Measured Caveats**:
   - `qwen4_exp/nvfp4`: `cute_dsl_nvfp4_gather_grouped_gemm_act_fusion` active in prefill `4096..16384`; `glm_moe_dsa/tep4` splits decode `<= 64` and prefill `65..8192`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Unquantized `[M * topk, 2I]` HBM Traffic**: Packing `[router; latent_down]` (`moe_front`) eliminates duplicate input reads; fusing `gather + FC1 + SwiGLU/SiTU + requant` keeps `[M * topk, 2I]` intermediates on chip.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Strict Latent/SMEM Caps & Lower Epilogue Occupancy**: `moe_front` applies only to Latent MoE (`kimi_k31`/`kimi_k3_vl`) at `M <= 16..32`; fused FC1 requant increases register pressure in the MMA epilogue.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

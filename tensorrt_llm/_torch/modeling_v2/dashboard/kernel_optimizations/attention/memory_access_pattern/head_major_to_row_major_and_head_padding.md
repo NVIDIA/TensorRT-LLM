@@ -22,6 +22,13 @@ Converts head-major BMM outputs (`[H, R, D]`) into contiguous row-major FP8/BF16
 - **Stratified by Architecture**: `SM100`: **1/9** | `SM103`: **2/15** | `SM107`: **3/15** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Native head counts `>= 64` or backends supporting unpadded `H` directly (`TRTLLM-Gen` / `FlashMLA`) (**27**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Tensor Core & Coalesced Memory Alignment**: Padding `H < 64` (e.g., `H=12`/`16` -> `64`/`128`) unlocks high-throughput `TRTLLM-Gen` / `DeepGEMM` Tensor Core MMA shapes; `[H, R, D] -> [R, H*D]` ensures coalesced vector stores.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Wasted Compute on Padded Heads**: When native `H=12` or `16`, padding to `64` wastes `4×` MMA query lanes unless grouped or multi-token packed.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

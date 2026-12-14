@@ -24,6 +24,13 @@ Parallelizes Top-2048 indexer selection across TP or Helix CP ranks when context
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm_moe_dsa/ll`: `_TK_BYTES = 8 * 2048 * 4` (`M <= 8`); `kimi_k31`: `M <= 25` (`sm_103__tep`) / `_DSA_MAX_ATOM_N=256` (`helix8`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Avoids Full `[M, C]` Score AllGather Across TP/Helix Ranks**: Local threshold pruning + distributed MNNVL histogram Top-K transmits only compact counts/candidates (`M <= 8..25`) instead of entire context scores.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Cross-Rank Sync Latency Above Small `M`**: Distributed histogram barriers scale poorly as `M` rises (strictly capped around `M <= 8..25` or `_DSA_MAX_ATOM_N=256`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

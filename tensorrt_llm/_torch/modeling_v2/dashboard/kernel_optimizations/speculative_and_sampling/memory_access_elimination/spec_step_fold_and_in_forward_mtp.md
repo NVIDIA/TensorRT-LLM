@@ -43,6 +43,13 @@ Eliminates inter-step host/kernel round-trips by folding sampler scatter + next-
 - **Observed Hardware Constraints & Measured Caveats**:
   - Active up to linear `3`-draft MTP (`dt <= 8`) inside `step.cpp`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Host-Python Round-Trips Between Target & Draft**: `spec_step_fold` merges LM-head + verify + accept + draft slice into one tail; `Glm5NextMtpStep` executes the full 3-draft MTP loop inside C++ `StepProgram`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Engine `SpecWorker` Bypass & Draft Topology Lock-In**: Moving draft execution inside `forward` bypasses generic `SpecWorker` hooks and binds C++ control flow to fixed `draft_len` (`<= 3` or `<= 7`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

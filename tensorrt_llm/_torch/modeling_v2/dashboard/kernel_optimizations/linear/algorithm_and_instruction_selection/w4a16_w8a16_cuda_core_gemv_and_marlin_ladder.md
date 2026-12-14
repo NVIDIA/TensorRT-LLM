@@ -31,6 +31,15 @@ Uses custom CUDA-core or Marlin W4A16/W8A16 kernels at tiny `M` where activation
   - `qwen3_5`: dispatch breakpoints measured on 188-SM SM120 (`_small_n_gemv` for `N=96, K=5120`, `nvfp4_w4a16_gemv` `M <= 2..3`, `marlin_nvfp4_w4a16` `<= 32/64` with `fp32_reduce` at `>= 17`, `W4A4` past `32/64` and `LM_HEAD >= 56`).
   - `qwen4_exp`: `nvfp4_gemv` up to `M <= 8`, `fp8_gemv` up to `M <= 16` (`sh_dn` `1..8`), transitioning to `mid_rows_mm` (`17..256`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Activation Quantization Tax**: Streams BF16 activations directly without launching `fp4_quantize` / `mxfp8_quantize` or padding `M` to 64/128-row block-scaled Tensor Core tiles.
+  - **Bandwidth-Matched Low-Bit Decompression**: Online register unpacking of 4-bit/8-bit weights (`nvfp4_w4a16`, `marlin`) cuts HBM weight traffic 2×–4× while keeping latency minimal at `M <= 3..64`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Compute Ceiling at Larger `M`**: CUDA-core FMAs and Marlin dequantize instructions quickly become ALU-bound once `M` reaches ~`17..65`, where `W4A4` / `MXFP8` Tensor Cores take over.
+  - **Extra Weight Layout Replicas**: Running CUDA-core GEMV, Marlin, and W4A4 across `M` tiers requires storing multiple packed weight formats at load (`_nvfp4_recipes.py`), increasing GPU memory footprint.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -24,6 +24,13 @@ Lags sublayer *i-1* post-mapping into sublayer *i* Sinkhorn + pre-mapping + RMSN
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4` caps `kFusedHcMaxTokens = 256` inside `step.cpp`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Cuts 4-Stream `[T, 4, H]` HBM Traffic by ~3×**: Lagging layer `i-1` `post_map` into layer `i` `Sinkhorn + pre_map + RMSNorm` reads and writes the 4 residual streams once per sublayer boundary instead of 3–4 times.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Cross-Layer State Lag & Token Cap**: Forces layer `i` boundary to own layer `i-1`'s `post_map` state (`kFusedHcMaxTokens=256` in `step.cpp`) and complicates layer-0/final-layer edge boundaries.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

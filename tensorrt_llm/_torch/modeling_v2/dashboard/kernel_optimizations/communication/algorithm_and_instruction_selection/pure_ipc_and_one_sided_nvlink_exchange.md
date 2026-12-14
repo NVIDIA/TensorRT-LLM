@@ -25,6 +25,13 @@ Eliminates `torch.distributed` / NCCL collective overhead via direct MPI/custom 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1` `tp2ctx_ipc` engages at SP prefill `M = 4097..16384`; `deepseek_v41` Engram peer exchange caps at `M <= 2048`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero NCCL / `torch.distributed` Host Overhead**: Direct `IpcMemory` handles (`Tp2ctxIpcWorkspace`) and one-sided NVLink symmetric writes skip NCCL proxy threads, routing only active rows/tokens.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Single-Node / Fixed-Rank Topology Limit**: Pure IPC P2P handles operate within NVLink/IPC peer domains (`tp2ctx`/`dep2ctx`) and require custom handle exchange + static arena sizing at init.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

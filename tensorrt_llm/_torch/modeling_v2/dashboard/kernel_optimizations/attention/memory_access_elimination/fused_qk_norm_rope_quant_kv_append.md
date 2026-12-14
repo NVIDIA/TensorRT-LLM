@@ -22,6 +22,13 @@ Eliminates intermediate HBM reads/writes between QKV projection, per-head QK RMS
 - **Stratified by Architecture**: `SM100`: **8/12** | `SM103`: **15/22** | `SM107`: **26/26** | `SM120`: **1/1**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Target-custom MLA/CSA2 or `glm5_next` (`beam`, `inkling2`, `deepseek_v41`, `glm5_next`) (**9**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates `[M, H, D]` Pre-Attention HBM Traffic**: Chaining QK-Norm, RoPE, KV/Q quantization, and paged cache append avoids 2–3 full-sequence HBM writes/reads per layer.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Per-Head SMEM/Warp Coupling**: Mixing RoPE pair rotations (`2p, 2p+1`), per-head RMS reductions, and paged KV indirection raises kernel complexity and requires exact cache layout contracts.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

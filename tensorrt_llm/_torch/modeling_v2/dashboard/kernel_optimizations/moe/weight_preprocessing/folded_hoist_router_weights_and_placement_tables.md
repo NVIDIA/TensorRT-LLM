@@ -17,6 +17,13 @@ Folds post-attention RMSNorm weights together with hoisted MoE router weights, o
 - **Stratified by Parallelism**: `DEP/EP-All`: **3/17** | `TP/TEP`: **1/26** | `Helix/Ctx`: **0/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Identity expert-to-slot mapping without EPLB or router weight folding (**44**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Static EP Balance & Eliminated Post-Norm Multiply**: EPLB placement tables smooth hot-expert skew across `EP` ranks; folding post-norm weights into hoisted routers skips a runtime elementwise multiply.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Static Workload Assumption / Extra Replicated Slots**: Static EPLB tables add VRAM if hot experts are replicated and can lag behind shifting distributions; hoisted router folding is tied to `tp4c1`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

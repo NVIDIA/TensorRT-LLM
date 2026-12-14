@@ -24,6 +24,13 @@ Uses 16-CTA clusters (LC2 / CTM / packed FP4 CuTe DSL) to parallelize KV block r
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3`: `N1_MAX_ROWS=128`, `blocks <= 9216`; `kimi_k3_vl`: `_Q_FUSED_MAX_TOKENS=16`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Saturates SMs at `M <= 16..128` & `kv_heads = 1`**: Spreading selected KV pages across a 16-CTA cluster with DSMEM LSE reduction multiplies SM concurrency by 16× on tiny-batch MLA decode.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Cluster LSE Merge Overhead & Block Ceiling**: Cluster reduction adds DSMEM/sync latency as `M` grows (`N1_MAX_ROWS = 128`, `blocks <= 9216`, `_Q_FUSED_MAX_TOKENS = 16`) and requires `!sm120` cluster support.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -24,6 +24,13 @@ Splits softmax, top-p renormalization, and rejection sampling across multiple CT
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3_1/tp2`: `softmax_pathb` covers `129..448` rows; `kimi_k31`: `fused_compute_probs_split` handles `33..96` verify rows (`32`-row chunks).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Multi-CTA Softmax Parallelism Over Large `V`**: Splitting `[M, V]` across multiple CTAs per row (`pathb` `129..448`, `split` `33..96`) overcomes single-CTA bandwidth bottlenecks during speculative verification while keeping Top-P prefix sums deterministic.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Cross-CTA Reduction Scratch & Row Bucket Tuning**: Requires inter-CTA partial max/sum buffers and explicit per-`M` bucket cutoffs vs. FlashInfer defaults.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

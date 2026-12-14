@@ -23,6 +23,13 @@ Zeroes only active rank/expert output slices prior to `scatter_add` (rather than
 - **Stratified by Parallelism**: `DEP/EP-All`: **1/17** | `TP/TEP`: **2/26** | `Helix/Ctx`: **1/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard `torch.zeros_like` output initialization or atomic `scatter_add` without selective row mask (**44**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Avoids Full-Tensor `memset` & Quantization Contention**: Zeroes only active token/rank rows prior to `scatter_add` and assigns disjoint CTA row segments so prefill quantization writes have zero inter-CTA write conflicts.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Index Bookkeeping Overhead**: Requires precomputing active row masks/segments; beneficial mainly when active tokens are sparse relative to padded buffer capacity.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -23,6 +23,13 @@ Sizes symmetric NVLink MegaMoE buffers per token bucket, aligns FC1 k-blocks for
 - **Stratified by Parallelism**: `DEP/EP-All`: **4/17** | `TP/TEP`: **2/26** | `Helix/Ctx`: **0/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard dynamic `MEGAMOE_CUTEDSL` / `TRTLLM-Gen` MoE buffers (`LINEAR` activation scale itself is shared across 48/49 MoE targets via `fp4_quantize` / `mxfp8_quantize`) (**42**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **16KB TMA Boxed Weights & Token-Gather Scale Compatibility**: `moe_fc1_kblock` aligns `[N/128][K/256]` weights to 16KB TMA boxes; `LINEAR` activation scales avoid `pad_up(M, 128)` bloat and allow direct per-token indexing during MoE gather/AllToAll.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Fixed Bucket Memory Reservation & Load-Time Packing**: Symmetric bucket heaps reserve peak NVLink memory upfront, and `moe_fc1_kblock` requires load-time weight repacking.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

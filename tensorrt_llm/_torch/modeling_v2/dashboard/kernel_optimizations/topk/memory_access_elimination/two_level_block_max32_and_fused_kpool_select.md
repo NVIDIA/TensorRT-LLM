@@ -22,6 +22,13 @@ Eliminates full-score-matrix scans or multi-kernel Top-K -> expand -> compact la
 - **Stratified by Architecture**: `SM100`: **8/8** | `SM103`: **18/18** | `SM107`: **19/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard standalone `cute_dsl_indexer_topk_decode` without fused expand/remap (`glm_moe_dsa` SM107) (**2**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates `[M, C]` Score Materialization**: Two-level `block_max32` prunes 32-token blocks before fine scoring; fusing `Top-K + kpool_expand + compact + forced_windows` keeps intermediate indices in SMEM/registers.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Tight Kernel Coupling & Width Limits**: Fused `kpool_select` ties scoring/window policy/compaction into one Triton/CuTe kernel capped at `width <= 32800` pools.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

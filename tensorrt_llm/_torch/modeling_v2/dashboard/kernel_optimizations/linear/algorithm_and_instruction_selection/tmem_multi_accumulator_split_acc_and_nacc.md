@@ -57,6 +57,15 @@ Allocates multiple independent FP32 accumulator slices in Blackwell/Rubin Tensor
 - **Observed Hardware Constraints & Measured Caveats**:
   - `minimax_m3/ops/gemm/mxfp8_core.py`: enforces `tmem_cols(ring, nacc, a_tmem, ...) <= 512`; served `mx_gemv/op.py` pins `_NACC = 1` while `qkvFrontSm107.cu` implements `NACC = 4` (`1536` K/CTA) for split-4 reference.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero-Barrier Pre-GEMV Norm (`split_acc`)**: Overlapping raw `acc0` accumulation with parallel `RMSNorm` reduction eliminates a standalone RMSNorm kernel and pre-GEMV barrier, deferring `rstd` multiplication to epilogue.
+  - **Instruction-Level Parallelism (`nacc`)**: Cycling `j % nacc` independent TMEM accumulator columns breaks serial RAW dependency chains on long-K `M128xN8` MMAs.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Strict TMEM Column Budget (`<= 512` cols)**: Opening 2× (`split_acc`) or 4× (`nacc=4`) FP32 accumulators directly shrinks available `ring` stages, `a_tmem` weight residency, and maximum `M` per pass.
+  - **Algebraic & Format Restrictions**: `split_acc` requires BF16 linear homogeneity (cannot follow block-scaled quantization) plus load-time `gamma * W` folding; `nacc > 1` epilogue merge adds final add overhead when `K` is short (`mx_gemv/op.py` pins `_NACC=1`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

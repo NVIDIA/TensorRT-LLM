@@ -23,6 +23,13 @@ Runs Engram peer-memory exchanges or shared-expert MLPs concurrently on `aux_str
 - **Stratified by Parallelism**: `Attn-TP>1`: **1/8** | `DEP/ADP`: **6/10** | `Helix-CP`: **3/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Synchronous `NVLinkOneSided` / NCCL EP dispatch-combine (`deepseek_v3`, `gpt_oss`, `qwen4_exp`, `mistral_large4/dep`, defaults) (**12**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Peer-Memory Latency Behind Local Compute**: Overlapping Engram peer exchange on `aux_stream` with shared-expert compute (or pipelining A2A inside MegaMoE/Helix) masks inter-rank transfer latency.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Multi-Stream Sync & Heap Sizing**: Adds stream synchronization events and pre-sized symmetric staging buffers; minimal gain if local compute is tiny relative to A2A payload.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

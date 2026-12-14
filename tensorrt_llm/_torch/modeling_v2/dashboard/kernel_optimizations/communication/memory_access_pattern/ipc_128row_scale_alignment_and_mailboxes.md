@@ -44,6 +44,13 @@ Aligns sequence-parallel IPC slices to 128-row MXFP8 scale boundaries, rotates p
 - **Stratified by Parallelism**: `Attn-TP>1`: **5/33** | `DEP/ADP`: **2/10** | `Helix-CP`: **1/4**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Single-workspace / stock `catalog/comm` collectives (note `minimax_m3` & `kimi_k3_vl` also rotate Lamport halves inside their AR/sandwich ops) (**39**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Re-Quant Across SP IPC (`128`-Row) & Zero-Clear Ping-Pong**: Aligning SP IPC chunks to 128 rows keeps `128x4` swizzled scales intact across ranks; ping-pong parity slots remove barrier-bound buffer zeroing.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **2× Workspace Memory & Padding Overhead**: Ping-pong double-buffering doubles workspace memory; 128-row SP alignment pads non-multiple chunk sizes.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

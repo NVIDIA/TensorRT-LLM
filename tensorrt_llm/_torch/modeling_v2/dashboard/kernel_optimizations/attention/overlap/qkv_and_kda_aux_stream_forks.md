@@ -24,6 +24,13 @@ Runs independent attention/KDA projections, `w_uk` absorption, or batch-2 draft 
 - **Observed Hardware Constraints & Measured Caveats**:
   - `kimi_k3_vl`: `_MULTISTREAM_MAX_ROWS = 128`; `glm5_next/nvfp4_tp4`: `kMlaForkMaxTokens = 64`; `qwen3_5`: `_BA_FORK_MIN_ROWS = 2048` in prefill.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Concurrent Execution of Independent Branches**: Forking `QKV` vs. `indexer_q/k` or `in_proj_qkvz` vs. `in_proj_ba` onto `aux_stream` fills leftover SMs when single-branch `M` is small (`<= 64..128`) or dual-head prefill (`>= 2048`).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **CUDA Event Fork/Join Tax & SM Contention**: Event recording + stream wait costs ~1–2 us per fork/join, degrading step time when `M` is moderate (`256..1024`) and both branches already saturate all SMs.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

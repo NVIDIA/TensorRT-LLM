@@ -17,6 +17,13 @@ Pre-packs routed experts, MXFP8 shared experts, and `SFA_BULK` scale images into
 - **Stratified by Parallelism**: `DEP/EP-All`: **4/17** | `TP/TEP`: **8/26** | `Helix/Ctx`: **4/5**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Handled by `_torch/moe` runner weight preprocessing (**32**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Zero Runtime Expert Repacking**: Pre-interleaving MegaMoE weights, MXFP8 shared experts, and `SFA_BULK` scale images aligns every expert tensor with hardware TMA/UMMA requirements at load time.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Load-Time Memory & Checkpoint Format Coupling**: Increases model load/init time and binds checkpoint conversion strictly to each backend's grouped tensor layout.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

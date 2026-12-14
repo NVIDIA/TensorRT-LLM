@@ -56,6 +56,13 @@ Absorbs upstream and downstream memory-bound stages directly into low-M `tcgen05
 - **Observed Hardware Constraints & Measured Caveats**:
   - All observed end-to-end sandwich kernels (`k3_sandwich`, `qkvFrontSm107`, `PR_ON`) cap at `M <= 8` (`SANDWICH_MAX_TOKENS=8` / `split=8`) so activation rows fit SMEM alongside producer state.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Multi-Stage Kernel Consolidation**: Collapses 2–5 sequential memory-bound kernels (`AR+Norm+Quant` + `GEMV` + `RoPE+KV`/`Lamport`/`x_slab`) into a single CTA lifetime, keeping tiny `[M, K]` activations inside SMEM/TMEM.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Severe SMEM/Register Cap & Rigid Model Coupling**: Activation + producer/Lamport state in SMEM limits batch size strictly (`M <= 8..32`), lowers occupancy, and tightly binds kernel code to specific Attention head layouts, `x_slab` rings, or dual-source structures.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

@@ -22,6 +22,13 @@ Computes Sinkhorn/pre/post hyper-connection mixing coefficients concurrently on 
 - **Stratified by Architecture**: `SM100`: **2/6** | `SM103`: **4/7** | `SM107`: **2/2** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: `deepseek_v41/dep2` (context) & `glm5_next` (4): use mega/fused single-stream mHC boundaries (**5**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Sinkhorn & Mixing Scalar Prep**: Running `phi_pre`/`phi_post`/Sinkhorn coefficient math on `aux_stream` hides boundary control latency behind attention or Engram work at `M <= 64`.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Fork/Join Event Latency Above `M=64`**: Stream fork/join sync (~1–2 us) stops paying off once `M` saturates GPU SMs on the main stream.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

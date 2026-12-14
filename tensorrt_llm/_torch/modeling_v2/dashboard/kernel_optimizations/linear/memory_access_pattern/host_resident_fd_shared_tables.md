@@ -20,6 +20,13 @@ Keeps giant read-only lookup/embedding tables in pinned host memory (`_host_resi
 - **Observed Hardware Constraints & Measured Caveats**:
   - Applies specifically to multi-billion-entry lookup tables (Engram / chunk PLE tables) shared across same-node ranks via `SO_PEERCRED`-verified `AF_UNIX` `SCM_RIGHTS`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Prevents Multi-Rank Host RAM Exhaustion**: Sharing one physical `memfd` pinned host buffer across same-node ranks via `SCM_RIGHTS` cuts host memory replication by `TP/EP_local`× while keeping zero-copy GPU lookup access.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **PCIe/NVLink-C2C Read Latency & Same-Node Scope**: Lookup throughput is bounded by host-to-device interconnect rather than HBM bandwidth, and sharing works only across ranks on the same OS host.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

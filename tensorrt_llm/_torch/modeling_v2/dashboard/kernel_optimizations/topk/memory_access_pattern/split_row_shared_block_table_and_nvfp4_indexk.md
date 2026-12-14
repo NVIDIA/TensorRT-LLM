@@ -22,6 +22,13 @@ Restructures verify/index key layouts to cut indexer HBM reads: sharing one bloc
 - **Stratified by Architecture**: `SM100`: **4/8** | `SM103`: **7/18** | `SM107`: **7/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard per-token FP8 index-K without `kpool` / `split_rows` / TP shard (**21**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **2×–4× Indexer Memory Compression & Verify Deduplication**: `NVFP4 index-K` halves key bandwidth; `kpool=4` shrinks score width 4×; `split_rows` lets MTP verify tokens share 1 request block table read.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **4-Bit Indexer Accuracy & Remap Logic**: NVFP4 index-K needs group-16 calibration and inline dequant; `kpool=4` couples selection to 4-token blocks.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

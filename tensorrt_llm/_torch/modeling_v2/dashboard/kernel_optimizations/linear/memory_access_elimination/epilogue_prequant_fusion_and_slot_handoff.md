@@ -37,6 +37,13 @@ Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activat
   - `qwen3_5`: `gemma_add_rmsnorm_nvfp4` activates only at `M in [33, 112]` or `M >= 129`; below 33 rows `W4A16` Marlin keeps BF16 activations.
   - `minimax_m3_1`: prefill `ctxBoundaryNormQuant` engages from `M >= 1024` (`_NORMQ_MIN_ROWS=1024`) and graphed context `>= 12288` (`_C1_MIN_ROWS`).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates `[M, K]` BF16 Write+Read & `N/128` Duplicate Prologue Quant**: Quantizing in the upstream kernel epilogue computes per-K-block scales once (instead of `N/128` times in downstream GEMM CTAs) and passes quantized buffers directly via `SLOT`/contract.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Consumer Layout Coupling & Scale Buffer Prep**: Upstream kernels must already know whether the consumer needs `128x4`/`R128c4` (Dense) or `LINEAR` (MoE) scales; adds register/PTX complexity to Norm/SwiGLU kernels and requires `m3_prequant.SLOT` lifecycle discipline.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

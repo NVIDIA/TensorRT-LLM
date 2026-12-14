@@ -22,6 +22,13 @@ Forks candidate-block publication onto a parallel stream concurrently with Top-K
 - **Stratified by Architecture**: `SM100`: **2/8** | `SM103`: **8/18** | `SM107`: **5/21** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Synchronous metadata & Top-K launch on main stream (**26**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Schedule Prep & Candidate Broadcast Off Critical Path**: Running `paged_mqa_schedule` and `block_max32` publication on `publish_stream` overlaps metadata work with scoring/attention.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Stream Event Overhead & Extra Scratch**: Needs stream sync events and persistent candidate workspace buffers; minimal benefit if GPU SMs are already saturated.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

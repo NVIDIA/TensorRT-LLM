@@ -22,6 +22,13 @@ Executes DFlash2 candidate tree selection and verification via dedicated CuTe DS
 - **Stratified by Architecture**: `SM100`: **2/4** | `SM103`: **4/10** | `SM107`: **7/18** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Standard Eagle3 / MTP draft & verify or stock `SpecWorker` (`deepseek_v41`, `mistral_large4`, `kimi_k3_vl`, `minimax_m3_1` other 4) (**19**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Block-Parallel Spec Verify & Register-Resident `B=1` Markov**: `DFlash2` verifies `3..7` draft tokens in one fused grid (`M <= 224`); `B=1` LL embeds termination flags inside payload (`0` extra comm round-trips).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Draft-Family Specialization**: `DFlash2` and `B=1` LL flags apply strictly to their respective draft architectures and small batch sizes.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

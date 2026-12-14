@@ -24,6 +24,13 @@ Launches AttnRes/residual+RMSNorm boundaries with PDL prologues and issues `grid
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4`: `mhc_et_used()` enables staged early trigger strictly at `T <= 4`.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Overlaps Residual/Norm Tail with Next-Layer Weight TMA**: Firing `launch_dependents()` early lets QKV/MoE GEMMs start streaming weights before residual/AttnRes exits (`T <= 4..64`).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Memory Clobber Ordering & Tiny-`M` Window**: Requires strict `griddepcontrol` memory clobbers so downstream reads do not observe unnormalized rows; gain vanishes at larger `M`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

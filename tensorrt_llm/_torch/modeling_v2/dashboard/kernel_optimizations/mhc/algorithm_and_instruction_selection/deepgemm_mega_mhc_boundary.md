@@ -24,6 +24,13 @@ Executes lagged post-mapping, Sinkhorn normalization, pre-mapping collapse, and 
 - **Observed Hardware Constraints & Measured Caveats**:
   - Requires `hc_mega_boundary.prime()` per K bucket at warmup; decodes above `SMALL_M_ROWS` switch to MXFP8 path.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Single Mega-Kernel Sinkhorn + Norm Execution**: DeepGEMM compiles post-map, Sinkhorn, pre-map collapse, and RMSNorm into one persistent kernel per K bucket, removing 4+ kernel launches.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Warmup JIT/Compile Cost per K Bucket**: Requires explicit `hc_mega_boundary.prime()` during warmup for every K bucket on SM100/103 (`!sm107`/`!sm120`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

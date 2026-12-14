@@ -37,6 +37,15 @@ Executes low-M MXFP8/FP8/NVFP4 linear projections on Blackwell `tcgen05` UMMA te
   - `minimax_m3_1/tp2` `mx_gemv/op.py`: `split=8` shared `gate_up` at `17..32` rows improved standalone microbench (`8.76 -> 7.58 us`) but regressed full-step latency by `+228 us` at `M=32` due to SM contention with concurrent routed MoE.
   - `deepseek_v41/csa2_mxfp8_linear.py`: `M <= 16` (`SMALL_M_ROWS`) uses low-M FP8-weight kernel only under CUDA-graph decode and when `weight_bytes <= 16 MiB`; eager/prefill steps take quantized MXFP8 GEMM.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Weight-as-A `128`-Row Streaming on `tcgen05`**: Maps weights onto the 128-row MMA A-operand and `M <= 8..48` tokens onto the narrow B-operand (`N=8..48`), reading `128x4`/`R128c4` scales straight into TMEM with zero runtime transpose.
+  - **Low-M Cache & Launch Efficiency**: Avoids GEMM prologue padding waste and hides weight TMA latency behind PDL waits (`a_tmem` frees SMEM stages).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **TMEM & Register Capacity Ceiling**: `tmem_cols <= 512` caps concurrent `M`, `ring`, `nacc`, and `a_tmem` depth; long `K` requires cluster `split-K` + mailbox merge.
+  - **Upstream Format & Contention Sensitivity**: Requires pre-quantized MXFP8/FP8/NVFP4 inputs (or kernel-prologue quant) and can regress full-step latency via SM contention with concurrent MoE (`split=8` at `M=32` regressed `+228 us` in `m3_1/tp2`).
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

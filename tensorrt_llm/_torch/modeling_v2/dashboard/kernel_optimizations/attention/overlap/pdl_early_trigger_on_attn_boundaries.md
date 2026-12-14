@@ -24,6 +24,13 @@ Releases `griddepcontrol.launch_dependents()` early on attention RMSNorms (`q_a`
 - **Observed Hardware Constraints & Measured Caveats**:
   - `glm5_next/nvfp4_tp4`: `kEarlyTriggerMaxTokens = 4`; `kimi_k31`: `M <= 32`; `minimax_m3_1/dep`: `idx_pdl` prefetches 6 index-K pages before PDL wait.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Hides Producer / KV-Append Prologue Latency**: Triggering dependents immediately after the last norm/RoPE/index-K row lets downstream attention or Top-K kernels overlap setup and weight/page prefetches.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Row Threshold Fragility & Graph Capture Rules**: Helps only at tiny `M` (`<= 4..64`, e.g., `kEarlyTriggerMaxTokens=4`) and requires strict memory clobber barriers so loads never hoist above `griddepcontrol.wait`.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

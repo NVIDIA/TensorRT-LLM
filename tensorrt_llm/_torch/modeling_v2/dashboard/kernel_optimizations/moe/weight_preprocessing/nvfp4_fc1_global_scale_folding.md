@@ -16,6 +16,13 @@ Merges separate `w1` (gate) and `w3` (up) NVFP4 global weight scales into a sing
 - **Stratified by Architecture**: `SM100`: **1/6** | `SM103`: **4/16** | `SM107`: **10/24** | `SM120`: **0/0**
 - **Observed Alternative Paths (Non-Adopted Eligible Targets)**: Checked/harmonized inside engine `fp4_block_scale_moe_runner` / `weights.py` (`deepseek_v3`, `beam`, `glm_moe_dsa`, `mistral_large4`, `minimax_m3` M3, `qwen4_exp`, etc.) (**27**)
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Single Unified Scale Multiply in FC1 MMA**: Folding separate `w1` (gate) and `w3` (up) global scales at load eliminates per-half scale lookups/rescaling inside FC1 kernels.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Dynamic-Range Compression Risk**: Assumes `w1` and `w3` global scales are compatible without losing precision when unified onto a single exponent/scale.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

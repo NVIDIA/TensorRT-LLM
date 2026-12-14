@@ -19,6 +19,13 @@ Recovers lossless E4M3 + UE8M0 MXFP8 tensors from BF16 checkpoint weights that o
 - **Observed Hardware Constraints & Measured Caveats**:
   - `mxfp8_recover.py`: recovers MXFP8 only when checkpoint BF16 weights match bit-exact dequantization of E4M3 x UE8M0; otherwise retains BF16.
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Halves Weight HBM Bandwidth Bit-Exactly**: Recovering E4M3 + UE8M0 tensors from BF16 checkpoints that originated as MXFP8 unlocks `tcgen05` MXFP8 GEMV/cuBLASLt throughput (2× smaller weights) with zero numerical loss.
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Checkpoint Provenance Gate & Extra Weight Memory**: Works only when load-time bit-exact verification passes; creating quantized drafter replicas (`DHEAD_MX8`, `DRAFT_HEAD_NVFP4`) duplicates weights in GPU VRAM.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |

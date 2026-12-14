@@ -31,6 +31,13 @@ Merges dense MLP or MoE shared-expert `gate_up_proj` GEMM with gated SiLU/SiTU a
   - `qwen3_5`: `_SWIGLU_EPILOGUE_MIN_ROWS = 41` (non-tuning); `M <= 40` stays on W4A16 GEMV/Marlin without activation quantization.
   - `minimax_m3_1/tp2`: `dspark_draft_mlp` targets `ROWS = (14,)` only (above 8-pass in-kernel quant limit, requiring 78 MB/layer interleaved MXFP8 weight copy).
 
+## Performance Gain Hypothesis & Resource Trade-offs
+
+- **Performance Gain Hypothesis**:
+  - **Eliminates Wide `[M, 2I]` HBM Round-Trip**: Keeping `gate` and `up` products in registers/SMEM removes massive `[M, 2*17408]` BF16 writes + reads + re-quantization in prefill (`M >= 41`/`65`) and cuts 1 launch + dependency hop in decode (`M <= 64`).
+- **Limitations, Resource Costs & Prerequisites**:
+  - **Row-Interleaved Weight Constraint & Tile Floor**: Requires load-time interleaving of `gate` and `up` weights matching accumulator lane pairs; W4A4 epilogue fusion (`qwen3_5`) loses to W4A16 Marlin below `M=41`, and `dspark_draft_mlp` (`M=14`) costs an extra `78 MB/layer` interleaved copy.
+
 ## Target Adoption & Active Shape Ranges
 
 | Family | Target | Active Shape / Row Range | Implementation & Notes |
