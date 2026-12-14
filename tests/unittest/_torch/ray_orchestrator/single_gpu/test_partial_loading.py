@@ -417,7 +417,7 @@ def default_moe_tactic(precision: str) -> str | None:
     return fp8_block_scales_moe_tactic() if precision == "fp8_block_scales" else "cutlass"
 
 
-def moe_tactic_cases(precisions: list[str]) -> list:
+def moe_tactic_cases(precisions: list[str], *, exclude_tactic: str | None = None) -> list:
     """``(precision, moe_tactic)`` cases of ``MOE_TACTICS``, built without asking the GPU so every
     machine collects the same node ids; MXFP8 and NVFP4 ones Blackwell-only. A test passes its case
     to ``skip_unless_new_moe_tactic_runs_here``."""
@@ -430,6 +430,7 @@ def moe_tactic_cases(precisions: list[str]) -> list:
         )
         for precision in precisions
         for tactic in MOE_TACTICS[precision]
+        if tactic != exclude_tactic
     ]
 
 
@@ -442,19 +443,20 @@ def skip_unless_new_moe_tactic_runs_here(precision: str, moe_tactic: str) -> Non
 
 
 def check_bucketed_refit(
-    make_model: ModelFactory, checkpoint: Weights, reverse: bool = False
+    make_model: ModelFactory, checkpoint: Weights, reverse_orders: tuple[bool, ...]
 ) -> None:
-    """A refit in per-weight-kind buckets leaves the model bitwise where a single-shot load of
-    the same checkpoint does. ``make_model`` returns a fresh ``(model, mapper)``."""
+    """Compare each bucket order on a fresh model against one single-shot reference."""
     reference, reference_mapper = make_model()
     refit(reference, reference_mapper, [dict(checkpoint)])
     expected = model_state(reference)
     assert any(torch.count_nonzero(t.bits) for t in expected.values())
-    del reference
+    del reference, reference_mapper
 
-    model, mapper = make_model()
-    refit(model, mapper, buckets_by_kind(checkpoint, reverse))
-    assert_same_state(model, expected, "per-weight-kind buckets")
+    for reverse in reverse_orders:
+        model, mapper = make_model()
+        refit(model, mapper, buckets_by_kind(checkpoint, reverse))
+        assert_same_state(model, expected, f"per-weight-kind buckets (reverse={reverse})")
+        del model, mapper
 
 
 def check_undelivered_weight_detected(
@@ -586,7 +588,7 @@ def test_qwen3_bucketed_refit_matches_single_shot_load(
 ) -> None:
     config = _qwen3_config(moe)
     check_bucketed_refit(
-        lambda: _make_model(config, precision), _qwen3_checkpoint(config, precision), reverse
+        lambda: _make_model(config, precision), _qwen3_checkpoint(config, precision), (reverse,)
     )
 
 
@@ -691,7 +693,7 @@ def test_qwen3_moe_backends_bucketed_refit_matches_single_shot_load(
     check_bucketed_refit(
         lambda: _make_model(config, precision, moe_tactic),
         _qwen3_checkpoint(config, precision),
-        reverse,
+        (reverse,),
     )
 
 
@@ -1015,7 +1017,7 @@ def _is_expert_down_proj(name: str) -> bool:
 @pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
 def test_qwen35_bucketed_refit_matches_single_shot_load(precision: str, reverse: bool) -> None:
     check_bucketed_refit(
-        lambda: _qwen35_model_and_mapper(precision), _qwen35_checkpoint(precision), reverse
+        lambda: _qwen35_model_and_mapper(precision), _qwen35_checkpoint(precision), (reverse,)
     )
 
 
@@ -1041,7 +1043,7 @@ def test_qwen35_moe_backends_bucketed_refit_matches_single_shot_load(
     check_bucketed_refit(
         lambda: _qwen35_model_and_mapper(precision, moe_tactic),
         _qwen35_checkpoint(precision),
-        reverse,
+        (reverse,),
     )
 
 
@@ -1175,12 +1177,11 @@ def _mamba_mixer(model: nn.Module) -> nn.Module:
 
 @requires_hopper
 @pytest.mark.parametrize("precision", NEMOTRON_H_PRECISIONS)
-@pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
-def test_nemotron_h_bucketed_refit_matches_single_shot_load(reverse: bool, precision: str) -> None:
+def test_nemotron_h_bucketed_refit_matches_single_shot_load(precision: str) -> None:
     check_bucketed_refit(
         lambda: _nemotron_h_model_and_mapper(precision),
         _nemotron_h_checkpoint(precision=precision),
-        reverse,
+        reverse_orders=(False, True),
     )
 
 
@@ -1258,16 +1259,18 @@ def test_mamba_derived_state_follows_each_refit_in_place() -> None:
 
 
 @requires_hopper
-@pytest.mark.parametrize("precision, moe_tactic", moe_tactic_cases(["bf16", "fp8", "nvfp4"]))
-@pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
+@pytest.mark.parametrize(
+    "precision, moe_tactic", moe_tactic_cases(["bf16", "nvfp4"], exclude_tactic="cutlass")
+)
 def test_nemotron_h_moe_backends_bucketed_refit_matches_single_shot_load(
-    precision: str, moe_tactic: str, reverse: bool
+    precision: str, moe_tactic: str
 ) -> None:
-    skip_unless_new_moe_tactic_runs_here(precision, moe_tactic)
+    # The unpinned test covers CUTLASS, the default for all three Nemotron-H precisions.
+    skip_unless_moe_tactic_runs_here(moe_tactic)
     check_bucketed_refit(
         lambda: _nemotron_h_model_and_mapper(precision, moe_tactic),
         _nemotron_h_checkpoint(precision=precision),
-        reverse,
+        reverse_orders=(False, True),
     )
 
 

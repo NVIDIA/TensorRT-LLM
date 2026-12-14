@@ -72,6 +72,13 @@ inline constexpr size_t kNumLevelConversions = 3; // kUnsupported never runs, so
     return srcFormat == dstFormat ? LevelConversion::kRawCopy : LevelConversion::kUnsupported;
 }
 
+//! Policy for redistributing physical quota between cache levels after construction.
+//! Only fixed post-construction quotas are currently implemented; dynamic rebalancing is reserved for future work.
+enum class LevelQuotaPolicy : uint8_t
+{
+    kFixed = 0, //!< Quotas remain fixed after construction (explicit suspended-cache resize still supported)
+};
+
 //! Who may take an ordered pair of levels (source -> destination). One kind per pair, in the LevelTransitionMatrix.
 enum class TransitionKind : uint8_t
 {

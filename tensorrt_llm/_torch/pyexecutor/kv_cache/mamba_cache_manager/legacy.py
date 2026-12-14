@@ -166,6 +166,8 @@ class PythonMambaCacheManager(BaseResourceManager):
     Supports speculative decoding and disaggregated serving.
     """
 
+    keeps_recurrent_state = True
+
     @dataclass(frozen=True, kw_only=True)
     class State:
         """Base state container for Mamba cache."""

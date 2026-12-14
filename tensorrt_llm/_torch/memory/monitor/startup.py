@@ -28,10 +28,10 @@ Those producers push into this module; nothing here reaches back into them.
 
 The executor's own step figures are device-wide (``total - free``), so on a
 shared GPU another process allocating or freeing memory mid-step changes
-what the step appears to take. Each step is therefore also measured per
-process through NVML, and that figure is the one shown whenever it is
-available. The KV sizing plan is device-wide too, so it is compared only
-with device-wide usage.
+what the step appears to take. Outside ``off`` mode, each step is therefore
+also measured per process through NVML, and that figure is the one shown
+whenever it is available. The KV sizing plan is device-wide too, so it is
+compared only with device-wide usage.
 
 A startup that sizes the KV cache builds a temporary executor first and
 releases it before building the final one. Regions for resources each
@@ -52,6 +52,8 @@ executor's startup begins; :func:`clear` is the reset.
 from __future__ import annotations
 
 import contextlib
+import functools
+import os
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -62,9 +64,10 @@ from tensorrt_llm.logger import logger
 from .capability import nvml_process_usage
 from .providers import collect_all
 from .schema import GIB, Group, Placement, signed_gib
-from .settings import full_mode
+from .settings import OFF, full_mode, mode
 
 __all__ = [
+    "DEVICE_WIDE_NOTE",
     "KvSizingBudget",
     "MemoryPlan",
     "Reading",
@@ -82,7 +85,6 @@ __all__ = [
     "failed_stage",
     "memory_plan",
     "record_baseline",
-    "record_failed_stage",
     "record_memory_plan",
     "record_stage",
     "set_stage_advice",
@@ -107,6 +109,16 @@ class StageSample:
     @property
     def device_taken(self) -> int | None:
         return None if self.free_after is None else self.free_before - self.free_after
+
+    def format_completed(self) -> str:
+        """Render net growth with the scope of the two readings used."""
+        if self.process_taken is not None:
+            taken, scope = self.process_taken, "this process"
+        elif self.device_taken is not None:
+            taken, scope = self.device_taken, "device-wide"
+        else:
+            raise ValueError(f"stage {self.stage!r} has neither process nor device completion data")
+        return f"    {signed_gib(taken, 8)} GiB  {self.name} ({scope})"
 
 
 @dataclass(frozen=True)
@@ -195,14 +207,21 @@ class MemoryPlan:
 
 @dataclass(frozen=True)
 class Reading:
-    """This process's memory, split the way the report splits it."""
+    """This process's memory, split the way the report splits it.
+
+    ``torch`` and ``known`` are populated while this executor records its
+    startup (full mode, recording not paused) and ``None`` for a lightweight
+    per-process NVML reading outside full recording.
+    """
 
     process: int  # NVML, this process
-    torch: int  # memory_reserved()
-    known: int  # what components account for outside PyTorch
+    torch: int | None = None  # memory_reserved()
+    known: int | None = None  # what components account for outside PyTorch
 
     @property
-    def residual(self) -> int:
+    def residual(self) -> int | None:
+        if self.torch is None or self.known is None:
+            return None
         return self.process - self.torch - self.known
 
 
@@ -265,8 +284,35 @@ def set_sizing_pass(active: bool) -> None:
     _sizing = active
 
 
+# Linux kernel ``PROC_PID_INIT_INO`` (include/linux/proc_ns.h): the inode
+# number of the initial (host) PID namespace at ``/proc/self/ns/pid``.
+_LINUX_HOST_PID_NS_INO = 0xEFFFFFFC
+
+
+@functools.cache
+def _host_pid_namespace_verified() -> bool:
+    """Whether ``os.getpid()`` is verified to match the host PID namespace.
+
+    In a container without ``--pid=host``, ``os.getpid()`` is container-local
+    and could collide with another GPU process's host PID in NVML's compute
+    process list. Returning ``False`` makes both ``oom`` and ``full`` startup
+    sampling fall back to device-wide deltas instead of misattributing another
+    process's memory as ``this process``.
+    """
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino == _LINUX_HOST_PID_NS_INO
+    except OSError:
+        return False
+
+
 def _process_used() -> int | None:
-    return nvml_process_usage(torch.cuda.current_device())[0]
+    if not _host_pid_namespace_verified():
+        return None
+    try:
+        return nvml_process_usage(torch.cuda.current_device())[0]
+    except Exception as exc:  # Diagnostic reads must preserve the startup error.
+        logger.debug(f"memory monitor: process usage unavailable ({exc})")
+        return None
 
 
 def _known_outside_torch() -> int:
@@ -294,16 +340,29 @@ def _reading() -> Reading | None:
         return None
 
 
-def begin_stage(stage: str | None = None) -> Reading | None:
-    """Read this process's memory as a step starts; pass it to the end call.
+def _process_reading() -> Reading | None:
+    """Lightweight per-process NVML reading (without PyTorch/provider walks)."""
+    process = _process_used()
+    return None if process is None else Reading(process)
 
-    The first reading is kept as well: whatever is unexplained before the
-    first step -- the CUDA context, libraries initialised on import -- is
-    the earliest share of the overhead row.
+
+def begin_stage(stage: str | None = None) -> Reading | None:
+    """Read this process's memory as a step starts; pass it to :func:`record_stage`.
+
+    While this executor records its startup (full mode, recording not paused),
+    returns a full :class:`Reading` (or ``None`` when the host PID namespace
+    cannot be verified or NVML is unavailable) and keeps the first reading so
+    unexplained memory before the first step is separated out. Outside full
+    recording, returns ``None`` in ``off`` mode (without calling NVML) or when
+    this process cannot be verified to share the host PID namespace (so both
+    ``oom`` and ``full`` startup sampling fall back to device-wide deltas rather
+    than risking a container-local PID collision in NVML); otherwise returns a
+    lightweight per-process NVML :class:`Reading` without modifying module-level
+    startup state.
     """
     global _first, _active_stage
     if not _on():
-        return None
+        return None if mode() == OFF else _process_reading()
     reading = _reading()
     if _first is None:
         _first = reading
@@ -331,13 +390,16 @@ def region(name: str, *, per_executor: bool = False) -> Iterator[None]:
     finally:
         nested = _open_regions.pop()
         after = _reading() if before is not None else None
-        if after is not None:
-            taken = after.residual - before.residual
-            _regions.append(
-                RegionSample(name, _active_stage, taken - nested, before_first=_first is None)
-            )
-            if _open_regions:
-                _open_regions[-1] += taken
+        if after is not None and before is not None:
+            before_residual = before.residual
+            after_residual = after.residual
+            if before_residual is not None and after_residual is not None:
+                taken = after_residual - before_residual
+                _regions.append(
+                    RegionSample(name, _active_stage, taken - nested, before_first=_first is None)
+                )
+                if _open_regions:
+                    _open_regions[-1] += taken
 
 
 def set_stage_advice(names: dict[str, str], advice: dict[str, str]) -> None:
@@ -346,39 +408,39 @@ def set_stage_advice(names: dict[str, str], advice: dict[str, str]) -> None:
     _advice.update(advice)
 
 
-def _sample(
-    stage: str, free_before: int, free_after: int | None, process_before: Reading | None
-) -> StageSample:
-    """The step ``stage``, with what this process took since ``process_before``."""
-    after = _reading() if process_before is not None else None
-    process_taken = residual_taken = None
-    if after is not None:
-        process_taken = after.process - process_before.process
-        residual_taken = after.residual - process_before.residual
-    return StageSample(
-        stage, _names.get(stage, stage), free_before, free_after, process_taken, residual_taken
-    )
-
-
 def record_stage(
-    stage: str, free_before: int, free_after: int, process_before: Reading | None = None
-) -> None:
-    global _active_stage
-    if not _on():
-        return
-    _stages.append(_sample(stage, free_before, free_after, process_before))
-    _active_stage = None
+    stage: str,
+    free_before: int,
+    free_after: int | None,
+    process_before: Reading | None = None,
+    *,
+    name: str | None = None,
+) -> StageSample:
+    """Finish one executor step and return its sample.
 
-
-def record_failed_stage(
-    stage: str, free_before: int, process_before: Reading | None = None
-) -> None:
-    """Record the step that failed and what this process took in it before failing."""
-    global _failed, _active_stage
-    if not _on():
-        return
-    _failed = _sample(stage, free_before, None, process_before)
-    _active_stage = None
+    ``free_after=None`` marks the step that failed. While this executor records
+    its startup (full mode, recording not paused), the sample is also kept for
+    the startup report.
+    """
+    global _active_stage, _failed
+    process_taken = residual_taken = None
+    if process_before is not None:
+        after = _reading() if process_before.torch is not None else _process_reading()
+        if after is not None:
+            process_taken = after.process - process_before.process
+            if process_before.residual is not None and after.residual is not None:
+                residual_taken = after.residual - process_before.residual
+    display_name = name if name is not None else _names.get(stage, stage)
+    sample = StageSample(
+        stage, display_name, free_before, free_after, process_taken, residual_taken
+    )
+    if _on():
+        if free_after is None:
+            _failed = sample
+        else:
+            _stages.append(sample)
+        _active_stage = None
+    return sample
 
 
 def record_baseline(sizes: dict[Group, int | None], sites: dict[str, int] | None = None) -> None:
@@ -463,25 +525,20 @@ class StartupReport:
         )
 
 
+DEVICE_WIDE_NOTE = "    (device-wide lines include other processes' allocations and frees)"
+
+
 def render_stage_lines(steps: tuple[StageSample, ...], failed: StageSample | None) -> list[str]:
     """Memory taken by each startup step, and the step that failed, if any."""
     if not steps and failed is None:
         return []
-    per_process = bool(steps) and all(s.process_taken is not None for s in steps)
-    if per_process:
-        out = ["  Memory taken by each startup step (this process):"]
-    else:
-        out = [
-            "  Memory taken by each startup step (device-wide; another process "
-            "freeing or taking memory distorts these):"
-        ]
-    for sample in steps:
-        taken = sample.process_taken if per_process else sample.device_taken
-        # Value first: step names vary too much in length to align after them.
-        out.append(f"    {signed_gib(taken, 8)} GiB  {sample.name}")
+    out = ["  Memory taken by each startup step:"]
+    out.extend(sample.format_completed() for sample in steps)
+    if any(sample.process_taken is None for sample in steps):
+        out.append(DEVICE_WIDE_NOTE)
     if failed is not None:
         taken = (
-            f"; this process took {signed_gib(failed.process_taken)} GiB in it before failing"
+            f"; this process took {signed_gib(failed.process_taken)} GiB by exception handling"
             if failed.process_taken is not None
             else ""
         )
@@ -542,7 +599,7 @@ def residual_breakdown(current_residual: int) -> list[tuple[str, int]]:
     it happened, so a part freed later shows up as a negative remainder
     rather than silently overstating what is held now.
     """
-    if _first is None:
+    if _first is None or _first.residual is None:
         return []
     # A region that ran before the first step is inside that first reading;
     # it is listed under its own name and taken out of the first part.

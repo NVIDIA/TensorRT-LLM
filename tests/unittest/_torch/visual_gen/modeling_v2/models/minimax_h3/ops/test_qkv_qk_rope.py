@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -57,6 +58,88 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch)
         hidden_states=x,
         rotary_emb=(cos, cos),
     )
+
+
+@pytest.mark.cpu_only
+def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cuda_dev = torch.device("cuda:0")
+    seq_len = 4
+    x = SimpleNamespace(
+        ndim=2, shape=(seq_len, K_DIM), dtype=torch.bfloat16, device=cuda_dev, is_cuda=True
+    )
+    w = SimpleNamespace(
+        ndim=2, shape=(N_QKV, K_DIM), dtype=torch.bfloat16, device=cuda_dev, is_cuda=True
+    )
+    wq = SimpleNamespace(
+        ndim=1, shape=(HEAD_DIM,), dtype=torch.bfloat16, device=cuda_dev, is_cuda=True
+    )
+    wk = SimpleNamespace(
+        ndim=1, shape=(HEAD_DIM,), dtype=torch.bfloat16, device=cuda_dev, is_cuda=True
+    )
+    cos = SimpleNamespace(
+        ndim=2, shape=(seq_len, ROT), dtype=torch.float32, device=cuda_dev, is_cuda=True
+    )
+    sin = SimpleNamespace(
+        ndim=2, shape=(seq_len, ROT), dtype=torch.float32, device=cuda_dev, is_cuda=True
+    )
+
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_CUTE_DSL_AVAILABLE", True)
+    monkeypatch.setattr(qkv_qk_rope_cute_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        qkv_qk_rope_cute_module.torch.cuda, "get_device_capability", lambda _dev=None: (10, 0)
+    )
+    monkeypatch.setattr(
+        qkv_qk_rope_cute_module,
+        "_fallback_qkv_qk_epilogue",
+        lambda *_a, **_kw: pytest.fail("compile failure must not silently fall back"),
+    )
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_ensure_aligned_contiguous", lambda t: t)
+    monkeypatch.setattr(
+        qkv_qk_rope_cute_module.torch,
+        "empty",
+        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
+    )
+
+    def _boom(_device: torch.device) -> Callable[..., None]:
+        raise RuntimeError("transient qkv compile error")
+
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_get_compiled", _boom)
+    with pytest.raises(RuntimeError, match="transient qkv compile error"):
+        qkv_qk_rope_cute_module.qkv_qk_rope_cute._init_fn(x, w, wq, wk, cos, sin)
+    assert qkv_qk_rope_cute_module.qkv_qk_rope_cute_available(cuda_dev) is True
+
+    compile_calls = 0
+    run_calls: list[int] = []
+
+    def _fake_kernel(
+        _x: object,
+        _w: object,
+        _wq: object,
+        _wk: object,
+        _cos: object,
+        _sin: object,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+    ) -> None:
+        q_out.fill_(1.0)
+        k_out.fill_(2.0)
+        v_out.fill_(3.0)
+        run_calls.append(q_out.shape[0])
+
+    def _fake_get_compiled(_dev: torch.device) -> Callable[..., None]:
+        nonlocal compile_calls
+        compile_calls += 1
+        return _fake_kernel
+
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_get_compiled", _fake_get_compiled)
+    q_out, k_out, v_out = qkv_qk_rope_cute_module.qkv_qk_rope_cute._init_fn(x, w, wq, wk, cos, sin)
+    assert compile_calls == 1
+    assert run_calls == [seq_len]
+    assert q_out.shape == (seq_len, qkv_qk_rope_cute_module.HD)
+    assert float(q_out[0, 0]) == 1.0 and float(k_out[0, 0]) == 2.0 and float(v_out[0, 0]) == 3.0
 
 
 @pytest.mark.skipif(

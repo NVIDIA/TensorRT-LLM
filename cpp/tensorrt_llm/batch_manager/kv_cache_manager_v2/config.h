@@ -56,6 +56,8 @@ struct GpuCacheTierConfig
     {
         if (quota == 0)
             throw std::invalid_argument("GpuCacheTierConfig: quota must be > 0");
+        if (maxHistorySlots.has_value() && *maxHistorySlots <= 0)
+            throw std::invalid_argument("GpuCacheTierConfig: max_history_slots must be > 0 when set");
     }
 };
 
@@ -795,6 +797,10 @@ struct KVCacheManagerConfig
     // group that shares a pool group at that level must be listed together. Meant for a low GPU level that only
     // some layer groups are read at; the sizing of every other level is not affected.
     std::vector<std::vector<int>> levelSkippedLayerGroups;
+
+    // Policy for redistributing physical quota between cache levels after construction.
+    // Currently only LevelQuotaPolicy::kFixed is supported; explicit per-level resize remains available.
+    LevelQuotaPolicy levelQuotaPolicy = LevelQuotaPolicy::kFixed;
 
     bool enableSwaScratchReuse() const noexcept
     {

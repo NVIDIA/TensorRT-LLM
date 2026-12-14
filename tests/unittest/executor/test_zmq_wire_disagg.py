@@ -663,6 +663,80 @@ def _send_and_decode(req: object, mode: str) -> object:
     return decoded
 
 
+def test_strict_proxy_trims_prompt_tail_and_worker_restores_length() -> None:
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
+        reset_global_wire_stats,
+    )
+
+    req = _native_request(
+        30,
+        request_type="generation_only",
+        disagg_request_id=1 << 40,
+        ctx_request_id=777,
+        first_gen_tokens=[44],
+        schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+    )
+    req._prompt_tail_tokens = 2
+    proto = encode_generation_requests([req]).submit_batch.requests[0]
+    assert list(proto.prompt_tokens) == [7, 8]
+    assert proto.disagg.prompt_tail_omitted_tokens == 2
+
+    reset_global_wire_stats()
+    rebuilt = _send_and_decode(req, "strict")
+    assert rebuilt._prompt_trimmed_prefix == 2
+    assert rebuilt._prompt_token_ids_i32 is not None
+    assert rebuilt._prompt_token_ids_i32.tolist() == [7, 8]
+    assert rebuilt.prompt_len == req.prompt_len == 4
+    assert rebuilt.num_prompt_tokens == 4
+    with pytest.raises(RuntimeError, match="gen_prompt_tail_tokens"):
+        _ = rebuilt.prompt_token_ids
+    assert list(req.prompt_token_ids) == [5, 6, 7, 8]
+    assert get_global_wire_stats()["pickle_fallbacks"] == 0
+    reset_global_wire_stats()
+
+
+@pytest.mark.parametrize(
+    "phase,tokens,omitted,engine_limit,error",
+    [
+        (pb.common_pb2.PHASE_AGGREGATED, [4], 1, None, "requires generation_only"),
+        (pb.common_pb2.PHASE_CONTEXT_ONLY, [4], 1, None, "requires generation_only"),
+        (pb.common_pb2.PHASE_GENERATION_ONLY, [], 1, None, "non-empty tail"),
+        (pb.common_pb2.PHASE_GENERATION_ONLY, [4], 1 << 20, None, "exceeds max_seq_len"),
+        (pb.common_pb2.PHASE_GENERATION_ONLY, [4], 4, 4, "exceeds max_seq_len"),
+        (pb.common_pb2.PHASE_CONTEXT_ONLY, [1, 2, 3, 4], 0, 2, None),
+    ],
+)
+def test_worker_restores_only_valid_bounded_generation_tails(
+    phase: int,
+    tokens: list[int],
+    omitted: int,
+    engine_limit: int | None,
+    error: str | None,
+) -> None:
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import _decode_and_reconstruct_or_error
+
+    request = pb.request_pb2.Request(
+        handle=31,
+        phase=phase,
+        prompt_tokens=tokens,
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=1),
+    )
+    request.disagg.prompt_tail_omitted_tokens = omitted
+    worker = types.SimpleNamespace(
+        max_seq_len=engine_limit,
+        engine=types.SimpleNamespace(max_seq_len=engine_limit),
+    )
+    decoded = _decode_and_reconstruct_or_error(request, worker)
+    if error is not None:
+        assert isinstance(decoded, ErrorResponse)
+        assert error in decoded.error_msg
+    else:
+        assert decoded.prompt_token_ids == tokens
+
+
 @pytest.mark.parametrize("mode", ["auto", "strict"])
 def test_proxy_carries_disaggregated_requests(mode: str) -> None:
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
@@ -744,12 +818,12 @@ def test_proxy_falls_back_only_for_state_without_a_field() -> None:
 
 def test_worker_publishes_context_done_and_frontend_adopts_handoff() -> None:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
         reset_global_wire_stats,
         worker_publish_responses,
     )
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -1043,7 +1117,7 @@ def test_disagg_generation_only_omitted_first_token_and_cumulative_logprobs() ->
     """len(lp) == len(tokens) - 1 omits token 0 cleanly; len(lp) > len(tokens) truncates to tokens."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import GenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     # Case 1: generation_only without first_gen_log_probs -> 3 tokens, 2 dict logprobs.
@@ -1117,12 +1191,12 @@ def test_context_done_populates_log_probs_and_preserves_empty_and_none_rank() ->
     """CONTEXT_DONE populates res.log_probs (single & multi-beam), preserves {} and rank=None."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire import ChannelTag, pack_raw_frame
     from tensorrt_llm.executor.zmq_wire.disagg_codec import (
         decode_first_token_logprobs,
         encode_first_token_logprobs,
     )
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -1243,8 +1317,8 @@ def test_context_done_populates_log_probs_and_preserves_empty_and_none_rank() ->
 
 def test_ctx_chunk_stats_and_request_edge_cases() -> None:
     """Verify beam search width validation, ctx_chunks preservation, and unset dp_relax."""
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire.codec import uncarried_field_reason
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     # Explicit use_beam_search=True with best_of<=1 and no beam_width_array is now carried
@@ -3292,7 +3366,7 @@ def test_disagg_omitted_first_lp_flag_stripped_when_remaining_logprob_is_nan() -
 def test_context_only_handoff_first_gen_logits_populated_in_handle_response() -> None:
     """context_only RowExtra.handoff first_gen_logits is adopted by GenerationResultBase._handle_response."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     cpp = ZmqContextPhaseParams(
@@ -3346,8 +3420,8 @@ def test_context_result_takes_prompt_embeds_identity_from_the_request() -> None:
     import torch
 
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     _, embeds = build_prompt_embeds([1, 0, 2], torch.ones(1, 4), [False, True, False])
@@ -3459,7 +3533,7 @@ def test_handle_response_empty_first_gen_logits_falls_back_to_output_generation_
 
     from tensorrt_llm.bindings import executor as tllm_exec
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     cpp = ZmqContextPhaseParams(
@@ -3654,8 +3728,8 @@ def test_length_finished_multibeam_context_preserves_first_gen_logprobs_without_
 ):
     """LENGTH-finished multi-beam context result keeps first_gen_log_probs and leaves log_probs None."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire import ChannelTag, ZmqFinishReason, pack_raw_frame
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 

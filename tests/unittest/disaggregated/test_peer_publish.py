@@ -56,6 +56,7 @@ def _sending(rid: int = 42) -> TxSession:
         params=DisaggregatedParams(disagg_request_id=rid),
         sender=_stub_sender(),
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
 
 

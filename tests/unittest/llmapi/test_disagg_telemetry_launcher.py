@@ -49,7 +49,7 @@ def _mock_llmapi_modules(
     )
     monkeypatch.setitem(
         sys.modules,
-        "tensorrt_llm.llmapi.mpi_session",
+        "tensorrt_llm.executor.mpi_session",
         SimpleNamespace(split_mpi_env=split_mpi_env),
     )
 

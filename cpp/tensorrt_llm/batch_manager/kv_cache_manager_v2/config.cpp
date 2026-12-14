@@ -343,6 +343,11 @@ void KVCacheManagerConfig::validate() const
 
     poolRebalance.validate();
     hostMemBacking.validate();
+    if (levelQuotaPolicy != LevelQuotaPolicy::kFixed)
+    {
+        throw std::invalid_argument(
+            "KVCacheManagerConfig: only fixed level quotas (LevelQuotaPolicy::kFixed) are supported");
+    }
 
     // These mirror Python's KVCacheManagerConfig.__post_init__ asserts, so they
     // throw AssertionError (translated in the binding layer) rather than ValueError.

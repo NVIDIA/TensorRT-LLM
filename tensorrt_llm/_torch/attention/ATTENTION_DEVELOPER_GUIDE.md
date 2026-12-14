@@ -859,7 +859,9 @@ The FMHA package is split by role:
   The cache manager settles the layout of an NVFP4 DSA cache and publishes it
   as `mla_kv_cache_layout`. `TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT` defaults to
   `auto`: `DSACacheManagerV2` stores `fp8rope` records where generation reads
-  them in place. It keeps the `residual` layout, as `DSACacheManager` always
+  them in place. For aggregated serving, `auto` selects `residual` for the
+  target model's cache if the target declares `prefers_nvfp4_mla_residual_layout = True`.
+  It keeps the `residual` layout, as `DSACacheManager` always
   does, when the cache cannot hold records (a latent other than 512 + 64, a
   mixed-precision KV cache, or KV-cache offload, whose arena reads NVFP4
   latents with a block-scale pool) and when
@@ -1256,6 +1258,33 @@ Working rules:
 - Test fresh context, cached context, chunked context, and generation
   separately.
 - Any dispatch change touching `forward_context()` needs chunked-context tests.
+
+JIT kernels (PrimTS and other CuTe DSL kernels, FlashInfer, Triton) compile cold
+in every CI run, so a kernel test's cost is the number of distinct kernels it
+builds, not its problem size. One PrimTS specialization takes from a few seconds
+to over a minute to compile; running it takes milliseconds.
+
+- Count compiles, not cases. A new head count, head dim, page size, dtype, query
+  layout, or a plan that selects a different tile or split policy is a new
+  compile. Changing only tensor values, scales, or lengths under the same plan
+  is nearly free.
+- Parametrize over configurations that dispatch can reach, such as the gate in
+  `supports_dsv4_epilogue_fusion`, and reuse geometries across tests in a file
+  so they share compiled kernels.
+- In a test of one kernel or backend, compare against the Vanilla golden or a
+  PyTorch reference. Adding another JIT backend as a second comparison also
+  builds that backend's kernels; cross-backend consistency is checked in
+  `test_attention_backends.py`.
+- Test planning, caching, and dispatch logic with fakes rather than real
+  compiles.
+- Measure the cold and warm cost before adding a test: starting from an empty
+  `<dir>`, run
+  `TRTLLM_CACHE_DIR=<dir> TRTLLM_CUTE_DSL_CACHE_DIR=<dir>/cute_dsl_kernels pytest --durations=0 <file>`
+  twice. The first run is cold, the second warm. `TRTLLM_CACHE_DIR` does not
+  set `TRTLLM_CUTE_DSL_CACHE_DIR`, and it only fills in cache variables that are
+  unset, so unset `FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR` and
+  `CUTE_DSL_CACHE_DIR` first; see
+  [Unified Cache for Compiled Artifacts](../../../docs/source/llm-api/index.md#unified-cache-for-compiled-artifacts).
 
 Keep reusable sparse computation in the root `test_sparse_mla_forward.py`,
 `test_sparse_mqa_gqa.py`, and `test_sparse_mha.py` modules. Shared framework

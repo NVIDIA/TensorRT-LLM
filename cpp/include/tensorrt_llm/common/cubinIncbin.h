@@ -38,11 +38,23 @@
 // invocation.
 //
 // Layout of emitted data:
-//   * `.section .rodata.tllm_incbin.<asm_data>`, 64-byte aligned
-//   * `.incbin "<file>"` pulls the raw bytes verbatim
-//   * `<asm_end>` is a label one byte past the end (also exported)
-//   * `<asm_len>` is a 32-bit little-endian byte count, stored in the same
-//     `.rodata` section right after the data (4-byte aligned)
+//   * On x86_64:
+//       - `.pushsection .lrodata.tllm_incbin.<asm_data>,"al",@progbits`
+//         (64-byte aligned) carries `<asm_data>`, `.incbin "<file>"`, and
+//         `<asm_end>` (one byte past the end). `SHF_X86_64_LARGE` (`"l"`)
+//         allows linkers to place large cubin payloads outside the 2 GiB
+//         `R_X86_64_PC32` window under `-mcmodel=medium`. Clang versions
+//         below 17 lack the `"l"` letter flag in the integrated assembler and
+//         emit the equivalent numeric flag `"0x10000002"`
+//         (`SHF_X86_64_LARGE | SHF_ALLOC`).
+//       - `.pushsection .rodata.tllm_incbin.<asm_len>,"a",@progbits`
+//         (4-byte aligned) carries `<asm_len>` (32-bit little-endian byte
+//         count) in regular `.rodata` so `-mcmodel=medium` small-data reads
+//         of `extern unsigned int const *_len` stay within the 2 GiB window.
+//   * On aarch64:
+//       - `.pushsection .rodata.tllm_incbin.<asm_data>,"a",@progbits`
+//         (64-byte aligned) carries `<asm_data>`, `.incbin "<file>"`,
+//         `<asm_end>`, and the 4-byte aligned `<asm_len>`.
 //
 // All three labels are global so consumer translation units can reference
 // them. None are marked `.hidden` -- visibility control belongs in the
@@ -70,9 +82,25 @@ static_assert(sizeof(unsigned int) == 4, "Unsupported platform: sizeof(int) != 4
 // Internal helper: emit the asm block + section housekeeping. ASM_DATA,
 // ASM_END, ASM_LEN are *string literals* containing the linker symbol names
 // the asm block defines. FILENAME is the .cubin path.
+#if defined(__x86_64__)
+#define TLLM_INCBIN_DATA_SECTION(ASM_DATA) ".lrodata.tllm_incbin." ASM_DATA
+#if defined(__clang__) && __clang_major__ < 17
+#define TLLM_INCBIN_DATA_SECTION_FLAGS "0x10000002"
+#else
+#define TLLM_INCBIN_DATA_SECTION_FLAGS "al"
+#endif
+#define TLLM_INCBIN_LEN_SECTION_SWITCH(ASM_LEN)                                                                        \
+    ".popsection\n"                                                                                                    \
+    ".pushsection .rodata.tllm_incbin." ASM_LEN ",\"a\",@progbits\n"
+#else
+#define TLLM_INCBIN_DATA_SECTION(ASM_DATA) ".rodata.tllm_incbin." ASM_DATA
+#define TLLM_INCBIN_DATA_SECTION_FLAGS "a"
+#define TLLM_INCBIN_LEN_SECTION_SWITCH(ASM_LEN) ""
+#endif
+
 #define TLLM_INCBIN_ASM_BLOCK(ASM_DATA, ASM_END, ASM_LEN, FILENAME)                                                    \
-    __asm__(".section .rodata.tllm_incbin." ASM_DATA                                                                   \
-            ",\"a\"\n"                                                                                                 \
+    __asm__(".pushsection " TLLM_INCBIN_DATA_SECTION(ASM_DATA) ",\"" TLLM_INCBIN_DATA_SECTION_FLAGS                    \
+                                                               "\",@progbits\n"                                        \
             ".balign 64\n"                                                                                             \
             ".global " ASM_DATA                                                                                        \
             "\n"                                                                                                       \
@@ -84,6 +112,9 @@ static_assert(sizeof(unsigned int) == 4, "Unsupported platform: sizeof(int) != 4
             "\n"                                                                                                       \
             ".type " ASM_END ", @object\n" ASM_END                                                                     \
             ":\n"                                                                                                      \
+            ".size " ASM_DATA ", " ASM_END " - " ASM_DATA                                                              \
+            "\n"                                                                                                       \
+            TLLM_INCBIN_LEN_SECTION_SWITCH(ASM_LEN)                                                                    \
             ".balign 4\n"                                                                                              \
             ".global " ASM_LEN                                                                                         \
             "\n"                                                                                                       \
@@ -93,7 +124,7 @@ static_assert(sizeof(unsigned int) == 4, "Unsupported platform: sizeof(int) != 4
             ":\n"                                                                                                      \
             ".int " ASM_END " - " ASM_DATA                                                                             \
             "\n"                                                                                                       \
-            ".previous\n")
+            ".popsection\n")
 
 // Flat-symbol form. SYMBOL must be a valid C identifier and unique within
 // the final link. Emits `<SYMBOL>`, `<SYMBOL>_end`, `<SYMBOL>_len` with
