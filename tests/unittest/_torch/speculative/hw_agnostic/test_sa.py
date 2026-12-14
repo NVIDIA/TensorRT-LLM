@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import gc
 import unittest
 
 import pytest
@@ -11,49 +12,127 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.suffix_automaton import SAConfig, SuffixAutomatonManager
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, SADecodingConfig
 
+# Repetitive prompt that encourages multi-token SA acceptance.
+SA_PROMPTS = [
+    "Count from 1 to 50: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, "
+    "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, "
+    "34, 35,",
+]
+SA_SAMPLING_PARAMS = SamplingParams(
+    max_tokens=64, ignore_eos=True, temperature=0, return_perf_metrics=True
+)
 
-def get_perf_metrics(result):
-    """Extract performance metrics from result using built-in request_perf_metrics."""
-    metrics = {}
-    if result.outputs and result.outputs[0].request_perf_metrics:
-        perf = result.outputs[0].request_perf_metrics
-        timing = perf.timing_metrics
-        # Convert timedelta to seconds
-        metrics["arrival_time"] = timing.arrival_time.total_seconds()
-        metrics["first_token_time"] = timing.first_token_time.total_seconds()
-        metrics["last_token_time"] = timing.last_token_time.total_seconds()
-        # Calculate TTFT and E2E latency
-        metrics["ttft"] = metrics["first_token_time"] - metrics["arrival_time"]
-        metrics["e2e"] = metrics["last_token_time"] - metrics["arrival_time"]
-    return metrics
+
+def _sa_common_config(disable_overlap_scheduler: bool, use_cuda_graph: bool) -> dict:
+    return dict(
+        model=llm_models_root() / "llama-3.1-model" / "Meta-Llama-3.1-8B",
+        backend="pytorch",
+        attn_backend="TRTLLM",
+        disable_overlap_scheduler=disable_overlap_scheduler,
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[1]) if use_cuda_graph else None,
+        max_batch_size=1,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=2048),
+        max_num_tokens=1024,
+        enable_iter_perf_stats=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
+    """Compute greedy reference outputs once for (overlap, cuda_graph) combinations."""
+    total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+    if total_mem_gb < 20:
+        pytest.skip("Not enough memory to load target model")
+
+    refs: dict[tuple[bool, bool], list[str]] = {}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        for disable_overlap in (False, True):
+            llm_ref = LLM(**_sa_common_config(disable_overlap, use_cuda_graph=True))
+            try:
+                graphs = llm_ref._executor.engine.model_engine._runner._graphs
+                refs[(disable_overlap, True)] = [
+                    r.outputs[0].text for r in llm_ref.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                ]
+                with graphs.no_cuda_graph():
+                    refs[(disable_overlap, False)] = [
+                        r.outputs[0].text for r in llm_ref.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                    ]
+                graphs = None
+            finally:
+                llm_ref.shutdown()
+                del llm_ref
+                gc.collect(2)
+                torch.cuda.empty_cache()
+    return refs
+
+
+def _collect_iter_stats(llm: LLM) -> list[dict]:
+    """Drain iteration stats as dicts in single-process mode (via fetch_stats)."""
+    return [
+        entry.to_dict() if hasattr(entry, "to_dict") else entry
+        for entry in llm._executor.fetch_stats()
+    ]
+
+
+def _verify_sa_outputs(
+    generated_text_spec: list[str],
+    generated_text_ref: list[str],
+    stats: list[dict],
+) -> None:
+    for i, (text_spec, text_ref) in enumerate(
+        zip(generated_text_spec, generated_text_ref, strict=True)
+    ):
+        assert text_spec == text_ref, (
+            f"Prompt {i}: Spec decode result differs from baseline.\n"
+            f"Spec: {text_spec}\nRef: {text_ref}"
+        )
+
+    iterations_with_spec = [
+        stat["specDecodingStats"]
+        for stat in stats
+        if "specDecodingStats" in stat and stat["specDecodingStats"].get("numDraftTokens", 0) > 0
+    ]
+    assert len(iterations_with_spec) > 0, (
+        f"SA should have iterations with specDecodingStats. "
+        f"Got {len(stats)} total stats but 0 with draft tokens."
+    )
+
+    total_draft = sum(s["numDraftTokens"] for s in iterations_with_spec)
+    total_accepted = sum(s["numAcceptedTokens"] for s in iterations_with_spec)
+    assert total_draft > 0, "SA should produce draft tokens"
+    assert total_accepted > 0, (
+        f"SA should accept some draft tokens. "
+        f"Got {total_accepted} accepted out of {total_draft} drafted"
+    )
+    assert any(s["acceptanceLength"] > 1.0 for s in iterations_with_spec), (
+        "Expected at least one iteration with acceptanceLength > 1 for repetitive pattern"
+    )
 
 
 # Test parameter combinations:
 # - disable_overlap_scheduler: Controls scheduler mode (False=overlap enabled)
-# - use_cuda_graph: Whether to use CUDA graph capture
-# - attn_backend: Attention implementation (TRTLLM only - FLASHINFER not supported)
 # - max_matching_ngram_size: SA matching mode (2=fixed size, -1=longest match)
+# - exercise_cuda_graph: True tests both CUDA graph and eager via no_cuda_graph() on one engine
 #
 # NOTE: FLASHINFER target decode supports multiple queries per request, but
 # non-shared one-engine modes still require a separate draft KV cache. The
 # draft KV metadata/manager swap is currently implemented only for TRTLLM
 # attention. Shared-target-KV modes use a separate FlashInfer metadata view.
 @pytest.mark.parametrize(
-    "disable_overlap_scheduler,use_cuda_graph,attn_backend,max_matching_ngram_size",
+    "disable_overlap_scheduler,max_matching_ngram_size,exercise_cuda_graph",
     [
-        [False, False, "TRTLLM", 2],
-        [False, True, "TRTLLM", 2],
-        [True, False, "TRTLLM", 2],
-        [True, True, "TRTLLM", 2],
-        [False, False, "TRTLLM", -1],
+        (False, 2, True),
+        (True, 2, True),
+        (False, -1, False),
     ],
 )
 @pytest.mark.high_cuda_memory
 def test_llama_sa(
+    llama_sa_ref_outputs: dict[tuple[bool, bool], list[str]],
     disable_overlap_scheduler: bool,
-    use_cuda_graph: bool,
-    attn_backend: str,
     max_matching_ngram_size: int,
+    exercise_cuda_graph: bool,
 ):
     """Test SA (Suffix Automaton) speculative decoding correctness and acceptance rate.
 
@@ -62,155 +141,48 @@ def test_llama_sa(
     2. SA drafting produces draft tokens that get accepted
     3. Multi-token acceptance occurs (acceptanceLength > 1)
     """
-    total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-    if total_mem_gb < 20:
-        pytest.skip("Not enough memory to load target model")
-
-    print(
-        f"\nTest config: disable_overlap_scheduler={disable_overlap_scheduler}, "
-        f"use_cuda_graph={use_cuda_graph}, attn_backend={attn_backend}, "
-        f"max_matching_ngram_size={max_matching_ngram_size}"
-    )
-
-    max_batch_size = 1
-    max_draft_len = 4
-    kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_tokens=8192)
-    cuda_graph_config = CudaGraphConfig(batch_sizes=[1]) if use_cuda_graph else None
-
-    llm_common_config = dict(
-        model=llm_models_root() / "llama-3.1-model" / "Meta-Llama-3.1-8B",
-        backend="pytorch",
-        attn_backend=attn_backend,
-        disable_overlap_scheduler=disable_overlap_scheduler,
-        cuda_graph_config=cuda_graph_config,
-        max_batch_size=max_batch_size,
-        kv_cache_config=kv_cache_config,
-        max_num_tokens=2048,
-        enable_iter_perf_stats=True,
-    )
-
     spec_config = SADecodingConfig(
-        max_draft_len=max_draft_len,
+        max_draft_len=4,
         max_matching_ngram_size=max_matching_ngram_size,
     )
 
-    # Use prompts that encourage repetitive patterns for better SA/ngram matching
-    prompts = [
-        "Count from 1 to 50: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, "
-        "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, "
-        "34, 35,",
-    ]
-    # Enable perf metrics collection via return_perf_metrics=True
-    sampling_params = SamplingParams(
-        max_tokens=64, ignore_eos=True, temperature=0, return_perf_metrics=True
-    )
-
-    # Run with speculative decoding
-    llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
-    results_spec = llm_spec.generate(prompts, sampling_params)
-    generated_text_spec = [result.outputs[0].text for result in results_spec]
-
-    # Get spec decoding stats before shutdown
-    stats = llm_spec.get_stats(timeout=5)
-    iterations_with_spec = []
-    for stat in stats:
-        if "specDecodingStats" in stat:
-            spec_stats = stat["specDecodingStats"]
-            if spec_stats.get("numDraftTokens", 0) > 0:
-                iterations_with_spec.append(spec_stats)
-
-    # Get perf metrics using built-in request_perf_metrics
-    spec_metrics = get_perf_metrics(results_spec[0]) if results_spec else {}
-
-    llm_spec.shutdown()
-
-    # Run reference without speculative decoding
-    llm_ref = LLM(**llm_common_config)
-    results_ref = llm_ref.generate(prompts, sampling_params)
-    generated_text_ref = [result.outputs[0].text for result in results_ref]
-
-    # Get perf metrics for reference
-    ref_metrics = get_perf_metrics(results_ref[0]) if results_ref else {}
-
-    llm_ref.shutdown()
-
-    # Verify 1: Identical results (correctness)
-    for i, (text_spec, text_ref) in enumerate(zip(generated_text_spec, generated_text_ref)):
-        assert text_spec == text_ref, (
-            f"Prompt {i}: Spec decode result differs from baseline.\n"
-            f"Spec: {text_spec}\nRef: {text_ref}"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        llm_spec = LLM(
+            **_sa_common_config(disable_overlap_scheduler, use_cuda_graph=exercise_cuda_graph),
+            speculative_config=spec_config,
         )
-    print("Correctness verified: spec decode matches baseline")
+        try:
+            if exercise_cuda_graph:
+                graphs = llm_spec._executor.engine.model_engine._runner._graphs
+                results_graph = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                text_graph = [r.outputs[0].text for r in results_graph]
+                stats_graph = _collect_iter_stats(llm_spec)
+                with graphs.no_cuda_graph():
+                    results_eager = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                    text_eager = [r.outputs[0].text for r in results_eager]
+                    stats_eager = _collect_iter_stats(llm_spec)
+                graphs = None
+            else:
+                text_graph = None
+                stats_graph = []
+                results_eager = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                text_eager = [r.outputs[0].text for r in results_eager]
+                stats_eager = _collect_iter_stats(llm_spec)
+        finally:
+            llm_spec.shutdown()
+            del llm_spec
+            gc.collect(2)
+            torch.cuda.empty_cache()
 
-    # Verify 2: Spec decoding stats show drafting occurred
-    assert len(iterations_with_spec) > 0, (
-        f"SA should have iterations with specDecodingStats. "
-        f"Got {len(stats)} total stats but 0 with draft tokens."
+    if exercise_cuda_graph:
+        _verify_sa_outputs(
+            text_graph, llama_sa_ref_outputs[(disable_overlap_scheduler, True)], stats_graph
+        )
+    _verify_sa_outputs(
+        text_eager, llama_sa_ref_outputs[(disable_overlap_scheduler, False)], stats_eager
     )
 
-    total_draft = sum(s["numDraftTokens"] for s in iterations_with_spec)
-    total_accepted = sum(s["numAcceptedTokens"] for s in iterations_with_spec)
-    avg_acceptance_len = sum(s["acceptanceLength"] for s in iterations_with_spec) / len(
-        iterations_with_spec
-    )
-
-    print("Spec decoding stats:")
-    print(f"  Iterations with drafting: {len(iterations_with_spec)}")
-    print(f"  Total draft tokens: {total_draft}")
-    print(f"  Total accepted tokens: {total_accepted}")
-    print(f"  Average acceptance length: {avg_acceptance_len:.2f}")
-    print(f"  Acceptance rate: {total_accepted / total_draft * 100:.1f}%")
-
-    assert total_draft > 0, "SA should produce draft tokens"
-    assert total_accepted > 0, (
-        f"SA should accept some draft tokens. "
-        f"Got {total_accepted} accepted out of {total_draft} drafted"
-    )
-
-    # Verify 3: Multi-token acceptance (acceptanceLength > 1)
-    has_multi_token_acceptance = any(s["acceptanceLength"] > 1.0 for s in iterations_with_spec)
-    print(f"  Has multi-token acceptance: {has_multi_token_acceptance}")
-
-    assert has_multi_token_acceptance, (
-        "Expected at least one iteration with acceptanceLength > 1 for repetitive pattern"
-    )
-
-    # Print performance comparison using built-in metrics
-    print("\n" + "=" * 70)
-    print("PERFORMANCE COMPARISON (using request_perf_metrics)")
-    print("=" * 70)
-    print(
-        f"Config: overlap_scheduler={'enabled' if not disable_overlap_scheduler else 'disabled'}, "
-        f"cuda_graph={'enabled' if use_cuda_graph else 'disabled'}"
-    )
-    print("-" * 70)
-    print(f"{'Metric':<30} {'Spec Decoding':<20} {'Reference':<20}")
-    print("-" * 70)
-
-    # Print TTFT (Time to First Token)
-    ttft_spec = spec_metrics.get("ttft", None)
-    ttft_ref = ref_metrics.get("ttft", None)
-    ttft_spec_str = f"{ttft_spec * 1000:.2f} ms" if ttft_spec else "N/A"
-    ttft_ref_str = f"{ttft_ref * 1000:.2f} ms" if ttft_ref else "N/A"
-    print(f"{'TTFT':<30} {ttft_spec_str:<20} {ttft_ref_str:<20}")
-
-    # Print E2E latency
-    e2e_spec = spec_metrics.get("e2e", None)
-    e2e_ref = ref_metrics.get("e2e", None)
-    e2e_spec_str = f"{e2e_spec * 1000:.2f} ms" if e2e_spec else "N/A"
-    e2e_ref_str = f"{e2e_ref * 1000:.2f} ms" if e2e_ref else "N/A"
-    print(f"{'E2E Latency':<30} {e2e_spec_str:<20} {e2e_ref_str:<20}")
-
-    # Calculate and print speedup
-    if e2e_spec and e2e_ref and e2e_spec > 0:
-        speedup = e2e_ref / e2e_spec
-        print("-" * 70)
-        print(f"{'Speedup (E2E)':<30} {speedup:.2f}x")
-    print("=" * 70 + "\n")
-
-    # Synchronize CUDA to catch any async memory errors before test completes.
-    # This ensures errors are attributed to this test rather than propagating
-    # to subsequent tests.
     torch.cuda.synchronize()
 
 
@@ -463,6 +435,7 @@ class TestSADisaggGenInit:
             manager.shutdown()
 
 
+@pytest.mark.cpu_only
 class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
     """seed_kda_replay_caches_for_disagg_gen must mirror
     _sync_kda_replay_conv_window for transferred requests: committed conv

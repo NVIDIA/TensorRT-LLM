@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import unittest
 
 import pytest
@@ -23,32 +24,37 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.ngram import NGramPoolManager
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, NGramDecodingConfig
 
+PROMPTS = [
+    "The capital of France is",
+    "The president of the United States is",
+]
+SAMPLING_PARAMS = SamplingParams(max_tokens=32, ignore_eos=True)
+
 
 # TODO: add disable_overlap_scheduler=False
-@pytest.mark.parametrize(
-    "disable_overlap_scheduler,use_cuda_graph,attn_backend",
-    [[True, False, "TRTLLM"], [True, True, "TRTLLM"], [True, False, "FLASHINFER"]],
-)
+@pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 @pytest.mark.high_cuda_memory
-def test_llama_ngram(disable_overlap_scheduler: bool, use_cuda_graph: bool, attn_backend: str):
+def test_llama_ngram(attn_backend: str):
+    """Verify NGram spec decode parity (eager + CUDA graph for TRTLLM, eager for FLASHINFER)."""
     total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     if total_mem_gb < 20:
         pytest.skip("Not enough memory to load target model")
 
     max_batch_size = 2
     max_draft_len = 4
-    kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_tokens=8192)
+    use_cuda_graph = attn_backend == "TRTLLM"
+    kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_tokens=2048)
     cuda_graph_config = CudaGraphConfig(batch_sizes=[1]) if use_cuda_graph else None
 
     llm_common_config = dict(
         model=llm_models_root() / "llama-3.1-model" / "Meta-Llama-3.1-8B",
         backend="pytorch",
         attn_backend=attn_backend,
-        disable_overlap_scheduler=disable_overlap_scheduler,
+        disable_overlap_scheduler=True,
         cuda_graph_config=cuda_graph_config,
         max_batch_size=max_batch_size,
         kv_cache_config=kv_cache_config,
-        max_num_tokens=2048,
+        max_num_tokens=1024,
     )
 
     spec_config = NGramDecodingConfig(
@@ -59,25 +65,55 @@ def test_llama_ngram(disable_overlap_scheduler: bool, use_cuda_graph: bool, attn
         is_public_pool=True,
     )
 
-    prompts = [
-        "The capital of France is",
-        "The president of the United States is",
-    ]
-    sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
+        try:
+            if use_cuda_graph:
+                graphs = llm_spec._executor.engine.model_engine._runner._graphs
+                spec_graph = [
+                    r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
+                ]
+                with graphs.no_cuda_graph():
+                    spec_eager = [
+                        r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
+                    ]
+                graphs = None
+            else:
+                spec_graph = None
+                spec_eager = [
+                    r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
+                ]
+        finally:
+            llm_spec.shutdown()
+            del llm_spec
+            gc.collect(2)
+            torch.cuda.empty_cache()
 
-    llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
-    results_spec = llm_spec.generate(prompts, sampling_params)
-    generated_text_spec = [result.outputs[0].text for result in results_spec]
-    llm_spec.shutdown()
+        llm_ref = LLM(**llm_common_config)
+        try:
+            if use_cuda_graph:
+                graphs = llm_ref._executor.engine.model_engine._runner._graphs
+                ref_graph = [r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)]
+                with graphs.no_cuda_graph():
+                    ref_eager = [
+                        r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)
+                    ]
+                graphs = None
+            else:
+                ref_graph = None
+                ref_eager = [r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)]
+        finally:
+            llm_ref.shutdown()
+            del llm_ref
+            gc.collect(2)
+            torch.cuda.empty_cache()
 
-    llm_ref = LLM(**llm_common_config)
-    results_ref = llm_ref.generate(prompts, sampling_params)
-    generated_text_ref = [result.outputs[0].text for result in results_ref]
-    llm_ref.shutdown()
-
-    for text_spec, text_ref in zip(generated_text_spec, generated_text_ref):
-        # The spec decode algorithm currently guarantees identical results
+    for text_spec, text_ref in zip(spec_eager, ref_eager, strict=True):
         assert text_spec == text_ref
+    if use_cuda_graph:
+        for text_spec, text_ref in zip(spec_graph, ref_graph, strict=True):
+            assert text_spec == text_ref
 
 
 @pytest.mark.cpu_only
