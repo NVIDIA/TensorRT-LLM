@@ -275,9 +275,23 @@ public:
     void adjustCacheLevel(CacheLevel level, std::optional<size_t> newQuota,
         TypedVec<PoolGroupIndex, float> const& ratioList,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages);
+    //! Best-effort non-relocating resize of \p level toward \p targetQuota. Safe while ACTIVE KvCaches exist:
+    //! shrinking only drops tail DROPPABLE pages and free slots above the highest non-droppable local slot index
+    //! (and above each pool group's minimum slot floor), and expanding grows tail backing without relocating pages,
+    //! stepping down on allocation failure. Returns true if the level quota reached \p targetQuota or moved toward it.
+    bool adjustCacheLevelBestEfforts(
+        CacheLevel level, size_t targetQuota, TypedVec<PoolGroupIndex, float> const& ratioList);
     void shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
         std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId = LocalityDomainId{0});
+    //! Non-relocating tail shrink of one (poolGroup, localityDomain) toward \p minTargetSlots. Drops only tail
+    //! DROPPABLE pages above the highest non-droppable local slot index and returns the resulting slot count.
+    SlotCount shrinkPoolGroupTailNoRelocate(CacheLevel level, PoolGroupIndex pgIdx, SlotCount minTargetSlots,
+        LocalityDomainId localityDomainId = LocalityDomainId{0});
     void expandPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
+        LocalityDomainId localityDomainId = LocalityDomainId{0});
+    //! Best-effort expand of one (poolGroup, localityDomain) toward \p targetNumSlots, stepping down on OOM.
+    //! Returns the resulting slot count.
+    SlotCount expandPoolGroupBestEfforts(CacheLevel level, PoolGroupIndex pgIdx, SlotCount targetNumSlots,
         LocalityDomainId localityDomainId = LocalityDomainId{0});
 
     // ---- Migration ---------------------------------------------------------

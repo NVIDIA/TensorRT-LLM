@@ -375,6 +375,16 @@ public:
 
     // ---- Resize -----------------------------------------------------------
 
+    //! Resize \p level toward \p quota bytes.
+    //!
+    //! When \p bestEfforts is false, every living KvCache must be SUSPENDED because shrinking may
+    //! defragment and relocate pages; returns true only if the exact target quota is applied.
+    //!
+    //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
+    //! relocated. Shrinking reclaims only tail free slots and DROPPABLE pages above the highest
+    //! immovable slot (respecting min-slot constraints), and expanding grows tail backing while
+    //! stepping down on allocation failure. Returns true if the level reached \p quota or made
+    //! progress toward it (inspect getQuota(level) for the resulting quota).
     bool resize(CacheLevel level, size_t quota, bool bestEfforts = false);
     size_t getQuota(CacheLevel level) const;
 

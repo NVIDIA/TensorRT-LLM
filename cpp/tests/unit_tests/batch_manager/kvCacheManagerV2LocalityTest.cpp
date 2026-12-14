@@ -576,4 +576,39 @@ TEST_F(KvCacheManagerV2MockLocalityTest, AllocationEvictsItsOwnDomainBeforeSpill
     cache->close();
 }
 
+TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossDomains)
+{
+    auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig());
+    auto const lg = manager->getLayerGroupId(LayerId{0});
+    auto const initialQuota = manager->getQuota(kHotLevel);
+
+    auto cache0 = createOn(*manager, 0);
+    auto cache1 = createOn(*manager, 1);
+    ASSERT_TRUE(cache0->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache1->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache0->resize(64));
+    ASSERT_TRUE(cache1->resize(64));
+
+    auto copyPages = [&](KvCache const& cache)
+    {
+        auto const span = cache.getBasePageIndices(lg);
+        return std::vector<int>(span.begin(), span.end());
+    };
+    auto const pages0Before = copyPages(*cache0);
+    auto const pages1Before = copyPages(*cache1);
+
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota / 2, /*bestEfforts=*/true));
+    EXPECT_LT(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(copyPages(*cache0), pages0Before);
+    EXPECT_EQ(copyPages(*cache1), pages1Before);
+
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(copyPages(*cache0), pages0Before);
+    EXPECT_EQ(copyPages(*cache1), pages1Before);
+
+    cache0->close();
+    cache1->close();
+}
+
 } // namespace

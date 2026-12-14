@@ -8810,6 +8810,45 @@ class TestResizeQuota(TestKVCacheManagerV2):
             kv_cache.close()
         self.manager.shutdown()
 
+    def test_resize_quota_best_efforts_with_active_cache(self) -> None:
+        self.prepare(64 << 20, 0, 0, 2, None, 0, tokens_per_block=32, kv_buf_size=262144)
+        gpu_level = CacheLevel(0)
+        tokens_per_block = self.cfg.tokens_per_block
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        initial_quota = self.manager.get_quota(gpu_level)
+        lg = self.manager.get_layer_group_id(LayerId(0))
+
+        # Hold low-index pages in an ACTIVE cache while committing DROPPABLE blocks into higher slots.
+        active = self.manager.create_kv_cache()
+        self.assertTrue(active.resume(stream))
+        self.assertTrue(active.resize(tokens_per_block * 2))
+        active_pages_before = list(active.get_base_page_indices(lg))
+
+        with self.assertRaises(RuntimeError):
+            self.manager.resize(gpu_level, 16 << 20, best_efforts=False)
+
+        seed = self.manager.create_kv_cache()
+        self.assertTrue(seed.resume(stream))
+        seed_tokens = [self.next_token() for _ in range(tokens_per_block * 24)]
+        self.assertTrue(seed.resize(len(seed_tokens)))
+        seed.commit(seed_tokens)
+        seed.close()
+
+        self.assertTrue(self.manager.resize(gpu_level, 16 << 20, best_efforts=True))
+        shrunk_quota = self.manager.get_quota(gpu_level)
+        self.assertLess(shrunk_quota, initial_quota)
+        self.assertLessEqual(shrunk_quota, 16 << 20)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+
+        # Best-effort expand restores quota while the cache remains ACTIVE.
+        self.assertTrue(self.manager.resize(gpu_level, initial_quota, best_efforts=True))
+        self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+
+        active.close()
+        self.manager.shutdown()
+
 
 class TestHeteroTokensPerBlock(TestKVCacheManagerV2):
     def test_hetero_tokens_per_block(self) -> None:

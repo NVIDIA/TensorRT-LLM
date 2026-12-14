@@ -1711,4 +1711,156 @@ TEST(KvCacheManagerV2ColdPageTest, SparseHistoryPassesThroughTheCodec)
     page->readyEvent.synchronize();
 }
 
+//! Best-effort resize must work while an ACTIVE KvCache exists without relocating any HELD/LOCKED
+//! page: tail free slots and DROPPABLE committed pages above the highest immovable slot are
+//! reclaimed and returned to the CUDA driver, while the ACTIVE cache's page indices and GPU data
+//! stay intact, and best-effort expand can grow the GPU quota back while still ACTIVE.
+TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    FuncGuard streamGuard([&] { cudaStreamDestroy(stream); });
+
+    constexpr size_t kInitialQuota = size_t{64} << 20;
+    constexpr size_t kShrinkTarget = size_t{16} << 20;
+    constexpr size_t kSlotBufBytes = size_t{512} << 10; // 1 MiB per slot across K+V
+
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = 16;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{kInitialQuota});
+    AttentionLayerConfig layer;
+    layer.layerId = LayerId{0};
+    layer.buffers.push_back(BufferConfig{DataRole{"key"}, kSlotBufBytes});
+    layer.buffers.push_back(BufferConfig{DataRole{"value"}, kSlotBufBytes});
+    config.layers.emplace_back(std::move(layer));
+
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto& storage = manager->storage();
+    auto const lg = manager->getLayerGroupId(LayerId{0});
+    auto const pgIdx = storage.getPoolGroupIndex(kHotLevel, lg);
+    auto const initialQuota = manager->getQuota(kHotLevel);
+    ASSERT_GE(initialQuota, kInitialQuota);
+
+    auto copyPages = [](Span<int const> span) { return std::vector<int>(span.begin(), span.end()); };
+
+    // Create an ACTIVE cache holding slots at the front of the pool and stamp its first slot.
+    auto active = manager->createKvCache({}, {}, 1);
+    ASSERT_TRUE(active->resume(stream));
+    ASSERT_TRUE(active->resize(config.tokensPerBlock * 2));
+    auto const activePagesBefore = copyPages(active->getBasePageIndices(lg));
+    ASSERT_EQ(activePagesBefore.size(), 2U);
+    auto const slot0Addr
+        = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, SlotId{activePagesBefore[0]}, PoolIndex{0}));
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(slot0Addr), 0x5A, kSlotBufBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    // Strict resize must still reject ACTIVE caches.
+    EXPECT_THROW(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/false), std::exception);
+
+    // Commit DROPPABLE blocks into higher slots so tail shrink must drop them without relocating `active`.
+    {
+        auto seed = manager->createKvCache({}, {}, 2);
+        ASSERT_TRUE(seed->resume(stream));
+        constexpr int kSeedBlocks = 32;
+        ASSERT_TRUE(seed->resize(config.tokensPerBlock * kSeedBlocks));
+        std::vector<TokenIdExt> seedTokens;
+        seedTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kSeedBlocks));
+        for (int i = 0; i < config.tokensPerBlock * kSeedBlocks; ++i)
+        {
+            seedTokens.emplace_back(TokenId{1000 + i});
+        }
+        seed->commit(TokenSpan{seedTokens.data(), static_cast<int>(seedTokens.size())});
+        seed->close();
+    }
+
+    size_t freeBeforeShrink = 0;
+    size_t totalGpuMem = 0;
+    ASSERT_EQ(cudaMemGetInfo(&freeBeforeShrink, &totalGpuMem), cudaSuccess);
+
+    EXPECT_TRUE(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/true));
+    auto const shrunkQuota = manager->getQuota(kHotLevel);
+    EXPECT_LT(shrunkQuota, initialQuota);
+    EXPECT_LE(shrunkQuota, kShrinkTarget);
+
+    // Physical VMM chunks must have been released back to the CUDA driver.
+    size_t freeAfterShrink = 0;
+    ASSERT_EQ(cudaMemGetInfo(&freeAfterShrink, &totalGpuMem), cudaSuccess);
+    EXPECT_GT(freeAfterShrink, freeBeforeShrink);
+
+    // The ACTIVE cache's page indices and payload must be untouched.
+    EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+    std::vector<uint8_t> hostBuf(kSlotBufBytes, 0);
+    ASSERT_EQ(
+        cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(slot0Addr), kSlotBufBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [](uint8_t b) { return b == 0x5A; }));
+
+    // Best-effort expand while ACTIVE must restore the original quota without relocating pages.
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+
+    // Pin a high slot in an ACTIVE cache and verify best-effort shrink stops above it instead of relocating.
+    auto highPin = manager->createKvCache({}, {}, 3);
+    ASSERT_TRUE(highPin->resume(stream));
+    SlotCount const totalSlots = storage.getStatistics(kHotLevel, pgIdx).total;
+    ASSERT_TRUE(highPin->resize(config.tokensPerBlock * static_cast<int>(totalSlots - 2)));
+    auto const highPinPages = copyPages(highPin->getBasePageIndices(lg));
+    EXPECT_FALSE(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(copyPages(highPin->getBasePageIndices(lg)), highPinPages);
+
+    highPin->close();
+
+    // Multi-group / partial-shrink & chunk-boundary free-run check:
+    // Hold a slot halfway through the pool and commit DROPPABLE blocks after it; shrink toward a
+    // target below the held slot must stop at the chunk boundary covering the held slot (not
+    // dropping DROPPABLE pages inside the same pinned chunk, and dropping DROPPABLE pages in higher chunks).
+    auto midHold = manager->createKvCache({}, {}, 4);
+    ASSERT_TRUE(midHold->resume(stream));
+    ASSERT_TRUE(midHold->resize(config.tokensPerBlock * 20));
+    auto const midHoldPages = copyPages(midHold->getBasePageIndices(lg));
+    size_t const midQuotaTarget = size_t{8} << 20;
+    EXPECT_TRUE(manager->resize(kHotLevel, midQuotaTarget, /*bestEfforts=*/true));
+    auto const partialQuota = manager->getQuota(kHotLevel);
+    EXPECT_LT(partialQuota, initialQuota);
+    EXPECT_GT(partialQuota, midQuotaTarget);
+    EXPECT_EQ(copyPages(midHold->getBasePageIndices(lg)), midHoldPages);
+    EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+
+    // Best-effort expand back up from the partial quota while two ACTIVE caches exist.
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+
+    midHold->close();
+    active->close();
+}
+
+//! Best-effort expand past a host tier's max_quota clamps to max_quota without failing, and
+//! returns false only when already at the bound and no progress is possible.
+TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    constexpr size_t kQuota = size_t{64} << 20;
+    constexpr size_t kMaxQuota = size_t{128} << 20;
+
+    auto config = makeSplitColdGroupingConfig();
+    config.cacheTiers[1] = HostCacheTierConfig{kQuota, kMaxQuota};
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    CacheLevel const coldLevel{1};
+
+    EXPECT_TRUE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+    EXPECT_FALSE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+
+    // Best-effort shrink below min_slots floor clamps to minQuota without failing.
+    EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+    auto const minAchieved = manager->getQuota(coldLevel);
+    EXPECT_LT(minAchieved, kMaxQuota);
+    EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(coldLevel), minAchieved);
+}
+
 } // namespace

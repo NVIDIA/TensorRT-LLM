@@ -3964,7 +3964,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::KvCacheManager& self, int cacheLevel, size_t quota, bool bestEfforts)
             { return self.resize(kv::CacheLevel{cacheLevel}, quota, bestEfforts); },
             nb::arg("cache_level"), nb::arg("quota"), nb::arg("best_efforts") = false,
-            nb::call_guard<nb::gil_scoped_release>())
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Resize ``cache_level`` toward ``quota`` bytes.\n\n"
+            "When ``best_efforts`` is False, all living KvCaches must be SUSPENDED because shrinking may "
+            "defragment and relocate pages.\n\n"
+            "When ``best_efforts`` is True, ACTIVE KvCaches are allowed: no HELD or LOCKED page is "
+            "relocated. Shrinking reclaims only tail free slots and DROPPABLE pages above the highest "
+            "immovable slot, and expanding steps down on allocation failure. Returns True if the level "
+            "reached ``quota`` or made progress toward it; call ``get_quota(cache_level)`` for the "
+            "resulting quota.")
         .def(
             "get_quota",
             [](kv::KvCacheManager const& self, int cacheLevel) { return self.getQuota(kv::CacheLevel{cacheLevel}); },

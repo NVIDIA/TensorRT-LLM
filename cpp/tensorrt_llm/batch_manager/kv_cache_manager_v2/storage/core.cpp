@@ -764,9 +764,29 @@ void PoolGroupBase::destroy()
 void PoolGroupBase::resizePools(std::optional<SlotCount> newNumSlots, LocalityDomainId localityDomainId)
 {
     TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
-    SlotCount n = newNumSlots.value_or(mSlotAllocators[LocalityDomainId{0}]->numSlots());
-    for (auto& p : mPools)
-        p->resize(n);
+    SlotCount const n = newNumSlots.value_or(mSlotAllocators[LocalityDomainId{0}]->numSlots());
+    std::vector<SlotCount> oldCounts;
+    oldCounts.reserve(mPools.stdSize());
+    for (auto const& p : mPools)
+    {
+        oldCounts.push_back(p->numSlots());
+    }
+    PoolIndex resized{0};
+    try
+    {
+        for (; resized < mPools.size(); ++resized)
+        {
+            mPools[resized]->resize(n);
+        }
+    }
+    catch (...)
+    {
+        for (PoolIndex poolIdx{0}; poolIdx < resized; ++poolIdx)
+        {
+            mPools[poolIdx]->resize(oldCounts[toSizeT(poolIdx)]);
+        }
+        throw;
+    }
     // Mirrors Python PoolGroupBase.resize_pools: assert NDEBUG or self._check(True)
     // After resize, allocator capacity must not exceed pool capacity (allow mismatch).
     TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),

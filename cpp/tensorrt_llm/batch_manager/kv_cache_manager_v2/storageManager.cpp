@@ -4947,6 +4947,62 @@ void StorageManager::expandPoolGroup(
     pg.slotAllocator(localityDomainId).expand(newNumSlots);
 }
 
+SlotCount StorageManager::expandPoolGroupBestEfforts(
+    CacheLevel level, PoolGroupIndex pgIdx, SlotCount targetNumSlots, LocalityDomainId localityDomainId)
+{
+    auto& pg = poolGroup(level, pgIdx);
+    SlotCount const oldSlots = pg.numSlots(localityDomainId);
+    if (targetNumSlots <= oldSlots)
+    {
+        return oldSlots;
+    }
+
+    auto const tryExpand = [&](SlotCount candidate) -> bool
+    {
+        try
+        {
+            expandPoolGroup(level, pgIdx, candidate, localityDomainId);
+            return true;
+        }
+        catch (OutOfMemoryError const&)
+        {
+            return false;
+        }
+        catch (OutOfPagesError const&)
+        {
+            return false;
+        }
+        catch (RemoteMemError const&)
+        {
+            return false;
+        }
+    };
+
+    if (tryExpand(targetNumSlots))
+    {
+        return targetNumSlots;
+    }
+
+    // Binary search for the largest slot count in (oldSlots, targetNumSlots) that fits.
+    // A failed tryExpand rolls back its pools transactionally without touching the allocator, so the
+    // allocator stays at `achieved` while we probe higher counts.
+    SlotCount achieved = oldSlots;
+    SlotCount hi = targetNumSlots;
+    while (achieved + SlotCount{1} < hi)
+    {
+        SlotCount const mid = achieved + ((hi - achieved) / 2);
+        if (tryExpand(mid))
+        {
+            achieved = mid;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return achieved;
+}
+
 void StorageManager::validateReleaseMemory(
     std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages) const
 {
@@ -5365,6 +5421,257 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     // Finalize shrink and resize pools.
     allocator.finishShrink();
     pg.resizePools(newNumSlots, localityDomainId);
+}
+
+SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
+    CacheLevel level, PoolGroupIndex pgIdx, SlotCount minTargetSlots, LocalityDomainId localityDomainId)
+{
+    refreshRetention();
+    auto& pg = poolGroup(level, pgIdx);
+    auto& allocator = pg.slotAllocator(localityDomainId);
+    SlotCount const currentSlots = pg.numSlots(localityDomainId);
+    if (minTargetSlots >= currentSlots)
+    {
+        return currentSlots;
+    }
+
+    SlotCount const activeSlots = allocator.numActiveSlots();
+    if (activeSlots <= minTargetSlots)
+    {
+        allocator.prepareForShrink(minTargetSlots);
+        allocator.finishShrink();
+        pg.resizePools(minTargetSlots, localityDomainId);
+        return minTargetSlots;
+    }
+
+    // Collect every scheduled DROPPABLE page of this (level, pgIdx, localityDomainId) at
+    // local index >= minTargetSlots. Any occupied slot in [minTargetSlots, activeSlots) that is
+    // not covered by a DROPPABLE page (or by a retained copy that we drop below) is immovable
+    // (HELD or LOCKED) and establishes a hard lower bound for a non-relocating tail shrink.
+    std::optional<LocalityDomainId> const domainFilter
+        = pg.numLocalityDomains() == 1 ? std::nullopt : std::optional<LocalityDomainId>{localityDomainId};
+    auto const inScope
+        = [&](Page const& page) { return !domainFilter.has_value() || page.localityDomainId() == domainFilter; };
+
+    auto& ctrl = mLevels.at(level).controller;
+    std::vector<std::pair<LocalSlotIndex, SharedPtr<Page>>> droppableTailPages;
+    std::vector<bool> isDroppableTail(slotCountToSizeT(activeSlots - minTargetSlots), false);
+    {
+        auto gen = ctrl.pageGenerator(pgIdx);
+        while (auto const* pagePtr = gen())
+        {
+            Page const& page = **pagePtr;
+            // Only pages owned solely by the eviction queue (useCount == 1) will actually be
+            // destroyed and release their slot when excluded from eviction.
+            if (page.status() != PageStatus::DROPPABLE || pagePtr->useCount() != 1 || !inScope(page))
+            {
+                continue;
+            }
+            auto const local = allocator.localIndexOf(page.slotId());
+            TLLM_CHECK_DEBUG(local.has_value());
+            if (!local.has_value() || *local < minTargetSlots || *local >= activeSlots)
+            {
+                continue;
+            }
+            droppableTailPages.emplace_back(*local, *pagePtr);
+            isDroppableTail[slotCountToSizeT(SlotCount{local->value()} - minTargetSlots)] = true;
+        }
+    }
+
+    // Unreserved retained copies at this (level, pgIdx, localityDomainId) are duplicates and can
+    // be dropped when they occupy tail slots; reserved copies are immovable.
+    std::vector<RetainedCopyList::iterator> tailRetainedCopies;
+    if (numRetainedCopies(level, pgIdx) > 0)
+    {
+        for (auto it = mRetainedCopies.begin(); it != mRetainedCopies.end(); ++it)
+        {
+            if (it->level != level || it->pgIdx != pgIdx || it->reserved)
+            {
+                continue;
+            }
+            auto const local = allocator.localIndexOf(it->slot.slotId());
+            if (!local.has_value() || *local < minTargetSlots || *local >= activeSlots)
+            {
+                continue;
+            }
+            tailRetainedCopies.push_back(it);
+            isDroppableTail[slotCountToSizeT(SlotCount{local->value()} - minTargetSlots)] = true;
+        }
+    }
+
+    // Scan downward from activeSlots - 1 to find the highest immovable occupied slot.
+    SlotCount newNumSlots = minTargetSlots;
+    for (SlotCount local = activeSlots - 1; local >= minTargetSlots; --local)
+    {
+        if (allocator.isOccupiedLocal(LocalSlotIndex{local})
+            && !isDroppableTail[slotCountToSizeT(local - minTargetSlots)])
+        {
+            newNumSlots = local + 1;
+            break;
+        }
+    }
+
+    // Snap upward to the largest slot count backed by the same primary-medium physical chunks
+    // (capped at currentSlots), so we never drop DROPPABLE prefix pages or lose already-mapped
+    // slots that lie inside a physical allocation unit pinned by an immovable slot.
+    if (newNumSlots > 0 && newNumSlots < currentSlots)
+    {
+        CacheTier const primaryMedium = pg.cacheTier();
+        size_t const gran = pg.poolSizeGranularity(primaryMedium);
+        auto const& sizes = slotSize(level, pgIdx);
+        SlotCount freeRunMax = currentSlots;
+        for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+        {
+            if (pg.poolMedium(poolIdx) != primaryMedium)
+            {
+                continue;
+            }
+            size_t const sz = sizes[poolIdx];
+            size_t const alignedBytes = roundUp(slotCountToSizeT(newNumSlots) * sz, gran);
+            freeRunMax = std::min(freeRunMax, slotCountValueFromSize(alignedBytes / sz));
+        }
+        newNumSlots = std::max(newNumSlots, freeRunMax);
+    }
+
+    if (newNumSlots >= currentSlots)
+    {
+        return currentSlots;
+    }
+
+    allocator.prepareForShrink(newNumSlots);
+
+    // Reclaim unreserved retained copies in [newNumSlots, activeSlots).
+    for (auto it : tailRetainedCopies)
+    {
+        auto const local = allocator.localIndexOf(it->slot.slotId());
+        if (local.has_value() && *local >= newNumSlots)
+        {
+            eraseRetainedCopy(it);
+            ++mDiskCopyCounters.reclaimed;
+        }
+    }
+
+    // Collect and unlink DROPPABLE pages in [newNumSlots, activeSlots).
+    std::vector<SharedPtr<Page>> toDrop;
+    for (auto& [local, page] : droppableTailPages)
+    {
+        if (local >= newNumSlots)
+        {
+            toDrop.push_back(std::move(page));
+        }
+    }
+    droppableTailPages.clear();
+
+    if (!toDrop.empty())
+    {
+        if (level != kHotLevel)
+        {
+            _handOffEvictedPages(toDrop, level, /*mayWait=*/false);
+        }
+        std::vector<SharedPtr<Page>> excluded;
+        excluded.reserve(toDrop.size());
+        for (auto& page : toDrop)
+        {
+            if (page->scheduledForEviction())
+            {
+                excludeFromEviction(*page);
+                excluded.push_back(std::move(page));
+            }
+        }
+        toDrop.clear();
+        recordDroppedPages(excluded);
+        // Dropping `excluded` destroys each DROPPABLE page (and any subtree pages pruned with it),
+        // releasing its slot into `allocator`'s overflow list.
+        excluded.clear();
+    }
+
+    allocator.finishShrink();
+    pg.resizePools(newNumSlots, localityDomainId);
+    return newNumSlots;
+}
+
+bool StorageManager::adjustCacheLevelBestEfforts(
+    CacheLevel level, size_t targetQuota, TypedVec<PoolGroupIndex, float> const& ratioList)
+{
+    auto& lvlStorage = *mLevels.at(level).storage;
+    size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
+    int const numDomains = lvlStorage.numLocalityDomains();
+    size_t const beforeQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
+    if (targetQuota == beforeQuota)
+    {
+        return true;
+    }
+
+    size_t const minQuota = minQuotaForLevel(level);
+    auto const maxQuota = lvlStorage.maxQuota();
+    size_t const requestedPerDomain = numDomains > 1
+        ? roundDown(targetQuota / static_cast<size_t>(numDomains), granularity)
+        : (targetQuota > std::numeric_limits<size_t>::max() - (granularity - 1) ? roundDown(targetQuota, granularity)
+                                                                                : roundUp(targetQuota, granularity));
+    size_t clampedPerDomain = std::max(requestedPerDomain, minQuota);
+    if (maxQuota.has_value())
+    {
+        clampedPerDomain = std::min(clampedPerDomain, *maxQuota);
+    }
+
+    auto const minSlots = _minSlotsFor(level);
+    auto const desiredSlots = slotCountsForLevel(level, clampedPerDomain, ratioList);
+
+    // Release GPU VMM handles even if an intermediate step throws so freed chunks are not
+    // stranded in PooledPhysMemAllocator.
+    auto clearGpuPool = FuncGuard(
+        [&]()
+        {
+            if (lvlStorage.cacheTier() == CacheTier::GPU_MEM)
+            {
+                TLLM_CHECK_DEBUG(mGpuPhysMemAllocator);
+                mGpuPhysMemAllocator->clear();
+            }
+        });
+
+    if (targetQuota < beforeQuota)
+    {
+        // Shrink only: clamp each (poolGroup, domain) downward toward desiredSlots without
+        // relocating any HELD/LOCKED page and without ever growing any group.
+        for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+            {
+                continue;
+            }
+            SlotCount const target = std::max(desiredSlots[pgIdx], minSlots[pgIdx]);
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+            {
+                if (target < lvlStorage.numSlots(pgIdx, localityDomainId))
+                {
+                    shrinkPoolGroupTailNoRelocate(level, pgIdx, target, localityDomainId);
+                }
+            }
+        }
+        clearGpuPool.run();
+        size_t const afterQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
+        return afterQuota <= targetQuota || afterQuota < beforeQuota;
+    }
+
+    // Expand only: grow each (poolGroup, domain) upward toward desiredSlots without
+    // shrinking or relocating any group. Step down on allocation failure.
+    for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
+    {
+        if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+        {
+            continue;
+        }
+        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
+        {
+            if (desiredSlots[pgIdx] > lvlStorage.numSlots(pgIdx, localityDomainId))
+            {
+                expandPoolGroupBestEfforts(level, pgIdx, desiredSlots[pgIdx], localityDomainId);
+            }
+        }
+    }
+    clearGpuPool.run();
+    size_t const afterQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
+    return afterQuota >= targetQuota || afterQuota > beforeQuota;
 }
 
 // ---------------------------------------------------------------------------
