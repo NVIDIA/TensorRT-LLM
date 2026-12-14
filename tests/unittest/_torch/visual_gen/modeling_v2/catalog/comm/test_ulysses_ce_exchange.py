@@ -96,10 +96,11 @@ def _run_cell(rank: int, world_size: int, rendezvous: str, spec: dict[str, Any])
 def test_ulysses_ce_exchange(cell: Cell, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA GPUs")
-    caps = [torch.cuda.get_device_capability(rank) for rank in range(2)]
-    if caps[0] != caps[1] or caps[0] not in ((10, 0), (10, 3)):
+    devices = [torch.cuda.get_device_properties(rank) for rank in range(2)]
+    gpu_specs = {(device.major, device.minor, device.multi_processor_count) for device in devices}
+    if len(gpu_specs) != 1 or (devices[0].major, devices[0].minor) not in ((10, 0), (10, 3)):
         pytest.skip("requires two matching SM100 or SM103 GPUs")
-    member_ids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in range(2)]
+    member_ids = [str(device.uuid) for device in devices]
     for rank in range(2):
         with torch.cuda.device(rank):
             reason = _peer_atomics_error(member_ids)

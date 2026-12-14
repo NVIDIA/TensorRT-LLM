@@ -242,6 +242,10 @@ class HeadChunkedUlysses:
                 self.unavailable_reason = f"symmetric-memory allocation failed: {exc}"
                 self.close()
                 return None
+            except Exception as exc:  # noqa: BLE001 - reservation may fail outside agreed allocation
+                raise CeTransportUnrecoverableError(
+                    "Ulysses CE pool reservation failed unexpectedly; restart the process group."
+                ) from exc
         self.unavailable_reason = None
         self.ce_use_count += 1
         return self.transport

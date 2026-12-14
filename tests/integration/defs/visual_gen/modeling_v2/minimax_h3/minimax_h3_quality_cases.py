@@ -37,6 +37,7 @@ from tensorrt_llm import VisualGenParams
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -612,6 +613,26 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
     assert audio_score < MINIMAX_H3_AUDIO_LOG_STFT_THRESHOLD
 
 
+def _can_run_ulysses_ce(world_size: int) -> bool:
+    devices = [torch.cuda.get_device_properties(rank) for rank in range(world_size)]
+    gpu_specs = {(device.major, device.minor, device.multi_processor_count) for device in devices}
+    if len(gpu_specs) != 1 or (devices[0].major, devices[0].minor) not in ((10, 0), (10, 3)):
+        return False
+    if any(
+        not torch.cuda.can_device_access_peer(src, dst)
+        for src in range(world_size)
+        for dst in range(world_size)
+        if src != dst
+    ):
+        return False
+    member_ids = [str(device.uuid) for device in devices]
+    for rank in range(world_size):
+        with torch.cuda.device(rank):
+            if _peer_atomics_error(member_ids):
+                return False
+    return True
+
+
 def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
     """Compare native and eligible head-group CE Ulysses with a one-GPU baseline."""
     if torch.cuda.device_count() < ulysses_size:
@@ -622,7 +643,7 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
         (ulysses_size, 1, None),
         (ulysses_size, vae_size, None),
     ]
-    if (ulysses_size, vae_size, backend) == (2, 2, "VANILLA"):
+    if (ulysses_size, vae_size, backend) == (2, 2, "VANILLA") and _can_run_ulysses_ce(2):
         configurations.append((ulysses_size, vae_size, "14,14"))
     videos, audios = [], []
     for size, decode_size, head_plan in configurations:

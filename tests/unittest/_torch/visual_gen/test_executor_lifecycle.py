@@ -527,10 +527,12 @@ def test_worker_failure_propagates_to_external_launcher() -> None:
         (0, True, executor_module.CeTransportUnrecoverableError, "setup", True),
         (0, False, executor_module.CeTransportUnrecoverableError, "serve", False),
         (1, False, executor_module.CeTransportUnrecoverableError, "serve", False),
-        (0, True, RuntimeError, "serve", False),
+        (0, True, RuntimeError, "serve", True),
+        (0, True, RuntimeError, "setup", True),
+        (0, False, RuntimeError, "serve", False),
     ],
 )
-def test_external_rank_zero_ce_failure_terminates_process(
+def test_external_rank_zero_failure_terminates_process(
     rank: int,
     in_client_process: bool,
     error_type: type[Exception],

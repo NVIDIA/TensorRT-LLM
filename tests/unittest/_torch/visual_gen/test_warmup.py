@@ -24,6 +24,7 @@ from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     ModelForwardContext,
 )
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import SymmMemAllocationError
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import CompilationConfig, VisualGenArgs
@@ -243,6 +244,56 @@ def test_ce_use_count_includes_acquire_and_managed_graph_replay(
     exchange.finish(capturing=True)
     exchange.before_graph_replay()
     assert exchange.ce_use_count == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("reserve_error", "fatal"),
+    (
+        (SymmMemAllocationError("agreed allocation failure"), False),
+        (RuntimeError("local reservation failure"), True),
+    ),
+)
+def test_ce_reservation_failure_classification(
+    monkeypatch: pytest.MonkeyPatch, reserve_error: Exception, fatal: bool
+) -> None:
+    from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
+
+    transport = SimpleNamespace(
+        interrupted=False,
+        pool=SimpleNamespace(
+            reserved=False,
+            slot_nbytes=0,
+            reserve=MagicMock(side_effect=reserve_error),
+        ),
+        close=MagicMock(),
+    )
+    exchange = object.__new__(HeadChunkedUlysses)
+    exchange._prepared = True
+    exchange._closed = False
+    exchange._captured = False
+    exchange.size = 2
+    exchange.sm_count = 1
+    exchange.ce_use_count = 0
+    exchange.unavailable_reason = None
+    exchange.transport = transport
+    monkeypatch.setattr(exchange, "_handoff_stream", lambda: None)
+    q = torch.empty((1, 2, 2, 4), dtype=torch.bfloat16)
+
+    if fatal:
+        with pytest.raises(
+            CeTransportUnrecoverableError, match="restart the process group"
+        ) as error:
+            exchange.acquire(q, (1,), capturing=False)
+        assert error.value.__cause__ is reserve_error
+        assert exchange.transport is transport
+        transport.close.assert_not_called()
+    else:
+        assert exchange.acquire(q, (1,), capturing=False) is None
+        assert exchange.unavailable_reason == f"symmetric-memory allocation failed: {reserve_error}"
+        assert exchange.transport is None
+        transport.close.assert_called_once_with()
+    assert exchange.ce_use_count == 0
 
 
 @pytest.mark.cpu_only

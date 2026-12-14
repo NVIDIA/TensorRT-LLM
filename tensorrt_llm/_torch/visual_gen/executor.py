@@ -930,8 +930,8 @@ class DiffusionExecutor:
             )
 
 
-def _exit_external_ce_worker(error: CeTransportUnrecoverableError) -> None:
-    """Exit external rank 0 so its launcher retires peers after a CE failure."""
+def _exit_external_worker(error: Exception) -> None:
+    """Exit external rank 0 so its launcher retires peers after a worker failure."""
     logger.error(f"Worker failed: {error}")
     traceback.print_exc()
     sys.stderr.flush()
@@ -1052,12 +1052,12 @@ def run_diffusion_worker(
         exit_process = False
         try:
             executor.serve_forever()
-        except CeTransportUnrecoverableError as e:
+        except Exception as e:
             if in_client_process and world_size > 1:
                 # This worker is a thread in external rank 0. Fail the process
                 # before monitor cleanup can mask or delay the terminal error.
                 exit_process = True
-                _exit_external_ce_worker(e)
+                _exit_external_worker(e)
             raise
         finally:
             if not exit_process:
@@ -1067,8 +1067,8 @@ def run_diffusion_worker(
         dist.destroy_process_group()
 
     except Exception as e:
-        if isinstance(e, CeTransportUnrecoverableError) and in_client_process and world_size > 1:
-            _exit_external_ce_worker(e)
+        if in_client_process and world_size > 1:
+            _exit_external_worker(e)
         logger.error(f"Worker failed: {e}")
         traceback.print_exc()
         raise

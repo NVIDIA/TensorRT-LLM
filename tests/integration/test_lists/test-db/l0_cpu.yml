@@ -195,20 +195,8 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_unsupported_ce_plan_logs_native_fallback_once
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_auto_with_too_few_heads_skips_ce_setup
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_explicit_head_plan_validated_during_construction
-  - unittest/_torch/visual_gen/test_warmup.py::test_post_load_weights_prepares_ce_after_transformer
-  - unittest/_torch/visual_gen/test_warmup.py::test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_context_reuses_one_exchange_per_group_and_pipeline
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_use_count_includes_acquire_and_managed_graph_replay
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_replay_tracks_only_exchanges_used_by_capture_key
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_stream_handoff_cuda_failure_is_terminal
-  - unittest/_torch/visual_gen/test_warmup.py::test_ulysses_ce_pre_boundary_oom_is_terminal
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_node_id_uses_physical_host_identity
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_preparation_checks_static_eligibility_before_forward
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_preparation_declines_unsupported_group_or_device
-  - unittest/_torch/visual_gen/test_warmup.py::test_ce_warmup_runs_every_shape_before_graph_capture
-  - unittest/_torch/visual_gen/test_warmup.py::test_pipeline_retires_group_when_deferred_error_follows_ce
-  - unittest/_torch/visual_gen/test_warmup.py::TestWarmupPhasing::test_ce_multi_rank_autotune_reuses_eager_pass
-  - unittest/_torch/visual_gen/test_warmup.py::TestWarmupPhasing::test_ce_native_fallback_does_not_add_eager_pass
+  # -m cpu_only selects the marked cases in this mixed CPU/GPU file.
+  - unittest/_torch/visual_gen/test_warmup.py
   - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
   - unittest/api_stability
