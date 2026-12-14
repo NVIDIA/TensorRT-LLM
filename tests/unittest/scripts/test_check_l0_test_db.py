@@ -119,7 +119,7 @@ def test_reports_an_added_entry_in_a_dead_block(
     assert "Duplicate test-db entry found" not in err
 
 
-def test_reports_exact_duplicates_within_and_across_blocks(
+def test_reports_exact_duplicates_and_warns_across_merge_phases(
     repo: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     before = _block("unittest/repeated.py", "unittest/shared.py", "unittest/shared.py")
@@ -128,9 +128,9 @@ def test_reports_exact_duplicates_within_and_across_blocks(
     err = capfd.readouterr().err
     assert "Duplicate test-db entry found for 'unittest/repeated.py' in l0_cpu.yml" in err
     assert "Duplicate test-db entry found for 'unittest/shared.py' in l0_cpu.yml" not in err
-    cross_block = err.split("Duplicate test-db entry found for 'unittest/shared.py' on blocks")[
-        1
-    ].split("\n\n")[0]
+    cross_block = err.split(
+        "WARNING: Possible duplicate test-db registration found for 'unittest/shared.py' on blocks"
+    )[1].split("\n\n")[0]
     assert "(2 occurrences)" in cross_block
     assert cross_block.count("Occurrence ") == 2
 
@@ -289,7 +289,7 @@ def test_different_backends_do_not_make_a_duplicate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("first", "second", "redundant"),
+    ("first", "second", "warns"),
     [
         ("unittest/a.py -k a", "unittest/a.py -k b", False),
         ("unittest/a.py", "unittest/a.py unittest/b.py", False),
@@ -323,19 +323,26 @@ def test_different_backends_do_not_make_a_duplicate() -> None:
         ),
         ("unittest --ignore=unittest/hidden", "unittest/test_a.py", True),
         ("unittest/a.py", "unittest/a.py -k a", True),
+        ("unittest/a.py --pyargs", "unittest/a.py::test_one --pyargs", False),
+        ("unittest/a.py", "unittest/a.py SKIP (waived)", False),
+        ("unittest/a.py", "full:h100/unittest/a.py", False),
     ],
 )
-def test_entry_selection(first: str, second: str, redundant: bool) -> None:
+def test_entry_selection(
+    first: str, second: str, warns: bool, capfd: pytest.CaptureFixture[str]
+) -> None:
     updated = "version: 0.0.1\nl0_cpu:\n" + _block(first, second)
     issues = check_l0_test_db.find_duplicate_issues(
         _GROOVY, {"l0_cpu.yml": updated}, {"l0_cpu.yml": {len(updated.splitlines())}}
     )
-    if redundant:
-        assert len(issues) == 1
-        assert f"'{second}'" in issues[0]
-        assert f"is contained by '{first}'" in issues[0]
+    warning = capfd.readouterr().err
+    assert issues == []
+    if warns:
+        assert "WARNING: Possible test-db overlap" in warning
+        assert f"'{first}'" in warning
+        assert f"'{second}'" in warning
     else:
-        assert issues == []
+        assert warning == ""
 
 
 def test_deleting_a_condition_rechecks_all_entries_in_the_block(
@@ -349,11 +356,12 @@ def test_deleting_a_condition_rechecks_all_entries_in_the_block(
     )
     before = live + dead
     after = live + dead.replace("    wildcards:\n      linux_distribution_name: rhel*\n", "")
-    assert _check(repo, before, after) == 1
+    assert _check(repo, before, after) == 0
     err = capfd.readouterr().err
+    assert err.count("WARNING: Possible test-db overlap") == 2
     for case in ("test_one", "test_two"):
         assert f"'unittest/example.py::{case}[param]'" in err
-        assert f"is contained by 'unittest/example.py::{case}'" in err
+        assert f"Possible test-db overlap: 'unittest/example.py::{case}'" in err
 
 
 def test_stage_removal_reports_newly_dead_entries(
@@ -445,17 +453,21 @@ def test_real_stage_table_recognizes_direct_lists_and_sanity_entries() -> None:
         ("-m 'post_merge and gpu'", "", False),
         ("-m 'post_merge or gpu'", "", True),
         ("-m 'not post_merge'", "", True),
+        ("", "", True),
         ("", "-ModelExpress", False),
         ("", "-OnDemand", False),
     ],
 )
-def test_post_merge_and_stage_variants(selector: str, variant: str, expected: bool) -> None:
+def test_post_merge_and_stage_variants(
+    selector: str, variant: str, expected: bool, capfd: pytest.CaptureFixture[str]
+) -> None:
     groovy = _GROOVY.replace("x86-Post-Merge-1", f"x86{variant}-Post-Merge-1")
     pre = _block("unittest/group")
     post = _block(f"unittest/group/test_a.py {selector}".rstrip(), stage="post_merge")
     head = check_l0_test_db._Snapshot(groovy, {"l0_cpu.yml": "l0_cpu:\n" + pre + post})
     issues = check_l0_test_db._duplicate_issues(head, check_l0_test_db._Snapshot("", {}))
-    assert bool(issues) is expected
+    assert issues == []
+    assert ("WARNING: Possible test-db overlap" in capfd.readouterr().err) is expected
 
 
 def test_editing_a_duplicate_registration_reports_existing_redundancy(
@@ -472,8 +484,9 @@ def test_editing_a_duplicate_registration_reports_existing_redundancy(
         path.read_text().removesuffix("unittest/group/test_a.py\n")
         + "unittest/group/test_a.py TIMEOUT (30)\n"
     )
-    assert check_l0_test_db.main(["--duplicates"]) == 1
+    assert check_l0_test_db.main(["--duplicates"]) == 0
     err = capfd.readouterr().err
+    assert "WARNING: Possible duplicate test-db registration" in err
     assert "(2 occurrences)" in err
     assert "'unittest/group/test_a.py TIMEOUT (30)'" in err
 
@@ -488,10 +501,10 @@ def test_editing_one_of_two_covering_registrations_reports_its_containment(
     before = _block("unittest/group", "unittest", "unittest/group/test_a.py")
     after = before.replace("unittest/group\n", "unittest/group --ignore=unittest/other\n")
     _edit_list(repo, before, after)
-    assert check_l0_test_db.main(["--duplicates"]) == 1
+    assert check_l0_test_db.main(["--duplicates"]) == 0
     err = capfd.readouterr().err
     assert "'unittest/group/test_a.py'" in err
-    assert "is contained by 'unittest/group --ignore=unittest/other'" in err
+    assert "WARNING: Possible test-db overlap: 'unittest/group --ignore=unittest/other'" in err
 
 
 def test_new_covering_entry_groups_results_and_names_physical_file(
@@ -499,9 +512,9 @@ def test_new_covering_entry_groups_results_and_names_physical_file(
 ) -> None:
     prior = _block("unittest/group/test_a.py", "unittest/group/test_b.py")
     _edit_list(repo, prior, prior + "  - unittest/group\n", "l0_multiple_contexts.yml")
-    assert check_l0_test_db.main(["--duplicates"]) == 1
+    assert check_l0_test_db.main(["--duplicates"]) == 0
     err = capfd.readouterr().err
-    assert "l0_multiple_contexts.yml) contains 2 other entries" in err
+    assert "l0_multiple_contexts.yml) may cover 2 other registration(s)" in err
     assert "unittest/group/test_a.py" in err
     assert "unittest/group/test_b.py" in err
 
@@ -509,14 +522,66 @@ def test_new_covering_entry_groups_results_and_names_physical_file(
 def test_deletion_only_can_remove_stage_selection(
     repo: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    groovy = repo / _GROOVY_PATH
-    groovy.write_text(_GROOVY.replace("CPU-Generic-x86", "A30-Generic-x86"))
     before = _block("unittest/test_live.py").replace(
         "      linux_distribution_name: ubuntu*\n",
-        "      gpu:\n      - '*a30*'\n      - '*a100*'\n",
+        "      backend:\n      - generic\n      - pytorch\n",
     )
-    _edit_list(repo, before, before.replace("      - '*a30*'\n", ""))
+    _edit_list(repo, before, before.replace("      - generic\n", ""))
     assert check_l0_test_db.main(["--liveness"]) == 1
     assert "'unittest/test_live.py' is in a block that no live L0 stage selects" in (
         capfd.readouterr().err
     )
+
+
+def test_same_stage_cross_block_duplicate_is_confirmed(
+    repo: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    before = _block("unittest/shared.py")
+    after = before + _block("unittest/shared.py")
+    assert _check(repo, before, after) == 1
+    err = capfd.readouterr().err
+    assert "Duplicate test-db entry found for 'unittest/shared.py' on blocks" in err
+
+
+def test_gpu_probe_mismatch_is_unconfirmed(repo: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    groovy = repo / _GROOVY_PATH
+    groovy.write_text(_GROOVY.replace("CPU-Generic-x86", "A30-Generic-x86"))
+    after = _block("unittest/test_live.py").replace(
+        "linux_distribution_name: ubuntu*", "gpu: '*a100*'"
+    )
+    _edit_list(repo, "", after)
+    assert check_l0_test_db.main(["--liveness"]) == 0
+    assert "depends on runtime values (gpu)" in capfd.readouterr().err
+
+
+def test_unmodeled_jenkins_reference_is_unconfirmed(
+    repo: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    groovy = repo / _GROOVY_PATH
+    groovy.write_text(
+        'dynamicList = "l0_cpu"\nrunLLMTestlistOnPlatform(pipeline, gpu, dynamicList)\n'
+    )
+    _edit_list(repo, "", _block("unittest/test_live.py"))
+    assert check_l0_test_db.main(["--liveness"]) == 0
+    assert "Jenkins stage configuration" in capfd.readouterr().err
+
+
+def test_unrelated_commit_skips_comparison(repo: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    _edit_list(repo, "", _block("unittest/test_dead.py", distro="rhel*"))
+    unrelated = _git(repo, "commit-tree", "HEAD^{tree}", "-m", "Unrelated root")
+    assert check_l0_test_db.main(["--from-ref", unrelated]) == 0
+    assert "No merge base" in capfd.readouterr().err
+
+
+def test_gpu_stage_with_different_runtime_constraints_has_no_confirmed_duplicate(
+    repo: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    groovy = repo / _GROOVY_PATH
+    groovy.write_text(_GROOVY.replace("CPU-Generic-x86", "A30-Generic-x86"))
+    before = _block("unittest/test_a.py").replace(
+        "      linux_distribution_name: ubuntu*\n", "      gpu: '*'\n"
+    )
+    narrow = before.replace("gpu: '*'", "gpu: '*a30*'")
+    _edit_list(repo, before, before + narrow)
+    assert check_l0_test_db.main(["--duplicates"]) == 0
+    assert "Duplicate test-db entry" not in capfd.readouterr().err

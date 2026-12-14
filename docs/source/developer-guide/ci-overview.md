@@ -69,9 +69,9 @@ workflow does not change the bot's skip behavior.
 ### Advisory L0 test-db check
 
 On pull requests, **Pre-commit Check** compares the L0 stage and test-db
-snapshots at the merge commit and its first parent. Newly unscheduled entries
-and redundancy that is new or involves an edited registration appear in
-the job summary without failing the job. See
+snapshots at the merge commit and its first parent. Confirmed findings and
+warnings about possible overlap or runtime-dependent selection appear in the
+job summary without failing the job. See
 the [L0 test-db guide](source:tests/integration/test_lists/test-db/README.md#advisory-l0-test-db-check)
 for local commands and runtime selection details.
 

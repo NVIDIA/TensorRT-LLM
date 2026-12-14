@@ -81,8 +81,8 @@ A separate hook runs `scripts/check_binding_stubs.py` to fail when
 
 The **Pre-commit Check** job runs `validate-l0-test-db` on pull requests. It
 compares the PR merge commit with its first parent, including changes to
-Jenkins stage definitions. Findings and runtime-dependent selection warnings
-appear in the job summary. The advisory step leaves the job status unchanged.
+Jenkins stage definitions. Confirmed findings and warnings appear in the job
+summary. The advisory step leaves the job status unchanged.
 
 Run the same hook for a committed range, using the remote that tracks
 NVIDIA/TensorRT-LLM as the base:
@@ -93,12 +93,17 @@ pre-commit run --hook-stage manual validate-l0-test-db --from-ref upstream/main 
 
 Run `python scripts/check_l0_test_db.py` with PyYAML to check working-tree edits
 against HEAD, including new lists. The checks report newly unscheduled entries,
-new redundancy, existing redundancy involving an edited registration, and
-unsupported `l0_*.yaml` filenames. Directory and file containment is checked
-for `unittest/` entries. Stage selection can depend on runtime properties such
-as the GPU test image's distribution.
-For a runtime-dependent or unexpected result, confirm the entry in the
-Jenkins `renderTestDB` output before moving or removing it.
+unsupported `l0_*.yaml` filenames, and exact duplicate registrations that are new
+or were edited. The duplicate check confirms a repeat within one block or when
+the same Jenkins stages select both copies.
+
+Potential overlap between different stages or between broader and narrower
+`unittest/` selectors produces a warning. Runtime hardware, distribution, and
+unmodeled Jenkins list references can also leave liveness unconfirmed.
+Use the Jenkins `renderTestDB` output and pytest collection from the affected
+stage to verify these cases before moving or removing a registration. A checkout
+without a common ancestor for the requested range produces a warning and skips
+the comparison.
 
 ## Additional Information
 - The `--context` parameter in the `trt-test-db` command specifies which context to search in the YAML files.
