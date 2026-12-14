@@ -7,6 +7,7 @@ import json
 import math
 import multiprocessing
 import os
+import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -2076,6 +2077,24 @@ except Exception as exc:
     print("failed", type(exc).__name__, exc, flush=True)
 os._exit(0)
 """
+
+
+def test_store_timeout_preserves_blocking_descriptors_with_a_default_timeout(monkeypatch):
+    left, right = socket.socketpair()
+    with left, right, socket.create_server(("127.0.0.1", 0)) as listener:
+        host, port = listener.getsockname()
+        store = Mock(spec=module.dist.TCPStore, host=host, port=port)
+        with socket.create_connection((host, port)) as client:
+            fds = [left.fileno(), client.fileno()]
+            monkeypatch.setattr(os, "listdir", lambda _: list(map(str, fds)))
+            previous = socket.getdefaulttimeout()
+            try:
+                socket.setdefaulttimeout(1.0)
+                module._bind_store_timeout(store, module.STATS_STORE_TIMEOUT)
+            finally:
+                socket.setdefaulttimeout(previous)
+            assert all(os.get_blocking(fd) for fd in fds)
+            assert any(client.getsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, 16))
 
 
 def test_a_cleanup_timeout_keeps_the_committed_gather_but_retires_the_connection(monkeypatch):

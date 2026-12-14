@@ -188,6 +188,8 @@ def write_cache(path: Path | str, text: str) -> str | None:
             part = Path(staging, path.name)
             part.write_text(text)
             os.replace(part, path)
+        if not path.is_file():
+            return f"{path} was not published"
     except OSError as error:
         return f"{path} is not writable ({type(error).__name__}: {error})"
     return None
@@ -254,11 +256,11 @@ def publish_cache(
             return (None, evict(replay, keep)) if err is None else (None, [])
         if replay_text is not None:
             err = write_cache(replay, replay_text)
-            if err is not None or not replay.is_file():
-                return err or f"{replay} was not published", []
+            if err is not None:
+                return err, []
         err = write_cache(path, text)
-        if err is not None or not path.is_file():
-            return err or f"{path} was not published", []
+        if err is not None:
+            return err, []
         return None, evict(path, keep)
 
 

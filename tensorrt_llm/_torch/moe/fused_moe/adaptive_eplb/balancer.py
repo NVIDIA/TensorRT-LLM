@@ -306,14 +306,16 @@ def _bind_store_timeout(store: dist.Store, timeout: timedelta) -> None:
                     continue
                 fd = os.dup(original)
                 try:
-                    sock = socket.socket(fileno=fd)
+                    # On an existing fd, SOCK_NONBLOCK tells CPython not to apply the default
+                    # timeout, which would change O_NONBLOCK on the original socket too.
+                    sock = socket.socket(type=socket.SOCK_NONBLOCK, fileno=fd)
                 except OSError:
                     os.close(fd)
                     continue
                 with sock:
                     if (
                         sock.family not in (socket.AF_INET, socket.AF_INET6)
-                        or sock.type != socket.SOCK_STREAM
+                        or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
                     ):
                         continue
                     address, port, *_ = sock.getpeername()

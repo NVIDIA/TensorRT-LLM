@@ -270,6 +270,23 @@ def test_cache_lock_serializes_writers_and_degrades_when_unwritable(tmp_path, mo
         assert err is not None and "not writable" in err and "no record locks" in err
 
 
+@pytest.mark.parametrize("check_replay", [True, False])
+def test_post_write_stat_error_is_a_cache_warning(tmp_path, monkeypatch, check_replay):
+    target = _entry_path(tmp_path, 77)
+    fault = target.with_suffix(".times.json") if check_replay else target
+    is_file = Path.is_file
+
+    def check(path):
+        if path == fault and path.exists():
+            raise OSError(errno.EIO, "post-write stat")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check)
+    why, evicted = calibrate.publish_cache(target, _calibration(), {"8": {"us": [[1.0]]}})
+    assert why and "post-write stat" in why and not evicted
+    assert fault.exists() and target.exists() != check_replay
+
+
 def test_publish_cache_preserves_winner_and_release_fault_stays_in_memory(tmp_path, monkeypatch):
     target = _entry_path(tmp_path, 77)
     replay = target.with_suffix(".times.json")
