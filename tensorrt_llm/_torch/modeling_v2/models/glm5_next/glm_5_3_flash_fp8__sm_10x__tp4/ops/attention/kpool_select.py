@@ -1,16 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pool top-k of a sparse MLA decode step, expanded to packed latent-cache rows, in one launch.
+"""Pool top-k of a sparse MLA step, expanded to packed latent-cache rows, in one launch.
 
 Per row: the ``select_k`` highest pool scores among the row's ``kv_len // kpool`` complete
 pools (an exact radix select on the FP32 bits), each selected pool expanded to its ``kpool``
 latent-cache row ids, then the rows of the incomplete trailing pool, packed from column 0 in
 pool order and padded with -1. A row with no visible key gets one dummy id 0, length 1 and
-``nonempty`` False. The result is that of ``kpool_expand`` and ``compact_sparse_rows`` on the
-pools a top-k selects (up to the choice among pools of equal score at the threshold), with the
-selected pools in ascending order; the target's context rows take those three steps
-(``indexer_topk``, ``kpool_expand``, ``compact_sparse_rows``), its generation rows this one
-launch (``MlaLayer.generation_partial``).
+``nonempty`` False. Equal scores at the threshold go to the lower pool ids.
+Both context and generation traverse the selected pools in ascending order, so the attention
+reduction does not depend on the order in which concurrent blocks emitted winners.
 """
 
 from __future__ import annotations
@@ -22,6 +20,7 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from .compact_sparse_rows import compact_sparse_rows
+from .indexer_topk import indexer_topk
 from .kpool_expand import kpool_expand
 
 
@@ -112,6 +111,7 @@ def _kpool_select_kernel(
     SCORES,
     KV_LENS,
     BT,
+    REQUEST_IDS,
     SEL,
     PACKED,
     LENGTHS,
@@ -126,18 +126,19 @@ def _kpool_select_kernel(
     KPOOL_P2: tl.constexpr,
     OUT_W: tl.constexpr,
     PAD_BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
+    table = r if REQUEST_IDS is None else tl.load(REQUEST_IDS + r).to(tl.int64)
     kv_len = tl.load(KV_LENS + r).to(tl.int64)
     num_cand = kv_len // KPOOL
     srow = SCORES + r * score_stride
     sel_row = SEL + r * SELECT_K
-    # Selected pool ids, ascending, into SEL[r, :n_sel]: on one register tile up to 4096
-    # candidates (a 16K-token context at kpool 4), streamed in chunks past that.
-    if num_cand <= 4096:
-        n_sel = _select_in_registers(srow, sel_row, num_cand, SELECT_K, 4096)
+    # Emit into SEL[r, :n_sel] on one register tile, streaming longer rows in chunks.
+    if num_cand <= WIDTH:
+        n_sel = _select_in_registers(srow, sel_row, num_cand, SELECT_K, WIDTH)
     else:
-        n_sel = _select_chunked(srow, sel_row, num_cand, SELECT_K, 4096)
+        n_sel = _select_chunked(srow, sel_row, num_cand, SELECT_K, WIDTH)
     tl.debug_barrier()
 
     # Expand: selected pool i -> columns [i * KPOOL, (i + 1) * KPOOL).
@@ -147,7 +148,7 @@ def _kpool_select_kernel(
     j = tl.load(SEL + r * SELECT_K + i, mask=i < n_sel, other=0).to(tl.int64)
     pos = j[:, None] * KPOOL + mm[None, :]
     page = pos // tpb
-    slot = tl.load(BT + r * bt_stride + page, mask=ok, other=0).to(tl.int64)
+    slot = tl.load(BT + table * bt_stride + page, mask=ok, other=0).to(tl.int64)
     rows = base_row + slot * rows_per_slot + (pos - page * tpb)
     tl.store(PACKED + r * OUT_W + i[:, None] * KPOOL + mm[None, :], rows.to(tl.int32), mask=ok)
 
@@ -157,7 +158,7 @@ def _kpool_select_kernel(
     tvalid = t < tail_count
     tpos = num_cand * KPOOL + t
     tpage = tpos // tpb
-    tslot = tl.load(BT + r * bt_stride + tpage, mask=tvalid, other=0).to(tl.int64)
+    tslot = tl.load(BT + table * bt_stride + tpage, mask=tvalid, other=0).to(tl.int64)
     trows = base_row + tslot * rows_per_slot + (tpos - tpage * tpb)
     length = n_sel * KPOOL + tail_count.to(tl.int32)
     tl.store(PACKED + r * OUT_W + n_sel * KPOOL + t, trows.to(tl.int32), mask=tvalid)
@@ -178,8 +179,9 @@ def _kpool_select_kernel(
 
 
 class KpoolSelect(OpWrapper):
-    """``scores`` FP32 [R, >= max candidates] (``kpool_score``), ``kv_lens`` [R], ``block_tables``
-    [R, blocks] -> (``packed`` int32 [R, W], ``lengths`` int32 [R], ``nonempty`` bool [R]) with
+    """``scores`` FP32 [R, >= max candidates], ``kv_lens`` [R], ``block_tables``
+    [requests, blocks] (context rows index these with ``request_ids``, generation
+    has a table per row) -> (``packed`` int32 [R, W], ``lengths`` int32 [R], ``nonempty`` bool [R]) with
     ``W = cdiv(out_width, 64) * 64``, the layout ``compact_sparse_rows`` returns."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -197,6 +199,14 @@ class KpoolSelect(OpWrapper):
             why="20K-token context: chunked radix passes", spec=dict(rows=4, kv=20000, pools=32800)
         ),
         Cell(why="128K-token context", spec=dict(rows=2, kv=131072, pools=32800)),
+        Cell(
+            why="short context rows sharing block tables, fewer candidates than top-k",
+            spec=dict(rows=7, kv=399, pools=104, context=True),
+        ),
+        Cell(
+            why="prefill crossing a radix tile with tied scores and non-contiguous rows",
+            spec=dict(rows=257, kv=8204, pools=2056, context=True),
+        ),
     )
 
     def __call__(
@@ -211,6 +221,7 @@ class KpoolSelect(OpWrapper):
         base_row: int,
         rows_per_slot: int,
         out_width: int,
+        request_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = scores.shape[0]
         width = triton.cdiv(out_width, 64) * 64
@@ -218,10 +229,14 @@ class KpoolSelect(OpWrapper):
         lengths = torch.empty(rows, dtype=torch.int32, device=scores.device)
         nonempty = torch.empty(rows, dtype=torch.bool, device=scores.device)
         selected = torch.empty((rows, select_k), dtype=torch.int32, device=scores.device)
+        # Smaller CTAs can keep more context rows in flight. At decode sizes
+        # use more warps per row to minimize latency.
+        large_prefill = request_ids is not None and rows > 256
         _kpool_select_kernel[(rows,)](
             scores,
             kv_lens,
             block_tables,
+            request_ids,
             selected,
             packed,
             lengths,
@@ -236,7 +251,8 @@ class KpoolSelect(OpWrapper):
             KPOOL_P2=triton.next_power_of_2(kpool),
             OUT_W=width,
             PAD_BLOCK=512,
-            num_warps=16,
+            WIDTH=2048 if large_prefill else 4096,
+            num_warps=4 if large_prefill else 16,
         )
         return packed, lengths, nonempty
 
@@ -252,14 +268,15 @@ class KpoolSelect(OpWrapper):
         base_row: int,
         rows_per_slot: int,
         out_width: int,
+        request_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         num_cand = (kv_lens.long() // kpool).clamp(max=scores.shape[1])
-        col = torch.arange(scores.shape[1], device=scores.device)
-        masked = torch.where(col[None, :] < num_cand[:, None], scores, float("-inf"))
-        top = torch.topk(masked, select_k, dim=1).indices
-        top = torch.where(torch.gather(masked, 1, top) > float("-inf"), top, -1)
-        top = torch.sort(torch.where(top >= 0, top, scores.shape[1]), dim=1).values
-        top = torch.where(top < scores.shape[1], top, -1).int()
+        top = indexer_topk.reference(
+            scores,
+            num_cand.int(),
+            torch.empty((scores.shape[0], select_k), device=scores.device, dtype=torch.int32),
+            select_k=select_k,
+        )
         expanded = kpool_expand.reference(
             top,
             kv_lens,
@@ -269,6 +286,7 @@ class KpoolSelect(OpWrapper):
             rows_per_slot=rows_per_slot,
             kpool=kpool,
             out_width=out_width,
+            request_ids=request_ids,
         )
         return compact_sparse_rows.reference(expanded)
 
@@ -284,9 +302,17 @@ class KpoolSelect(OpWrapper):
         base_row: int,
         rows_per_slot: int,
         out_width: int,
+        request_ids: torch.Tensor | None = None,
     ) -> None:
         assert scores.dtype == torch.float32 and scores.stride(1) == 1
-        assert kv_lens.shape == (scores.shape[0],) and block_tables.shape[0] == scores.shape[0]
+        assert kv_lens.shape == (scores.shape[0],) and kv_lens.is_contiguous()
+        if request_ids is None:
+            assert block_tables.shape[0] == scores.shape[0]
+        else:
+            assert request_ids.shape == kv_lens.shape and request_ids.is_contiguous()
+            assert request_ids.dtype in (torch.int32, torch.int64)
+            assert torch.all((request_ids >= 0) & (request_ids < block_tables.shape[0]))
+        assert torch.all(kv_lens // kpool <= scores.shape[1])
         assert select_k & (select_k - 1) == 0, f"select_k {select_k} must be a power of two"
         assert out_width >= select_k * kpool + kpool - 1
 

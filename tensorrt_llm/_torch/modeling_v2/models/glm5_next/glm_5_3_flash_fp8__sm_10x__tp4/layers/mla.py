@@ -32,8 +32,8 @@ partial, which the caller reduces.
 Context rows (``context_rows``): every rank appends every context row's state
 (``mla_context_prologue``) and refreshes the pools the step completes (``kpool_update`` at the
 pool-final positions), then attends only its own rows ``[lo, hi)`` with all 64 heads: the FP8 pool
-scores (``kpool_score_fp8``, in calls of bounded memory), ``indexer_topk``, ``kpool_expand``,
-``compact_sparse_rows``, the all-head ``q_b`` and key product, ``sparse_mla_decode``, the value
+scores (``kpool_score_fp8``, in calls of bounded memory), the same ordered ``kpool_select`` as
+in generation, the all-head ``q_b`` and key product, ``sparse_mla_decode``, the value
 product quantized 1 x 128 (``quantize_1x128``) and the all-head ``o_proj``: the rows' full output.
 
 Cache contract: ``kv_cache_manager.get_latent_state_buffer(layer)`` (``[slots, tokens_per_block,
@@ -53,10 +53,7 @@ import torch
 
 from ..checkpoint import BLOCK, Checkpoint, dequantize_block_fp8, share
 from ..dims import Dims
-from ..ops.attention.compact_sparse_rows import compact_sparse_rows
 from ..ops.attention.head_major import quantize_1x128, saturate_fp8
-from ..ops.attention.indexer_topk import indexer_topk
-from ..ops.attention.kpool_expand import kpool_expand
 from ..ops.attention.kpool_score import kpool_score
 from ..ops.attention.kpool_score_fp8 import kpool_score_fp8
 from ..ops.attention.kpool_select import kpool_select
@@ -630,13 +627,12 @@ class MlaLayer:
         num_rows = hi - lo
         request_ids = sched.request_ids[lo:hi]
         visible = sched.positions[lo:hi] + 1
-        num_cand = (visible // self.kpool).to(torch.int32)
         q_resid = q_resid[lo:hi]
         index_weights = idx[lo:hi, 2 * self.index_head_dim :]
         q_index = low_m_bf16_gemm(q_resid, w.index_q).view(
             num_rows, self.index_heads, self.index_head_dim
         )
-        selected = torch.empty(num_rows, self.select_k, dtype=torch.int32, device=x.device)
+        parts = []
         for start, end, first, last, max_kv_len in _score_calls(
             step, lo, hi, self.kpool, self.index_head_dim
         ):
@@ -657,25 +653,29 @@ class MlaLayer:
                 max_kv_len=max_kv_len,
             )
             if scores is None:
-                # No complete pool is visible to these rows: they attend their tail only.
-                selected[part] = -1
-            else:
-                indexer_topk(scores, num_cand[part], selected[part], select_k=self.select_k)
+                # Only the incomplete trailing pool is visible. The selector reads no scores.
+                scores = x.new_empty((end - start, 1), dtype=torch.float32)
+            parts.append(
+                kpool_select(
+                    scores,
+                    visible[part],
+                    tables,
+                    tpb,
+                    select_k=self.select_k,
+                    kpool=self.kpool,
+                    base_row=pools.base_row,
+                    rows_per_slot=pools.rows_per_slot,
+                    out_width=self.out_width,
+                    request_ids=ids,
+                )
+            )
             del scores
         del q_index, index_weights, idx
-        topk_rows = kpool_expand(
-            selected,
-            visible,
-            tables,
-            tpb,
-            base_row=pools.base_row,
-            rows_per_slot=pools.rows_per_slot,
-            kpool=self.kpool,
-            out_width=self.out_width,
-            request_ids=request_ids,
-        )
-        packed, lengths, nonempty = compact_sparse_rows(topk_rows)
-        del topk_rows, selected
+        if len(parts) == 1:
+            packed, lengths, nonempty = parts[0]
+        else:
+            packed, lengths, nonempty = (torch.cat(items) for items in zip(*parts, strict=True))
+        del parts
 
         full = w.full
         query = _fp8_gemm(q_resid, full.q_b, full.q_b_scale).view(

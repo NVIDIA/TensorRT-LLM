@@ -119,6 +119,20 @@ def test_kpool_select_matches_reference(cell, certifying):  # noqa: F811
     scores = torch.randn(rows, spec["pools"], generator=g, device="cuda")
     args = (scores, kv_lens, tables, tpb)
     kwargs = dict(select_k=512, kpool=kpool, base_row=3, rows_per_slot=384, out_width=2051)
+    if spec.get("context"):
+        # Two different tables, reused in non-monotone order. Padded columns
+        # carry scores that would win if the kernel read beyond the visible prefix.
+        tables = torch.randperm(2 * blocks, generator=g, device="cuda").view(2, blocks)
+        request_ids = torch.arange(rows, device="cuda", dtype=torch.int32) % 2
+        scores = torch.nn.functional.pad(scores.round(), (0, 16), value=float("inf"))[
+            :, : spec["pools"]
+        ]
+        scores.masked_fill_(
+            torch.arange(spec["pools"], device="cuda")[None, :] >= kv_lens[:, None] // kpool,
+            float("inf"),
+        )
+        args = (scores, kv_lens, tables, tpb)
+        kwargs["request_ids"] = request_ids
     kpool_select.is_valid(*args, **kwargs)
     out = kpool_select(*args, **kwargs)
     ref = kpool_select.reference(*args, **kwargs)
