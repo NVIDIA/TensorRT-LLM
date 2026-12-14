@@ -8827,6 +8827,8 @@ class TestResizeQuota(TestKVCacheManagerV2):
 
         with self.assertRaises(RuntimeError):
             self.manager.resize(gpu_level, 16 << 20, best_efforts=False)
+        self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
 
         seed = self.manager.create_kv_cache()
         self.assertTrue(seed.resume(stream))

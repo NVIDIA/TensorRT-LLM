@@ -4957,28 +4957,25 @@ SlotCount StorageManager::expandPoolGroupBestEfforts(
         return oldSlots;
     }
 
-    // HostMem with waitForFill == false starts a background fill worker whose failure poisons the
-    // HostMem permanently (subsequent resizes rethrow the stored failure). Track whether a host
-    // fill failed so we stop probing rather than retrying smaller counts against a failed tier.
-    bool hostFillFailed = false;
+    SlotCount achieved = oldSlots;
     auto const tryExpand = [&](SlotCount candidate) -> bool
     {
         try
         {
-            pg.resizePools(candidate, localityDomainId);
-            if (pg.numLocalityDomains() == 1)
+            // Transactional synchronous expand: confirms host fills inside the rollback scope so a
+            // failed sparse or host expansion rolls back earlier dense GPU pools and discards only
+            // the speculative host tail without poisoning existing prefix slots.
+            pg.tryExpandPoolsSync(candidate, localityDomainId);
+            try
             {
-                // Confirm async host-pool fills finish before exposing the new slots or counting
-                // the candidate as achieved.
-                pg.waitUsable(candidate);
+                pg.slotAllocator(localityDomainId).expand(candidate);
             }
-            pg.slotAllocator(localityDomainId).expand(candidate);
+            catch (...)
+            {
+                pg.shrinkPoolsLive(achieved, localityDomainId);
+                throw;
+            }
             return true;
-        }
-        catch (HostOOMError const&)
-        {
-            hostFillFailed = true;
-            return false;
         }
         catch (OutOfMemoryError const&)
         {
@@ -4998,17 +4995,12 @@ SlotCount StorageManager::expandPoolGroupBestEfforts(
     {
         return targetNumSlots;
     }
-    if (hostFillFailed)
-    {
-        return oldSlots;
-    }
 
     // Binary search for the largest slot count in (oldSlots, targetNumSlots) that fits.
     // A failed tryExpand rolls back its pools transactionally without touching the allocator, so the
     // allocator stays at `achieved` while we probe higher counts.
-    SlotCount achieved = oldSlots;
     SlotCount hi = targetNumSlots;
-    while (!hostFillFailed && achieved + SlotCount{1} < hi)
+    while (achieved + SlotCount{1} < hi)
     {
         SlotCount const mid = achieved + ((hi - achieved) / 2);
         if (tryExpand(mid))
@@ -5501,9 +5493,21 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         {
             return currentSlots;
         }
+        bool shrinkCompleted = false;
+        auto shrinkGuard = FuncGuard(
+            [&]()
+            {
+                if (!shrinkCompleted)
+                {
+                    Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
+                        "exception left SlotAllocator and pool backing inconsistent during tail shrink");
+                }
+            });
         allocator.prepareForShrink(safeTarget);
         allocator.finishShrink();
-        pg.resizePools(safeTarget, localityDomainId);
+        pg.shrinkPoolsLive(safeTarget, localityDomainId);
+        shrinkCompleted = true;
+        shrinkGuard.cancel();
         return safeTarget;
     }
 
@@ -5541,67 +5545,6 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         }
     }
 
-    // A committed page whose unlink removes its radix-tree subtree can prune other pages in its
-    // block subtree. Any page whose subtree contains a page outside this shrink's droppable tail
-    // (for example, a committed child below `cutoff`, a HELD/LOCKED descendant, or a sibling in
-    // another pool group/level) must be treated as immovable so shrinking never frees pages below
-    // the cutoff. A chain of tail pages whose entire subtree lives in the droppable tail above
-    // `cutoff` remains droppable.
-    auto const subtreeStaysInDroppableTail = [&](Page const& rootPage, SlotCount cutoff) -> bool
-    {
-        if (!rootPage.isCommitted())
-        {
-            return true;
-        }
-        auto const& committed = static_cast<CommittedPage const&>(rootPage);
-        Block const* blk = committed.block;
-        if (blk == nullptr || blk->isOrphan())
-        {
-            return true;
-        }
-        LifeCycle const& lc = mLifeCycles.getLifeCycle(rootPage.lifeCycle);
-        if (!Block::unlinkRemovesSubtree(*blk, lc))
-        {
-            return true;
-        }
-
-        // Traverse the subtree rooted at `blk` and verify every other live page in it is also a
-        // droppable tail page of this (level, pgIdx, localityDomainId) at local slot >= cutoff.
-        std::vector<Block const*> stack{blk};
-        while (!stack.empty())
-        {
-            Block const* curr = stack.back();
-            stack.pop_back();
-            for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
-            {
-                CommittedPage const* other = curr->storage[lcIdx];
-                if (other == nullptr || other == &committed)
-                {
-                    continue;
-                }
-                if (other->cacheLevel != level || getPoolGroupIndex(level, other->lifeCycle) != pgIdx
-                    || other->status() != PageStatus::DROPPABLE || !inScope(*other))
-                {
-                    return false;
-                }
-                auto const otherLocal = allocator.localIndexOf(other->slotId());
-                if (!otherLocal.has_value() || *otherLocal < cutoff || *otherLocal >= activeSlots)
-                {
-                    return false;
-                }
-                if (!isDroppableTail[slotCountToSizeT(SlotCount{otherLocal->value()} - minTargetSlots)])
-                {
-                    return false;
-                }
-            }
-            for (auto const& [_, child] : curr->next)
-            {
-                stack.push_back(child.get());
-            }
-        }
-        return true;
-    };
-
     // Unreserved retained copies at this (level, pgIdx, localityDomainId) are duplicates and can
     // be dropped when they occupy tail slots; reserved copies are immovable.
     std::vector<RetainedCopyList::iterator> tailRetainedCopies;
@@ -5626,7 +5569,11 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     // Fixed-point cutoff search: any tail candidate whose destruction would prune a page below the
     // current cutoff (or outside this droppable tail) is promoted to immovable, which raises the
     // cutoff and may in turn require keeping an ancestor whose child now sits below the cutoff.
+    // Subtree eligibility is memoized bottom-up per pass so shared prefix chains are checked in
+    // O(N) instead of O(N^2).
     SlotCount newNumSlots = minTargetSlots;
+    std::unordered_map<Block const*, bool> subtreeOkMemo;
+    std::vector<std::pair<Block const*, bool>> dfsStack;
     for (;;)
     {
         for (SlotCount local = activeSlots - 1; local >= newNumSlots; --local)
@@ -5644,6 +5591,84 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
             return currentSlots;
         }
 
+        subtreeOkMemo.clear();
+        auto const blockSubtreeOk = [&](Block const* root) -> bool
+        {
+            if (auto it = subtreeOkMemo.find(root); it != subtreeOkMemo.end())
+            {
+                return it->second;
+            }
+            dfsStack.clear();
+            dfsStack.emplace_back(root, false);
+            while (!dfsStack.empty())
+            {
+                auto const [curr, childrenDone] = dfsStack.back();
+                dfsStack.pop_back();
+                if (subtreeOkMemo.find(curr) != subtreeOkMemo.end())
+                {
+                    continue;
+                }
+                if (!childrenDone)
+                {
+                    bool selfOk = true;
+                    for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
+                    {
+                        CommittedPage const* other = curr->storage[lcIdx];
+                        if (other == nullptr)
+                        {
+                            continue;
+                        }
+                        if (other->cacheLevel != level || getPoolGroupIndex(level, other->lifeCycle) != pgIdx
+                            || other->status() != PageStatus::DROPPABLE || !inScope(*other))
+                        {
+                            selfOk = false;
+                            break;
+                        }
+                        auto const otherLocal = allocator.localIndexOf(other->slotId());
+                        if (!otherLocal.has_value() || *otherLocal < newNumSlots || *otherLocal >= activeSlots
+                            || !isDroppableTail[slotCountToSizeT(SlotCount{otherLocal->value()} - minTargetSlots)])
+                        {
+                            selfOk = false;
+                            break;
+                        }
+                    }
+                    if (!selfOk)
+                    {
+                        subtreeOkMemo.emplace(curr, false);
+                        continue;
+                    }
+                    if (curr->next.empty())
+                    {
+                        subtreeOkMemo.emplace(curr, true);
+                        continue;
+                    }
+                    dfsStack.emplace_back(curr, true);
+                    for (auto const& [_, child] : curr->next)
+                    {
+                        if (subtreeOkMemo.find(child.get()) == subtreeOkMemo.end())
+                        {
+                            dfsStack.emplace_back(child.get(), false);
+                        }
+                    }
+                }
+                else
+                {
+                    bool allChildrenOk = true;
+                    for (auto const& [_, child] : curr->next)
+                    {
+                        auto it = subtreeOkMemo.find(child.get());
+                        if (it == subtreeOkMemo.end() || !it->second)
+                        {
+                            allChildrenOk = false;
+                            break;
+                        }
+                    }
+                    subtreeOkMemo.emplace(curr, allChildrenOk);
+                }
+            }
+            return subtreeOkMemo[root];
+        };
+
         bool raised = false;
         for (auto const& [local, page] : droppableTailPages)
         {
@@ -5651,7 +5676,21 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
             {
                 continue;
             }
-            if (!subtreeStaysInDroppableTail(*page, newNumSlots))
+            if (!page->isCommitted())
+            {
+                continue;
+            }
+            auto const& committed = static_cast<CommittedPage const&>(*page);
+            Block const* blk = committed.block;
+            if (blk == nullptr || blk->isOrphan())
+            {
+                continue;
+            }
+            if (!Block::unlinkRemovesSubtree(*blk, mLifeCycles.getLifeCycle(page->lifeCycle)))
+            {
+                continue;
+            }
+            if (!blockSubtreeOk(blk))
             {
                 isDroppableTail[slotCountToSizeT(SlotCount{local.value()} - minTargetSlots)] = false;
                 raised = true;
@@ -5690,9 +5729,9 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         _handOffEvictedPages(toDrop, level, /*mayWait=*/false);
     }
 
-    // From prepareForShrink through finishShrink, leaving an unfinished shrink would leave the
-    // allocator inconsistent for future allocations and resizes. Poison KVCM2 if an unexpected
-    // exception escapes before finishShrink completes.
+    // From prepareForShrink through shrinkPoolsLive, leaving an unfinished shrink or mismatched
+    // allocator/backing capacity would corrupt future allocations and accounting. Poison KVCM2 if
+    // an unexpected exception escapes before both the allocator and pool backing are updated.
     bool shrinkCompleted = false;
     auto shrinkGuard = FuncGuard(
         [&]()
@@ -5700,7 +5739,7 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
             if (!shrinkCompleted)
             {
                 Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
-                    "exception left SlotAllocator with an unfinished tail shrink");
+                    "exception left SlotAllocator and pool backing inconsistent during tail shrink");
             }
         });
 
@@ -5735,9 +5774,9 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     }
 
     allocator.finishShrink();
+    pg.shrinkPoolsLive(newNumSlots, localityDomainId);
     shrinkCompleted = true;
     shrinkGuard.cancel();
-    pg.resizePools(newNumSlots, localityDomainId);
     return newNumSlots;
 }
 
@@ -5782,13 +5821,14 @@ bool StorageManager::adjustCacheLevelBestEfforts(
 
     if (targetQuota < beforeQuota)
     {
-        // Record the pre-shrink per-(poolGroup, domain) slot targets once before the first
-        // asymmetric shrink so a subsequent best-effort expand repays the exact groups that lent
-        // memory rather than computing targets from the skewed post-shrink ratio.
-        auto [restoreIt, inserted] = mBestEffortRestoreTargets.try_emplace(level);
-        if (inserted)
+        // Build the pre-shrink per-(poolGroup, domain) snapshot in a local value and publish it
+        // only after all counts are captured, so an allocation failure cannot leave a partial
+        // entry in mBestEffortRestoreTargets.
+        bool const needSnapshot = mBestEffortRestoreTargets.find(level) == mBestEffortRestoreTargets.end();
+        TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>> preShrinkSnapshot;
+        if (needSnapshot)
         {
-            restoreIt->second.reserve(desiredSlots.size());
+            preShrinkSnapshot.reserve(desiredSlots.size());
             for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
             {
                 TypedVec<LocalityDomainId, SlotCount> domainSlots;
@@ -5797,7 +5837,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
                 {
                     domainSlots.push_back(lvlStorage.numSlots(pgIdx, d));
                 }
-                restoreIt->second.push_back(std::move(domainSlots));
+                preShrinkSnapshot.push_back(std::move(domainSlots));
             }
         }
 
@@ -5820,9 +5860,9 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         }
         clearGpuPool.run();
         size_t const afterQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
-        if (afterQuota >= beforeQuota && inserted)
+        if (needSnapshot && afterQuota < beforeQuota)
         {
-            mBestEffortRestoreTargets.erase(restoreIt);
+            mBestEffortRestoreTargets.emplace(level, std::move(preShrinkSnapshot));
         }
         return afterQuota <= targetQuota || afterQuota < beforeQuota;
     }
@@ -5918,7 +5958,6 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages)
 {
-    mBestEffortRestoreTargets.erase(level);
     auto& lvlStorage = *mLevels.at(level).storage;
     size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
     int const numDomains = lvlStorage.numLocalityDomains();
@@ -5962,6 +6001,9 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     }
 
     TLLM_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
+
+    // Validation succeeded and this strict resize is about to supersede the level layout.
+    mBestEffortRestoreTargets.erase(level);
 
     // Domains are resized one at a time and a failure leaves the already resized ones at the new
     // capacity, so each (pool group, domain) pair is compared against its own current capacity:

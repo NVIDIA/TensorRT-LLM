@@ -388,6 +388,34 @@ void HostMemBacking::resizeTo(size_t size)
     }
 }
 
+void HostMemBacking::shrinkToDirectly(size_t size)
+{
+    setTargetSize(size);
+    TLLM_CHECK_WITH_INFO(
+        size <= mCommitted, "HostMemBacking::shrinkToDirectly target %zu exceeds committed %zu", size, mCommitted);
+    if (mCommitted == mTarget)
+    {
+        return;
+    }
+    cuCheck(cuCtxSetCurrent(static_cast<CUcontext>(mContext)));
+    decommitFrom(mTarget);
+}
+
+void HostMemBacking::abortGrowTo(size_t size) noexcept
+{
+    if (mAddr == 0)
+    {
+        return;
+    }
+    size_t const clamped = std::min(size, mCommitted);
+    if (mContext != nullptr)
+    {
+        (void) cuCtxSetCurrent(static_cast<CUcontext>(mContext));
+    }
+    decommitFrom(clamped);
+    mTarget = mCommitted;
+}
+
 void HostMemBacking::commitUpTo(size_t end, bool populated)
 {
     // With `populated` the caller has already opened and populated this range;
@@ -471,7 +499,7 @@ void HostMemBacking::recordRegistrationStart(size_t start)
     // so remembering it would only duplicate the arithmetic.
     if (start % mRegChunk != 0)
     {
-        mUnalignedRegStarts.push(start);
+        mUnalignedRegStarts.push_back(start);
     }
 }
 
@@ -482,16 +510,16 @@ size_t HostMemBacking::innermostRegistrationStart() const noexcept
     // so the boundary below its last byte is where it began -- unless it began
     // off a boundary, which is the case the stack exists to record.
     size_t const onChunkBoundary = (mRegisteredEnd - 1) / mRegChunk * mRegChunk;
-    return mUnalignedRegStarts.empty() ? onChunkBoundary : std::max(mUnalignedRegStarts.top(), onChunkBoundary);
+    return mUnalignedRegStarts.empty() ? onChunkBoundary : std::max(mUnalignedRegStarts.back(), onChunkBoundary);
 }
 
 size_t HostMemBacking::dropInnermostRegistration() noexcept
 {
     size_t const start = innermostRegistrationStart();
     unregisterAt(start);
-    if (!mUnalignedRegStarts.empty() && mUnalignedRegStarts.top() == start)
+    if (!mUnalignedRegStarts.empty() && mUnalignedRegStarts.back() == start)
     {
-        mUnalignedRegStarts.pop();
+        mUnalignedRegStarts.pop_back();
     }
     // Registrations are contiguous, so the one below ends where this began.
     mRegisteredEnd = start;
@@ -518,16 +546,17 @@ size_t HostMemBacking::nextRegistrationBoundary(size_t target) const noexcept
         return target;
     }
     // Walk registrations downward from mRegisteredEnd using the exact same boundary rules as
-    // unregisterFrom() without mutating state.
+    // unregisterFrom() without allocating or mutating state.
     size_t regEnd = mRegisteredEnd;
-    auto unaligned = mUnalignedRegStarts;
+    size_t unalignedIdx = mUnalignedRegStarts.size();
     while (regEnd > target)
     {
         size_t const onChunkBoundary = (regEnd - 1) / mRegChunk * mRegChunk;
-        size_t const start = unaligned.empty() ? onChunkBoundary : std::max(unaligned.top(), onChunkBoundary);
-        if (!unaligned.empty() && unaligned.top() == start)
+        size_t const start
+            = unalignedIdx == 0 ? onChunkBoundary : std::max(mUnalignedRegStarts[unalignedIdx - 1], onChunkBoundary);
+        if (unalignedIdx > 0 && mUnalignedRegStarts[unalignedIdx - 1] == start)
         {
-            unaligned.pop();
+            --unalignedIdx;
         }
         if (start < target)
         {

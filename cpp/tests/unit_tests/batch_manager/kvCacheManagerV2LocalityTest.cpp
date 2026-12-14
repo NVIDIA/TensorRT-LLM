@@ -617,18 +617,26 @@ TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossD
     EXPECT_EQ(copyPages(*cache1), pages1Before);
 
     // Pin domain 0 near full capacity so a shrink leaves domain 0 above target while domain 1
-    // shrinks, then verify a subsequent best-effort expand respects the overall requested quota.
+    // shrinks, then verify a subsequent best-effort expand respects the overall requested quota
+    // without relocating any live cache's page IDs.
     auto pin0 = createOn(*manager, 0);
     ASSERT_TRUE(pin0->resume(reinterpret_cast<CUstream>(mStream)));
     ASSERT_TRUE(pin0->resize(32 * static_cast<int>(initialDomain0Slots - 4)));
+    auto const pin0PagesBefore = copyPages(*pin0);
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota / 4, /*bestEfforts=*/true));
     EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots);
     EXPECT_LT(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total, initialDomain1Slots / 2);
+    EXPECT_EQ(copyPages(*pin0), pin0PagesBefore);
+    EXPECT_EQ(copyPages(*cache0), pages0Before);
+    EXPECT_EQ(copyPages(*cache1), pages1Before);
 
     size_t const cappedTarget = (initialQuota * 3) / 4;
     EXPECT_TRUE(manager->resize(kHotLevel, cappedTarget, /*bestEfforts=*/true));
     EXPECT_LE(manager->getQuota(kHotLevel), cappedTarget);
     EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots);
+    EXPECT_EQ(copyPages(*pin0), pin0PagesBefore);
+    EXPECT_EQ(copyPages(*cache0), pages0Before);
+    EXPECT_EQ(copyPages(*cache1), pages1Before);
 
     pin0->close();
     cache0->close();
