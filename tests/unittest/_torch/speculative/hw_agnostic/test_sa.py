@@ -10,6 +10,7 @@ from utils.llm_data import llm_models_root
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.suffix_automaton import SAConfig, SuffixAutomatonManager
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, SADecodingConfig
 
 # Repetitive prompt that encourages multi-token SA acceptance.
@@ -51,6 +52,8 @@ def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
             llm_ref = LLM(**_sa_common_config(disable_overlap, use_cuda_graph=True))
             graphs = None
             try:
+                assert isinstance(llm_ref._executor, BaseWorker)
+                assert llm_ref._executor.engine is not None
                 graphs = llm_ref._executor.engine.model_engine._runner._graphs
                 refs[(disable_overlap, True)] = [
                     r.outputs[0].text for r in llm_ref.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
@@ -83,6 +86,7 @@ def _verify_sa_outputs(
 
     total_draft = 0
     total_accepted = 0
+    total_output_tokens = 0
     for r in results_spec:
         perf = r.outputs[0].request_perf_metrics
         assert perf is not None and perf.speculative_decoding is not None, (
@@ -90,11 +94,19 @@ def _verify_sa_outputs(
         )
         total_draft += perf.speculative_decoding.total_draft_tokens
         total_accepted += perf.speculative_decoding.total_accepted_draft_tokens
+        total_output_tokens += len(r.outputs[0].token_ids)
 
     assert total_draft > 0, "SA should produce draft tokens"
     assert total_accepted > 0, (
         f"SA should accept some draft tokens. "
         f"Got {total_accepted} accepted out of {total_draft} drafted"
+    )
+    # Require genuine multi-token acceptance across the repetitive prompt: each decode step emits
+    # 1 bonus token plus k accepted draft tokens, so total_accepted > total_output_tokens / 2
+    # guarantees mean acceptanceLength > 2.0 (at least one multi-token accepted step).
+    assert total_accepted > total_output_tokens // 2, (
+        f"Expected multi-token SA acceptance on repetitive pattern, got {total_accepted} accepted "
+        f"draft tokens out of {total_output_tokens} generated tokens ({total_draft} drafted)"
     )
 
 
@@ -143,6 +155,8 @@ def test_llama_sa(
         graphs = None
         try:
             if use_cuda_graph:
+                assert isinstance(llm_spec._executor, BaseWorker)
+                assert llm_spec._executor.engine is not None
                 graphs = llm_spec._executor.engine.model_engine._runner._graphs
                 results_graph = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
                 with graphs.no_cuda_graph():

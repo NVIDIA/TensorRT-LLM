@@ -21,7 +21,9 @@ import torch
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.speculative.ngram import NGramPoolManager
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, NGramDecodingConfig
 
 PROMPTS = [
@@ -71,12 +73,16 @@ def test_llama_ngram(attn_backend: str) -> None:
         graphs = None
         try:
             if use_cuda_graph:
+                assert isinstance(llm_spec._executor, BaseWorker)
+                assert llm_spec._executor.engine is not None
                 graphs = llm_spec._executor.engine.model_engine._runner._graphs
                 spec_graph = [
                     r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
                 ]
                 # Clear the public n-gram pool so the eager pass starts cold like a fresh engine.
-                ngram_mgr = llm_spec._executor.engine.spec_resource_manager
+                ngram_mgr = llm_spec._executor.engine.resource_manager.get_resource_manager(
+                    ResourceManagerType.SPEC_RESOURCE_MANAGER
+                )
                 if ngram_mgr is not None and hasattr(ngram_mgr, "pool"):
                     ngram_mgr.pool.clear()
                 with graphs.no_cuda_graph():
@@ -99,6 +105,8 @@ def test_llama_ngram(attn_backend: str) -> None:
         graphs = None
         try:
             if use_cuda_graph:
+                assert isinstance(llm_ref._executor, BaseWorker)
+                assert llm_ref._executor.engine is not None
                 graphs = llm_ref._executor.engine.model_engine._runner._graphs
                 ref_graph = [r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)]
                 with graphs.no_cuda_graph():
