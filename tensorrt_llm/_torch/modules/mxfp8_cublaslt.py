@@ -26,9 +26,6 @@ class CuBLASLtMXFP8GemmRunner(TunableRunner):
     def __init__(self, output_dtype: torch.dtype) -> None:
         self.output_dtype = output_dtype
 
-    def unique_id(self) -> tuple[torch.dtype]:
-        return (self.output_dtype,)
-
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:

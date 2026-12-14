@@ -458,11 +458,7 @@ class _FP8QueryTactic(NamedTuple):
     max_rows: int | None = None
 
 
-# High Q-B uses four CTAs per cluster with B evicted first.
-_HIGH_QUERY_TACTIC = _FP8QueryTactic(
-    (256, 192), (2, 2), b_evict_first=True, min_rows=1024, max_rows=2048
-)
-
+QB_OUT_FEATURES, QB_IN_FEATURES = 32768, 1280
 
 # Curated Low-M / Mid-M / High-M FP8 Q-B persistent CuTe DSL tactics.
 # Indices are stable for AutoTuner JSON cache serialization (append-only).
@@ -480,9 +476,10 @@ _FP8_QUERY_TACTICS: tuple[_FP8QueryTactic, ...] = (
     _FP8QueryTactic((256, 256), (2, 1), 4, True, False, 0, 0, min_rows=1024),
     _FP8QueryTactic((256, 256), (2, 1), 8, False, False, 0, 0, min_rows=4096),
     _FP8QueryTactic((256, 192), (4, 1), 32, False, False, 0, 0, min_rows=4096),
-    _HIGH_QUERY_TACTIC,
+    _FP8QueryTactic((256, 192), (2, 2), b_evict_first=True, min_rows=1024, max_rows=2048),
 )
-_HIGH_QUERY_TACTIC_INDEX = _FP8_QUERY_TACTICS.index(_HIGH_QUERY_TACTIC)
+_HIGH_QUERY_TACTIC_INDEX = 11
+_TMEM_A_TACTIC_INDEX = -2
 
 
 def _zero_positions_pre_hook(inputs: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -713,6 +710,12 @@ class FP8QueryGemmRunner(TunableRunner):
             )
             if self.with_amax and amax is None:
                 amax = torch.zeros(1, dtype=torch.int32, device=activation.device)
+        if tactic == _TMEM_A_TACTIC_INDEX:
+            from .qb_tmem_a_sm103 import run_qb_tmem_a_sm103
+
+            if run_qb_tmem_a_sm103(inputs, quant_q):
+                return True
+            tactic = -1
         if tactic == _HIGH_QUERY_TACTIC_INDEX and (not self.high_tactic or amax is not None):
             tactic = -1
         if tactic == -1:
@@ -741,6 +744,15 @@ class FP8QueryGemmRunner(TunableRunner):
             output_padded_rows=output_padded_rows,
             cache=self.kernel_cache,
         )
+
+
+class _TmemAQueryGemmRunner(FP8QueryGemmRunner):
+    """Give TMEM-A its own cache entry while preserving cached legacy winners."""
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list[int]:
+        return [_TMEM_A_TACTIC_INDEX]
 
 
 def fp8_query_gemm(
@@ -810,49 +822,47 @@ def fp8_query_gemm(
             use_sm107_mma=use_sm107_mma,
             output_padded_rows=output_padded_rows,
         )
-    # A cluster must contain two live M tiles to pair all multicast arrivals.
-    if (
+    sm103_qb = (
         amax is None
-        and n == 32768
-        and k == 1280
+        and (n, k) == (QB_OUT_FEATURES, QB_IN_FEATURES)
+        and torch.cuda.get_device_capability(activation.device) == (10, 3)
+    )
+    runner = FP8QueryGemmRunner(
+        amax is not None, positions.dtype, high_tactic=sm103_qb and 1024 <= m <= 2048
+    )
+    runners: list[TunableRunner] = [runner]
+    # Every multicast cluster needs two live M tiles.
+    if (
+        sm103_qb
         and m >= 16384
         and triton.cdiv(m, 128) % 2 == 0
-        and get_sm_version() == 103
         and all(
             t.data_ptr() % 16 == 0
             for t in (activation, activation_scale, weight, weight_scale, quant_q, cos_sin)
         )
     ):
-        from .qb_tmem_a_sm103 import run_qb_tmem_a_sm103
-
-        if run_qb_tmem_a_sm103(
-            activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin, quant_q
-        ):
-            return True
+        runners.append(_TmemAQueryGemmRunner(False, positions.dtype))
     if tune is None:
         from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
-    high_tactic = 1024 <= m <= 2048 and (k, n) == (1280, 32768) and get_sm_version() == 103
-    runner = FP8QueryGemmRunner(amax is not None, positions.dtype, high_tactic=high_tactic)
     inputs = [activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin]
     tuner = AutoTuner.get()
     if tune:
         with autotune(tune_mode=True, skip_dynamic_tuning_buckets=True, quiet=True):
-            _, tactic = tuner.choose_one(
-                CSA2_FP8_QUERY_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
+            selected, tactic = tuner.choose_one(
+                CSA2_FP8_QUERY_AUTOTUNED_OP, runners, runner.tuning_config, inputs
             )
     else:
-        hit, _, tactic, _ = tuner.profiling_cache.search_cache(
+        _, index, tactic, _ = tuner.profiling_cache.search_cache(
             CSA2_FP8_QUERY_AUTOTUNED_OP,
-            [runner],
+            runners,
             tuple(t.shape for t in inputs),
             runner.tuning_config,
             apply_map_to_tuning_buckets=False,
         )
-        if not hit:
-            tactic = -1
-    return runner(
+        selected = runners[index]
+    return selected(
         inputs,
         tactic=tactic,
         quant_q=quant_q,

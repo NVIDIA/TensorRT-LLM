@@ -948,7 +948,7 @@ class DeepseekV41Attention(nn.Module):
             )
             inputs = (qr,)
         elif fused:
-            from .projection import mxfp8_query_gemm, projection_backends, rms_norm_mxfp8
+            from .projection import rms_norm_mxfp8
 
             # A small step's Q-B GEMM is latency bound: its weights head for L2 under the norm.
             prefetch = (
@@ -1004,15 +1004,18 @@ class DeepseekV41Attention(nn.Module):
                     smem_carveout=smem_carveout,
                 )
             elif fused:
+                from .projection import mxfp8_query_gemm, projection_backends
+
+                backends = self.wq_b.mxfp8_allowed_backends
+                if backends == MXFP8_DEFAULT_BACKENDS:
+                    backends = (*backends, "cublaslt")
                 q = mxfp8_query_gemm(
                     quantized,
                     scales,
                     self.wq_b.weight,
                     self.wq_b.weight_scale,
                     query_b=True,
-                    allowed_backends=projection_backends(
-                        latent.shape[0], self.wq_b.mxfp8_allowed_backends
-                    ),
+                    allowed_backends=projection_backends(latent.shape[0], backends),
                 )
             else:
                 q = self.wq_b(qr)

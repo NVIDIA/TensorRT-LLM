@@ -18,15 +18,15 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CtaGroup, OperandSource
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 from tensorrt_llm._torch.modules.mxfp8_swapab import cached_max_active_clusters
 
+from .query_projection import QB_IN_FEATURES, QB_OUT_FEATURES
+
 _DESC_K_SW128 = 0x4000404000010000
-_K_TILES = 10
-_K_GROUPS = 5
-_QB_N = 32768
-_QB_K = 1280
-_N_TILES = _QB_N // 128
+_K_TILES = QB_IN_FEATURES // 128
+_K_GROUPS = _K_TILES // 2
+_N_TILES = QB_OUT_FEATURES // 128
 _CLUSTER_M = 2
 _ACC_STAGES = 2
 _K_TMEM_TILES = 7
@@ -99,7 +99,9 @@ def _load_rope(
 
 
 @cute.jit
-def _make_s2t_sf_1cta(sSF, tSF):
+def _make_s2t_sf_1cta(
+    sSF: cute.Tensor, tSF: cute.Tensor
+) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
     sf_dt = cutlass.Float8E8M0FNU
     tCs = cute.filter_zeros(sSF)
     tCt = cute.filter_zeros(tSF)
@@ -119,9 +121,44 @@ def _make_s2t_sf_1cta(sSF, tSF):
 
 
 @cute.jit
-def _copy_s2t_sf_1cta(sSF, tSF, stage_idx):
+def _copy_s2t_sf_1cta(sSF: cute.Tensor, tSF: cute.Tensor, stage_idx: cutlass.Int32) -> None:
     c_sf, src_sf, dst_sf = _make_s2t_sf_1cta(sSF, tSF)
     cute.copy(c_sf, src_sf[(None, None, None, None, stage_idx)], dst_sf)
+
+
+def _partition_tma(
+    atom: cute.CopyAtom,
+    smem: cute.Tensor,
+    gmem: cute.Tensor,
+    rank: int | cutlass.Int32,
+    layout: cute.Layout,
+    modes: int = 3,
+) -> tuple[cute.Tensor, cute.Tensor]:
+    return cpasync.tma_partition(
+        atom, rank, layout, cute.group_modes(smem, 0, modes), cute.group_modes(gmem, 0, modes)
+    )
+
+
+def _n_span(
+    work: cutlass.Int32, end: cutlass.Int32
+) -> tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32]:
+    first = work % _N_TILES
+    count = cutlass.min(_N_TILES - first, end - work)
+    return first, count, work + count
+
+
+def _tiled_mma(source: OperandSource) -> cute.TiledMma:
+    return sm100_utils.make_blockscaled_trivial_tiled_mma(
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E4M3FN,
+        OperandMajorMode.K,
+        OperandMajorMode.K,
+        cutlass.Float8E8M0FNU,
+        32,
+        CtaGroup.ONE,
+        (128, 128),
+        source,
+    )
 
 
 class _QbTmemAKernel:
@@ -154,6 +191,8 @@ class _QbTmemAKernel:
         tCtSFA_layout: cute.Layout,
         tCtSFB_layout: cute.Layout,
     ):
+        if cutlass.const_expr(blackwell_utils.TRTLLM_ENABLE_PDL):
+            blackwell_utils.griddepcontrol_wait()
         tidx, _, _ = cute.arch.thread_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
@@ -228,56 +267,21 @@ class _QbTmemAKernel:
         tCgSFA = thr_smem.partition_A(gSFA)
         tCgSFB = thr_smem.partition_B(gSFB)
 
-        tAsA_load, tAgA_load = cpasync.tma_partition(
-            tma_a,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sA_load, 0, 3),
-            cute.group_modes(tCgA, 0, 3),
-        )
-        tAsA_tail, tAgA_tail = cpasync.tma_partition(
-            tma_a,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sA_tail, 0, 3),
-            cute.group_modes(tCgA, 0, 3),
-        )
-        tAsSFA, tAgSFA = cpasync.tma_partition(
-            tma_sfa,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sSFA, 0, 3),
-            cute.group_modes(tCgSFA, 0, 3),
-        )
+        unicast = cute.make_layout(1)
+        tAsA_load, tAgA_load = _partition_tma(tma_a, sA_load, tCgA, 0, unicast)
+        tAsA_tail, tAgA_tail = _partition_tma(tma_a, sA_tail, tCgA, 0, unicast)
+        tAsSFA, tAgSFA = _partition_tma(tma_sfa, sSFA, tCgSFA, 0, unicast)
         tAsSFA = cute.filter_zeros(tAsSFA)
         tAgSFA = cute.filter_zeros(tAgSFA)
 
-        b_cl_layout = cute.make_layout((_CLUSTER_M,))
-        tBsB, tBgB = cpasync.tma_partition(
-            tma_b,
-            cta_rank_in_cluster,
-            b_cl_layout,
-            cute.group_modes(sB, 0, 3),
-            cute.group_modes(tCgB, 0, 3),
-        )
-        tBsSFB, tBgSFB = cpasync.tma_partition(
-            tma_sfb,
-            cta_rank_in_cluster,
-            b_cl_layout,
-            cute.group_modes(sSFB, 0, 3),
-            cute.group_modes(tCgSFB, 0, 3),
-        )
+        multicast = cute.make_layout((_CLUSTER_M,))
+        tBsB, tBgB = _partition_tma(tma_b, sB, tCgB, cta_rank_in_cluster, multicast)
+        tBsSFB, tBgSFB = _partition_tma(tma_sfb, sSFB, tCgSFB, cta_rank_in_cluster, multicast)
         tBsSFB = cute.filter_zeros(tBsSFB)
         tBgSFB = cute.filter_zeros(tBgSFB)
 
         gC_mn = cute.local_tile(mC, (128, 64), (None, None))
-        bSG_sC, bSG_gC = cpasync.tma_partition(
-            tma_c,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sC, 0, 2),
-            cute.group_modes(gC_mn, 0, 2),
-        )
+        bSG_sC, bSG_gC = _partition_tma(tma_c, sC, gC_mn, 0, unicast, modes=2)
 
         a_bytes_grp = 2 * (
             cute.size_in_bytes(fp8, cute.slice_(b_smem_layout, (None, None, None, 0)))
@@ -296,9 +300,7 @@ class _QbTmemAKernel:
             b_ph = cutlass.Int32(1)
             w = w_start
             while w < w_end:
-                n_begin = w % _N_TILES
-                n_count = cutlass.min(_N_TILES - n_begin, w_end - w)
-                w_next = w + n_count
+                n_begin, n_count, w_next = _n_span(w, w_end)
                 m_tile = (w // _N_TILES) * _CLUSTER_M + cta_rank_in_cluster
                 has_more = w_next < w_end
                 for kg in cutlass.range_constexpr(_K_GROUPS):
@@ -386,9 +388,7 @@ class _QbTmemAKernel:
 
             w = w_start
             while w < w_end:
-                n_begin = w % _N_TILES
-                n_count = cutlass.min(_N_TILES - n_begin, w_end - w)
-                w_next = w + n_count
+                n_begin, n_count, w_next = _n_span(w, w_end)
                 has_more = w_next < w_end
                 for kg in cutlass.range_constexpr(_K_GROUPS):
                     sg = (b_g + kg) % _B_GROUPS
@@ -526,9 +526,7 @@ class _QbTmemAKernel:
 
             w = w_start
             while w < w_end:
-                n_begin = w % _N_TILES
-                n_count = cutlass.min(_N_TILES - n_begin, w_end - w)
-                w_next = w + n_count
+                n_begin, n_count, w_next = _n_span(w, w_end)
                 m_tile = (w // _N_TILES) * _CLUSTER_M + cta_rank_in_cluster
                 row = m_tile * 128 + tidx
                 if row < m_rows:
@@ -585,6 +583,8 @@ class _QbTmemAKernel:
         cute.arch.cluster_wait()
         # All multicast and epilogue stores have drained before either CTA frees TMEM.
         tmem.free(tmem_f32)
+        if cutlass.const_expr(blackwell_utils.TRTLLM_ENABLE_PDL):
+            blackwell_utils.griddepcontrol_launch_dependents()
 
     @cute.jit
     def launch_wrapper(
@@ -604,9 +604,8 @@ class _QbTmemAKernel:
         stream: cuda.CUstream,
     ):
         fp8 = cutlass.Float8E4M3FN
-        sf_dt = cutlass.Float8E8M0FNU
         tiler = (128, 128, 128)
-        n, k = _QB_N, _QB_K
+        n, k = QB_OUT_FEATURES, QB_IN_FEATURES
         mA = cute.make_tensor(pA, cute.make_layout((m, k, 1), stride=(k, 1, 0)))
         mB = cute.make_tensor(pB, cute.make_layout((n, k, 1), stride=(k, 1, 0)))
         mSFA = cute.make_tensor(pSFA, blockscaled_utils.tile_atom_to_shape_SF((m, k, 1), 32))
@@ -614,28 +613,8 @@ class _QbTmemAKernel:
         mC = cute.make_tensor(pC, cute.make_layout((m, n), stride=(n, 1)))
         pos_tensor = cute.make_tensor(pPos, cute.make_layout((m,)))
 
-        mma_tmem = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            fp8,
-            fp8,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            sf_dt,
-            32,
-            CtaGroup.ONE,
-            (128, 128),
-            OperandSource.TMEM,
-        )
-        mma_smem = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            fp8,
-            fp8,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            sf_dt,
-            32,
-            CtaGroup.ONE,
-            (128, 128),
-            OperandSource.SMEM,
-        )
+        mma_tmem = _tiled_mma(OperandSource.TMEM)
+        mma_smem = _tiled_mma(OperandSource.SMEM)
         a_tail_layout = sm100_utils.make_smem_layout_a(
             mma_smem, tiler, fp8, _K_TILES - _K_TMEM_TILES
         )
@@ -653,7 +632,6 @@ class _QbTmemAKernel:
             mma_smem, tiler, 32, cute.slice_(sfb_smem_layout, (None, None, None, 0))
         )
 
-        a_sl = cute.slice_(b_smem_layout, (None, None, None, 0))
         sfa_sl = cute.slice_(sfa_layout, (None, None, None, 0))
         b_sl = cute.slice_(b_smem_layout, (None, None, None, 0))
         sfb_sl = cute.slice_(sfb_smem_layout, (None, None, None, 0))
@@ -664,7 +642,7 @@ class _QbTmemAKernel:
         b_op = cpasync.CopyBulkTensorTileG2SMulticastOp(CtaGroup.ONE)
 
         tma_a, tma_mA = cute.nvgpu.make_tiled_tma_atom_A(
-            cpasync.CopyBulkTensorTileG2SOp(CtaGroup.ONE), mA, a_sl, tiler, mma_smem, cl1.shape
+            cpasync.CopyBulkTensorTileG2SOp(CtaGroup.ONE), mA, b_sl, tiler, mma_smem, cl1.shape
         )
         tma_sfa, tma_mSFA = cute.nvgpu.make_tiled_tma_atom_A(
             cpasync.CopyBulkTensorTileG2SOp(CtaGroup.ONE),
@@ -714,21 +692,20 @@ class _QbTmemAKernel:
             block=(192, 1, 1),
             cluster=(_CLUSTER_M, 1, 1),
             stream=stream,
-            use_pdl=False,
+            use_pdl=blackwell_utils.TRTLLM_ENABLE_PDL,
         )
 
 
+_QbTmemAKernel.kernel.set_name_prefix(
+    _QbTmemAKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 def run_qb_tmem_a_sm103(
-    activation: torch.Tensor,
-    activation_scale: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    positions: torch.Tensor,
-    cos_sin: torch.Tensor,
-    quant_q: torch.Tensor,
+    inputs: list[torch.Tensor] | tuple[torch.Tensor, ...], quant_q: torch.Tensor
 ) -> bool:
-    """Write the E4M3 Q-B output for an eligible SM103 problem, or decline a cold capture."""
+    """Write E4M3 Q-B output, or decline an incompatible tile count or cold capture."""
+    activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin = inputs
     m = activation.shape[0]
     m_tiles = (m + 127) // 128
     if m < 16384 or m_tiles % _CLUSTER_M:
@@ -754,7 +731,9 @@ def run_qb_tmem_a_sm103(
             cutlass.Float32,
         )
         pointers = [
-            make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+            blackwell_utils.make_ptr(
+                dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+            )
             for dtype, tensor, align in zip(
                 dtypes, tensors, (16, 16, 16, 16, 16, positions.element_size(), 16)
             )
