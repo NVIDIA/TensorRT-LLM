@@ -552,15 +552,15 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
 When VisualGen starts two or more of its own workers on one host, it starts each
 worker with `OMP_NUM_THREADS` set to the CPUs the launching thread may run on
 divided by the number of workers (at least 1), so the workers do not oversubscribe
-the host CPUs; a single worker is started unchanged. A non-empty
-`OMP_NUM_THREADS` already set in the environment is kept. If a spawn batch waits
-more than 30 s for another worker-spawn batch in the same process to release the
-environment lock, its workers are started after that wait without this batch's
-value: they inherit whatever `OMP_NUM_THREADS` is set at that moment, which may
-be the other batch's temporary value, and a warning is logged. Workers started by
-an external launcher keep that launcher's setting (`torchrun` sets 1 when it starts
-more than one process per node; `srun` sets none). Set `OMP_NUM_THREADS`
-explicitly when several GPUs share one NUMA node.
+the host CPUs. A non-empty `OMP_NUM_THREADS` already set in the environment is
+kept. Workers started by an external launcher keep that launcher's setting
+(`torchrun` sets 1 when it starts more than one process per node; `srun` sets
+none). If a worker may run on every CPU and `TLLM_NUMA_AWARE_WORKER_AFFINITY`
+is unset (the default), each worker is then pinned
+to its GPU's NUMA node (see [CPU Affinity](../deployment-guide/configuring-cpu-affinity.md));
+when the workers' GPUs are not spread evenly over the NUMA nodes, for example 4
+workers on one socket of a 2-socket host, set `OMP_NUM_THREADS` to the CPUs of
+one node divided by the workers on that node.
 
 For multi-node execution, VisualGen relies on the external launcher to terminate
 the remaining ranks when any rank exits. `torchrun` provides this behavior. With
