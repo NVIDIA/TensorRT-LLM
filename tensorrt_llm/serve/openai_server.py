@@ -24,9 +24,8 @@ from contextvars import copy_context
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
-                    AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union)
+from typing import (TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable,
+                    Dict, List, Optional, Tuple, TypeVar, Union)
 
 import torch
 import uvicorn
@@ -46,8 +45,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
 from tensorrt_llm.executor.rpc import RPCError
-from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         is_context_length_exceeded_message)
+from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
@@ -79,8 +77,11 @@ from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
 from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.serve._base.errors import (EngineFatalError, ServingError,
+                                             error_body, serving_error)
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve._base.sse import chat_stream_generator
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
@@ -128,7 +129,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse, ChatCompletionResponseChoice,
     ChatCompletionToolsParam, ChatMessage, CompletionRequest,
     CompletionResponse, CompletionResponseChoice, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo, ErrorResponse,
+    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo,
     ImageEditRequest, ImageGenerationRequest, ImageGenerationResponse,
     ImageObject, MemoryUpdateRequest, PromptTokensDetails, RerankDocument,
     RerankRequest, RerankResponse, RerankResult, RerankUsageInfo,
@@ -198,7 +199,7 @@ from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
 
 from .._utils import (AdjustedSteadyClock,
-                      get_global_steady_clock_now_in_seconds, nvtx_mark,
+                      get_global_steady_clock_now_in_seconds,
                       set_prometheus_multiproc_dir)
 from ._telemetry import create_uvicorn_server
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
@@ -1481,16 +1482,7 @@ class OpenAIServer(_VideoRoutesMixin):
             err_type: str = "BadRequestError",
             status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
             error_code: Optional[Union[int, str]] = None) -> Response:
-        # Over-length prompts are detected from the message text because they
-        # cross the executor IPC boundary as plain strings (RequestError), so
-        # no exception type survives to here.
-        code: Union[int, str] = (error_code if error_code is not None else
-                                 status_code.value)
-        if error_code is None and is_context_length_exceeded_message(message):
-            code = CONTEXT_LENGTH_EXCEEDED_CODE
-        error_response = ErrorResponse(message=message,
-                                       type=err_type,
-                                       code=code)
+        error_response = error_body(message, err_type, status_code, error_code)
         return JSONResponse(content=error_response.model_dump(),
                             status_code=status_code.value)
 
@@ -1502,6 +1494,27 @@ class OpenAIServer(_VideoRoutesMixin):
             default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
     ) -> Response:
         """Map an exception to an OpenAI error response using duck-typed status metadata."""
+        error = self._serving_error_for_exception(
+            exc,
+            default_err_type=default_err_type,
+            default_status_code=default_status_code)
+        status = HTTPStatus(error.status)
+        body = error.body
+        if status == HTTPStatus.BAD_REQUEST and body.code == status:
+            return self.create_error_response(message=body.message,
+                                              err_type=body.type)
+        return self.create_error_response(body.message,
+                                          err_type=body.type,
+                                          status_code=status,
+                                          error_code=body.code)
+
+    def _serving_error_for_exception(
+        self,
+        exc: BaseException,
+        *,
+        default_err_type: str = "BadRequestError",
+        default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
+    ) -> ServingError:
         status_code = default_status_code
         err_type = default_err_type
         raw_status = getattr(exc, "http_status", None)
@@ -1528,13 +1541,7 @@ class OpenAIServer(_VideoRoutesMixin):
         error_code: Optional[Union[int, str]] = None
         if getattr(exc, "code_name", None) == "ERROR_CODE_CONTEXT_TOO_LONG":
             error_code = CONTEXT_LENGTH_EXCEEDED_CODE
-        if status_code == HTTPStatus.BAD_REQUEST and error_code is None:
-            return self.create_error_response(message=str(exc),
-                                              err_type=err_type)
-        return self.create_error_response(str(exc),
-                                          err_type=err_type,
-                                          status_code=status_code,
-                                          error_code=error_code)
+        return serving_error(str(exc), err_type, status_code, error_code)
 
     def _create_invalid_response_id_error(self, response_id: str) -> Response:
         return self.create_error_response(
@@ -2647,6 +2654,42 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
+        try:
+            result = await self.create_chat_completion(request, raw_request)
+            if isinstance(result, ChatCompletionResponse):
+                return JSONResponse(content=result.model_dump())
+            return StreamingResponse(content=result,
+                                     media_type="text/event-stream")
+        except ServingError as e:
+            return JSONResponse(content=e.body.model_dump(),
+                                status_code=e.status)
+        except EngineFatalError:
+            # Answered as HTTP 200 with body null (FastAPI's rendering of
+            # None); the in-process callers map that to their own errors.
+            # Answering 5xx would be a behavior change of its own.
+            return None
+        except ValueError as e:
+            # JSONResponse encodes in its constructor (allow_nan=False), so a
+            # response that cannot be encoded fails here and keeps its 400.
+            return self.create_error_response(str(e))
+        except Exception as e:
+            logger.error(traceback.format_exc())
+            return self._create_error_response_for_exception(e)
+
+    async def create_chat_completion(
+        self, request: ChatCompletionRequest, raw_request: Request
+    ) -> Union[ChatCompletionResponse, AsyncIterator[str]]:
+        """Run one chat completion and return a typed result.
+
+        Returns the ChatCompletionResponse for a non-streaming request, and
+        for a streaming one the SSE stream as strings, ending with
+        "data: [DONE]".
+
+        Raises:
+            ServingError: The request is rejected; the HTTP status travels
+                apart from the body.
+            EngineFatalError: The engine failed; SIGINT has been sent.
+        """
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -2654,38 +2697,6 @@ class OpenAIServer(_VideoRoutesMixin):
             else:
                 role = request.messages[-1]["role"]
             return role
-
-        async def chat_stream_generator(
-                promise: RequestOutput,
-                postproc_params: PostprocParams) -> AsyncGenerator[str, None]:
-            try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
-                first_response = await anext(promise)
-                raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
-                )
-                pp_results = first_response.outputs[
-                    0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                        first_response, args)
-                for pp_res in pp_results:
-                    yield pp_res
-                # Making sure we can handle the situation where there is only one response
-                res = first_response
-                async for res in promise:
-                    pp_results = res.outputs[
-                        0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                            res, args)
-                    for pp_res in pp_results:
-                        yield pp_res
-                yield "data: [DONE]\n\n"
-                await self._extract_metrics(res, raw_request)
-                nvtx_mark("generation ends")
-            except Exception:
-                # Only failures are logged: a consumer that stops reading closes
-                # the stream with GeneratorExit, and a client that disconnects
-                # cancels it, and neither is an error of this stream.
-                logger.error(traceback.format_exc())
-                raise
 
         input_started = _start_input_processing()
         try:
@@ -2798,7 +2809,7 @@ class OpenAIServer(_VideoRoutesMixin):
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
-                    return self.create_error_response(
+                    raise serving_error(
                         message=("tool_choice with a named function requires "
                                  "`tools` to be set."),
                         err_type="BadRequestError",
@@ -2816,7 +2827,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     # testing ``prompt_token_ids`` alone lets a base64 request
                     # through to the pre-tokenized branch, where the begin
                     # prefix is never appended.
-                    return self.create_error_response(
+                    raise serving_error(
                         message=("tool_choice with a named function is not "
                                  "supported alongside `prompt_token_ids`; pass "
                                  "`messages` instead."),
@@ -2831,7 +2842,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     # instead. Honouring only one of them silently would either
                     # ignore an explicit instruction or emit a tool call whose
                     # arguments are unconstrained text, so reject instead.
-                    return self.create_error_response(
+                    raise serving_error(
                         message=("tool_choice with a named function cannot be "
                                  "combined with `response_format` or other "
                                  "guided-decoding settings."),
@@ -2854,14 +2865,13 @@ class OpenAIServer(_VideoRoutesMixin):
                     # ends up reported as ``function.arguments``. Fail loudly
                     # instead of returning a tool call whose arguments are
                     # unconstrained text.
-                    return self.create_error_response(
-                        message=(
-                            "tool_choice with a named function requires the "
-                            "server to be started with a guided decoding "
-                            "backend (set `guided_decoding_backend` to "
-                            "'xgrammar' or 'llguidance')."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                    raise serving_error(message=(
+                        "tool_choice with a named function requires the "
+                        "server to be started with a guided decoding "
+                        "backend (set `guided_decoding_backend` to "
+                        "'xgrammar' or 'llguidance')."),
+                                        err_type="BadRequestError",
+                                        status_code=HTTPStatus.BAD_REQUEST)
                 forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
@@ -2900,7 +2910,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                     request.tools, self.tool_parser,
                                     forced_tool_name))
                         except ValueError as e:
-                            return self.create_error_response(
+                            raise serving_error(
                                 message=str(e),
                                 err_type="BadRequestError",
                                 status_code=HTTPStatus.BAD_REQUEST)
@@ -2915,7 +2925,7 @@ class OpenAIServer(_VideoRoutesMixin):
                             sampling_params.guided_decoding = strict_guided
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
-                return self.create_error_response(
+                raise serving_error(
                     message=("tool_choice with a named function requires the "
                              "server to be started with --tool_parser."),
                     err_type="BadRequestError",
@@ -3238,10 +3248,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
 
             if request.stream:
-                response_generator = chat_stream_generator(
-                    promise, postproc_params)
-                return StreamingResponse(content=response_generator,
-                                         media_type="text/event-stream")
+                return chat_stream_generator(promise,
+                                             postproc_params,
+                                             server=self,
+                                             raw_request=raw_request)
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, raw_request, disaggregated_params)
@@ -3257,17 +3267,20 @@ class OpenAIServer(_VideoRoutesMixin):
                         np.asarray(response.prompt_token_ids,
                                    dtype=np.int32).tobytes()).decode("ascii")
                     response.prompt_token_ids = None
-                return JSONResponse(content=response.model_dump())
-        except CppExecutorError:
+                return response
+        except ServingError:
+            raise
+        except CppExecutorError as e:
             logger.error(traceback.format_exc())
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
+            raise EngineFatalError() from e
         except ValueError as e:
-            return self.create_error_response(str(e))
+            raise serving_error(str(e)) from e
         except Exception as e:
             logger.error(traceback.format_exc())
-            return self._create_error_response_for_exception(e)
+            raise self._serving_error_for_exception(e) from e
         finally:
             _record_input_processing("total", input_started)
 

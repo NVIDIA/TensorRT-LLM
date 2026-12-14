@@ -31,7 +31,7 @@ from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
-from tensorrt_llm.serve import openai_server as openai_server_module
+from tensorrt_llm.serve._base import sse as sse_module
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
@@ -556,8 +556,9 @@ def test_streamed_message_takes_the_id_the_real_chat_route_notes(monkeypatch):
 
 @pytest.fixture
 def server_logger(monkeypatch):
+    """The logger of the chat SSE generator, which lives in serve/_base/sse.py."""
     log = Mock()
-    monkeypatch.setattr(openai_server_module, "logger", log)
+    monkeypatch.setattr(sse_module, "logger", log)
     return log
 
 
