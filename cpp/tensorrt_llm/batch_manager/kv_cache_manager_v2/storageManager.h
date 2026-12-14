@@ -413,9 +413,6 @@ public:
     //! Whether committed full pages of `lifeCycle` are read in place at `level`.
     [[nodiscard]] bool isReadInPlaceLifeCycle(CacheLevel level, LifeCycleId lifeCycle) const;
 
-    //! Whether committed full pages of `lifeCycle` are read in place at any read-in-place GPU level.
-    [[nodiscard]] bool isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const;
-
     //! The kind part of isReadInPlaceLifeCycle(): every full-attention life cycle (no sliding window, not
     //! recurrent state) without a sparse pool. Pool groups below level 0 never mix the two kinds.
     [[nodiscard]] bool isReadInPlaceKind(LifeCycleId lifeCycle) const
@@ -439,7 +436,8 @@ public:
         return mTransitions;
     }
 
-    [[nodiscard]] Transition transition(CacheLevel srcLevel, CacheLevel dstLevel) const
+    //! Compiled permissions and conversion for an ordered pair of levels (srcLevel -> dstLevel).
+    [[nodiscard]] CompiledTransition transition(CacheLevel srcLevel, CacheLevel dstLevel) const
     {
         return mTransitions.at(srcLevel, dstLevel);
     }
@@ -450,11 +448,11 @@ public:
         return mTransitions.prefetchMay(srcLevel, dstLevel);
     }
 
-    //! The level a page of this life cycle falls into from `level` under pressure: when the life cycle has no slots
-    //! at the successor of `level`, the first kPagePressure destination of the row that holds it (the life cycle's
-    //! own pressure target, which its pages take without a mark); else the first level on the chain of `level`
-    //! where the life cycle has slots (levels it skips are passed by in the same call). nullopt: none, a page
-    //! nobody holds is dropped and a held page stays. A page that names a target of its own takes that one.
+    //! Effective eviction destination for `page` leaving `level`: legal per-page override > lifecycle alternate >
+    //! default successor chain. Single source of truth used by both isEvictable() and _routeFallThrough().
+    [[nodiscard]] std::optional<CacheLevel> effectiveEvictionTarget(Page const& page, CacheLevel level) const;
+
+    //! Default eviction destination for `lifeCycle` leaving `level` under memory pressure.
     [[nodiscard]] std::optional<CacheLevel> pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const;
 
     //! The level a committed full page of this life cycle at `level` is locked at when a request takes it back:
@@ -592,39 +590,19 @@ public:
         return mColdLayouts.size();
     }
 
-    [[nodiscard]] LevelMemory levelMemory(CacheLevel level) const
-    {
-        return levelMemoryOf(cacheTier(level));
-    }
-
-    //! The memory and storage format of `level`.
-    [[nodiscard]] VirtualLevel virtualLevel(CacheLevel level) const
-    {
-        return VirtualLevel{levelMemory(level), cacheFormat(level)};
-    }
-
-    //! Whether pages at `level` count as being on the GPU: level 0, or with the level table on any level of the
-    //! GPU group. A page is offloaded when it leaves the device levels and onboarded when it enters them; a move
-    //! between two device levels is neither (deviceLevelMoves()). With the level table off this is `level == 0`.
+    //! Whether pages at `level` reside in GPU memory (level 0, or any explicit GPU level).
     [[nodiscard]] bool isDeviceLevel(CacheLevel level) const
     {
-        return level == kHotLevel || (mHasVirtualLevels && levelMemory(level) == LevelMemory::GPU);
+        return level == kHotLevel || (mHasVirtualLevels && cacheTier(level) == CacheTier::GPU_MEM);
     }
 
-    //! Byte transformation applied when moving a page from `srcLevel` to `dstLevel` (conversionBetween).
+    //! Physical conversion for moving a page from `srcLevel` to `dstLevel`.
     [[nodiscard]] LevelConversion conversion(CacheLevel srcLevel, CacheLevel dstLevel) const
     {
-        return mTransitions.at(srcLevel, dstLevel).op; // the conversion of the matrix entry
+        return mTransitions.at(srcLevel, dstLevel).op;
     }
 
-    //! False only for cross-format moves between two non-level-0 levels; every migration entry point refuses those.
-    [[nodiscard]] bool canConvert(CacheLevel srcLevel, CacheLevel dstLevel) const
-    {
-        return conversion(srcLevel, dstLevel) != LevelConversion::kUnsupported;
-    }
-
-    //! Default eviction successor of `level`, or nullopt when there is no default successor (kPressure / kBoth
-    //! entry of its row of the transition matrix.
+    //! Default eviction successor of `level`, or nullopt when there is no default successor.
     [[nodiscard]] std::optional<CacheLevel> evictionSuccessor(CacheLevel level) const
     {
         return mEvictNext.at(level);
@@ -636,50 +614,9 @@ public:
         return !mEvictNext.at(level).has_value();
     }
 
-    //! Pages each conversion moved since construction, in total or for one layer group (the page's own, also when
-    //! several layer groups share a pool group).
+    //! Diagnostic pages each conversion moved since construction, in total or for one layer group.
     [[nodiscard]] uint64_t conversionPages(LevelConversion op) const;
     [[nodiscard]] uint64_t conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const;
-
-    //! Pages moved between two device levels since construction (derived from movedPages). Always zero without virtual
-    //! levels.
-    struct DeviceLevelMoves
-    {
-        uint64_t demotedPages{0};  //!< to a deeper device level (e.g., native -> compressed GPU level)
-        uint64_t promotedPages{0}; //!< to a shallower device level (e.g., compressed -> native GPU level)
-    };
-
-    [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const
-    {
-        DeviceLevelMoves result{};
-        if (!mHasVirtualLevels)
-        {
-            return result;
-        }
-        for (CacheLevel src{0}; src < numCacheLevels(); ++src)
-        {
-            if (!isDeviceLevel(src))
-            {
-                continue;
-            }
-            for (CacheLevel dst{0}; dst < numCacheLevels(); ++dst)
-            {
-                if (src == dst || !isDeviceLevel(dst))
-                {
-                    continue;
-                }
-                uint64_t& bucket = src < dst ? result.demotedPages : result.promotedPages;
-                for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
-                {
-                    for (size_t c = 0; c < kNumMoveCauses; ++c)
-                    {
-                        bucket += mMoveCounters[moveCounterIndex(src, dst, lc, static_cast<MoveCause>(c))];
-                    }
-                }
-            }
-        }
-        return result;
-    }
 
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
     //! KVCacheManagerConfig::levelSkippedLayerGroups: they have no slots there and their pages pass it by.
@@ -1156,8 +1093,6 @@ private:
     void queryColdLayout(ColdLayout& layout, TypedVec<PoolGroupIndex, PoolGroupDesc> const& gpuDescs);
     void checkColdLayoutBatching(ColdLayout const& layout) const;
     void groupColdLayout(ColdLayout& layout);
-    //! Throws LogicError when pages cannot be converted between the two levels' representations.
-    void checkMigrationSupported(CacheLevel dstLevel, CacheLevel srcLevel) const;
     //! Throws LogicError when the transition matrix does not let main's prefetch take the pair.
     void checkPrefetchAllowed(CacheLevel dstLevel, CacheLevel srcLevel) const;
 
@@ -1202,6 +1137,9 @@ private:
 
     // Whether SWA scratch reuse is enabled.
     std::optional<SwaScratchReuseConfig> mSwaScratchReuse;
+
+    // One reserved level-0 scratch slot per hot pool group when mTransitions declares a kTranscode edge.
+    TypedVec<PoolGroupIndex, Slot> mTranscodeScratchSlots;
 
     // One cold layout per storage format (format 0 = lossless default codec; format f > 0 = configured codec f - 1).
     // Outlives the storage and staging resources declared below. Without levelFormats, exactly one layout exists.

@@ -61,35 +61,28 @@ enum class MoveCause : uint8_t
 };
 inline constexpr size_t kNumMoveCauses = 5;
 
-//! Per-block outcome returned by KvCache::transferBlocks(). Status precedence:
-//! kNoPage, kNotAllowed, kAlreadyThere, kBusy, kNoSpace, kMoved.
-enum class BlockTransferStatus : uint8_t
+//! Result of KvCache::transferBlocks() for one request.
+struct BlockTransferResult
 {
-    kMoved = 0,        //!< every selected page that was elsewhere is at the destination now
-    kAlreadyThere = 1, //!< every selected page was at the destination
-    kBusy = 2,         //!< a selected page is locked by a request outside the call, or by one that did not name it
-    kNoSpace = 3,      //!< the destination had no room left for the pages of this block
-    kNotAllowed = 4,   //!< the transition matrix has no kAlgorithm / kBoth entry for a page's level and the
-                       //!< destination; or a request still writes the page (uncommitted, or not full); or the
-                       //!< layer group has no slots there; or a running request could not read it there
-    kNoPage = 5,       //!< the request has no such block, or no page of a selected layer group in it
+    std::vector<BlockOrdinal> moved; //!< block ordinals moved to dstLevel in this call
+    bool retry = false;              //!< true when any named block stayed due to temporary contention or capacity
 };
 
-//! What the manager knows about one page, as plain data (one per block of a query).
+//! Snapshot of one page's placement and lifecycle state (one per block of a query).
 struct PageInfo
 {
     int8_t level = -1;           //!< cache level index; -1 = no page
-    uint8_t status = 2;          //!< PageStatus: 0 LOCKED (a running request reads it), 1 HELD (a suspended request
-                                 //!< or a prefetch keeps it), 2 DROPPABLE (only the reuse tree has it)
+    uint8_t status = 2;          //!< PageStatus: 0 LOCKED, 1 HELD, 2 DROPPABLE (diagnostic)
     bool committed = false;      //!< in the reuse tree
-    bool full = false;           //!< committed with tokens_per_block tokens
-    bool lockedByCaller = false; //!< the request that asked has it locked (always false for tree queries)
-    bool queued = false;         //!< in an eviction queue: memory pressure can take it
-    uint8_t priority = 0;        //!< 0..100
-    uint16_t numLockers = 0;     //!< requests (and beams) that share its lock; 0 when not LOCKED
+    bool full = false;           //!< committed with tokens_per_block tokens (diagnostic)
+    bool lockedByCaller = false; //!< locked by the querying request (diagnostic)
+    bool queued = false;         //!< in an eviction queue (diagnostic)
+    uint8_t priority = 0;        //!< 0..100 (diagnostic)
+    uint16_t numLockers = 0;     //!< requests/beams sharing its lock; 0 when not LOCKED
     int32_t slot = -1;           //!< slot id at its level
-    uint32_t bytes = 0;          //!< bytes of the page at its level
-    int8_t pressureTarget = -1;  //!< the page's own pressure target (Page::pressureTarget), a cache level; -1 = none
+    uint32_t bytes = 0;          //!< bytes of the page at its level (diagnostic)
+    int8_t pressureTarget = -1;  //!< page's own eviction target; -1 = none (diagnostic)
+    int8_t restoreLevel = -1;    //!< legal restore destination on resume/reuse; -1 = unavailable
 };
 
 //! One allocation for the pages a request creates together, with their holders and locks, so

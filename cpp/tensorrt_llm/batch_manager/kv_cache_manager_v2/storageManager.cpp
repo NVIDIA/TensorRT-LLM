@@ -295,26 +295,13 @@ bool StorageManager::submitColdPageCodec(
 // StorageManager
 // ---------------------------------------------------------------------------
 
-namespace
-{
-std::vector<std::unique_ptr<IKvCacheColdPageCodec>> wrapSingleStorageCodec(std::unique_ptr<IKvCacheColdPageCodec> codec)
-{
-    std::vector<std::unique_ptr<IKvCacheColdPageCodec>> codecs;
-    if (codec != nullptr)
-    {
-        codecs.push_back(std::move(codec));
-    }
-    return codecs;
-}
-} // namespace
-
 StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec, std::optional<SwaScratchReuseConfig> swaScratchReuse,
     std::optional<BatchDesc> const& typicalBatch, std::vector<BatchDesc> const& constraints,
     std::optional<std::vector<float>> const& initialPoolRatio, std::shared_ptr<EventSink> eventSink,
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
-    : StorageManager(lifeCycles, config, tokensPerBlock, wrapSingleStorageCodec(std::move(coldPageCodec)),
+    : StorageManager(lifeCycles, config, tokensPerBlock, wrapSingleCodec(std::move(coldPageCodec)),
         std::move(swaScratchReuse), typicalBatch, constraints, initialPoolRatio, std::move(eventSink), maxUtilForResume,
         coldTierOffloadMinPriority, coldTypicalBatch, enableStats)
 {
@@ -335,23 +322,24 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     , mSwaScratchReuse(std::move(swaScratchReuse))
 {
     // Storage format of every level, and which cold layouts exist (virtualLevels.h).
-    mHasVirtualLevels = !config.levelFormats.empty();
+    mHasVirtualLevels = !config.levels.empty();
     mLevelFormat = TypedVec<CacheLevel, CacheFormat>(config.cacheTiers.size(), kNativeFormat);
+    std::vector<CacheFormat> explicitFormats;
     std::vector<bool> layoutUsed;
     if (mHasVirtualLevels)
     {
-        if (config.levelFormats.size() != config.cacheTiers.size() || config.levelFormats[kHotLevel] != kNativeFormat)
+        std::vector<CacheTier> checkTiers;
+        checkTiers.reserve(config.cacheTiers.stdSize());
+        for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
         {
-            throw std::invalid_argument("level_formats: one entry per cache tier, the first one native (0)");
+            checkTiers.push_back(cacheTierOf(config.cacheTiers[level]));
         }
+        validateLevelConfigs(checkTiers, config.levels);
+        explicitFormats = formatsOfLevels(config.levels);
         CacheFormat maxFormat = kNativeFormat;
         for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
-            CacheFormat const fmt = config.levelFormats[level];
-            if (fmt < kNativeFormat)
-            {
-                throw std::invalid_argument("level_formats: cache format must be non-negative");
-            }
+            CacheFormat const fmt = explicitFormats[toSizeT(level)];
             mLevelFormat[level] = fmt;
             maxFormat = std::max(maxFormat, fmt);
         }
@@ -366,7 +354,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             if (layoutUsed[f] && !hasCodec)
             {
                 throw std::invalid_argument(
-                    "Cache format " + std::to_string(f) + " needs a registered cold-page codec");
+                    "Cache codec_index " + std::to_string(f - 1) + " needs a registered cold-page codec");
             }
         }
         for (size_t idx = 0; idx < coldPageCodecs.size(); ++idx)
@@ -375,7 +363,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             if (coldPageCodecs[idx] != nullptr && (f >= layoutUsed.size() || !layoutUsed[f]))
             {
                 throw std::invalid_argument(
-                    "A cold-page codec was given for format " + std::to_string(f) + " but no cache level uses it");
+                    "A cold-page codec was given at index " + std::to_string(idx) + " but no cache level uses it");
             }
         }
         mColdLayouts.resize(layoutUsed.size());
@@ -403,7 +391,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         if (coldPageCodecs.size() > 1)
         {
-            throw std::invalid_argument("Multiple cold-page codecs require level_formats");
+            throw std::invalid_argument("Multiple cold-page codecs require KVCacheManagerConfig::levels");
         }
         bool const codecGiven = !coldPageCodecs.empty() && coldPageCodecs[0] != nullptr;
         CacheFormat const legacyFormat = codecGiven ? 1 : kNativeFormat;
@@ -430,7 +418,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         levelTiers.push_back(cacheTierOf(config.cacheTiers[level]));
     }
-    mReadInPlaceLevels = mHasVirtualLevels ? readInPlaceLevelsOf(levelTiers, config.levelFormats.raw())
+    mReadInPlaceLevels = mHasVirtualLevels ? readInPlaceLevelsOf(levelTiers, explicitFormats)
                                            : TypedVec<CacheLevel, bool>(config.cacheTiers.size(), false);
     for (CacheLevel level{1}; level < mReadInPlaceLevels.size(); ++level)
     {
@@ -634,14 +622,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // Compressed GPU levels share the GPU budget with level 0. Layer groups not read in place keep their full-budget
     // level-0 floors, and compressed levels split only the remaining compressible GPU budget.
     TypedVec<CacheLevel, std::optional<size_t>> readInPlaceQuotas(config.cacheTiers.size(), std::nullopt);
-    std::vector<CacheLevel> gpuReadLevels;
-    for (CacheLevel const lv : mReadInPlaceLevelList)
-    {
-        if (std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[lv]))
-        {
-            gpuReadLevels.push_back(lv);
-        }
-    }
+    // mReadInPlaceLevelList already holds exactly the compressed GPU levels.
+    auto const& gpuReadLevels = mReadInPlaceLevelList;
     TypedVec<LifeCycleId, bool> readThere(numLifeCycles(), false);
     TypedVec<PoolGroupIndex, bool> readPoolGroup;
     auto hotTierConfig = config.cacheTiers[kHotLevel];
@@ -685,9 +667,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         {
             totalReadQuota += cacheTierQuota(config.cacheTiers[lv]);
             TypedVec<LifeCycleId, bool> lvRead = mReadInPlaceKind;
-            if (toSizeT(lv) < config.levelSkippedLayerGroups.size())
+            if (mHasVirtualLevels && toSizeT(lv) < config.levels.size())
             {
-                for (int layerGroup : config.levelSkippedLayerGroups[toSizeT(lv)])
+                for (int layerGroup : config.levels[toSizeT(lv)].skipGroups)
                 {
                     if (layerGroup >= 0 && layerGroup < numLifeCycles().value())
                     {
@@ -859,16 +841,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     // Layer groups that skip a level: their pool group there gets no slots at all.
     mSkippedPoolGroups = TypedVec<CacheLevel, TypedVec<PoolGroupIndex, bool>>(config.cacheTiers.size());
-    if (!config.levelSkippedLayerGroups.empty())
+    if (mHasVirtualLevels)
     {
-        if (config.levelSkippedLayerGroups.size() != config.cacheTiers.stdSize()
-            || !config.levelSkippedLayerGroups.front().empty())
-        {
-            throw std::invalid_argument("skipped layer groups: one list per cache tier, the first one empty");
-        }
         for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
-            auto const& listed = config.levelSkippedLayerGroups[toSizeT(level)];
+            auto const& listed = config.levels[toSizeT(level)].skipGroups;
             if (listed.empty())
             {
                 continue;
@@ -943,18 +920,16 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // groups a larger share than one of native pages does. Those pool groups grow to that share at level 0 too, out
     // of that compressed GPU level's quota when it keeps its floors.
     std::optional<CacheLevel> algorithmReadLevel;
-    for (CacheLevel const candidate : gpuReadLevels)
+    if (mHasVirtualLevels)
     {
-        bool const filledByAlgorithm = std::any_of(config.transitionCells.begin(), config.transitionCells.end(),
-            [&](LevelTransitionCell const& cell)
-            {
-                return cell.src == kHotLevel.value() && cell.dst == candidate.value()
-                    && (cell.kind == TransitionKind::kAlgorithm || cell.kind == TransitionKind::kBoth);
-            });
-        if (filledByAlgorithm)
+        auto const& hotTransfer = config.levels[toSizeT(kHotLevel)].transfer;
+        for (CacheLevel const candidate : gpuReadLevels)
         {
-            algorithmReadLevel = candidate;
-            break;
+            if (std::find(hotTransfer.begin(), hotTransfer.end(), candidate.value()) != hotTransfer.end())
+            {
+                algorithmReadLevel = candidate;
+                break;
+            }
         }
     }
     if (algorithmReadLevel.has_value() && ratioSlots.has_value())
@@ -1068,15 +1043,34 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
         client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
     }
-    // The transition matrix: who may take each ordered pair of levels. Always built. Without a format list it
-    // is generated from the labels of the levels: every chain is "the next level" and every return ends at level
-    // 0, which is what the manager did before it had a matrix.
-    mTransitions
-        = LevelTransitionMatrix(levelTiers, mHasVirtualLevels ? config.levelFormats.raw() : std::vector<CacheFormat>{},
-            mLevelFormat.raw(), mHasVirtualLevels ? config.transitionCells : std::vector<LevelTransitionCell>{});
-    // Where the pages evicted from each level fall: the kPressure / kBoth entry of its row.
+    // Compiled transition routing table. Empty config.levels generates legacy plain-tier defaults.
+    mTransitions = LevelTransitionMatrix(levelTiers, config.levels, mLevelFormat.raw());
+    if (mTransitions.hasTranscodeEdge())
+    {
+        // Reserve one level-0 scratch slot per hot pool group so cross-format kTranscode edges can compose
+        // decode(src -> scratch) + encode(scratch -> dst) on any hardware combination without dynamic OOM.
+        auto& hotStorage = *mLevels[kHotLevel].storage;
+        mTranscodeScratchSlots.resize(numPoolGroups(kHotLevel));
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(kHotLevel); ++pgIdx)
+        {
+            if (hotStorage.numFreeSlots(pgIdx) > 0)
+            {
+                auto allocated = hotStorage.allocateMultiple(pgIdx, 1);
+                if (!allocated.empty())
+                {
+                    mTranscodeScratchSlots[pgIdx] = std::move(allocated.front());
+                }
+            }
+        }
+    }
+    // Compiled eviction successors and initial live-successor state (remote tiers only exist with legacy linear
+    // chains).
     mEvictNext = mTransitions.pressureSuccessors();
-    mHasLiveSuccessor = computeHasLiveSuccessor(mEvictNext, TypedVec<CacheLevel, bool>(numCacheLevels(), false));
+    mHasLiveSuccessor = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+    for (CacheLevel lv{0}; lv < numCacheLevels(); ++lv)
+    {
+        mHasLiveSuccessor[lv] = mEvictNext[lv].has_value();
+    }
     // A layer group that has no slots at the successor of a level takes the first kPagePressure destination of that
     // level's row that holds it: its own pressure route, without a mark on any page (pressureTarget).
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
@@ -1137,11 +1131,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         std::string chains;
         for (CacheLevel level{0}; level < numCacheLevels(); ++level)
         {
-            static constexpr char const* kGroupNames[] = {"gpu", "host", "disk"};
-            VirtualLevel const virtualLevelOf = virtualLevel(level);
-            chains += (level == kHotLevel ? "" : "; ") + std::to_string(level.value()) + " "
-                + kGroupNames[static_cast<int>(virtualLevelOf.memory)] + ".fmt" + std::to_string(virtualLevelOf.format)
-                + " -> "
+            static constexpr char const* kTierNames[] = {"gpu", "host", "disk", "remote"};
+            auto const tierIdx = std::min<size_t>(static_cast<size_t>(cacheTier(level)), std::size(kTierNames) - 1);
+            chains += (level == kHotLevel ? "" : "; ") + std::to_string(level.value()) + " " + kTierNames[tierIdx]
+                + ".fmt" + std::to_string(cacheFormat(level)) + " -> "
                 + (mEvictNext[level].has_value() ? std::to_string(mEvictNext[level]->value()) : std::string("drop"));
             // The pressure entries a page has to name (kPagePressure), after the successor.
             auto const& targets = mTransitions.pressureTargets(level);
@@ -1346,18 +1339,8 @@ void StorageManager::groupColdLayout(ColdLayout& layout)
     layout.poolGroupMapping = LifeCyclePoolGroupMapping(std::move(coldGrouping));
 }
 
-void StorageManager::checkMigrationSupported(CacheLevel dstLevel, CacheLevel srcLevel) const
-{
-    if (!canConvert(srcLevel, dstLevel))
-    {
-        throw LogicError("Cannot move a page from cache level " + std::to_string(srcLevel.value()) + " to "
-            + std::to_string(dstLevel.value()) + ": they hold different precisions and neither is level 0");
-    }
-}
-
 void StorageManager::checkPrefetchAllowed(CacheLevel dstLevel, CacheLevel srcLevel) const
 {
-    checkMigrationSupported(dstLevel, srcLevel);
     if (!prefetchAllowed(srcLevel, dstLevel))
     {
         throw LogicError("Cannot prefetch a page from cache level " + std::to_string(srcLevel.value()) + " to "
@@ -1498,17 +1481,22 @@ void StorageManager::dropPagesOfFailedRemoteLevels()
     }
     // Failed levels at the end of an eviction chain take no pages, so held pages of the last live level above
     // them stop being evictable: they would only fall into a level that cannot hold them.
-    TypedVec<CacheLevel, bool> failed(numCacheLevels(), false);
-    for (CacheLevel level{1}; level < numCacheLevels(); ++level)
+    // Remote tiers are mutually exclusive with explicit config.levels, so failure only occurs on legacy linear chains.
+    CacheLevel lastLive = kHotLevel;
+    for (CacheLevel level = numCacheLevels() - 1; level > kHotLevel; --level)
     {
-        failed[level] = remoteLevelFailed(level);
+        if (!remoteLevelFailed(level))
+        {
+            lastLive = level;
+            break;
+        }
     }
-    auto const hasLiveSuccessor = computeHasLiveSuccessor(mEvictNext, failed);
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
-        bool const lostItsSuccessor = mHasLiveSuccessor[level] && !hasLiveSuccessor[level];
-        mHasLiveSuccessor[level] = hasLiveSuccessor[level];
-        if (lostItsSuccessor && !failed[level])
+        bool const hasLive = mHasVirtualLevels ? mEvictNext[level].has_value() : (level < lastLive);
+        bool const lostItsSuccessor = mHasLiveSuccessor[level] && !hasLive;
+        mHasLiveSuccessor[level] = hasLive;
+        if (lostItsSuccessor && !remoteLevelFailed(level))
         {
             for (auto const& page : queuedPages(level, PageStatus::HELD))
             {
@@ -1531,6 +1519,17 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    if (!mTranscodeScratchSlots.empty() && !mLevels.empty() && mLevels[kHotLevel].storage != nullptr)
+    {
+        for (PoolGroupIndex pgIdx{0}; pgIdx < mTranscodeScratchSlots.size(); ++pgIdx)
+        {
+            if (mTranscodeScratchSlots[pgIdx].hasValidSlot())
+            {
+                mLevels[kHotLevel].storage->release(pgIdx, std::move(mTranscodeScratchSlots[pgIdx]));
+            }
+        }
+        mTranscodeScratchSlots.clear();
+    }
     // A transfer that missed its deadline gets one more transfer timeout to quiesce. One that still has not may yet
     // access its staging lease, its chunks and its client's registrations: all of them are leaked rather than reused.
     bool leakStaging = false;
@@ -2583,12 +2582,26 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
     PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
 {
     TLLM_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
-    // The one conversion rule (virtualLevels.h). The branches below follow from it: a raw copy when both sides hold
-    // the same representation, otherwise the codec of the level that is not level 0.
     LevelConversion const op = conversion(srcLevel, dstLevel);
-    // _batchedMigrate() and copySlotData() refuse the pair before they take a slot; reaching here is a bug.
-    TLLM_CHECK_WITH_INFO(op != LevelConversion::kUnsupported, "Unsupported cache level conversion %d -> %d",
-        srcLevel.value(), dstLevel.value());
+    // Composed cross-format transcode (srcLevel fmt A -> level-0 scratch slot -> dstLevel fmt B).
+    // Recursing through kHotLevel automatically supports every hardware medium combination in stream order.
+    if (op == LevelConversion::kTranscode)
+    {
+        PoolGroupIndex const hotPgIdx = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+        TLLM_CHECK_WITH_INFO(
+            hotPgIdx < mTranscodeScratchSlots.size() && mTranscodeScratchSlots[hotPgIdx].hasValidSlot(),
+            "Transcode scratch slot unavailable for pool group %d (%d -> %d)", hotPgIdx.value(), srcLevel.value(),
+            dstLevel.value());
+        int const scratchSlot = static_cast<int>(mTranscodeScratchSlots[hotPgIdx].slotId().value());
+        for (size_t index = 0; index < numPages; ++index)
+        {
+            PageIndexPair const toScratch{.dst = scratchSlot, .src = pageIndices[index].src};
+            PageIndexPair const fromScratch{.dst = pageIndices[index].dst, .src = scratchSlot};
+            submitMigrationBatch(kHotLevel, srcLevel, batchingLayerGroupId, &toScratch, 1, stream);
+            submitMigrationBatch(dstLevel, kHotLevel, batchingLayerGroupId, &fromScratch, 1, stream);
+        }
+        return;
+    }
     // The conversion counters are booked by the callers, per page and under the page's own layer group.
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
     PoolGroupIndex const dstPgIdx = getPoolGroupIndex(dstLevel, batchingLayerGroupId);
@@ -2992,7 +3005,6 @@ void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, Ca
 {
     if (mHasVirtualLevels)
     {
-        checkMigrationSupported(dstLevel, srcLevel);
         mConversionPages[static_cast<size_t>(conversion(srcLevel, dstLevel))][toSizeT(lifeCycle)].fetch_add(
             1, std::memory_order_relaxed);
     }
@@ -3392,12 +3404,8 @@ bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> lev
     }
     if (mHasVirtualLevels)
     {
-        // ... and only when a request can take it back from every level memory pressure (including fallthrough)
-        // could place it at. A held page whose chain reaches a level with no valid return stays where it is.
-        auto const mark = page.pressureTarget();
-        auto dest = (mark.has_value() && mTransitions.pressureMay(lvl, *mark) && holdsLayerGroup(*mark, page.lifeCycle))
-            ? mark
-            : pressureTarget(lvl, page.lifeCycle);
+        // Only evictable when every reachable eviction destination on the chain can restore this page.
+        auto dest = effectiveEvictionTarget(page, lvl);
         if (!dest.has_value())
         {
             return false;
@@ -3419,22 +3427,12 @@ bool StorageManager::comesBackFrom(Page const& page, CacheLevel level) const
     bool const readOnly
         = hasFinalContent(page) || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
     CacheLevel const lock = readOnly ? returnLevel(level, page.lifeCycle) : kHotLevel;
-    return lock == level || mTransitions.at(level, lock).kind == TransitionKind::kReturn;
+    return lock == level || mTransitions.at(level, lock).allowRestore;
 }
 
 bool StorageManager::isReadInPlaceLifeCycle(CacheLevel level, LifeCycleId lifeCycle) const
 {
     return isReadInPlaceLevel(level) && isReadInPlaceKind(lifeCycle) && holdsLayerGroup(level, lifeCycle);
-}
-
-bool StorageManager::isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const
-{
-    if (!isReadInPlaceKind(lifeCycle))
-    {
-        return false;
-    }
-    return std::any_of(mReadInPlaceLevelList.begin(), mReadInPlaceLevelList.end(),
-        [&](CacheLevel lv) { return holdsLayerGroup(lv, lifeCycle); });
 }
 
 CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) const
@@ -3469,6 +3467,16 @@ CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
     return returnLevel(page.cacheLevel, page.lifeCycle);
 }
 
+std::optional<CacheLevel> StorageManager::effectiveEvictionTarget(Page const& page, CacheLevel level) const
+{
+    if (auto const mark = page.pressureTarget();
+        mark.has_value() && mTransitions.pressureMay(level, *mark) && holdsLayerGroup(*mark, page.lifeCycle))
+    {
+        return mark;
+    }
+    return pressureTarget(level, page.lifeCycle);
+}
+
 std::optional<CacheLevel> StorageManager::pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const
 {
     if (auto const own = layerGroupPressureTarget(level, lifeCycle); own.has_value())
@@ -3493,8 +3501,7 @@ bool StorageManager::transferAllowed(Page const& page, CacheLevel dstLevel, bool
     // level 0 (a request's kReturn entry, or an algorithm's entry); the base default has no such cell.
     CacheLevel const back = returnLevel(dstLevel, page.lifeCycle);
     bool const stuckThere = mHasVirtualLevels && dstLevel != kHotLevel && !canLockAt(dstLevel, page.lifeCycle)
-        && !mTransitions.algorithmMay(dstLevel, back)
-        && mTransitions.at(dstLevel, back).kind != TransitionKind::kReturn;
+        && !mTransitions.algorithmMay(dstLevel, back) && !mTransitions.at(dstLevel, back).allowRestore;
     return page.isCommitted() && static_cast<CommittedPage const&>(page).numTokensInBlock == mTokensPerBlock
         && mTransitions.algorithmMay(page.cacheLevel, dstLevel) && holdsLayerGroup(dstLevel, page.lifeCycle)
         && !stuckThere && (!lockedByCaller || canLockAt(dstLevel, page.lifeCycle));
@@ -3544,6 +3551,18 @@ PageInfo StorageManager::pageInfo(Page const* page, bool lockedByCaller) const
     }
     info.bytes = static_cast<uint32_t>(std::min<size_t>(bytes, 0xFFFFFFFFu));
     info.pressureTarget = page->mPressureTarget;
+    if (page->cacheLevel == kHotLevel)
+    {
+        info.restoreLevel = static_cast<int8_t>(kHotLevel.value());
+    }
+    else
+    {
+        bool const readOnly
+            = hasFinalContent(*page) || (!page->isCommitted() && static_cast<UncommittedPage const*>(page)->incoming);
+        CacheLevel const dest = readOnly ? returnLevel(page->cacheLevel, page->lifeCycle) : kHotLevel;
+        bool const legal = dest == page->cacheLevel || mTransitions.at(page->cacheLevel, dest).allowRestore;
+        info.restoreLevel = legal ? static_cast<int8_t>(dest.value()) : int8_t{-1};
+    }
     return info;
 }
 
@@ -3824,15 +3843,9 @@ std::optional<CacheLevel> StorageManager::_routeFallThrough(
         for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
         {
             auto& pages = fallenPages.at(lifeCycle);
-            auto const layerGroupTarget = layerGroupPressureTarget(level, lifeCycle);
             for (auto iter = pages.begin(); iter != pages.end();)
             {
-                // Keep routing consistent with isEvictable(): ignore a stale page target that is no longer legal
-                // from `level` so the lifecycle's own pressure target still applies.
-                auto const pageTarget = (*iter)->pressureTarget();
-                auto const target = (pageTarget.has_value() && mTransitions.pressureMay(level, *pageTarget))
-                    ? pageTarget
-                    : layerGroupTarget;
+                auto const target = effectiveEvictionTarget(**iter, level);
                 if ((*iter)->cacheLevel == level && target.has_value() && *target != *successor
                     && mTransitions.pressureMay(level, *target))
                 {
@@ -4513,6 +4526,11 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
 LayerGroupId StorageManager::getMigrationBatchingLayerGroupId(
     CacheLevel dstLevel, CacheLevel srcLevel, LifeCycleId lifeCycle) const
 {
+    if (conversion(srcLevel, dstLevel) == LevelConversion::kTranscode)
+    {
+        // Different cold formats can group lifecycles differently; batch transcode by actual lifecycle.
+        return lifeCycle;
+    }
     bool const srcIsHot = srcLevel == kHotLevel;
     bool const dstIsHot = dstLevel == kHotLevel;
     if (srcIsHot != dstIsHot)
@@ -4541,9 +4559,6 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         }
         return updateSrc ? std::nullopt : std::optional<std::vector<Slot>>{std::in_place};
     }
-
-    // Before the batching id is looked up and before any slot is taken.
-    checkMigrationSupported(dstLevel, srcLevel);
 
     if (updateSrc && !defrag
         && std::any_of(
@@ -4811,7 +4826,6 @@ void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<P
         page->visitStamp = visit;
         CacheLevel const srcLevel = page->cacheLevel;
         // Refused here, while nothing has moved yet: a batch with one page that cannot be converted moves none.
-        checkMigrationSupported(dstLevel, srcLevel);
         groups[{srcLevel, getMigrationBatchingLayerGroupId(dstLevel, srcLevel, page->lifeCycle)}].push_back(page);
     }
     for (auto& [key, group] : groups)

@@ -808,7 +808,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             if (!page)
                 continue;
             auto const target = storageMgr.pressureTarget(page->cacheLevel, lc);
-            if (target.has_value() && storageMgr.transition(*target, kHotLevel).kind != TransitionKind::kReturn)
+            if (target.has_value() && !storageMgr.transition(*target, kHotLevel).allowRestore)
             {
                 partialSourceLock.lock(page);
             }
@@ -3510,7 +3510,7 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
             }
             auto const* page = tailBlk.storage.at(lcId);
             if (page != nullptr && page->cacheLevel != kHotLevel
-                && storageMgr.transition(page->cacheLevel, kHotLevel).kind != TransitionKind::kReturn)
+                && !storageMgr.transition(page->cacheLevel, kHotLevel).allowRestore)
             {
                 effectiveMatch.blocks.resize(fullReusedEnd);
                 effectiveMatch.numTokens = fullReusedEnd.value() * mTokensPerBlock;
@@ -4180,18 +4180,7 @@ std::vector<int> KvCache::getLevelPageIndices(CacheLevel level, LayerGroupId lgI
     return result;
 }
 
-std::vector<int> KvCache::getFirstReadInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx) const
-{
-    if (auto const inPlaceLevel = mManager->storage().firstReadInPlaceLevel(); inPlaceLevel.has_value())
-    {
-        return getLevelPageIndices(*inPlaceLevel, lgId, beamIdx);
-    }
-    auto indices = getLevelPageIndices(kHotLevel, lgId, beamIdx);
-    std::fill(indices.begin(), indices.end(), kBadPageIndex.value());
-    return indices;
-}
-
-std::vector<std::vector<BlockTransferStatus>> KvCache::transferBlocks(std::vector<KvCache*> const& caches,
+std::vector<BlockTransferResult> KvCache::transferBlocks(std::vector<KvCache*> const& caches,
     std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
     std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction)
 {
@@ -4264,7 +4253,7 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::transferBlocks(std::vecto
     return _transferBlocks(caches, blocks, dstLevel, uniqueLayerGroups, allowDestinationEviction);
 }
 
-std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vector<KvCache*> const& caches,
+std::vector<BlockTransferResult> KvCache::_transferBlocks(std::vector<KvCache*> const& caches,
     std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
     std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction)
 {
@@ -4273,33 +4262,30 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
     std::vector<LayerGroupId> const selected
         = layerGroups.empty() ? storage.transferableLayerGroups(dstLevel) : layerGroups;
 
-    // One named block: the pages that have to move, which of them the request has locked, and what became of it.
+    // One candidate block: pages that must move and which of them the caller currently holds locked.
     struct Entry
     {
         size_t request;
-        size_t index;
-        std::vector<BatchedLockTarget> pending; // selected pages that are not at the destination
-        std::vector<char> lockedByCaller;       // per pending page
-        bool candidate = false;
+        BlockOrdinal ordinal;
+        std::vector<BatchedLockTarget> pending;
+        std::vector<char> lockedByCaller;
     };
 
-    std::vector<std::vector<BlockTransferStatus>> results(caches.size());
+    std::vector<BlockTransferResult> results(caches.size());
     std::vector<Entry> entries;
     std::vector<SharedPtr<Page>> residentAtDst;
 
-    // 1. What each named block is: nothing there, already there, not allowed, or a candidate.
+    // 1. Collect eligible candidate blocks; skip missing, disallowed, or already-resident blocks.
     for (size_t request = 0; request < caches.size(); ++request)
     {
         KvCache& cache = *caches[request];
-        results[request].assign(blocks[request].size(), BlockTransferStatus::kNoPage);
-        for (size_t index = 0; index < blocks[request].size(); ++index)
+        for (BlockOrdinal const ordinal : blocks[request])
         {
-            BlockOrdinal const ordinal = blocks[request][index];
             if (ordinal < BlockOrdinal{0} || ordinal >= cache.mBlocks.size())
             {
                 continue;
             }
-            Entry entry{request, index, {}, {}, false};
+            Entry entry{request, ordinal, {}, {}};
             bool anyPage = false;
             bool allowed = true;
             auto const& block = cache.mBlocks[ordinal];
@@ -4328,21 +4314,8 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
                     entry.lockedByCaller.push_back(locked ? 1 : 0);
                 }
             }
-            if (!anyPage)
+            if (anyPage && allowed && !entry.pending.empty())
             {
-                continue; // kNoPage
-            }
-            if (!allowed)
-            {
-                results[request][index] = BlockTransferStatus::kNotAllowed;
-            }
-            else if (entry.pending.empty())
-            {
-                results[request][index] = BlockTransferStatus::kAlreadyThere;
-            }
-            else
-            {
-                entry.candidate = true;
                 entries.push_back(std::move(entry));
             }
         }
@@ -4383,16 +4356,15 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
     std::vector<size_t> itemEntry;
     try
     {
-        for (size_t request = 0; request < caches.size(); ++request)
+        // Entries are constructed in request order: single linear pass opens one event scope per request.
+        for (size_t e = 0; e < entries.size();)
         {
+            size_t const request = entries[e].request;
             KvCache& cache = *caches[request];
             std::optional<decltype(cache.recordEventScope())> scope;
-            for (auto const& entry : entries)
+            for (; e < entries.size() && entries[e].request == request; ++e)
             {
-                if (entry.request != request)
-                {
-                    continue;
-                }
+                auto const& entry = entries[e];
                 for (size_t i = 0; i < entry.pending.size(); ++i)
                 {
                     if (entry.lockedByCaller[i] == 0)
@@ -4404,8 +4376,7 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
                         scope.emplace(cache.recordEventScope());
                     }
                     auto const& target = entry.pending[i];
-                    auto holder = target.page->hold();
-                    cache.mBlocks[target.ordinal].pages[target.beamIndex][target.lifeCycle] = std::move(holder);
+                    cache.mBlocks[target.ordinal].pages[target.beamIndex][target.lifeCycle] = target.page->hold();
                     released[request].push_back(target);
                 }
             }
@@ -4418,8 +4389,7 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
             if (std::any_of(entry.pending.begin(), entry.pending.end(),
                     [](auto const& target) { return target.page->status() == PageStatus::LOCKED; }))
             {
-                entry.candidate = false;
-                results[entry.request][entry.index] = BlockTransferStatus::kBusy;
+                results[entry.request].retry = true;
                 continue;
             }
             StorageManager::TransferItem item;
@@ -4453,8 +4423,14 @@ std::vector<std::vector<BlockTransferStatus>> KvCache::_transferBlocks(std::vect
     for (size_t i = 0; i < items.size(); ++i)
     {
         auto const& entry = entries[itemEntry[i]];
-        results[entry.request][entry.index]
-            = items[i].moved ? BlockTransferStatus::kMoved : BlockTransferStatus::kNoSpace;
+        if (items[i].moved)
+        {
+            results[entry.request].moved.push_back(entry.ordinal);
+        }
+        else
+        {
+            results[entry.request].retry = true;
+        }
     }
     return results;
 }
