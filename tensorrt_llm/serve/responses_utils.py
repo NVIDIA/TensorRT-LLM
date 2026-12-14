@@ -151,6 +151,17 @@ def _reasoning_carrier_requested(request: Any) -> bool:
                       (list, tuple)) and _REASONING_CARRIER_INCLUDE in include
 
 
+def _warn_if_harmony_reasoning_carrier_requested(request: Any,
+                                                 use_harmony: bool) -> None:
+    if use_harmony and _reasoning_carrier_requested(request):
+        logger.warning_once(
+            f"include=[{_REASONING_CARRIER_INCLUDE!r}] is not supported on "
+            "the Harmony Responses path; reasoning items will omit "
+            "encrypted_content.",
+            key="responses_harmony_reasoning_carrier_unsupported",
+        )
+
+
 def _encode_reasoning_carrier(text: str) -> str:
     """The ``encrypted_content`` for a reasoning item; see the prefix above."""
     return _REASONING_CARRIER_PREFIX + base64.b64encode(
@@ -2679,6 +2690,7 @@ def _create_response(
     output_content = []
     reasoning_texts: list[str] = []
     if use_harmony:
+        _warn_if_harmony_reasoning_carrier_requested(request, use_harmony)
         # A context-only output is a single handoff token, not a complete
         # Harmony message, so there is nothing to parse.
         output_content, output_messages = (
@@ -3541,6 +3553,7 @@ class ResponsesStreamingProcessor:
         self.conversation_store = conversation_store
         self.enable_store = enable_store
         self.use_harmony = use_harmony
+        _warn_if_harmony_reasoning_carrier_requested(request, use_harmony)
         self.reasoning_parser = reasoning_parser
         self.tool_parser = tool_parser
 

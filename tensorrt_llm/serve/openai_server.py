@@ -4454,9 +4454,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     raise
                 detail = describe_stream_termination(error, cause)
                 logger.error(f"Responses request rejected ({cause}): {detail}")
-                return StreamingResponse(content=rejected_responses_stream(
-                    streaming_processor, cause, detail),
-                                         media_type="text/event-stream")
+                return ClosingStreamingResponse(
+                    content=rejected_responses_stream(streaming_processor,
+                                                      cause, detail),
+                    media_type="text/event-stream")
             _record_input_processing("total", input_started)
             input_started = None
 
