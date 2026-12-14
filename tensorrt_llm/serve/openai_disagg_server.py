@@ -41,6 +41,8 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve._base.responses_stream import (guard_responses_stream,
+                                                       stream_error_event)
 from tensorrt_llm.serve._base.service_types import (
     ResponseHooks, UCompletionResponseOrGenerator)
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
@@ -75,8 +77,6 @@ from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
                                               raw_body_has_prompt_embeds)
-from tensorrt_llm.serve.responses_utils import (guard_responses_stream,
-                                                stream_error_event)
 from tensorrt_llm.serve.router import Router
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation

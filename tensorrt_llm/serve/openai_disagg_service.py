@@ -29,6 +29,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     check_output_length_prediction_schedule,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve._base.responses_stream import responses_done_generator
 from tensorrt_llm.serve._base.service_types import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
@@ -57,7 +58,6 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
 from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
-from tensorrt_llm.serve.responses_utils import responses_done_generator
 from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, KvCacheAwareRouter, Router
 
 # Finish reasons for which a GEN handoff is still pending; any other reason means
