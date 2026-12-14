@@ -1528,7 +1528,7 @@ def test_encoder_cache_real_hash_full_and_partial_image_hits(
     tmp_path: Path, vision_gpu_normalize: bool
 ) -> None:
     processor = _make_processor(tmp_path, vision_gpu_normalize=vision_gpu_normalize)
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     model = _encoder_cache_test_model(max_bytes=4096)
     cache = model._initialize_multimodal_encoder_cache(4096)
     calls = _count_encoder_items(model)
@@ -1574,7 +1574,7 @@ def test_encoder_cache_real_hash_full_and_partial_image_hits(
 
 def test_encoder_cache_lru_eviction_reencodes_real_image(tmp_path: Path) -> None:
     processor = _make_processor(tmp_path)
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     row_bytes = 8 * torch.bfloat16.itemsize
     model = _encoder_cache_test_model(max_bytes=row_bytes)
     cache = model._initialize_multimodal_encoder_cache(row_bytes)
@@ -1614,7 +1614,7 @@ def test_encoder_cache_real_hash_video_hit_and_fps_miss(tmp_path: Path) -> None:
             return "".join(pieces)
 
     processor._video_prompt_processor = VideoPromptProcessor()
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     model = _encoder_cache_test_model(max_bytes=4096)
     cache = model._initialize_multimodal_encoder_cache(4096)
     calls = _count_encoder_items(model)
@@ -1668,7 +1668,7 @@ def test_encoder_cache_real_hash_non_evs_video_metadata_and_partial_hit(tmp_path
     processor = _make_processor(tmp_path)
     _enable_video(processor)
     assert processor.video_pruning_rate == 0.0
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     model = _encoder_cache_test_model(max_bytes=4096)
     cache = model._initialize_multimodal_encoder_cache(4096)
     calls = _count_encoder_items(model)
@@ -1737,7 +1737,7 @@ def test_encoder_cache_with_encoder_dp_partial_hit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     processor = _make_processor(tmp_path)
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
 
     embed_weight = (
         torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64).to(torch.bfloat16) / 256
