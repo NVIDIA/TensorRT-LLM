@@ -12833,6 +12833,12 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             return
 
+        self._copy_shared_block_offsets(dst_tensor, copy_idx, beam_width)
+
+    def _copy_shared_block_offsets(
+        self, dst_tensor: torch.Tensor, copy_idx: torch.Tensor, beam_width: int
+    ) -> None:
+        """Materialize shared lifecycle planes using the batch's already selected source rows."""
         if self._page_table_materializer.uses_device_expansion:
             self._page_table_materializer.copy_block_offsets_to(dst_tensor, copy_idx)
         else:

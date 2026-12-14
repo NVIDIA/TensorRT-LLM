@@ -1096,3 +1096,71 @@ def test_materializer_rejects_non_cuda_and_unaligned_destinations(scales):
             torch.zeros((_NUM_POOLS, 1, 2, 2), dtype=torch.int32, device="cuda"),
             copy_idx,
         )
+
+
+@pytest.mark.cpu_only
+def test_copy_batch_block_offsets_delegates_to_shared_hook(monkeypatch):
+    """``copy_batch_block_offsets`` delegates shared-plane uploads to ``_copy_shared_block_offsets``."""
+    copy_idx = torch.tensor([2, 0], dtype=torch.int32)
+    dst = torch.zeros((_NUM_POOLS, 2, 2, _MAX_BLOCKS_PER_SEQ), dtype=torch.int32)
+    index_mapper = SimpleNamespace(get_copy_index=lambda *args: copy_idx)
+
+    hook_calls = []
+
+    class _SubclassManager(KVCacheManagerV2):
+        def _copy_shared_block_offsets(
+            self, dst_tensor: torch.Tensor, idx: torch.Tensor, beam_width: int
+        ) -> None:
+            hook_calls.append((dst_tensor, idx, beam_width))
+
+    sub = object.__new__(_SubclassManager)
+    sub.max_copy_beam_width = 2
+    sub.kv_cache_type = CacheType.SELF
+    sub.index_mapper = index_mapper
+    sub.skip_unchanged_draft_block_offsets = False
+    sub._use_per_layer_page_tables = False
+    sub._page_table_materializer = SimpleNamespace(uses_device_expansion=False)
+
+    sub.copy_batch_block_offsets(dst, [10, 20], beam_width=2, num_contexts=0, num_seqs=2)
+    assert len(hook_calls) == 1
+    assert hook_calls[0][0] is dst
+    assert torch.equal(hook_calls[0][1], copy_idx)
+    assert hook_calls[0][2] == 2
+
+    # Unchanged draft guard and per-layer page tables must bypass the shared hook.
+    sub.skip_unchanged_draft_block_offsets = True
+    sub._block_offsets_unchanged = lambda *_args: True
+    sub.copy_batch_block_offsets(dst, [10, 20], beam_width=1, num_contexts=0, num_seqs=2)
+    assert len(hook_calls) == 1
+
+    sub.skip_unchanged_draft_block_offsets = False
+    sub._use_per_layer_page_tables = True
+    per_layer_calls = []
+    sub._copy_batch_block_offsets_per_layer = lambda *args: per_layer_calls.append(args)
+    sub.copy_batch_block_offsets(dst, [10, 20], beam_width=1, num_contexts=0, num_seqs=2)
+    assert len(hook_calls) == 1
+    assert len(per_layer_calls) == 1
+
+    # Default _copy_shared_block_offsets routes to device expansion or native host-table copy.
+    base = object.__new__(KVCacheManagerV2)
+    expansion_calls = []
+    base._page_table_materializer = SimpleNamespace(
+        uses_device_expansion=True,
+        copy_block_offsets_to=lambda d, idx: expansion_calls.append((d, idx)),
+    )
+    base._copy_shared_block_offsets(dst, copy_idx, 1)
+    assert expansion_calls == [(dst, copy_idx)]
+
+    native_calls = []
+    monkeypatch.setattr(
+        kvcm_v2, "copy_batch_block_offsets_to_device", lambda *args: native_calls.append(args)
+    )
+    base._page_table_materializer = SimpleNamespace(uses_device_expansion=False)
+    base.host_kv_cache_block_offsets = torch.zeros(1, dtype=torch.int32)
+    base.index_scales = torch.ones(1, dtype=torch.int32)
+    base.kv_offset = torch.zeros(1, dtype=torch.int32)
+    base._stream = SimpleNamespace(cuda_stream=12345)
+    base._copy_shared_block_offsets(dst, copy_idx, 1)
+    assert native_calls == [
+        (base.host_kv_cache_block_offsets, dst, copy_idx, base.index_scales, base.kv_offset, 12345)
+    ]
