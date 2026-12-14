@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from .plan import has_explicit_levels, native_levels, read_in_place_layer_groups
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
@@ -13,8 +15,7 @@ if TYPE_CHECKING:
 def _gpu_lo_cut(
     manager: "KVCacheManagerV2", kv_cache: object, reused: int, per_block: int
 ) -> Optional[int]:
-    """A reused history whose pages are locked in gpu.lo (read where they are) must fit it: the tokens of the blocks
-    that fit (with a tenth of it left to the other requests), or None when the whole reuse fits."""
+    """A reused history whose pages lock in gpu.lo must fit it (leaving a tenth for other requests)."""
     capacity = getattr(manager, "_cache_levels_capacity", None)
     if capacity is None:
         return None
@@ -24,9 +25,10 @@ def _gpu_lo_cut(
     pools = native.get_life_cycle_pool_group_indices(level1)
     stats = native.get_storage_statistics(level1)
     blocks = -(-reused // per_block)
+    in_place_groups = read_in_place_layer_groups(native)
     by_pool: dict[int, list[int]] = {}
     for layer_group in range(len(pools)):
-        if native.is_read_in_place_layer_group(layer_group):
+        if layer_group in in_place_groups:
             by_pool.setdefault(int(pools[layer_group]), []).append(layer_group)
     best_cut: Optional[int] = None
     for pool_id, groups in by_pool.items():
@@ -36,15 +38,11 @@ def _gpu_lo_cut(
             continue
         per_block_demand = [0] * blocks
         for layer_group in groups:
-            levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
-            low_sources = {
-                level
-                for level in set(levels)
-                if level > 0
-                and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
-            }
-            for block, level in enumerate(levels):
-                if level in low_sources:
+            info = kv_cache.get_page_info(layer_group)
+            levels = info["level"][:blocks].tolist()
+            restores = info["restore_level"][:blocks].tolist()
+            for block, (level, restore) in enumerate(zip(levels, restores)):
+                if level > 0 and restore == capacity.level1:
                     per_block_demand[block] += 1
         used = 0
         for block, need in enumerate(per_block_demand):
@@ -60,8 +58,7 @@ def _gpu_lo_cut(
 def reuse_fit_cut(
     manager: "KVCacheManagerV2", kv_cache: object, prompt_tokens: int
 ) -> Optional[int]:
-    """When resume failed because active requests hold gpu.lo, trim incoming low-level reuse to the slots currently
-    available in gpu.lo if gpu.hi has room to recompute the rest; None otherwise."""
+    """When resume failed because active requests hold gpu.lo, trim incoming low-level reuse to available slots."""
     capacity = getattr(manager, "_cache_levels_capacity", None)
     if capacity is None:
         return None
@@ -78,9 +75,10 @@ def reuse_fit_cut(
     stats1 = native.get_storage_statistics(level1)
     blocks = -(-reused // per_block)
     prompt_blocks = -(-int(prompt_tokens) // per_block)
+    in_place_groups = read_in_place_layer_groups(native)
     by_pool1: dict[int, list[int]] = {}
     for layer_group in range(len(pools1)):
-        if native.is_read_in_place_layer_group(layer_group):
+        if layer_group in in_place_groups:
             by_pool1.setdefault(int(pools1[layer_group]), []).append(layer_group)
     best_cut: Optional[int] = None
     for pool1, groups in by_pool1.items():
@@ -91,18 +89,13 @@ def reuse_fit_cut(
         in_level1_total = 0
         incoming_per_block = [0] * blocks
         for layer_group in groups:
-            levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
-            incoming_levels = {
-                level
-                for level in set(levels)
-                if level > 0
-                and level != capacity.level1
-                and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
-            }
-            for block, level in enumerate(levels):
+            info = kv_cache.get_page_info(layer_group)
+            levels = info["level"][:blocks].tolist()
+            restores = info["restore_level"][:blocks].tolist()
+            for block, (level, restore) in enumerate(zip(levels, restores)):
                 if level == capacity.level1:
                     in_level1_total += 1
-                elif level in incoming_levels:
+                elif level > 0 and restore == capacity.level1:
                     incoming_per_block[block] += 1
         if sum(incoming_per_block) == 0:
             continue
@@ -134,7 +127,7 @@ def reuse_fit_cut(
 def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
     """The number of tokens the reuse of ``kv_cache`` has to be cut to, or None when it may stay as it is."""
     native = manager.impl
-    if not getattr(native, "has_virtual_levels", False):
+    if not has_explicit_levels(native):
         return None
     reused = int(kv_cache.num_committed_tokens)
     per_block = int(manager.tokens_per_block)
@@ -143,9 +136,10 @@ def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
         if cut is not None:
             return cut
     if reused <= 0 or reused % per_block == 0:
-        return None  # the reuse ends at a block boundary: no reused block is written into
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, CachePrecision, TransitionKind
+        return None
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
+    cfg_levels = native_levels(native)
     block = reused // per_block
     hot = CacheLevel(0)
     for layer_group in range(len(native.get_life_cycle_pool_group_indices(hot))):
@@ -154,18 +148,11 @@ def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
         if block >= len(levels):
             continue
         level = int(levels[block])
-        if level <= 0:
-            continue  # no page of this layer group in the block, or the page is in level 0
-        if not bool(info["committed"][block]):
-            continue  # the request's own page (it was resumed before): nothing is copied from the tree again
-        if native.cache_precision(CacheLevel(level)) != CachePrecision.LOW:
-            continue  # a high-precision page comes back as it was written (lossless)
-        if (
-            int(native.return_level(CacheLevel(level), layer_group)) == 0
-            and native.transition(CacheLevel(level), hot)[0] == TransitionKind.RETURN
-        ):
-            # This layer group's pages return to level 0 by a cell a method defined (cold page offloading; a
-            # layer group that is not read in the low GPU level).
+        if level <= 0 or not bool(info["committed"][block]):
             continue
+        if cfg_levels[level].codec_index is None:
+            continue  # lossless native-format page returns as written
+        if int(info["restore_level"][block]) == 0:
+            continue  # legal restore route back to level 0
         return block * per_block
     return None

@@ -38,13 +38,12 @@ from cache_levels_helpers import (
 )
 from pydantic import Field
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import native_levels
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
 from tensorrt_llm.llmapi import KvCacheLevelsConfig
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransferResult, TransitionKind
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
 Base, ConfigBase = level_method_bases()
-MOVED, ALREADY_THERE = TransferResult.MOVED, TransferResult.ALREADY_THERE
-NOT_ALLOWED, NO_PAGE = TransferResult.NOT_ALLOWED, TransferResult.NO_PAGE
 GPU_HI, GPU_LO = CacheLevel(0), CacheLevel(1)
 
 
@@ -83,24 +82,25 @@ def test_a_cell_the_method_defines_is_the_one_its_transfer_may_take():
     try:
         manager, native = b.manager, b.manager.impl
         assert levels(manager) == ("gpu.hi", "gpu.lo")
-        assert native.transition(GPU_HI, GPU_LO)[0] == TransitionKind.ALGORITHM
-        assert native.transition(GPU_LO, GPU_HI)[0] == TransitionKind.FORBIDDEN
+        cfg_levels = native_levels(native)
+        assert 1 in cfg_levels[0].transfer
+        assert 0 not in cfg_levels[1].transfer and 0 not in cfg_levels[1].restore
         one = request(1, prompt("dsa", 6, extra=5))
         prefill(b, one)  # the method decides nothing: every block stays in gpu.hi
         group = read_group(manager)
         cache = manager.kv_cache_map[1]
 
         def transfer(blocks, level):
-            return native.transfer_blocks([cache], [blocks], level, layer_group_ids=[group])[0]
+            return native.transfer_blocks([cache], [blocks], level)[0]
 
         blocks = len(cache.get_page_info(group)["level"])
         assert cache.get_page_info(group)["level"].tolist() == [0] * blocks
         # The partial last block cannot move; block 9 does not exist.
         assert blocks == 7
-        assert transfer([1, 3, 6, 9], GPU_LO) == [MOVED, MOVED, NOT_ALLOWED, NO_PAGE]
-        assert transfer([1, 2], GPU_LO) == [ALREADY_THERE, MOVED]
+        assert transfer([1, 3, 6, 9], GPU_LO) == ([1, 3], False)
+        assert transfer([1, 2], GPU_LO) == ([2], False)
         # A cell nobody defined: a low page is not moved up again.
-        assert transfer([1], GPU_HI) == [NOT_ALLOWED]
+        assert transfer([1], GPU_HI) == ([], False)
         assert cache.get_page_info(group)["level"].tolist()[:5] == [0, 1, 1, 1, 0]
         assert moved(manager) == {(0, 1, "ALGORITHM"): 3}
         lv0, lv1 = manager.get_level_page_tables([1], blocks, group)

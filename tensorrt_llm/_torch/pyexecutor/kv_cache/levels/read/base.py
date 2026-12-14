@@ -102,7 +102,9 @@ def build_read_layout(
     """Combine the codec's page layout with where the native manager put the read-in-place pool."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-    level = native_manager.first_read_in_place_level
+    from ..plan import first_read_in_place_level
+
+    level = first_read_in_place_level(native_manager)
     if level is None:
         raise ValueError("Cache levels read: the KV cache manager has no read-in-place cache level")
     level = int(level)
@@ -115,13 +117,13 @@ def build_read_layout(
             f"Cache levels read: the record layers are in several layer groups {sorted(groups)}"
         )
     layer_group_id = groups.pop()
-    page_bytes = int(native_manager.get_in_place_page_bytes(layer_group_id))
+    pool_base, page_bytes = native_manager.get_level_pool(CacheLevel(level), layer_group_id)
+    pool_base, page_bytes = int(pool_base), int(page_bytes)
     if page_bytes != record_layout.cold_page_bytes:
         raise ValueError(
             f"Cache levels read: the read-in-place level holds pages of {page_bytes} bytes but the record codec "
             f"writes {record_layout.cold_page_bytes} bytes for layer group {layer_group_id}"
         )
-    pool_base = int(native_manager.get_in_place_pool_base_address(layer_group_id))
     # A reader loads 16-byte vectors from a record, and a row index must reach every record of the pool.
     if page_bytes % record_bytes or page_bytes % 16 or pool_base % 16:
         raise ValueError(
@@ -164,8 +166,9 @@ def fill_page_tables(
     layer_group_id: int,
     level0: Optional[np.ndarray],
     level1: np.ndarray,
+    level: int = 1,
 ) -> None:
-    """Write the level-1 (and optional level-0) page tables of a batch, :data:`NO_PAGE` elsewhere."""
+    """Write the compressed GPU level (and optional level-0) page tables of a batch, :data:`NO_PAGE` elsewhere."""
     if level0 is not None:
         level0.fill(NO_PAGE)
     level1.fill(NO_PAGE)
@@ -180,7 +183,7 @@ def fill_page_tables(
             level0[row, :count] = np.frombuffer(
                 kv_cache.get_base_page_indices(layer_group_id), dtype=np.int32, count=count
             )
-        level1[row, :count] = kv_cache.get_first_read_in_place_page_indices(layer_group_id)[:count]
+        level1[row, :count] = kv_cache.get_level_page_indices(level, layer_group_id)[:count]
 
 
 class CacheLevelsReader:
@@ -367,20 +370,22 @@ class CacheLevelsRead(CacheLevelsReader):
 def attach_cache_levels_read(manager: object, codec_provider: object) -> Optional[CacheLevelsRead]:
     """Give a KV cache manager V2 of a record format its :class:`CacheLevelsRead`, when it has a read-in-place
     level."""
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, PageIndexMode
+
+    from ..plan import first_read_in_place_level
 
     native = manager.impl
-    if getattr(native, "first_read_in_place_level", None) is None:
+    rip_level = first_read_in_place_level(native)
+    if rip_level is None:
         return None
-    # The provider keeps one state per codec it created; the manager's layout is one whose page has the size of the
-    # manager's gpu.lo page, and the newest whose level-0 buffers are the manager's when there is one.
     by_size, by_address = [], []
     for state in getattr(codec_provider, "states", None) or ():
         for layout in state.layouts:
             try:
                 layer_id, hot_base, _ = layout.hot_buffers[0]
                 group = int(native.get_layer_group_id(layer_id))
-                if int(native.get_in_place_page_bytes(group)) != layout.cold_page_bytes:
+                _, page_bytes = native.get_level_pool(CacheLevel(rip_level), group)
+                if int(page_bytes) != layout.cold_page_bytes:
                     continue
                 by_size.append(layout)
                 address = native.get_mem_pool_base_address(
@@ -403,11 +408,12 @@ def attach_cache_levels_read(manager: object, codec_provider: object) -> Optiona
 
 def get_cache_levels_reader(manager: object) -> Optional[CacheLevelsReader]:
     """The :class:`CacheLevelsReader` attached to ``manager``; None when the manager reads one GPU level."""
+    from ..plan import first_read_in_place_level
+
     reader = getattr(manager, MANAGER_ATTRIBUTE, None)
     if isinstance(reader, CacheLevelsReader):
         return reader
-    # A mock manager's attributes are mocks: only a real level number counts.
-    level = getattr(getattr(manager, "impl", None), "first_read_in_place_level", None)
+    level = first_read_in_place_level(getattr(manager, "impl", None))
     if type(level) is int:
         raise RuntimeError(
             f"Cache levels read: {type(manager).__name__} has a read-in-place level (cache level {level}) but no "

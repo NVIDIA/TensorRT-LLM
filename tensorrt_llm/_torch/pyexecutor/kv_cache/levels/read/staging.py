@@ -228,8 +228,10 @@ def attach_cache_levels_staging_reader(
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
+    from ..plan import first_read_in_place_level, read_in_place_layer_groups
+
     native = manager.impl
-    level = getattr(native, "first_read_in_place_level", None)
+    level = first_read_in_place_level(native)
     if level is None:
         return None
     level = int(level)
@@ -245,11 +247,11 @@ def attach_cache_levels_staging_reader(
             "low-precision GPU level needs FP8, BF16 or FP16 at level 0"
         )
     tokens_per_block = int(manager.tokens_per_block)
-    # Every attention layer of a layer group the native manager reads in place.
-    candidates: dict[int, tuple[int, int]] = {}  # model layer id -> (local layer id, layer group)
+    in_place_groups = read_in_place_layer_groups(native)
+    candidates: dict[int, tuple[int, int]] = {}
     for layer_idx, local in manager.layer_offsets.items():
         group = int(native.get_layer_group_id(local))
-        if native.is_read_in_place_layer_group(group):
+        if group in in_place_groups:
             candidates[int(layer_idx)] = (int(local), group)
     geometry: dict[int, tuple[int, int, int]] = {}
     for layer_idx, (local, group) in candidates.items():
@@ -291,8 +293,8 @@ def attach_cache_levels_staging_reader(
             continue
         kv_factor, heads, head_dim = geometry[local]
         if group not in groups:
-            page_bytes = int(native.get_in_place_page_bytes(group))
-            pool_base = int(native.get_in_place_pool_base_address(group))
+            pool_base, page_bytes = native.get_level_pool(CacheLevel(level), group)
+            pool_base, page_bytes = int(pool_base), int(page_bytes)
             if page_bytes != page.cold_page_bytes:
                 reasons.append(
                     f"layer group {group}: the read-in-place level holds pages of {page_bytes} bytes, the "

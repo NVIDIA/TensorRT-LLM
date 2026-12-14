@@ -46,15 +46,18 @@ def incoming_in_place_blocks(
     if not isinstance(blob, bytes) or not blob.startswith(KV_LEVEL_LIST_MAGIC):
         return None
 
+    from .plan import first_read_in_place_level, read_in_place_layer_groups
+
     native = manager.impl
     named = [[] for _ in native.get_life_cycle_pool_group_indices(CacheLevel(0))]
     full_blocks = int(history_len) // int(manager.tokens_per_block)
+    rip_level = first_read_in_place_level(native)
+    in_place_groups = read_in_place_layer_groups(native) if rip_level is not None else set()
     for group, runs in decode_level_list(blob).get(rank_key(manager.mapping), {}).items():
-        if native.first_read_in_place_level is not None and 0 <= group < len(named):
-            if native.is_read_in_place_layer_group(group):
-                named[group] = [
-                    block
-                    for start, stop in zip(runs[::2], runs[1::2])
-                    for block in range(max(start, first_block), min(stop, full_blocks))
-                ]
+        if rip_level is not None and 0 <= group < len(named) and group in in_place_groups:
+            named[group] = [
+                block
+                for start, stop in zip(runs[::2], runs[1::2])
+                for block in range(max(start, first_block), min(stop, full_blocks))
+            ]
     return named

@@ -90,7 +90,7 @@ def test_every_block_is_in_one_of_the_two_page_tables(family):
         assert (lv0[1] == -1).all() and (lv1[1] == -1).all()  # a request the manager does not know
         assert (lv0[0, blocks:] == -1).all() and (lv1[0, blocks:] == -1).all()
         assert list(lv0[0, :blocks]) == list(cache.get_base_page_indices(group))[:blocks]
-        assert list(lv1[0, :blocks]) == list(cache.get_in_place_page_indices(group))[:blocks]
+        assert list(lv1[0, :blocks]) == list(cache.get_level_page_indices(1, group))[:blocks]
         assert ((lv0[0, :blocks] >= 0) != (lv1[0, :blocks] >= 0)).all()
         info = manager.get_low_level_pool_info(group)
         assert set(info) == POOL_INFO_KEYS
@@ -99,8 +99,9 @@ def test_every_block_is_in_one_of_the_two_page_tables(family):
             info["tokens_per_block"] == b.family.block
             and info["low_format"] == manager.low_level_format
         )
-        assert info["base_address"] == int(native.get_in_place_pool_base_address(group))
-        assert info["page_bytes"] == int(native.get_in_place_page_bytes(group))
+        pool_base, page_bytes = native.get_level_pool(1, group)
+        assert info["base_address"] == int(pool_base)
+        assert info["page_bytes"] == int(page_bytes)
         assert info["num_slots"] > int(lv1[0].max())
         finish(b, one)
 

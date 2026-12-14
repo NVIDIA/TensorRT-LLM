@@ -49,7 +49,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, CachePrecision
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, _introspection
 
 #: A low-precision GPU level is read by the attention paths of the SM100 family only.
 needs_sm100 = pytest.mark.skipif(
@@ -403,13 +403,13 @@ def finish(b: Built, one: LlmRequest) -> None:
 
 def levels(manager) -> tuple:
     """The built cache levels as names, read off the native manager: ``("gpu.hi", "gpu.lo", "host.lo", ...)``."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import native_levels
+
     native, names = manager.impl, []
+    cfg_levels = native_levels(native)
     for index, tier in enumerate(native.cache_tier_list):
         hardware = str(getattr(tier, "name", tier)).rsplit(".", 1)[-1].lower().split("_")[0]
-        low = (
-            native.has_virtual_levels
-            and native.cache_precision(CacheLevel(index)) == CachePrecision.LOW
-        )
+        low = bool(cfg_levels) and getattr(cfg_levels[index], "codec_index", None) is not None
         names.append(f"{hardware}.{'lo' if low else 'hi'}")
     return tuple(names)
 
@@ -426,9 +426,10 @@ def lo_share(manager, hi: int, lo: int) -> float:
 
 def read_group(manager) -> int:
     """The first layer group read in place in the low GPU level."""
-    native = manager.impl
-    count = len(native.get_life_cycle_pool_group_indices(CacheLevel(0)))
-    return next(group for group in range(count) if native.is_read_in_place_layer_group(group))
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import read_in_place_layer_groups
+
+    groups = read_in_place_layer_groups(manager.impl)
+    return min(groups)
 
 
 def block_levels(manager, request_id: int, group: Optional[int] = None) -> list:
@@ -441,7 +442,7 @@ def block_levels(manager, request_id: int, group: Optional[int] = None) -> list:
 def moved(manager) -> dict:
     """``{(src, dst, cause): pages}`` of the native counters, over the layer groups."""
     result = {}
-    for src, dst, _, cause, pages in manager.impl.get_level_counters()["moved"]:
+    for src, dst, _, cause, pages in _introspection.get_level_counters(manager.impl)["moved"]:
         key = (int(src), int(dst), str(cause))
         result[key] = result.get(key, 0) + int(pages)
     return result

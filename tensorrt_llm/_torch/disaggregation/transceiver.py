@@ -1037,11 +1037,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         low_groups = None
         if self._low_pools is not None:
             # The same tables for the low-precision GPU level: a block that is there has -1 above.
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+                first_read_in_place_level,
+            )
+
+            low_level = first_read_in_place_level(self._kv_cache_manager.impl)
+            assert low_level is not None
             kv_cache = self._kv_cache_manager.kv_cache_map[req.py_request_id]
             in_low = {low.layer_group_id for low in self._low_pools}
             low_groups = [
                 self._positional_window(
-                    np.asarray(kv_cache.get_first_read_in_place_page_indices(idx), dtype=np.int64),
+                    np.asarray(kv_cache.get_level_page_indices(low_level, idx), dtype=np.int64),
                     prompt_blocks,
                     cached_per_lg[idx] // tpb,
                 )

@@ -40,8 +40,14 @@ class LowPool:
 
 def describe_low_pools(manager) -> Optional[List[LowPool]]:
     """The gpu.lo pools of a ``KVCacheManagerV2`` with a low-precision GPU level; None for any other manager."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+        first_read_in_place_level,
+        read_in_place_layer_groups,
+    )
+
     low_format = manager.low_level_format if isinstance(manager, KVCacheManagerV2) else None
-    if low_format is None or manager.impl.first_read_in_place_level is None:
+    rip_level = first_read_in_place_level(manager.impl) if low_format is not None else None
+    if low_format is None or rip_level is None:
         return None
     mapping = manager.mapping
     if mapping.pp_size > 1 or mapping.cp_size > 1:
@@ -51,22 +57,26 @@ def describe_low_pools(manager) -> Optional[List[LowPool]]:
             f"context parallelism (pp_size={mapping.pp_size}, cp_size={mapping.cp_size})."
         )
     native = manager.impl
-    level = CacheLevel(int(native.first_read_in_place_level))
+    level = CacheLevel(int(rip_level))
     pool_group_of = native.get_life_cycle_pool_group_indices(level)
     statistics = native.get_storage_statistics(level)
-    pools = [
-        LowPool(
-            group,
-            PhysicalPool(
-                base_address=int(native.get_in_place_pool_base_address(group)),
-                slot_bytes=int(native.get_in_place_page_bytes(group)),
-                num_slots=int(statistics[pool_group_of[group]].total),
-            ),
-            str(low_format),
+    in_place_groups = read_in_place_layer_groups(native)
+    pools = []
+    for group in range(len(pool_group_of)):
+        if group not in in_place_groups:
+            continue
+        base_address, slot_bytes = native.get_level_pool(level, group)
+        pools.append(
+            LowPool(
+                group,
+                PhysicalPool(
+                    base_address=int(base_address),
+                    slot_bytes=int(slot_bytes),
+                    num_slots=int(statistics[pool_group_of[group]].total),
+                ),
+                str(low_format),
+            )
         )
-        for group in range(len(pool_group_of))
-        if native.is_read_in_place_layer_group(group)
-    ]
     return pools or None
 
 

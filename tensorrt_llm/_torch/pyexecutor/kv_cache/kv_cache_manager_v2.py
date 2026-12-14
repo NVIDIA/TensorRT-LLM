@@ -3795,9 +3795,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self.vocab_size = vocab_size
 
         build_tiers = cache_tiers
-        level_formats, level_cells = [], []
         if self._cache_levels_gpu_quota is not None:
-            # Cache levels: main's tiers split into the planned levels (gpu.hi, gpu.lo, host.hi, host.lo, ...).
+            # Cache levels: main's tiers split into the planned tiers with embedded routes and codec indices.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
                 level_plan_tiers,
                 plan_levels,
@@ -3806,16 +3805,12 @@ class KVCacheManagerV2(BaseResourceManager):
             self._level_plan = plan_levels(
                 self, self._cache_levels_choice, cache_tiers, self._level_method
             )
-            build_tiers, level_formats, level_cells = level_plan_tiers(
-                cache_tiers, self._level_plan
-            )
+            build_tiers = level_plan_tiers(cache_tiers, self._level_plan)
         config = self._build_manager_config(
             kv_cache_config,
             tokens_per_block=tokens_per_block,
             cache_tiers=build_tiers,
         )
-        if level_formats:
-            config = replace(config, level_formats=level_formats, transition_cells=level_cells)
         if host_tier_numa_node is not None:
             config = replace(
                 config,
@@ -3959,10 +3954,13 @@ class KVCacheManagerV2(BaseResourceManager):
             # it does not fault in and register beside warmup, CUDA-graph capture and the first serving steps.
             self._remote_donor.wait_started()
         if self._level_plan is not None:
-            # Cache levels: with gpu.lo, cache level 1 is GPU memory too. Level 0 without a pressure successor: its
-            # pages leave it only by the window move, so for the scheduler there is no level below the GPU.
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import native_levels
+
+            # Cache levels: with gpu.lo, cache level 1 is GPU memory too. Level 0 without an eviction successor
+            # leaves GPU only by explicit transfer, so for the scheduler there is no level below the GPU.
             self._first_level_below_gpu = 2 if self._level_plan.has("gpu.lo") else 1
-            self._gpu_hi_ends_chain = self.impl.eviction_successor(GPU_LEVEL) is None
+            lvls = native_levels(self.impl)
+            self._gpu_hi_ends_chain = bool(lvls) and not lvls[0].evict
         tiers_below_gpu = (
             [] if self._gpu_hi_ends_chain else config.cache_tiers[self._first_level_below_gpu :]
         )
@@ -10075,9 +10073,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 for life_cycle_id, pool_group_id in enumerate(mapping):
                     grouped[pool_group_id].add(life_cycle_id)
                 membership = tuple(sorted((pg, frozenset(lcs)) for pg, lcs in grouped.items()))
-                if len(self.impl.cache_tier_list) > 2 and getattr(
-                    self.impl, "has_virtual_levels", False
-                ):
+                from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import has_explicit_levels
+
+                if len(self.impl.cache_tier_list) > 2 and has_explicit_levels(self.impl):
                     # Cache levels: the levels below level 0 have a precision each, and a pool group below
                     # level 0 is per precision (and, at the low-precision levels, per read kind).
                     membership = self._cold_pool_group_membership_per_level(mapping, membership)
@@ -10147,26 +10145,23 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _stats_cache_level_precisions(self) -> List[str]:
         """The precision of each configured cache level, in level order: ``"high"`` or ``"low"``."""
-        native = self.impl
-        count = len(native.cache_tier_list)
-        if not getattr(native, "has_virtual_levels", False):
-            return ["high"] * count
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import NATIVE_FORMAT
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import native_levels
 
+        levels = native_levels(self.impl)
+        count = len(self.impl.cache_tier_list)
+        if not levels:
+            return ["high"] * count
         return [
-            "low" if native.cache_format(CacheLevel(level)) != NATIVE_FORMAT else "high"
-            for level in range(count)
+            "low" if levels[level].codec_index is not None else "high" for level in range(count)
         ]
 
     def _stats_levels_by_precision(self) -> bool:
         """Whether a hardware of this manager holds a high AND a low level (gpu.hi + gpu.lo, host.hi + host.lo, ...):
         only then do statistics, metrics and events name the precision of a level."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import has_explicit_levels
+
         plan = self._level_plan
-        if (
-            plan is None
-            or not plan.uses_level_table
-            or not getattr(self.impl, "has_virtual_levels", False)
-        ):
+        if plan is None or not plan.uses_level_table or not has_explicit_levels(self.impl):
             return False
         tiers = self.impl.cache_tier_list
         return len(set(tiers)) != len(tiers)
@@ -13402,10 +13397,11 @@ class KVCacheManagerV2(BaseResourceManager):
         main_target = CACHE_LEVEL1 if first == 1 else CacheLevel(first)
         if self._level_plan is None or not self._level_plan.uses_level_table:
             return [main_target]
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import TransitionKind
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import native_levels
 
         tiers = list(self.impl.cache_tier_list)
-        if first >= len(tiers):
+        levels = native_levels(self.impl)
+        if first >= len(tiers) or not levels:
             return [main_target]
         same_hardware = [
             level for level in range(first, len(tiers)) if tiers[level] == tiers[first]
@@ -13416,8 +13412,7 @@ class KVCacheManagerV2(BaseResourceManager):
             CacheLevel(level)
             for level in same_hardware
             if any(
-                self.impl.transition(CacheLevel(deeper), CacheLevel(level))[0]
-                != TransitionKind.FORBIDDEN
+                level in levels[deeper].transfer or level in levels[deeper].restore
                 for deeper in range(same_hardware[-1] + 1, len(tiers))
             )
         ]
@@ -13447,7 +13442,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 "sleep/wake lifecycle, which is not supported. Exclude KV_CACHE "
                 "while a lender is attached."
             )
-        if self.impl.first_read_in_place_level is not None:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import first_read_in_place_level
+
+        if first_read_in_place_level(self.impl) is not None:
             raise ValueError(
                 "KV_CACHE sleep with a low-precision GPU cache level is not supported: sleep "
                 "moves the held pages of every GPU cache level to the host or disk by layer "

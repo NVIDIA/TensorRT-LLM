@@ -40,16 +40,23 @@ from cache_levels_helpers import (
     request,
 )
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+    first_read_in_place_level,
+    has_explicit_levels,
+    holds_layer_group,
+    is_read_in_place_layer_group,
+    native_levels,
+)
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm.llmapi import KvCacheLevelsConfig
 from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransitionKind
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, _introspection
 
 pytestmark = needs_sm100
 
 N = 64  # mixed_precision_first_n = mixed_precision_last_n: two blocks of 32 tokens
-FORBIDDEN, ALGORITHM = TransitionKind.FORBIDDEN, TransitionKind.ALGORITHM
-PRESSURE, BOTH, RETURN = TransitionKind.PRESSURE, TransitionKind.BOTH, TransitionKind.RETURN
+FORBIDDEN, ALGORITHM = "forbidden", "algorithm"
+PRESSURE, BOTH, RETURN, PAGE_PRESSURE = "pressure", "both", "return", "page_pressure"
 HOST = {"dsa": 64 * MIB, "dense": 64 * MIB, "dsv4": 256 * MIB}
 
 
@@ -64,7 +71,27 @@ def _mixed(family, **fields):
 
 
 def _kind(manager, src, dst):
-    return manager.impl.transition(CacheLevel(src), CacheLevel(dst))[0]
+    lvls = native_levels(manager.impl)
+    if not lvls or src == dst:
+        return FORBIDDEN
+    tier = lvls[src]
+    if dst in tier.restore:
+        return RETURN
+    in_evict, in_transfer = dst in tier.evict, dst in tier.transfer
+    if in_evict and in_transfer:
+        return BOTH
+    if in_evict:
+        return PRESSURE if tier.evict and tier.evict[0] == dst else PAGE_PRESSURE
+    if in_transfer:
+        return ALGORITHM
+    return FORBIDDEN
+
+
+def _evict_successor(manager, level):
+    lvls = native_levels(manager.impl)
+    if not lvls:
+        return level + 1 if level + 1 < len(manager.impl.cache_tier_list) else None
+    return int(lvls[level].evict[0]) if lvls[level].evict else None
 
 
 def _no_return_into_gpu_hi_from_a_low_level(manager):
@@ -80,12 +107,12 @@ def _no_return_into_gpu_hi_from_a_low_level(manager):
 def test_nothing_configured_is_mains_manager(family):
     with built(family, kv_config(family, host_cache_size=HOST[family])) as b:
         manager, native = b.manager, b.manager.impl
-        assert levels(manager) == ("gpu.hi", "host.hi") and native.has_virtual_levels is False
+        assert levels(manager) == ("gpu.hi", "host.hi") and has_explicit_levels(native) is False
         assert (
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
             not in b.resource_manager.resource_managers
         )
-        assert native.read_in_place_level is None and manager.low_level_format is None
+        assert first_read_in_place_level(native) is None and manager.low_level_format is None
         assert manager.get_low_level_pool_info() is None
         one = request(1, prompt(family, 3))
         prefill(b, one)
@@ -101,8 +128,8 @@ def test_the_mixed_dtype_builds_a_low_gpu_level_read_in_place(family):
         manager, native = b.manager, b.manager.impl
         assert levels(manager) == ("gpu.hi", "gpu.lo")
         assert _kind(manager, 0, 1) == ALGORITHM and _kind(manager, 1, 0) == FORBIDDEN
-        assert native.read_in_place_level == 1 and native.is_read_in_place_layer_group(
-            read_group(manager)
+        assert first_read_in_place_level(native) == 1 and is_read_in_place_layer_group(
+            native, read_group(manager)
         )
         assert manager.low_level_format is not None
         # The default split gives gpu.lo at least 0.1, less where the layer groups never read there keep main's
@@ -169,7 +196,7 @@ def test_the_mixed_dtype_with_a_host_cache_keeps_each_precision_on_its_own_chain
     shares = KvCacheLevelsConfig(gpu_low_precision_fraction=0.5, host_low_precision_fraction=1.0)
     with built("dsa", _mixed("dsa", host_cache_size=HOST["dsa"], cache_levels=shares)) as b:
         assert levels(b.manager) == ("gpu.hi", "gpu.lo", "host.lo")
-        assert b.manager.impl.eviction_successor(CacheLevel(0)) == 1
+        assert _evict_successor(b.manager, 0) == 1
 
 
 def test_the_mixed_dtype_with_a_disk_has_six_levels(tmp_path):
@@ -185,7 +212,7 @@ def test_the_mixed_dtype_with_a_disk_has_six_levels(tmp_path):
     with built("dsa", kv) as b:
         manager = b.manager
         assert levels(manager) == ("gpu.hi", "gpu.lo", "host.hi", "host.lo", "disk.hi", "disk.lo")
-        successors = [manager.impl.eviction_successor(CacheLevel(level)) for level in range(6)]
+        successors = [_evict_successor(manager, level) for level in range(6)]
         assert successors == [2, 3, 4, 5, None, None]
         assert lo_share(manager, 4, 5) == pytest.approx(0.5, abs=0.05)
 
@@ -207,8 +234,7 @@ def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_g
         assert ((lv0[0] >= 0) != (lv1[0] >= 0)).all()
         assert (lv1[0, 2:10] >= 0).all() and (lv0[0, :2] >= 0).all()
         assert moved(manager) == {(0, 1, "ALGORITHM"): 8}
-        assert manager.impl.device_level_moves() == (8, 0)
-        assert manager.impl.conversion_pages()["DECODE_LOW"] == 0
+        assert _introspection.get_device_level_moves(manager.impl) == (8, 0)
         finish(b, one)
         # A second request with the same prompt reuses the blocks where they are: nothing is decoded.
         two = request(2, prompt(family, 12))
@@ -216,7 +242,7 @@ def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_g
         assert (
             manager.kv_cache_map[2].get_page_info(group)["level"].tolist()[:10] == [0, 0] + [1] * 8
         )
-        assert manager.impl.conversion_pages()["DECODE_LOW"] == 0
+        assert all(dst != 0 for (_src, dst, _cause) in moved(manager))
         finish(b, two)
 
 
@@ -230,7 +256,7 @@ def test_cold_page_builds_its_low_level_below_the_gpu(family, quant):
         manager = b.manager
         assert levels(manager) == ("gpu.hi", "host.lo")
         assert _kind(manager, 0, 1) in (PRESSURE, BOTH) and _kind(manager, 1, 0) == RETURN
-        assert manager.impl.read_in_place_level is None
+        assert first_read_in_place_level(manager.impl) is None
 
 
 def test_the_cold_page_window_keeps_its_pages_in_high_precision_below_the_gpu():
@@ -242,10 +268,8 @@ def test_the_cold_page_window_keeps_its_pages_in_high_precision_below_the_gpu():
     with built("dsa", kv_config("dsa", host_cache_size=HOST["dsa"]), compression) as b:
         manager = b.manager
         assert levels(manager) == ("gpu.hi", "host.hi", "host.lo")
-        assert _kind(manager, 0, 1) == TransitionKind.PAGE_PRESSURE
-        assert (
-            _kind(manager, 0, 2) == PRESSURE and manager.impl.eviction_successor(CacheLevel(0)) == 2
-        )
+        assert _kind(manager, 0, 1) == PAGE_PRESSURE
+        assert _kind(manager, 0, 2) == PRESSURE and _evict_successor(manager, 0) == 2
         assert _kind(manager, 1, 0) == RETURN and _kind(manager, 2, 0) == RETURN
 
 
@@ -268,17 +292,14 @@ def test_cold_page_v2_quantizes_into_gpu_lo_and_never_back_into_gpu_hi(family):
             else ("gpu.hi", "gpu.lo", "host.lo")
         )
         assert levels(manager) == expected
-        assert _kind(manager, 0, 1) in (PRESSURE, BOTH) and native.read_in_place_level == 1
+        assert _kind(manager, 0, 1) in (PRESSURE, BOTH) and first_read_in_place_level(native) == 1
         assert _no_return_into_gpu_hi_from_a_low_level(manager)
-        group = read_group(manager)
-        assert (
-            native.return_level(CacheLevel(len(expected) - 1), group) == 1
-        )  # host.lo comes back to gpu.lo
+        assert 1 in native_levels(native)[len(expected) - 1].restore  # host.lo restores to gpu.lo
         if family == "dsv4":
             groups = range(len(native.get_life_cycle_pool_group_indices(CacheLevel(0))))
-            unread = [g for g in groups if not native.is_read_in_place_layer_group(g)]
-            assert unread and all(native.holds_layer_group(CacheLevel(2), g) for g in unread)
-            assert not any(native.holds_layer_group(CacheLevel(1), g) for g in unread)
+            unread = [g for g in groups if not is_read_in_place_layer_group(native, g)]
+            assert unread and all(holds_layer_group(native, 2, g) for g in unread)
+            assert not any(holds_layer_group(native, 1, g) for g in unread)
         else:
             assert lo_share(manager, 0, 1) == pytest.approx(0.3, abs=0.02)
 
@@ -321,13 +342,29 @@ def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
     import numpy as np
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_cut
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        CacheTier,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+        KVCacheManagerConfig,
+    )
 
+    init_cfg = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[
+            GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
+            GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[2]),
+            HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
+        ],
+        layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)])],
+    )
     native = SimpleNamespace(
-        has_virtual_levels=True,
+        init_config=init_cfg,
+        cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
         get_life_cycle_pool_group_indices=lambda level: [0],
         get_storage_statistics=lambda level: [SimpleNamespace(total=20)],
-        is_read_in_place_layer_group=lambda group: True,
-        return_level=lambda level, group: 1,  # host.lo (level 2) comes back into gpu.lo (level 1)
     )
     manager = SimpleNamespace(
         impl=native, tokens_per_block=32, _cache_levels_capacity=SimpleNamespace(level1=1)
@@ -336,7 +373,10 @@ def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
     def cache(blocks):
         return SimpleNamespace(
             num_committed_tokens=blocks * 32,
-            get_page_info=lambda group: {"level": np.full(blocks, 2)},
+            get_page_info=lambda group: {
+                "level": np.full(blocks, 2, dtype=np.int8),
+                "restore_level": np.full(blocks, 1, dtype=np.int8),
+            },
         )
 
     assert reuse_cut(manager, cache(40)) == 18 * 32
@@ -371,12 +411,12 @@ def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature, max_t
     mains = []
     for reference in references:
         with built("dsv4", reference) as b:
-            assert not b.manager.impl.has_virtual_levels  # main's own code
+            assert not has_explicit_levels(b.manager.impl)  # main's own code
             mains.append((slots(b.manager), int(b.manager.impl.get_quota(CacheLevel(0)))))
     with built("dsv4", kv, compression) as b:
         native = b.manager.impl
         ours = slots(b.manager)
-        unread = [g for g in range(len(ours)) if not native.is_read_in_place_layer_group(g)]
+        unread = [g for g in range(len(ours)) if not is_read_in_place_layer_group(native, g)]
         gpu_bytes = sum(int(native.get_quota(CacheLevel(level))) for level in (0, 1))
         assert levels(b.manager)[:2] == ("gpu.hi", "gpu.lo")
     assert unread

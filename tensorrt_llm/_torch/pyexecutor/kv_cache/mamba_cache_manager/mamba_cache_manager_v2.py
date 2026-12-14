@@ -1356,14 +1356,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Cache levels: warn when the recurrent-state layer group holds slots in the low-precision GPU level."""
         if self._level_plan is None:
             return
-        level = getattr(self.impl, "first_read_in_place_level", None)
-        if level is None:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+            first_read_in_place_level,
+            holds_layer_group,
+        )
+
+        level_idx = first_read_in_place_level(self.impl)
+        if level_idx is None:
             return
         from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-        level = CacheLevel(int(level))
+        level = CacheLevel(int(level_idx))
         group = int(self.ssm_layer_group_id)
-        if not self.impl.holds_layer_group(level, group):
+        if not holds_layer_group(self.impl, int(level_idx), group):
             return
         stats = self.impl.get_storage_statistics(level)[
             self.impl.get_life_cycle_pool_group_indices(level)[group]

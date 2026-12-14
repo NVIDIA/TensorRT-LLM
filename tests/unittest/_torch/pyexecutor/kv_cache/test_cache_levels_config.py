@@ -287,24 +287,48 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
 
     def _make_manager(lo_total, lo_free, lo_evict, hi_free, hi_evict, page_levels):
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+            AttentionLayerConfig,
+            BufferConfig,
+            CacheTier,
+            GpuCacheTierConfig,
+            HostCacheTierConfig,
+            KVCacheManagerConfig,
+        )
+
+        init_cfg = KVCacheManagerConfig(
+            tokens_per_block=32,
+            cache_tiers=[
+                GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
+                GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[2]),
+                HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
+            ],
+            layers=[
+                AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)])
+            ],
+        )
         stats = {
             0: [SimpleNamespace(total=512, free=hi_free, evictable=hi_evict)],
             1: [SimpleNamespace(total=lo_total, free=lo_free, evictable=lo_evict)],
         }
         native = SimpleNamespace(
+            init_config=init_cfg,
+            cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
             get_life_cycle_pool_group_indices=lambda lv: [0],
             get_storage_statistics=lambda lv: stats[int(lv)],
-            is_read_in_place_layer_group=lambda g: True,
-            return_level=lambda lv, g: 1 if int(lv) in (1, 2) else 0,
         )
         mgr = SimpleNamespace(
             impl=native,
             tokens_per_block=32,
             _cache_levels_capacity=SimpleNamespace(level1=1),
         )
+        restore_levels = [1 if lv in (1, 2) else 0 for lv in page_levels]
         kv_cache = SimpleNamespace(
             num_committed_tokens=len(page_levels) * 32,
-            get_page_info=lambda g: {"level": np.array(page_levels, dtype=np.int32)},
+            get_page_info=lambda g: {
+                "level": np.array(page_levels, dtype=np.int8),
+                "restore_level": np.array(restore_levels, dtype=np.int8),
+            },
         )
         return mgr, kv_cache
 
@@ -325,15 +349,36 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
 
     # 5. Two layer groups sharing one gpu.lo pool (3+3=6 incoming vs 4 available) -> trims to 2 blocks (64 tokens).
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        CacheTier,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+        KVCacheManagerConfig,
+    )
+
+    shared_cfg = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[
+            GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
+            GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[2]),
+            HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
+        ],
+        layers=[
+            AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)]),
+            AttentionLayerConfig(layer_id=1, buffers=[BufferConfig(role="key", size=2048)]),
+        ],
+    )
     shared_stats = {
         0: [SimpleNamespace(total=512, free=300, evictable=54)],
         1: [SimpleNamespace(total=10, free=4, evictable=0)],
     }
     shared_native = SimpleNamespace(
+        init_config=shared_cfg,
+        cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
         get_life_cycle_pool_group_indices=lambda lv: [0, 0],
         get_storage_statistics=lambda lv: shared_stats[int(lv)],
-        is_read_in_place_layer_group=lambda g: True,
-        return_level=lambda lv, g: 1 if int(lv) in (1, 2) else 0,
     )
     shared_mgr = SimpleNamespace(
         impl=shared_native,
@@ -342,6 +387,9 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     )
     shared_kc = SimpleNamespace(
         num_committed_tokens=3 * 32,
-        get_page_info=lambda g: {"level": np.array([2, 2, 2], dtype=np.int32)},
+        get_page_info=lambda g: {
+            "level": np.array([2, 2, 2], dtype=np.int8),
+            "restore_level": np.array([1, 1, 1], dtype=np.int8),
+        },
     )
     assert reuse_fit_cut(shared_mgr, shared_kc, prompt_tokens=10 * 32) == 2 * 32
