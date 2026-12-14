@@ -5960,11 +5960,17 @@ def test_mtp_shared_rows_are_the_inline_statements(
 
 
 @pytest.mark.cpu_only
-def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expansion() -> None:
+def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expansion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify active gen width, ratio-4 slot preservation vs ratio-1 write, and DSL row expansion."""
     from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
     from tensorrt_llm._torch.attention.metadata.dsa import DSAMetadata
 
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.attention.backends.sparse.dsa.indexer.use_cute_dsl_paged_mqa_logits",
+        lambda requested: requested,
+    )
     meta = DSAMetadata.__new__(DSAMetadata)
     Metadata.__init__(meta, _Registry(), SimpleNamespace())
     meta.max_draft_tokens = 3
@@ -5996,7 +6002,7 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
     meta.block_table_expanded = torch.zeros((8, 2), dtype=torch.int32)
     meta.scheduler_metadata_buffer = torch.zeros((2, 2), dtype=torch.int32)
     meta.req_idx_per_token = torch.tensor([0, 0, 0, 1, 1, 2, 2], dtype=torch.int32)
-    meta.update_indexer_kv_lens_2d = lambda gen_kv: gen_kv.view(-1, 1)
+    meta.kv_lens_cuda_2d = torch.full((2, 4), -1, dtype=torch.int32)
     meta._schedule_expanded_rows = lambda num_rows: None
     meta._compute_kv_lens_row_reorder = lambda: None
     meta.prepare_dense_topk_indices = lambda kv_lens, device=False: None
@@ -6020,9 +6026,13 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
     # Active width 2 and 1 under max_draft_tokens=3.
     assert meta.gen_token_stride == 2
     assert meta.gen_token_repeat_list() == [2, 2]
+    assert meta.update_indexer_kv_lens_2d(core.kv_lens_cuda[1:]).tolist() == [[10, 10], [12, 12]]
+    assert meta.kv_lens_cuda_2d.tolist() == [[10, 10, -1, -1], [12, 12, -1, -1]]
     core.num_tokens = 5  # 3 ctx + 2 * 1 gen
     assert meta.gen_token_stride == 1
     assert meta.gen_token_repeat_list() == [1, 1]
+    assert meta.update_indexer_kv_lens_2d(core.kv_lens_cuda[1:] + 1).tolist() == [[11], [13]]
+    assert meta.kv_lens_cuda_2d.tolist() == [[11, 10, -1, -1], [13, 12, -1, -1]]
     core.num_tokens = 7
 
     # Ratio-4 preserves staged slot mappings; ratio-1 overwrites them.
