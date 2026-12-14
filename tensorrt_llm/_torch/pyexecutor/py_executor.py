@@ -933,9 +933,11 @@ def _rebuild_disagg_imported_cache(resource_manager: ResourceManager,
 
 
 def _import_first_gen_tokens(req: LlmRequest, beam_width: int) -> None:
-    """Append the context server's first token of each beam to ``req``."""
+    """Append the context server's first token of each live beam to ``req``."""
     first_gen_tokens = req.context_phase_params.first_gen_tokens
-    for beam in range(min(beam_width, req.get_beam_width_by_iter())):
+    if beam_width > 1:
+        beam_width = min(beam_width, req.get_beam_width_by_iter())
+    for beam in range(beam_width):
         req.add_new_token(first_gen_tokens[beam], beam)
 
 
