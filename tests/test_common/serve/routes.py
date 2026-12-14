@@ -155,6 +155,7 @@ class SnapshotConfig:
 
 CONFIGS: Tuple[SnapshotConfig, ...] = (
     SnapshotConfig("llm", "openai_server", AggConfig()),
+    SnapshotConfig("llm_checkpoint", "openai_server", AggConfig(checkpoint=True)),
     SnapshotConfig("llm_context", "openai_server", AggConfig(role=ServerRole.CONTEXT)),
     SnapshotConfig("llm_generation", "openai_server", AggConfig(role=ServerRole.GENERATION)),
     SnapshotConfig("llm_gpt_oss", "openai_server", AggConfig(model_type="gpt_oss")),
@@ -402,7 +403,10 @@ def format_failure(name: str, differences: Sequence[str]) -> str:
         "If the change is intended, regenerate with "
         "`PYTHONPATH=tests python3 -m test_common.serve.routes --write`, commit the YAML, "
         "and request review from @NVIDIA/trt-llm-noncommitted-api-review-committee "
-        "(owner of tests/unittest/api_stability/). Do not add routes or methods to "
+        "(owner of tests/unittest/api_stability/). New endpoints are a router and a "
+        "serving class under tensorrt_llm/serve/api/<dialect>/<endpoint>/: create the "
+        "router with make_router() and add a RouterSpec to ROUTERS "
+        "(tensorrt_llm/serve/_base/routing.py). Do not add routes or methods to "
         "OpenAIServer; see tensorrt_llm/serve/AGENTS.md."
     )
 

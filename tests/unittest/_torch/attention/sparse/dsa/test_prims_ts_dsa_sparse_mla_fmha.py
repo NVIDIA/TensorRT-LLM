@@ -16,6 +16,7 @@ from tensorrt_llm._torch.attention.backends.fmha.prims_ts_dsa_sparse_mla import 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
     get_prims_ts_toolchain_unsupported_reason,
 )
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType, RopeParams
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
     NVFP4_MLA_KV_CACHE_LAYOUT_ENV,
@@ -80,9 +81,16 @@ def test_layer_skips_the_gather_only_when_the_library_serves():
     assert not prims_ts_reads_nvfp4_mla_records(_metadata(), _Layer(lists_library=False))
     assert not prims_ts_reads_nvfp4_mla_records(_metadata(helix_offsets=torch.zeros(1)), _Layer())
 
-    # The library's request check and the gather skip share the metadata conditions.
     layer = _Layer()
     library = PrimsTSDsaSparseMlaFmha(layer)
+    trtllm_gen = TrtllmGenFmha.__new__(TrtllmGenFmha)
+    # +trtllm_gen prioritizes native MLA while keeping PrimTS in the candidate list.
+    layer._fmha_manager = SimpleNamespace(fmha_libs=[trtllm_gen, library])
+    assert not prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
+    layer._fmha_manager = SimpleNamespace(fmha_libs=[object(), library, trtllm_gen])
+    assert prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
+
+    # The library's request check and the gather skip share the metadata conditions.
     q = SimpleNamespace(device=SimpleNamespace(type="cuda"), ndim=2)
     fwd = SimpleNamespace()
     for metadata, expected in (

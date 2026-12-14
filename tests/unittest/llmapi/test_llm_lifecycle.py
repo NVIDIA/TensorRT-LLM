@@ -7,7 +7,10 @@ import pytest
 
 from tensorrt_llm import LLM
 from tensorrt_llm.executor import RequestError
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import KvCacheConfig, SADecodingConfig
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import DynamicBatchConfig, SchedulerConfig
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -19,11 +22,13 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 def test_executor_results_cleanup():
     llm = LLM(model=llama_model_path, kv_cache_config=global_kvcache_config)
-    sampling_params = SamplingParams(max_tokens=6)
-    for i in range(20):
+    sampling_params = SamplingParams(max_tokens=2, ignore_eos=True)
+    for _ in range(20):
         llm.generate(prompts, sampling_params=sampling_params)
 
-    num_remaining_results = len(llm._executor._results)
+    executor = llm._executor
+    assert isinstance(executor, (BaseWorker, GenerationExecutorProxy, RpcExecutorMixin))
+    num_remaining_results = len(executor._results)
     print(f"result.size: {num_remaining_results}")
     assert num_remaining_results == 0
 
@@ -76,14 +81,14 @@ def test_llm_api_jupyter_scenario():
         model=llama_model_path,
         kv_cache_config=global_kvcache_config,
     ) as llm:
-        sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
+        sampling_params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=2, ignore_eos=True)
 
         async def task():
             return llm.generate(["A", "B", "C", "D"], sampling_params)
 
         output = asyncio.run(task())
-        for token in output:
-            print(token)
+        assert len(output) == 4
+        assert all(len(item.outputs[0].token_ids) == 2 for item in output)
 
 
 def test_llm_dynamic_batch_config():

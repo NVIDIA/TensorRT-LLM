@@ -2615,7 +2615,7 @@ def test_monitor_revalidates_matching_until_committed_and_publishes_once_after_m
     monkeypatch.setattr(m, "resolve", resolve)
     monkeypatch.setattr(p, "_make_plan", make_plan)
     monkeypatch.setattr(p, "_publish", publish)
-    monkeypatch.setattr(p, "_verify_remote_commit", lambda *args: "verified")
+    monkeypatch.setattr(p, "_verify_followup", lambda *args: "verified")
     monitor.inspect(7)
     monitor.inspect(7)
     assert len(matches) == 2

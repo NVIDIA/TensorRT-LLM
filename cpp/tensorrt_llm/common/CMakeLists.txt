@@ -34,8 +34,8 @@ add_library(tllm::common_headers ALIAS tllm_common_headers)
 target_include_directories(tllm_common_headers INTERFACE ${API_INCLUDE_DIR}
                                                          ${PROJECT_SOURCE_DIR})
 
-add_library(tllm_common_error STATIC assert.cpp stringUtils.cpp
-                                     tllmException.cpp)
+add_library(tllm_common_error STATIC assert.cpp packageLocation.cpp
+                                     stringUtils.cpp tllmException.cpp)
 add_library(tllm::common_error ALIAS tllm_common_error)
 target_link_libraries(
   tllm_common_error
@@ -138,6 +138,21 @@ endif()
 target_compile_features(tllm_common_nccl_comm PUBLIC cxx_std_20)
 set_target_properties(tllm_common_nccl_comm PROPERTIES POSITION_INDEPENDENT_CODE
                                                        ON)
+
+if(BUILD_PYT)
+  add_library(tllm_common_profiler_metadata STATIC profiler.cpp)
+  add_library(tllm::common_profiler_metadata ALIAS
+              tllm_common_profiler_metadata)
+  # CPU-side Torch libraries keep dynamic NVRTC out of the provider.
+  target_link_libraries(tllm_common_profiler_metadata
+                        PUBLIC tllm::common_headers torch_cpu c10)
+  # The repository populates json headers without adding its CMake project.
+  target_include_directories(tllm_common_profiler_metadata SYSTEM
+                             PUBLIC "${json_SOURCE_DIR}/include")
+  target_compile_features(tllm_common_profiler_metadata PUBLIC cxx_std_20)
+  set_target_properties(tllm_common_profiler_metadata
+                        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 
 add_library(tllm_common_mcast_registry STATIC mcastDevMemUtils.cpp)
 add_library(tllm::common_mcast_registry ALIAS tllm_common_mcast_registry)

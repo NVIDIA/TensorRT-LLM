@@ -165,8 +165,26 @@ public:
         return mCudaContext;
     }
 
-    // Clear all reusable (committed) blocks from the radix tree.
+    //! Clear reusable blocks. Reject living caches except private, noncommitting graph padding.
     void clearReusableBlocks();
+
+    //! Monotonic reuse epoch. Advances on tree reset and before preserve-mode sleep eviction.
+    [[nodiscard]] uint64_t getReuseStateVersion() const;
+
+    //! Suspend living caches and release GPU backing while retaining their logical state.
+    //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
+    //! place.
+    void releaseGpuMemory(bool discard = false);
+
+    //! Check capacity after the specified internal caches retire, without changing cache state.
+    void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;
+
+    //! Whether native backing, caches and Batch bindings are usable. Not serving readiness.
+    [[nodiscard]] bool isMemoryReady() const;
+
+    //! Restore backing and discarded pages. Previously active caches resume, and Batch
+    //! members republish their indices. Unbatched consumers must refresh their own indices.
+    void materializeGpuMemory(bool zero = false);
 
     // ---- KvCache creation -------------------------------------------------
 
@@ -255,6 +273,16 @@ public:
     std::vector<AggregatedPageDesc> getAggregatedPages(std::vector<BufferId> const& buffers) const;
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
+
+    // ---- Cold-page codec for external storage --------------------------------
+    //
+    // The codec the cold tiers use, so a KV connector's store can hold pages in the same encoded representation as
+    // this manager's host, disk and remote levels by running it against caller-owned memory. Its per-layer-group
+    // properties are fixed at construction, and calling it takes no API lock: the codec may call into Python, and
+    // holding the lock across that would order it against the GIL. A codec is not required to be reentrant, so
+    // callers serialize their own calls, and use it only while this manager has no cold tier of its own running the
+    // codec, and not after shutdown(), which frees the pools the codec reads and writes.
+    IKvCacheColdPageCodec& coldPageCodec() noexcept;
 
     // ---- Query / info ------------------------------------------------------
 
@@ -590,6 +618,25 @@ public:
         return mApiMutex.lockShared();
     }
 
+    //! Exclusive lock if it is free now, without waiting (see ReentrantSharedMutex::TryExclusiveGuard).
+    //! For bindings that keep the GIL across a short call when nothing contends for the lock.
+    [[nodiscard]] ReentrantSharedMutex::TryExclusiveGuard tryLockExclusive() const
+    {
+        return mApiMutex.tryLockExclusive();
+    }
+
+    //! Whether bindings may run short calls with the GIL held when the API lock is free (off by
+    //! default; a model opts its managers in).
+    [[nodiscard]] bool gilFastPath() const
+    {
+        return mGilFastPath.load(std::memory_order_relaxed);
+    }
+
+    void setGilFastPath(bool enabled)
+    {
+        mGilFastPath.store(enabled, std::memory_order_relaxed);
+    }
+
     // White-box introspection (incl. test-only auto-tuner state mutation) reaches
     // private members directly rather than widening the public API.
     friend class KvCacheIntrospection;
@@ -603,6 +650,19 @@ private:
     //! _unlinkPagesOfFailedRemoteLevels() under the exclusive lock if a remote client failed since the last unlink; for
     //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
     void _unlinkPagesIfARemoteLevelFailed();
+
+    enum class MemoryState
+    {
+        kActive,    //!< Backing and bindings are usable.
+        kReleasing, //!< Suspension or backing release is in progress.
+        kReleased,  //!< Backing is released; logical caches remain.
+        kRestoring, //!< Restoration is incomplete; only eligible retries may proceed.
+        kFailed,    //!< Recovery cannot establish validity; shut down the manager.
+    };
+
+    void _validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring = {}) const;
+    void _restoreGpuMemory(bool zero);
+    void _recoverMemoryRelease();
 
     //! Units a step selects per buffer of this life cycle. The cache must hold a whole
     //! selection on top of everything in flight, so this is what the in-flight headroom is
@@ -687,6 +747,7 @@ private:
 
     //! Guards all mutable state reachable from this manager. See the scope note above.
     mutable ReentrantSharedMutex mApiMutex;
+    std::atomic<bool> mGilFastPath{false};
 
     //! One layer's run within its life cycle's sparse buffer list, as the sparse entry
     //! points name it: they take a layer's buffers and address them as a range.
@@ -763,6 +824,14 @@ private:
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;
+    //! Batches outlive neither their manager nor its storage.
+    std::set<Batch*> mLivingBatches;
+    //! Fix the zeroing policy from the first restore attempt until every binding is restored.
+    std::optional<bool> mMaterializingGpuMemory;
+
+    MemoryState mMemoryState = MemoryState::kActive;
+    bool mSleepDiscard = false;
+    uint64_t mReuseStateVersion = 0;
 
     // Moving averages used for ratio rebalancing.
     MovingAverage mAvgReusedLength;

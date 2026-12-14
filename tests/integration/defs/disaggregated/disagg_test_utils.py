@@ -24,15 +24,19 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from functools import wraps
+from typing import Any
 
+import aiohttp
 import openai
 import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import single_host_ucx_env
-from defs.conftest import is_sm_100f
+from defs.trt_test_alternative import cleanup_process_tree
+from test_common.disagg_timeout import ReadinessBudget
 
 from tensorrt_llm.logger import logger
 
@@ -42,28 +46,12 @@ INACTIVE_TIMEOUT = 2
 # Check cluster status with a larger interval than inactive timeout to avoid flaky tests
 CHECK_STATUS_INTERVAL = 3
 
-# Readiness budgets for a disaggregated cluster when the caller passes none.
-# Pipeline parallelism on the SM100 family (SM100/SM103/SM107) enables the
-# CuTe DSL BF16 GEMM/BMM (see TorchLlmArgs.validate_cute_dsl_bf16), whose
-# autotuning JIT-compiles kernels on every rank. With cold caches, readiness of
-# the Qwen3-0.6B PP configurations then takes 350-650s on 4-8 Blackwell or
-# Rubin GPUs. Other GPUs keep the default, so a PP cluster that never comes up
-# there still fails after 300s.
-DEFAULT_SERVER_START_TIMEOUT = 300
-PP_DISAGG_SERVER_START_TIMEOUT = 900
-
-
-def _uses_pipeline_parallelism(config: dict) -> bool:
-    """Whether the context or generation workers of a disagg config run with PP > 1.
-
-    A server section without its own ``pipeline_parallel_size`` inherits the
-    top-level value, as in ``build_worker_config``.
-    """
-    top_level_pp = config.get("pipeline_parallel_size", 1)
-    return any(
-        (config.get(servers) or {}).get("pipeline_parallel_size", top_level_pp) > 1
-        for servers in ("context_servers", "generation_servers")
-    )
+# Default readiness budget for disaggregated test clusters when the caller does
+# not pass an explicit timeout. Co-located workers use isolated FlashInfer JIT
+# workspaces and can compile `sampling`, `fmha_gen`, and CuTe DSL kernels from
+# cold caches; callers pass `processes` to `wait_for_disagg_server_ready` so
+# crashed workers still fail fast instead of waiting out the full budget.
+DEFAULT_SERVER_START_TIMEOUT = 900
 
 
 def resolve_server_start_timeout(
@@ -71,16 +59,12 @@ def resolve_server_start_timeout(
 ) -> int:
     """Return the readiness budget for a disagg config.
 
-    An explicit ``server_start_timeout`` wins. Otherwise a config whose context
-    or generation workers use pipeline parallelism gets
-    ``PP_DISAGG_SERVER_START_TIMEOUT`` on an SM100-family GPU, and every other
-    case gets ``DEFAULT_SERVER_START_TIMEOUT``. ``sm_version`` defaults to the
-    local GPU's.
+    An explicit ``server_start_timeout`` wins; otherwise returns
+    ``DEFAULT_SERVER_START_TIMEOUT``.
     """
+    del config, sm_version
     if server_start_timeout is not None:
         return server_start_timeout
-    if _uses_pipeline_parallelism(config) and is_sm_100f(sm_version):
-        return PP_DISAGG_SERVER_START_TIMEOUT
     return DEFAULT_SERVER_START_TIMEOUT
 
 
@@ -137,6 +121,8 @@ def _run_worker(
     save_log=False,
     env=None,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Run a worker process (context or generation).
 
@@ -152,6 +138,7 @@ def _run_worker(
             replaces its UCX_TLS and UCX_NET_DEVICES.
         worker_index: Index used for log/config filenames (avoids collisions when
             multiple workers share port=0)
+        startup_budget: Loading deadline for the optional worker startup probe.
 
     Returns:
         ProcessWrapper: Wrapped subprocess
@@ -187,6 +174,10 @@ def _run_worker(
         # Every worker started here serves on localhost, so its UCX peers all
         # run on this host.
         env.update(single_host_ucx_env())
+        if device != -1:
+            env["CUDA_VISIBLE_DEVICES"] = str(device)
+        if startup_budget is not None:
+            startup_budget.require_worker_startup_events(env)
         log_file = None
         log_path = None
         # WAR for QA env (pytest --capture=tee-sys): sys.stdout/sys.stderr lack
@@ -199,10 +190,8 @@ def _run_worker(
             log_file = open(log_path, "w+")
             stdout = log_file
             stderr = log_file
-        if device != -1:
-            env["CUDA_VISIBLE_DEVICES"] = str(device)
         return ProcessWrapper(
-            subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr),
+            subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
             log_file=log_file,
             log_path=log_path,
             port=port,
@@ -218,6 +207,8 @@ def run_ctx_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a context worker with service discovery.
 
@@ -233,6 +224,7 @@ def run_ctx_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
@@ -245,6 +237,8 @@ def run_gen_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a generation worker with service discovery.
 
@@ -260,6 +254,7 @@ def run_gen_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
@@ -297,11 +292,15 @@ def run_disagg_server(
         log_file = open(log_path, "w+")
         stdout = log_file
         stderr = log_file
-    p = subprocess.Popen(cmds, env=env, stdout=stdout, stderr=stderr, cwd=cwd)
+    p = subprocess.Popen(
+        cmds, env=env, stdout=stdout, stderr=stderr, cwd=cwd, start_new_session=True
+    )
     return ProcessWrapper(p, log_file=log_file, log_path=log_path, port=port)
 
 
-async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_gen_workers=-1):
+async def _wait_for_disagg_server_status(
+    port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout: float = 5
+):
     """Check disagg server status via /cluster_info endpoint.
 
     Args:
@@ -309,15 +308,18 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         ready: Whether to check is_ready flag
         min_ctx_workers: Minimum context workers (-1 to skip check)
         min_gen_workers: Minimum generation workers (-1 to skip check)
+        request_timeout: HTTP request timeout in seconds
 
     Returns:
         bool: True if all conditions are met
     """
     try:
-        info_resp = requests.get(f"http://localhost:{port}/cluster_info", timeout=5)
-        if info_resp.status_code != 200:
-            return False
-        info = info_resp.json()
+        client_timeout = aiohttp.ClientTimeout(total=request_timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.get(f"http://localhost:{port}/cluster_info") as info_resp:
+                if info_resp.status != 200:
+                    return False
+                info = await info_resp.json()
 
         if ready and not info.get("is_ready", False):
             return False
@@ -338,20 +340,67 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         return False
 
 
-async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOUT):
-    """Wait for disagg server to be ready."""
+async def _poll_disagg_server(
+    port: int,
+    *,
+    ready: bool,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
+    """Poll /cluster_info until ready/worker counts match, failing fast on exits."""
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        for proc_wrapper in processes or ():
+            proc = (
+                proc_wrapper.process if isinstance(proc_wrapper, ProcessWrapper) else proc_wrapper
+            )
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"Process {proc.pid} exited early with code {proc.returncode} "
+                    f"while waiting for disagg server on port {port}"
+                )
+        if await _wait_for_disagg_server_status(
+            port,
+            ready,
+            min_ctx_workers=min_ctx_workers,
+            min_gen_workers=min_gen_workers,
+            request_timeout=min(5.0, remaining),
+        ):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
+    raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
-    @periodic_check(timeout=timeout, interval=3)
-    async def _check():
-        return await _wait_for_disagg_server_status(port, True)
 
-    return await _check()
+async def wait_for_disagg_server_ready(
+    port: int,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
+    """Wait for disagg server to be ready, failing fast if any child exits."""
+    return await _poll_disagg_server(port, ready=True, timeout=timeout, processes=processes)
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_disagg_server_status(port, min_ctx_workers=-1, min_gen_workers=-1):
+async def wait_for_disagg_server_status(
+    port: int,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
     """Wait for disagg server to have minimum number of workers."""
-    return await _wait_for_disagg_server_status(port, False, min_ctx_workers, min_gen_workers)
+    return await _poll_disagg_server(
+        port,
+        ready=False,
+        min_ctx_workers=min_ctx_workers,
+        min_gen_workers=min_gen_workers,
+        timeout=timeout,
+        processes=processes,
+    )
 
 
 @periodic_check(timeout=300, interval=3)
@@ -365,8 +414,7 @@ async def wait_for_worker_ready(port):
         return False
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_port_released(port):
+async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
     """Wait for port to be released after killing a process.
 
     When we kill a server, the port is not released immediately.
@@ -374,13 +422,20 @@ async def wait_for_port_released(port):
     """
     import socket
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("localhost", port))
-            print(f"Port {port} is released")
-            return True
-    except OSError:
-        return False
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("localhost", port))
+                print(f"Port {port} is released")
+                return True
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
+    raise TimeoutError(f"Timeout after {timeout}s waiting for wait_for_port_released")
 
 
 def get_registered_worker_urls(port: int) -> tuple[list[str], list[str]]:
@@ -471,16 +526,21 @@ def terminate(*args, show_log_lines=30):
                 print(f"Failed to tail {arg.log_path}: {e}")
 
             if arg.process:
-                print(f"Killing process {arg.process.pid}")
+                pid = arg.process.pid
+                print(f"Killing process {pid}")
                 try:
+                    # Stop the session leader first so healthy teardowns do not
+                    # hit cleanup_process_tree's leftover-process grace sleep,
+                    # then reap any remaining descendants in its session.
                     arg.process.kill()
                     arg.process.wait(timeout=10)
+                    cleanup_process_tree(arg.process, has_session=True)
                     arg.process = None
                     if arg.log_file:
                         arg.log_file.close()
                         arg.log_file = None
                 except Exception as e:
-                    print(f"Failed to terminate process {arg.process.pid}: {e}")
+                    print(f"Failed to terminate process {pid}: {e}")
             else:
                 print(f"Process is None on port {arg.port}")
 

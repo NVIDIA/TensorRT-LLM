@@ -9,6 +9,7 @@ byte budget before each decode step. This is a capability facet, orthogonal to
 the runner family axis -- it has no warmup or graph-capture phase.
 """
 
+import sys
 import weakref
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
@@ -249,11 +250,21 @@ def setup_mm_encoder_cuda_graphs(
         module.enable_blocks_cuda_graph(max_num_tokens=max_num_tokens)
 
 
+def _set_mm_encoder_capacity(model: nn.Module, max_num_tokens: int, batch_size: int) -> None:
+    # A local encoder may own a separate model config from its wrapper.
+    for owner in (model, getattr(model, "mm_encoder", None)):
+        attrs = getattr(getattr(owner, "model_config", None), "extra_attrs", None)
+        if attrs is not None:
+            attrs.update(encoder_max_num_tokens=max_num_tokens, encoder_batch_size=batch_size)
+
+
 def setup_mm_encoder_attn_metadata(
     model: nn.Module,
     input_processor: InputProcessor,
     encoder_max_num_tokens: int,
     attention_metadata_capacity: dict[str, int] | None,
+    *,
+    encoder_batch_size: int | None = None,
 ) -> None:
     """Construct AttentionMetadata for any multimodal encoders inside the loaded model,
     using the engine's encoder token budget (``encoder_max_num_tokens``, falling back to
@@ -269,6 +280,12 @@ def setup_mm_encoder_attn_metadata(
     function rather than a ``MultimodalItemScheduler`` method: the scheduler is ``None``
     whenever item scheduling is off.
     """
+    config = getattr(model, "model_config", None)
+    if isinstance(model, MultimodalModelMixin) or getattr(config, "mm_encoder_only", False):
+        # Use the configured limits until a startup dummy has actually run.
+        if encoder_batch_size is None:
+            encoder_batch_size = getattr(config, "max_batch_size", None) or sys.maxsize
+        _set_mm_encoder_capacity(model, encoder_max_num_tokens, encoder_batch_size)
     encoders = [module for module in model.modules() if isinstance(module, MultimodalEncoderMixin)]
     if not encoders:
         return
@@ -368,6 +385,68 @@ def resolve_mm_encoder_output_budget(
         )
     bytes_per_embedding = resolve_bytes_per_mm_encoder_embedding(model)
     return max_output_embeddings * bytes_per_embedding, bytes_per_embedding
+
+
+def _cast_rows(rows: torch.Tensor, dtype: torch.dtype | None) -> torch.Tensor:
+    """Cast rows to ``dtype``; host rows land in pinned memory, ready for the H2D copy."""
+    if dtype is None or rows.dtype == dtype:
+        return rows
+    if rows.is_cuda:
+        return rows.to(dtype)
+    return torch.empty(rows.shape, dtype=dtype, pin_memory=prefer_pinned()).copy_(rows)
+
+
+def slice_attached_embedding(
+    multimodal_data: dict[str, Any] | None,
+    runtime: MultimodalRuntimeData | None,
+    dtype: torch.dtype | None = None,
+) -> dict[str, Any] | None:
+    """Return a per-forward copy holding only this forward's rows of an attachment.
+
+    An attachment is a precomputed embedding on a request without raw media;
+    encoder outputs stored on a raw request are left to the model's gather.
+    The request keeps the full attachment, so a host attachment puts at most
+    one forward's rows on the device, as with encoder outputs; a device
+    attachment stays resident with its producer until prefill ends. A list
+    attachment stays a list of per-item views of the window, so the batch
+    joins it on the device. The rows are cast to ``dtype`` when given. The
+    attachment is returned whole when there is no runtime row placement
+    (one-shot prefill uses every row), when its items sit on different
+    devices, or when its rows do not fill the prompt's embedding slots,
+    which the consumer then reports.
+    """
+    if not isinstance(multimodal_data, dict):
+        return multimodal_data
+    embedding = multimodal_data.get("multimodal_embedding")
+    if embedding is None or runtime is None:
+        return multimodal_data
+    if any(multimodal_data.get(modality) is not None for modality in ("image", "video", "audio")):
+        return multimodal_data
+    is_list = isinstance(embedding, (list, tuple))
+    pieces = list(embedding) if is_list else [embedding]
+    if not pieces or not all(isinstance(piece, torch.Tensor) for piece in pieces):
+        return multimodal_data
+    if len({piece.device for piece in pieces}) > 1:
+        return multimodal_data
+    if sum(piece.shape[0] for piece in pieces) != runtime.total_embeds_in_request:
+        return multimodal_data
+    start = runtime.num_cached_mm_tokens
+    end = start + runtime.num_mm_tokens_in_chunk
+    rows = []
+    offset = 0
+    for piece in pieces:
+        if offset >= end:
+            break
+        piece_end = offset + piece.shape[0]
+        if start < piece_end:
+            rows.append(_cast_rows(piece[max(start - offset, 0) : end - offset], dtype))
+        offset = piece_end
+    if not rows:
+        rows = [_cast_rows(pieces[0][:0], dtype)]
+    multimodal_data = dict(multimodal_data)
+    multimodal_data["multimodal_embedding"] = rows if is_list else rows[0]
+    multimodal_data["multimodal_embedding_is_chunk"] = True
+    return multimodal_data
 
 
 class MultimodalItemScheduler:
@@ -700,10 +779,11 @@ class MultimodalItemScheduler:
                         encoder_inputs, transfer_local_inputs=self._transfer_encoder_inputs
                     )
                 elif self.collective:
+                    caps = getattr(getattr(self.model, "model_config", None), "extra_attrs", {})
                     outputs = self.model._forward_multimodal_encoder_items(
                         encoder_inputs,
-                        max_tokens=self.encoder_max_num_tokens,
-                        max_items=self.encoder_batch_size,
+                        max_tokens=caps.get("encoder_max_num_tokens", self.encoder_max_num_tokens),
+                        max_items=caps.get("encoder_batch_size", self.encoder_batch_size),
                     )
                 else:
                     outputs = self.model.forward_multimodal_encoder_items(encoder_inputs)
@@ -759,12 +839,16 @@ class MultimodalItemScheduler:
             if state is not None:
                 state.mark_cache_keys_ready(scheduled_cache_keys)
 
+    def _embedding_dtype(self) -> torch.dtype:
+        """Return the dtype of one MM encoder output."""
+        try:
+            return self.model.embedding_dtype
+        except (AttributeError, NotImplementedError):
+            return self.model.model_config.torch_dtype
+
     def _embedding_dtype_and_width(self) -> tuple[torch.dtype, int]:
         """Return the dtype and row width of one MM encoder output."""
-        try:
-            expected_dtype = self.model.embedding_dtype
-        except (AttributeError, NotImplementedError):
-            expected_dtype = self.model.model_config.torch_dtype
+        expected_dtype = self._embedding_dtype()
         return expected_dtype, self.bytes_per_embedding // expected_dtype.itemsize
 
     def _prepare_items(
@@ -837,7 +921,11 @@ class MultimodalItemScheduler:
         """
         state = request.py_mm_encoder_state
         if state is None:
-            return request.py_multimodal_data
+            if not getattr(self.model, "slices_attached_embeddings", True):
+                return request.py_multimodal_data
+            return slice_attached_embedding(
+                request.py_multimodal_data, runtime, self._embedding_dtype()
+            )
         encoder_cache = self.encoder_cache
         if encoder_cache is None:
             raise RuntimeError("MM request state requires an encoder cache")

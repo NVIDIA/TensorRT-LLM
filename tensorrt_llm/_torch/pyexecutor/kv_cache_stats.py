@@ -187,6 +187,9 @@ class KVCacheV2IterationStatsReport:
     connector_cached_tokens: int | None = None
     storage_stats: list[dict[str, int | tuple[int, ...]]] = field(default_factory=list)
     num_conversations: int | None = None
+    # Local reuse forfeited to KV connector block alignment this iteration, as
+    # (tokens the connector served, tokens recomputed). None without alignment.
+    alignment_forfeited_tokens: tuple[int, int] | None = None
 
 
 def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = None) -> dict:
@@ -292,6 +295,10 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
         stats_dict["kvCacheNumConversations"] = kv_iter_stats.num_conversations
     if kv_iter_stats.connector_cached_tokens is not None:
         stats_dict["iterConnectorCachedTokens"] = kv_iter_stats.connector_cached_tokens
+    if kv_iter_stats.alignment_forfeited_tokens is not None:
+        served, recomputed = kv_iter_stats.alignment_forfeited_tokens
+        stats_dict["iterAlignmentForfeitedConnectorTokens"] = served
+        stats_dict["iterAlignmentForfeitedRecomputedTokens"] = recomputed
 
     stats_dict["kvCacheIterationStatsByPoolGroup"] = {
         str(pool_group_id): {

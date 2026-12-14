@@ -22,8 +22,9 @@ reference users read follows the registry rather than a hand-kept list.
 
 from dataclasses import fields
 
+from . import moe_resolution
 from .impl_identity import MOE_IMPL_REGISTRY, MoEImplId
-from .moe_resolution import BACKEND_FAMILY, IMPL_PRIORITY, MoEImplClass, backend_family_of
+from .moe_resolution import BACKEND_FAMILY, MoEImplClass, backend_family_of
 
 CATALOG_BEGIN = "<!-- BEGIN GENERATED MOE IMPL CATALOG: scripts/generate_moe_impl_catalog.py -->"
 CATALOG_END = "<!-- END GENERATED MOE IMPL CATALOG -->"
@@ -31,10 +32,14 @@ CATALOG_END = "<!-- END GENERATED MOE IMPL CATALOG -->"
 
 def _ranked_impls() -> list[tuple[int, MoEImplClass, MoEImplId]]:
     """Every registered implementation with its 1-based rank in ``IMPL_PRIORITY``."""
+    priority = moe_resolution.IMPL_PRIORITY
+    family_leaves = set(priority) - moe_resolution.BUILTIN_IMPLS
     registered = {
         MOE_IMPL_REGISTRY.lookup(identity): identity for identity in MOE_IMPL_REGISTRY.identities()
     }
-    ranked = [impl_cls for impl_cls in IMPL_PRIORITY if impl_cls in registered]
+    for impl_cls in family_leaves:
+        registered.pop(impl_cls, None)
+    ranked = [impl_cls for impl_cls in priority if impl_cls in registered]
     unranked = sorted(impl_cls.__name__ for impl_cls in registered.keys() - set(ranked))
     if unranked:
         raise RuntimeError(
@@ -58,6 +63,8 @@ def moe_impl_catalog_markdown() -> str:
     matches of a tactic in.
     """
     family_order = {name: index for index, name in enumerate(BACKEND_FAMILY)}
+    ranked = _ranked_impls()
+    identities = [identity for _, _, identity in ranked]
 
     def family_then_rank(entry: tuple[int, MoEImplClass, MoEImplId]) -> tuple[int, int]:
         rank, impl_cls, _ = entry
@@ -68,19 +75,18 @@ def moe_impl_catalog_markdown() -> str:
         "| Implementation id | Shortest tactic | `backend` family | Priority | Description |",
         "|---|---|---|---|---|",
     ]
-    for rank, impl_cls, identity in sorted(_ranked_impls(), key=family_then_rank):
+    for rank, impl_cls, identity in sorted(ranked, key=family_then_rank):
         family = backend_family_of(impl_cls)
         family_cell = f"`{family}`" if family is not None else "none (impl_id only)"
-        shortest = MOE_IMPL_REGISTRY.shortest_query(identity).compact()
+        shortest = MOE_IMPL_REGISTRY.shortest_query(identity, among=identities).compact()
         lines.append(
             f"| `{identity}` | `{shortest}` | {family_cell} | {rank} "
             f"| {_cell(impl_cls.descriptor.doc)} |"
         )
 
     lines += ["", "Segment values a tactic can use, by field:", ""]
-    tokens = MOE_IMPL_REGISTRY.known_tokens()
     for field in fields(MoEImplId):
-        values = sorted(token for token, owner in tokens.items() if owner == field.name)
+        values = sorted({getattr(identity, field.name) for identity in identities})
         lines.append(f"- `{field.name}`: " + ", ".join(f"`{value}`" for value in values))
     return "\n".join(lines) + "\n"
 

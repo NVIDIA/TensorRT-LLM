@@ -35,6 +35,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModel
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor._util import create_torch_sampler_args
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     _NO_EXTRA_INPUTS,
     DecoderInputBuffers,
@@ -61,6 +62,7 @@ from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
+    MultimodalRuntimeData,
     strip_mm_data_for_generation,
 )
 from tensorrt_llm.llmapi import (
@@ -388,7 +390,10 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         total_num_tokens=5,
         num_ctx_requests=1,
         remote_tail_modes=set(),
-        lists=SimpleNamespace(multimodal_params_list=[object()] if multimodal else []),
+        lists=SimpleNamespace(
+            multimodal_params_list=[object()] if multimodal else [],
+            prompt_embeds_src_rows=[],
+        ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)
     incoming_flag = get_per_request_prefill_cuda_graph_flag()
@@ -868,7 +873,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 model=_StagedInputModel(torch.float16),
             )
         )
-        preparer = model_engine._runner._inputs
+        runner = model_engine._runner
+        assert isinstance(runner, DecoderRunner)
+        preparer = runner._inputs
         buffers = preparer._buffers
         resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager})
         generator = torch.Generator(device="cuda").manual_seed(0)
@@ -1922,7 +1929,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     1024, use_mrope=False, disable_overlap_scheduler=True
                 )
-                manager.has_private_swa_suffix = Mock(return_value=True)
+                self.enterContext(
+                    patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
+                )
                 preparer.model.model_config.pretrained_config.rope_scaling = None
                 preparer.model.model = SimpleNamespace(
                     ced_kv_precompute=True, decoder_replay_split=20
@@ -1958,7 +1967,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     5001, use_mrope=False, disable_overlap_scheduler=not overlap
                 )
-                manager.has_private_swa_suffix = Mock(return_value=True)
+                self.enterContext(
+                    patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
+                )
                 preparer.model.model_config.pretrained_config.rope_scaling = None
                 preparer.model.model = SimpleNamespace(
                     ced_kv_precompute=True, decoder_replay_split=20
@@ -2018,7 +2029,72 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_item_scheduled_chunk_embedding_is_not_retained(self) -> None:
         """The per-forward item-scheduler payload must not replace the
         request's own multimodal data, or each chunked prefill would keep its
-        last chunk's joined embedding rows until prefill completes."""
+        last chunk's joined embedding rows until prefill completes. Attached
+        embeddings have no encoder state but are sliced the same way."""
+        for attached in (False, True):
+            with self.subTest(attached=attached):
+                self._check_chunk_embedding_is_not_retained(attached)
+
+    def test_attached_embedding_is_sliced_without_item_scheduling(self) -> None:
+        """Without the item scheduler (disable_mm_encoder, an unsupported model
+        or PP), a model with the chunk-aware gather still gets only the
+        forward's rows of an attachment, unless it opts out; other models get
+        it whole."""
+        for chunk_aware, opts_in in ((True, True), (True, False), (False, True)):
+            with self.subTest(chunk_aware=chunk_aware, opts_in=opts_in):
+                (preparer, _) = self.enterContext(input_preparer_and_kv_cache())
+                preparer._mm_item_scheduler = None
+                preparer._slices_attached_embeddings = chunk_aware
+                preparer.model.slices_attached_embeddings = opts_in
+                attachment = torch.arange(6, dtype=torch.float16).reshape(3, 2)
+                request = _create_request_with_tokens([11, 22, 33, 44], 1)
+                request.py_multimodal_data = {
+                    "multimodal_embedding": attachment,
+                    "multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 3]),
+                }
+                runtime = MultimodalRuntimeData(
+                    embed_mask_cumsum=request.py_multimodal_data["multimodal_embed_mask_cumsum"],
+                    past_seen_token_num=2,
+                    chunk_end_pos=4,
+                )
+
+                multimodal_data = preparer._build_multimodal_data_for_llm(request, runtime)
+
+                if chunk_aware and opts_in:
+                    torch.testing.assert_close(
+                        multimodal_data["multimodal_embedding"], attachment[1:3]
+                    )
+                    self.assertTrue(multimodal_data["multimodal_embedding_is_chunk"])
+                    self.assertIs(request.py_multimodal_data["multimodal_embedding"], attachment)
+                else:
+                    self.assertIs(multimodal_data, request.py_multimodal_data)
+
+    def test_compiled_mixin_model_slices_attached_embedding(self) -> None:
+        """Whole-model torch.compile keeps a mixin model's attachment slicing."""
+
+        class MixinModel(MultimodalModelMixin, DummyModel):
+            pass
+
+        model = torch.compile(MixinModel(torch.float16), backend="eager")
+        (preparer, _) = self.enterContext(input_preparer_and_kv_cache(model=model))
+        preparer._mm_item_scheduler = None
+        attachment = torch.arange(6, dtype=torch.float16).reshape(3, 2)
+        request = _create_request_with_tokens([11, 22, 33, 44], 1)
+        request.py_multimodal_data = {
+            "multimodal_embedding": attachment,
+            "multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 3]),
+        }
+        runtime = MultimodalRuntimeData(
+            embed_mask_cumsum=request.py_multimodal_data["multimodal_embed_mask_cumsum"],
+            past_seen_token_num=2,
+            chunk_end_pos=4,
+        )
+
+        multimodal_data = preparer._build_multimodal_data_for_llm(request, runtime)
+
+        torch.testing.assert_close(multimodal_data["multimodal_embedding"], attachment[1:3])
+
+    def _check_chunk_embedding_is_not_retained(self, attached: bool) -> None:
         (preparer, kv_cache_manager) = self.enterContext(input_preparer_and_kv_cache())
         preparer.model.config.vocab_size = 100
         attn_metadata = AttentionMetadata(
@@ -2029,7 +2105,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         context = _create_request_with_tokens([11, 22, 33, 44], 1)
         context.context_chunk_size = 2
         context.py_seq_slot = 0
-        context.py_mm_encoder_state = object()
+        context.py_mm_encoder_state = None if attached else object()
         multimodal_data = {
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0)], output_embedding_lengths=[2]

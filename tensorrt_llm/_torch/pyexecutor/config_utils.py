@@ -3,11 +3,13 @@
 
 import dataclasses
 from collections.abc import Mapping as AbcMapping
-from typing import TYPE_CHECKING, List, Optional, Protocol, Sequence, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 
 import torch
 import transformers
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import (
+    NemotronShortcutConfig, NemotronShortcutTextConfig)
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
@@ -18,6 +20,8 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
 class _NamedLayerType(Protocol):
@@ -181,7 +185,21 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
 
 def is_hybrid_linear(config):
     return is_nemotron_hybrid(config) or is_qwen3_hybrid(config) or \
-        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config)
+        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config) or \
+        is_nemotron_shortcut(config)
+
+
+def is_nemotron_shortcut(config):
+    model_type = getattr(config, "model_type", None)
+    return model_type in (NemotronShortcutConfig.model_type,
+                          NemotronShortcutTextConfig.model_type)
+
+
+def get_nemotron_shortcut_layer_masks(config):
+    """The two cache masks exclude plain MLP blocks."""
+    text = getattr(config, "text_config", None) or config
+    return ([kind == "full_attention" for kind in text.layer_types],
+            [kind == "linear_attention" for kind in text.layer_types])
 
 
 def is_kimi_linear(config):
@@ -240,11 +258,6 @@ def get_kimi_linear_layer_masks(config):
     return full_mask, kda_mask
 
 
-def get_kimi_linear_num_attention_layers(config):
-    full_mask, _ = get_kimi_linear_layer_masks(config)
-    return sum(full_mask)
-
-
 def is_glm5_next(config: transformers.PretrainedConfig) -> bool:
     """True for GLM-5.3-Flash ("glm5_next") hybrid KDA + sparse-MLA text models.
 
@@ -298,12 +311,6 @@ def get_glm5_next_layer_masks(
         kda_mask.append(is_kda)
         full_mask.append(is_full)
     return full_mask, kda_mask
-
-
-def get_glm5_next_num_attention_layers(
-        config: transformers.PretrainedConfig) -> int:
-    full_mask, _ = get_glm5_next_layer_masks(config)
-    return sum(full_mask)
 
 
 def _coerce_torch_dtype(dtype):
@@ -373,19 +380,38 @@ def resolve_auto_ssm_cache_dtype(config, fallback):
         from ..modules.kimi_kda.cache_manager import \
             resolve_kimi_ssm_cache_dtype
         return resolve_kimi_ssm_cache_dtype(config)
+    if is_glm5_next(config):
+        return torch.float32
+    if is_nemotron_shortcut(config):
+        # GDP accumulates its recurrent state in FP32 even with quantized weights.
+        return resolve_ssm_cache_dtype(config) or torch.float32
     return (resolve_ssm_cache_dtype(config) or resolve_hf_torch_dtype(config)
             or fallback)
 
 
-def validate_kimi_kda_state_dtype(config,
-                                  mamba_ssm_cache_dtype,
-                                  mamba_ssm_stochastic_rounding=False):
-    """Delegate KDA state-cache validation to the model owner."""
+def normalize_kda_state_cache_dtype(
+        config,
+        mamba_ssm_cache_dtype: torch.dtype,
+        mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
+    """Validate KDA cache settings and resolve the state dtype."""
     if is_kimi_linear(config):
         from ..modules.kimi_kda.cache_manager import \
             validate_kimi_state_cache_dtype
         validate_kimi_state_cache_dtype(mamba_ssm_cache_dtype,
                                         mamba_ssm_stochastic_rounding)
+    elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
+        if mamba_ssm_cache_dtype in (torch.float16, torch.bfloat16):
+            logger.warning_once(
+                "GLM5-Next KDA recurrent state requires float32. "
+                f"Using float32 for mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
+                "Set mamba_ssm_cache_dtype to 'auto' or 'float32'.",
+                key=f"glm5_next_kda_ssm_cache_dtype_{mamba_ssm_cache_dtype}")
+            return torch.float32
+        raise ValueError(
+            "GLM5-next KDA recurrent-state cache supports float32 only; "
+            f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
+            "Use 'auto' or 'float32'.")
+    return mamba_ssm_cache_dtype
 
 
 def resolve_vocab_size(config) -> Optional[int]:
@@ -558,11 +584,6 @@ def get_qwen3_hybrid_layer_masks(config):
     return layer_mask, mamba_layer_mask
 
 
-def get_qwen3_hybrid_num_attention_layers(config):
-    layer_mask, _ = get_qwen3_hybrid_layer_masks(config)
-    return sum(layer_mask)
-
-
 def mamba_effective_tp_size(mapping) -> int:
     """TP degree for sizing per-rank mamba/KDA state (budgeting AND allocation).
 
@@ -608,6 +629,21 @@ class MambaKVCacheParams:
     dtype: torch.dtype  # config.torch_dtype
     mamba_ssm_cache_dtype: Optional[
         torch.dtype]  # quant_config.mamba_ssm_cache_dtype
+    ssm_state_encoding: Optional[str] = None
+    ssm_state_storage_shape: Optional[tuple[int, int]] = None
+
+    def __post_init__(self) -> None:
+        if self.ssm_state_encoding is not None and not self.ssm_state_encoding:
+            raise ValueError(
+                "ssm_state_encoding must be a non-empty string or None")
+        if self.ssm_state_storage_shape is not None:
+            if (len(self.ssm_state_storage_shape) != 2
+                    or any(d <= 0 for d in self.ssm_state_storage_shape)):
+                raise ValueError(
+                    "ssm_state_storage_shape must be two positive dimensions")
+            if self.ssm_state_encoding is None:
+                raise ValueError(
+                    "ssm_state_storage_shape requires ssm_state_encoding")
 
     def get_layer_masks(
         self,
@@ -622,25 +658,18 @@ class MambaKVCacheParams:
         draft-only manager receives target-sized false prefixes. A combined
         manager receives the concatenated target and draft layouts.
         """
-        target_mamba_mask = list(self.mamba_layer_mask)
-        target_attention_mask = list(self.target_full_attention_layer_mask)
-        num_target_layers = len(target_mamba_mask)
-        num_draft_layers = self.num_draft_layers
-        draft_attention_mask = [True] * num_draft_layers
+        from tensorrt_llm._torch.recurrent_state_spec import \
+            build_mamba_layer_masks
 
-        if is_draft and num_draft_layers > 0:
-            return (
-                [False] * (num_target_layers + num_draft_layers),
-                [False] * num_target_layers + draft_attention_mask,
-            )
-        if use_separate_draft_kv_cache:
-            return target_mamba_mask, target_attention_mask
-        return (
-            target_mamba_mask + [False] * num_draft_layers,
-            target_attention_mask + draft_attention_mask,
+        return build_mamba_layer_masks(
+            self.mamba_layer_mask,
+            self.target_full_attention_layer_mask,
+            self.num_draft_layers,
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
         )
 
-    def get_states_bytes_per_layer(self, mapping) -> int:
+    def get_states_bytes_per_layer(self, mapping: Any) -> int:
         """Return the total bytes of Mamba state per layer, used for budgeting."""
         tp_size = mamba_effective_tp_size(mapping)
         d_inner = self.head_dim * self.num_heads
@@ -651,31 +680,48 @@ class MambaKVCacheParams:
         ssm_dtype = (self.mamba_ssm_cache_dtype
                      if self.mamba_ssm_cache_dtype is not None else self.dtype)
         conv_bytes = conv_dim * (self.conv_kernel - 1) * conv_dtype.itemsize
-        ssm_bytes = (nheads * self.head_dim * self.state_size *
-                     ssm_dtype.itemsize)
+        rows, columns = (self.ssm_state_storage_shape
+                         if self.ssm_state_storage_shape is not None else
+                         (self.head_dim, self.state_size))
+        ssm_bytes = nheads * rows * columns * ssm_dtype.itemsize
         state_bytes_per_layer = conv_bytes + ssm_bytes
         return state_bytes_per_layer
 
 
-def extract_mamba_kv_cache_params(config,
-                                  spec_config=None,
-                                  quant_config=None) -> MambaKVCacheParams:
-    """Dispatch geometry extraction to the model's cache implementation."""
-    if is_nemotron_hybrid(config):
-        from ..modules.mamba.cache_manager import \
-            get_nemotron_cache_params as extract
-    elif is_qwen3_hybrid(config) or is_qwen4_exp(config):
-        from ..modules.fla.cache_manager import get_gdn_cache_params as extract
-    elif is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            get_kimi_cache_params as extract
-    elif is_glm5_next(config):
-        from ..attention.backends.sparse.glm_kpool.cache_manager import \
-            get_glm5_next_cache_params as extract
+def extract_mamba_kv_cache_params(
+        config: Any,
+        spec_config: Optional["DecodingBaseConfig"] = None,
+        quant_config: Optional["QuantConfig"] = None) -> MambaKVCacheParams:
+    """Return the cache geometry that the model class declares."""
+    # Imported lazily: both modules import this one.
+    from ..models.modeling_utils import (get_model_config_recurrent_state_spec,
+                                         resolve_model_class,
+                                         resolve_recurrent_state_spec)
+    from ..recurrent_state_spec import mamba_params_from_recurrent_state_spec
+
+    if hasattr(config, "pretrained_config"):
+        pretrained_config = config.pretrained_config
+        spec = get_model_config_recurrent_state_spec(config,
+                                                     quant_config=quant_config)
     else:
+        pretrained_config = config
+        spec = resolve_recurrent_state_spec(pretrained_config,
+                                            quant_config=quant_config)
+    if spec is None:
+        if resolve_model_class(pretrained_config) is None:
+            raise ValueError(
+                f"No model class is registered for {type(pretrained_config).__name__} "
+                f"with architectures={getattr(pretrained_config, 'architectures', None)!r}; "
+                "no Modeling V2 recurrent-state declaration is available")
         raise ValueError(
-            f"{type(config).__name__} is not a supported hybrid Mamba config")
-    return extract(config, spec_config=spec_config, quant_config=quant_config)
+            f"{type(pretrained_config).__name__} is not a supported hybrid Mamba config"
+        )
+    num_draft_layers = 0
+    if spec_config is not None:
+        from ..speculative.utils import get_num_spec_layers
+        num_draft_layers = get_num_spec_layers(spec_config) or 0
+    return mamba_params_from_recurrent_state_spec(
+        spec, num_draft_layers=num_draft_layers)
 
 
 def build_mamba_kv_cache_params(config,
@@ -704,7 +750,8 @@ def build_mamba_kv_cache_params(config,
     if mamba_ssm_cache_dtype is None:
         mamba_ssm_cache_dtype = resolve_auto_ssm_cache_dtype(
             config, torch.bfloat16)
-    validate_kimi_kda_state_dtype(config, mamba_ssm_cache_dtype)
+    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
+        config, mamba_ssm_cache_dtype)
 
     return MambaKVCacheParams(
         state_size=state_size,
@@ -816,7 +863,7 @@ def is_qwen4_exp_multimodal_config(config_dict: dict) -> bool:
     """Return whether a checkpoint contains the composite vision model."""
     text_config = config_dict.get("text_config")
     vision_config = config_dict.get("vision_config")
-    return (config_dict.get("model_type") == "qwen4_exp"
+    return (config_dict.get("model_type") in ("qwen4_exp", "qwen4_moe")
             and config_dict.get("language_model_only") is not True
             and isinstance(text_config, dict) and bool(text_config)
             and isinstance(vision_config, dict) and bool(vision_config))
@@ -851,6 +898,7 @@ class LazyConfigDict(dict):
 
 
 _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDict(
+    beam="BeamConfig",
     cosmos3="Cosmos3Config",
     cosmos3_omni=
     "Cosmos3Config",  # backward-compat alias for pre-rename checkpoints
@@ -861,6 +909,7 @@ _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDic
     deepseek_v32="DeepseekV3Config",
     kimi_k2="DeepseekV3Config",
     glm_moe_dsa="DeepseekV3Config",
+    inkling2="Inkling2Config",
     k3_dspark="K3DsparkConfig",
     kimi_k31="KimiK31Config",
     laguna="LagunaConfig",
@@ -1108,7 +1157,7 @@ def load_pretrained_config(model_name_or_path: str,
                              CheckpointFormat.MISTRAL_LARGE_3):
         from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
             MistralConfigLoader
-        return MistralConfigLoader().load(model_name_or_path).pretrained_config
+        return MistralConfigLoader().load_pretrained_config(model_name_or_path)
 
     config_dict, _ = transformers.PretrainedConfig.get_config_dict(
         model_name_or_path, **kwargs)
@@ -1117,13 +1166,7 @@ def load_pretrained_config(model_name_or_path: str,
     model_kwargs = kwargs.get("model_kwargs") or {}
     requested_architectures = model_kwargs.get("architectures") or architectures
 
-    if checkpoint_format in (CheckpointFormat.MISTRAL,
-                             CheckpointFormat.MISTRAL_LARGE_3):
-        from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
-            MistralConfigLoader
-        model_config = MistralConfigLoader().load(
-            model_name_or_path).pretrained_config
-    elif is_speculators_dspark_config(config_dict):
+    if is_speculators_dspark_config(config_dict):
         # A DSpark drafter in the vLLM speculators format: no top-level
         # model_type, and its auto_map needs the speculators package. Build
         # the backbone's config from the translation the spec config uses.
@@ -1135,6 +1178,30 @@ def load_pretrained_config(model_name_or_path: str,
             f"qwen3 with target_layer_ids "
             f"{translated['dflash_config']['target_layer_ids']} "
             f"(aux_hidden_state_layer_ids - 1) and no sliding window")
+    elif model_type in (NemotronShortcutConfig.model_type,
+                        NemotronShortcutTextConfig.model_type):
+        # The decoder uses the same config for dense and quantized weights.
+        text_dict = (config_dict["text_config"] if model_type
+                     == NemotronShortcutConfig.model_type else config_dict)
+        model_config = NemotronShortcutTextConfig.from_dict(text_dict, **kwargs)
+        if config_dict.get("vision_config"):
+            model_config.media_config = {
+                key: config_dict[key]
+                for key in ("vision_config", "vision_feature_layer",
+                            "image_token_id", "multimodal_projector_bias",
+                            "projector_hidden_act", "projector_norm_eps",
+                            "spatial_merge_size", "video_temporal_patch_size")
+                if key in config_dict
+            }
+        model_config.architectures = [
+            NemotronShortcutTextConfig.causal_lm_architecture
+        ]
+        if model_config.dtype is None:
+            model_config.dtype = _resolve_composite_torch_dtype(config_dict)
+        if (getattr(model_config, "quantization_config", None) is None
+                and "quantization_config" in config_dict):
+            model_config.quantization_config = config_dict[
+                "quantization_config"]
     elif model_type in ("glm5_next", "glm5_next_text"):
         from tensorrt_llm._torch import configs
         config_name = ("Glm5NextConfig"
@@ -1202,6 +1269,8 @@ def load_pretrained_config(model_name_or_path: str,
         from tensorrt_llm._torch.configs import KimiK3Config
         model_config = KimiK3Config.from_dict(config_dict, **kwargs)
         model_config.architectures = ["KimiK3ForConditionalGeneration"]
+        assert model_config.text_config is not None
+        model_config.text_config.architectures = ["KimiLinearForCausalLM"]
     elif model_type in ("kimi_k3", "kimi_linear"):
         # Kimi K3 text-only (or multimodal explicitly disabled): flatten to the
         # in-tree KimiLinearConfig and run the text model only (this also avoids
@@ -1228,7 +1297,8 @@ def load_pretrained_config(model_name_or_path: str,
         model_config.text_config.architectures = ["Qwen4ExpForCausalLM"]
         model_config.text_config.torch_dtype = resolved_dtype
         model_config.torch_dtype = resolved_dtype
-    elif model_type in ("qwen4_exp", "qwen4_exp_text"):
+    elif model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe",
+                        "qwen4_moe_text"):
         from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
         text_dict = dict(config_dict.get("text_config") or config_dict)
         quantization_config = _normalize_qwen4_exp_quantization_config(
@@ -1382,9 +1452,9 @@ def load_pretrained_config(model_name_or_path: str,
                         f"rope_scaling.rope_theta ({rope_theta}) differs from "
                         f"config rope_theta ({user_top_level}); keeping the "
                         f"top-level value.")
-                    model_config.rope_theta = user_top_level
+                    setattr(model_config, "rope_theta", user_top_level)
                 else:
-                    model_config.rope_theta = rope_theta
+                    setattr(model_config, "rope_theta", rope_theta)
             model_config.rope_scaling = None
 
     return model_config

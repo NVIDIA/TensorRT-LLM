@@ -34,10 +34,11 @@ void checkMoeRebalanceHaloQParams(MoeRebalanceHaloQParams const& params)
             && params.routePrefix != nullptr && params.ep >= 2 && params.ep <= kMaxEp && params.ep % 2 == 0
             && params.experts > 0 && params.experts <= kMaxExperts && params.experts % params.ep == 0
             && params.helpers > 0 && params.helpers <= INT_MAX / params.ep - params.experts / params.ep
-            && params.localRank >= 0 && params.localRank < params.ep && params.validRouteCount >= 0
+            && broadcast_capacity(params.ep, params.experts, params.helpers) <= kMaxBroadcasts && params.localRank >= 0
+            && params.localRank < params.ep && params.validRouteCount >= 0
             && params.validRouteCount <= params.routeCapacity && params.routeCapacity > 0
             && params.routeCapacity <= INT_MAX / params.ep && params.routeCapacity <= INT_MAX - params.ctas
-            && params.ctas > 0 && params.ctas <= 128 && params.threads == 512,
+            && params.ctas > 0 && params.ctas <= 128 && params.threads == kHaloQThreads,
         "Invalid HALO-Q scheduler launch parameters");
 }
 

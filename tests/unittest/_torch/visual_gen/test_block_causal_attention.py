@@ -24,14 +24,17 @@ resident must not be seen.
 import gc
 import weakref
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import pytest
 import torch
 from utils.block_causal_reference import exact_reference as _exact_reference
 from utils.block_causal_reference import reference_attention
 
+from tensorrt_llm._torch.attention.backends.fmha import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention as BaseTrtllmAttention
 from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
@@ -56,6 +59,9 @@ WINDOW = 64
 CHUNK = 40  # not a page multiple: exercises partial pages and stale tokens
 
 
+_cache_specs: WeakKeyDictionary[BlockCausalKVCacheManager, RolloutSpec] = WeakKeyDictionary()
+
+
 def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=WINDOW, chunk=CHUNK):
     """The tests' spec: a denoising step over the whole chunk and four causal blocks of
     a quarter chunk, unless ``causal_blocks`` says otherwise."""
@@ -69,7 +75,7 @@ def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=W
 
 def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layers=1, dtype=DTYPE):
     """A cache whose pool is sized for ``spec`` (default: the tests' spec with up to
-    ``pin_tokens`` pinned). The spec rides on the cache for ``open_with_prompt``."""
+    ``pin_tokens`` pinned)."""
     spec = spec or spec_for(max_pin_tokens=pin_tokens)
     cache = BlockCausalKVCacheManager(
         num_layers=num_layers,
@@ -81,7 +87,7 @@ def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layer
             spec, tokens_per_page=tokens_per_page
         ),
     )
-    cache.test_spec = spec
+    _cache_specs[cache] = spec
     return cache
 
 
@@ -158,7 +164,7 @@ def rand_qkv(n, dtype=DTYPE):
 def open_with_prompt(cache, prompt_len):
     """Open the cache's spec pinning ``prompt_len`` tokens, write a random prompt at
     position 0 and commit it; returns its K and V."""
-    cache.open(cache.test_spec, pin_tokens=prompt_len)
+    cache.open(_cache_specs[cache], pin_tokens=prompt_len)
     pk, pv = rand_qkv(prompt_len)[1:]
     cache.write_range(0, 0, pk, pv)
     if prompt_len:
@@ -253,12 +259,12 @@ def check_causal_blocks(attn, cache, prompt_k, prompt_v, hk, hv, num_causal_bloc
 def expected_fmha_library(dtype, num_causal_blocks):
     """The FMHA library the TRTLLM backend should pick for a cached forward. On
     SM100/SM103 FlashInfer's TRTLLM-Gen kernels serve it, except a BF16 context batch
-    of at most 4 requests (one per causal block), which goes to the fallback for LLM
-    time to first token. Elsewhere only the fallback is available."""
+    of at most 4 requests (one per causal block), which goes to the native libraries for
+    LLM time to first token. Elsewhere only the native libraries are available."""
     if get_sm_version() not in (100, 103):
-        return "FallbackFmha"
+        return "native"
     if dtype == torch.bfloat16 and num_causal_blocks <= 4:
-        return "FallbackFmha"
+        return "native"
     return "FlashInferTrtllmGenFmha"
 
 
@@ -269,7 +275,7 @@ def record_fmha_libraries(attn, served):
 
     def recording_select(*args, **kwargs):
         fmha = select(*args, **kwargs)
-        served.add(type(fmha).__name__)
+        served.add("native" if isinstance(fmha, NATIVE_FMHA_LIBS) else type(fmha).__name__)
         return fmha
 
     manager.select = recording_select
@@ -428,7 +434,7 @@ def test_each_block_sees_exactly_its_window(cache, backend, num_causal_blocks, c
     def keys(n):
         return torch.randn(n, NUM_KV_HEADS, HEAD_DIM, device=DEVICE, dtype=DTYPE)
 
-    cache.open(cache.test_spec, pin_tokens=prompt + sink)
+    cache.open(_cache_specs[cache], pin_tokens=prompt + sink)
     cache.write_range(0, 0, keys(prompt), indicator_values(watch, 0, prompt))
     cache.commit(prompt)
     for c in range(commits):
@@ -921,8 +927,9 @@ def test_trtllm_reads_fused_qkv_slices_without_a_copy(cache, monkeypatch, pad):
 def test_trtllm_metadata_lives_on_the_cache():
     """The TRTLLM backend keeps the metadata it builds over a cache on that cache and
     holds no reference to the cache itself. A closed cache keeps its metadata, since
-    graphs captured over it still read it; shutdown() drops it. A cache dropped without
-    shutdown() is reclaimed by the cyclic garbage collector."""
+    graphs captured over it still read it; drop_spec_metadata() drops that of one spec
+    and shutdown() all of it. A cache dropped without shutdown() is reclaimed by the cyclic
+    garbage collector."""
     attn = make_backend("trtllm")
     cache = make_cache(32)
     try:
@@ -935,6 +942,15 @@ def test_trtllm_metadata_lives_on_the_cache():
         assert len(cache.attention_metadata) == 2
         open_with_prompt(cache, 9)
         assert attn.metadata.prepare_with_kv_cache(cache, 4, CHUNK // 4) is four
+        spec = cache.spec
+        cache.close()
+        cache.drop_spec_metadata(replace(spec, window_tokens=spec.window_tokens + 1))
+        assert len(cache.attention_metadata) == 2, "another spec's metadata was dropped"
+        cache.drop_spec_metadata(spec)
+        assert cache.attention_metadata == {}
+        open_with_prompt(cache, 9)
+        rebuilt = attn.metadata.prepare_with_kv_cache(cache, 1, CHUNK)
+        assert rebuilt is not one and len(cache.attention_metadata) == 1
         cache.shutdown()
         assert cache.attention_metadata == {}
     finally:

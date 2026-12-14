@@ -12,29 +12,53 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DeCo-Attention kernels in CuTe DSL: NVFP4 QK with FP8 PV on B200, GB300 and Rubin, NVFP4 QK with NVFP4 PV or FP8
-PV on RTX PRO 6000 (README.md)."""
+"""DeCo-Attention kernels in CuTe DSL: NVFP4 or MXFP8 QK with FP8 PV on B200, GB300 and Rubin, NVFP4 QK with NVFP4 PV
+or FP8 PV on RTX PRO 6000 (README.md)."""
 
 from .api import (
     TENSOR_ALIGNMENT,
     attention,
+    max_comp_channels,
     min_seq_len,
     prepare,
     pv_formats,
-    ranks,
+    qk_formats,
+    rescale_thresholds,
     token_rows,
     workspace_size,
 )
-from .inputs import sample_rows
+from .inputs import (
+    basis_inputs,
+    capture_graph,
+    modality_grams,
+    modality_grams_and_k_mean,
+    modality_k_mean,
+    rank_pair,
+    sample_count,
+    sample_rows,
+    smoothing_basis_inputs,
+)
+from .target import default_rank
 
 __all__ = [
     "TENSOR_ALIGNMENT",
     "attention",
+    "basis_inputs",
+    "capture_graph",
+    "default_rank",
+    "max_comp_channels",
     "min_seq_len",
+    "modality_grams",
+    "modality_grams_and_k_mean",
+    "modality_k_mean",
     "prepare",
     "pv_formats",
-    "ranks",
+    "qk_formats",
+    "rank_pair",
+    "rescale_thresholds",
+    "sample_count",
     "sample_rows",
+    "smoothing_basis_inputs",
     "token_rows",
     "workspace_size",
 ]

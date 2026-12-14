@@ -13,6 +13,7 @@ from .qwen_image_bench import QwenImageBenchEvaluator, QwenImageBenchEvaluatorAr
 
 if TYPE_CHECKING:
     from .lpips import LPIPSNet
+    from .pixel_metrics import PixelMetric
 
 
 _FORBIDDEN_EVALUATOR_CONFIG_KEYS = ("model", "type", "backend")
@@ -85,6 +86,30 @@ class LPIPSVideoEvaluator:
         del self.model
 
 
+class PixelVideoEvaluator:
+    """Mean framewise PSNR or SSIM over strictly paired decoded RGB frames."""
+
+    def __init__(self, references: dict[str, Path], metric: PixelMetric) -> None:
+        self.references = references
+        self.metric = metric
+
+    def evaluate(self, prompt_id: str, prompt: str, video: Path) -> dict[str, float]:
+        from .lpips import score_paired_video_frames
+        from .pixel_metrics import score_frame
+
+        return {
+            self.metric: score_paired_video_frames(
+                video,
+                self.references[prompt_id],
+                lambda frame, baseline: score_frame(frame, baseline, self.metric),
+                self.metric.upper(),
+            )
+        }
+
+    def close(self) -> None:
+        pass
+
+
 def resolve_video_directory(value: str, base_dir: Path, name: str) -> Path:
     if not isinstance(value, str) or not value:
         raise click.BadParameter(f"{name} must be a non-empty directory path")
@@ -113,11 +138,14 @@ def build_video_evaluator(
     *,
     output_paths: list[Path] | None = None,
 ) -> VideoEvaluator:
-    if name != "lpips":
-        raise click.BadParameter("Supported video evaluator: lpips", param_hint="--evaluator")
-    unknown = set(config) - {"reference_dir", "net", "device"}
+    if name not in ("lpips", "psnr", "ssim"):
+        raise click.BadParameter(
+            "Supported video evaluators: lpips, psnr, ssim", param_hint="--evaluator"
+        )
+    allowed = {"reference_dir", "net", "device"} if name == "lpips" else {"reference_dir"}
+    unknown = set(config) - allowed
     if unknown:
-        raise click.BadParameter(f"Unknown LPIPS options: {sorted(unknown)}")
+        raise click.BadParameter(f"Unknown {name.upper()} options: {sorted(unknown)}")
     if len(set(prompt_ids)) != len(prompt_ids):
         raise click.BadParameter("Prompt IDs must be unique", param_hint="--prompts")
     directory = resolve_video_directory(config.get("reference_dir"), base_dir, "reference_dir")
@@ -135,6 +163,8 @@ def build_video_evaluator(
                     f"Generated output would overwrite a reference video: {path}",
                     param_hint="--output-dir",
                 )
+    if name in ("psnr", "ssim"):
+        return PixelVideoEvaluator(dict(zip(prompt_ids, paths, strict=True)), name)
     net = config.get("net", "alex")
     device = config.get("device", "cpu")
     if net not in ("alex", "vgg", "squeeze"):

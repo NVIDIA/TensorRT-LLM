@@ -25,6 +25,7 @@ sampler advances ``py_decoding_iter``.
 import math
 import types
 from collections import deque
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Optional
 
@@ -230,6 +231,7 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         _kv_reserve_draft_tokens=0,
         # No scheduler ran, so nothing recorded a generation allocation; the
         # rewind falls back to the reserve width.
+        _retained_generation_allocations={},
         _allocated_draft_lens={},
         _inflight_draft_lens={},
         kv_cache_map={7: kv},
@@ -337,6 +339,28 @@ def test_kv_pool_rebalance_rejected_under_helix(is_disagg: bool) -> None:
             max_batch_size=1,
             mapping=mapping,
             is_disagg=is_disagg,
+        )
+
+
+def test_block_reuse_rejected_under_disagg_helix() -> None:
+    """Each disaggregated helix rank holds only its slice of the prompt, so the
+    ranks cannot agree on prefix hashes."""
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import CpType, Mapping
+
+    mapping = Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+    with pytest.raises(ValueError, match="disaggregated helix"):
+        KVCacheManagerV2(
+            KvCacheConfig(enable_block_reuse=True),
+            CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            tokens_per_block=32,
+            max_seq_len=1024,
+            max_batch_size=1,
+            mapping=mapping,
+            is_disagg=True,
         )
 
 
@@ -456,6 +480,7 @@ def test_estimation_prepare_promotes_skip_est_for_v2() -> None:
 
     def creator(is_v2, cp_type=CpType.HELIX):
         return SimpleNamespace(
+            release_encoder_profile_output=lambda: None,
             _skip_est=False,
             _is_disagg=True,
             _is_agg_helix=False,
@@ -626,17 +651,29 @@ def test_scheduler_allocation_failure_suspends_under_agg_helix_with_host_tier() 
     assert ladder_calls == ["evict", "recompute_pause", "self_suspend"]
 
 
-def _host_tier_preempt_scheduler(preempted: list) -> SimpleNamespace:
-    """Agg helix scheduler with a host tier, where every request holds pages."""
+def _host_tier_preempt_scheduler(
+    preempted: list, active: bool = True, gpu_evictable: bool = True
+) -> SimpleNamespace:
+    """Agg helix scheduler with a host tier, where every request is *active* or
+    every request is suspended."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
     sched = SimpleNamespace(
         has_cp_helix=True,
         enable_recompute_pause=True,
+        _ctx_preempt_least_progress=False,
         kv_cache_manager=SimpleNamespace(
             has_cache_tier_below_gpu=True,
-            is_request_active=lambda request_id: True,
+            is_request_active=lambda request_id: active,
+            has_evictable_gpu_pages=lambda: gpu_evictable,
         ),
     )
+    sched._short_manager = sched.kv_cache_manager
+    sched._short_pool_may_free_gpu = types.MethodType(
+        KVCacheV2Scheduler._short_pool_may_free_gpu, sched
+    )
     sched._is_recompute_pause_candidate = lambda req, inflight_request_ids: True
+    sched._prefill_progress = KVCacheV2Scheduler._prefill_progress
     sched._preempt_or_defer = lambda victim, recompute_paused: preempted.append(victim) or True
     return sched
 
@@ -659,6 +696,8 @@ def _preempt_req(request_id: int, in_generation: bool) -> SimpleNamespace:
     return SimpleNamespace(
         py_request_id=request_id,
         request_id=request_id,
+        context_current_position=0,
+        prepopulated_prompt_len=0,
         is_generation_in_progress_state=in_generation,
         state=LlmRequestState.GENERATION_IN_PROGRESS
         if in_generation
@@ -694,6 +733,24 @@ def test_context_preempt_falls_back_under_agg_helix_with_host_tier() -> None:
     ]
     assert _try_preempt_for_pages(sched, requests_list)
     assert [r.py_request_id for r in preempted] == [3]
+
+
+@pytest.mark.parametrize("gpu_evictable", [True, False], ids=["stuck_on_gpu", "all_on_host"])
+def test_context_preempt_skips_suspended_victims_once_gpu_has_nothing_evictable(
+    gpu_evictable: bool,
+) -> None:
+    """A suspended victim is torn down only while some GPU page is still
+    evictable: once every suspended page sits in the host tier, a teardown
+    frees nothing on GPU and only costs a re-prefill."""
+    preempted = []
+    sched = _host_tier_preempt_scheduler(preempted, active=False, gpu_evictable=gpu_evictable)
+    requests_list = [
+        _preempt_req(1, in_generation=False),
+        _preempt_req(2, in_generation=False),
+        _preempt_req(3, in_generation=False),
+    ]
+    assert _try_preempt_for_pages(sched, requests_list) == gpu_evictable
+    assert [r.py_request_id for r in preempted] == ([3] if gpu_evictable else [])
 
 
 def _context_resize_mgr(is_disagg: bool, resizes: list) -> SimpleNamespace:
@@ -747,13 +804,16 @@ def test_resize_context_rejects_disagg_helix_request(prompt_len: int) -> None:
 
 
 def _rank_batch(
-    victim_id: int = 3, prompt_len: int = 200, decode_group_index: int = 5
+    victim_id: int = 3,
+    prompt_len: int = 200,
+    decode_group_index: int = 5,
+    context_position: int = 64,
 ) -> SimpleNamespace:
     """One CP rank's scheduled batch: a context chunk, a decode step and a
     recompute-paused victim."""
     ctx = SimpleNamespace(
         py_request_id=1,
-        context_current_position=64,
+        context_current_position=context_position,
         context_chunk_size=32,
         prompt_len=prompt_len,
         total_input_len_cp=200,
@@ -767,19 +827,32 @@ def _rank_batch(
     )
 
 
-def _check_schedules(rank_batches: list) -> None:
+def _check_schedules(rank_batches: list, draft_depths: Optional[list] = None) -> None:
     """Run the executor's helix schedule check on every simulated CP rank, with
-    an allgather that hands each rank the summaries of all of them."""
+    an allgather that hands each rank the summaries of all of them.
+
+    draft_depths, one per rank, pairs a draft pool whose cache for the context
+    request has committed that many tokens.
+    """
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
+    def executor(cp_allgather: Callable[[object], list], rank: int) -> SimpleNamespace:
+        stub = SimpleNamespace(
+            dist=SimpleNamespace(cp_allgather=cp_allgather),
+            enable_joint_kv_cache_reuse=draft_depths is not None,
+        )
+        if draft_depths is not None:
+            stub.draft_kv_cache_manager = SimpleNamespace(
+                kv_cache_map={1: SimpleNamespace(num_committed_tokens=draft_depths[rank])}
+            )
+        return stub
+
     summaries = []
-    collect = SimpleNamespace(
-        dist=SimpleNamespace(cp_allgather=lambda s: summaries.append(s) or [s])
-    )
-    for batch in rank_batches:
+    for rank, batch in enumerate(rank_batches):
+        collect = executor(lambda s: summaries.append(s) or [s], rank)
         PyExecutor._check_helix_schedule_consistency(collect, batch)
-    gather = SimpleNamespace(dist=SimpleNamespace(cp_allgather=lambda s: list(summaries)))
-    for batch in rank_batches:
+    for rank, batch in enumerate(rank_batches):
+        gather = executor(lambda s: list(summaries), rank)
         PyExecutor._check_helix_schedule_consistency(gather, batch)
 
 
@@ -789,14 +862,29 @@ def test_helix_schedule_check_passes_identical_ranks() -> None:
 
 @pytest.mark.parametrize(
     "rank1_batch",
-    [_rank_batch(victim_id=4), _rank_batch(decode_group_index=6)],
-    ids=["different_victim", "different_decode_step"],
+    [
+        _rank_batch(victim_id=4),
+        _rank_batch(decode_group_index=6),
+        _rank_batch(context_position=128),
+    ],
+    ids=["different_victim", "different_decode_step", "different_reuse_depth"],
 )
 def test_helix_schedule_check_raises_on_divergence(rank1_batch: SimpleNamespace) -> None:
-    """Ranks that preempt different requests or disagree on a decode step
-    would desynchronize the next CP collective."""
+    """Ranks that preempt different requests, disagree on a decode step or
+    reuse different prefix depths would desynchronize the next CP collective."""
     with pytest.raises(RuntimeError, match="disagree on the schedule"):
         _check_schedules([_rank_batch(), rank1_batch])
+
+
+def test_helix_schedule_check_passes_matching_draft_depth() -> None:
+    _check_schedules([_rank_batch(), _rank_batch()], draft_depths=[128, 128])
+
+
+def test_helix_schedule_check_raises_on_draft_depth_divergence() -> None:
+    """The draft pool is not CP-sharded: ranks that agree on the target cursor
+    but reuse different draft prefixes would draft from different K/V."""
+    with pytest.raises(RuntimeError, match="disagree on the schedule"):
+        _check_schedules([_rank_batch(), _rank_batch()], draft_depths=[128, 64])
 
 
 def test_helix_schedule_check_raises_on_sliced_prompt() -> None:

@@ -16,3 +16,8 @@ class KimiK31Config(KimiK3Config):
         # transformers gives a config subclass without its own __init__ a generated one, which skips
         # KimiK3Config's text_config / vision_config construction.
         super().__init__(**kwargs)
+        # K3.1 targets repoint model_config.pretrained_config at text_config after construction;
+        # name the KDA text architecture when the checkpoint omits it so the recurrent-state
+        # declaration and V2 manager lookup still resolve.
+        if self.text_config is not None and not getattr(self.text_config, "architectures", None):
+            self.text_config.architectures = ["KimiLinearForCausalLM"]

@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, Mock
 
 import msgpack
 import pytest
+import uvicorn
 from fastapi import HTTPException
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
@@ -162,7 +163,11 @@ def test_pool_pick_does_not_scan_every_waiter(monkeypatch):
         pool.add(rid, (rid % 97) / 97.0, "ctx0" if rid % 2 else None, None)
     calls = []
     real = pool.sort_key
-    monkeypatch.setattr(pool, "sort_key", lambda w, now: calls.append(w) or real(w, now))
+    monkeypatch.setattr(
+        pool,
+        "sort_key",
+        (lambda w, now: calls.append(w) or real(w, now)),
+    )
     order = []
     while len(pool) > 1990:
         waiter, _ = pool.pick(["s"])
@@ -282,6 +287,7 @@ def test_extract_disagg_cfg_gives_the_pooled_router_the_ctx_kv_timeout():
     )
     assert config.gen_router_config.args["kv_transfer_timeout_ms"] == 30000
     router = create_router(config.gen_router_config, ["s"])
+    assert isinstance(router, PooledLoadBalancingRouter)
     assert router._pool.kv_transfer_timeout_s == 30.0
     plain = extract_disagg_cfg(generation_servers={"router": {"type": "load_balancing"}})
     assert "kv_transfer_timeout_ms" not in plain.gen_router_config.args
@@ -517,6 +523,7 @@ async def test_seat_wait_bound_comes_from_the_context_servers():
     )
     ctx_config = RouterConfig(type="round_robin", server_role=ServerRole.CONTEXT)
     ctx, gen = build_disagg_routers(ctx_config, gen_config, ["c0", "c1"], ["s0"])
+    assert isinstance(gen, PooledLoadBalancingRouter)
     assert gen._context_router is ctx
     ctx._server_info.update(
         {"c0": {"kv_transfer_timeout_ms": 600000}, "c1": {"kv_transfer_timeout_ms": 300000}}
@@ -604,7 +611,7 @@ async def test_coordinator_shutdown_answers_parked_selects_at_once(tmp_path, mon
     created = []
     real_create = coordinator_server.create_uvicorn_server
 
-    def create(config):
+    def create(config: uvicorn.Config) -> uvicorn.Server:
         created.append(real_create(config))
         return created[-1]
 
@@ -630,6 +637,7 @@ async def test_coordinator_shutdown_answers_parked_selects_at_once(tmp_path, mon
                 async with session.post(f"{base}/select", data=body) as resp:
                     return resp.status, msgpack.unpackb(await resp.read(), raw=False)
 
+            status = None
             for _ in range(200):
                 try:
                     status, _ = await select(1)  # takes the only seat
@@ -681,6 +689,8 @@ async def test_parked_select_of_a_disconnected_client_takes_no_seat(tmp_path, mo
                 break
             except OSError:
                 await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("Coordinator did not accept a connection after 200 attempts")
         body = msgpack.packb({"role": "generation", "routing_key": {}, "req_id": rid})
         writer.write(
             b"POST /select HTTP/1.1\r\nHost: c\r\nContent-Type: application/msgpack\r\n"
@@ -774,7 +784,10 @@ def test_seat_timeout_reaches_the_client_as_503(monkeypatch):
     assert msgpack.unpackb(raw.content, raw=False)["no_generation_seat"] is True
     server = SimpleNamespace(_perf_metrics_collector=Mock())
     with pytest.raises(HTTPException) as error:
-        OpenAIDisaggServer._handle_exception(server, NoGenerationSeatError("no seat"))
+        OpenAIDisaggServer._handle_exception(
+            (server),
+            NoGenerationSeatError("no seat"),
+        )
     assert error.value.status_code == 503
 
 
@@ -1014,7 +1027,7 @@ async def test_pooled_finish_stops_on_a_malformed_reply_or_at_the_expiry(monkeyp
     monkeypatch.setattr(
         CoordinatorDelegatingRouter,
         "__init__",
-        _with_finish_window(CoordinatorDelegatingRouter.__init__, 0.05),
+        (_with_finish_window(CoordinatorDelegatingRouter.__init__, 0.05)),
     )
     fake = _FlakyCoordinatorFinish(AsyncMock(), failures=10**6)
     router = await _finish_through_flaky_coordinator(_router(), fake, (1,), monkeypatch)

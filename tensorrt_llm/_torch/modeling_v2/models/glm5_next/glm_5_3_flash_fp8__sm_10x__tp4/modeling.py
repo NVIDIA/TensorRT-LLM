@@ -691,7 +691,9 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
 
     def __init__(self, model_config: ModelConfig, *args: Any, **kwargs: Any) -> None:
         # ``route`` declines the same facts; this covers a direct construction.
-        refused = fp8_model_refused(model_config, torch.cuda.get_device_capability())
+        refused = fp8_model_refused(
+            model_config, torch.cuda.get_device_capability(), pin_num_layers=False
+        )
         if not model_config.disable_mm_encoder:
             refused.append("the vision encoder (only disable_mm_encoder)")
         if refused:
