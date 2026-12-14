@@ -405,12 +405,14 @@ class BaseMultimodalInputProcessor(ABC):
     ) -> dict[str, tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]]:
         """Return the token IDs that open and close one item of each modality.
 
-        The item search reads the declaration for a prompt that holds
-        multimodal special tokens when the processor gave no run counts. An
-        item of a declared modality then runs from one opening directly before
-        its first embedding slot to one closing directly after its last one,
-        also where it touches another declared item. A framing token outside
-        the bounds, such as one typed into the text, stays text.
+        The item search reads the declaration when the processor gave no run
+        counts, also for a prompt that holds no multimodal special token; the
+        search for attached embeddings, which covers embedding slots only,
+        does not read it. An item of a declared modality then runs from one
+        opening directly before its first embedding slot to one closing
+        directly after its last one, also where it touches another declared
+        item. A framing token outside the bounds, such as one typed into the
+        text, stays text.
 
         An empty sequence declares a side that has no token: the item starts
         at its first embedding slot, or ends at its last one.
@@ -535,9 +537,12 @@ class BaseMultimodalInputProcessor(ABC):
                 zip(item_metadata.item_refs,
                     item_metadata.output_embedding_lengths))
 
-        # The producer's run counts already give each item its framing.
-        framing = (self.get_mm_framing_token_ids()
-                   if framed and item_run_cu_offsets is None else {})
+        # The producer's run counts already give each item its framing. Without
+        # them the declaration also holds for a prompt without a framing token:
+        # an item that lost its only one, as when truncation cut it, is not
+        # placed.
+        framing = (self.get_mm_framing_token_ids() if special is not None
+                   and item_run_cu_offsets is None else {})
         items = []
         for token, refs in groups.items():
             if not ordered and len({ref[0] for ref in refs}) > 1:

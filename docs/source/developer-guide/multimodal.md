@@ -154,8 +154,10 @@ has decoded it by then.
 
 `get_mm_framing_token_ids()` returns the token ID sequences that open and that
 close one item of each modality, as `{modality: (openings, closings)}`. The
-item search reads it for a prompt that holds multimodal special tokens when
-the processor gave no run counts. An item of a declared modality then runs
+item search reads it when the processor gave no run counts, also for a prompt
+that holds no multimodal special token; the search for attached embeddings,
+which covers embedding slots only, does not read it. An item of a declared
+modality then runs
 from one opening directly before its first embedding slot to one closing
 directly after its last one, also where it touches another declared item. A
 framing token outside the bounds, such as one that the caller typed into the
