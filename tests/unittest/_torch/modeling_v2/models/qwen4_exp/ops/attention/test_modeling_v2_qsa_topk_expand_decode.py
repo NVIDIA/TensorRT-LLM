@@ -82,8 +82,9 @@ def _build(spec, seed):
     cols = torch.arange(W, device=DEV)
     scores = torch.where(cols[None, :] >= ends[:, None], 1.0e30, scores)
     scores = torch.where(cols[None, :] == ends[:, None] + 3, float("nan"), scores)
-    topk = torch.full((rows, K), -7, dtype=torch.int32, device=DEV)
-    return [scores, ends, pos, seqlen, topk, CR, TOKEN_TOPK]
+    k = spec.get("k", K)
+    topk = torch.full((rows, k), -7, dtype=torch.int32, device=DEV)
+    return [scores, ends, pos, seqlen, topk, CR, k * CR]
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
@@ -97,9 +98,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     else:
         # Rows [margin, margin + rows) of a step-sized selection; the rows around stay put.
         rows = args[0].shape[0]
-        whole = torch.full(
-            (rows + 2 * margin, TOKEN_TOPK + CR - 1), -9, dtype=torch.int32, device=DEV
-        )
+        whole = torch.full((rows + 2 * margin, args[6] + CR - 1), -9, dtype=torch.int32, device=DEV)
         sel = op(*args, out=whole[margin : margin + rows])
         assert sel.data_ptr() == whole[margin].data_ptr()
         assert (whole[:margin] == -9).all() and (whole[margin + rows :] == -9).all(), (

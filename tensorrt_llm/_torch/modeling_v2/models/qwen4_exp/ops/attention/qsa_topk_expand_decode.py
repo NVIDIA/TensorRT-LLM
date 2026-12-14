@@ -93,6 +93,9 @@ WARP_ROWS_PER_CTA = 8
 #: The widest table the warp kernel takes (a lane holds four keys of each 128-column chunk
 #: in registers); on wider tables it can lose to the CTA-a-row kernel.
 WARP_MAX_WIDTH = 3168
+#: The largest block budget k the warp kernel takes: each warp keeps its k selected blocks in
+#: shared memory, and 8 warps at this k stay within the 48 KiB launch default.
+WARP_MAX_BLOCK_TOPK = 1024
 
 
 def _threads(width: int) -> int:
@@ -1446,7 +1449,7 @@ def launch(
         return sel
     pdl = bool(pdl and get_env_enable_pdl())
     keys = scores.view(torch.int32)
-    warp = rows >= WARP_MIN_ROWS and width <= WARP_MAX_WIDTH
+    warp = rows >= WARP_MIN_ROWS and width <= WARP_MAX_WIDTH and block_topk <= WARP_MAX_BLOCK_TOPK
     key = (
         width,
         scores.stride(0),
@@ -1683,6 +1686,13 @@ class QsaTopkExpandDecode(OpWrapper):
             ),
         ),
         Cell(
+            why="MTP3 verify at 384 requests, 1536 rows at the 3104-wide table with k = 2048 "
+            "blocks, past `WARP_MAX_BLOCK_TOPK`: one CTA a row, relu-sum",
+            spec=dict(
+                rows=1536, requests=_mtp3_verify_12k(384), relu_sum=True, k=2048, width=_WIDTH_12K
+            ),
+        ),
+        Cell(
             why="MTP3 verify at 256 requests: 1024 rows at the 3104-wide table, log-normal "
             "scores at bf16 resolution, one CTA a row (its last warp partial)",
             spec=dict(rows=1024, requests=_mtp3_verify_12k(256), lognormal=True, width=_WIDTH_12K),
@@ -1736,7 +1746,8 @@ class QsaTopkExpandDecode(OpWrapper):
     and sequence lengths. Preconditions: zero row starts; `scores` fp32 `[rows, W]`, unit
     column stride, 16-byte aligned rows, `W % 4 == 0` and `W <= 131072` (up to 4096 the
     narrow kernel, four keys a thread and at most 1024 threads, or from `WARP_MIN_ROWS`
-    rows up to `WARP_MAX_WIDTH` columns `_TopkExpandWarpKernel`, one warp a row; wider
+    rows up to `WARP_MAX_WIDTH` columns and `WARP_MAX_BLOCK_TOPK` blocks of k
+    `_TopkExpandWarpKernel`, one warp a row; wider
     tables the wide kernel, `_TopkExpandWideKernel`); `topk_indices` int32 `[rows, K]`
     contiguous; `row_ends` int32, the positions and lengths int32 or int64, each a
     contiguous `[rows]`. Ties: the higher block at the threshold, as
@@ -1773,7 +1784,8 @@ class QsaTopkExpandDecode(OpWrapper):
     - One warp a row (`WARP_MIN_ROWS` rows and more, up to `WARP_MAX_WIDTH` columns): the
       3104-wide cells but the 1024-row step, among them a 1541-row context chunk through
       `out` whose last CTA is 3 warps short, and the 2048-row context chunks at 2560 and
-      2304 above.
+      2304 above. A 1536-row step at 3104 columns with k = 2048 blocks, past
+      `WARP_MAX_BLOCK_TOPK`, takes one CTA a row.
     - The tune's tables (`max_seq_len` 262144: 65568 columns with MTP's pages, 65536
       without), the wide kernel: a 4-row MTP3 verify at ~84k tokens and 16 decode rows at
       the edges of k, a 4096-column slab, the 45056-block window cache and the whole table
