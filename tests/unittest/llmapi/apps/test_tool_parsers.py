@@ -1378,6 +1378,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         ' {"name": "Bob"}]',
         '{"name": 42, "arguments": {}}',
         '{"title": "Report", "arguments": {"location": "Paris"}}',
+        '[42]',
     ])
     def test_bare_json_answer_without_declared_tool_is_content(
             self, sample_tools, parser, text):
