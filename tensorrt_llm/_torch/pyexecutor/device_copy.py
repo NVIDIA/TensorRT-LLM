@@ -80,7 +80,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
@@ -899,6 +899,8 @@ class DeviceCopier:
                 return True
             # Cannot be staged: what is staged lands first, then this copy (which keeps the order).
             pack.barrier()
+            if snapshot is None and not src.is_cuda:
+                src = maybe_pin_memory(src)
         else:
             self._land_staged()
         dst.copy_(src if snapshot is None else snapshot(src), non_blocking=True)

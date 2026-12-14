@@ -1032,11 +1032,15 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # The staging runs for models that opt in (RuntimeHooks.stage_decode_inputs).
         preparer._host_uploader = HostUploader()
 
+        from tensorrt_llm._torch.pyexecutor import device_copy
+        from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
+
         def prepare(
             *,
             staging: bool = False,
             include_context: bool = True,
             pack: step_inputs.StepInputPack | None = None,
+            copier: DeviceCopier | None = None,
         ) -> dict[str, torch.Tensor]:
             preparer._spec_overlap_staging = staging
             preparer._staged_previous_batch_indices = None
@@ -1047,8 +1051,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 max_num_requests=8, max_num_tokens=64, kv_cache_manager=kv_cache_manager
             )
             attn_metadata.is_cuda_graph = False
-            with step_inputs.active(pack):
+            with step_inputs.active(pack), device_copy.active(copier):
                 step_inputs.begin()
+                device_copy.begin()
                 inputs = preparer.prepare_inputs(
                     scheduled_requests=batch(include_context),
                     kv_cache_manager=kv_cache_manager,
@@ -1063,7 +1068,12 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                     pending = {dst for dst, _, _ in pack.h2d}
                     self.assertIn(buffers.input_ids_cuda.data_ptr(), pending)
                     self.assertIn(buffers.draft_tokens_cuda.data_ptr(), pending)
+                if copier is not None:
+                    pending = {dst for dst, _, _ in copier._pack.h2d}
+                    self.assertIn(buffers.input_ids_cuda.data_ptr(), pending)
+                    self.assertIn(buffers.draft_tokens_cuda.data_ptr(), pending)
                 step_inputs.flush()
+                device_copy.flush()
             torch.cuda.synchronize()
             return {
                 "input_ids": inputs["input_ids"].cpu(),
@@ -1095,19 +1105,32 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         decode_packed = prepare(
             include_context=False, pack=EarlyPack(buffers.input_ids_cuda.device)
         )
-        for name, expected in decode_plain.items():
-            self.assertTrue(torch.equal(decode_packed[name], expected), name)
-        # The first request is uploaded from the host, the second comes from
-        # the previous step, and the trailing graph padding is cleared.
-        self.assertEqual(decode_packed["input_ids"][:4].tolist(), [54, 7, 8, 9])
-        self.assertEqual(
-            decode_packed["input_ids"][4:8].tolist(), previous.new_tokens[:, 4, 0].tolist()
+        copy_plan = CopyPlan(
+            merge={
+                CopySite.INPUT_IDS,
+                CopySite.INPUT_DRAFT_TOKENS,
+                CopySite.INPUT_POSITION_IDS,
+            },
+            parallel_scatter=True,
         )
-        self.assertEqual(decode_packed["input_ids"][8:].tolist(), [0] * tokens_per_step)
-        self.assertEqual(decode_packed["draft_tokens"][:3].tolist(), [7, 8, 9])
-        self.assertEqual(
-            decode_packed["draft_tokens"][3:6].tolist(), previous.next_draft_tokens[4].tolist()
+        decode_copy_plan = prepare(
+            include_context=False,
+            copier=DeviceCopier(copy_plan, buffers.input_ids_cuda.device),
         )
+        for label, result in (("step_inputs", decode_packed), ("copy_plan", decode_copy_plan)):
+            for name, expected in decode_plain.items():
+                self.assertTrue(torch.equal(result[name], expected), f"{label}:{name}")
+            # The first request is uploaded from the host, the second comes from
+            # the previous step, and the trailing graph padding is cleared.
+            self.assertEqual(result["input_ids"][:4].tolist(), [54, 7, 8, 9])
+            self.assertEqual(
+                result["input_ids"][4:8].tolist(), previous.new_tokens[:, 4, 0].tolist()
+            )
+            self.assertEqual(result["input_ids"][8:].tolist(), [0] * tokens_per_step)
+            self.assertEqual(result["draft_tokens"][:3].tolist(), [7, 8, 9])
+            self.assertEqual(
+                result["draft_tokens"][3:6].tolist(), previous.next_draft_tokens[4].tolist()
+            )
 
     @skip_ray
     def test_prepare_inputs_with_helix_parallelism(self) -> None:
