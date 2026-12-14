@@ -516,11 +516,13 @@ nothing. The time spent is reported as the
 - The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, as under Ray).
 
 PyTorch `trtllm-serve <model>` (HTTP and `--grpc`) and `disaggregated_mpi_worker`
-default `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE` to `auto` through `env_overrides`
-when unset in both the environment and the server config, except when
-`disaggregated_mpi_worker` hosts multiple server instances on the same physical
-node (which defaults to `0`). Encoder subcommands (`embeddings`, `rerank`, and
-`mm_embedding_serve`) keep `ModelLoader`'s default of `0`. If you launch multiple
+propagate the effective `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE` setting through
+`env_overrides` so existing MPI workers see the same mode as rank 0: an explicit
+server YAML `env_overrides` value takes precedence, then the CLI process
+environment, then the default (`auto`, or `0` when `disaggregated_mpi_worker`
+hosts multiple server instances on the same physical node). Encoder subcommands
+(`embeddings`, `rerank`, and `mm_embedding_serve`) keep `ModelLoader`'s default
+of `0`. If you launch multiple
 separate `trtllm-serve` processes on one physical host (for example, single-node
 disaggregated serving with separate processes or multiple replicas sharing a
 checkpoint), setting `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0` prevents one

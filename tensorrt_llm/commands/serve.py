@@ -666,19 +666,21 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
 def _apply_default_checkpoint_page_cache_release(llm_args: dict,
                                                  default_value: str = "auto"
                                                  ) -> None:
-    """Default TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE for PyTorch trtllm-serve.
+    """Propagate effective TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE via env_overrides.
 
-    Explicit values in ``llm_args["env_overrides"]`` or ``os.environ`` take
-    precedence.
+    Precedence is explicit ``llm_args["env_overrides"]`` (server YAML), then
+    the current process ``os.environ``, then ``default_value``. Forwarding the
+    effective value through ``env_overrides`` ensures existing MPI workers
+    observe the same setting as rank 0.
     """
-    if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in os.environ:
-        return
     overrides = llm_args.get("env_overrides")
     if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
         return
+    effective_value = os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV,
+                                     default_value)
     llm_args["env_overrides"] = {
         **(overrides or {}),
-        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: default_value,
+        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: effective_value,
     }
 
 
@@ -742,8 +744,6 @@ def launch_server(
             DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
             role,
         }
-
-    _apply_default_checkpoint_page_cache_release(llm_args, default_value="auto")
 
     backend = llm_args["backend"]
     model = served_model_name or llm_args["model"]
@@ -831,7 +831,15 @@ def launch_server(
                   llm_args, owns_engine=not multi_frontend.is_attached_frontend)
               as llm_args):
             if backend == 'pytorch':
+                llm_args = dict(llm_args)
                 llm_args.pop("build_config", None)
+                default_page_cache = ("0" if (os.environ.get(
+                    DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT
+                ) == "1" and os.environ.get(
+                    DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES) == "1")
+                                      else "auto")
+                _apply_default_checkpoint_page_cache_release(
+                    llm_args, default_value=default_page_cache)
                 llm = PyTorchLLM(**llm_args)
             else:
                 raise click.BadParameter(
@@ -3506,12 +3514,6 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
                                        "internal_request_auth_key", None)
     if internal_disagg_auth_key is not None:
         launch_kwargs["internal_disagg_auth_key"] = internal_disagg_auth_key
-
-    llm_args = dict(llm_args)
-    colocated = (os.environ.get(
-        DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES) == "1")
-    _apply_default_checkpoint_page_cache_release(
-        llm_args, default_value="0" if colocated else "auto")
 
     launch_server(host=server_cfg.hostname,
                   port=server_cfg.port,

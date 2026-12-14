@@ -144,26 +144,36 @@ def test_launch_server_defaults_page_cache_release_to_auto_for_pytorch(
     assert "env_overrides" not in caller_args
 
 
+@pytest.mark.parametrize("env_value", [None, "auto"], ids=["env-unset", "env-auto"])
 def test_launch_server_respects_explicit_env_overrides(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_value: str | None
 ) -> None:
-    _unset_env(monkeypatch, _ENV)
+    if env_value is None:
+        _unset_env(monkeypatch, _ENV)
+    else:
+        monkeypatch.setenv(_ENV, env_value)
     caller_overrides = {_ENV: "0", "OTHER_VAR": "x"}
 
     _, built_kwargs = _run_launch_server(monkeypatch, tmp_path, {"env_overrides": caller_overrides})
 
     assert built_kwargs["env_overrides"][_ENV] == "0"
     assert built_kwargs["env_overrides"]["OTHER_VAR"] == "x"
+    assert caller_overrides == {_ENV: "0", "OTHER_VAR": "x"}
 
 
-def test_launch_server_respects_process_environment(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("env_value", ["0", "auto", "1"])
+def test_launch_server_forwards_process_environment_to_env_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_value: str
 ) -> None:
-    monkeypatch.setenv(_ENV, "0")
+    monkeypatch.setenv(_ENV, env_value)
+    caller_overrides = {"OTHER_VAR": "x"}
+    caller_args: dict[str, Any] = {"env_overrides": caller_overrides}
 
-    _, built_kwargs = _run_launch_server(monkeypatch, tmp_path, {})
+    _, built_kwargs = _run_launch_server(monkeypatch, tmp_path, caller_args)
 
-    assert _ENV not in (built_kwargs.get("env_overrides") or {})
+    assert built_kwargs["env_overrides"][_ENV] == env_value
+    assert built_kwargs["env_overrides"]["OTHER_VAR"] == "x"
+    assert caller_overrides == {"OTHER_VAR": "x"}
 
 
 @pytest.mark.parametrize(
@@ -188,22 +198,66 @@ def test_serve_cli_defaults_page_cache_release_to_auto_for_http_and_grpc(
 
 
 @pytest.mark.parametrize(
-    "colocated_env, caller_overrides, expected",
+    "caller_overrides, expected",
     [
-        ("1", None, "0"),
-        ("0", None, "auto"),
-        ("1", {_ENV: "1"}, "1"),
+        (None, "auto"),
+        ({_ENV: "0", "OTHER_VAR": "x"}, "0"),
     ],
-    ids=["colocated-default-0", "dedicated-default-auto", "colocated-explicit-override"],
+    ids=["forwards-cli-env", "preserves-yaml-override-over-cli-env"],
+)
+def test_serve_cli_forwards_cli_env_and_preserves_yaml_override(
+    monkeypatch: pytest.MonkeyPatch,
+    caller_overrides: dict[str, str] | None,
+    expected: str,
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    caller_args: dict[str, Any] = {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1}
+    if caller_overrides is not None:
+        caller_args["env_overrides"] = dict(caller_overrides)
+
+    launched_llm_args = _run_serve_cli(
+        monkeypatch,
+        ["dummy/model", "--grpc", "--grpc-protocol", "openengine"],
+        caller_args,
+        protocol="openengine",
+    )
+
+    assert launched_llm_args["env_overrides"][_ENV] == expected
+    if caller_overrides is None:
+        assert "env_overrides" not in caller_args
+    else:
+        assert launched_llm_args["env_overrides"]["OTHER_VAR"] == "x"
+
+
+@pytest.mark.parametrize(
+    "colocated_env, caller_overrides, env_value, expected",
+    [
+        ("1", None, None, "0"),
+        ("0", None, None, "auto"),
+        ("1", {_ENV: "1"}, None, "1"),
+        ("1", None, "auto", "auto"),
+        ("1", {_ENV: "0"}, "auto", "0"),
+    ],
+    ids=[
+        "colocated-default-0",
+        "dedicated-default-auto",
+        "colocated-explicit-override",
+        "colocated-forwards-cli-env",
+        "colocated-yaml-override-beats-cli-env",
+    ],
 )
 def test_disaggregated_mpi_worker_client_sets_page_cache_default_by_colocation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     colocated_env: str,
     caller_overrides: dict[str, str] | None,
+    env_value: str | None,
     expected: str,
 ) -> None:
-    _unset_env(monkeypatch, _ENV)
+    if env_value is None:
+        _unset_env(monkeypatch, _ENV)
+    else:
+        monkeypatch.setenv(_ENV, env_value)
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0")
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, "1")
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
