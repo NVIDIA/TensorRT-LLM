@@ -281,7 +281,8 @@ Outcomes:
 
 Claims source files under `examples/visual_gen/`,
 `scripts/visualgen_eval/`, `tensorrt_llm/_torch/visual_gen/`,
-`tensorrt_llm/media/`, and `tensorrt_llm/visual_gen/` (excluding documentation,
+`tensorrt_llm/media/`, `tensorrt_llm/serve/api/visual_gen/`, and
+`tensorrt_llm/visual_gen/` (excluding documentation,
 which `DocsRule` handles). It also claims the exact generated schema
 `tensorrt_llm/schemas/trtllm-serve-visual-gen-config.schema.json`.
 Fused-DiT paths stay unclaimed:
@@ -328,11 +329,22 @@ scope downstream. Missing, unmapped or filtered required validation keeps
 `scope=None`. Public changes therefore get a wider
 test set than internal VG changes without requiring all unrelated GPU tests.
 
+Changes under the VisualGen HTTP serving package
+(`tensorrt_llm/serve/api/visual_gen/`) select VisualGen tests. Its references
+from outside the package are limited to the VisualGen composition root and
+launcher, the routing table, the lazy re-export in
+`tensorrt_llm.serve.openai_protocol`, and the VisualGen benchmark client.
+`tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py`
+asserts this (the static import graph, a runtime check per serving role and
+CLI entry point, and the placement of VisualGen tests under `visual_gen/`
+paths); if it fails, the prefix can no longer be treated as internal.
+
 Outcomes:
 
 - No VG source, imported catalog or shared native build changes → rule returns `None`.
 - VG source touched, all internal (`examples/visual_gen/**`,
-  `scripts/visualgen_eval/**`, or `tensorrt_llm/_torch/visual_gen/**`)
+  `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, or
+  `tensorrt_llm/serve/api/visual_gen/**`)
   → `scope=visualgenonly`;
   sanity off (VG changes don't affect wheel sanity); perfsanity on iff
   a matched block lives in `*perf_sanity*`.

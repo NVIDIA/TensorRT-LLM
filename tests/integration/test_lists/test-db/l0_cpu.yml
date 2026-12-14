@@ -179,8 +179,9 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
   - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
-  - unittest/api_stability
+  - unittest/api_stability --ignore=unittest/api_stability/visual_gen
   - unittest/api_stability/visual_gen/test_visual_gen_serve_api.py
+  - unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py
   - unittest/bindings
   - unittest/contracts/test_engine_v1_contract.py
   - unittest/executor/test_zmq_wire.py
@@ -365,7 +366,6 @@ l0_cpu:
   - unittest/llmapi/test_tokenizer_decode.py
   - unittest/llmapi/test_trtllm_serve_config_schemas.py
   - unittest/llmapi/test_utils.py
-  - unittest/llmapi/test_visual_gen_startup_shutdown.py
   - unittest/metrics/test_grafana_dashboard.py
   - unittest/metrics/test_collector.py
   - unittest/metrics/test_perf.py
