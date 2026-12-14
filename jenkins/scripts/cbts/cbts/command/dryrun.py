@@ -23,6 +23,10 @@ Each commit is replayed with its own snapshot of
 (extracted via `git show`), so the result reflects what CBTS would have
 decided at the time the PR landed.
 
+Snapshots that predate the JSON stage config fall back to the snapshot's own
+`jenkins/scripts/cbts` package and `jenkins/L0_Test.groovy`, i.e. historical rules rather
+than today's; such results carry `_legacy_snapshot_cbts: true`.
+
 Examples:
 --------
 Reproduce `cbts_dryrun/` (tests-only PRs in the last 500 commits)::
@@ -76,6 +80,9 @@ DEFAULT_REPO_ROOT = THIS_FILE.parents[5]  # repo root
 
 TEST_DB_REL = "tests/integration/test_lists/test-db"
 STAGE_CONFIG_REL = "jenkins/scripts/test_stage_configs.json"
+# Snapshots older than the JSON stage-config migration define stages in this Groovy file.
+LEGACY_GROOVY_REL = "jenkins/L0_Test.groovy"
+LEGACY_CBTS_OUTER_REL = "jenkins/scripts/cbts"
 PR_RE = re.compile(r"\(#(\d+)\)\s*$")
 
 
@@ -137,12 +144,22 @@ def _resolve_pr(subject: str, sha: str) -> tuple[str, str]:
 
 
 def _run_cbts(
-    payload: dict, test_db: Path, stage_config: Path, repo: Path, coverage_db: Optional[str] = None
+    payload: dict,
+    test_db: Path,
+    stage_config: Path,
+    repo: Path,
+    coverage_db: Optional[str] = None,
+    *,
+    legacy: bool = False,
 ) -> dict:
     """Invoke `cbts.command main` as a subprocess against one payload and parse its decision JSON.
 
-    Always targets the current checkout's `cbts` package (not the replayed worktree's), so a
+    By default targets the current checkout's `cbts` package (not the replayed worktree's), so a
     replay evaluates today's rules against a historical diff, not historical rules.
+
+    With `legacy=True` (snapshot predates the JSON stage config), runs the snapshot's own `cbts`
+    package from `repo` and passes `stage_config` (the snapshot's Groovy file) via the old
+    `--groovy-file` flag, since today's CLI can no longer parse Groovy.
     """
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(payload, f)
@@ -157,10 +174,11 @@ def _run_cbts(
         str(repo),
         "--test-db",
         str(test_db),
-        "--stage-config-file",
+        "--groovy-file" if legacy else "--stage-config-file",
         str(stage_config),
     ]
-    env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
+    outer_dir = repo / LEGACY_CBTS_OUTER_REL if legacy else CBTS_OUTER_DIR
+    env = dict(os.environ, PYTHONPATH=str(outer_dir))
     if coverage_db:
         argv += ["--coverage-db", coverage_db]
     try:
@@ -225,6 +243,10 @@ def _fmt_summary(
     if dropped:
         lines.append(f"coverage dropped stages ({len(dropped)}, emptied -> not run):")
         lines.extend(f"  - {s}" for s in dropped)
+    if result.get("_legacy_snapshot_cbts"):
+        lines.append(
+            "note: replayed with the snapshot's own (Groovy-based) CBTS, not current rules"
+        )
     lines.append("reasons:")
     for r in result.get("reasons", []):
         if isinstance(r, dict):
@@ -308,8 +330,19 @@ def _cbts_for_snapshot(
         try:
             test_db = wt / TEST_DB_REL
             stage_config = wt / STAGE_CONFIG_REL
+            legacy = not stage_config.is_file()
+            if legacy:
+                stage_config = wt / LEGACY_GROOVY_REL
+                if not stage_config.is_file() or not (wt / LEGACY_CBTS_OUTER_REL / "cbts").is_dir():
+                    return {
+                        "_error": f"snapshot {tip_sha[:8]} has neither {STAGE_CONFIG_REL} "
+                        f"nor a Groovy-based CBTS ({LEGACY_GROOVY_REL}, {LEGACY_CBTS_OUTER_REL}); "
+                        "cannot replay"
+                    }
             shared_out = wt / "cbts_test_db"
-            result = _run_cbts(payload, test_db, stage_config, wt, coverage_db)
+            result = _run_cbts(payload, test_db, stage_config, wt, coverage_db, legacy=legacy)
+            if legacy and "_error" not in result:
+                result["_legacy_snapshot_cbts"] = True
             if shared_out.exists():
                 for yml in shared_out.glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
