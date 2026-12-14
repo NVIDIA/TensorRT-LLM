@@ -21,7 +21,6 @@ import ast
 import dataclasses
 import functools
 import inspect
-import os
 import pickle
 import sys
 import traceback
@@ -925,7 +924,6 @@ _COMBINE_RUNG_TOKENS = ((1000, 1024), (1664, 2048))
 def _run_quantized_combine() -> None:
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
-    os.environ["MEGAMOE_COMBINE_FORMAT"] = "16e2m1xbf16"
     rank, world_size = mpi_rank(), mpi_world_size()
     torch.cuda.set_device(rank)
     mapping = Mapping(
@@ -953,7 +951,12 @@ def _run_quantized_combine() -> None:
         max_num_tokens=max_rung,
         moe_max_num_tokens=max_rung,
     )
-    with torch.device(f"cuda:{rank}"), torch.inference_mode():
+    with (
+        torch.device(f"cuda:{rank}"),
+        torch.inference_mode(),
+        pytest.MonkeyPatch.context() as env,
+    ):
+        env.setenv("MEGAMOE_COMBINE_FORMAT", "16e2m1xbf16")
         torch.manual_seed(1701)
         quantizer = NVFP4QuantizeUtil(
             num_experts=_NUM_EXPERTS,

@@ -96,12 +96,12 @@ def _kill_pid_dir(pid_dir: str) -> None:
             pass
 
 
-def _run_pool(pid_dir: str) -> None:
+def _run_pool(pid_dir: str, run) -> None:
     _configure_mpi_pickle()
     executor = MPIPoolExecutor(
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path, pid_dir)
     )
-    _run_on_workers(executor, _run, _WORLD_SIZE, pid_dir, _RUN_TIMEOUT_S)
+    _run_on_workers(executor, run, _WORLD_SIZE, pid_dir, _RUN_TIMEOUT_S)
 
 
 def _run_on_workers(executor, run, ranks: int, pid_dir: str, timeout_s: float) -> None:
@@ -719,6 +719,10 @@ def test_mpi_pickle_isolation_and_fresh_worker_init(tmp_path) -> None:
     reason=f"Requires {_WORLD_SIZE} SM100/SM103/SM107 GPUs",
 )
 def test_megamoe_adaptive_route_matches(tmp_path) -> None:
+    _run_isolated_pool(tmp_path, _run)
+
+
+def _run_isolated_pool(tmp_path, run) -> None:
     import subprocess
 
     if mpi_world_size() > 1:
@@ -729,11 +733,11 @@ def test_megamoe_adaptive_route_matches(tmp_path) -> None:
         "mod = importlib.util.module_from_spec(spec)\n"
         "sys.modules['e2e_coord'] = mod\n"
         "spec.loader.exec_module(mod)\n"
-        "mod._run_pool(sys.argv[2])\n"
+        "mod._run_pool(sys.argv[2], getattr(mod, sys.argv[3]))\n"
     )
     try:
         subprocess.run(
-            [sys.executable, "-c", coord_code, __file__, str(tmp_path)],
+            [sys.executable, "-c", coord_code, __file__, str(tmp_path), run.__name__],
             env=_isolated_mpi_env(),
             check=True,
             timeout=_RUN_TIMEOUT_S + 60,
@@ -779,17 +783,12 @@ def test_a_rank_that_fails_or_hangs_ends_the_run_and_its_workers(tmp_path, fails
             worker.wait()
 
 
-if torch.cuda.is_available():
-    # The 4-GPU MoE cases' shared pool; test_moe_module queries the device when imported.
-    from _torch.moe.test_moe_module import moe_multi_gpu_executor  # noqa: F401
-
-
 # Adaptive routing with a fused shared expert
 
 
-def _adaptive_shared_worker(real_requests_by_rank: tuple) -> None:
+def _adaptive_shared_worker() -> None:
     try:
-        _adaptive_shared_worker_impl(real_requests_by_rank)
+        _adaptive_shared_worker_impl(_REAL_REQUESTS)
     except Exception:
         traceback.print_exc()
         raise
@@ -870,11 +869,10 @@ def _adaptive_shared_worker_impl(real_requests_by_rank: tuple) -> None:
 
 @requires_blackwell
 @pytest.mark.skipif(torch.cuda.device_count() < _WORLD, reason=f"needs {_WORLD} GPUs")
-@pytest.mark.threadleak(enabled=False)  # the pool's manager thread persists by design
-def test_an_adaptive_route_keeps_the_fused_shared_experts_live_rows(moe_multi_gpu_executor) -> None:
+@pytest.mark.threadleak(enabled=False)
+def test_an_adaptive_route_keeps_the_fused_shared_experts_live_rows(tmp_path) -> None:
     """A layer whose fused shared expert bounds its rows by the live-row word, under an adaptive
     load balancer whose routes its dispatch router maps: its live rows return what the same layer
     without the balancer returns, its padding rows are zero, and its statistics count the live
     rows' routes alone."""
-    results = list(moe_multi_gpu_executor.map(_adaptive_shared_worker, [_REAL_REQUESTS] * _WORLD))
-    assert results == [None] * _WORLD
+    _run_isolated_pool(tmp_path, _adaptive_shared_worker)

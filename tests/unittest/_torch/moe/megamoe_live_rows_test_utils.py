@@ -3,7 +3,6 @@
 """Four-rank MegaMoE layer and observations for live-row tests."""
 
 import contextlib
-import os
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -74,6 +73,15 @@ def _megamoe_layer(
     """One MegaMoE CuteDSL layer on this rank, the same inputs and weights on every rank; with
     ``adaptive``, under an adaptive load balancer with two spare slots per rank, its routes mapped
     in the dispatch router (home route tables), and the balancer is yielded too."""
+    with pytest.MonkeyPatch.context() as env:
+        env.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+        env.setenv("MEGAMOE_COMBINE_FORMAT", combine_format)
+        with _create_megamoe_layer(routing, rows, adaptive) as layer:
+            yield layer
+
+
+@contextmanager
+def _create_megamoe_layer(routing: str, rows: int, adaptive: bool):
     from _torch.moe.moe_test_utils import MoeTestFamily
     from _torch.moe.quantize_utils import FP8BlockScalesQuantizeUtil, get_test_quant_params
     from _torch.moe.test_moe_module import (
@@ -95,8 +103,6 @@ def _megamoe_layer(
     from tensorrt_llm._torch.utils import ActivationType
     from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-    os.environ.pop("TRTLLM_FORCE_COMM_METHOD", None)
-    os.environ["MEGAMOE_COMBINE_FORMAT"] = combine_format
     rank = mpi_rank()
     mapping = _create_mapping_for_parallel_mode(_WORLD, "DEP")
     mapping.rank = rank
