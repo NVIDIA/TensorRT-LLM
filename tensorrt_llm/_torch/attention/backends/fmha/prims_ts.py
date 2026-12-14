@@ -76,12 +76,14 @@ def _rebind_decode_plan(wrapper: BatchDecodePagedTSWrapper, root_bytes: torch.Te
     offsets, and attention sinks are compiled out. Returns False, leaving the plan unchanged, when
     the scratch does not fit.
     """
-    from tensorrt_llm._torch.attention.backends.prims_ts.decode import (
-        _bind_decode_workspace,
-        _validate_workspace_buffer,
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.workspace import (
+        validate_workspace_buffer,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.launch import (
+        bind_decode_workspace,
     )
 
-    state = wrapper._plan_state
+    state = wrapper.plan_state
     scratch_bytes = state.workspace_buffer.numel() * state.workspace_buffer.element_size()
     # The tail prepare_workspace reserves for this batch's scratch (_get_decode_workspace).
     offset = (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
@@ -89,15 +91,15 @@ def _rebind_decode_plan(wrapper: BatchDecodePagedTSWrapper, root_bytes: torch.Te
         return False
     buffer = root_bytes[offset : offset + scratch_bytes]
     try:
-        _validate_workspace_buffer(
+        validate_workspace_buffer(
             buffer, device=state.device, required_bytes=state.workspace_layout.total_bytes
         )
     except ValueError:
         return False
-    wrapper._plan_state = dataclasses.replace(
+    wrapper.plan_state = dataclasses.replace(
         state,
         workspace_buffer=buffer,
-        workspace=_bind_decode_workspace(buffer, state.workspace_layout),
+        workspace=bind_decode_workspace(buffer, state.workspace_layout),
     )
     return True
 
@@ -110,20 +112,24 @@ def _rebind_mla_decode_plan(
     MLA planning initializes no scratch either. Returns False, leaving the plan unchanged, when
     the scratch does not fit.
     """
-    from tensorrt_llm._torch.attention.backends.prims_ts.decode import _validate_workspace_buffer
-    from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import _bind_mla_workspace
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.workspace import (
+        validate_workspace_buffer,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode.launch import (
+        bind_mla_workspace,
+    )
 
-    state = wrapper._plan_state
+    state = wrapper.plan_state
     try:
-        _validate_workspace_buffer(
+        validate_workspace_buffer(
             root_bytes, device=state.device, required_bytes=state.workspace_layout.total_bytes
         )
     except ValueError:
         return False
-    wrapper._plan_state = dataclasses.replace(
+    wrapper.plan_state = dataclasses.replace(
         state,
         workspace_buffer=root_bytes,
-        workspace_views=_bind_mla_workspace(root_bytes, state.workspace_layout),
+        workspace_views=bind_mla_workspace(root_bytes, state.workspace_layout),
     )
     return True
 
@@ -1982,7 +1988,7 @@ class PrimsTSFmha(PhasedFmha):
             softmax_scale=softmax_scale,
             output_scale=output_scale,
         )
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         if plan_state is None:
             raise RuntimeError("PrimTS decode wrapper has no compiled plan.")
         # Only the fused global-memory reducer consumes the split-KV counter.

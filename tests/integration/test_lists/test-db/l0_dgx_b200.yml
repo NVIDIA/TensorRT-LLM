@@ -55,6 +55,7 @@ l0_dgx_b200:
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-VANILLA] TIMEOUT (30)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_multi_gpu[flux2-tp2] TIMEOUT (20)
   - unittest/_torch/visual_gen/multi_gpu/test_block_causal_attention_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_sim_ulysses.py
   - unittest/_torch/visual_gen/multi_gpu/test_parallel_attention.py
   - unittest/_torch/visual_gen/multi_gpu/test_parallel_group_norm.py
   - unittest/_torch/visual_gen/multi_gpu/test_parallel_vae.py

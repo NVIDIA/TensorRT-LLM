@@ -348,6 +348,12 @@ class _ResolvedRequest:
     max_sequence_length: int
     frame_rate: float
     use_system_prompt: bool
+    use_duration_template: Optional[bool]
+    """Whether the duration sentence is appended to the prompt; ``None`` for an action
+    request, whose prompt takes no metadata sentence."""
+    use_resolution_template: Optional[bool]
+    """Whether the resolution sentence is appended to the prompt; ``None`` for an
+    action request."""
     enable_audio: bool
     image: Any
     domain_name: Optional[str]
@@ -608,11 +614,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 if PipelineComponent.VAE.value in self.offloader.requested_components()
                 else device
             )
-            self.vae = load_wan_vae(
-                checkpoint_dir,
-                vae_device,
-                dtype=torch.bfloat16,
-            )
+            self.vae = self._load_vae(checkpoint_dir, vae_device)
 
             self.transformer.temporal_compression_factor = self.vae_scale_factor_temporal
 
@@ -673,6 +675,9 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         if self.vae_scale_factor_spatial is not None:
             self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
 
+    def _load_vae(self, checkpoint_dir: str, device: torch.device) -> nn.Module:
+        return load_wan_vae(checkpoint_dir, device, dtype=torch.bfloat16)
+
     @property
     def default_warmup_resolutions(self):
         video = self.default_generation_params
@@ -704,7 +709,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         these fields supported during request validation.
         """
         params = self.resolver.request(RequestParameters(mode="video"))
-        return {k: getattr(params, k) for k in COSMOS3_DEFAULTS[self.family]["video"]}
+        return {k: getattr(params, k) for k in COSMOS3_DEFAULTS[self.resolver.row]["video"]}
 
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         """Cosmos3 rejects unusable request content with ``ValueError`` and
@@ -714,10 +719,10 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
 
     @property
     def extra_param_specs(self):
-        # ``use_system_prompt`` keeps its None default here on purpose: the
-        # executor materializes these into every request, so publishing the
-        # checkpoint's boolean would destroy "unset" before forward() can
-        # resolve it by mode. The checkpoint value lives in the resolver.
+        # ``use_system_prompt`` and the two prompt template flags keep their None
+        # default here on purpose: the executor materializes these into every
+        # request, so publishing a boolean would destroy "unset" before forward()
+        # can resolve it by mode. Their values live in the resolver.
         specs = dict(COSMOS3_EXTRA_SPECS)
         if self.resolver.policy_defaults:
             specs["action_mode"] = specs["action_mode"].model_copy(
@@ -872,8 +877,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         checkpoint_shift = getattr(self.sampling, "checkpoint_flow_shift", None)
         if checkpoint_shift is not None:
             shifts.add(float(checkpoint_shift))
-        rows = [*COSMOS3_DEFAULTS.get(self.family, {}).get("transfer", {}).values()]
-        for row in COSMOS3_OVERRIDES.get(self.family, {}).values():
+        rows = [*COSMOS3_DEFAULTS[self.resolver.row]["transfer"].values()]
+        for row in COSMOS3_OVERRIDES.get(self.resolver.row, {}).values():
             rows.append({name: override.value for name, override in row.items()})
         for row in rows:
             if row.get("flow_shift") is not None:
@@ -1016,15 +1021,9 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             seed=req.params.seed,
             max_sequence_length=req.params.max_sequence_length,
             frame_rate=frame_rate,
-            use_duration_template=extra_params.get(
-                "use_duration_template",
-                COSMOS3_EXTRA_SPECS["use_duration_template"].default,
-            ),
-            use_resolution_template=extra_params.get(
-                "use_resolution_template",
-                COSMOS3_EXTRA_SPECS["use_resolution_template"].default,
-            ),
-            # None = unset; forward() resolves it by mode / checkpoint.
+            # None = unset; forward() resolves these by mode / checkpoint.
+            use_duration_template=extra_params.get("use_duration_template"),
+            use_resolution_template=extra_params.get("use_resolution_template"),
             use_system_prompt=extra_params.get("use_system_prompt"),
             use_guardrails=extra_params.get("use_guardrails", True),
             enable_audio=extra_params.get("enable_audio", False),
@@ -1152,18 +1151,15 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         top = max((resize_h - height) // 2, 0)
         return image.crop((left, top, left + width, top + height))
 
-    @nvtx_range("_tokenize_prompt", color="blue")
-    def _tokenize_prompt(
+    def _prompt_token_ids(
         self,
         text: str,
         max_sequence_length: int,
         use_system_prompt: bool = False,
         system_prompt: Optional[str] = None,
-    ):
-        """Tokenize a prompt using the Qwen2 chat template.
-
-        Returns (input_ids, attention_mask) as [1, S] tensors on device.
-        """
+    ) -> list[int]:
+        """Token ids of a prompt under the Qwen2 chat template, cut to
+        ``max_sequence_length`` including the two closing tokens. Unpadded."""
         conversations = (
             [{"role": "system", "content": system_prompt or COSMOS3_DEFAULT_SYSTEM_PROMPT}]
             if use_system_prompt
@@ -1186,6 +1182,23 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         token_ids = token_ids[: max_sequence_length - reserved_tokens]
         token_ids.append(self.tokenizer.eos_token_id)  # 151645
         token_ids.append(self.tokenizer.convert_tokens_to_ids("<|vision_start|>"))  # 151652
+        return token_ids
+
+    @nvtx_range("_tokenize_prompt", color="blue")
+    def _tokenize_prompt(
+        self,
+        text: str,
+        max_sequence_length: int,
+        use_system_prompt: bool = False,
+        system_prompt: Optional[str] = None,
+    ):
+        """Tokenize a prompt using the Qwen2 chat template.
+
+        Returns (input_ids, attention_mask) as [1, S] tensors on device.
+        """
+        token_ids = self._prompt_token_ids(
+            text, max_sequence_length, use_system_prompt, system_prompt
+        )
         seq_len = len(token_ids)
 
         # Pad to max_sequence_length. TRT's shared denoiser concatenates CFG
@@ -1331,9 +1344,10 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
     # VAE decode
     # =========================================================================
 
-    def _decode_latents_raw(self, latents):
+    def _scale_latents_for_decode(self, latents):
+        """Latents as the VAE decoder expects them: the checkpoint's per-channel
+        statistics undone, or its scaling factor."""
         latents = latents.to(self.vae.dtype)
-
         if hasattr(self.vae.config, "latents_mean") and hasattr(self.vae.config, "latents_std"):
             if not hasattr(self, "_latents_mean"):
                 self._latents_mean = (
@@ -1346,11 +1360,12 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     .view(1, -1, 1, 1, 1)
                     .to(self.device, self.vae.dtype)
                 )
-            latents = (latents * self._latents_std) + self._latents_mean
-        else:
-            scaling_factor = getattr(self.vae.config, "scaling_factor", 1.0)
-            latents = latents / scaling_factor
+            return (latents * self._latents_std) + self._latents_mean
+        scaling_factor = getattr(self.vae.config, "scaling_factor", 1.0)
+        return latents / scaling_factor
 
+    def _decode_latents_raw(self, latents):
+        latents = self._scale_latents_for_decode(latents)
         with self.offloader.context_if_requested(PipelineComponent.VAE.value):
             return self.vae.decode(latents, return_dict=False)[0]
 
@@ -1642,6 +1657,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         max_sequence_length: Optional[int],
         frame_rate: Optional[float],
         use_system_prompt: Optional[bool],
+        use_duration_template: Optional[bool],
+        use_resolution_template: Optional[bool],
         enable_audio: bool,
         output_type: str,
         video: Optional[bytes],
@@ -1694,6 +1711,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 flow_shift=flow_shift,
                 max_sequence_length=max_sequence_length,
                 use_system_prompt=use_system_prompt,
+                use_duration_template=use_duration_template,
+                use_resolution_template=use_resolution_template,
                 raw_action_dim=raw_action_dim,
                 action_chunk_size=action_chunk_size,
                 action_resolution=action_resolution,
@@ -1833,6 +1852,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             max_sequence_length=max_sequence_length,
             frame_rate=frame_rate,
             use_system_prompt=use_system_prompt,
+            use_duration_template=params.use_duration_template,
+            use_resolution_template=params.use_resolution_template,
             enable_audio=enable_audio,
             image=image,
             domain_name=domain_name,
@@ -1869,26 +1890,18 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             torch.distributed.broadcast(text_blocked, src=0)
         return bool(text_blocked.item())
 
-    def _tokenize_request_prompts(
+    def _request_prompts(
         self,
         request: _ResolvedRequest,
         prompt: list[str],
         negative_prompt: Optional[str],
-        *,
-        use_duration_template: bool,
-        use_resolution_template: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply request metadata and tokenize the conditional pair."""
-        if negative_prompt is None:
-            negative_prompt = (
-                ""
-                if request.action_mode == ACTION_MODE_POLICY
-                else default_negative_prompt(request.output_type)
-            )
-
+    ) -> tuple[list[str], Optional[str], str]:
+        """``(prompt, negative_prompt, system_prompt)`` as the tokenizer takes them, with
+        the metadata sentences the request resolved to applied to both prompts. A
+        ``negative_prompt`` of ``None`` stays ``None``."""
         if not request.do_action:
-            duration_template = COSMOS3_DURATION_TEMPLATE if use_duration_template else None
-            if use_resolution_template:
+            duration_template = COSMOS3_DURATION_TEMPLATE if request.use_duration_template else None
+            if request.use_resolution_template:
                 resolution_template = (
                     COSMOS3_IMAGE_RESOLUTION_TEMPLATE
                     if request.is_t2i
@@ -1897,16 +1910,17 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             else:
                 resolution_template = None
 
-            negative_prompt = self._apply_metadata_templates(
-                negative_prompt,
-                height=request.height,
-                width=request.width,
-                num_frames=request.num_frames,
-                frame_rate=request.frame_rate,
-                duration_template=duration_template,
-                resolution_template=resolution_template,
-                force_duration_template=False,
-            )
+            if negative_prompt is not None:
+                negative_prompt = self._apply_metadata_templates(
+                    negative_prompt,
+                    height=request.height,
+                    width=request.width,
+                    num_frames=request.num_frames,
+                    frame_rate=request.frame_rate,
+                    duration_template=duration_template,
+                    resolution_template=resolution_template,
+                    force_duration_template=False,
+                )
             prompt = [
                 self._format_prompt_with_metadata(
                     value,
@@ -1923,6 +1937,24 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         logger.info(f"Prompt with metadata: '{prompt}'")
         system_prompt = (
             COSMOS3_T2I_SYSTEM_PROMPT if request.is_t2i else COSMOS3_DEFAULT_SYSTEM_PROMPT
+        )
+        return prompt, negative_prompt, system_prompt
+
+    def _tokenize_request_prompts(
+        self,
+        request: _ResolvedRequest,
+        prompt: list[str],
+        negative_prompt: Optional[str],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply request metadata and tokenize the conditional pair."""
+        if negative_prompt is None:
+            negative_prompt = (
+                ""
+                if request.action_mode == ACTION_MODE_POLICY
+                else default_negative_prompt(request.output_type)
+            )
+        prompt, negative_prompt, system_prompt = self._request_prompts(
+            request, prompt, negative_prompt
         )
         cond_ids, cond_mask = self._tokenize_prompt(
             prompt[0],
@@ -2453,8 +2485,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         seed: int = 42,
         max_sequence_length: Optional[int] = None,
         frame_rate: Optional[float] = None,
-        use_duration_template: bool = COSMOS3_EXTRA_SPECS["use_duration_template"].default,
-        use_resolution_template: bool = COSMOS3_EXTRA_SPECS["use_resolution_template"].default,
+        use_duration_template: Optional[bool] = None,
+        use_resolution_template: Optional[bool] = None,
         use_system_prompt: Optional[bool] = None,
         use_guardrails: bool = COSMOS3_EXTRA_SPECS["use_guardrails"].default,
         enable_audio: bool = COSMOS3_EXTRA_SPECS["enable_audio"].default,
@@ -2486,7 +2518,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         ``use_system_prompt=None`` means "unset": V2V always uses the system
         prompt, and every other mode takes the checkpoint-declared default, so
         warmup and other direct callers build the same prompt as served
-        requests.
+        requests. ``use_duration_template`` and ``use_resolution_template`` of
+        ``None`` take the default of the checkpoint's row for the kind of request.
         """
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
@@ -2503,6 +2536,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             max_sequence_length=max_sequence_length,
             frame_rate=frame_rate,
             use_system_prompt=use_system_prompt,
+            use_duration_template=use_duration_template,
+            use_resolution_template=use_resolution_template,
             enable_audio=enable_audio,
             output_type=output_type,
             video=video,
@@ -2540,8 +2575,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 num_inference_steps=request.num_inference_steps,
                 max_sequence_length=request.max_sequence_length,
                 use_system_prompt=request.use_system_prompt,
-                use_duration_template=False,
-                use_resolution_template=False,
+                use_duration_template=request.use_duration_template,
+                use_resolution_template=request.use_resolution_template,
                 seed=seed,
                 frame_rate=request.frame_rate,
                 num_frames=request.num_frames,
@@ -2555,11 +2590,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         generator = make_noise_generator(seed, self.device)
         logger.info("Tokenizing prompts...")
         cond_ids, cond_mask, uncond_ids, uncond_mask = self._tokenize_request_prompts(
-            request,
-            prompt,
-            negative_prompt,
-            use_duration_template=use_duration_template,
-            use_resolution_template=use_resolution_template,
+            request, prompt, negative_prompt
         )
 
         prepared = self._prepare_request_latents(
