@@ -27,6 +27,7 @@ from test_common.llm_stubs import ExecutorStubLLM, RecordingInputProcessor
 from transformers import LlamaConfig
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, _read_config_eos_token_id
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -709,17 +710,41 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
 _JSON_SCHEMA_GUIDE = GuidedDecodingParams(json={"type": "object"})
 
 
-def test_generate_rejects_mixed_guided_batch_without_backend_before_submission() -> None:
+@pytest.mark.parametrize("sampling_form", ["per-prompt", "broadcast"])
+def test_generate_rejects_mixed_guided_batch_without_backend_before_submission(
+    sampling_form: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     processor = RecordingInputProcessor()
-    sampling_params = [
-        SamplingParams(end_id=2),
-        SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE),
-    ]
-    with ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
-        with pytest.raises(ValueError, match="guided_decoding_backend"):
-            llm.generate(["first", "second"], sampling_params=sampling_params, use_tqdm=False)
-        assert len(llm._stub_executor.submitted_sampling_params) == 0
-        assert processor.calls == []
+    guided_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
+    sampling_params = (
+        guided_params if sampling_form == "broadcast" else [SamplingParams(end_id=2), guided_params]
+    )
+    handles = [SharedTensorContainer.from_tensor(torch.ones(4)).dump_to_dict() for _ in range(2)]
+    handoffs = [DisaggregatedParams(multimodal_embedding_handles=[handle]) for handle in handles]
+    release_dict = Mock(wraps=SharedTensorContainer.release_dict)
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", release_dict)
+
+    try:
+        with ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
+            with pytest.raises(ValueError, match="guided_decoding_backend"):
+                llm.generate(
+                    ["first", "second"],
+                    sampling_params=sampling_params,
+                    disaggregated_params=handoffs,
+                    use_tqdm=False,
+                )
+            assert len(llm._stub_executor.submitted_sampling_params) == 0
+            assert processor.calls == []
+            release_dict.assert_not_called()
+            assert [handoff.multimodal_embedding_handles for handoff in handoffs] == [
+                [handle] for handle in handles
+            ]
+    finally:
+        for handle in handles:
+            if not any(
+                release_call.args[0] is handle for release_call in release_dict.call_args_list
+            ):
+                SharedTensorContainer.release_dict(handle)
 
 
 @pytest.mark.parametrize(

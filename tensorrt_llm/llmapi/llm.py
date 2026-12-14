@@ -965,6 +965,10 @@ class BaseLLM:
         """Generate output for the given prompts in the synchronous mode.
         Synchronous generation accepts either single prompt or batched prompts.
 
+        If guided-decoding batch preflight rejects, no request is dispatched and
+        the caller retains all multimodal exports. Once individual requests are
+        dispatched, their export ownership follows ``generate_async()``.
+
         Args:
             inputs (tensorrt_llm.inputs.data.GenerationInputs, Sequence[tensorrt_llm.inputs.data.GenerationInputs]): The prompt text, token ids, or prompt embeddings.
                 It can be single prompt or batched prompts.
@@ -1040,16 +1044,21 @@ class BaseLLM:
                     f"does not match number of prompts ({len(request_inputs_list)})"
                 )
 
-        if (isinstance(sampling_params, list) and len(request_inputs_list) > 1
+        if (isinstance(sampling_params,
+                       (SamplingParams, list)) and len(request_inputs_list) > 1
                 and not self._encode_only and self._executor is not None
                 and not self._executor.is_shutdown()):
-            for request_sampling_params in sampling_params[:len(
-                    request_inputs_list)]:
-                if request_sampling_params is None:
-                    continue
-                if not isinstance(request_sampling_params, SamplingParams):
-                    break
-                self._validate_guided_decoding_backend(request_sampling_params)
+            if isinstance(sampling_params, SamplingParams):
+                self._validate_guided_decoding_backend(sampling_params)
+            else:
+                for request_sampling_params in sampling_params[:len(
+                        request_inputs_list)]:
+                    if request_sampling_params is None:
+                        continue
+                    if not isinstance(request_sampling_params, SamplingParams):
+                        break
+                    self._validate_guided_decoding_backend(
+                        request_sampling_params)
 
         futures = []
         for i, request_input in enumerate(request_inputs_list):
