@@ -78,7 +78,6 @@ l0_a100:
     - unittest/_torch/modeling/test_modeling_parakeet.py
     - unittest/_torch/modeling/test_modeling_radio.py
     - unittest/_torch/modeling/test_modeling_minicpmv4_6.py
-    - unittest/_torch/modeling/test_multimodal_encoder_mixin.py
     - unittest/_torch/modeling/test_modeling_qwen3.py
     - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py
     - unittest/_torch/modeling/test_modeling_qwen3vl.py
@@ -129,12 +128,10 @@ l0_a100:
     - unittest/_torch/models/test_qwen3_next_moe_quant.py
     - unittest/_torch/models/test_qwen3_next_eager_fusion.py
     - unittest/_torch/weight_sharing
-    - unittest/others/test_cache_transceiver_precheck_config.py
     - unittest/others/test_cuda_architecture_check.py
     - unittest/others/test_import_cuda_context.py
     - unittest/others/test_lora_manager.py
     - unittest/others/test_tracing.py
-    - unittest/others/test_transformers_serialization.py
     - unittest/grpc/test_grpc_optional.py
     - unittest/grpc/smg/test_smg.py
     # OpenEngine capability conformance needs real loaded models: a stub would
@@ -199,7 +196,6 @@ l0_a100:
     - unittest/_torch/visual_gen/test_profiler.py
     - unittest/_torch/visual_gen/test_sleep_gpu.py
     - unittest/visual_gen/test_executor_shared_tensor_ipc.py
-    - unittest/visual_gen/test_iteration_stats.py
     - unittest/visual_gen/test_media_encoding.py
     - unittest/_torch/visual_gen/test_qwen_image_pipeline_config.py
     - unittest/_torch/visual_gen/test_qwen_image_layered_pipeline_config.py
@@ -210,13 +206,9 @@ l0_a100:
     - unittest/llmapi/test_llm_prompt_embeds.py
     - unittest/llmapi/test_llm_prompt_embeds_vlm.py
     # executor
-    - unittest/executor/test_spec_dec_stats_pairing.py
-    - unittest/executor/test_spec_decode_stats_payload.py
     - unittest/executor/test_proxy_postproc_terminate.py
     - unittest/executor/test_proxy_profile_sync.py
     # trtllm-serve CPU-only
-    - unittest/llmapi/apps/test_encode_batcher.py
-    - unittest/_torch/modeling/test_modeling_qwen3_reranker.py
     - unittest/llmapi/test_rerank_arch_routing.py
     - unittest/llmapi/test_reranker.py
     # usage telemetry
@@ -314,8 +306,6 @@ l0_a100:
     # third-party policy checks CPU-only
     - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
     - thirdparty/test_git_modules.py::test_gitmodules
-    # helper-script unit tests (CPU-only, ~3s)
-    - unittest/scripts
     - unittest/kv_cache_manager_v2_tests
     - unittest/bindings
 - condition:
