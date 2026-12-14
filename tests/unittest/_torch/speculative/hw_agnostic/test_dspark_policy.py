@@ -13,6 +13,8 @@ from tensorrt_llm._torch.speculative.dspark_verify import (
     _exact_cell_geometry,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _config() -> DSparkScheduleConfig:
     return DSparkScheduleConfig(block_size=5, min_verify_len=1)
