@@ -988,6 +988,13 @@ def test_sparse_offload_admission_fails_only_prefill_request(
             (5, float("nan")),
             "Embedding bias values must be finite",
         ),
+        ("attr_10", 9, (float("nan"), 1.0), "Embedding bias index must be in [0, 9]"),
+        (
+            "resized_wrapper_no_contract",
+            151649,
+            (float("nan"), 1.0),
+            "Embedding bias index must be non-negative",
+        ),
         (
             "resized_wrapper_with_contract",
             151649,

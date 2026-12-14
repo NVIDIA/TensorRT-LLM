@@ -3876,6 +3876,29 @@ def test_embedding_bias_cache_bounded_flushes_and_logits(
     assert tokens == [0, 0, 19, 42, 42]
     torch.testing.assert_close(logits, expected)
 
+    # Interleaved [biased, unbiased multi-step, biased]: middle unbiased rows stay untouched
+    # and the trailing biased request receives its bias on its own rows.
+    req_sparse2 = _make_embedding_bias_request(request_id=12, slot=5, embedding_bias=sparse_bias)
+    req_unbiased2 = _make_embedding_bias_request(request_id=11, slot=6, embedding_bias=None)
+    req_unbiased2.py_draft_tokens = [0]
+    req_dense2 = _make_embedding_bias_request(request_id=13, slot=7, embedding_bias=dense_bias)
+    req_dense2.py_draft_tokens = [0]
+    logits2 = torch.zeros((5, vocab_size), dtype=torch.float32, device="cuda")
+    logits2[:, 0] = 1.0
+    expected2 = logits2.clone()
+    for tok, val in sparse_bias:
+        expected2[0, tok] += val
+    for tok, val in dense_bias:
+        expected2[3:5, tok] += val
+    assert _run_embedding_bias_step(
+        sampler,
+        [req_sparse2, req_unbiased2, req_dense2],
+        vocab_size=vocab_size,
+        is_context=False,
+        logits=logits2,
+    ) == [19, 0, 0, 42, 42]
+    torch.testing.assert_close(logits2, expected2)
+
     # 2. Non-contiguous (strided) logits with multiple sparse requests match dense reference.
     backing = torch.zeros((2, vocab_size + 32), dtype=torch.float32, device="cuda")
     strided_logits = backing[:, :vocab_size]

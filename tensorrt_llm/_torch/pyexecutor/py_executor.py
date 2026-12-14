@@ -9826,7 +9826,8 @@ class PyExecutor:
                                  "embedding_bias_vocab_size", None)
 
         for idx, val in embedding_bias:
-            if idx < 0 or (vocab_size is not None and idx >= vocab_size):
+            in_range = 0 <= idx < vocab_size if vocab_size is not None else 0 <= idx
+            if not in_range:
                 if vocab_size is not None:
                     raise ValueError(
                         f"Embedding bias index must be in [0, {vocab_size - 1}]"
