@@ -164,12 +164,21 @@ _PUBLIC_SERVING_CHECKS = (
 )
 
 
+def _is_disallowed_selector_option(option: str) -> bool:
+    """Whether ``option`` narrows pytest test selection (including attached -k/-m forms)."""
+    if option == "SKIP":
+        return True
+    name = option.split("=", 1)[0]
+    if name in {"-k", "-m", "--ignore-glob", "--deselect"}:
+        return True
+    return len(option) > 2 and option.startswith(("-k", "-m"))
+
+
 def _covers_check(entry: str, check: str) -> bool:
     """Require an unfiltered test entry covering the complete validation target."""
     options = entry.split()[1:]
     if any(
-        option == "SKIP"
-        or option.split("=", 1)[0] in {"-k", "-m", "--ignore", "--ignore-glob", "--deselect"}
+        _is_disallowed_selector_option(option) or option.split("=", 1)[0] == "--ignore"
         for option in options
     ):
         return False
@@ -194,12 +203,7 @@ def _covering_entries_for_check(entries: list[str], check: str) -> list[str]:
         idx = 0
         while idx < len(options):
             opt = options[idx]
-            if opt == "SKIP" or opt.split("=", 1)[0] in {
-                "-k",
-                "-m",
-                "--ignore-glob",
-                "--deselect",
-            }:
+            if _is_disallowed_selector_option(opt):
                 disallowed = True
                 break
             raw_ignored: str | None = None

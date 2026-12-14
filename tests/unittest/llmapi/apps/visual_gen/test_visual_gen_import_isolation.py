@@ -638,6 +638,16 @@ def visual_gen_serving_criteria(source: str) -> List[Match]:
     tree = ast.parse(source)
     skip = _docstring_nodes(tree)
     matches: List[Match] = []
+    # Reuse _EdgeCollector for aliased openai_protocol attribute reads too.
+    for edge in edges_in_source(source, "tests/dummy.py"):
+        if edge.target.startswith(OPENAI_PROTOCOL_MODULE + "."):
+            model_name = edge.target.rsplit(".", 1)[1]
+            matches.append(
+                Match(
+                    edge.lineno,
+                    f"imports {model_name} from tensorrt_llm.serve.openai_protocol",
+                )
+            )
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -806,6 +816,9 @@ def test_scanner_detects_aliased_protocol_model_and_renamed_launcher() -> None:
     )
     edges = edges_in_source(aliased_read, "tensorrt_llm/serve/dummy.py")
     assert any(e.target == f"{OPENAI_PROTOCOL_MODULE}.ImageGenerationRequest" for e in edges)
+    assert any(
+        "ImageGenerationRequest" in m.criterion for m in visual_gen_serving_criteria(aliased_read)
+    )
 
     plain_protocol_import = (
         "from tensorrt_llm.serve import openai_protocol as protocol\n"
@@ -813,6 +826,7 @@ def test_scanner_detects_aliased_protocol_model_and_renamed_launcher() -> None:
         "    return protocol.ChatCompletionRequest\n"
     )
     assert edges_in_source(plain_protocol_import, "tensorrt_llm/serve/dummy.py") == []
+    assert visual_gen_serving_criteria(plain_protocol_import) == []
 
     renamed_launcher = (
         "from tensorrt_llm.commands.serve import launch_visual_gen_server as launch\n"

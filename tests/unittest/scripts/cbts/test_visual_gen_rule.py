@@ -174,3 +174,21 @@ def test_covering_entries_rejects_missing_sibling_even_with_dot_or_quotes(ignore
         )
         == []
     )
+
+
+@pytest.mark.parametrize("selector", ["-ktest_one", "-mcpu_only"])
+def test_covering_entries_rejects_attached_k_or_m_selectors(selector: str) -> None:
+    """Attached pytest selectors (-kfoo / -mbar) must not count as full coverage."""
+    from cbts.rules.visual_gen import _covering_entries_for_check, _covers_check
+
+    assert not _covers_check(f"unittest/api_stability {selector}", "unittest/api_stability")
+    assert (
+        _covering_entries_for_check(
+            [
+                f"unittest/api_stability --ignore=unittest/api_stability/visual_gen {selector}",
+                "unittest/api_stability/visual_gen/",
+            ],
+            "unittest/api_stability",
+        )
+        == []
+    )
