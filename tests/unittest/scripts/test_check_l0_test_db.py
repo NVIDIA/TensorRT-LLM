@@ -458,21 +458,40 @@ def test_post_merge_and_stage_variants(selector: str, variant: str, expected: bo
     assert bool(issues) is expected
 
 
-def test_existing_duplicate_counts_ignore_edits_and_detect_new_occurrences(
+def test_editing_a_duplicate_registration_reports_existing_redundancy(
     repo: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     pre = _block("unittest/group", "unittest/group/test_a.py")
     post = _block("unittest/group/test_a.py", stage="post_merge")
     prior = pre + post
-    after = prior.replace("unittest/group\n", "unittest/group --ignore=unittest/other\n")
-    after = after.replace("unittest/group/test_a.py\n", "unittest/group/test_a.py TIMEOUT (30)\n")
-    after = after.replace("stage: pre_merge", "stage: pre_merge # Existing block")
+    after = prior.replace("stage: pre_merge", "stage: pre_merge # Existing block")
     path = _edit_list(repo, prior, after)
     assert check_l0_test_db.main(["--duplicates"]) == 0
+
+    path.write_text(
+        path.read_text().removesuffix("unittest/group/test_a.py\n")
+        + "unittest/group/test_a.py TIMEOUT (30)\n"
+    )
+    assert check_l0_test_db.main(["--duplicates"]) == 1
+    err = capfd.readouterr().err
+    assert "(2 occurrences)" in err
+    assert "'unittest/group/test_a.py TIMEOUT (30)'" in err
 
     path.write_text(path.read_text() + "  - unittest/group/test_a.py\n")
     assert check_l0_test_db.main(["--duplicates"]) == 1
     assert "in l0_cpu.yml (2 occurrences)" in capfd.readouterr().err
+
+
+def test_editing_one_of_two_covering_registrations_reports_its_containment(
+    repo: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    before = _block("unittest/group", "unittest", "unittest/group/test_a.py")
+    after = before.replace("unittest/group\n", "unittest/group --ignore=unittest/other\n")
+    _edit_list(repo, before, after)
+    assert check_l0_test_db.main(["--duplicates"]) == 1
+    err = capfd.readouterr().err
+    assert "'unittest/group/test_a.py'" in err
+    assert "is contained by 'unittest/group --ignore=unittest/other'" in err
 
 
 def test_new_covering_entry_groups_results_and_names_physical_file(

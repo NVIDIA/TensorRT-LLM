@@ -1588,7 +1588,7 @@ repos:
         language: script
         pass_filenames: false
     -   id: validate-l0-test-db
-        name: Check for new L0 test-db liveness and duplicate findings
+        name: Check L0 test-db changes for liveness and duplicate entries
         entry: python scripts/check_l0_test_db.py
         language: python
         additional_dependencies: [PyYAML]

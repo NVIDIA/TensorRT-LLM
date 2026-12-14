@@ -13,11 +13,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Report newly unscheduled or redundant L0 test-db entries.
+"""Report newly unscheduled entries and redundancy in L0 test-db changes.
 
 Run directly with Python and PyYAML, or with
 `pre-commit run --hook-stage manual validate-l0-test-db --from-ref BASE --to-ref HEAD`.
 The checker compares the selected snapshots of the Jenkins stages and test-db.
+It reports new redundancy and rechecks edited registrations for existing redundancy.
 An omitted end revision uses the working tree, including untracked L0 lists.
 Runtime-dependent liveness is reported as a warning. GitHub runs the hook in
 advisory mode and displays its output in the job summary.
@@ -35,6 +36,7 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from fnmatch import fnmatch
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -171,12 +173,15 @@ class _Snapshot:
                         found[(filename, context.value, i)] = block
         return found
 
-    def line(self, entry: _Listing) -> int:
+    def entry_node(self, entry: _Listing) -> yaml.Node:
         node = self.nodes[entry.block]
         for key, tests in node.value:
             if key.value == "tests" and isinstance(tests, yaml.SequenceNode):
-                return tests.value[entry.index].start_mark.line + 1
-        return node.start_mark.line + 1
+                return tests.value[entry.index]
+        return node
+
+    def line(self, entry: _Listing) -> int:
+        return self.entry_node(entry).start_mark.line + 1
 
     def describe(self, entry: _Listing) -> str:
         return f"'{entry.raw}' (line {self.line(entry)} of {entry.block[0]})"
@@ -348,7 +353,9 @@ class _Redundancy:
 FindingKey = tuple[str, str, Mako]
 
 
-def _redundancies(snapshot: _Snapshot) -> dict[FindingKey, list[_Redundancy]]:
+def _redundancies(
+    snapshot: _Snapshot, edited: Callable[[_Listing], bool] | None = None
+) -> dict[FindingKey, list[_Redundancy]]:
     findings: dict[FindingKey, list[_Redundancy]] = defaultdict(list)
     runs: dict[Mako, dict[str, list[_Run]]] = defaultdict(lambda: defaultdict(list))
     for block in snapshot.blocks:
@@ -373,10 +380,13 @@ def _redundancies(snapshot: _Snapshot) -> dict[FindingKey, list[_Redundancy]]:
             )
             phases_by_mako[mako + runtime].add(stage.mako["stage"])
         for key, copies in entries.items():
+            representative = next(
+                (entry for entry in copies if edited and edited(entry)), copies[0]
+            )
             for mako, phases in phases_by_mako.items():
                 selected = phases - {_PRE} if _post_merge_only(key) else phases
                 if selected:
-                    runs[mako][key].append(_Run(copies[0], selected))
+                    runs[mako][key].append(_Run(representative, selected))
             if len(copies) > 1:
                 findings["same block", key, ()].extend(
                     _Redundancy((copies[0], copy)) for copy in copies[1:]
@@ -394,43 +404,49 @@ def _redundancies(snapshot: _Snapshot) -> dict[FindingKey, list[_Redundancy]]:
                 occurrences, key=lambda run: (_PRE not in run.phases, -len(run.phases))
             )
             for i, run in enumerate(ordered):
-                for earlier in ordered[:i]:
-                    if _covers_phases(earlier.phases, run.phases, key):
-                        findings["cross block", key, mako].append(
-                            _Redundancy((earlier.entry, run.entry))
-                        )
-                        break
+                earlier = min(
+                    (
+                        candidate.entry
+                        for candidate in ordered[:i]
+                        if _covers_phases(candidate.phases, run.phases, key)
+                    ),
+                    key=lambda entry: not (edited and edited(entry)),
+                    default=None,
+                )
+                if earlier is not None:
+                    findings["cross block", key, mako].append(_Redundancy((earlier, run.entry)))
 
             selector = selectors[key]
             if selector.opaque is not None:
                 continue
-            covering_keys = [
+            covering_keys = sorted(
                 other
                 for i in range(len(selector.segments), 0, -1)
                 for other in by_target.get(selector.segments[:i], ())
                 if other != key and _covers(selectors[other], selector)
-            ]
+            )
+            covers = [(other, _covers(selector, selectors[other])) for other in covering_keys]
             for run in occurrences:
-                for other in sorted(covering_keys):
-                    equivalent = _covers(selector, selectors[other])
-                    covering = next(
-                        (
-                            candidate.entry
-                            for candidate in entries[other]
-                            if _covers_phases(candidate.phases, run.phases, key)
-                            and (
-                                not equivalent
-                                or other < key
-                                or not _covers_phases(run.phases, candidate.phases, other)
-                            )
-                        ),
-                        None,
-                    )
-                    if covering is not None:
-                        findings["covered", key, mako].append(
-                            _Redundancy((run.entry,), covering, equivalent)
+                match = min(
+                    (
+                        (candidate.entry, equivalent)
+                        for other, equivalent in covers
+                        for candidate in entries[other]
+                        if _covers_phases(candidate.phases, run.phases, key)
+                        and (
+                            not equivalent
+                            or other < key
+                            or not _covers_phases(run.phases, candidate.phases, other)
                         )
-                        break
+                    ),
+                    key=lambda candidate_match: not (edited and edited(candidate_match[0])),
+                    default=None,
+                )
+                if match is not None:
+                    covering, equivalent = match
+                    findings["covered", key, mako].append(
+                        _Redundancy((run.entry,), covering, equivalent)
+                    )
     return findings
 
 
@@ -438,38 +454,60 @@ def _mako_text(mako: Mako) -> str:
     return ", ".join(f"{name}={value}" for name, value in mako)
 
 
+def _changed_lines(base: dict[str, str], head: dict[str, str]) -> dict[str, set[int]]:
+    changed = {}
+    for name, content in head.items():
+        before = base.get(name, "")
+        if content != before:
+            diff = SequenceMatcher(None, before.splitlines(), content.splitlines(), autojunk=False)
+            changed[name] = {
+                line
+                for tag, _, _, start, stop in diff.get_opcodes()
+                if tag != "equal"
+                for line in range(start + 1, stop + 1)
+            }
+    return changed
+
+
 def _duplicate_issues(
     head: _Snapshot,
     base: _Snapshot,
     added: dict[str, set[int]] | None = None,
 ) -> list[str]:
-    baseline = _redundancies(base)
+    baseline = _redundancies(base) if added is None else {}
+    changed = _changed_lines(base.files, head.files) if added is None else added
+
+    @lru_cache(maxsize=None)
+    def edited(entry: _Listing) -> bool:
+        lines = changed.get(entry.block[0])
+        if not lines:
+            return False
+        node = head.entry_node(entry)
+        start = node.start_mark.line + 1
+        stop = max(start, node.end_mark.line + (node.end_mark.column > 0))
+        return not lines.isdisjoint(range(start, stop + 1))
+
     issues = []
     overlaps: dict[tuple[_Listing, Mako], list[_Redundancy]] = defaultdict(list)
-    for identity, findings in sorted(_redundancies(head).items()):
+    for identity, findings in sorted(_redundancies(head, edited).items()):
         kind, key, mako = identity
-        new = findings[len(baseline.get(identity, ())) :]
-        if added is not None:
-            new = [
-                finding
-                for finding in new
-                if any(
-                    head.line(entry) in added.get(entry.block[0], ())
-                    for entry in (
-                        *finding.entries,
-                        *((finding.covering,) if finding.covering else ()),
-                    )
-                )
-            ]
-        if not new:
+        previous_count = len(baseline.get(identity, ()))
+        reported = [
+            finding
+            for i, finding in enumerate(findings)
+            if (added is None and i >= previous_count)
+            or any(edited(entry) for entry in finding.entries)
+            or (finding.covering is not None and edited(finding.covering))
+        ]
+        if not reported:
             continue
         if kind == "covered":
-            for finding in new:
+            for finding in reported:
                 assert finding.covering is not None
                 overlaps[finding.covering, mako].append(finding)
             continue
 
-        copies = list(dict.fromkeys(entry for finding in new for entry in finding.entries))
+        copies = list(dict.fromkeys(entry for finding in reported for entry in finding.entries))
         if kind == "same block":
             location = f"in {copies[0].block[0]}"
         else:
@@ -618,7 +656,7 @@ _CHECKS: dict[str, tuple[str, Callable[[_Snapshot, _Snapshot], list[str]]]] = {
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check new L0 test-db liveness and duplication issues"
+        description="Check L0 test-db changes for liveness and duplication issues"
     )
     parser.add_argument(
         "--from-ref",
@@ -673,7 +711,7 @@ def _run_check(head: _Snapshot, base: _Snapshot, mode: str) -> int:
         print(f"ERROR: {name} could not run: {exc}", file=sys.stderr)
         return 1
     if not issues:
-        print(f"OK: {name} found no new issues.")
+        print(f"OK: {name} found no issues in this diff.")
         return 0
     print(f"Found {len(issues)} issue(s) in {name}:\n", file=sys.stderr)
     for issue in issues:

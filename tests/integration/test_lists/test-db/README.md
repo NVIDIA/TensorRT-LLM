@@ -92,10 +92,11 @@ pre-commit run --hook-stage manual validate-l0-test-db --from-ref upstream/main 
 ```
 
 Run `python scripts/check_l0_test_db.py` with PyYAML to check working-tree edits
-against HEAD, including new lists. The checks report newly unscheduled or
-redundant entries and unsupported `l0_*.yaml` filenames. Directory and
-file containment is checked for `unittest/` entries. Stage selection can
-depend on runtime properties such as the GPU test image's distribution.
+against HEAD, including new lists. The checks report newly unscheduled entries,
+new redundancy, existing redundancy involving an edited registration, and
+unsupported `l0_*.yaml` filenames. Directory and file containment is checked
+for `unittest/` entries. Stage selection can depend on runtime properties such
+as the GPU test image's distribution.
 For a runtime-dependent or unexpected result, confirm the entry in the
 Jenkins `renderTestDB` output before moving or removing it.
 
