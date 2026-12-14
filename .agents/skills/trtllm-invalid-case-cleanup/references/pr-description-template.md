@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Title: `[None][test] Invalid L0 and QA test clean up`
 
-Replace `None` with a JIRA or NVBug id when one exists. Open a draft PR with this command. `GITHUB_USERNAME` is `GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh api user --jq .login`. `BRANCH` is `${GITHUB_USERNAME}/invalid-case-cleanup`, already pushed to the fork remote. If that branch already has an open cleanup PR, report its URL and stop before pushing. `gh pr create` prints the PR URL; report that URL back. Fill every section of the body; write `none` rather than deleting a section.
+Replace `None` with a JIRA or NVBug id when one exists. Follow [step 8](../SKILL.md#8-commit-push-or-open-a-pr-when-requested) to resolve the fork login (`GITHUB_USERNAME`), check for open cleanup PRs, and push the audit branch (`BRANCH`). Use both values in the draft PR command below. Report the URL printed by `gh pr create`. Fill every section of the body and write `none` for empty sections.
 
 ```bash
 GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
