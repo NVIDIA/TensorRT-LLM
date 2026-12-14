@@ -51,6 +51,32 @@ _COUNTERS: Dict[int, torch.Tensor] = {}
 _RETIRED_COUNTERS: List[torch.Tensor] = []
 
 
+def _byte_workspace(workspace_buffer: torch.Tensor) -> torch.Tensor:
+    """Return a 1-D uint8 tensor backed by ``workspace_buffer``; pass it directly when already 1-D uint8.
+
+    ``AttentionVariant::growWorkspace`` resizes ``FmhaParams.workspace`` in place when a warmup call
+    needs more bytes than the caller preallocated. Passing a fresh ``.view(torch.uint8).reshape(-1)``
+    would resize only the temporary view and leave ``workspace_buffer.numel()`` unchanged, causing a
+    subsequent CUDA-graph capture to hit ``checkNotCapturing("workspace growth")``.
+    """
+    if (
+        workspace_buffer.dtype == torch.uint8
+        and workspace_buffer.dim() == 1
+        and workspace_buffer.is_contiguous()
+    ):
+        return workspace_buffer
+    return workspace_buffer.view(torch.uint8).reshape(-1)
+
+
+def _sync_resized_workspace(workspace_buffer: torch.Tensor, workspace: torch.Tensor) -> None:
+    """Propagate in-place ``growWorkspace`` growth back to a non-1D-uint8 ``workspace_buffer``."""
+    if workspace is workspace_buffer or workspace.numel() <= workspace_buffer.nbytes:
+        return
+    elem_size = workspace_buffer.element_size()
+    needed = (workspace.numel() + elem_size - 1) // elem_size
+    workspace_buffer.resize_(needed)
+
+
 def _device_index(device: torch.device) -> int:
     return torch.cuda.current_device() if device.index is None else int(device.index)
 
@@ -388,6 +414,7 @@ def trtllm_gen_gqa_decode(
     if built_metadata:
         pdl_wait_barrier(kv_table)
 
+    workspace = _byte_workspace(workspace_buffer)
     fmha.run_generation(
         FmhaParams(
             attn=attn,
@@ -397,7 +424,7 @@ def trtllm_gen_gqa_decode(
                 attention_input_type=AttentionInputType.generation_only,
                 is_fused_qkv=True,
             ),
-            workspace=workspace_buffer.view(torch.uint8).reshape(-1),
+            workspace=workspace,
             qkv_input=activation.reshape(num_tokens, -1),
             output=out_3d,
             sequence_lengths=seq_lens_i32,
@@ -423,6 +450,7 @@ def trtllm_gen_gqa_decode(
             softmax_lse=lse_buf,
         )
     )
+    _sync_resized_workspace(workspace_buffer, workspace)
     if not fp8_kv and float(bmm2_scale) != 1.0:
         out_3d.mul_(float(bmm2_scale))
     if return_lse:
@@ -561,6 +589,7 @@ def trtllm_gen_mla_decode(
     if built_metadata:
         pdl_wait_barrier(kv_table)
 
+    workspace = _byte_workspace(workspace_buffer)
     fmha.run_mla_generation(
         FmhaParams(
             attn=attn,
@@ -571,7 +600,7 @@ def trtllm_gen_mla_decode(
                 is_fused_qkv=True,
                 sparse_runtime_params=sparse_runtime,
             ),
-            workspace=workspace_buffer.view(torch.uint8).reshape(-1),
+            workspace=workspace,
             qkv_input=activation.reshape(num_tokens, -1),
             output=out_3d,
             sequence_lengths=seq_lens_i32,
@@ -597,6 +626,7 @@ def trtllm_gen_mla_decode(
             softmax_lse=lse_buf,
         )
     )
+    _sync_resized_workspace(workspace_buffer, workspace)
     if not fp8_kv and float(bmm2_scale) != 1.0:
         out_3d.mul_(float(bmm2_scale))
     if return_lse:
