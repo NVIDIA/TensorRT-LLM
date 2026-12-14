@@ -392,7 +392,7 @@ def _warm_shard(path: Path, local_rank: int = 0, local_size: int = 1) -> None:
 
     Populating the shard with large sequential reads avoids fine-grained mmap page faults
     when `safe_open` slices tensors from network or erasure-coded parallel filesystems.
-    Best-effort: `OSError` falls back to normal demand-paged reads.
+    Best-effort: `OSError` and `MemoryError` fall back to normal demand-paged reads.
     """
     try:
         fd = os.open(path, os.O_RDONLY)
@@ -416,10 +416,35 @@ def _warm_shard(path: Path, local_rank: int = 0, local_size: int = 1) -> None:
             if n <= 0:
                 break
             remaining -= n
-    except OSError:
+    except (OSError, MemoryError):
         pass
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _sync_local_error(
+    local_comm,
+    local_rank: int,
+    local_err: Exception | None,
+    context: str,
+    after_sync=None,
+) -> None:
+    """Synchronize node-local ranks via `allgather` and raise on every rank if any rank failed."""
+    payload = None if local_err is None else (local_rank, type(local_err).__name__, str(local_err))
+    errors = local_comm.allgather(payload)
+    if after_sync is not None:
+        after_sync()
+    first_err = next((e for e in errors if e is not None), None)
+    if first_err is not None:
+        if local_err is not None:
+            raise local_err
+        failed_rank, err_type, err_msg = first_err
+        raise RuntimeError(
+            f"Local rank {failed_rank} failed during {context}: {err_type}: {err_msg}"
+        )
 
 
 def _drop_page_cache(path: Path) -> None:
@@ -867,7 +892,20 @@ class MistralLarge4Weights(ABC):
     def load_checkpoint(self, model, checkpoint_dir) -> None:
         """Fill every declared weight from a checkpoint directory, which is what the engine
         loads: `load` over the directory's keys, every source read from its shard file."""
-        directory, weight_map = checkpoint_shards(checkpoint_dir)
+        local_comm = _local_shard_comm(model.model)
+        local_rank = local_comm.Get_rank() if local_comm is not None else 0
+        local_err: Exception | None = None
+        directory: Path | None = None
+        weight_map: dict[str, str] | None = None
+        try:
+            directory, weight_map = checkpoint_shards(checkpoint_dir)
+        except Exception as exc:
+            if local_comm is None:
+                raise
+            local_err = exc
+        if local_comm is not None:
+            _sync_local_error(local_comm, local_rank, local_err, "checkpoint index discovery")
+        assert directory is not None and weight_map is not None
         self.load(model, weight_map, shards=(directory, weight_map))
 
     def load(self, model, weights, shards=None) -> None:
@@ -916,34 +954,46 @@ class MistralLarge4Weights(ABC):
         ]
         plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
         scalar_keys = _expert_scalar_keys(d)
-        for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
-            assert key in weights, f"checkpoint key missing: {key}"
-        if shards is None:
-            shards = _shard_files(core, weights)
-        scalars = _read_scalars(scalar_keys, weights, shards)
-        _check_expert_scalars(scalars, d)
-
+        local_comm = _local_shard_comm(core)
+        local_rank = local_comm.Get_rank() if local_comm is not None else 0
+        local_size = local_comm.Get_size() if local_comm is not None else 1
+        pre_err: Exception | None = None
         streamed = []
-        for param, ckpt, index, transform, shard in plan:
-            if all(k in scalars for k in _keys(ckpt)):
-                entry = tuple(scalars[k] for k in _keys(ckpt))
-                entry = entry if isinstance(ckpt, tuple) else entry[0]
-                fill(param, ckpt, entry, index, transform, shard)
-            else:
-                assert isinstance(ckpt, str), f"a key tuple of other than expert scalars: {ckpt}"
-                streamed.append((param, ckpt, index, transform, shard))
+        by_file: dict[str, list] = collections.defaultdict(list)
+        try:
+            for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
+                assert key in weights, f"checkpoint key missing: {key}"
+            if shards is None:
+                shards = _shard_files(core, weights)
+            scalars = _read_scalars(scalar_keys, weights, shards)
+            _check_expert_scalars(scalars, d)
+
+            for param, ckpt, index, transform, shard in plan:
+                if all(k in scalars for k in _keys(ckpt)):
+                    entry = tuple(scalars[k] for k in _keys(ckpt))
+                    entry = entry if isinstance(ckpt, tuple) else entry[0]
+                    fill(param, ckpt, entry, index, transform, shard)
+                else:
+                    assert isinstance(ckpt, str), (
+                        f"a key tuple of other than expert scalars: {ckpt}"
+                    )
+                    streamed.append((param, ckpt, index, transform, shard))
+            if shards is not None:
+                _, weight_map = shards
+                for row in streamed:
+                    by_file[weight_map[row[1]]].append(row)
+        except Exception as exc:
+            if local_comm is None:
+                raise
+            pre_err = exc
+        if local_comm is not None:
+            _sync_local_error(local_comm, local_rank, pre_err, "checkpoint scalar loading")
         if shards is None:
             for param, ckpt, index, transform, shard in streamed:
                 fill(param, ckpt, weights[ckpt], index, transform, shard)
         else:
-            directory, weight_map = shards
-            by_file: dict[str, list] = collections.defaultdict(list)
-            for row in streamed:
-                by_file[weight_map[row[1]]].append(row)
+            directory, _ = shards
             on_device = model.lm_head.weight.device.type == "cuda"
-            local_comm = _local_shard_comm(core)
-            local_rank = local_comm.Get_rank() if local_comm is not None else 0
-            local_size = local_comm.Get_size() if local_comm is not None else 1
             shard_names = (
                 sorted({n for names in local_comm.allgather(list(by_file)) for n in names})
                 if local_comm is not None
@@ -968,22 +1018,15 @@ class MistralLarge4Weights(ABC):
                             raise
                         local_err = exc
                 if local_comm is not None:
-                    errors = local_comm.allgather(
-                        None
-                        if local_err is None
-                        else (local_rank, type(local_err).__name__, str(local_err))
+                    _sync_local_error(
+                        local_comm,
+                        local_rank,
+                        local_err,
+                        f"loading shard {name}",
+                        after_sync=(lambda p=fpath: _drop_page_cache(p))
+                        if local_rank == 0
+                        else None,
                     )
-                    if local_rank == 0:
-                        _drop_page_cache(fpath)
-                    first_err = next((e for e in errors if e is not None), None)
-                    if first_err is not None:
-                        if local_err is not None:
-                            raise local_err
-                        failed_rank, err_type, err_msg = first_err
-                        raise RuntimeError(
-                            f"Local rank {failed_rank} failed while loading shard {name}: "
-                            f"{err_type}: {err_msg}"
-                        )
                 elif local_rank == 0:
                     _drop_page_cache(fpath)
         # Every source has landed: rearrange each expert in place, one at a time.

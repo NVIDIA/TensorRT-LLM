@@ -1242,6 +1242,13 @@ def test_warm_shard_stripes_cover_file_without_overlap(size, local_size, tmp_pat
 
     WT._warm_shard(tmp_path / "missing.safetensors", 0, local_size)
 
+    def _oom(_n):
+        raise MemoryError("simulated warm buffer allocation failure")
+
+    monkeypatch.setattr(WT, "bytearray", _oom, raising=False)
+    WT._warm_shard(path, 0, local_size)
+    assert not target_fds
+
 
 def test_streamed_load_coordinates_local_ranks_on_shard_union(tmp_path, monkeypatch):
     """With a node-local communicator, every rank iterates the union of local shards, warms
@@ -1318,9 +1325,10 @@ def test_streamed_load_coordinates_local_ranks_on_shard_union(tmp_path, monkeypa
         assert loop_events == expected
 
 
-def test_streamed_load_propagates_rank_failure_without_deadlock(tmp_path, monkeypatch):
-    """A read failure on one local rank reaches the post-read collective so healthy sibling ranks
-    exit with an error instead of blocking indefinitely."""
+@pytest.mark.parametrize("fail_stage", ["index", "scalars", "shard"])
+def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_path, monkeypatch):
+    """A failure on one local rank during index discovery, scalar reading, or shard reading
+    reaches the collective error sync so healthy sibling ranks exit instead of blocking."""
     ck = _tiny_checkpoint(4)
     _write_shards(ck, tmp_path)
     shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
@@ -1356,14 +1364,31 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(tmp_path, monkey
     warmed = [False] * local_size
     dropped: list[tuple[int, str]] = []
     drop_lock = threading.Lock()
+    real_checkpoint_shards = WT.checkpoint_shards
+    real_read_scalars = WT._read_scalars
     real_open = WT.safe_open
+
+    def _checkpoint_shards(checkpoint_dir):
+        if fail_stage == "index" and getattr(tls, "rank", None) == 1:
+            raise OSError("simulated index read error")
+        return real_checkpoint_shards(checkpoint_dir)
+
+    def _read_scalars(keys, weights, shards):
+        if fail_stage == "scalars" and getattr(tls, "rank", None) == 1:
+            raise OSError("simulated scalar read error")
+        return real_read_scalars(keys, weights, shards)
 
     def _warm(path, r, _s):
         if Path(path).name == fail_shard:
             warmed[r] = True
 
     def _open(path, *a, **kw):
-        if getattr(tls, "rank", None) == 1 and Path(path).name == fail_shard and warmed[1]:
+        if (
+            fail_stage == "shard"
+            and getattr(tls, "rank", None) == 1
+            and Path(path).name == fail_shard
+            and warmed[1]
+        ):
             raise OSError("simulated shard read error")
         return real_open(path, *a, **kw)
 
@@ -1372,6 +1397,8 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(tmp_path, monkey
             dropped.append((tls.rank, Path(path).name))
 
     monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
+    monkeypatch.setattr(WT, "checkpoint_shards", _checkpoint_shards)
+    monkeypatch.setattr(WT, "_read_scalars", _read_scalars)
     monkeypatch.setattr(WT, "_warm_shard", _warm)
     monkeypatch.setattr(WT, "safe_open", _open)
     monkeypatch.setattr(WT, "_drop_page_cache", _drop)
@@ -1392,19 +1419,25 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(tmp_path, monkey
     try:
         for t in threads:
             t.join(timeout=10.0)
-            assert not t.is_alive(), "worker thread deadlocked during shard failure"
+            assert not t.is_alive(), f"worker thread deadlocked during {fail_stage} failure"
     finally:
         for t in threads:
             if t.is_alive():
                 barrier.abort()
                 t.join(timeout=2.0)
 
+    expected_msg, expected_context, expected_dropped = {
+        "index": ("simulated index read error", "checkpoint index discovery", []),
+        "scalars": ("simulated scalar read error", "checkpoint scalar loading", []),
+        "shard": ("simulated shard read error", f"loading shard {fail_shard}", [(0, fail_shard)]),
+    }[fail_stage]
+
     assert isinstance(raised[1], OSError)
-    assert "simulated shard read error" in str(raised[1])
+    assert expected_msg in str(raised[1])
     assert isinstance(raised[0], RuntimeError)
-    assert f"Local rank 1 failed while loading shard {fail_shard}" in str(raised[0])
-    assert "OSError: simulated shard read error" in str(raised[0])
-    assert dropped == [(0, fail_shard)]
+    assert f"Local rank 1 failed during {expected_context}" in str(raised[0])
+    assert f"OSError: {expected_msg}" in str(raised[0])
+    assert dropped == expected_dropped
 
 
 @_WORLDS
