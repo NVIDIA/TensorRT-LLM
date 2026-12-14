@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,10 +17,11 @@ from typing import Optional, Tuple
 
 import click
 from pydantic import BaseModel, model_validator
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.bench.dataset.prepare_real_data import real_dataset
 from tensorrt_llm.bench.dataset.prepare_synthetic_data import token_norm_dist, token_unif_dist
+from tensorrt_llm.tokenizer import TransformersTokenizer
 
 
 class RootArgs(BaseModel):
@@ -44,9 +45,9 @@ class RootArgs(BaseModel):
                     self.tokenizer, padding_side="left"
                 )
             except (OSError, ValueError):
-                tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer = TransformersTokenizer.from_pretrained(
                     self.tokenizer, padding_side="left", trust_remote_code=self.trust_remote_code
-                )
+                ).tokenizer
         except EnvironmentError as e:
             raise ValueError(
                 "Cannot find a tokenizer from the given string because of "
