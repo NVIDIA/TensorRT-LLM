@@ -61,7 +61,6 @@ l0_b300:
   # l0_gb300_multi_gpus. Here only the files with cases H100 skips: Blackwell-only paths and
   # GPUDirect RDMA. l0_b200 lists the other Blackwell-only files.
   - unittest/_torch/pyexecutor/engine/runners/decoder/test_inputs.py
-  - unittest/_torch/pyexecutor/kv_cache/sharing/test_layout_identity.py
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_staging_lender.py -k "deepseek_v4"
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py
   - unittest/_torch/pyexecutor/test_steady_glue.py

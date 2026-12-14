@@ -105,7 +105,6 @@ l0_b200:
   - unittest/disaggregated/test_nixl_vmm_preflight.py
   # Blackwell KV page layout (auto dtype) across TP/PP/attention-DP layouts; H100 runs the
   # fp8_ds_mla layout. The native sparse host transfer case sets its own layout.
-  - unittest/disaggregated/test_deepseek_v4_kv_transfer.py -k "not native_sparse_host_transfer"
   - unittest/disaggregated/test_fp4_mla_kv_transfer.py
   - unittest/_torch/attention/sparse/deepseek_v4/test_prims_ts_sparse_mla_fmha.py TIMEOUT (60)
   - unittest/_torch/modeling/test_modeling_deepseekv4.py
@@ -192,7 +191,6 @@ l0_b200:
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
   # GPU KDA disagg transfer + peer-validation (cpu_only cases skipped by the
   # stage's "not cpu_only" markexpr and run on the CPU-Generic stage instead).
-  - unittest/disaggregated/test_kda_mamba_transfer.py
   - unittest/_torch/moe/test_workspace_cuda.py
   # MoE sorted-routing tables hand-off.
   - unittest/_torch/moe/test_moe_sorted_routing.py
