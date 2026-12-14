@@ -135,7 +135,11 @@ __device__ __forceinline__ void waitForTransaction(uint32_t addr)
             return;
         }
     } while (globalTime() - start < kTimeoutNs);
-    asm volatile("trap;");
+    // The transaction may have completed between the last poll and the clock read.
+    if (!ready())
+    {
+        asm volatile("trap;");
+    }
 }
 
 __device__ __forceinline__ void bulkLoad(uint32_t dst, void const* src, uint32_t bytes, uint32_t mbar)
