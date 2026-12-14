@@ -111,16 +111,8 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
                 spec=dict(rows=1, **ergo),
             ),
             Cell(
-                why="ergo attention DP, a DSpark verify step of one request per rank: 9 rows",
-                spec=dict(rows=9, **ergo),
-            ),
-            Cell(
                 why="ergo attention DP, a DSpark verify step of 8 requests per rank: 72 rows",
                 spec=dict(rows=72, **ergo),
-            ),
-            Cell(
-                why="ergo attention DP, a 2048-row prefill chunk per rank",
-                spec=dict(rows=2048, **ergo),
             ),
             Cell(
                 why="ergo attention DP, a max_num_tokens prefill chunk per rank: 16384 rows",

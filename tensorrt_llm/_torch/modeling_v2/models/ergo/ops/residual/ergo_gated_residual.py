@@ -184,7 +184,7 @@ class ErgoPrenorm(OpWrapper):
 
 
 class ErgoGatedResidual(OpWrapper):
-    """`branch` `[T, H]` (bf16 or fp32), `residual` `[T, H]` fp32, `norm_weight`,
+    """`branch` `[T, H]` bf16, `residual` `[T, H]` fp32, `norm_weight`,
     `branch_coeff`, `residual_coeff`, `next_weight` `[H]` fp32 ->
     `(stream [T, H] fp32, next [T, H] next_dtype)`: the next residual stream and its pre-norm
     with `next_weight`, the input of the sublayer that follows."""
@@ -199,10 +199,6 @@ class ErgoGatedResidual(OpWrapper):
         Cell(
             why="one decode token, the attention sublayer's join",
             spec=dict(tokens=1, hidden=8192, branch_dtype=torch.bfloat16),
-        ),
-        Cell(
-            why="an fp32 branch, which the kernel reads without a cast",
-            spec=dict(tokens=9, hidden=8192, branch_dtype=torch.float32),
         ),
     )
 

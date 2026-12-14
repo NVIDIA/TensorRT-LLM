@@ -143,9 +143,11 @@ class ErgoRouter(OpWrapper):
         top_k: int,
         routed_scaling_factor: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The same arithmetic in fp64, plain torch."""
+        """The same arithmetic in fp64, plain torch. A stable sort keeps exactly equal scores
+        in id order, so a tie goes to the lower id as in the kernel."""
         scores = torch.sigmoid(logits.double())
-        ids = torch.topk(scores + router_bias.double(), k=top_k, dim=-1).indices
+        ranked = torch.argsort(scores + router_bias.double(), dim=-1, descending=True, stable=True)
+        ids = ranked[:, :top_k]
         weights = scores.gather(1, ids)
         weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scaling_factor
         return ids.to(torch.int32), weights.float()
@@ -177,13 +179,11 @@ class ErgoRouterLogits(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        # The dot products: one expert a program for a step of one or two tokens, two a
+        # program past that.
         Cell(
             why="one decode token against the model's 256 router rows",
             spec=dict(tokens=1, experts=256, hidden=8192),
-        ),
-        Cell(
-            why="a speculative decode step: the anchor and eight draft tokens of one request",
-            spec=dict(tokens=9, experts=256, hidden=8192),
         ),
         Cell(
             why="the largest step of dot products",
@@ -193,10 +193,6 @@ class ErgoRouterLogits(OpWrapper):
         Cell(
             why="the smallest step the GEMM takes: 16 rows",
             spec=dict(tokens=16, experts=256, hidden=8192),
-        ),
-        Cell(
-            why="a DSpark verify step of 8 requests: 72 rows through the GEMM",
-            spec=dict(tokens=72, experts=256, hidden=8192),
         ),
         Cell(
             why="a max_num_tokens prefill chunk: 16384 rows through the GEMM",

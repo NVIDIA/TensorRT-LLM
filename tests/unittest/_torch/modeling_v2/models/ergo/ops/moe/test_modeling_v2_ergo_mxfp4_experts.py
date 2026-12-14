@@ -17,7 +17,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts impo
 )
 
 __extra_import_path__ = ["../../../.."]
-from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+from _validating import certifying  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "ergo_mxfp4_experts requires a CUDA device"
 pytestmark = pytest.mark.skipif(
@@ -25,7 +25,9 @@ pytestmark = pytest.mark.skipif(
     reason="certified on sm_103",
 )
 
-EPS = 1e-6
+# Ergo's rms_norm_eps.
+EPS = 1e-12
+BF16 = torch.bfloat16
 # The model's routed_scaling_factor, 2 * sqrt(2): what a token's weights sum to.
 ROUTED_SCALE = 2.8284271247461903
 
@@ -58,8 +60,8 @@ LOCAL_ROUTES = (2, 1, 0, 3, 2, 8, 1, 2)
 # E2M1 by 4-bit code: bit 3 is the sign, bits 0-2 pick the magnitude.
 E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
-# The model's shape, as the entry's cells carry it.
-MODEL = {k: v for k, v in op.CELLS[0].spec.items() if k != "tokens"}
+# The model's shape on an EP4 rank, as the entry's first cell carries it.
+MODEL = {k: op.CELLS[0].spec[k] for k in ("hidden", "intermediate", "experts", "local", "top_k")}
 
 
 def _seed(text: str) -> int:
@@ -129,14 +131,13 @@ def _routing(g, tokens, experts, top_k, local, offset, local_routes):
     return ids.to(torch.int32).cuda(), weights.float().cuda()
 
 
-def _args(
-    spec, seed, weights, rank=1, local_routes=LOCAL_ROUTES, out_dtype=torch.float32, append=False
-):
+def _args(spec, seed, weights, rank=1, local_routes=LOCAL_ROUTES, out_dtype=BF16, append=False):
     """One call as (arguments of `__call__`, arguments of `reference`).
 
     The two differ in the weight layout only: `__call__` takes the kernel layout,
     `reference` the checkpoint layout it dequantizes. `rank` picks the expert window.
-    With `append`, random `[T, H]` rows in `out_dtype` ride behind the sums.
+    The sums come in `out_dtype`, bf16 as the ModelCore asks for them. With `append`, random
+    `[T, H]` rows in `out_dtype` ride behind the sums.
     """
     local, hidden, inter = spec["local"], spec["hidden"], spec["intermediate"]
     experts, top_k, tokens = spec["experts"], spec["top_k"], spec["tokens"]
@@ -173,8 +174,10 @@ def _gap(out: torch.Tensor, ref: torch.Tensor):
 
 
 def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
+    """The sums `out` `[T, H]` against the reference's, both in bf16."""
     tokens, hidden = call_args[0].shape
-    assert out.shape == (tokens, hidden) and out.dtype == torch.float32
+    assert out.shape == (tokens, hidden) and out.dtype == BF16
+    out, ref = out.float(), ref.float()
     assert torch.isfinite(out).all(), "an uninitialized kernel row reached the output"
     live = _has_local_route(call_args)
     # A token none of whose experts are this rank's contributes nothing, exactly.
@@ -189,25 +192,27 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
 def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F811
-    certifying(op)
-    call_args, ref_args = _args(cell.spec, _seed(cell.why), expert_weights)
-    out = op(*call_args)
-    ref = op.reference(*ref_args)
-    _check(out, ref, call_args, cell.why[:48])
+    """Each cell under inference mode, as the engine runs every forward.
 
-
-def test_token_with_no_local_route_is_an_exact_zero_row(expert_weights) -> None:
-    """Token 2 routes to other ranks' experts only; its row is exactly zero, its neighbours' not.
-
-    Run on the last rank, whose window ends at the last expert id.
+    The pattern of `LOCAL_ROUTES` gives every cell of three tokens or more a token with no
+    route on the rank, whose row has to be exactly zero.
     """
-    spec = dict(MODEL, tokens=5)
-    rank = spec["experts"] // spec["local"] - 1
-    call_args, ref_args = _args(spec, 17, expert_weights, rank=rank, local_routes=(2, 1, 0, 3, 8))
-    assert _has_local_route(call_args).tolist() == [True, True, False, True, True]
-    out = op(*call_args)
-    assert torch.count_nonzero(out[2]) == 0
-    _check(out, op.reference(*ref_args), call_args, "5 tokens, token 2 not local")
+    certifying(op)
+    spec = cell.spec
+    tokens = spec["tokens"]
+    call_args, ref_args = _args(
+        spec, _seed(cell.why), expert_weights, rank=spec["rank"], append=spec["append"]
+    )
+    ref = op.reference(*ref_args)
+    with torch.inference_mode():
+        out = op(*call_args)
+    assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
+    if spec["append"]:
+        # One message: the sums, and the shared expert's rows copied behind them bit for bit.
+        behind = call_args[-1]
+        assert torch.equal(out[tokens:], behind), "the appended rows are copied as they are"
+        assert torch.equal(ref[tokens:], behind)
+    _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
 
 
 def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:
@@ -220,38 +225,9 @@ def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:
     call_args, ref_args = _args(spec, 19, expert_weights, rank=0, local_routes=(0,))
     assert not _has_local_route(call_args).any()
     out = op(*call_args)
-    assert out.shape == (1, spec["hidden"]) and out.dtype == torch.float32
+    assert out.shape == (1, spec["hidden"]) and out.dtype == BF16
     assert torch.count_nonzero(out) == 0
     assert torch.count_nonzero(op.reference(*ref_args)) == 0
-
-
-def test_bf16_sums_with_appended_rows_are_one_message(expert_weights) -> None:
-    """What an attention-TP step asks for: the sums rounded to bf16, and the shared expert's
-    partial output copied behind them, bit for bit."""
-    spec = dict(MODEL, tokens=33)
-    call_args, ref_args = _args(spec, 31, expert_weights, out_dtype=torch.bfloat16, append=True)
-    behind = call_args[-1]
-    out = op(*call_args)
-    assert out.shape == (66, spec["hidden"]) and out.dtype == torch.bfloat16
-    assert torch.equal(out[33:], behind), "the appended rows are copied as they are"
-    ref = op.reference(*ref_args)
-    assert torch.equal(ref[33:], behind)
-    _check(out[:33].float(), ref[:33].float(), call_args, "33 tokens, bf16 with appended rows")
-    # The same sums as the fp32 call, rounded once: the kernel accumulates in fp32 either way.
-    # Two runs of the expert GEMMs need not agree to the bit, so a sum on a rounding boundary
-    # may land one bf16 step apart (2 ulp of the row's largest value at most).
-    fp32_args = call_args[:-2] + [torch.float32, None]
-    rounded = op(*fp32_args).to(torch.bfloat16)
-    assert_within_ulp(out[:33], rounded, element_ulp=2.0, rms_ulp=0.5)
-
-
-def test_runs_under_inference_mode(expert_weights) -> None:
-    """The engine runs every forward under inference mode."""
-    call_args, ref_args = _args(dict(MODEL, tokens=33), 23, expert_weights)
-    ref = op.reference(*ref_args)
-    with torch.inference_mode():
-        out = op(*call_args)
-    _check(out, ref, call_args, "33 tokens under inference mode")
 
 
 def test_dequantize_mxfp4_hand_built() -> None:

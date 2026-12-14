@@ -180,6 +180,8 @@ _ERGO_DECODE = dict(max_position=32768)
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    # Two cells a layout: one of few rows at random positions, where a warp takes one head,
+    # and one prefill chunk, where it takes 9, 3 and 36 heads of the 18, 9 and 72 it rotates.
     "ergo/ergo_mxfp4__sm_103__default": (
         Cell(
             why="ergo tp4 rope, 1 token: a local layer's decode step, adjacent pairs, "
@@ -187,27 +189,11 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(tokens=1, **_ERGO_TP4, **_ERGO_DECODE),
         ),
         Cell(
-            why="ergo tp4 rope, 9 rows: a DSpark verify step of one request",
-            spec=dict(tokens=9, **_ERGO_TP4, **_ERGO_DECODE),
-        ),
-        Cell(
-            why="ergo tp4 rope, 72 rows: a DSpark verify step of 8 requests",
-            spec=dict(tokens=72, **_ERGO_TP4, **_ERGO_DECODE),
-        ),
-        Cell(
             why="ergo tp4 rope, 2048 rows: a prefill chunk",
             spec=dict(tokens=2048, **_ERGO_TP4),
         ),
         Cell(
-            why="ergo tp4 rope, 16384 rows: a max_num_tokens prefill chunk",
-            spec=dict(tokens=16384, **_ERGO_TP4),
-        ),
-        Cell(
-            why="ergo tp8 rope, 1 token: decode, 8q/1k/1v d128",
-            spec=dict(tokens=1, **_ERGO_TP8, **_ERGO_DECODE),
-        ),
-        Cell(
-            why="ergo tp8 rope, 72 rows: a DSpark verify step of 8 requests",
+            why="ergo tp8 rope, 72 rows: a DSpark verify step of 8 requests, 8q/1k/1v d128",
             spec=dict(tokens=72, **_ERGO_TP8, **_ERGO_DECODE),
         ),
         Cell(
@@ -215,11 +201,8 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(tokens=16384, **_ERGO_TP8),
         ),
         Cell(
-            why="ergo attention DP rope, 1 token: decode, all 64q/8k/8v d128",
-            spec=dict(tokens=1, **_ERGO_DP, **_ERGO_DECODE),
-        ),
-        Cell(
-            why="ergo attention DP rope, 9 rows: a DSpark verify step of one request",
+            why="ergo attention DP rope, 9 rows: a DSpark verify step of one request, "
+            "all 64q/8k/8v d128",
             spec=dict(tokens=9, **_ERGO_DP, **_ERGO_DECODE),
         ),
         Cell(

@@ -97,12 +97,14 @@ SHARDINGS = (_TP4, _TP8, _DP4, _DP8, _DP16)
 _each_sharding = pytest.mark.parametrize(
     "sharding", [pytest.param(sharding, id=sharding.name) for sharding in SHARDINGS]
 )
-_each_rank = pytest.mark.parametrize(
+# The first and the last rank of a sharding: the two ends of every window. The partition and
+# sum tests below load every rank.
+_end_ranks = pytest.mark.parametrize(
     "sharding, rank",
     [
         pytest.param(sharding, rank, id=f"{sharding.name}-rank{rank}")
         for sharding in SHARDINGS
-        for rank in range(sharding.ranks)
+        for rank in (0, sharding.ranks - 1)
     ],
 )
 
@@ -239,7 +241,7 @@ def test_the_shardings_are_those_of_the_layouts_the_route_admits():
     assert admitted == {(s.ranks, s.attention_dp, 1, s.ranks) for s in SHARDINGS}
 
 
-@_each_rank
+@_end_ranks
 def test_dims_split_the_model_evenly(sharding, rank):
     d = _core(_model_cfg(), sharding, rank).dims
     share = sharding.model
@@ -299,11 +301,14 @@ def test_under_attention_dp_only_the_experts_have_to_split():
         _core(_small_cfg(num_experts=18), _DP4, 0)
 
 
-@_each_rank
-def test_every_entry_transforms_to_its_declared_share(sharding, rank):
-    """At the model's shape, on meta tensors: only shapes and dtypes, no memory."""
+@_each_sharding
+def test_every_entry_transforms_to_its_declared_share(sharding):
+    """At the model's shape, on meta tensors: only shapes and dtypes, no memory.
+
+    A share has the same shape on every rank; the last rank's windows end at the tensors' ends.
+    """
     cfg = _model_cfg()
-    core = _core(cfg, sharding, rank)
+    core = _core(cfg, sharding, sharding.ranks - 1)
     d = core.dims
     layout = checkpoint_layout(cfg)
     # The checkpoint's index lists 1275 tensors.
@@ -326,9 +331,9 @@ def test_every_entry_transforms_to_its_declared_share(sharding, rank):
     assert used == set(layout), sorted(set(layout) ^ used)[:8]
 
 
-@_each_rank
-def test_declare_and_manifest_name_the_same_weights(sharding, rank):
-    core = _core(_small_cfg(), sharding, rank)
+@_each_sharding
+def test_declare_and_manifest_name_the_same_weights(sharding):
+    core = _core(_small_cfg(), sharding, 0)
     d = core.dims
     declared = TABLE.declare(d)
     manifest = TABLE.manifest(core)
@@ -400,7 +405,7 @@ def _load(cfg, sharding: _Sharding, rank: int, tensors: dict, lm_head_rows: int 
     return model, checkpoint
 
 
-@_each_rank
+@_end_ranks
 def test_load_reads_this_ranks_share_and_fills_every_weight(sharding, rank):
     cfg = _small_cfg()
     tensors = _random_checkpoint(cfg, seed=rank)

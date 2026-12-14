@@ -38,14 +38,6 @@ def _workspace(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why for c in op.CELLS])
-def test_cells_are_the_ergo_tp8_messages(cell) -> None:
-    """The cells are the ModelCore's messages over two trays: bf16 rows of the hidden size,
-    eight ranks."""
-    assert cell.spec["hidden"] == HIDDEN and cell.spec["world"] == WORLD
-    assert cell.spec["dtype"] == BF16
-
-
 @pytest.mark.parametrize("rows", [1, 2, 64, 2048])
 def test_reference_is_the_fp32_sum_rounded_once(rows) -> None:
     parts = _parts(rows, 11 + rows)

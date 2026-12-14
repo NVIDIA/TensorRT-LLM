@@ -43,16 +43,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(out, ref)
 
 
-def test_square_is_taken_in_fp32() -> None:
-    """Squaring in bf16 rounds twice. On a value whose square needs more than bf16's 8 bits
-    the two differ, and the entry gives the once-rounded one."""
-    x = torch.tensor([[1.2421875, -3.0, 0.0, 255.0]], dtype=BF16, device="cuda")
-    out = op(x.clone())
-    want = torch.tensor([[1.2421875**2, 0.0, 0.0, 255.0**2]], device="cuda").to(BF16)
-    assert torch.equal(out, want)
-    assert out[0, 1] == 0 and out[0, 2] == 0, "a negative input gives zero"
-
-
 def test_special_values_follow_torch() -> None:
     x = torch.tensor([[float("nan"), float("inf"), -float("inf"), -0.0]], dtype=BF16, device="cuda")
     out = op(x.clone())

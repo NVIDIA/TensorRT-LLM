@@ -134,6 +134,21 @@ def test_stream_gives_the_whole_text_result_however_it_is_split(
         assert _streamed([text[:cut], text[cut:]], tools) == (content, calls), cut
 
 
+def test_generation_stopped_after_its_first_call_delivers_that_call_once(tools) -> None:
+    """A request for one call a turn stops generating on the token that closes a frame.
+
+    The output then ends on that token: the first call, whole, in both modes.
+    """
+    assert ErgoToolParser().single_call_stops == (EOT,)
+    reply = "Two lookups." + WEATHER + SEARCH
+    stopped = reply[: reply.index(EOT) + len(EOT)]
+    expected = ("Two lookups.", [WEATHER_CALL])
+    assert _whole(stopped, tools) == expected
+    assert _streamed(list(stopped), tools) == expected
+    for size in (3, 7):
+        assert _streamed(_pieces(stopped, size), tools) == expected, size
+
+
 def test_has_tool_call() -> None:
     parser = ErgoToolParser()
     assert parser.has_tool_call("text " + WEATHER)

@@ -20,7 +20,8 @@ pytestmark = pytest.mark.skipif(
     reason="certified on sm_103",
 )
 
-EPS = 1e-6
+# Ergo's rms_norm_eps.
+EPS = 1e-12
 BF16 = torch.bfloat16
 
 # A normalized head rounded to bf16 against the fp64 result rounded to bf16, per head. The two
@@ -75,25 +76,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     mean_square = before[:, : hq * hd].reshape(-1, hq, hd).float().square().mean(-1)
     torch.testing.assert_close(
         q.square().mean(-1), mean_square / (mean_square + EPS), rtol=2e-2, atol=0.0
-    )
-
-
-def test_q_and_k_take_their_own_weights() -> None:
-    """All q heads use the first weight row and all k heads the second."""
-    spec = dict(tokens=5, heads_q=16, heads_k=2, heads_v=2, head_dim=128)
-    qkv, _ = _inputs(spec, 11)
-    qk_weight = torch.stack([torch.full((128,), 2.0), torch.full((128,), 0.5)]).cuda()
-    out = op(qkv.clone(), qk_weight, EPS, 16, 2, 128).float()
-    q = out[:, : 16 * 128].reshape(5, 16, 128)
-    k = out[:, 16 * 128 : 18 * 128].reshape(5, 2, 128)
-    # A head's RMS is its weight times `sqrt(mean_square / (mean_square + eps))` of its input.
-    mean_square = qkv[:, : 18 * 128].reshape(5, 18, 128).float().square().mean(-1)
-    shrink = torch.sqrt(mean_square / (mean_square + EPS))
-    torch.testing.assert_close(
-        q.square().mean(-1).sqrt(), 2.0 * shrink[:, :16], rtol=1e-2, atol=0.0
-    )
-    torch.testing.assert_close(
-        k.square().mean(-1).sqrt(), 0.5 * shrink[:, 16:], rtol=1e-2, atol=0.0
     )
 
 

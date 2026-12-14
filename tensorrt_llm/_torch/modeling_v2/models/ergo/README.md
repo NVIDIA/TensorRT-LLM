@@ -92,7 +92,8 @@ experts, and a reduce-scatter.
   step attends over the pool, and so does a prefill under chunked prefill or block reuse;
   a prefill without them attends over its own bf16 rows and only writes the pool.
 * A prefill CUDA graph is not supported. The forward reads the step's batch arguments on
-  the host, so the route declines any `prefill_cuda_graph_backend` other than `disabled`.
+  the host, so a `prefill_cuda_graph_backend` other than `disabled` is declined before any
+  weights load.
 
 ### DSpark
 

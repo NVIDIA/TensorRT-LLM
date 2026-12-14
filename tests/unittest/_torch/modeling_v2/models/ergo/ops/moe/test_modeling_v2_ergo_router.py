@@ -34,8 +34,8 @@ LOGITS_RMS_ULP = 8.0
 
 # The entry's GEMM, `gemm/cublas_mm` at an fp32 output: another fp32 accumulation of the same
 # products, in cuBLAS's order. It is the looser of the two against fp64 and grows with the row
-# count. Measured per element and RMS: 20.4 and 14.0 ulp at 16 rows, 24.5 and 17.6 at 72, and
-# at 16384 rows 134.7 and 76.4 on GB300, 141.9 and 76.5 on B300. `cublas_mm`'s note measures
+# count. Measured per element and RMS: 20.4 and 14.0 ulp at 16 rows, and at 16384 rows 134.7
+# and 76.4 on GB300, 141.9 and 76.5 on B300. `cublas_mm`'s note measures
 # 121 to 133 ulp per element at its own router calls. At 15 rows the two kernels are 17.1 ulp
 # per element apart. The gates leave three times the largest measurement for another cuBLAS
 # kernel choice.
@@ -138,8 +138,9 @@ def test_bias_moves_the_choice_and_not_the_weights() -> None:
     assert (weights - rival).abs().max().item() > 0.1
 
 
-@pytest.mark.parametrize("scale", [SCALE, 1.0, 8.0])
-def test_weights_sum_to_the_routed_scaling_factor(scale) -> None:
+def test_weights_sum_to_a_scaling_factor_other_than_the_models() -> None:
+    """The cells carry the checkpoint's factor; a kernel that had it built in would pass them."""
+    scale = 8.0
     logits, bias = _inputs(129, 256, 13)
     ids, weights = op(logits, bias, 8, scale)
     assert (weights > 0).all()
@@ -182,6 +183,9 @@ def test_ids_come_in_descending_order_and_a_tie_goes_to_the_lower_id() -> None:
     assert ids[0].tolist() == [200, 199, 198, 197, 196, 195, 194, 193]
     assert ids[1].tolist() == list(range(40, 56, 2))
     assert ids[2].tolist() == list(range(8))
+    # The reference orders its picks and breaks its ties the same way.
+    ref_ids, _ = op.reference(logits, bias, top_k, SCALE)
+    assert ref_ids.tolist() == ids.tolist()
     assert (weights[0, :-1] > weights[0, 1:]).all(), "weights follow the order of the picks"
     torch.testing.assert_close(weights[2], torch.full((top_k,), SCALE / top_k, device="cuda"))
 

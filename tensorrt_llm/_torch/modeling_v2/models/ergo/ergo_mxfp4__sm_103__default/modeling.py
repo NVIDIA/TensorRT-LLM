@@ -619,12 +619,14 @@ class _Target:
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
         pad_rows = core._dp_pad_rows(attn_metadata, num_tokens)
         gen_rows = _rows_per_generation(attn_metadata, spec_metadata)
+        # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
+        captured = attn_metadata.is_cuda_graph
 
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype)
         for i, L in enumerate(self._layers):
             # --- attention
             qkv = ergo_qk_norm(
-                ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS),
+                ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured),
                 self._qk_weight[i],
                 eps,
                 d.heads_q,
@@ -663,20 +665,20 @@ class _Target:
                 **step,
                 **_CALL_CONSTANTS,
             )
-            o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS))
+            o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured))
             h, x = ergo_gated_residual(
                 o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2, eps, dtype
             )
             # --- feed-forward
             next_norm = self._next_norm[i]
             if L.dense_up is not None:
-                up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS))
-                f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS))
+                up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured))
+                f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured))
                 h, x = ergo_gated_residual(
                     f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
                 )
             else:
-                h, x = self._moe_feed_forward(L, x, h, next_norm, num_tokens, pad_rows)
+                h, x = self._moe_feed_forward(L, x, h, next_norm, num_tokens, pad_rows, captured)
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                 spec_metadata.maybe_capture_hidden_states(i, h)
@@ -692,17 +694,19 @@ class _Target:
         next_norm: torch.Tensor,
         num_tokens: int,
         pad_rows: int,
+        captured: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
-        the next stream and the next sublayer's input."""
+        the next stream and the next sublayer's input. `captured` is whether the step runs
+        for a CUDA graph."""
         core = self.core
         cfg = core.model_config.pretrained_config
         d = core.dims
         eps = cfg.rms_norm_eps
         dtype = d.dtype
 
-        up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS))
-        shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS)
+        up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured))
+        shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured)
         # The rows the routed experts run over: this rank's, or under attention DP every
         # rank's, gathered so that the routing is the same on every rank. A padding row is
         # zero on every rank and its routes sum to zero.

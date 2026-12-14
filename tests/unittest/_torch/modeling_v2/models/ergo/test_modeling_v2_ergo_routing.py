@@ -122,10 +122,9 @@ def _assert_declined(config, missed, **llm_kwargs):
         modeling_v2_resolve(config, _llm_args("require", **llm_kwargs))
 
 
-@pytest.mark.parametrize("rank", range(4))
 @pytest.mark.parametrize("mode", ["auto", "require"])
-def test_tep4_on_sm103_matches(mode, rank):
-    config = _model_config(_ergo_config(), **dict(_TEP4, rank=rank))
+def test_tep4_on_sm103_matches(mode):
+    config = _model_config(_ergo_config(), **_TEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _TARGET
 
 
@@ -149,7 +148,7 @@ def test_a_refusal_states_only_the_requirements_not_met(monkeypatch):
         modeling_v2_resolve(_model_config(_ergo_config()), _llm_args("auto"))
     stated = str(refusal.value).split("does not serve this deployment: ", 1)[1]
     assert stated.startswith("compute capability (10, 0) (sm_103 only)")
-    for met in ("config shape", "routed experts", "KV cache", "prefill CUDA graph", "ranks on"):
+    for met in ("config shape", "routed experts", "KV cache", "ranks on"):
         assert met not in stated
 
 
@@ -181,16 +180,14 @@ def test_another_layout_does_not_match(mapping_kwargs, missed):
     _assert_declined(_model_config(_ergo_config(), **mapping_kwargs), missed)
 
 
-@pytest.mark.parametrize("rank", range(8))
-def test_tep8_over_two_nodes_of_one_nvlink_domain_matches(monkeypatch, rank):
+def test_tep8_over_two_nodes_of_one_nvlink_domain_matches(monkeypatch):
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
-    config = _model_config(_ergo_config(), **dict(_TEP8, rank=rank))
+    config = _model_config(_ergo_config(), **_TEP8)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
-@pytest.mark.parametrize("rank", range(4))
-def test_dep4_matches(rank):
-    config = _model_config(_ergo_config(), **dict(_DEP4, rank=rank))
+def test_dep4_matches():
+    config = _model_config(_ergo_config(), **_DEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
@@ -298,9 +295,8 @@ def test_dspark_other_than_standalone_at_one_draft_length_does_not_match(spec_co
     _assert_declined(config, "speculative decoding DSparkDecodingConfig")
 
 
-@pytest.mark.parametrize("rank", range(4))
-def test_standalone_dspark_matches_under_attention_tp(rank):
-    config = _model_config(_ergo_config(), spec_config=_DSPARK, **dict(_TEP4, rank=rank))
+def test_standalone_dspark_matches_under_attention_tp():
+    config = _model_config(_ergo_config(), spec_config=_DSPARK, **_TEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
@@ -310,18 +306,22 @@ def test_standalone_dspark_matches_over_an_fp8_kv_cache():
     assert _qualified(modeling_v2_resolve(config, llm_args)) == _TARGET
 
 
-@pytest.mark.parametrize("rank", range(4))
-def test_standalone_dspark_matches_under_attention_dp(rank):
+def test_standalone_dspark_matches_under_attention_dp():
     """Under attention DP every rank drafts and verifies its own requests."""
-    config = _model_config(_ergo_config(), spec_config=_DSPARK, **dict(_DEP4, rank=rank))
+    config = _model_config(_ergo_config(), spec_config=_DSPARK, **_DEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
 @pytest.mark.parametrize("backend", ["piecewise", "breakable"])
 def test_a_prefill_cuda_graph_does_not_match(backend):
-    """A replayed prefill would attend with the batch arguments of the capture."""
+    """The ModelCore does not declare the feature, so the resolve declines it: a replayed
+    prefill would attend with the batch arguments of the capture."""
     config = _model_config(_ergo_config(), **_TEP4)
-    _assert_declined(config, f"prefill CUDA graph {backend}", prefill_cuda_graph_backend=backend)
+    _assert_declined(
+        config,
+        f"does not support prefill_cuda_graph_backend='{backend}'",
+        prefill_cuda_graph_backend=backend,
+    )
 
 
 @pytest.mark.parametrize(
@@ -366,6 +366,14 @@ def test_a_size_that_does_not_split_over_attention_tp_does_not_match(config_kwar
 def test_an_architecture_option_off_its_default_does_not_match(config_kwargs, missed):
     """The ModelCore asserts these at construction, so the route declines them first."""
     _assert_declined(_model_config(_ergo_config(**config_kwargs)), missed)
+
+
+def test_another_activation_dtype_does_not_match():
+    """The checkpoint's projections are bf16, and the ModelCore declares its weights in the
+    engine's dtype: another one would fail at the first weight it loads."""
+    config = _model_config(_ergo_config())
+    config.pretrained_config.torch_dtype = torch.float16
+    _assert_declined(config, r"activation dtype torch\.float16")
 
 
 def test_moe_cluster_parallelism_does_not_match():

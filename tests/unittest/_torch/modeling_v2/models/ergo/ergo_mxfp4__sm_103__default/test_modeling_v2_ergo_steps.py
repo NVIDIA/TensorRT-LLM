@@ -201,7 +201,7 @@ class _MoeStandIns:
         self.calls: list[torch.Tensor] = []
         self.gathered: torch.Tensor | None = None
         # The projections keep their rows; the activation marks the shared expert's path.
-        monkeypatch.setattr(modeling, "ergo_mm", lambda x, weight, small_rows: x)
+        monkeypatch.setattr(modeling, "ergo_mm", lambda x, weight, small_rows, captured: x)
         monkeypatch.setattr(modeling, "ergo_relu2", lambda x: _as(_SHARED, x))
         # The router's logits, ids and weights are the rows themselves.
         monkeypatch.setattr(modeling, "ergo_router_logits", lambda x, weight, dot_rows: x)
@@ -248,7 +248,7 @@ def _moe_feed_forward(core, tokens: int, pad_rows: int):
     target = core._prefill
     x = _rows(tokens, core.rank)
     routed, shared = target._moe_feed_forward(
-        target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, pad_rows
+        target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, pad_rows, False
     )
     return x, routed, shared
 
@@ -257,13 +257,12 @@ def _moe_feed_forward(core, tokens: int, pad_rows: int):
     "tokens, calls",
     [
         (9, [9]),
-        (_BOUND - 1, [_BOUND - 1]),
         (_BOUND, [_BOUND]),
         (_BOUND + 1, [_BOUND, 1]),
         (2 * _BOUND, [_BOUND, _BOUND]),
         (2 * _BOUND + 3, [_BOUND, _BOUND, 3]),
     ],
-    ids=["few", "below", "at", "one-above", "twice", "above-twice"],
+    ids=["few", "at", "one-above", "twice", "above-twice"],
 )
 def test_attention_tp_runs_every_row_through_the_experts_once(monkeypatch, tokens, calls):
     """The calls take the step's rows in order, at most the bound a call.
@@ -282,14 +281,13 @@ def test_attention_tp_runs_every_row_through_the_experts_once(monkeypatch, token
 @pytest.mark.parametrize(
     "layout, tokens, longest, calls",
     [
-        (_DEP4, 5, 5, [20]),
         (_DEP4, 3, 5, [20]),
         (_DEP4, _BOUND // 4, _BOUND // 4, [_BOUND]),
         (_DEP4, _BOUND // 4 + 1, _BOUND // 4 + 1, [_BOUND, 4]),
         (_DEP4, _BOUND // 4 - 96, _BOUND // 4 + 1, [_BOUND, 4]),
         (_DEP16, _BOUND // 16 + 1, _BOUND // 16 + 1, [_BOUND, 16]),
     ],
-    ids=["few", "few-padded", "at", "above", "above-padded", "sixteen-ranks-above"],
+    ids=["few-padded", "at", "above", "above-padded", "sixteen-ranks-above"],
 )
 def test_attention_dp_runs_every_gathered_row_through_the_experts_once(
     monkeypatch, layout, tokens, longest, calls

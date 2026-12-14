@@ -73,10 +73,12 @@ def test_stream_gives_the_whole_text_result_however_it_is_split(
     text: str, content: str, reasoning: str
 ) -> None:
     assert _stream(_make_parser(), list(text)) == (content, reasoning)
-    for first in range(len(text) + 1):
-        for second in range(first, len(text) + 1):
-            deltas = [text[:first], text[first:second], text[second:]]
-            assert _stream(_make_parser(), deltas) == (content, reasoning), deltas
+    # Pieces of 3 and 7 characters cut every marker into several deltas.
+    for size in (3, 7):
+        deltas = [text[start : start + size] for start in range(0, len(text), size)]
+        assert _stream(_make_parser(), deltas) == (content, reasoning), size
+    for cut in range(len(text) + 1):
+        assert _stream(_make_parser(), [text[:cut], text[cut:]]) == (content, reasoning), cut
 
 
 @pytest.mark.parametrize("enable_thinking", [True, None])

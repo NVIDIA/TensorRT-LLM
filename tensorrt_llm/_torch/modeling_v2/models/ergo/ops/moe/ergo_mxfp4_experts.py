@@ -35,6 +35,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 # Warps per program. One program holds one output row of the model's width.
@@ -111,7 +112,9 @@ def routed_rows(
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
     from flashinfer.tllm_enums import ActivationType, SfLayout
 
-    x_q, x_sf = flashinfer.mxfp8_quantize(x, False)
+    # `TRTLLM_ENABLE_PDL=0` turns programmatic dependent launch off in both kernels.
+    enable_pdl = get_env_enable_pdl()
+    x_q, x_sf = flashinfer.mxfp8_quantize(x, False, enable_pdl=enable_pdl)
     rows, _, expanded_to_permuted = trtllm_fp4_block_scale_routed_moe(
         topk_ids=(topk_ids, topk_weights),
         routing_bias=None,
@@ -140,6 +143,7 @@ def routed_rows(
         do_finalize=False,
         activation_type=int(ActivationType.Relu2),
         hidden_states_scale_layout=SfLayout.layout_linear,
+        enable_pdl=enable_pdl,
     )
     return rows, expanded_to_permuted
 
@@ -253,30 +257,61 @@ class ErgoMxfp4Experts(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        # `rank` picks the expert window. With `append`, the shared expert's rows ride behind
+        # the sums, as an attention-TP step within the bound sends them; without it the call
+        # returns the sums alone, as under attention DP. The output is bf16 in every cell.
         Cell(
-            why="a prefill chunk at the model's shape: one EP4 rank's 64 experts of 256",
-            spec=dict(tokens=257, hidden=8192, intermediate=4096, experts=256, local=64, top_k=8),
+            why="an attention-TP prefill chunk on one EP4 rank's 64 experts of 256",
+            spec=dict(
+                tokens=257,
+                local=64,
+                rank=1,
+                append=True,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                top_k=8,
+            ),
         ),
         Cell(
-            why="one decode token, which can route to no local expert at all",
-            spec=dict(tokens=1, hidden=8192, intermediate=4096, experts=256, local=64, top_k=8),
+            why="one decode token under attention TP, on the last EP8 rank's 32 experts",
+            spec=dict(
+                tokens=1,
+                local=32,
+                rank=7,
+                append=True,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                top_k=8,
+            ),
         ),
         Cell(
-            why="one EP8 rank's 32 experts of 256, a prefill chunk",
-            spec=dict(tokens=257, hidden=8192, intermediate=4096, experts=256, local=32, top_k=8),
+            why="an attention-DP prefill chunk on one EP16 rank's 16 experts of 256",
+            spec=dict(
+                tokens=257,
+                local=16,
+                rank=0,
+                append=False,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                top_k=8,
+            ),
         ),
         Cell(
-            why="one EP8 rank's 32 experts, one decode token",
-            spec=dict(tokens=1, hidden=8192, intermediate=4096, experts=256, local=32, top_k=8),
-        ),
-        Cell(
-            why="one EP16 rank's 16 experts of 256, a prefill chunk",
-            spec=dict(tokens=257, hidden=8192, intermediate=4096, experts=256, local=16, top_k=8),
-        ),
-        Cell(
-            why="one EP16 rank's 16 experts, a decode step under attention DP: one row from "
-            "each of the 16 ranks",
-            spec=dict(tokens=16, hidden=8192, intermediate=4096, experts=256, local=16, top_k=8),
+            why="an attention-DP decode step on the last EP16 rank: one row from each of the "
+            "16 ranks",
+            spec=dict(
+                tokens=16,
+                local=16,
+                rank=15,
+                append=False,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                top_k=8,
+            ),
         ),
     )
 

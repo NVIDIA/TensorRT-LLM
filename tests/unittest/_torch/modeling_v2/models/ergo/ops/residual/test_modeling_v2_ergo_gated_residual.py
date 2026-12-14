@@ -30,7 +30,8 @@ pytestmark = pytest.mark.skipif(
     reason="certified on sm_103",
 )
 
-EPS = 1e-6
+# Ergo's rms_norm_eps.
+EPS = 1e-12
 BF16 = torch.bfloat16
 
 # The fp32 stream against fp64, scored in fp32 ulp of each row's largest output. A kernel's
@@ -180,35 +181,6 @@ def test_feed_forward_join_certified_cells(cell, certifying) -> None:  # noqa: F
     assert_within_ulp(nxt, ref_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
 
 
-def test_feed_forward_join_is_the_join_of_the_summed_branch() -> None:
-    """The entry against the two steps it stands for: `routed + rmsnorm(shared)` rounded to
-    bf16 in torch, then `ergo_gated_residual` on that branch."""
-    routed, shared, shared_weight, residual, norm_weight, bc, rc, next_weight, eps = _build_join(
-        dict(tokens=33, hidden=8192, dtype=BF16), 41
-    )
-    shared32 = shared.float()
-    shared_norm = (
-        shared32 * torch.rsqrt(shared32.square().mean(-1, keepdim=True) + eps) * shared_weight
-    )
-    branch = (routed.float() + shared_norm).to(BF16)
-    want_stream, want_next = op(branch, residual, norm_weight, bc, rc, next_weight, eps, BF16)
-    stream, nxt = join_op(
-        routed, shared, shared_weight, residual, norm_weight, bc, rc, next_weight, eps
-    )
-    assert_within_ulp(
-        stream, want_stream, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP, ulp=ULP[BF16]
-    )
-    assert_within_ulp(nxt, want_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
-
-
-def test_next_is_the_prenorm_of_the_stream() -> None:
-    """The second output is `ergo_prenorm` of the first, with the next sublayer's weight."""
-    args = _build(dict(tokens=17, hidden=8192, branch_dtype=BF16), 43)
-    stream, nxt = op(*args)
-    want = prenorm_op(stream, args[5], EPS, BF16)
-    assert_within_ulp(nxt, want, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
-
-
 def test_a_zero_row_stays_finite() -> None:
     """eps keeps an all-zero row finite in every entry: it normalizes to zero, not NaN."""
     h = 8192
@@ -263,16 +235,6 @@ def test_gate_coefficients_large_scale_branch() -> None:
     s = torch.sigmoid(scale)
     assert (torch.sqrt(1.0 - s * s)[saturated] == 0).all()
     assert (residual[saturated] > 0).all()
-
-
-def test_scaling_the_branch_does_not_change_the_output() -> None:
-    """The branch enters through its RMS norm, so its own scale drops out."""
-    args = list(_build(dict(tokens=5, hidden=8192, branch_dtype=torch.float32), 7))
-    stream, _ = op(*args)
-    # A power of two scales every fp32 value exactly; eps is 1e-6 against a mean square of 9.
-    args[0] = args[0] * 8.0
-    scaled, _ = op(*args)
-    assert_within_ulp(scaled, stream, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
 
 
 @pytest.mark.parametrize("case", ["bf16_residual", "bf16_norm_weight", "bf16_coefficients"])

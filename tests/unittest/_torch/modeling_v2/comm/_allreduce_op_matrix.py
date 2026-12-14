@@ -80,9 +80,9 @@ def _target_cells() -> dict:
     # residual, no norm weight) of bf16 partial sums at hidden 8192, twice per
     # layer: `T` rows after the attention output projection or the dense
     # block, and `2 T` rows after a MoE layer, the routed partial sums and
-    # then the shared expert's. The row counts span what AUTO picks at this
-    # width: the one-shot kernel for a decode step, the two-shot kernel for a
-    # prefill chunk, and NCCL for a message past the 64 MiB workspace.
+    # then the shared expert's. One row count for each strategy AUTO picks at
+    # this width, at both group sizes: the one-shot kernel up to 256 rows, the
+    # two-shot kernel for a prefill chunk, and NCCL for the largest message.
     ergo = dict(
         hidden=8192,
         dtype=torch.bfloat16,
@@ -92,11 +92,8 @@ def _target_cells() -> dict:
     )
     ergo_messages = (
         (1, "attention output, one decode token"),
-        (2, "MoE layer, one decode token: routed and shared partial sums"),
-        (18, "MoE layer, a DSpark verify step of one request: 2 x 9 rows"),
         (144, "MoE layer, a DSpark verify step of 8 requests: 2 x 72 rows"),
         (2048, "attention output, a 2048-token prefill chunk"),
-        (4096, "MoE layer, a 2048-token prefill chunk: a 64 MiB message"),
         (32768, "MoE layer, a max_num_tokens prefill chunk: 2 x 16384 rows"),
     )
     return {

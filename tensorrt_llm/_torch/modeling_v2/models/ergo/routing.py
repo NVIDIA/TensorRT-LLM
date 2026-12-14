@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Tuple
 
+import torch
+
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -131,11 +133,8 @@ def route(
     tp_reach = tp_reaches_across_nodes(mapping)
     # The ModelCore attends over a bf16 or an fp8-e4m3 KV pool; it asserts so at construction.
     kv_pool = kv_cache_quant_algo in (None, QuantAlgo.FP8)
-    # A prefill CUDA graph replays the ModelCore's forward without running it, and the forward
-    # reads the step's host state (the attention call's batch arguments): replayed, it would
-    # attend with the capture's.
-    prefill_graph = str(llm_args.prefill_cuda_graph_backend.value)
-    no_prefill_graph = prefill_graph == "disabled"
+    # A prefill CUDA graph is not checked here: the ModelCore does not declare the feature,
+    # so `modeling_v2_resolve` declines it once this returns.
 
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
     spec_name = type(spec_config).__name__ if spec_config is not None else "off"
@@ -158,6 +157,11 @@ def route(
                 expert_quant == "mxfp4",
             ),
             (f"options {options}", "the defaults only", implemented_options),
+            (
+                f"activation dtype {model_config.torch_dtype}",
+                "bfloat16 only",
+                model_config.torch_dtype == torch.bfloat16,
+            ),
             (
                 f"heads {split[0]}/{split[1]}, shared {split[2]}, first dense {split[3]} "
                 f"over attention TP {attn_tp}",
@@ -187,7 +191,6 @@ def route(
                 tp_reach,
             ),
             (f"KV cache {kv_cache_quant_algo or 'bf16'}", "bf16 or fp8", kv_pool),
-            (f"prefill CUDA graph {prefill_graph}", "disabled only", no_prefill_graph),
             (
                 f"{mapping.world_size} ranks on {nodes} node(s) with "
                 f"attention_dp={bool(mapping.enable_attention_dp)} "

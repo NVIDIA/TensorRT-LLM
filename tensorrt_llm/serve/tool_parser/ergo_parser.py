@@ -66,6 +66,12 @@ class ErgoToolParser(BaseToolParser):
         # into `eot_token`.
         self._held = ""
 
+    @property
+    def single_call_stops(self) -> tuple[str, ...]:
+        # A frame holds one call and `<ctrl4>` closes it, so generation that stops on the
+        # first one has written exactly one call. It is one token, so it has one form.
+        return (self.eot_token,)
+
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
 

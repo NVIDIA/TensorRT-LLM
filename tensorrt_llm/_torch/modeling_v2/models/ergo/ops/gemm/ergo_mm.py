@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
@@ -25,39 +26,22 @@ class ErgoMm(OpWrapper):
     accumulated in fp32.
 
     `small_rows` is the largest step the small-batch kernel takes, fixed by the ModelCore at
-    load. A cell's `captured` says whether its call is captured into a CUDA graph.
+    load. `captured` is whether the step runs for a CUDA graph: its warm-up forwards and its
+    capture, `attn_metadata.is_cuda_graph` in a ModelCore.
     """
 
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        # The small-batch kernel: a captured step of at most `small_rows` rows. One cell a
+        # row count or a width the ModelCore's layouts reach; every shape compiles once.
         Cell(
             why="one decode token through a TP4 rank's qkv projection",
             spec=dict(m=1, k=8192, n=2560, captured=True),
         ),
         Cell(
-            why="a speculative decode step through a TP4 rank's attention output projection",
-            spec=dict(m=9, k=2048, n=8192, captured=True),
-        ),
-        Cell(
-            why="the largest step sent here, through the shared expert's down projection",
-            spec=dict(m=16, k=2048, n=8192, captured=True),
-        ),
-        Cell(
-            why="one decode token through a TP8 rank's qkv projection",
-            spec=dict(m=1, k=8192, n=1280, captured=True),
-        ),
-        Cell(
             why="a speculative decode step through a TP8 rank's attention output projection",
             spec=dict(m=9, k=1024, n=8192, captured=True),
-        ),
-        Cell(
-            why="the largest step, through a TP8 rank's share of the dense block's up projection",
-            spec=dict(m=16, k=8192, n=4096, captured=True),
-        ),
-        Cell(
-            why="one decode token through the whole qkv projection, under attention DP",
-            spec=dict(m=1, k=8192, n=10240, captured=True),
         ),
         Cell(
             why="a speculative decode step through the whole dense block, up, under attention DP",
@@ -67,11 +51,9 @@ class ErgoMm(OpWrapper):
             why="the largest step through the whole dense block, down, under attention DP",
             spec=dict(m=16, k=32768, n=8192, captured=True),
         ),
-        # The cuBLAS steps: an eager one of any size, and a captured one past `small_rows`.
-        Cell(
-            why="one decode token run eager, through a TP4 rank's qkv projection: cuBLAS",
-            spec=dict(m=1, k=8192, n=2560, captured=False),
-        ),
+        # The cuBLAS steps, one cell for each way a step gets there: an eager one, and a
+        # captured one past `small_rows`. `gemm/cublas_mm`'s own cells certify the kernel at
+        # this ModelCore's prefill shapes.
         Cell(
             why="a speculative decode step run eager, through a TP4 rank's shared expert, up",
             spec=dict(m=9, k=8192, n=2048, captured=False),
@@ -80,37 +62,37 @@ class ErgoMm(OpWrapper):
             why="a captured verify step of 8 requests, 72 rows: past the small kernel's bound",
             spec=dict(m=72, k=2048, n=8192, captured=True),
         ),
-        Cell(
-            why="a 2048-row prefill chunk through a TP4 rank's share of the dense block, up",
-            spec=dict(m=2048, k=8192, n=8192, captured=False),
-        ),
-        Cell(
-            why="a max_num_tokens prefill chunk, 16384 rows, through a TP4 rank's qkv projection",
-            spec=dict(m=16384, k=8192, n=2560, captured=False),
-        ),
     )
 
     note = """
     The small-batch kernel launches with programmatic dependent launch on, which its
-    neighbours in a captured graph are written for. An eager call of it pays the kernel's
-    Python dispatch on every step, more than the kernel saves, so an eager step runs cuBLAS
-    whatever its size.
+    neighbours in a captured graph are written for; `TRTLLM_ENABLE_PDL=0` turns it off, as
+    for every op that uses it. An eager call of it pays the kernel's
+    Python dispatch on every step, more than the kernel saves, so a step outside a CUDA graph
+    runs cuBLAS whatever its size. The kernel compiles on its first call at a shape: the
+    engine's warm-up forward before a capture makes that call, outside the capture.
     """
 
-    def __call__(self, x: torch.Tensor, weight: torch.Tensor, small_rows: int) -> torch.Tensor:
-        if x.shape[0] <= small_rows and torch.cuda.is_current_stream_capturing():
+    def __call__(
+        self, x: torch.Tensor, weight: torch.Tensor, small_rows: int, captured: bool
+    ) -> torch.Tensor:
+        if captured and x.shape[0] <= small_rows:
             from flashinfer.gemm import mm_bf16
 
-            return mm_bf16(x, weight, pdl=True, backend="cute-dsl")
+            return mm_bf16(x, weight, pdl=get_env_enable_pdl(), backend="cute-dsl")
         return cublas_mm(x, weight)
 
-    def reference(self, x: torch.Tensor, weight: torch.Tensor, small_rows: int) -> torch.Tensor:
-        """fp32-accumulated, TF32 off -- see `true_fp32_matmul`. `small_rows` does not change
-        the value."""
+    def reference(
+        self, x: torch.Tensor, weight: torch.Tensor, small_rows: int, captured: bool
+    ) -> torch.Tensor:
+        """fp32-accumulated, TF32 off -- see `true_fp32_matmul`. `small_rows` and `captured`
+        do not change the value."""
         with true_fp32_matmul():
             return (x.float() @ weight.float()).to(x.dtype)
 
-    def is_valid(self, x: torch.Tensor, weight: torch.Tensor, small_rows: int) -> None:
+    def is_valid(
+        self, x: torch.Tensor, weight: torch.Tensor, small_rows: int, captured: bool
+    ) -> None:
         assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16, (
             "both operands are bf16"
         )

@@ -55,18 +55,15 @@ def _report(label: str, out: torch.Tensor, ref: torch.Tensor) -> None:
 def _call(x: torch.Tensor, weight: torch.Tensor, captured: bool) -> torch.Tensor:
     """The op's result: of an eager call, or replayed from a CUDA graph that captured the call.
 
-    The entry picks its small-batch kernel only for a call being captured, so a cell of that
-    kernel is one captured call.
+    A captured cell runs as the engine runs a step for a CUDA graph: a warm-up call, where
+    the small-batch kernel compiles, then the capture and a replay.
     """
     if not captured:
-        return op(x, weight, SMALL_ROWS)
-    if x.shape[0] <= SMALL_ROWS:
-        from flashinfer.gemm import mm_bf16
-
-        mm_bf16(x, weight, pdl=True, backend="cute-dsl")  # the kernel compiles outside the capture
+        return op(x, weight, SMALL_ROWS, False)
+    op(x, weight, SMALL_ROWS, True)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = op(x, weight, SMALL_ROWS)
+        out = op(x, weight, SMALL_ROWS, True)
     graph.replay()
     torch.cuda.synchronize()
     return out
@@ -78,7 +75,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     x, weight = _operands(spec["m"], spec["k"], spec["n"], _seed(cell.why))
     out = _call(x, weight, spec["captured"])
-    ref = op.reference(x, weight, SMALL_ROWS)
+    ref = op.reference(x, weight, SMALL_ROWS, spec["captured"])
     assert out.shape == (spec["m"], spec["n"]) and out.dtype == BF16
     _report(cell.why[:40], out, ref)
     assert_within_ulp(out, ref, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
@@ -87,10 +84,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
 @pytest.mark.parametrize("case", ["row_major_weight", "fp32_x"])
 def test_guard(case) -> None:
     x, weight = _operands(3, 64, 32, 3)
-    op.is_valid(x, weight, SMALL_ROWS)
+    op.is_valid(x, weight, SMALL_ROWS, False)
     if case == "row_major_weight":
         weight, match = weight.contiguous(), "column-major"
     else:
         x, match = x.float(), "bf16"
     with pytest.raises(AssertionError, match=match):
-        op.is_valid(x, weight, SMALL_ROWS)
+        op.is_valid(x, weight, SMALL_ROWS, False)
