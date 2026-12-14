@@ -33,7 +33,10 @@ def _poison(exchange: UlyssesPeerWrite) -> None:
     """NaN this rank's receive buffers while every rank is idle: a missing store then shows."""
     torch.cuda.synchronize()
     dist.barrier()
-    exchange.fill_local(float("nan"))
+    pool = exchange._pool
+    # Nothing to fill before the first exchange has reserved the buffers.
+    if pool is not None and pool.reserved:
+        pool.peer_slot(exchange.rank, 0).view(torch.bfloat16).fill_(float("nan"))
     torch.cuda.synchronize()
     dist.barrier()
 

@@ -1299,6 +1299,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
         if hidden_states_are_local:
             packed_hidden_states = local_rows
+        # Reached only when the rows are not local, so video_embeds and audio_embeds are bound
+        # from here on; the type checker cannot follow that across the two tests of the flag.
         elif (
             layout_info is not None
             and layout_info.pack_kind == "t2va"

@@ -237,8 +237,9 @@ def word_count(elements: int, word_bytes: int, what: str) -> int:
 def default_tile(heads_per_rank: int, head_dim: int, word_bytes: int) -> PeerWriteTile:
     """The default program tile of about ``_DEFAULT_TILE_WORDS`` words.
 
-    A program covers a rank's whole head stripe, which is one contiguous run per row in the
-    source and in the destination.
+    A program covers a rank's whole head stripe when the rank has at most 32 heads, and 32
+    heads of it otherwise (``HEAD_TILES`` programs a stripe). With adjacent heads that is one
+    contiguous run per row in the source and in the destination.
     """
     head_words = word_count(head_dim, word_bytes, "the head dimension")
     heads = min(triton.next_power_of_2(heads_per_rank), 32)

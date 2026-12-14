@@ -260,7 +260,14 @@ def _run_fa4(
 
 
 @torch.compiler.disable
-def _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between):
+def _run_fa4_last_head_apart(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    seqused_k: torch.Tensor | None,
+    between: Callable[[torch.Tensor], None],
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     if _flash_attn_fwd is None:
         raise ImportError(
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"

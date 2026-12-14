@@ -299,7 +299,11 @@ def test_push_operator_raises_and_latches_on_a_rank_local_failure(monkeypatch) -
     # The kernel is not available on this rank only.
     _, exchanges = build(2)
     monkeypatch.setattr(push_module, "qkv_qk_rope_push_available", lambda device=None: False)
-    with pytest.raises(RuntimeError, match="cannot run on rank 0: the SM100 CuTe-DSL kernel"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"cannot run on rank 0: the SM100 CuTe-DSL kernel .* decline_reason .* "
+        r"Restart the worker processes\.$",
+    ):
         push(exchanges[0])
     monkeypatch.setattr(push_module, "qkv_qk_rope_push_available", lambda device=None: True)
     assert exchanges[0].pushed == 0

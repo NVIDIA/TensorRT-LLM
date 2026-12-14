@@ -304,11 +304,17 @@ class MiniMaxH3Attention(nn.Module):
         )
         return self.to_out[0](hidden_states)
 
-    def _forward_peer_push(self, hidden_states, rotary_emb, **kwargs):
+    def _forward_peer_push(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        **kwargs: object,
+    ) -> torch.Tensor | None:
         """Project, exchange and attend with the QKV GEMM storing into the Ulysses head owners.
 
-        Returns the attention output ``[batch, rows, hidden]`` (a borrowed view: feed ``to_out``
-        at once), or None when this call cannot push and takes the regular path.
+        Returns the attention output ``[batch, rows, heads * head_dim]``, the input of
+        ``to_out`` (a borrowed view: feed ``to_out`` at once), or None when this call cannot
+        push and takes the regular path.
         """
         assert isinstance(self.attn, H3UlyssesPeerWriteAttention)
         out = self.attn.forward_push(

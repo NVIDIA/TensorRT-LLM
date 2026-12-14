@@ -155,9 +155,10 @@ group it waits for a rank that does not arrive, for as long as the group's timeo
 
 Lifecycle and allocation
 ------------------------
-``prepare`` is collective and allocates nothing: the ranks agree there whether the group can use
+``prepare`` is collective and reserves nothing: the ranks agree there whether the group can use
 the exchange (2, 4 or 8 ranks that are all ranks of the default group, on one node, SM100 on
-every rank, peer access, native peer atomics, symmetric memory). The first exchange of a shape
+every rank, peer access, native peer atomics, symmetric memory; the symmetric-memory probe
+allocates one small block per rank and frees it again). The first exchange of a shape
 that does not fit reserves the pool collectively (every rank reaches it at the same call,
 because the shape is the same on every rank), with headroom so that a slightly longer prompt
 does not reallocate. So the pool grows at the first exchange of every sequence that is longer
@@ -210,7 +211,10 @@ __all__ = ["UlyssesPeerWrite"]
 _QKV_CHANNEL = 0
 _OUTPUT_CHANNEL = 1
 _CHANNELS = 2
-# Group sizes and compute capabilities the exchange is validated on.
+# Group sizes and compute capabilities ``prepare`` admits: the ones the exchange was run on.
+# The store kernels, the copies and the barrier themselves need only 2 to MAX_PEERS ranks of
+# one node with peer access. Widen a tuple together with a multi-GPU run of the exchange on
+# the new size or architecture; a caller with kernels of its own gates those itself.
 _SUPPORTED_SIZES = (2, 4, 8)
 _SUPPORTED_ARCHS = ((10, 0),)
 # The slot is carved in quarters: three for Q, K and V, one for the output.
@@ -329,10 +333,11 @@ class UlyssesPeerWrite:
 
     @torch.inference_mode(False)
     def prepare(self) -> None:
-        """Collectively agree on whether this group can use peer writes. Allocates nothing.
+        """Collectively agree on whether this group can use peer writes. Reserves nothing.
 
-        Every rank of the group must call it, eagerly and in the same order relative to its
-        other collectives. Repeated calls return at once, until ``release``.
+        The symmetric-memory probe that ends the checks allocates one small block per rank and
+        frees it again. Every rank of the group must call it, eagerly and in the same order
+        relative to its other collectives. Repeated calls return at once, until ``release``.
         """
         if self._prepared:
             return
@@ -361,7 +366,10 @@ class UlyssesPeerWrite:
         compiles a producer kernel for ``push_qkv`` at load time asks here first.
         """
         if self.size not in _SUPPORTED_SIZES:
-            return f"a group of 2, 4 or 8 ranks is required, the group has {self.size}"
+            return (
+                f"the exchange is validated for groups of {_SUPPORTED_SIZES} ranks, the group "
+                f"has {self.size}"
+            )
         # Symmetric-memory rendezvous counts are process-wide, so a subgroup cannot allocate
         # beside other users of the allocator.
         if self.size != dist.get_world_size():
@@ -395,7 +403,11 @@ class UlyssesPeerWrite:
             return "ranks must be on one node"
         archs = {member[2] for member in members}
         if len(archs) != 1 or not archs <= set(_SUPPORTED_ARCHS):
-            return f"SM100 is required on every rank, got {sorted(archs, key=str)}"
+            names = ", ".join(f"SM{major * 10 + minor}" for major, minor in _SUPPORTED_ARCHS)
+            return (
+                f"the exchange is validated on {names} only, the ranks have "
+                f"{sorted(archs, key=str)}"
+            )
         uuids = [member[1] for member in members]
         # Peer stores and the barrier's peer atomics need direct access between all members.
         error = self._local_peer_error(uuids)
@@ -586,8 +598,8 @@ class UlyssesPeerWrite:
         if self._in_flight:
             raise RuntimeError(
                 f"A previous Ulysses peer-write exchange on rank {self.rank} failed while "
-                f"{self._in_flight}; its peers are waiting in a barrier. Restart the process "
-                "group."
+                f"{self._in_flight}; its peers are waiting in a barrier. Restart the worker "
+                "processes."
             )
         return self._pool
 
@@ -654,13 +666,13 @@ class UlyssesPeerWrite:
         if plan is None:
             raise RuntimeError(
                 f"Ulysses peer write: exchange_output without exchange_qkv on rank {self.rank}. "
-                "Restart the process group."
+                "Restart the worker processes."
             )
         if self._ce_output is not None:
             raise RuntimeError(
                 "Ulysses peer write: exchange_output was called while copy-engine copies of "
                 f"the same attention output are pending on rank {self.rank}; finish_ce_output "
-                "completes them. Restart the process group."
+                "completes them. Restart the worker processes."
             )
         local_heads = plan.heads // self.size
         sequence = self.size * plan.rows
@@ -742,12 +754,12 @@ class UlyssesPeerWrite:
         if plan is None:
             raise RuntimeError(
                 f"Ulysses peer write: start_ce_output without exchange_qkv on rank {self.rank}. "
-                "Restart the process group."
+                "Restart the worker processes."
             )
         if self._ce_output is not None:
             raise RuntimeError(
                 "Ulysses peer write: start_ce_output was called twice without "
-                f"finish_ce_output on rank {self.rank}. Restart the process group."
+                f"finish_ce_output on rank {self.rank}. Restart the worker processes."
             )
         local_heads = plan.heads // self.size
         sequence = self.size * plan.rows
@@ -814,7 +826,7 @@ class UlyssesPeerWrite:
         if plan is None or pending is None:
             raise RuntimeError(
                 f"Ulysses peer write: finish_ce_output without start_ce_output on rank "
-                f"{self.rank}. Restart the process group."
+                f"{self.rank}. Restart the worker processes."
             )
         local_heads = plan.heads // self.size
         sequence = self.size * plan.rows
@@ -1233,18 +1245,6 @@ class UlyssesPeerWrite:
         return targets
 
     # --- maintenance ------------------------------------------------------------------------
-
-    def fill_local(self, value: float) -> bool:
-        """Fill this rank's whole slot with ``value``; returns whether a slot exists.
-
-        For tests that want a missing store to show (as NaN). Call it only while every rank is
-        idle between exchanges, for example between two host barriers.
-        """
-        pool = self._pool
-        if pool is None or not pool.reserved or self._active is not None:
-            return False
-        pool.peer_slot(self.rank, 0).view(torch.bfloat16).fill_(value)
-        return True
 
     def facts(self) -> dict[str, object]:
         """Rank-local description of the exchange for logs and assertion messages."""

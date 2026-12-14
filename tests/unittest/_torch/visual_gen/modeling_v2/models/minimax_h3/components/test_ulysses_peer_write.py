@@ -300,7 +300,10 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
         assert "do not split" in first.decline_reason(*(t[:, :, :-1] for t in (q, k, v)))
         assert "BF16" in first.decline_reason(q.float(), k.float(), v.float())
         first.exchange_qkv(q, k, v)
-        with pytest.raises(RuntimeError, match="twice without exchange_output"):
+        with pytest.raises(
+            RuntimeError,
+            match=r"twice without exchange_output on rank 0\. recover\(\) on every rank closes",
+        ):
             first.exchange_qkv(q, k, v)
         with pytest.raises(ValueError, match="expects a BF16 attention output"):
             first.exchange_output(q.clone())
@@ -310,7 +313,11 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
             first.exchange_qkv(q, k, v)
         first.release()
         world.arm(first)
-        with pytest.raises(RuntimeError, match="failed while exchanging the attention output"):
+        with pytest.raises(
+            RuntimeError,
+            match=r"failed while exchanging the attention output; its peers are waiting in a "
+            r"barrier\. Restart the worker processes\.$",
+        ):
             first.exchange_qkv(q, k, v)
     with torch.enable_grad():
         assert exchanges[1].decline_reason(q, k, v) == "autograd is enabled"
@@ -884,14 +891,14 @@ def test_prepare_declines_by_rule() -> None:
 
     declines = (
         # what differs from the eligible group, the reason, collectives before the verdict
-        (dict(size=1, world=1), "a group of 2, 4 or 8 ranks is required, the group has 1", 0),
-        (dict(size=3, world=3), "a group of 2, 4 or 8 ranks is required, the group has 3", 0),
-        (dict(size=16, world=16), "a group of 2, 4 or 8 ranks is required, the group has 16", 0),
+        (dict(size=1, world=1), "validated for groups of (2, 4, 8) ranks, the group has 1", 0),
+        (dict(size=3, world=3), "validated for groups of (2, 4, 8) ranks, the group has 3", 0),
+        (dict(size=16, world=16), "validated for groups of (2, 4, 8) ranks, the group has 16", 0),
         (dict(world=4), "symmetric memory does not support this subgroup", 0),
         (dict(device="cpu"), "rank 0: device cpu is not a CUDA device", 1),
         (dict(hosts=("node", "other")), "ranks must be on one node", 1),
-        (dict(archs=((10, 3), (10, 3))), "SM100 is required on every rank, got [(10, 3)]", 1),
-        (dict(archs=((10, 0), (9, 0))), "SM100 is required on every rank", 1),
+        (dict(archs=((10, 3), (10, 3))), "validated on SM100 only, the ranks have [(10, 3)]", 1),
+        (dict(archs=((10, 0), (9, 0))), "validated on SM100 only, the ranks have", 1),
         (dict(peer_access=False), "rank 0: no peer access to the GPU of rank 1", 2),
         # One rank alone reports the failure: the others read it from the collective.
         (dict(verdicts=("", "no peer access to the GPU of rank 0")), "rank 1: no peer access", 2),

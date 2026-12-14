@@ -11,6 +11,10 @@ addresses change. Instead of three local ``[S, 7168]`` outputs, every ``(128, 32
 goes straight into the receive planes of the rank that owns its head, at this rank's rows, with
 one TMA store. Ulysses then needs no separate Q/K/V transport launch.
 
+The class is a copy and not a mode of ``FusedQKVNormRope`` so that the local kernel, which
+every layer without the exchange runs, keeps its three-tensor store path and its generated
+code. A change to the shared part belongs in both files.
+
 Destinations (``dsts``), built by ``UlyssesPeerWrite.push_qkv`` as views of every rank's
 symmetric slot that start at this rank's first row: one tensor per rank, ``[R, W, 3]``, with
 strides ``(W, 1, S * W)`` elements. ``R`` = this rank's rows, ``S`` = the group's rows,
@@ -33,6 +37,8 @@ Tensor contracts:
     - ``cos``, ``sin``: ``[R, 96]`` FP32 contiguous CUDA
     - Returns BF16 ``[3, 1, S, hpr, 128]``.
 """
+
+from collections.abc import Callable
 
 import torch
 
@@ -153,7 +159,6 @@ if _CUTE_DSL_AVAILABLE:
             self,
             num_ab_stage=AB_STAGES,
             group_m=16,
-            max_active_clusters=74,
             cluster_m=2,
             num_dest=2,
         ):
@@ -173,7 +178,6 @@ if _CUTE_DSL_AVAILABLE:
             self.num_c_stage = C_STAGES
             self.num_acc_stage = 2
             self.group_m = group_m
-            self.max_active_clusters = max_active_clusters
             self.epi_tile = (128, 32)
             self.epilogue_warp_id = (0, 1, 2, 3)
             self.mma_warp_id = 4
@@ -827,16 +831,11 @@ def _fake_destinations(rows, group_size: int) -> list:
     ]
 
 
-def _compile_push(group_size: int, max_active_clusters: int):
+def _compile_push(group_size: int) -> Callable[..., None]:
     """Compile the PUSH kernel for one group size. Needs no GPU."""
     if NUM_HEADS % group_size:
         raise ValueError(f"No PUSH kernel for {group_size} ranks")
-    op = FusedQKVNormRopePush(
-        max_active_clusters=max_active_clusters,
-        cluster_m=CLUSTER_M,
-        group_m=GROUP_M,
-        num_dest=group_size,
-    )
+    op = FusedQKVNormRopePush(cluster_m=CLUSTER_M, group_m=GROUP_M, num_dest=group_size)
     s_sym = cute.sym_int()
     x_f = make_fake_compact_tensor(BF16, (s_sym, K_DIM), stride_order=(1, 0), assumed_align=16)
     w_f = make_fake_compact_tensor(BF16, (N_QKV, K_DIM), stride_order=(1, 0), assumed_align=16)
@@ -859,17 +858,12 @@ def _compile_push(group_size: int, max_active_clusters: int):
     )
 
 
-def _get_compiled(device: torch.device, group_size: int):
+def _get_compiled(device: torch.device, group_size: int) -> Callable[..., None]:
     key = (device.index, group_size)
     fn = _cache.get(key)
     if fn is None:
         with torch.cuda.device(device):
-            mac = 148 // CLUSTER_M
-            try:
-                mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
-            except Exception:
-                pass
-            fn = _compile_push(group_size, mac)
+            fn = _compile_push(group_size)
             _cache[key] = fn
     return fn
 
@@ -1009,8 +1003,10 @@ def qkv_qk_rope_push(
         )
         if reason:
             raise RuntimeError(
-                f"The PUSH QKV kernel cannot run on rank {exchange.rank}: {reason}. The other "
-                "ranks wait for it in the exchange's barrier; restart the process group."
+                f"The PUSH QKV kernel cannot run on rank {exchange.rank}: {reason}. The op's "
+                "decline_reason was not asked or did not decline this call, so the other "
+                "ranks wait for this rank in the exchange's barrier. Restart the worker "
+                "processes."
             )
         cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
         sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
