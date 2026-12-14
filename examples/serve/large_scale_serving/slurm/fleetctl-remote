@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Run fleetctl on the cluster it belongs to, from a host that is not on it.
 #
 # fleetctl calls squeue and sbatch, so it works only where the cluster's

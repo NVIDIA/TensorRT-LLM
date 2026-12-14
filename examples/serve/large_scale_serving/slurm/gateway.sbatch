@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #SBATCH --partition=cpu
 #SBATCH --qos=cpu-long
 #SBATCH --time=7-00:00:00

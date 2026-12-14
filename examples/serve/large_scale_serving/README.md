@@ -27,7 +27,8 @@ conversation has to keep landing on the machine that holds its KV cache.
 
 ```bash
 # 0. Say who may call the gateway, and what the fleet looks like.
-$EDITOR deployments/gateway_users.txt   # gitignored; add usernames
+#    gateway.sbatch passes --users "$GW_OWN/users.txt" (defaults to var/gw/users.txt).
+mkdir -p var/gw && $EDITOR var/gw/users.txt   # gitignored; add usernames
 cp deployments/fleet.example.yaml deployments/fleet.yaml
 $EDITOR deployments/fleet.yaml          # account, partition, image, model, instances
 
@@ -110,7 +111,7 @@ This is most of why the script carries no paths of its own: a `GW_*` variable
 is read when the job runs, so it can be changed without the copy-at-submit
 problem, while an edit to the script text cannot reach a successor that is
 already queued. `GW_ROOT` is required and everything else derives from it --
-`GW_REPO`, `GW_STATE_DIR`, `GW_RUN_DIR`, `GW_LOG_DIR`, `GW_SELF`, `GW_PORT`,
+`GW_REPO`, `GW_VAR`, `GW_FLEET_DIR`, `GW_DIR`, `GW_LOG_DIR`, `GW_SELF`, `GW_PORT`,
 `GW_FLEET_CONFIG`, `GW_EXTRA_ARGS`; the header of `gateway.sbatch` lists them
 with their defaults. Scheduler options come from `SBATCH_ACCOUNT` and friends,
 which SLURM resolves as command line > environment > `#SBATCH` directive.

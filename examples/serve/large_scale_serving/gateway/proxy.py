@@ -16,6 +16,7 @@
 
 import asyncio
 import json
+import math
 import os
 import time
 
@@ -756,11 +757,6 @@ class Gateway:
                     "backend": job_id,
                     "known": sorted(self.fleet.backends),
                 }
-            if not isinstance(target, str):
-                return 400, {"error": "target must be a string addr:port"}
-            host, _, port = target.rpartition(":")
-            if not host or not port.isdigit() or not 0 < int(port) < 65536:
-                return 400, {"error": "target must look like host:port", "target": target}
             forced = bool(request.get("force"))
             if not source.healthy and not forced:
                 return 409, {
@@ -841,10 +837,16 @@ class Gateway:
                 self.fleet.args.route_by_conversation = bool(request["enabled"])
                 changed["enabled"] = self.fleet.args.route_by_conversation
             if "sticky_ttl" in request:
+                raw_ttl = request["sticky_ttl"]
+                if isinstance(raw_ttl, bool):
+                    return 400, {"error": "sticky_ttl must be a finite number >= 0"}
                 try:
-                    router.ttl = float(request["sticky_ttl"])
-                except (TypeError, ValueError):
-                    return 400, {"error": "sticky_ttl must be a number"}
+                    ttl = float(raw_ttl)
+                except (TypeError, ValueError, OverflowError):
+                    return 400, {"error": "sticky_ttl must be a finite number >= 0"}
+                if not math.isfinite(ttl) or ttl < 0:
+                    return 400, {"error": "sticky_ttl must be a finite number >= 0"}
+                router.ttl = ttl
                 changed["sticky_ttl"] = router.ttl
             if "key_sources" in request:
                 sources = request["key_sources"]
@@ -867,12 +869,17 @@ class Gateway:
             if "move_rate" in request:
                 # Not kept in --router-state: a successor starts from its own
                 # --handover-move-rate.
+                raw_rate = request["move_rate"]
+                if isinstance(raw_rate, bool):
+                    return 400, {"error": "move_rate must be a finite number >= 0"}
                 try:
-                    rate = float(request["move_rate"])
-                except (TypeError, ValueError):
-                    return 400, {"error": "move_rate must be a number"}
-                if not rate >= 0:
-                    return 400, {"error": "move_rate must be >= 0 (conversations per minute)"}
+                    rate = float(raw_rate)
+                except (TypeError, ValueError, OverflowError):
+                    return 400, {"error": "move_rate must be a finite number >= 0"}
+                if not math.isfinite(rate) or rate < 0:
+                    return 400, {
+                        "error": "move_rate must be a finite number >= 0 (conversations per minute)"
+                    }
                 router.move_rate = rate
                 changed["move_rate"] = rate
             if "lead_time" in request:
@@ -905,12 +912,15 @@ class Gateway:
                 changed["hold_no_backend"] = hold
             if "reclaim_after" in request:
                 # --reclaim-after, live; pool views copy args on every use.
+                raw_after = request["reclaim_after"]
+                if isinstance(raw_after, bool):
+                    return 400, {"error": "reclaim_after must be a finite number >= 0"}
                 try:
-                    after = float(request["reclaim_after"])
-                except (TypeError, ValueError):
-                    return 400, {"error": "reclaim_after must be a number of seconds"}
-                if not after >= 0:
-                    return 400, {"error": "reclaim_after must be >= 0"}
+                    after = float(raw_after)
+                except (TypeError, ValueError, OverflowError):
+                    return 400, {"error": "reclaim_after must be a finite number >= 0"}
+                if not math.isfinite(after) or after < 0:
+                    return 400, {"error": "reclaim_after must be a finite number >= 0"}
                 self.fleet.args.reclaim_after = after
                 changed["reclaim_after"] = after
             if not changed:

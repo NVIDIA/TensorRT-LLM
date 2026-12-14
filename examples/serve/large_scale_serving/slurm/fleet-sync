@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Replicate a cluster's fleet directory to a gateway that cannot see it.
 #
 # Registration is a file in the fleet directory, which works while the gateway
