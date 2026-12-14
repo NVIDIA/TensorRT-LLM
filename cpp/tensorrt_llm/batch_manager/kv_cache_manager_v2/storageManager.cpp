@@ -5787,7 +5787,31 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
     int const numDomains = lvlStorage.numLocalityDomains();
     size_t const beforeQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
-    if (targetQuota == beforeQuota)
+
+    auto const hasSavedDeficit = [&]() -> bool
+    {
+        auto it = mBestEffortRestoreTargets.find(level);
+        if (it == mBestEffortRestoreTargets.end() || it->second.size() != lvlStorage.numPoolGroups())
+        {
+            return false;
+        }
+        for (PoolGroupIndex pgIdx{0}; pgIdx < it->second.size(); ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+            {
+                continue;
+            }
+            for (LocalityDomainId d{0}; d < numDomains; ++d)
+            {
+                if (lvlStorage.numSlots(pgIdx, d) < it->second[pgIdx][d])
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (targetQuota == beforeQuota && !hasSavedDeficit())
     {
         return true;
     }
@@ -5821,13 +5845,14 @@ bool StorageManager::adjustCacheLevelBestEfforts(
 
     if (targetQuota < beforeQuota)
     {
-        // Build the pre-shrink per-(poolGroup, domain) snapshot in a local value and publish it
-        // only after all counts are captured, so an allocation failure cannot leave a partial
-        // entry in mBestEffortRestoreTargets.
-        bool const needSnapshot = mBestEffortRestoreTargets.find(level) == mBestEffortRestoreTargets.end();
-        TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>> preShrinkSnapshot;
-        if (needSnapshot)
+        // Build the complete pre-shrink snapshot locally and install it into
+        // mBestEffortRestoreTargets BEFORE shrinking any backing, so an allocation failure cannot
+        // lose the original capacities after backing has already been released.
+        auto restoreIt = mBestEffortRestoreTargets.find(level);
+        bool insertedSnapshot = false;
+        if (restoreIt == mBestEffortRestoreTargets.end())
         {
+            TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>> preShrinkSnapshot;
             preShrinkSnapshot.reserve(desiredSlots.size());
             for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
             {
@@ -5839,10 +5864,13 @@ bool StorageManager::adjustCacheLevelBestEfforts(
                 }
                 preShrinkSnapshot.push_back(std::move(domainSlots));
             }
+            std::tie(restoreIt, insertedSnapshot)
+                = mBestEffortRestoreTargets.emplace(level, std::move(preShrinkSnapshot));
         }
 
         // Shrink only: clamp each (poolGroup, domain) downward toward desiredSlots without
         // relocating any HELD/LOCKED page and without ever growing any group.
+        bool anyShrank = false;
         for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
         {
             if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
@@ -5852,17 +5880,22 @@ bool StorageManager::adjustCacheLevelBestEfforts(
             SlotCount const target = std::max(desiredSlots[pgIdx], minSlots[pgIdx]);
             for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
             {
-                if (target < lvlStorage.numSlots(pgIdx, localityDomainId))
+                SlotCount const prevSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
+                if (target < prevSlots)
                 {
-                    shrinkPoolGroupTailNoRelocate(level, pgIdx, target, localityDomainId);
+                    SlotCount const newSlots = shrinkPoolGroupTailNoRelocate(level, pgIdx, target, localityDomainId);
+                    if (newSlots < prevSlots)
+                    {
+                        anyShrank = true;
+                    }
                 }
             }
         }
         clearGpuPool.run();
         size_t const afterQuota = lvlStorage.roundedNumBytes(lvlStorage.cacheTier());
-        if (needSnapshot && afterQuota < beforeQuota)
+        if (insertedSnapshot && !anyShrank && afterQuota >= beforeQuota)
         {
-            mBestEffortRestoreTargets.emplace(level, std::move(preShrinkSnapshot));
+            mBestEffortRestoreTargets.erase(restoreIt);
         }
         return afterQuota <= targetQuota || afterQuota < beforeQuota;
     }
@@ -5877,12 +5910,14 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     auto const& slotSizes = lvlStorage.slotSizeLists();
     auto const secondBudget = _secondaryBudget(lvlStorage);
     auto const paidPools = CacheLevelStorage::poolsPaidByQuota(slotSizes, secondBudget);
+    bool grewAnySlots = false;
 
     auto const expandToward = [&](PoolGroupIndex pgIdx, LocalityDomainId localityDomainId, SlotCount targetSlots)
     {
         auto const& pg = lvlStorage.poolGroup(pgIdx);
         SlotCount const currentSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
-        if (targetSlots <= currentSlots || currentTotal >= levelBudget)
+        // Allow free-run slot growth when currentTotal == levelBudget (adds 0 primary-tier bytes).
+        if (targetSlots <= currentSlots || currentTotal > levelBudget)
         {
             return;
         }
@@ -5898,6 +5933,10 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         if (targetSlots > currentSlots)
         {
             SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
+            if (achieved > currentSlots)
+            {
+                grewAnySlots = true;
+            }
             currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
         }
     };
@@ -5947,7 +5986,8 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     }
     clearGpuPool.run();
     size_t const afterQuota = lvlStorage.roundedNumBytes(tier);
-    return (afterQuota <= levelBudget) && (afterQuota >= targetQuota || afterQuota > beforeQuota);
+    return (afterQuota <= levelBudget)
+        && ((afterQuota >= targetQuota && repaidAllSavedTargets) || afterQuota > beforeQuota || grewAnySlots);
 }
 
 // ---------------------------------------------------------------------------

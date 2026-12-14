@@ -408,9 +408,17 @@ void HostMemBacking::abortGrowTo(size_t size) noexcept
         return;
     }
     size_t const clamped = std::min(size, mCommitted);
+    size_t const uncommittedBegin = mCommitted;
+    size_t const uncommittedSize = mTarget > uncommittedBegin ? mTarget - uncommittedBegin : 0;
     if (mContext != nullptr)
     {
         (void) cuCtxSetCurrent(static_cast<CUcontext>(mContext));
+    }
+    // Discard any pages opened/populated above mCommitted by an interrupted grow step before
+    // decommitting completed speculative steps.
+    if (uncommittedSize > 0)
+    {
+        discardUncommitted(uncommittedBegin, uncommittedSize);
     }
     decommitFrom(clamped);
     mTarget = mCommitted;
@@ -480,6 +488,12 @@ void HostMemBacking::registerUpTo(size_t end, bool allowPartialChunk)
         if (!allowPartialChunk && chunkEnd % mRegChunk != 0)
         {
             return;
+        }
+        if (mRegisteredEnd % mRegChunk != 0)
+        {
+            // Reserve metadata slot before pinning so recording the start cannot throw after
+            // cuMemHostRegister has succeeded.
+            mUnalignedRegStarts.reserve(mUnalignedRegStarts.size() + 1);
         }
         CUresult const registered = cuMemHostRegister(reinterpret_cast<void*>(mAddr + mRegisteredEnd),
             chunkEnd - mRegisteredEnd, CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);

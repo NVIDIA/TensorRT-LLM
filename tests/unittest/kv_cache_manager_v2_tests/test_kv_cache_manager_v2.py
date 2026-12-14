@@ -8833,7 +8833,8 @@ class TestResizeQuota(TestKVCacheManagerV2):
         seed = self.manager.create_kv_cache()
         self.assertTrue(seed.resume(stream))
         seed_tokens = [self.next_token() for _ in range(tokens_per_block * 24)]
-        self.assertTrue(seed.resize(len(seed_tokens)))
+        for capacity in range(tokens_per_block, len(seed_tokens) + 1, tokens_per_block):
+            self.assertTrue(seed.resize(capacity))
         seed.commit(seed_tokens)
         seed.close()
 
