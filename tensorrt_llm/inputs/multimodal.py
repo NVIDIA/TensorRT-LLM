@@ -1165,17 +1165,17 @@ class MultimodalParams:
 
         # Handle dictionary case
         if isinstance(input_data, dict):
-            if operation in ("to_tensor", "release_handles"
+            if operation in ("to_tensor", "detach_handles"
                              ) and self._is_shared_tensor_dict(input_data):
+                if operation == "detach_handles":
+                    kwargs["detached"].append(input_data)
+                    return None
                 # Convert shared tensor dict back to tensor
                 try:
                     # Import here to avoid circular imports
                     from tensorrt_llm._torch.shared_tensor import \
                         SharedTensorContainer
 
-                    if operation == "release_handles":
-                        SharedTensorContainer.release_dict(input_data)
-                        return None
                     return SharedTensorContainer.from_dict(
                         input_data).get_local_view()
                 except Exception as e:
@@ -1229,10 +1229,22 @@ class MultimodalParams:
         # For any other type, return as-is
         return input_data
 
+    def _detach_handles(self) -> list[dict[str, Any]]:
+        """Detach and return all shared-tensor handle dicts from ``multimodal_data``."""
+        detached: list[dict[str, Any]] = []
+        self.multimodal_data = self._apply_tensor_operation(
+            self.multimodal_data, "detach_handles", detached=detached)
+        return detached
+
     def release_handles(self) -> None:
         """Reclaim exports when preprocessed inputs will not be submitted."""
-        self.multimodal_data = self._apply_tensor_operation(
-            self.multimodal_data, "release_handles")
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        for handle in self._detach_handles():
+            try:
+                SharedTensorContainer.release_dict(handle)
+            except Exception as error:
+                logger.error(f"Failed to release multimodal handle: {error}")
 
     def to_handle(self, element: str) -> None:
         """Move specified multimodal data element to shared tensor.
