@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import shlex
+import uuid
 import warnings
 from subprocess import CalledProcessError
 from typing import NoReturn, Optional
@@ -36,12 +37,34 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
 
     base_suite = base.getroot().find('testsuite')
     extra_suite = extra.getroot().find('testsuite')
+    if base_suite is None or extra_suite is None:
+        raise ValueError("Both JUnit reports must contain a testsuite")
 
     def merge_attr(name, type_=int):
         base_suite.attrib[name] = str(
             type_(base_suite.attrib[name]) + type_(extra_suite.attrib[name]))
 
     merge_attr("time", type_=float)
+
+    properties = base_suite.find('properties')
+    complete = base_suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    extra_complete = extra_suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    report_id = base_suite.find(
+        "properties/property[@name='unittest_report_id']")
+    extra_id = extra_suite.find(
+        "properties/property[@name='unittest_report_id']")
+    session_complete = (complete is not None and complete.get('value') == 'true'
+                        and extra_complete is not None
+                        and extra_complete.get('value') == 'true'
+                        and report_id is not None
+                        and bool(report_id.get('value'))
+                        and extra_id is not None
+                        and report_id.get('value') == extra_id.get('value'))
+    for completion in (complete, extra_complete):
+        if completion is not None:
+            completion.set('value', str(session_complete).lower())
 
     if is_retry:
         base_suite.attrib['failures'] = extra_suite.attrib['failures']
@@ -57,6 +80,8 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
             if (element.attrib['classname'],
                 element.attrib['name']) not in case_names
         ] + extra_suite_nodes
+        if properties is not None:
+            base_suite.insert(0, properties)
     else:
         merge_attr("errors")
         merge_attr("failures")
@@ -64,8 +89,10 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
         merge_attr("tests")
         base_suite[:] = list(base_suite) + list(extra_suite)
 
+    temp_file = f"{output_file}.tmp"
+    base.write(temp_file, encoding="UTF-8", xml_declaration=True)
+    os.replace(temp_file, output_file)
     os.remove(extra_file)
-    base.write(output_file, encoding="UTF-8", xml_declaration=True)
 
 
 def _junit_all_tests_skipped(xml_path: str) -> bool:
@@ -208,11 +235,48 @@ def _parallel_config_key(case: str) -> str:
     return re.sub(r'\s+--ignore=\S+', '', case).strip()
 
 
+def _stage_unittest_markexpr(markexpr: Optional[str],
+                             stage_name: Optional[str]) -> Optional[str]:
+    """The unittest mark expression for a CI stage.
+
+    Unit tests marked ``post_merge`` run only in Post-Merge stages, which
+    ``getMakoArgsFromStageName`` in ``jenkins/L0_Test.groovy`` recognizes by
+    "Post-Merge" in the stage name. Every other CI stage leaves them out. A run
+    without a stage name (a local run) keeps the expression unchanged.
+    """
+    if not stage_name or "Post-Merge" in stage_name:
+        return markexpr
+    if markexpr:
+        return f"({markexpr}) and not post_merge"
+    return "not post_merge"
+
+
 def _unittest_case_filename(case: str) -> str:
     """Keep artifacts readable and distinguish full entries with a shared prefix."""
     prefix = re.sub(r'[/\s"\']+', '-', case)[:63]
     digest = hashlib.sha256(case.encode("utf-8")).hexdigest()[:16]
     return f"{prefix}-{digest}"
+
+
+# pytest.ExitCode.NO_TESTS_COLLECTED, without importing pytest at module scope.
+_PYTEST_NO_TESTS_COLLECTED = 5
+
+
+def _read_no_xdist_tests(path: str) -> Optional[list[str]]:
+    """Read and remove the node IDs a parallel phase left for the serial phase.
+
+    The parallel phase of a worker run deselects tests marked ``no_xdist`` and
+    lists them in this file, which is empty when there are none. ``None`` means
+    there is no file: the workers stopped before collection finished, so whether
+    the bundle has such tests is unknown.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            nodeids = [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return None
+    os.remove(path)
+    return nodeids
 
 
 def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
@@ -236,7 +300,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     waives_file = request.config.getoption("--waives-file")
     run_ray = request.config.getoption("--run-ray")
-    unittest_markexpr = request.config.getoption("--unittest-markexpr")
+    unittest_markexpr = _stage_unittest_markexpr(
+        request.config.getoption("--unittest-markexpr"), my_test_prefix)
 
     num_workers = 1
 
@@ -311,6 +376,11 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     else:
         output_xml = os.path.join(output_dir,
                                   f'results-sub-unittests-{case_fn}.xml')
+    report_id = str(uuid.uuid4())
+    request.node.user_properties.extend([
+        ("unittest_report", os.path.basename(output_xml)),
+        ("unittest_report_id", report_id),
+    ])
 
     command = [
         '-m',
@@ -412,6 +482,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     def run_command(cmd, num_workers=1):
         try:
             env = {'PYTHONPATH': build_pythonpath()}
+            env['TRTLLM_UNITTEST_ENTRY'] = case
+            env['TRTLLM_UNITTEST_REPORT_ID'] = report_id
             # This batch runs without -p cbts_plugin, so name the role for the CBTS coverage
             # bootstrap instead of leaving it to guess. Ignored when coverage is not enabled;
             # the bootstrap consumes the variable, so the pools this batch spawns do not
@@ -426,6 +498,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 cwd=test_root,
                 env=env,
             )
+            return 0
         except CalledProcessError as e:
             print(f"\n{'='*60}")
             print(f"UNITTEST FAILED with exit code: {e.returncode}")
@@ -439,7 +512,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                     f"STDERR:\n{e.stderr.decode() if isinstance(e.stderr, bytes) else e.stderr}"
                 )
             print(f"{'='*60}\n")
-            return False
+            return e.returncode
         finally:
             if s3_output_module is not None:
                 try:
@@ -452,41 +525,67 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 else:
                     if not drained:
                         print("Some pending S3 test logs could not be drained")
-        return True
+
+    # CI reruns a failed test in the same directory: a report left by the
+    # earlier run of this case must not stand for this one.
+    if os.path.exists(output_xml):
+        os.remove(output_xml)
 
     if num_workers == 1:
         # Do not bother with pytest-xdist at all if we don't need parallel execution
         command += ["-p", "no:xdist", f"--periodic-junit-xmlpath={output_xml}"]
-        passed = run_command(command)
+        exit_code = run_command(command)
+        passed = exit_code == 0
     else:
-        # Avoid .xml extension to prevent CI from reading failures from it
+        # Tests marked no_xdist need the GPU to themselves. The parallel phase
+        # deselects them and lists them here; a serial phase runs them after it.
+        no_xdist_tests_file = os.path.join(output_dir,
+                                           f'no-xdist-tests-{case_fn}.txt')
+        # Avoid .xml extension to prevent CI from reading failures from them
         parallel_output_xml = os.path.join(
             output_dir,
             f'parallel-sub-results-unittests-{case_fn}.xml.intermediate')
+        retry_output_xml = os.path.join(
+            output_dir,
+            f'retry-sub-results-unittests-{case_fn}.xml.intermediate')
+        serial_output_xml = os.path.join(
+            output_dir,
+            f'serial-sub-results-unittests-{case_fn}.xml.intermediate')
+        # Files left by an earlier run of this case must not steer this one.
+        for leftover in (no_xdist_tests_file, parallel_output_xml,
+                         retry_output_xml, serial_output_xml):
+            if os.path.exists(leftover):
+                os.remove(leftover)
         parallel_command = command + [
-            "-n", f"{num_workers}",
+            "-n", f"{num_workers}", "--xdist-phase=parallel",
+            f"--xdist-serial-tests={no_xdist_tests_file}",
             f"--periodic-junit-xmlpath={parallel_output_xml}"
         ]
-        passed = run_command(parallel_command, num_workers)
+        exit_code = run_command(parallel_command, num_workers)
+        passed = exit_code == 0
+        no_xdist_tests = _read_no_xdist_tests(no_xdist_tests_file)
 
-        if not os.path.exists(parallel_output_xml):
-            _fail_unittests(
-                "no report generated, fatal failure in unittests (parallel phase)",
-                parallel_output_xml, output_dir, case, unfinished_test_path)
-
-        if dry_run or passed:
+        workers_reported = os.path.exists(parallel_output_xml)
+        if not workers_reported:
+            if exit_code == _PYTEST_NO_TESTS_COLLECTED and no_xdist_tests:
+                # Every selected test is marked no_xdist: the serial phase
+                # below runs and reports all of them.
+                passed = True
+                exit_code = 0
+            else:
+                _fail_unittests(
+                    "no report generated, fatal failure in unittests (parallel phase)",
+                    parallel_output_xml, output_dir, case, unfinished_test_path)
+        elif dry_run or passed:
             os.rename(parallel_output_xml, output_xml)
         else:
-            # Avoid .xml extension to prevent CI from reading failures from it
-            retry_output_xml = os.path.join(
-                output_dir,
-                f'retry-sub-results-unittests-{case_fn}.xml.intermediate')
             # Run failed case sequentially.
             retry_command = command + [
-                "-p", "no:xdist", '--lf',
+                "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
                 f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
-            passed = run_command(retry_command)
+            exit_code = run_command(retry_command)
+            passed = exit_code == 0
 
             if os.path.exists(retry_output_xml):
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
@@ -497,6 +596,35 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                     "no report generated, fatal failure in unittests (retry phase)",
                     output_xml, output_dir, case, unfinished_test_path)
 
+        # Without a list, the serial phase itself finds out whether the bundle
+        # has no_xdist tests.
+        if no_xdist_tests is None or no_xdist_tests:
+            if no_xdist_tests:
+                print(f"Running {len(no_xdist_tests)} no_xdist test(s) "
+                      "serially after the parallel phase")
+            else:
+                print("The parallel phase did not list no_xdist tests; "
+                      "running any serially after it")
+            serial_command = command + [
+                "-p", "no:xdist", "--xdist-phase=serial",
+                f"--periodic-junit-xmlpath={serial_output_xml}"
+            ]
+            serial_exit_code = run_command(serial_command)
+            if os.path.exists(serial_output_xml):
+                if workers_reported:
+                    merge_report(output_xml, serial_output_xml, output_xml)
+                else:
+                    os.rename(serial_output_xml, output_xml)
+                passed = passed and serial_exit_code == 0
+                if serial_exit_code and exit_code in (0, 1):
+                    exit_code = serial_exit_code
+            elif not (no_xdist_tests is None
+                      and serial_exit_code == _PYTEST_NO_TESTS_COLLECTED):
+                _fail_unittests(
+                    "no report generated, fatal failure in unittests (no_xdist phase)",
+                    output_xml, output_dir, case, unfinished_test_path)
+
+    request.node.user_properties.append(("unittest_exit_code", str(exit_code)))
     if not passed:
         _fail_unittests("failure reported in unittests", output_xml, output_dir,
                         case, unfinished_test_path)

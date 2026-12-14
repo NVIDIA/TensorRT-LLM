@@ -274,6 +274,16 @@ public:
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
 
+    // ---- Cold-page codec for external storage --------------------------------
+    //
+    // The codec the cold tiers use, so a KV connector's store can hold pages in the same encoded representation as
+    // this manager's host, disk and remote levels by running it against caller-owned memory. Its per-layer-group
+    // properties are fixed at construction, and calling it takes no API lock: the codec may call into Python, and
+    // holding the lock across that would order it against the GIL. A codec is not required to be reentrant, so
+    // callers serialize their own calls, and use it only while this manager has no cold tier of its own running the
+    // codec, and not after shutdown(), which frees the pools the codec reads and writes.
+    IKvCacheColdPageCodec& coldPageCodec() noexcept;
+
     // ---- Query / info ------------------------------------------------------
 
     int tokensPerBlock() const noexcept;
@@ -608,6 +618,25 @@ public:
         return mApiMutex.lockShared();
     }
 
+    //! Exclusive lock if it is free now, without waiting (see ReentrantSharedMutex::TryExclusiveGuard).
+    //! For bindings that keep the GIL across a short call when nothing contends for the lock.
+    [[nodiscard]] ReentrantSharedMutex::TryExclusiveGuard tryLockExclusive() const
+    {
+        return mApiMutex.tryLockExclusive();
+    }
+
+    //! Whether bindings may run short calls with the GIL held when the API lock is free (off by
+    //! default; a model opts its managers in).
+    [[nodiscard]] bool gilFastPath() const
+    {
+        return mGilFastPath.load(std::memory_order_relaxed);
+    }
+
+    void setGilFastPath(bool enabled)
+    {
+        mGilFastPath.store(enabled, std::memory_order_relaxed);
+    }
+
     // White-box introspection (incl. test-only auto-tuner state mutation) reaches
     // private members directly rather than widening the public API.
     friend class KvCacheIntrospection;
@@ -718,6 +747,7 @@ private:
 
     //! Guards all mutable state reachable from this manager. See the scope note above.
     mutable ReentrantSharedMutex mApiMutex;
+    std::atomic<bool> mGilFastPath{false};
 
     //! One layer's run within its life cycle's sparse buffer list, as the sparse entry
     //! points name it: they take a layer's buffers and address them as a range.

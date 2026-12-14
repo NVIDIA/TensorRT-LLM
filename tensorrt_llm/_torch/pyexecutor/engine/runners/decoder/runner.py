@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from tensorrt_llm._profiler import MetadataValue, record_workflow_scope
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
     AttentionRuntimeFeatures,
@@ -35,7 +36,12 @@ from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
 from tensorrt_llm._torch.pyexecutor import device_copy, h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
-from tensorrt_llm._torch.pyexecutor.context_logits_plan import ContextLogitsPlan
+from tensorrt_llm._torch.pyexecutor.context_logits_plan import (
+    FULL_CONTEXT_LOGITS_KEY,
+    ContextLogitsPlan,
+    context_logits_rows,
+    sampling_rows_from_full_rows,
+)
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
@@ -105,6 +111,19 @@ from .metadata import (
 from .warmup import DecoderWarmup, WarmupAgreement
 
 
+def _model_forward_workflow_metadata(
+    runner: "DecoderRunner", *, is_dummy: bool, **kwargs: Any
+) -> dict[str, MetadataValue]:
+    """Observe physical input rows at the model call, including padded rows."""
+    fields: dict[str, MetadataValue] = {
+        "workflow.executor.is_warmup": is_dummy,
+    }
+    input_ids = kwargs.get("input_ids")
+    if isinstance(input_ids, torch.Tensor):
+        fields["workflow.model.input_token_rows"] = input_ids.shape[0]
+    return fields
+
+
 class PrefillCompiledModel(torch.nn.Module):
     """Share weights between eligible prefill/mixed and original eager paths.
 
@@ -171,6 +190,33 @@ def check_one_copy_path(model: object, plan: CopyPlan, hooks: RuntimeHooks) -> N
             "(RuntimeHooks.pack_step_inputs / skip_unchanged_h2d); a model moves its step's copies to the copy plan "
             "as a whole"
         )
+
+
+def _holds_token_rows(logits: object) -> bool:
+    """Whether ``logits`` is a plain ``[tokens, vocab]`` tensor.
+
+    Models that do not generate text, such as process reward models, return
+    other shapes, which the sampler handles as they are.
+    """
+    return isinstance(logits, torch.Tensor) and not logits.is_nested and logits.dim() == 2
+
+
+def _needs_sampling_row_copy(scheduled_requests: ScheduledRequests) -> bool:
+    """Whether the sampling rows must be copied out of every-token logits before post-processing.
+
+    The every-token rows can stay for the sampler only when every row is a
+    requested context row (no other context request, whose single sampling row
+    the sampler expects) and nothing edits a row before the sampler: no logits
+    post-processor, and no guided decoding, whose mask reads one row per
+    request.
+    """
+    return any(
+        not request.py_return_context_logits for request in scheduled_requests.context_requests
+    ) or any(
+        getattr(request, "py_logits_post_processors", None)
+        or getattr(request, "py_guided_decoding_params", None) is not None
+        for request in scheduled_requests.all_requests()
+    )
 
 
 class DecoderRunner(ScheduledModelRunner):
@@ -341,6 +387,11 @@ class DecoderRunner(ScheduledModelRunner):
         self._dummy_requests = self._make_dummy_requests()
         self._init_decoder_state()
         self._inputs = self._make_input_preparer(mm_item_scheduler)
+        # An aggregated server's adaptive EPLB counts no step with context tokens on any rank, so
+        # the token count exchange also carries every rank's context requests.
+        self._inputs.gathers_step_contexts = bool(
+            getattr(moe_load_balancer, "generation_steps_only", False)
+        )
         self._inputs.decode_prologue = self.runtime_hooks.decode_prologue
         self._graphs = self._make_cuda_graphs()
         self._inputs.attach_cuda_graph_runners(
@@ -436,6 +487,7 @@ class DecoderRunner(ScheduledModelRunner):
             torch_compile_bypass=self._bypass_torch_compile,
             context_promotion_supported=self._context_graph_promotion_supported,
             warmup_inputs=self._buffers.input_ids_cuda,
+            moe_load_balancer=self._moe_load_balancer,
         )
 
     @property
@@ -951,6 +1003,17 @@ class DecoderRunner(ScheduledModelRunner):
                     is_dummy=is_dummy,
                     gather_context_logits=gather_context_logits,
                 )
+            observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
+            if observe_step_contexts is not None:
+                # Every rank's context requests from this forward's count exchange (promoted final
+                # contexts included), this rank's promoted ones and every rank's tokens as the MoE
+                # launch takes them, before the balancer's iteration begins and before any MoE
+                # layer runs.
+                observe_step_contexts(
+                    self._inputs.step_contexts,
+                    promoted=len(execution_promoted_context_ids),
+                    tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
+                )
             if self._step_pack is not None and self._step_pack.issue_after_prepare:
                 # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
                 step_inputs.flush()
@@ -1066,13 +1129,44 @@ class DecoderRunner(ScheduledModelRunner):
             if self.forward_pass_callable is not None:
                 self.forward_pass_callable()
 
-            if isinstance(outputs, dict) and outputs.get(GREEDY_TOKENS_KEY) is not None:
-                outputs = self._logits_for_greedy_tokens(semantic_requests, outputs)
-            if (
+            # The plan stores and shortens every-token logits itself, below,
+            # when it did not project in the forward (the model returns every
+            # prompt row) or the step holds encoder replay rows, which sit ahead
+            # of some requests' prompt rows.
+            plan_stores_full_rows = (
                 output_plan is not None
                 and not output_plan.handled
-                and (not output_plan.project_in_forward or output_plan.replay_rows)
+                and (not output_plan.project_in_forward or bool(output_plan.replay_rows))
+            )
+            if (
+                gather_context_logits
+                and not plan_stores_full_rows
+                # Earlier pipeline stages hold placeholder logits; the last
+                # stage's context logits reach them as a result diff.
+                and self._mapping.is_last_pp_rank()
+                and not (self._config.is_spec_decode or enable_spec_decode)
+                and isinstance(outputs, dict)
+                and _holds_token_rows(outputs.get("logits"))
+                and not outputs.get("context_logits_handled", False)
+                and _needs_sampling_row_copy(semantic_requests)
             ):
+                # Without the plan the LM head projected every context token of
+                # every context request. Post-processors and guided-decoding
+                # masks edit a copy in the plan's layout, one sampling row per
+                # context request; the every-token rows stay unedited and
+                # HandleLogits stores their context logits when the step is
+                # sampled, after the previous batch is harvested.
+                outputs = {
+                    **outputs,
+                    "logits": sampling_rows_from_full_rows(
+                        semantic_requests.context_requests, outputs["logits"]
+                    ),
+                    FULL_CONTEXT_LOGITS_KEY: outputs["logits"],
+                    "context_logits_handled": True,
+                }
+            if isinstance(outputs, dict) and outputs.get(GREEDY_TOKENS_KEY) is not None:
+                outputs = self._logits_for_greedy_tokens(semantic_requests, outputs)
+            if plan_stores_full_rows:
                 # A custom LM head can return all physical rows. Normalize them
                 # before post-processors, HandleLogits and sampling share the result.
                 logits = outputs.get("logits") if isinstance(outputs, dict) else None
@@ -1102,7 +1196,11 @@ class DecoderRunner(ScheduledModelRunner):
         """Run auxiliary warmups and ordinary CUDA graph capture eagerly."""
         return self._maybe_bypass_torch_compile(bypass=True)
 
+    @record_workflow_scope(
+        "trtllm::model_forward", metadata_factory=_model_forward_workflow_metadata
+    )
     def _model_forward(self, *, is_dummy: bool, **kwargs: Any) -> Any:
+        """Invoke the model within the configured workspace reclamation scopes."""
         assert self._model_caller is not None
         reclaimer = self._eager_workspace_reclaimer
         metadata = kwargs["attn_metadata"]
@@ -1119,6 +1217,28 @@ class DecoderRunner(ScheduledModelRunner):
             moe_scope = moe_reclaimer.forward(warmup=is_dummy, num_tokens=metadata.num_tokens)
         with reclaim_scope, moe_scope:
             return self._model_caller(moe_graph_padding=self._inputs.moe_graph_padding, **kwargs)
+
+    @nvtx_range("_apply_prompt_embeds_overlay")
+    def _apply_prompt_embeds_overlay(
+        self, inputs: dict[str, Any], dst_rows: torch.Tensor, src_rows: torch.Tensor
+    ) -> dict[str, Any]:
+        """Overwrite ``input_ids`` rows ``dst_rows`` ([K] int64) with ``src_rows`` ([K, H]).
+
+        Runs after ``preprocess_inputs`` so overlap-scheduler tokens are already in
+        ``input_ids``.
+        """
+        if getattr(self._model, "fuses_prompt_embeds", False):
+            # Multimodal wrappers write the rows after fusing image rows.
+            return {**inputs, "prompt_embeds_overlay": (dst_rows, src_rows)}
+        input_ids = inputs["input_ids"]
+        embeds = self._model.embed_prompt_tokens(input_ids)
+        embeds.index_copy_(0, dst_rows, src_rows.to(embeds.dtype))
+        return {
+            **inputs,
+            **self._model.prompt_embeds_model_inputs(input_ids, dst_rows),
+            "input_ids": None,
+            "inputs_embeds": embeds,
+        }
 
     @nvtx_range("_forward_step")
     def _forward_step(
@@ -1139,6 +1259,10 @@ class DecoderRunner(ScheduledModelRunner):
                 getattr(self._model, "model", None), "mark_prologue_start", None
             ),
         )
+        prompt_embeds_overlay = inputs.pop("prompt_embeds_overlay", None)
+        # Later pipeline stages receive hidden states, not embeddings.
+        if prompt_embeds_overlay is not None and self._mapping.is_first_pp_rank():
+            inputs = self._apply_prompt_embeds_overlay(inputs, *prompt_embeds_overlay)
         spec_metadata = inputs.get("spec_metadata")
         gather_ids = spec_metadata.gather_ids if spec_metadata is not None else None
 
@@ -1332,6 +1456,7 @@ class DecoderRunner(ScheduledModelRunner):
                 id(request): histories for request, histories in zip(beam_requests, pending.wait())
             }
 
+        context_logits_handled = outputs.get("context_logits_handled", False)
         logits_row_offset = 0
         request_groups = (
             (scheduled_requests.context_requests, True),
@@ -1342,7 +1467,9 @@ class DecoderRunner(ScheduledModelRunner):
             for request in requests:
                 if is_context_request:
                     beam_width = 1
-                    row_stride = 1
+                    row_stride = context_logits_rows(
+                        request, context_logits_handled=context_logits_handled
+                    )
                 else:
                     # Generation rows are laid out at the static admission
                     # width, so that is the stride between requests, while
@@ -1372,8 +1499,11 @@ class DecoderRunner(ScheduledModelRunner):
                         token_ids = [prompt + history for history in histories]
                     else:
                         token_ids = [request.get_tokens(beam_idx) for beam_idx in range(beam_width)]
-                    if is_context_request and request.py_orig_prompt_len < len(token_ids[0]):
-                        # Skip as we only need to apply logit processor on the last context request
+                    if is_context_request and not request.is_last_context_chunk:
+                        # Only the last chunk's row is sampled from. get_tokens(0)
+                        # is the whole prompt during chunked prefill, and after a
+                        # pause the prompt also holds the tokens generated so far,
+                        # so the token count does not tell the chunks apart.
                         logits_row_offset += row_stride
                         continue
 
@@ -1383,7 +1513,10 @@ class DecoderRunner(ScheduledModelRunner):
                         logits_tensor,
                         beam_width,
                         token_ids,
-                        logits_row_offset,
+                        # A context request is sampled from the last of its rows.
+                        logits_row_offset + row_stride - 1
+                        if is_context_request
+                        else logits_row_offset,
                     )
                 logits_row_offset += row_stride
 

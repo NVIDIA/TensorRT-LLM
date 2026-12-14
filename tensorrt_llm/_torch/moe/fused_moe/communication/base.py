@@ -172,6 +172,10 @@ class Communication(ABC):
         every backend's sort skips it, as an unused receive row."""
         return False
 
+    def dispatch_output_is_compact(self) -> bool:
+        """Whether dispatch avoids worst-case all-to-all row padding (e.g. eager DeepEP with num_worst_tokens=0)."""
+        return False
+
     def uses_internal_dispatch_quantization(self) -> bool:
         """Return whether dispatch itself quantizes BF16 activations.
 

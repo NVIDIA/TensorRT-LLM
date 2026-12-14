@@ -507,6 +507,10 @@ def select_qsa_paged_tokens(
 class QSASparseHooks(AttentionSparseHooks):
     """Keep the QSA side cache current and replace dense attention when useful."""
 
+    def initialize(self, attention: "Attention") -> None:
+        if getattr(attention, "_lora_enabled", False):
+            raise ValueError("QSA sparse attention does not support LoRA.")
+
     def forward(
         self,
         attention: "Attention",

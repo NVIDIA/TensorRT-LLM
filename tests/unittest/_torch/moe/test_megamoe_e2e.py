@@ -594,6 +594,191 @@ def _run(one_round: bool) -> list:
             else f"default schedules {default_kinds}"
         )
 
+        # Verify lossless BF16 deferred-fold capture on both fused-shared (tmp-space shared_output)
+        # and separate-shared DeepseekV4MoE layers (before graph capture locks the shared workspace),
+        # including mhc_post_collapse_norm parity and workspace-epoch invalidation.
+        from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeCombinePlane, mhc_post_collapse_norm
+
+        _, _, fold_bias, fold_x, fold_counts = calls[0]
+        m_fold = fold_x.shape[0]
+        fold_res = torch.randn((m_fold, 4, _HIDDEN_SIZE), dtype=torch.bfloat16)
+        fold_post = torch.rand((m_fold, 4), dtype=torch.float32)
+        fold_comb = torch.rand((m_fold, 4, 4), dtype=torch.float32)
+        fold_pre = torch.rand((m_fold, 4), dtype=torch.float32)
+        fold_w = torch.randn((_HIDDEN_SIZE,), dtype=torch.bfloat16)
+        for fold_name, fold_moe in (("separate_shared", separate), ("fused_shared", layers[0])):
+            assert fold_moe.gate.e_score_correction_bias is not None
+            fold_moe.gate.e_score_correction_bias.copy_(fold_bias)
+            expected = fold_moe(fold_x, all_rank_num_tokens=fold_counts).clone()
+            plane = fold_moe(fold_x, all_rank_num_tokens=fold_counts, defer_moe_fold=True)
+            problem = None
+            if not isinstance(plane, MoeCombinePlane):
+                problem = f"{fold_name}: expected MoeCombinePlane, got {type(plane).__name__}"
+            elif plane.fold_spec(m_fold, _HIDDEN_SIZE, fold_res.device) is None:
+                problem = f"{fold_name}: fold_spec returned None"
+            else:
+                mat = plane.finalize()
+                if not torch.equal(mat, expected):
+                    problem = f"{fold_name}: finalize() differs from normal forward"
+                else:
+                    got_res, got_li = mhc_post_collapse_norm(
+                        plane, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                    )
+                    ref_res, ref_li = mhc_post_collapse_norm(
+                        expected, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                    )
+                    if not (torch.equal(got_res, ref_res) and torch.equal(got_li, ref_li)):
+                        problem = f"{fold_name}: mhc_post_collapse_norm fold differs"
+            _assert_on_all_ranks(problem)
+            _ = fold_moe(fold_x, all_rank_num_tokens=fold_counts)
+            stale_ok = isinstance(plane, MoeCombinePlane) and (
+                plane.is_live is not None and not plane.is_live()
+            )
+            _assert_on_all_ranks(None if stale_ok else f"{fold_name}: is_live did not invalidate")
+
+        # Verify fused-shared deferred fold under an active engine LiveRowWord (serving path with
+        # padding-row drop): eager + CUDA graph replay across different drop ratios, including a
+        # misaligned plane that falls back to finalize() inside graph capture.
+        from tensorrt_llm._torch.moe import live_rows
+        from tensorrt_llm._torch.utils import model_extra_attrs
+
+        live_word = live_rows.LiveRowWord()
+        live_word_t = live_word.tensor(fold_x.device)
+        fused_layer = layers[0]
+        assert fused_layer.gate.e_score_correction_bias is not None
+        fused_layer.gate.e_score_correction_bias.copy_(fold_bias)
+        mis_buf = torch.empty(
+            (m_fold * _TOP_K * _HIDDEN_SIZE + 1,), dtype=torch.bfloat16, device=fold_x.device
+        )
+        mis_view = mis_buf[1:].view(m_fold, _TOP_K, _HIDDEN_SIZE)
+        # Distinct per-rank drop schedules (reqs=4 divides m_fold=48); includes idle rank (0 real).
+        live_schedules = (
+            (4, 4, 4, 4),
+            (4, 3, 0, 2),
+            (1, 0, 3, 2),
+        )
+        with model_extra_attrs({live_rows.LIVE_ROW_WORD_ATTR: live_word}):
+            # Eager check at partial drop (after ALL_ROWS seeds non-zero shared_output bytes).
+            live_word.write(live_rows.ALL_ROWS)
+            _ = fused_layer(fold_x, all_rank_num_tokens=fold_counts)
+            eager_real = live_schedules[1][rank]
+            live_word.write(live_rows.encode(eager_real, 4))
+            expected_lr = fused_layer(fold_x, all_rank_num_tokens=fold_counts).clone()
+            plane_lr = fused_layer(fold_x, all_rank_num_tokens=fold_counts, defer_moe_fold=True)
+            problem = None
+            if not isinstance(plane_lr, MoeCombinePlane):
+                problem = (
+                    f"live_rows eager: expected MoeCombinePlane, got {type(plane_lr).__name__}"
+                )
+            elif plane_lr.shared_live_row_word is not live_word_t:
+                problem = "live_rows eager: missing shared_live_row_word"
+            elif plane_lr.shared_live_rows != m_fold:
+                problem = (
+                    f"live_rows eager: shared_live_rows={plane_lr.shared_live_rows} != {m_fold}"
+                )
+            else:
+                spec = plane_lr.fold_spec(m_fold, _HIDDEN_SIZE, fold_res.device)
+                if spec is None or not spec[-1]:
+                    problem = f"live_rows eager: unexpected fold_spec={spec}"
+                else:
+                    mat_lr = plane_lr.finalize()
+                    live_cnt = live_rows.live_row_count(live_rows.encode(eager_real, 4), m_fold)
+                    if not torch.equal(mat_lr, expected_lr):
+                        problem = "live_rows eager: finalize() differs from normal forward"
+                    elif live_cnt < m_fold and bool((mat_lr[live_cnt:] != 0).any()):
+                        problem = "live_rows eager: dropped rows are non-zero"
+                    else:
+                        got_res, got_li = mhc_post_collapse_norm(
+                            plane_lr, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                        )
+                        ref_res, ref_li = mhc_post_collapse_norm(
+                            expected_lr, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                        )
+                        if not (torch.equal(got_res, ref_res) and torch.equal(got_li, ref_li)):
+                            problem = "live_rows eager: fused fold differs from normal forward"
+                        else:
+                            mis_view.copy_(plane_lr.combine_plane)
+                            mis_plane = MoeCombinePlane(
+                                shared=plane_lr.shared,
+                                combine_plane=mis_view,
+                                topk_idx=plane_lr.topk_idx,
+                                num_experts=plane_lr.num_experts,
+                                topk_score=plane_lr.topk_score,
+                                single_round=plane_lr.single_round,
+                                is_live=plane_lr.is_live,
+                                shared_live_row_word=plane_lr.shared_live_row_word,
+                                shared_live_rows=plane_lr.shared_live_rows,
+                            )
+                            if (
+                                mis_plane.fold_spec(m_fold, _HIDDEN_SIZE, fold_res.device)
+                                is not None
+                            ):
+                                problem = "live_rows eager: misaligned plane unexpectedly folded"
+                            else:
+                                fb_res, fb_li = mhc_post_collapse_norm(
+                                    mis_plane,
+                                    fold_res,
+                                    fold_post,
+                                    fold_comb,
+                                    fold_pre,
+                                    fold_w,
+                                    1e-6,
+                                )
+                                if not (
+                                    torch.equal(fb_res, ref_res) and torch.equal(fb_li, ref_li)
+                                ):
+                                    problem = "live_rows eager: misaligned finalize() differs"
+            _assert_on_all_ranks(problem)
+
+            # Capture deferred fused-shared + both fused fold and misaligned finalize() in one graph.
+            live_word.write(live_rows.ALL_ROWS)
+            live_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(live_graph):
+                cg_plane = fused_layer(fold_x, all_rank_num_tokens=fold_counts, defer_moe_fold=True)
+                assert isinstance(cg_plane, MoeCombinePlane)
+                cg_res, cg_li = mhc_post_collapse_norm(
+                    cg_plane, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                )
+                mis_view.copy_(cg_plane.combine_plane)
+                cg_mis_plane = MoeCombinePlane(
+                    shared=cg_plane.shared,
+                    combine_plane=mis_view,
+                    topk_idx=cg_plane.topk_idx,
+                    num_experts=cg_plane.num_experts,
+                    topk_score=cg_plane.topk_score,
+                    single_round=cg_plane.single_round,
+                    is_live=cg_plane.is_live,
+                    shared_live_row_word=cg_plane.shared_live_row_word,
+                    shared_live_rows=cg_plane.shared_live_rows,
+                )
+                cg_fb_res, cg_fb_li = mhc_post_collapse_norm(
+                    cg_mis_plane, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                )
+            for sched_idx, reals in enumerate(live_schedules):
+                w_val = live_rows.encode(reals[rank], 4)
+                live_word.write(w_val)
+                ref_out = fused_layer(fold_x, all_rank_num_tokens=fold_counts).clone()
+                ref_res, ref_li = mhc_post_collapse_norm(
+                    ref_out, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                )
+                cg_res.fill_(float("nan"))
+                cg_li.fill_(float("nan"))
+                cg_fb_res.fill_(float("nan"))
+                cg_fb_li.fill_(float("nan"))
+                live_word.write(w_val)
+                live_graph.replay()
+                torch.cuda.synchronize()
+                ok = (
+                    torch.equal(cg_res, ref_res)
+                    and torch.equal(cg_li, ref_li)
+                    and torch.equal(cg_fb_res, ref_res)
+                    and torch.equal(cg_fb_li, ref_li)
+                )
+                _assert_on_all_ranks(
+                    None if ok else f"live_rows graph replay {sched_idx} ({reals}): differs"
+                )
+            del live_graph
+
         for name, schedule in (("again", calls), ("shifted", calls[1:] + calls[:1])):
             if name == "shifted":
                 run(calls[0])  # one more call flips the epoch parity of every later call

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import pathlib
 from contextlib import contextmanager, nullcontext
 from typing import Generator
@@ -58,6 +59,34 @@ def test_llm_abort_request(sampling_params):
               kv_cache_config=global_kvcache_config,
               **llm_kwargs)
     run_llm_abort_request(llm=llm, sampling_params=sampling_params)
+
+
+@force_ampere
+def test_llm_abort_queued_request() -> None:
+    """Aborting a request queued behind a full batch finishes its stream."""
+
+    async def run(llm: LLM) -> None:
+        params = SamplingParams(max_tokens=1024, ignore_eos=True)
+        active = llm.generate_async(prompts[0],
+                                    sampling_params=params,
+                                    streaming=True)
+        await active.__aiter__().__anext__()  # holds the only batch slot
+        queued = llm.generate_async(prompts[0],
+                                    sampling_params=params,
+                                    streaming=True)
+        queued.abort()
+        outputs = [output async for output in queued]
+        assert outputs[-1].outputs[0].finish_reason == "cancelled"
+        # The active request still held the only slot, so the cancelled one
+        # was never admitted.
+        active.abort()
+        outputs = [output async for output in active]
+        assert outputs[-1].outputs[0].finish_reason == "cancelled"
+
+    with LLM(model=llama_model_path,
+             kv_cache_config=global_kvcache_config,
+             max_batch_size=1) as llm:
+        asyncio.run(asyncio.wait_for(run(llm), timeout=120))
 
 
 @force_ampere

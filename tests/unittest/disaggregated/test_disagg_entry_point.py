@@ -101,7 +101,7 @@ def _raw_request(*headers: tuple) -> Request:
         await asyncio.Future()  # The connected client sends no more messages.
         return {"type": "http.disconnect"}
 
-    return Request(
+    request = Request(
         {
             "type": "http",
             "headers": list(headers),
@@ -109,6 +109,9 @@ def _raw_request(*headers: tuple) -> Request:
         },
         receive=receive,
     )
+    # FastAPI reads the body before the endpoint runs; receive() is left for disconnects.
+    request._body = b"{}"
+    return request
 
 
 def _chat_request(**overrides) -> ChatCompletionRequest:

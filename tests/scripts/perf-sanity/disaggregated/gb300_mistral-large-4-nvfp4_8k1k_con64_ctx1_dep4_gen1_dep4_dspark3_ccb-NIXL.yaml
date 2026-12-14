@@ -40,7 +40,7 @@ environment:
   trtllm_repo: ''
   build_wheel: false
   work_dir: <full_path_to_work_dir>
-  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   server_env_var: TRTLLM_SERVER_DISABLE_GC=1
 profiling:
   nsys_on: false
@@ -71,6 +71,7 @@ worker_config:
       free_gpu_memory_fraction: 0.85
       dtype: fp8_ds_mla
     cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON
     speculative_config: &dspark
@@ -101,6 +102,7 @@ worker_config:
       free_gpu_memory_fraction: 0.85
       dtype: fp8_ds_mla
     cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON
     speculative_config: *dspark

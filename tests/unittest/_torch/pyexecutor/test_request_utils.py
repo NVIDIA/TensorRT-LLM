@@ -47,12 +47,12 @@ from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest as CppLlmRequest
 from tensorrt_llm.conversation_params import ConversationParams
-from tensorrt_llm.executor.result import Logprob
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalItemPartition,
 )
+from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.llmapi.llm_args import CpConfig
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.sampling_params import LogprobMode
@@ -425,6 +425,8 @@ def test_child_factory_copies_processor_list_and_preserves_callables(processor_c
     parent.create_child_request(43)
     parent.create_child_request(44)
     child, sibling = parent.child_requests
+    assert parent.py_sequence_group is not None
+    assert child.py_sequence_group is sibling.py_sequence_group is parent.py_sequence_group
     if processors is None:
         assert child.py_logits_post_processors is None
         assert sibling.py_logits_post_processors is None
@@ -484,6 +486,9 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
     parent.create_child_request(43)
     parent.create_child_request(44)
     child, sibling = parent.child_requests
+    group = parent.py_sequence_group
+    assert child.py_sequence_group is group and sibling.py_sequence_group is group
+    assert group.size == 3
     assert not parent.is_finished
     for request, expected_final in ((child, False), (parent, False), (sibling, True)):
         request.finish_by_reason(trtllm.FinishReason.CANCELLED)
@@ -494,6 +499,8 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
         assert response.result.is_final is expected_final
     assert child.is_finished
     assert sibling.is_finished
+    # Only the third distinct sequence completes the group; a repeat does not count.
+    assert [group.retire(i) for i in (43, 43, 42, 44)] == [False, False, False, True]
 
 
 @pytest.mark.parametrize(
@@ -2539,3 +2546,53 @@ def test_suppressed_response_preserves_pending_logprobs() -> None:
     response = prepare_response(request)
     assert response.result.log_probs == [pending]
     assert response.result.cum_log_probs == [-0.75]
+
+
+@pytest.mark.parametrize("broadcast_kind", ["single_round", "tensor_parallel", "pipeline_parallel"])
+def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: str) -> None:
+    # Other ranks get the identity; first-stage TP ranks receive each chunk's
+    # rows from TP rank 0 when it runs.
+    from contextlib import nullcontext
+
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, prompt_embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = ExecutorRequest.adapt(trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=4))
+    request.inputs.prompt_embeds = prompt_embeds
+    rows = prompt_embeds.embeds.clone()
+    generation_only = ExecutorRequest.adapt(trtllm.Request(input_token_ids=[1, 2], max_tokens=4))
+    generation_only.inputs.prompt_embeds = prompt_embeds.identity_only()
+    # A cancellation carries no request.
+    items = [
+        RequestQueueItem(1, request),
+        RequestQueueItem(2, generation_only),
+        RequestQueueItem(3, is_canceled_request=True),
+    ]
+    transport = MagicMock(world_size=2, rank=0, has_pp=broadcast_kind == "pipeline_parallel")
+    transport.supports_single_round_broadcast = broadcast_kind == "single_round"
+    transport.is_first_pp_rank, transport.is_last_pp_rank = True, False
+    transport.pp_size = 2
+    transport.tp_cp_broadcast.side_effect = lambda value, root: value
+    broadcaster = RequestBroadcaster(transport, SimpleNamespace(pause=nullcontext))
+    with patch.dict("os.environ", {"TRTLLM_PP_REQ_SEND_ASYNC": "0"}):
+        assert broadcaster.broadcast(items, known_nonempty=True) is items
+        if broadcast_kind == "single_round":
+            assert broadcaster.broadcast(items) is items
+    sent_calls = {
+        "single_round": transport.broadcast_or_none,
+        "tensor_parallel": transport.broadcast,
+        "pipeline_parallel": transport.tp_cp_broadcast,
+    }[broadcast_kind].call_args_list
+    if broadcast_kind == "pipeline_parallel":
+        assert transport.send_object.call_args_list
+        sent_calls += transport.send_object.call_args_list
+    assert sent_calls
+    for call in sent_calls:
+        sent, sent_generation_only, cancel = pickle.loads(pickle.dumps(call.args[0]))
+        peer = sent.request.inputs.prompt_embeds
+        assert peer.embeds is None and peer.prefillable
+        assert peer.digest == prompt_embeds.digest
+        assert not sent_generation_only.request.inputs.prompt_embeds.prefillable
+        assert cancel.request is None and cancel.is_canceled_request
+    assert request.inputs.prompt_embeds is prompt_embeds
+    assert torch.equal(prompt_embeds.embeds, rows)
