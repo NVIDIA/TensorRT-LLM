@@ -32,7 +32,7 @@ import re
 import traceback
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Dict, List, Optional, Union, cast
 
 from fastapi.responses import JSONResponse
 
@@ -61,6 +61,7 @@ from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicTextDelta,
     AnthropicThinkingBlock,
     AnthropicThinkingDelta,
+    AnthropicToolResultBlock,
     AnthropicToolUseBlock,
     AnthropicUsage,
     anthropic_sse,
@@ -340,7 +341,11 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
             if isinstance(message.content, str):
                 system_parts.append(message.content)
             else:
-                system_parts.extend(block.text for block in message.content if block.type == "text")
+                system_parts.extend(
+                    cast(AnthropicTextBlock, block).text
+                    for block in message.content
+                    if block.type == "text"
+                )
             continue
 
         in_leading_system_run = False
@@ -369,12 +374,15 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                 parts.clear()
 
         for block in message.content:
+            # The protocol discriminator maps known tags to concrete block models.
             block_type = block.type
             if block_type == "text":
+                block = cast(AnthropicTextBlock, block)
                 parts.append({"type": "text", "text": block.text})
             elif block_type == "image":
                 parts.append(_image_part(block))
             elif block_type == "tool_use":
+                block = cast(AnthropicToolUseBlock, block)
                 tool_calls.append(
                     {
                         "id": block.id,
@@ -386,6 +394,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                     }
                 )
             elif block_type == "tool_result":
+                block = cast(AnthropicToolResultBlock, block)
                 flush_parts()
                 tool_result_text = _tool_result_text(block.content)
                 if block.is_error:
@@ -398,6 +407,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                     }
                 )
             elif block_type == "thinking":
+                block = cast(AnthropicThinkingBlock, block)
                 if message.role != "assistant":
                     raise AnthropicRequestError(
                         "thinking content blocks are only valid in assistant messages"
@@ -1266,7 +1276,7 @@ class AnthropicStreamReframer:
 
 async def _iter_openai_sse_lines(
     openai_sse: AsyncIterator[Optional[Union[str, bytes]]],
-) -> AsyncIterator[Optional[str]]:
+) -> AsyncGenerator[Optional[str], None]:
     """Yield complete lines from string frames or arbitrarily chunked bytes.
 
     A None item, a tick from ``_with_ticks``, is passed through as None.

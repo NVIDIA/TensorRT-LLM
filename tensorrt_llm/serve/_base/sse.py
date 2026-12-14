@@ -14,7 +14,7 @@ from tensorrt_llm.logger import logger
 
 async def chat_stream_generator(promise: RequestOutput,
                                 postproc_params: PostprocParams, *, server,
-                                raw_request) -> AsyncGenerator[str, None]:
+                                ctx) -> AsyncGenerator[str, None]:
 
     def frames(result):
         if server.postproc_worker_enabled:
@@ -24,15 +24,14 @@ async def chat_stream_generator(promise: RequestOutput,
 
     try:
         res = await anext(promise)
-        raw_request.state.server_first_token_time = server._adjusted_steady_clock.now(
-        )
+        ctx.state.server_first_token_time = server._adjusted_steady_clock.now()
         for frame in frames(res):
             yield frame
         async for res in promise:
             for frame in frames(res):
                 yield frame
         yield "data: [DONE]\n\n"
-        await server._extract_metrics(res, raw_request)
+        await server._extract_metrics(res, ctx)
         nvtx_mark("generation ends")
     except Exception:
         # Only failures are logged: a consumer that stops reading closes

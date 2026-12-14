@@ -552,7 +552,14 @@ class TestOpenAIChatIntegration:
         app = FastAPI()
         app.state.server = server
         app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
-        app.add_api_route("/v1/messages", server.anthropic_messages, methods=["POST"])
+        from tensorrt_llm.serve.api.anthropic.api_router import anthropic_messages
+        from tensorrt_llm.serve.api.anthropic.serving import AnthropicMessagesServing
+        from tensorrt_llm.serve.openai_server import _AggregatedChatBackend
+
+        app.state.anthropic_serving_messages = AnthropicMessagesServing(
+            _AggregatedChatBackend(server)
+        )
+        app.add_api_route("/v1/messages", anthropic_messages, methods=["POST"])
         return TestClient(app), events, rendered
 
     def test_extension_runs_before_prompt_rendering(self, chat_client) -> None:

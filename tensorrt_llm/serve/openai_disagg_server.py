@@ -29,7 +29,6 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import ValidationError
 
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -40,13 +39,13 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve._base.errors import EngineFatalError, ServingError
+from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
-from tensorrt_llm.serve.api.anthropic.adapter import (
-    AnthropicRequestError, AnthropicResponseError,
-    anthropic_chat_error_response, anthropic_error_response,
-    convert_anthropic_request, convert_chat_response, reframe_openai_stream)
+from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
 from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest, AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.anthropic.serving import AnthropicMessagesServing
 from tensorrt_llm.serve.cluster_storage import (
     HttpClusterStorageServer, create_cluster_storage,
     validate_http_cluster_storage_scope)
@@ -62,9 +61,9 @@ from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
 from tensorrt_llm.serve.openai_disagg_service import (
     OpenAIDisaggregatedService, ResponseHooks)
 from tensorrt_llm.serve.openai_protocol import (
-    ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
-    ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
-    UCompletionResponse, ensure_request_chat_template_allowed)
+    ChatCompletionRequest, CompletionRequest, ConversationParams, ErrorResponse,
+    ResponsesRequest, UCompletionRequest, UCompletionResponse,
+    ensure_request_chat_template_allowed)
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
@@ -228,6 +227,62 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
     return f"context worker rejected the request with status {error.status}"
 
 
+def _envelope_message(response: Response) -> str:
+    """The message of an error envelope, read the way the disaggregated /v1/messages did."""
+    try:
+        payload = json.loads(response.body)
+        message = (payload.get("message") or payload.get("detail")
+                   or payload.get("error") or json.dumps(payload))
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        message = "Internal server error"
+    return str(message)
+
+
+def _disagg_serving_error(status: int, message: str) -> ServingError:
+    """A disaggregated pipeline failure as a ServingError; the message is final."""
+    code: int | str = status
+    if is_context_length_exceeded_message(message):
+        code = CONTEXT_LENGTH_EXCEEDED_CODE
+    return ServingError(status, ErrorResponse(
+        message=message,
+        type="BadRequestError" if 400 <= status < 500 else "InternalServerError",
+        code=code))
+
+
+class _DisaggChatBackend:
+    """ChatBackend over the prepare, run and finish steps (no serialize)."""
+
+    wait_for_admission = False
+
+    def __init__(self, server: "OpenAIDisaggServer") -> None:
+        self._server = server
+
+    async def create_chat_completion(self, request: ChatCompletionRequest,
+                                     ctx: RequestContext):
+        try:
+            outcome = await self._server._call_entry_point(
+                self._server._service.openai_chat_completion, request,
+                ctx.http_request)
+        except HTTPException as e:
+            raise _disagg_serving_error(e.status_code, str(e.detail)) from e
+        if outcome is None:
+            # Engine failure: _handle_exception has sent SIGINT.
+            raise EngineFatalError()
+        if isinstance(outcome, Response):
+            # The envelope _handle_exception returns for a worker error that
+            # carries a machine-readable code (context_length_exceeded).
+            raise _disagg_serving_error(outcome.status_code,
+                                        _envelope_message(outcome))
+        return outcome
+
+    def stream_model(self, request: ChatCompletionRequest) -> str:
+        # The client's name, as the disaggregated route always announced it.
+        return request.model
+
+    def error_message(self, error: ServingError) -> str:
+        return error.body.message
+
+
 class OpenAIDisaggServer:
     """OpenAI- and Anthropic-compatible frontend of disaggregated serving.
 
@@ -303,6 +358,7 @@ class OpenAIDisaggServer:
         self._ctx_router = self._coordinator.ctx_router
         self._gen_router = self._coordinator.gen_router
 
+        self._anthropic_messages_serving = AnthropicMessagesServing(_DisaggChatBackend(self))
         self._service = OpenAIDisaggregatedService(
             self._config, self._coordinator, self._create_client,
             req_timeout_secs=self._req_timeout_secs)
@@ -468,24 +524,39 @@ class OpenAIDisaggServer:
         # caller that keeps it alive until the first chunk (/v1/messages pings).
         @tracing.trace_span("disaggregated_request")
         async def wrapper(req: request_type, raw_req: Request) -> Response:
-            hooks: Optional[RawRequestResponseHooks] = None
-            try:
-                hooks = self._prepare_request(req, raw_req)
-                await self._refuse_prompt_embeds_parts(req, raw_req)
-                response_or_generator = await self._run_entry_point(
-                    entry_point, req, hooks, raw_req,
-                    hold_headers_until_first_chunk)
-                self._finish_request(req, hooks)
-                return self._serialize_response(req, response_or_generator)
-            except _ClientDisconnected:
-                # The upstream stream is already closed; end the request
-                # quietly instead of raising into the ASGI server.
-                return Response(status_code=_CLIENT_CLOSED_REQUEST_STATUS)
-            except Exception as e:
-                # Usually raises; returns a Response for worker errors that
-                # carry a machine-readable code (context_length_exceeded).
-                return self._finish_failed_request(e, req, hooks)
+            return await self._execute_entry_point(entry_point, req, raw_req,
+                                                    hold_headers_until_first_chunk, serialize=True)
         return wrapper
+
+    @tracing.trace_span("disaggregated_request")
+    async def _call_entry_point(self, entry_point: Callable,
+                                req: UCompletionRequest, raw_req: Request):
+        # Anthropic pings while the first chunk is pending.
+        return await self._execute_entry_point(entry_point, req, raw_req,
+                                               hold_headers_until_first_chunk=False, serialize=False)
+
+    async def _execute_entry_point(self, entry_point: Callable,
+                                   req: UCompletionRequest, raw_req: Request,
+                                   hold_headers_until_first_chunk: bool, *, serialize: bool):
+        hooks: Optional[RawRequestResponseHooks] = None
+        try:
+            hooks = self._prepare_request(req, raw_req)
+            await self._refuse_prompt_embeds_parts(req, raw_req)
+            response_or_generator = await self._run_entry_point(
+                entry_point, req, hooks, raw_req,
+                hold_headers_until_first_chunk)
+            self._finish_request(req, hooks)
+            if serialize:
+                return self._serialize_response(req, response_or_generator)
+            return response_or_generator
+        except _ClientDisconnected:
+            # The upstream stream is already closed; end the request
+            # quietly instead of raising into the ASGI server.
+            return Response(status_code=_CLIENT_CLOSED_REQUEST_STATUS)
+        except Exception as e:
+            # Usually raises; returns a Response for worker errors that
+            # carry a machine-readable code (context_length_exceeded).
+            return self._finish_failed_request(e, req, hooks)
 
     def _prepare_request(self, req: UCompletionRequest,
                          raw_req: Request) -> RawRequestResponseHooks:
@@ -652,60 +723,8 @@ class OpenAIDisaggServer:
     async def anthropic_messages(self, request: AnthropicMessagesRequest,
                                  raw_request: Request) -> Response:
         """Serve Anthropic Messages through the disaggregated chat pipeline."""
-        try:
-            chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-
-        try:
-            # The reframed stream pings until the first chunk, so its headers go
-            # out at once; a failure before that chunk ends in an error event.
-            openai_response = await self._wrap_entry_point(
-                self._service.openai_chat_completion,
-                hold_headers_until_first_chunk=False)(chat_request,
-                                                      raw_request)
-        except HTTPException as e:
-            return anthropic_chat_error_response(str(e.detail), e.status_code)
-
-        # The reply is named after the disaggregated request rather than the
-        # worker's own id for it (see anthropic_message_id).
-        disagg_request_id = getattr(raw_request.state, "disagg_request_id",
-                                    None)
-        if isinstance(openai_response, StreamingResponse):
-            return StreamingResponse(
-                content=reframe_openai_stream(openai_response.body_iterator,
-                                              model=request.model,
-                                              request_id=disagg_request_id),
-                media_type="text/event-stream",
-            )
-
-        status = getattr(openai_response, "status_code", 500)
-        if status != 200:
-            try:
-                payload = json.loads(openai_response.body)
-                message = (payload.get("message") or payload.get("detail")
-                           or payload.get("error") or json.dumps(payload))
-            except (json.JSONDecodeError, AttributeError, TypeError):
-                message = "Internal server error"
-            # The context phase never streams, so a context worker's over-length
-            # rejection arrives here, before any stream, for a streamed request
-            # too.
-            return anthropic_chat_error_response(str(message), status)
-
-        try:
-            chat_response = ChatCompletionResponse(
-                **json.loads(openai_response.body))
-            anthropic_response = convert_chat_response(
-                chat_response, request_id=disagg_request_id)
-        except (AnthropicResponseError, ValidationError, json.JSONDecodeError):
-            logger.error(
-                "Invalid response from OpenAI chat pipeline:\n"
-                f"{traceback.format_exc()}")
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-        return JSONResponse(content=anthropic_response.model_dump(
-            exclude_none=True))
+        return await self._anthropic_messages_serving.create_message(
+            request, RequestContext.from_http(raw_request))
 
     async def get_model(self) -> Response:
         """List the served model, as a context worker reports it."""

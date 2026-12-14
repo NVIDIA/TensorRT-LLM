@@ -344,7 +344,7 @@ AnthropicBatchProcessingStatus = Literal["in_progress", "canceling", "ended"]
 AnthropicBatchResultType = Literal["succeeded", "errored", "canceled", "expired"]
 
 # Anthropic's documented ceiling. Enforced because every request in a batch is
-# held in memory here (see anthropic_batches), so an unbounded batch is a way
+# held in memory here (see batches), so an unbounded batch is a way
 # to exhaust the server's memory with a single call.
 ANTHROPIC_BATCH_MAX_REQUESTS = 100_000
 
@@ -512,7 +512,16 @@ class AnthropicErrorEvent(AnthropicBaseModel):
     error: AnthropicError
 
 
-def anthropic_sse(event: AnthropicBaseModel) -> str:
+def anthropic_sse(
+    event: AnthropicMessageStartEvent
+    | AnthropicContentBlockStartEvent
+    | AnthropicContentBlockDeltaEvent
+    | AnthropicContentBlockStopEvent
+    | AnthropicMessageDeltaEvent
+    | AnthropicMessageStopEvent
+    | AnthropicPingEvent
+    | AnthropicErrorEvent,
+) -> str:
     """Serialize an event model into one Anthropic SSE frame."""
     return f"event: {event.type}\ndata: {event.model_dump_json(exclude_none=True)}\n\n"
 

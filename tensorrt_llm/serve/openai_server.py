@@ -5,6 +5,7 @@
 import array
 import asyncio
 import base64
+import dataclasses
 import functools
 import json
 import os
@@ -25,11 +26,11 @@ from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import (TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable,
-                    Dict, List, Optional, Tuple, TypeVar, Union)
+                    Dict, List, Optional, TypeVar, Union)
 
 import torch
 import uvicorn
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, JSONResponse, Response,
                                StreamingResponse)
@@ -80,25 +81,19 @@ from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve._base.errors import (EngineFatalError, ServingError,
                                              error_body, serving_error)
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
-from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve._base.request_context import RequestContext
+from tensorrt_llm.serve._base.routing import (RoleGroup, ServerCapabilities,
+                                              attach_routers)
 from tensorrt_llm.serve._base.sse import chat_stream_generator
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve._visual_gen_errors import \
     render_visual_gen_validation_error
-from tensorrt_llm.serve.api.anthropic.adapter import (
-    AnthropicRequestError, AnthropicResponseError,
-    anthropic_chat_error_response, anthropic_error_response,
-    convert_anthropic_count_tokens_request, convert_anthropic_request,
-    convert_chat_response, reframe_openai_stream, wait_for_stream_start)
-from tensorrt_llm.serve.api.anthropic.batches import (AnthropicBatchStore,
-                                                      BatchStoreFullError,
-                                                      results_to_jsonl)
-from tensorrt_llm.serve.api.anthropic.protocol import (
-    AnthropicBatchDeleteResponse, AnthropicBatchList,
-    AnthropicCountTokensRequest, AnthropicCountTokensResponse,
-    AnthropicCreateBatchRequest, AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
+from tensorrt_llm.serve.api.anthropic.serving import (
+    AnthropicBatchesServing, AnthropicCountTokensServing,
+    AnthropicMessagesServing)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
@@ -156,13 +151,10 @@ from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               model_hidden_size,
                                               prompt_embeds_max_bytes,
                                               raw_body_has_prompt_embeds)
-from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
-                                       UnsupportedRenderError,
-                                       mount_render_endpoints,
+from tensorrt_llm.serve.render import (RenderResources, mount_render_endpoints,
                                        prefer_native_ids_for_chat,
                                        prepare_chat_request,
                                        prompt_tokens_excluded_from_usage,
-                                       render_chat, render_chat_for_length,
                                        render_conversation_with_media,
                                        resource_continuation,
                                        resource_tokenizer,
@@ -688,6 +680,38 @@ def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
 _InputProcessingResult = TypeVar("_InputProcessingResult")
 
 
+class _AggregatedChatBackend:
+    """Run the typed chat core and collect per-item metrics for background requests."""
+
+    wait_for_admission = True
+
+    def __init__(self, server: "OpenAIServer") -> None:
+        self._server = server
+
+    async def create_chat_completion(self, request: ChatCompletionRequest,
+                                     ctx: RequestContext):
+        server = self._server
+        if not ctx.no_client_connection or not server._collect_perf_metrics:
+            return await server.create_chat_completion(request, ctx)
+        observer = (server.metrics_collector.log_input_processing
+                    if server.metrics_collector else None)
+        try:
+            with _input_processing_context(ctx.internal_state, observer):
+                return await server.create_chat_completion(request, ctx)
+        finally:
+            for record in ctx.perf_metrics_records:
+                server._perf_metrics_writer.submit(record)
+
+    def stream_model(self, request: ChatCompletionRequest) -> str:
+        # The served name, as the aggregated route always announced it.
+        return self._server.model
+
+    def error_message(self, error: ServingError) -> str:
+        # What the rejected chat route's body said: its message, else the
+        # whole body.
+        return error.body.message or json.dumps(error.body.model_dump())
+
+
 class OpenAIServer(_VideoRoutesMixin):
 
     @staticmethod
@@ -1118,7 +1142,20 @@ class OpenAIServer(_VideoRoutesMixin):
             model=self.model,
             health_probe=self._health_probe,
             readiness_probe=self._frontend_is_ready)
-        attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
+        caps = ServerCapabilities.for_role(self.server_role)
+        if caps.role_group is RoleGroup.LLM:
+            # Forwarded batches must win over the local router on attached frontends.
+            self._register_launcher_forwarding_routes()
+            caps = dataclasses.replace(caps, harmony_model=self.use_harmony)
+            if not caps.harmony_model:
+                messages = AnthropicMessagesServing(
+                    _AggregatedChatBackend(self))
+                self.app.state.anthropic_serving_messages = messages
+                self.app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
+                    render_resources=lambda: RenderResources.from_server(self))
+                self.app.state.anthropic_serving_batches = AnthropicBatchesServing(
+                    runner=messages.run_batched_message)
+        attach_routers(self.app, caps)
 
         if self.server_role is ServerRole.VISUAL_GEN:
             assert self._is_visual_gen, \
@@ -1140,7 +1177,6 @@ class OpenAIServer(_VideoRoutesMixin):
             else:
                 self.register_rerank_routes()
         else:
-            self._register_launcher_forwarding_routes()
             self.register_routes()
             if self.server_role is None:
                 mount_decision_endpoints(self.app, self)
@@ -1633,38 +1669,6 @@ class OpenAIServer(_VideoRoutesMixin):
             "/v1/chat/completions",
             self.openai_chat if not self.use_harmony else self.chat_harmony,
             methods=["POST"])
-        # Anthropic Messages API adapter (e.g. Claude Code as a client).
-        # Not supported together with the harmony chat path (gpt-oss).
-        if not self.use_harmony:
-            self.app.add_api_route("/v1/messages",
-                                   self.anthropic_messages,
-                                   methods=["POST"])
-            # Claude Code calls this before most turns to decide whether to
-            # compact its context. Leaving it unregistered 404s every call,
-            # which the client cannot act on.
-            self.app.add_api_route("/v1/messages/count_tokens",
-                                   self.anthropic_count_tokens,
-                                   methods=["POST"])
-            # Message Batches. Registered before /v1/messages/{...} would be,
-            # so the literal paths win; FastAPI matches in registration order.
-            self.app.add_api_route("/v1/messages/batches",
-                                   self.anthropic_create_batch,
-                                   methods=["POST"])
-            self.app.add_api_route("/v1/messages/batches",
-                                   self.anthropic_list_batches,
-                                   methods=["GET"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}",
-                                   self.anthropic_get_batch,
-                                   methods=["GET"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}",
-                                   self.anthropic_delete_batch,
-                                   methods=["DELETE"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}/cancel",
-                                   self.anthropic_cancel_batch,
-                                   methods=["POST"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}/results",
-                                   self.anthropic_batch_results,
-                                   methods=["GET"])
         self.app.add_api_route("/v1/responses",
                                self.openai_responses,
                                methods=["POST"])
@@ -2653,7 +2657,8 @@ class OpenAIServer(_VideoRoutesMixin):
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
         try:
-            result = await self.create_chat_completion(request, raw_request)
+            result = await self.create_chat_completion(
+                request, RequestContext.from_http(raw_request))
             if isinstance(result, ChatCompletionResponse):
                 return JSONResponse(content=result.model_dump())
             return StreamingResponse(content=result,
@@ -2675,7 +2680,7 @@ class OpenAIServer(_VideoRoutesMixin):
             return self._create_error_response_for_exception(e)
 
     async def create_chat_completion(
-        self, request: ChatCompletionRequest, raw_request: Request
+        self, request: ChatCompletionRequest, ctx: RequestContext
     ) -> Union[ChatCompletionResponse, AsyncIterator[str]]:
         """Run one chat completion and return a typed result.
 
@@ -2966,7 +2971,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 # calls in the model output.
                 postproc_args.tools = (postproc_args.tools
                                        or []) + dynamic_tool_params
-            self._validate_internal_disagg_request(request, raw_request)
+            self._validate_internal_disagg_request(request, ctx)
             disaggregated_params = to_llm_disaggregated_params(
                 request.disaggregated_params)
 
@@ -3000,7 +3005,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 )
             except ValidationError:
                 # ValidatorIterator rejects extra fields; fall back to raw JSON.
-                raw_body = await raw_request.json()
+                raw_body = await ctx.json()
                 raw_messages = raw_body.get("messages", [])
                 prompt_embeds_parts = []
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
@@ -3186,15 +3191,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 postproc_args=postproc_args,
             )
 
-            trace_headers = (None if raw_request is None else
-                             tracing.extract_trace_headers(raw_request.headers))
+            trace_headers = (None if ctx is None else
+                             tracing.extract_trace_headers(ctx.headers))
 
             resolve_request_conversation_id(
-                request, None if raw_request is None else raw_request.headers)
+                request, None if ctx is None else ctx.headers)
             conversation_params = to_llm_conversation_params(
                 request.conversation_params)
-            scheduling_params = self._get_scheduling_params(
-                request, raw_request)
+            scheduling_params = self._get_scheduling_params(request, ctx)
 
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
@@ -3233,14 +3237,14 @@ class OpenAIServer(_VideoRoutesMixin):
             # The engine keeps only the identity of prompt_embeds rows it was given.
             prompt = generate_inputs = None
 
-            asyncio.create_task(self.await_disconnected(raw_request, promise))
-            if raw_request is not None:
+            asyncio.create_task(self.await_disconnected(ctx, promise))
+            if ctx is not None:
                 # The executor client id, which the perf metrics, the
                 # post-processor hook records and the disconnect log carry. A
                 # caller that names its reply after the request (the Anthropic
                 # route) reads it here; a non-streamed chat completion's own id
                 # is random.
-                raw_request.state.executor_client_id = promise.request_id
+                ctx.state.executor_client_id = promise.request_id
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
                 postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
@@ -3249,10 +3253,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 return chat_stream_generator(promise,
                                              postproc_params,
                                              server=self,
-                                             raw_request=raw_request)
+                                             ctx=ctx)
             else:
                 response = await self._create_chat_response(
-                    promise, postproc_params, raw_request, disaggregated_params)
+                    promise, postproc_params, ctx, disaggregated_params)
                 # Context-only: optionally return prompt_token_ids as a base64
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
@@ -3281,326 +3285,6 @@ class OpenAIServer(_VideoRoutesMixin):
             raise self._serving_error_for_exception(e) from e
         finally:
             _record_input_processing("total", input_started)
-
-    async def anthropic_messages(self, request: AnthropicMessagesRequest,
-                                 raw_request: Request) -> Response:
-        """Serve the Anthropic Messages API on top of the openai_chat path.
-
-        The Anthropic request is translated into a ChatCompletionRequest,
-        handed to ``openai_chat`` unchanged (chat template, tool parser and
-        post-processing are reused verbatim), and the OpenAI-shaped result is
-        translated back: JSON body for non-streaming, SSE reframing for
-        streaming.
-        """
-        try:
-            chat_request = convert_anthropic_request(request)
-        except AnthropicRequestError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        except ValidationError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-
-        response = await self.openai_chat(chat_request, raw_request)
-        if response is None:
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-
-        # The reply is named after the request (see anthropic_message_id).
-        executor_client_id = getattr(raw_request.state, "executor_client_id",
-                                     None)
-        if isinstance(response, StreamingResponse):
-            # A prompt the engine rejects as too long is answered with a 400,
-            # not with a stream (see wait_for_stream_start).
-            stream = await wait_for_stream_start(response.body_iterator)
-            if isinstance(stream, JSONResponse):
-                return stream
-            return ClosingStreamingResponse(
-                content=reframe_openai_stream(stream,
-                                              model=self.model,
-                                              request_id=executor_client_id),
-                media_type="text/event-stream",
-            )
-
-        status = getattr(response, "status_code", 500)
-        if status != 200:
-            try:
-                payload = json.loads(response.body)
-                message = payload.get("message") or json.dumps(payload)
-            except (json.JSONDecodeError, AttributeError):
-                message = "Internal server error"
-            return anthropic_chat_error_response(message, status)
-
-        try:
-            chat_response = ChatCompletionResponse(**json.loads(response.body))
-            anthropic_response = convert_chat_response(
-                chat_response, request_id=executor_client_id)
-        except (AnthropicResponseError, ValidationError, json.JSONDecodeError):
-            logger.error("Invalid response from OpenAI chat pipeline:\n"
-                         f"{traceback.format_exc()}")
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-        return JSONResponse(content=anthropic_response.model_dump(
-            exclude_none=True))
-
-    async def anthropic_count_tokens(
-            self, request: AnthropicCountTokensRequest) -> Response:
-        """Report how many input tokens a Messages request would consume.
-
-        The count is taken over the rendered prompt rather than over the raw
-        messages, so system blocks, tool definitions and the thinking prefix
-        are all included - those are exactly what make a client's own estimate
-        drift from the server's.
-        """
-        try:
-            chat_request = convert_anthropic_count_tokens_request(request)
-        except AnthropicRequestError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        except ValidationError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-
-        try:
-
-            # Both the render and the encode are synchronous and both scale
-            # with prompt size. Claude Code calls this before most turns with
-            # the whole conversation attached, so running them inline would
-            # block the event loop -- and therefore every other in-flight
-            # request on this server -- for a full template render plus a
-            # tokenizer pass. The chat path avoids this the same way.
-            def _count() -> int:
-                # The count is over the prompt tokens the chat route would
-                # execute: same pipeline, same template, same tokenization.
-                resources = RenderResources.from_server(self)
-                try:
-                    rendered = render_chat(chat_request,
-                                           resources,
-                                           tokenize=True)
-                except (UnsupportedRenderError, HarmonyConversionError):
-                    # Media, an own-processor model or an unconvertible Harmony
-                    # request: count the text, tools and template without the media.
-                    rendered = render_chat_for_length(chat_request, resources)
-                # Reported like the chat route's prompt usage, which leaves out
-                # the rendered tokens the model extension excludes from it.
-                excluded = prompt_tokens_excluded_from_usage(
-                    chat_request, resources)
-                return max(0, len(rendered.token_ids) - excluded)
-
-            input_tokens = await asyncio.to_thread(_count)
-        except Exception:
-            logger.error("count_tokens failed to render the prompt:\n"
-                         f"{traceback.format_exc()}")
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-
-        return JSONResponse(content=AnthropicCountTokensResponse(
-            input_tokens=input_tokens).model_dump())
-
-    # -- Message Batches ---------------------------------------------------
-
-    @staticmethod
-    def _synthetic_request(body: Dict[str, Any]) -> Request:
-        """A Request for work with no client connection behind it.
-
-        The chat path reads ``raw_request.state`` and may re-read the body via
-        ``.json()``. A batched request has no live connection, so rather than
-        duck-type a stub that drifts as that path evolves, build a real Request
-        over a synthetic ASGI scope - anything the chat path can legitimately
-        do to a Request keeps working.
-        """
-        payload = json.dumps(body).encode()
-
-        async def receive() -> Dict[str, Any]:
-            return {"type": "http.request", "body": payload, "more_body": False}
-
-        return Request(
-            {
-                "type": "http",
-                "http_version": "1.1",
-                "method": "POST",
-                "scheme": "http",
-                "path": "/v1/messages",
-                "raw_path": b"/v1/messages",
-                "query_string": b"",
-                "root_path": "",
-                "headers": [(b"content-type", b"application/json")],
-                "client": None,
-                "server": None,
-                # PerfMetricsMiddleware seeds state["perf_metrics_records"] on a
-                # real connection (see perf_metrics.py). A batched request never
-                # passes through the middleware, so seed it here: with
-                # return_perf_metrics enabled, _extract_metrics appends to this
-                # list unconditionally and every batched request would otherwise
-                # die with AttributeError and come back "errored".
-                # No socket sits behind this request, so await_disconnected
-                # keys off no_client_connection to avoid polling forever on a
-                # connection that can never drop.
-                "state": {
-                    "perf_metrics_records": [],
-                    "no_client_connection": True
-                },
-            },
-            receive,
-        )
-
-    def _batch_store(self) -> AnthropicBatchStore:
-        """Created on first use so servers that never batch pay nothing."""
-        if getattr(self, "_anthropic_batch_store", None) is None:
-            self._anthropic_batch_store = AnthropicBatchStore(
-                runner=self._run_batched_message)
-        return self._anthropic_batch_store
-
-    async def _run_batched_message(
-            self,
-            request: AnthropicMessagesRequest) -> Tuple[str, Dict[str, Any]]:
-        """Run one batched Messages request through the ordinary chat path."""
-        # Streaming makes no sense for a batch: the result is collected, not
-        # watched. Forcing it off here means a client that sets stream=true in
-        # params gets a usable message instead of an SSE body in its .jsonl.
-        request = request.model_copy(update={"stream": False})
-        try:
-            chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
-            return "errored", {
-                "type": "invalid_request_error",
-                "message": str(e)
-            }
-
-        raw_request = self._synthetic_request(
-            chat_request.model_dump(exclude_none=True))
-        if self._collect_perf_metrics:
-            observer = (self.metrics_collector.log_input_processing
-                        if self.metrics_collector else None)
-            with _input_processing_context(raw_request.scope["state"],
-                                           observer):
-                response = await self.openai_chat(chat_request, raw_request)
-            for record in raw_request.state.perf_metrics_records:
-                self._perf_metrics_writer.submit(record)
-        else:
-            response = await self.openai_chat(chat_request, raw_request)
-        if response is None:
-            return "errored", {
-                "type": "api_error",
-                "message": "Internal server error"
-            }
-
-        status = getattr(response, "status_code", 500)
-        if status != 200:
-            try:
-                payload = json.loads(response.body)
-                message = payload.get("message") or json.dumps(payload)
-            except (json.JSONDecodeError, AttributeError):
-                message = "Internal server error"
-            err_type = "invalid_request_error" if 400 <= status < 500 else "api_error"
-            return "errored", {"type": err_type, "message": message}
-
-        try:
-            chat_response = ChatCompletionResponse(**json.loads(response.body))
-            anthropic_response = convert_chat_response(
-                chat_response,
-                request_id=getattr(raw_request.state, "executor_client_id",
-                                   None))
-        except (AnthropicResponseError, ValidationError, json.JSONDecodeError):
-            logger.error(
-                "Invalid response from OpenAI chat pipeline in batch:\n"
-                f"{traceback.format_exc()}")
-            return "errored", {
-                "type": "api_error",
-                "message": "Internal server error"
-            }
-        return "succeeded", anthropic_response.model_dump(exclude_none=True)
-
-    async def anthropic_create_batch(
-            self, request: AnthropicCreateBatchRequest) -> Response:
-        try:
-            batch = self._batch_store().create(request.requests)
-        except BatchStoreFullError as e:
-            # 429, not 400: the request is valid and an identical one will
-            # succeed later, so the client should back off rather than edit it.
-            return anthropic_error_response(str(e), "rate_limit_error", 429)
-        except ValueError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        return JSONResponse(content=batch.model_dump())
-
-    async def anthropic_list_batches(
-            self,
-            # Validated here rather than clamped in the store: clamping turned
-            # limit=0 into 1 instead of a 400, and bounded the page against the
-            # retention limit, which is an unrelated quantity.
-            limit: int = Query(20, ge=1, le=100),
-            after_id: Optional[str] = None,
-            before_id: Optional[str] = None) -> Response:
-        try:
-            batches, has_more = self._batch_store().list(limit=limit,
-                                                         after_id=after_id,
-                                                         before_id=before_id)
-        except LookupError as e:
-            # Saying so beats an empty page: an empty page is indistinguishable
-            # from a finished walk, so the client stops early having silently
-            # skipped every batch past the cursor.
-            return anthropic_error_response(
-                f"Unknown pagination cursor {e.args[0]!r}. The batch may have "
-                "been deleted or expired; restart the listing without a cursor.",
-                "invalid_request_error", 400)
-        listing = AnthropicBatchList(
-            data=batches,
-            # Reported honestly rather than hardcoded false: a client that
-            # asked for N and received N cannot otherwise tell a full page from
-            # the end of the list, and silently stops early. It pages on with
-            # ?after_id=<last_id>.
-            has_more=has_more,
-            first_id=batches[0].id if batches else None,
-            last_id=batches[-1].id if batches else None,
-        )
-        return JSONResponse(content=listing.model_dump())
-
-    async def anthropic_get_batch(self, batch_id: str) -> Response:
-        batch = self._batch_store().get(batch_id)
-        if batch is None:
-            return self._no_such_batch(batch_id)
-        return JSONResponse(content=batch.model_dump())
-
-    async def anthropic_cancel_batch(self, batch_id: str) -> Response:
-        batch = self._batch_store().cancel(batch_id)
-        if batch is None:
-            return self._no_such_batch(batch_id)
-        return JSONResponse(content=batch.model_dump())
-
-    async def anthropic_delete_batch(self, batch_id: str) -> Response:
-        try:
-            deleted = self._batch_store().delete(batch_id)
-        except ValueError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        if not deleted:
-            return self._no_such_batch(batch_id)
-        return JSONResponse(content=AnthropicBatchDeleteResponse(
-            id=batch_id).model_dump())
-
-    async def anthropic_batch_results(self, batch_id: str) -> Response:
-        store = self._batch_store()
-        results = store.results(batch_id)
-        if results is None:
-            if not store.has(batch_id):
-                return self._no_such_batch(batch_id)
-            # Known batch, but not finished. 404 would say "no such batch",
-            # which is wrong and would stop a client from polling.
-            return anthropic_error_response(
-                f"Message Batch {batch_id} is still processing; results are "
-                "available once processing_status is 'ended'",
-                "invalid_request_error", 400)
-        return Response(content=results_to_jsonl(results),
-                        media_type="application/x-ndjson")
-
-    @staticmethod
-    def _no_such_batch(batch_id: str) -> Response:
-        # Batches are held in memory only, so an id from before a restart lands
-        # here. Say so, rather than leaving the caller to wonder.
-        return anthropic_error_response(
-            f"Message Batch {batch_id} not found. Batches are stored in memory "
-            "and do not survive a server restart.", "not_found_error", 404)
 
     async def openai_mm_encoder(self, request: ChatCompletionRequest,
                                 raw_request: Request) -> Response:
