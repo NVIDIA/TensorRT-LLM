@@ -325,6 +325,7 @@ def _make_latent_cache_gen(
     )
     # use cp_allgather here to broadcast from rank 0 to all other ranks
     ret_all = cp_allgather(ret, mapping=mapping, dim=0)
+    assert isinstance(ret_all, torch.Tensor)
     ret = ret_all.view(world_size, *ret.shape)[0]
     if rank == world_size - 1:
         return None
@@ -562,6 +563,7 @@ def _full_test_multi_gpu(
     )
     # Broadcast reference output from rank 0 to all ranks.
     ref_output_all = cp_allgather(ref_output, mapping=mapping, dim=0)
+    assert isinstance(ref_output_all, torch.Tensor)
     ref_output = ref_output_all.view(world_size, *ref_output.shape)[0]
 
     test_params = (

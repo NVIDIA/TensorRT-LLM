@@ -14,6 +14,7 @@ from tensorrt_llm._torch.speculative.utils import (
     resolve_draft_len,
     update_draft_len,
 )
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import DraftTargetDecodingConfig, KvCacheConfig, NGramDecodingConfig
 from tensorrt_llm.llmapi.llm_args import PARDDecodingConfig
 
@@ -144,7 +145,9 @@ def test_correctness_across_batch_sizes(
 
     runtime_schedule = []
     if drafter_type == "model_drafter":
+        assert isinstance(llm_with_schedule._executor, BaseWorker)
         executor = llm_with_schedule._executor.engine
+        assert executor is not None
         original_handle_dynamic_draft_len = executor._handle_dynamic_draft_len
 
         def instrumented_handle_dynamic_draft_len(scheduled_batch):
@@ -257,8 +260,11 @@ def test_draft_len_schedule_functionality(enforce_single_worker, draft_schedule:
 
     llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
 
-    drafter = llm_spec._executor.engine.drafter
+    assert isinstance(llm_spec._executor, BaseWorker)
     executor = llm_spec._executor.engine
+    assert executor is not None
+    drafter = executor.drafter
+    assert drafter is not None
 
     iteration_data = []
     # Store original methods

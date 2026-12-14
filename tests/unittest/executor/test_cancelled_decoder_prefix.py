@@ -33,12 +33,18 @@ pytestmark = pytest.mark.cpu_only
 FORCED_BOS = 2
 
 
-def _result(streaming: bool) -> GenerationResultBase:
+class _TestResult(GenerationResultBase):
+    _streaming: bool
+    _generation_request: SimpleNamespace
+    prompt_token_ids: list[int]
+
+
+def _result(streaming: bool) -> _TestResult:
     sampling_params = SamplingParams(max_tokens=8, logprobs=0, logprobs_simple_format=True)
     sampling_params._decoder_output_token_prefix = (FORCED_BOS,)
     # Streaming only selects the prefix when the input is not already excluded.
     sampling_params.exclude_input_from_output = not streaming
-    result = GenerationResultBase(id=1, sampling_params=sampling_params)
+    result = _TestResult(id=1, sampling_params=sampling_params)
     result._streaming = streaming
     return result
 
@@ -107,7 +113,7 @@ def test_cancel_before_first_token_prompt_echo_matches_native(streaming: bool) -
     native_sp = SamplingParams(
         max_tokens=8, logprobs=0, logprobs_simple_format=True, exclude_input_from_output=False
     )
-    native = GenerationResultBase(id=1, sampling_params=native_sp)
+    native = _TestResult(id=1, sampling_params=native_sp)
     native._streaming = streaming
     native.prompt_token_ids = prompt
     # Native C++ includes prompt tokens in non-streaming CANCELLED, empty in streaming CANCELLED.
@@ -117,7 +123,7 @@ def test_cancel_before_first_token_prompt_echo_matches_native(streaming: bool) -
     wire_sp = SamplingParams(
         max_tokens=8, logprobs=0, logprobs_simple_format=True, exclude_input_from_output=False
     )
-    wire = GenerationResultBase(id=2, sampling_params=wire_sp)
+    wire = _TestResult(id=2, sampling_params=wire_sp)
     wire._streaming = streaming
     wire._generation_request = SimpleNamespace(_wire_generated_only=True, prompt_token_ids=prompt)
     wire.prompt_token_ids = prompt
@@ -158,7 +164,7 @@ def test_wire_echo_cumulative_beam_swap_keeps_diffs_aligned() -> None:
         exclude_input_from_output=False,
     )
     sampling_params._decoder_output_token_prefix = (FORCED_BOS,)
-    result = GenerationResultBase(id=1, sampling_params=sampling_params)
+    result = _TestResult(id=1, sampling_params=sampling_params)
     result._streaming = True
     result._generation_request = SimpleNamespace(
         _wire_generated_only=True, prompt_token_ids=[0, FORCED_BOS]
@@ -183,7 +189,7 @@ def test_wire_echo_cumulative_beam_swap_keeps_diffs_aligned() -> None:
 def test_beam_search_cancel_before_first_token_has_no_forced_prefix() -> None:
     sampling_params = SamplingParams(max_tokens=8, n=2, best_of=2, use_beam_search=True, logprobs=0)
     sampling_params._decoder_output_token_prefix = (FORCED_BOS,)
-    result = GenerationResultBase(id=1, sampling_params=sampling_params)
+    result = _TestResult(id=1, sampling_params=sampling_params)
     response = _response([], FinishReason.CANCELLED, None, is_final=True)
     response.result.output_token_ids = [[], []]
     response.result.finish_reasons = [FinishReason.CANCELLED] * 2

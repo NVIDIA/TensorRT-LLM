@@ -16,7 +16,7 @@ from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import resolve_mm_encoder_token_budget
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs import default_multimodal_input_loader
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor, create_input_processor
+from tensorrt_llm.inputs.registry import create_input_processor
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm import LLM, RequestOutput, SamplingParams
 
@@ -88,7 +88,9 @@ def _assert_same_tokens(output: RequestOutput, reference: RequestOutput) -> None
     flipped = {got[step], want[step]}
 
     def tied_scores(out: RequestOutput) -> dict[int, float] | None:
-        top = sorted(out.outputs[0].logprobs[step].items(), key=lambda kv: -kv[1].logprob)[:2]
+        by_token = out.outputs[0].logprobs[step]
+        assert isinstance(by_token, dict)
+        top = sorted(by_token.items(), key=lambda kv: -kv[1].logprob)[:2]
         scores = {token: logprob.logprob for token, logprob in top}
         tied = set(scores) == flipped and max(scores.values()) - min(scores.values()) <= 0.125
         return scores if tied else None
@@ -182,8 +184,10 @@ def _attached_inputs(
 
 def _old_attachment_bound_rows() -> int:
     """Rows the encoder-output budget held when attachments stayed resident whole."""
+    from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase
+
     processor = create_input_processor(str(_MODEL_DIR), AutoTokenizer.from_pretrained(_MODEL_DIR))
-    assert isinstance(processor, BaseMultimodalInputProcessor)
+    assert isinstance(processor, Qwen3VLInputProcessorBase)
     atomic = max(processor.get_mm_max_tokens_per_item().values())
     return processor.get_max_mm_encoder_output_embeddings(
         resolve_mm_encoder_token_budget(_CHUNK_TOKENS, atomic)

@@ -29,7 +29,9 @@ from tensorrt_llm._torch.attention.backends.interface import (
     CustomAttentionMask,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
+    MiniMaxM3KVCacheManagerV2,
+)
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.quantization.mode import QuantMode
 
@@ -80,7 +82,7 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
     attn.sparse_params = None
     attn.position_embedding_type = 0
     fmha = FlashInferTrtllmGenFmha(attn)
-    manager = object.__new__(KVCacheManagerV2)
+    manager = object.__new__(MiniMaxM3KVCacheManagerV2)
     manager.dtype = None
     manager._use_per_layer_page_tables = False
     manager.trtllm_gen_extra_tokens_per_block = frozenset({128})
