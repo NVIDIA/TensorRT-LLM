@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for disk and GMS loading, driven through ``ModelLoader.load``."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -104,7 +104,9 @@ def _pool_scope(events):
     events.append("pool_exit")
 
 
-def _make_loader(monkeypatch, *, events, spec_config=None, load_format=LoadFormat.GMS):
+def _make_loader(
+    monkeypatch, *, events, spec_config=None, load_format: LoadFormat = LoadFormat.GMS
+):
     llm_args = SimpleNamespace(
         load_format=load_format,
         lm_head_output_dtype="auto",
@@ -262,8 +264,11 @@ def _tiny_profile_registry() -> PostTransformProfileRegistry:
     ],
 )
 def test_load_releases_checkpoint_cache_without_changing_gms(
-    monkeypatch, load_format, is_rw, expected_releases
-):
+    monkeypatch: pytest.MonkeyPatch,
+    load_format: LoadFormat,
+    is_rw: bool | None,
+    expected_releases: int,
+) -> None:
     events = []
     loader = _make_loader(monkeypatch, events=events, load_format=load_format)
     empty_cache = MagicMock()
@@ -272,12 +277,14 @@ def test_load_releases_checkpoint_cache_without_changing_gms(
     releases_at_pool_commit = []
     weights = {"weight": object()}
 
-    def populate_model(_model, loaded_weights, _mapper):
+    def populate_model(
+        _model: _TinyModel, loaded_weights: dict[str, object], _mapper: object
+    ) -> None:
         assert loaded_weights["weight"] is weights["weight"]
         empty_cache.assert_not_called()
         events.append("weights_populated")
 
-    def record_cache_state(_model):
+    def record_cache_state(_model: _TinyModel) -> None:
         if load_format == LoadFormat.AUTO:
             assert "weight_session_closed" in events
         releases_at_post_load.append(empty_cache.call_count)
@@ -292,7 +299,9 @@ def test_load_releases_checkpoint_cache_without_changing_gms(
         )
 
         @contextmanager
-        def open_weight_session(checkpoint_dir, **_kwargs):
+        def open_weight_session(
+            checkpoint_dir: str, **_kwargs: object
+        ) -> Iterator[dict[str, object]]:
             assert checkpoint_dir == "/ckpt"
             empty_cache.assert_not_called()
             yield weights
