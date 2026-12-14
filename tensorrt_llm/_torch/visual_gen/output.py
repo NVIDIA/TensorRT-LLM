@@ -20,7 +20,9 @@ without adding host syncs in the hot path; the implicit sync from
 occurs when the response is consumed.
 """
 
+import shutil
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -88,6 +90,12 @@ class PipelineOutput:
     denoise: float = 0.0
     post_denoise: float = 0.0
     encoded_video_path: Optional[str] = None
+
+    def discard_encoded_video(self) -> None:
+        """Release the staged MP4 if its result cannot be handed to the caller."""
+        if self.encoded_video_path is not None:
+            shutil.rmtree(Path(self.encoded_video_path).parent, ignore_errors=True)
+            self.encoded_video_path = None
 
     def to_handle(self, local: bool = False) -> None:
         """Replace media tensors with handle dicts in place (avoids pickling the full blob over IPC).

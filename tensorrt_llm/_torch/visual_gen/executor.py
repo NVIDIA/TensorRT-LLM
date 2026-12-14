@@ -527,7 +527,12 @@ class DiffusionExecutor:
                 resp = self.response_queue.get()
                 if resp is None:
                     break
-                responses_ipc.put(resp)
+                try:
+                    responses_ipc.put(resp)
+                except Exception:
+                    if isinstance(resp.output, PipelineOutput):
+                        resp.output.discard_encoded_video()
+                    raise
             except Exception as e:
                 logger.error(f"Worker {self.device_id}: Sender error: {e}")
 
@@ -716,6 +721,7 @@ class DiffusionExecutor:
         """Run one pipeline call and respond to every original request."""
         request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
         pending_request_ids = deque(request_ids)
+        output = None
         log_cuda_memory = _cuda_memory_logging_enabled()
         if log_cuda_memory:
             self._reset_cuda_peak_memory_stats()
@@ -761,6 +767,7 @@ class DiffusionExecutor:
                     try:
                         request_output.to_handle(local=self.in_client_process)
                     except Exception as e:
+                        request_output.discard_encoded_video()
                         logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
                         response = DiffusionResponse(
                             request_id=request_id,
@@ -776,6 +783,8 @@ class DiffusionExecutor:
                     self.response_queue.put(response)
                     pending_request_ids.popleft()
         except Exception as e:
+            if self.rank == 0 and pending_request_ids and output is not None:
+                output.discard_encoded_video()
             if log_cuda_memory:
                 self._log_cuda_peak_memory(req.request_id)
             logger.error(f"Worker {self.device_id}: Error: {e}")

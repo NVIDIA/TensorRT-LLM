@@ -35,7 +35,6 @@ _VISUAL_GEN_SERVICES = {
     "sleep.PipelineSleepManager",
     "sleep.SleepRestoreMode",
     "stream_encode.StreamingMp4Encoder",
-    "stream_encode.stream_encode_requested",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",

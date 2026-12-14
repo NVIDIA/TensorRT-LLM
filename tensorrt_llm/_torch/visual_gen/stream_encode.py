@@ -34,13 +34,9 @@ from typing import Optional
 import torch
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import _FfmpegCliEncoder, batch_item_audio
+from tensorrt_llm.media.encoding import _check_ffmpeg_available, _FfmpegCliEncoder, batch_item_audio
 
-STREAM_ENCODE_ENV = "TRTLLM_VISUAL_GEN_STREAM_ENCODE"
-
-
-def stream_encode_requested() -> bool:
-    return os.environ.get(STREAM_ENCODE_ENV, "0") == "1"
+_FINISH_TIMEOUT_SECONDS = 120.0
 
 
 class StreamingMp4Encoder:
@@ -67,9 +63,16 @@ class StreamingMp4Encoder:
         self._frame_shape: Optional[tuple[int, int]] = None
         self._error: Optional[BaseException] = None
         self._process: Optional[subprocess.Popen] = None
+        self._process_lock = threading.Lock()
+        self._aborted = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._created = time.monotonic()
         self._first_push: Optional[float] = None
+
+    @staticmethod
+    def is_available() -> bool:
+        """Return whether this worker can launch the ffmpeg CLI."""
+        return _check_ffmpeg_available()
 
     def set_audio(self, audio: Optional[torch.Tensor]) -> None:
         """Hand over the audio output (``None``: no audio track).
@@ -102,7 +105,10 @@ class StreamingMp4Encoder:
         if self._thread is None:
             raise RuntimeError("No frames were pushed to the streaming encoder.")
         self._chunks.put(None)
-        self._thread.join()
+        self._thread.join(timeout=_FINISH_TIMEOUT_SECONDS)
+        if self._thread.is_alive():
+            self.discard()
+            raise RuntimeError("Streaming MP4 encode timed out waiting for ffmpeg.")
         if self._error is not None:
             raise RuntimeError(f"Streaming MP4 encode failed: {self._error}") from self._error
         if self.frames_written != self.num_frames:
@@ -113,11 +119,13 @@ class StreamingMp4Encoder:
 
     def discard(self) -> None:
         """Stop ffmpeg if it still runs and remove the encoder's directory."""
+        self._aborted.set()
         if self._thread is not None and self._thread.is_alive():
             self._audio_set.set()
             self._chunks.put(None)
-            if self._process is not None and self._process.poll() is None:
-                self._process.kill()
+            with self._process_lock:
+                if self._process is not None and self._process.poll() is None:
+                    self._process.kill()
             self._thread.join()
         shutil.rmtree(self.directory, ignore_errors=True)
 
@@ -126,6 +134,8 @@ class StreamingMp4Encoder:
         end_seen = False
         try:
             self._audio_set.wait()
+            if self._aborted.is_set():
+                return
             audio_path = None
             if self._audio is not None:
                 if self._audio_ready_event is not None:
@@ -141,12 +151,15 @@ class StreamingMp4Encoder:
             usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
             with open(stderr_path, "wb") as stderr:
                 started = time.monotonic()
-                self._process = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr,
-                )
+                with self._process_lock:
+                    if self._aborted.is_set():
+                        return
+                    self._process = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=stderr,
+                    )
                 spawned = time.monotonic()
                 while (item := self._chunks.get()) is not None:
                     host, ready = item
@@ -179,8 +192,10 @@ class StreamingMp4Encoder:
             )
         except (OSError, RuntimeError, ValueError) as error:
             self._error = error
-            if self._process is not None and self._process.poll() is None:
-                self._process.kill()
+            with self._process_lock:
+                if self._process is not None and self._process.poll() is None:
+                    self._process.kill()
+            if self._process is not None:
                 self._process.wait()
             # The producer stops at the end marker; consume the chunks still queued before it.
             while not end_seen and self._chunks.get() is not None:

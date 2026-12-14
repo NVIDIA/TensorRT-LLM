@@ -612,6 +612,7 @@ def decode_video(
         video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
         return (video.permute(0, 2, 3, 4, 1) * 255).round().to(torch.uint8)
 
+    sink_error: Exception | None = None
     if frame_sink is not None:
         if latents.shape[0] != 1:
             raise ValueError("Streamed MiniMax-H3 video decode takes one video per request.")
@@ -619,8 +620,15 @@ def decode_video(
             raise TypeError("Streamed MiniMax-H3 video decode needs TiledAutoencoderKLMiniMaxH3.")
 
         def convert_and_sink(chunk: torch.Tensor) -> None:
-            with torch.autocast(device_type=device.type, enabled=False):
-                frame_sink(to_uint8(chunk)[0])
+            nonlocal sink_error
+            if sink_error is not None:
+                return
+            try:
+                with torch.autocast(device_type=device.type, enabled=False):
+                    frame_sink(to_uint8(chunk)[0])
+            except Exception as error:
+                # Keep participating in VAE tile collectives after a rank-local sink failure.
+                sink_error = error
 
         vae.frame_sink = convert_and_sink
     try:
@@ -636,6 +644,8 @@ def decode_video(
     finally:
         if frame_sink is not None:
             vae.frame_sink = None
+    if sink_error is not None:
+        raise sink_error
     if frame_sink is not None:
         return None
     return to_uint8(video)

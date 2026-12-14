@@ -20,6 +20,8 @@ import os
 import shutil
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -27,11 +29,16 @@ import torch
 from diffusers import AutoencoderKLMiniMaxH3
 from diffusers.configuration_utils import FrozenDict
 
+from tensorrt_llm._torch.visual_gen import stream_encode
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import vae as h3_vae
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import H3PipelineBase
-from tensorrt_llm._torch.visual_gen.stream_encode import STREAM_ENCODE_ENV, StreamingMp4Encoder
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import (
+    _H3_STREAM_ENCODE_ENV,
+    H3PipelineBase,
+)
+from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
 from tensorrt_llm.media.encoding import save_videos
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
@@ -158,12 +165,15 @@ def test_streamed_encoder_reports_a_failed_encode(when: str) -> None:
 
 @pytest.mark.parametrize(
     ("switch", "consumer_takes_mp4", "expected"),
-    [("1", False, False), ("1", True, True), ("0", True, False)],
+    [(None, False, False), (None, True, True), ("1", True, True), ("0", True, False)],
 )
 def test_streams_only_for_a_consumer_that_takes_the_mp4(
-    monkeypatch, switch: str, consumer_takes_mp4: bool, expected: bool
+    monkeypatch, switch: str | None, consumer_takes_mp4: bool, expected: bool
 ) -> None:
-    monkeypatch.setenv(STREAM_ENCODE_ENV, switch)
+    if switch is None:
+        monkeypatch.delenv(_H3_STREAM_ENCODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(_H3_STREAM_ENCODE_ENV, switch)
     params = VisualGenParams(seed=1, height=64, width=64, num_frames=9, num_inference_steps=2)
     params._accepts_encoded_mp4 = consumer_takes_mp4
     # The request crosses processes as a copy: the consumer's answer must survive it.
@@ -180,19 +190,153 @@ def test_streams_only_for_a_consumer_that_takes_the_mp4(
     assert calls[0]["stream_encode"] is expected
 
 
-@pytest.mark.parametrize("warmup", [True, False])
-def test_warmup_removes_its_streamed_mp4(tmp_path, warmup: bool) -> None:
-    directory = tmp_path / "encoder"
-    directory.mkdir()
-    (directory / "video.mp4").write_bytes(b"mp4")
-    encoder = SimpleNamespace(
-        finish=lambda: str(directory / "video.mp4"),
-        discard=lambda: shutil.rmtree(directory),
+def test_startup_warmup_keeps_frames(monkeypatch) -> None:
+    monkeypatch.delenv(_H3_STREAM_ENCODE_ENV, raising=False)
+    calls: list[dict] = []
+    pipeline = SimpleNamespace(forward=lambda **kwargs: calls.append(kwargs))
+
+    H3PipelineBase._run_warmup(pipeline, height=64, width=64, num_frames=9, steps=2)
+
+    assert len(calls) == 1
+    assert calls[0].get("stream_encode", False) is False
+
+
+@pytest.mark.parametrize(
+    ("rank", "ffmpeg_available", "expected"), [(0, False, False), (0, True, True), (1, True, False)]
+)
+def test_only_the_output_worker_with_ffmpeg_creates_an_encoder(
+    monkeypatch, rank: int, ffmpeg_available: bool, expected: bool
+) -> None:
+    monkeypatch.setattr(StreamingMp4Encoder, "is_available", lambda: ffmpeg_available)
+    pipeline = SimpleNamespace(
+        rank=rank,
+        audio_vae=SimpleNamespace(config=SimpleNamespace(sampling_rate=24000)),
     )
 
-    path = H3PipelineBase._finish_stream_encode(SimpleNamespace(_is_warmup=warmup), encoder)
+    with H3PipelineBase._stream_encoder(pipeline, num_frames=9, enabled=True) as encoder:
+        if expected:
+            assert isinstance(encoder, StreamingMp4Encoder)
+            encoder.discard()
+        else:
+            assert encoder is None
 
-    if warmup:
-        assert path is None and not directory.exists()
-    else:
-        assert path == str(directory / "video.mp4") and os.path.exists(path)
+
+def test_worker_encode_failure_discards_partial_mp4(monkeypatch) -> None:
+    monkeypatch.setattr(StreamingMp4Encoder, "is_available", lambda: True)
+    pipeline = SimpleNamespace(
+        rank=0,
+        audio_vae=SimpleNamespace(config=SimpleNamespace(sampling_rate=24000)),
+    )
+
+    def fail(encoder: StreamingMp4Encoder) -> str:
+        with open(encoder.output_path, "wb") as output:
+            output.write(b"partial MP4")
+        raise RuntimeError("worker encode failed")
+
+    monkeypatch.setattr(StreamingMp4Encoder, "finish", fail)
+
+    with pytest.raises(RuntimeError, match="worker encode failed"):
+        with H3PipelineBase._stream_encoder(pipeline, num_frames=9, enabled=True) as encoder:
+            assert encoder is not None
+            encoder.finish()
+
+    assert not os.path.exists(encoder.directory)
+
+
+def test_encoder_timeout_kills_a_child_that_never_reads(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    handoff = threading.Event()
+    popen = stream_encode.subprocess.Popen
+
+    def observe_spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        handoff.set()
+        return child
+
+    monkeypatch.setattr(stream_encode.subprocess, "Popen", observe_spawn)
+    monkeypatch.setattr(stream_encode, "_FINISH_TIMEOUT_SECONDS", 0.1)
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", "import time; time.sleep(30)"]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
+        assert handoff.wait(10)
+        with pytest.raises(RuntimeError, match="timed out"):
+            encoder.finish()
+        assert encoder._process is not None and encoder._process.poll() is not None
+        assert not os.path.exists(encoder.directory)
+    finally:
+        encoder.discard()
+
+
+def test_discard_while_preparing_command_does_not_spawn_ffmpeg(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    preparing, release, attempted = (threading.Event() for _ in range(3))
+
+    def command(*args):
+        preparing.set()
+        assert release.wait(10)
+        return [sys.executable, "-c", "import time; time.sleep(30)"]
+
+    popen = stream_encode.subprocess.Popen
+
+    def observe_spawn(*args, **kwargs):
+        attempted.set()
+        return popen(*args, **kwargs)
+
+    encoder._encoder.command = command
+    monkeypatch.setattr(stream_encode.subprocess, "Popen", observe_spawn)
+    abort = threading.Thread(target=encoder.discard, daemon=True)
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        assert preparing.wait(10)
+        abort.start()
+        assert encoder._aborted.wait(10)
+    finally:
+        release.set()
+        if abort.ident is not None:
+            abort.join(timeout=10)
+        else:
+            encoder.discard()
+    assert not abort.is_alive()
+    assert not attempted.is_set()
+    assert not os.path.exists(encoder.directory)
+
+
+def test_sink_failure_keeps_both_decode_participants_on_the_collective_path(monkeypatch) -> None:
+    # A barrier stands in for each tile collective. A premature exception leaves its peer waiting.
+    tiles = threading.Barrier(2, timeout=10)
+    y = torch.zeros(1, 3, 2, 2, 2)
+    monkeypatch.setattr(h3_vae, "unpatchify_video_tokens", lambda *args: y)
+    offloader = SimpleNamespace(context_if_requested=lambda name: nullcontext())
+
+    def fail_sink(frames):
+        raise RuntimeError("injected frame staging failure")
+
+    def run(rank):
+        vae = _vae(16, 0, 4)
+        vae._internal_dict = FrozenDict(
+            latent_channels=3, latents_mean=[0.0] * 3, latents_std=[1.0] * 3
+        )
+
+        def decode(latents, return_dict):
+            for chunk in latents.split(1, dim=2):
+                tiles.wait()
+                if vae.frame_sink is not None:
+                    vae.frame_sink(chunk)
+            return (latents,)
+
+        vae.decode = decode
+        args = (vae, offloader, torch.device("cpu"), 1, y, 0, 2, 2, 2)
+        if rank == 0:
+            with pytest.raises(RuntimeError, match="injected frame staging failure"):
+                h3_vae.decode_video(*args, frame_sink=fail_sink)
+        else:
+            assert h3_vae.decode_video(*args) is not None
+        assert vae.frame_sink is None
+        return h3_vae.decode_video(*args)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rank0 = pool.submit(run, 0)
+        rank1 = pool.submit(run, 1)
+        assert torch.equal(rank0.result(timeout=15), rank1.result(timeout=15))

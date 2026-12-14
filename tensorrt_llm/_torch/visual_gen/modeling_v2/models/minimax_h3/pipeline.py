@@ -17,6 +17,7 @@
 
 """TRT-LLM VisualGen pipeline for MiniMax-H3 FL2VA and Ref2VA checkpoints."""
 
+import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -34,10 +35,7 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
-from tensorrt_llm._torch.visual_gen.stream_encode import (
-    StreamingMp4Encoder,
-    stream_encode_requested,
-)
+from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
@@ -79,6 +77,9 @@ from .packing import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
+
+
+_H3_STREAM_ENCODE_ENV = "TRTLLM_H3_STREAM_ENCODE"
 
 
 def _component_skipped(
@@ -345,16 +346,28 @@ class H3PipelineBase(BasePipeline):
             num_frames=num_frames,
             frame_rate=float(MINIMAX_H3_FPS),
             num_inference_steps=steps,
-            stream_encode=stream_encode_requested(),
         )
 
-    def _finish_stream_encode(self, encoder: StreamingMp4Encoder) -> Optional[str]:
-        """Wait for the MP4 and return its path; a warmup's MP4 is removed, as nothing takes it."""
-        path = encoder.finish()
-        if self._is_warmup:
-            encoder.discard()
-            return None
-        return path
+    @contextmanager
+    def _stream_encoder(
+        self, num_frames: int, enabled: bool
+    ) -> Iterator[Optional[StreamingMp4Encoder]]:
+        encoder = None
+        if enabled and self.rank == 0 and StreamingMp4Encoder.is_available():
+            try:
+                encoder = StreamingMp4Encoder(
+                    num_frames, float(MINIMAX_H3_FPS), int(self.audio_vae.config.sampling_rate)
+                )
+            except OSError as error:
+                logger.warning(
+                    f"Could not start the MiniMax-H3 MP4 encoder; returning frames: {error}"
+                )
+        try:
+            yield encoder
+        except BaseException:
+            if encoder is not None:
+                encoder.discard()
+            raise
 
     def load_weights(self, weights: dict) -> None:
         transformer_weights = weights.get(PipelineComponent.TRANSFORMER, weights)
@@ -554,7 +567,9 @@ class H3PipelineBase(BasePipeline):
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate,
             num_inference_steps=req.params.num_inference_steps,
-            stream_encode=stream_encode_requested() and req.params._accepts_encoded_mp4,
+            stream_encode=(
+                req.params._accepts_encoded_mp4 and os.environ.get(_H3_STREAM_ENCODE_ENV) != "0"
+            ),
             **self._request_conditions(req),
         )
 
@@ -1233,21 +1248,20 @@ class H3PipelineBase(BasePipeline):
         )
         audio_latents = extra_latents["audio"][0]
         timer.mark_post_start()
-        streamed = stream_encode
-        encoder = None
-        if streamed and self.rank == 0:
-            encoder = StreamingMp4Encoder(
-                num_frames, float(MINIMAX_H3_FPS), int(self.audio_vae.config.sampling_rate)
-            )
+        with self._stream_encoder(num_frames, stream_encode) as encoder:
+            audio_handoff_error: Exception | None = None
 
-        def decode_audio_rows(rows: torch.Tensor) -> torch.Tensor:
-            audio = self._decode_audio(rows, num_audio_latents)
-            if encoder is not None:
-                encoder.set_audio(audio)
-            return audio
+            def decode_audio_rows(rows: torch.Tensor) -> torch.Tensor:
+                nonlocal audio_handoff_error
+                audio = self._decode_audio(rows, num_audio_latents)
+                if encoder is not None:
+                    try:
+                        encoder.set_audio(audio)
+                    except Exception as error:
+                        # Let every VAE rank finish its tile collectives before raising.
+                        audio_handoff_error = error
+                return audio
 
-        encoded_video_path = None
-        try:
             video, audio = self.decode_latents(
                 latents,
                 decode_fn=lambda rows: self._decode_video(
@@ -1256,25 +1270,26 @@ class H3PipelineBase(BasePipeline):
                     num_latent_frames,
                     latent_height,
                     latent_width,
-                    frame_sink=None if encoder is None else encoder.push,
+                    frame_sink=(
+                        encoder.push
+                        if encoder is not None and audio_handoff_error is None
+                        else None
+                    ),
                 ),
                 extra_latents={"audio": (audio_latents, decode_audio_rows)},
-                audio_first=streamed,
+                audio_first=stream_encode,
             )
+            if audio_handoff_error is not None:
+                raise audio_handoff_error
             timer.mark_end()
-            if encoder is not None:
-                encoded_video_path = self._finish_stream_encode(encoder)
-        except BaseException:
-            if encoder is not None:
-                encoder.discard()
-            raise
-        logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")
-        return timer.fill(
-            PipelineOutput(
-                video=video,
-                audio=audio,
-                frame_rate=float(MINIMAX_H3_FPS),
-                audio_sample_rate=int(self.audio_vae.config.sampling_rate),
-                encoded_video_path=encoded_video_path,
+            encoded_video_path = encoder.finish() if encoder is not None else None
+            logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")
+            return timer.fill(
+                PipelineOutput(
+                    video=video,
+                    audio=audio if encoded_video_path is None else None,
+                    frame_rate=float(MINIMAX_H3_FPS),
+                    audio_sample_rate=int(self.audio_vae.config.sampling_rate),
+                    encoded_video_path=encoded_video_path,
+                )
             )
-        )

@@ -30,6 +30,18 @@ pytestmark = pytest.mark.cpu_only
 _TIMEOUT = 30
 
 
+@pytest.fixture(autouse=True)
+def _mp4_fixture_does_not_need_ffmpeg(monkeypatch):
+    resolve = routes.resolve_video_format
+
+    def resolve_fixture_format(request_format):
+        if request_format == "mp4":
+            return "mp4", "video/mp4"
+        return resolve(request_format)
+
+    monkeypatch.setattr(routes, "resolve_video_format", resolve_fixture_format)
+
+
 def _encoded_output(tmp_path: Path) -> tuple[SimpleNamespace, Path]:
     directory = tmp_path / "trtllm-stream-encode-x"
     directory.mkdir()
@@ -201,10 +213,12 @@ class _OneShotHandle:
     def __init__(self, output) -> None:
         self.output = output
         self.delivered = asyncio.Event()
+        self.entered = asyncio.Event()
         self.waits = 0
 
     async def aresult(self, timeout=None):
         self.waits += 1
+        self.entered.set()
         if self.waits > 1:
             await asyncio.Event().wait()
         await self.delivered.wait()
@@ -258,8 +272,7 @@ def test_a_consumer_cancelled_during_submission_leaves_no_mp4(tmp_path) -> None:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await caller
-        while not routes._OWNED_RESULTS:
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(handle.entered.wait(), timeout=_TIMEOUT)
         handle.delivered.set()
         await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
         await asyncio.sleep(0)
@@ -268,6 +281,41 @@ def test_a_consumer_cancelled_during_submission_leaves_no_mp4(tmp_path) -> None:
 
     assert handle.waits == 1
     assert not directory.exists()
+
+
+def test_cancelled_non_mp4_submission_does_not_run_when_queued(monkeypatch) -> None:
+    release = threading.Event()
+    invoked = threading.Event()
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker = loop.run_in_executor(None, release.wait, _TIMEOUT)
+        submit = loop.run_in_executor
+        queued = asyncio.Event()
+
+        def observe_submission(executor, func, *args):
+            future = submit(executor, func, *args)
+            queued.set()
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", observe_submission)
+        generator = SimpleNamespace(generate_async=lambda *args: invoked.set())
+        params = SimpleNamespace(_accepts_encoded_mp4=False)
+        caller = asyncio.create_task(routes._submit_video(generator, "a", params))
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=_TIMEOUT)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        finally:
+            release.set()
+            await blocker
+        await submit(None, lambda: None)
+
+    asyncio.run(scenario())
+
+    assert not invoked.is_set()
 
 
 def test_a_consumer_that_takes_the_mp4_keeps_it(tmp_path) -> None:

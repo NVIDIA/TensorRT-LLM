@@ -156,7 +156,7 @@ def _take_stream_encoded_video(
     try:
         if is_tensor_format(request_format) or resolve_video_format(request_format)[0] != "mp4":
             raise RuntimeError(
-                f"The pipeline encoded the video as MP4 (TRTLLM_VISUAL_GEN_STREAM_ENCODE=1), "
+                "The pipeline encoded the video as MP4, "
                 f"but the request asked for {request_format!r}."
             )
         target = media_storage_path / f"{video_id}_0.mp4"
@@ -267,15 +267,17 @@ async def _submit_video(generator, prompt, params: VisualGenParams) -> _VideoRes
     A caller cancelled while the request is still being submitted hands an MP4 request's result
     to cleanup once the submission returns its handle.
     """
-    owns_file = params._accepts_encoded_mp4
+    if not params._accepts_encoded_mp4:
+        handle = await asyncio.to_thread(generator.generate_async, prompt, params)
+        return _VideoResult(handle, owns_file=False)
+
     submit = asyncio.ensure_future(asyncio.to_thread(generator.generate_async, prompt, params))
     try:
         handle = await asyncio.shield(submit)
     except asyncio.CancelledError:
-        if owns_file:
-            submit.add_done_callback(_release_late_submission)
+        submit.add_done_callback(_release_late_submission)
         raise
-    return _VideoResult(handle, owns_file)
+    return _VideoResult(handle, owns_file=True)
 
 
 class _VideoRoutesMixin:

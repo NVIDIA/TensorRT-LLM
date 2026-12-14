@@ -210,6 +210,23 @@ def test_from_response_success_video_with_rates():
     assert out.metrics.generation == 20.0
 
 
+def test_encoded_video_result_keeps_the_path_and_can_be_discarded(tmp_path):
+    staging = tmp_path / "encoded"
+    staging.mkdir()
+    mp4 = staging / "video.mp4"
+    mp4.write_bytes(b"mp4")
+    pipeline_out = PipelineOutput(encoded_video_path=str(mp4))
+    resp = DiffusionResponse(request_id=3, output=pipeline_out, generation=1.0)
+
+    out = to_visual_gen_output(resp)
+
+    assert out._encoded_video_path == str(mp4)
+    assert out.video is None and out.audio is None
+    pipeline_out.discard_encoded_video()
+    assert pipeline_out.encoded_video_path is None
+    assert not staging.exists()
+
+
 # ---------------------------------------------------------------------------
 # split_visual_gen_output batch fan-out
 # ---------------------------------------------------------------------------
