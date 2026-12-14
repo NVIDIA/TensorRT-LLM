@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from diffusers import MiniMaxH3Scheduler
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 from PIL import Image
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
@@ -47,7 +47,11 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline im
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import resolve_canvas_size
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
+    build_row_timesteps,
+    resolve_canvas_size,
+)
 from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline, PipelineComponent
@@ -1641,6 +1645,8 @@ def test_ref2va_cross_modality_order(
 def test_ref2va_image_bytes() -> None:
     from io import BytesIO
 
+    from diffusers.modular_pipelines.minimax_h3.references import MiniMaxH3ImageReference
+
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.ref2va import (
         load_references,
     )
@@ -1652,8 +1658,12 @@ def test_ref2va_image_bytes() -> None:
         extra_params={},
     )
     refs = load_references(params)
-    assert refs[0].image.size == (32, 64)
-    assert refs[0].image.getpixel((0, 0)) == (255, 0, 0)
+    ref = refs[0]
+    assert isinstance(ref, MiniMaxH3ImageReference)
+    image = ref.image
+    assert isinstance(image, Image.Image)
+    assert image.size == (32, 64)
+    assert image.getpixel((0, 0)) == (255, 0, 0)
 
 
 def test_ref2va_groups_vae_stages_preserving_reference_order(
@@ -1744,6 +1754,8 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     pipeline = _SyntheticMiniMaxH3Pipeline()
     pipeline.workflow = "ref2va"
     captured = []
+    layouts = []
+    row_timesteps = []
 
     def prepare(
         pipeline: _SyntheticMiniMaxH3Pipeline,
@@ -1766,6 +1778,7 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
             num_condition_video_rows=1,
             num_condition_audio_rows=1,
         )
+        layouts.append(layout)
         return torch.ones(1, 1, 4), layout, torch.full((1, 8), 7.0), torch.full((1, 3), 9.0)
 
     monkeypatch.setattr(h3_pipeline, "prepare_references", prepare)
@@ -1777,6 +1790,7 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
         captured.append(
             (kwargs["hidden_states"][:, :1].clone(), kwargs["audio_hidden_states"][:, :1].clone())
         )
+        row_timesteps.append((kwargs["conditioning_timesteps"], kwargs["timestep_indices"]))
         return original(self, **kwargs)
 
     monkeypatch.setattr(_FakeMiniMaxH3Transformer, "forward", observe)
@@ -1794,6 +1808,20 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     for video, audio in captured:
         assert (video == 7).all()
         assert (audio == 9).all()
+    # Condition rows keep their own times: video at max(t, noise augmentation), audio at 1.
+    (layout,) = layouts
+    for (values, indices), video_time, audio_time in zip(
+        row_timesteps, pipeline.scheduler.timesteps, pipeline.audio_scheduler.timesteps, strict=True
+    ):
+        expected_values, expected_indices = build_row_timesteps(
+            layout,
+            float(video_time),
+            float(audio_time),
+            max(float(video_time), MINIMAX_H3_KEYFRAME_NOISE_AUG),
+            1.0,
+        )
+        assert values.numpy().tobytes() == expected_values.numpy().tobytes()
+        assert indices.numpy().tobytes() == expected_indices.numpy().tobytes()
 
 
 @pytest.mark.parametrize("workflow,hidden_size", [("fl2va", 32), ("ref2va", 64)])

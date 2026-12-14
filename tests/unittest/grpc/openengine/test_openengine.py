@@ -28,7 +28,8 @@ grpc = pytest.importorskip(  # noqa: E402
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")'
 )
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
+from grpc_health.v1 import health_pb2  # noqa: E402
+from health_client import AsyncHealthStub  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     SCHEMA_RELEASE,
@@ -275,7 +276,7 @@ def test_health_and_control_are_reachable_on_pod_address() -> None:
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"{pod_ip}:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 response = await health.Check(
                     health_pb2.HealthCheckRequest(service="inference"), timeout=5
                 )
@@ -310,7 +311,7 @@ def test_standard_grpc_health_check_and_watch(monkeypatch: pytest.MonkeyPatch) -
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
 
                 async def check(service: str) -> int:
                     response = await health.Check(
@@ -382,7 +383,7 @@ def test_standard_grpc_health_watch_reports_shutdown() -> None:
         stop_task = None
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 liveness = health.Watch(health_pb2.HealthCheckRequest(service="liveness"))
                 inference = health.Watch(health_pb2.HealthCheckRequest(service="inference"))
                 for stream in (liveness, inference):
@@ -437,7 +438,7 @@ def test_inference_health_timeout_does_not_start_overlapping_checks(
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 stream = health.Watch(inference)
                 try:
@@ -502,7 +503,7 @@ def test_fatal_engine_failure_fails_liveness_after_temporary_unavailability(
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 liveness = health_pb2.HealthCheckRequest(service="liveness")
                 stream = health.Watch(inference)
@@ -591,7 +592,7 @@ def test_dead_engine_reported_by_llm_engine_dead_fails_liveness(
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 live_stream = health.Watch(health_pb2.HealthCheckRequest(service="liveness"))
                 try:
@@ -642,7 +643,7 @@ def test_inference_health_recovers_after_monitor_error(monkeypatch: pytest.Monke
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 liveness = health_pb2.HealthCheckRequest(service="liveness")
                 assert (

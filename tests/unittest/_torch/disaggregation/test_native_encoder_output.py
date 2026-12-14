@@ -107,13 +107,30 @@ def test_shared_metadata_rejection_preserves_unclaimed_output(tmp_path, invalid)
 
 
 @pytest.mark.parametrize("location", ["top", "output", "both"])
-def test_prefill_result_reclaims_new_exports_once_and_leaves_consumed_inputs(monkeypatch, location):
+@pytest.mark.parametrize("input_source", ["params", "prepared"])
+def test_prefill_result_reclaims_new_exports_once_and_leaves_consumed_inputs(
+    monkeypatch, location, input_source
+):
     incoming, _ = native_result()
     params = incoming.disaggregated_params
     inputs = [params.mrope_position_ids_handle, params.mrope_position_deltas_handle]
     for handle in [*params.multimodal_embedding_handles, *inputs]:
         SharedTensorContainer.from_dict(handle).get_local_view()
-    owner = oe.PrefillResultExports(params)
+    if input_source == "prepared":
+        prepared_mm = SimpleNamespace(
+            multimodal_data={
+                "mrope_config": {
+                    "mrope_position_ids": inputs[0],
+                    "mrope_position_deltas": inputs[1],
+                }
+            }
+        )
+        owner = oe.PrefillResultExports(
+            DisaggregatedParams(request_type="context_only"),
+            multimodal_params=prepared_mm,
+        )
+    else:
+        owner = oe.PrefillResultExports(params)
     released = []
     release = SharedTensorContainer.release_dict
 
@@ -526,6 +543,48 @@ def test_native_handoff_accepts_deepstack_output_larger_than_64_mib(tmp_path, ba
         assert torch.equal(actual, tensor)
     finally:
         assert oe.release_encoder_result(result)
+        if backend == "nixl":
+            assert isinstance(consumer, NixlEncoderCache)
+            assert isinstance(producer, NixlEncoderCache)
+            consumer.close()
+            producer.close()
+
+
+@pytest.mark.parametrize("backend", ["shared", "nixl"])
+def test_failed_preprocess_releases_prepared_exports_once(tmp_path, monkeypatch, backend):
+    from utils.native_encoder import _cache
+
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    producer = oe.EncoderCache(str(tmp_path)) if backend == "shared" else _cache("encoder:1")
+
+    def transfer(_, ref, dest, timeout):
+        assert isinstance(producer, NixlEncoderCache)
+        producer.transfer(ref, dest)
+
+    consumer = producer if backend == "shared" else _cache(request_transfer=transfer)
+    template, _ = model()
+    llm = object.__new__(BaseLLM)
+    llm.input_processor = template.input_processor
+    llm.tokenizer = template.tokenizer
+    llm._prepare_sampling_params = lambda sampling: sampling
+    llm._preprocess = lambda *args: (_ for _ in ()).throw(ValueError("bad handoff"))
+
+    released = []
+    real_release = SharedTensorContainer.release_dict
+
+    def record(handle):
+        released.append(id(handle))
+        real_release(handle)
+
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", record)
+    try:
+        ref = producer.publish(native_result()[0], request(), llm)
+        with pytest.raises(ValueError, match="bad handoff"):
+            consumer.prepare(ref, request(), llm, None)
+        assert len(released) == 3
+        assert len(set(released)) == 3
+    finally:
         if backend == "nixl":
             assert isinstance(consumer, NixlEncoderCache)
             assert isinstance(producer, NixlEncoderCache)

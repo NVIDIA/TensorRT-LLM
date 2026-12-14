@@ -15,7 +15,7 @@
 """Contract tests for the per-model serving-extension registry."""
 
 import sys
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -272,6 +272,7 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.kimi_k3 import KimiK3ServingExtension
 
+        assert isinstance(hook, MethodType)
         assert isinstance(hook.__self__, KimiK3ServingExtension)
         assert isinstance(serving_extensions._BY_MODEL_TYPE["kimi_k3"], KimiK3ServingExtension)
 
@@ -299,6 +300,7 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.gpt_oss import GptOssServingExtension
 
+        assert isinstance(hook, MethodType)
         assert isinstance(hook.__self__, GptOssServingExtension)
         # gpt-oss is also registered by model_type, which owns its Harmony
         # prompt rendering and output mode.
@@ -364,6 +366,7 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.mistral_large_4 import MistralLarge4ServingExtension
 
+        assert isinstance(hook, MethodType)
         assert isinstance(hook.__self__, MistralLarge4ServingExtension)
         for response_format, field in (
             (ResponseFormat(type="json_object"), "json_object"),
