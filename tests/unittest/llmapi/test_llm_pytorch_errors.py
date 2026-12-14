@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import random
-
 import pytest
 from utils.util import skip_ray
 
@@ -24,7 +22,7 @@ class TestLlmError:
 
         try:
             with pytest.raises(RequestError, match="should not exceed max_num_tokens"):
-                ids = [random.randint(10, 100) for _ in range(101)]
+                ids = [10] * 101
                 llm.generate([ids])
         finally:
             llm.shutdown()
@@ -36,13 +34,6 @@ class FailingExecutorWorker(GenerationExecutorWorker):
     def __init__(self, *args, **kwargs):
         # Simulate a constructor failure
         raise RuntimeError("Mock GenerationExecutorWorker initialization failed")
-
-
-FailingExecutor = type(
-    "FailingExecutor",
-    (),
-    {"create": classmethod(lambda cls, *args, **kwargs: FailingExecutorWorker(*args, **kwargs))},
-)
 
 
 @skip_ray

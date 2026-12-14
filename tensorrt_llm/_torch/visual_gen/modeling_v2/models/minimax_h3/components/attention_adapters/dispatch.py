@@ -19,6 +19,7 @@ from .fa4 import H3FA4Attention
 from .flashinfer import H3FlashInferAttention
 from .prims_dense import H3PrimsDenseAttention
 from .prims_routed import H3PrimsRoutedAttention
+from .runtime import H3AttentionRuntime
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import normalize_sol_params
 from .sol import H3SolAttention
@@ -107,16 +108,19 @@ def create_h3_attention(
     head_dim: int,
     layer_idx: int,
     module_name: str,
+    runtime: H3AttentionRuntime | None = None,
 ) -> H3AttentionAdapter | H3ScheduledSparseAttention:
     """Resolve and build the MiniMax-H3 attention adapter for ``config.attention``.
 
     Args:
-        config: Model configuration carrying ``attention``, ``attention_metadata_state``,
-            ``quant_config``, ``torch_dtype``, ``component_name`` and ``pretrained_config``.
+        config: Model configuration carrying ``attention``, ``quant_config``, ``torch_dtype``,
+            ``component_name`` and ``pretrained_config``.
         num_heads: Local query head count after TP and Ulysses partitioning.
         head_dim: Per-head channel width.
         layer_idx: Transformer block index.
         module_name: Layer path relative to the transformer component.
+        runtime: Shared ``H3AttentionRuntime`` holding GPU workspaces, plans, and cuDNN graphs;
+            when omitted, a local runtime instance is created.
     """
     attention = config.attention
     recipe = attention.quant_attention_config
@@ -133,6 +137,7 @@ def create_h3_attention(
             f"quant={type(recipe).__name__ if recipe is not None else None}, "
             f"sparse={sparse.algorithm if sparse is not None else None!r}"
         )
+    runtime = runtime if runtime is not None else H3AttentionRuntime()
     schedule = _scheduled_sparse_spec(attention.sparse_attention_config)
     if schedule is not None:
         dense_layers, disabled_until = schedule
@@ -150,6 +155,7 @@ def create_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
             if dense_only:
                 return dense_child
@@ -160,6 +166,7 @@ def create_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
             return H3ScheduledSparseAttention(
                 dense=dense_child,
@@ -172,4 +179,5 @@ def create_h3_attention(
         head_dim=head_dim,
         layer_idx=layer_idx,
         module_name=module_name,
+        runtime=runtime,
     )

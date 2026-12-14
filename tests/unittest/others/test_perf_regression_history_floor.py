@@ -261,9 +261,11 @@ def _gate_with_stored_baseline(stored, floors):
         [STEP, MEDIAN, THROUGHPUT],
         metric_history_floors_ms=floors,
     )
+    regression_info = data[0]["s_regression_info"]
+    assert isinstance(regression_info, str)
     return {
         line.split(":")[0].strip(): float(line.split("baseline=")[1].split()[0])
-        for line in data[0]["s_regression_info"].splitlines()
+        for line in regression_info.splitlines()
         if "baseline=" in line
     }
 

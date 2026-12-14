@@ -153,17 +153,21 @@ def recurrent_state_specs(*architectures: str):
     return register
 
 
-def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
-    """The recurrent state a family declares for a checkpoint without a built-in model.
-
-    Returns ``None`` when no family declares one for ``architectures[0]``.
-    """
+def _get_recurrent_state_spec_provider(pretrained_config):
     architectures = getattr(pretrained_config, "architectures", None)
     if not architectures:
         return None
     from . import models  # noqa: F401
 
-    declare = _RECURRENT_STATE_SPECS.get(architectures[0])
+    return _RECURRENT_STATE_SPECS.get(architectures[0])
+
+
+def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
+    """The recurrent state a family declares for a checkpoint without a built-in model.
+
+    Returns ``None`` when no family declares one for ``architectures[0]``.
+    """
+    declare = _get_recurrent_state_spec_provider(pretrained_config)
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)
@@ -436,7 +440,7 @@ def _refuse_unhonored_moe_tactic(
 def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
     """The EPLB mode the engine runs this deployment with, for a route to gate layouts on.
 
-    ``static``, ``online`` or ``per_layer_dynamic`` (see ``moe_load_balancer_mode``),
+    ``static``, ``online``, ``per_layer_dynamic`` or ``adaptive`` (see ``moe_load_balancer_mode``),
     or None when the engine creates no MoE load balancer. Which modes a target
     implements is not a route's check: the target declares them with
     ``@MoeLoadBalancer.supported`` (``_features``).

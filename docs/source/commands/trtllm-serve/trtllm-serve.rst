@@ -563,6 +563,11 @@ measured iterations do not have the key. There are two kinds of such records:
   the engine exports the queued counts. An unchanged snapshot is exported at most
   once per second.
 
+``gpuMemUsage`` in such a record repeats the value that the engine read last, at
+startup or for its latest measured iteration. The engine does not query the
+device for these records, so the value stays the same until the next measured
+iteration.
+
 The record that the engine exports at startup, before any request, also has
 ``iterLatencyMS`` ``0`` and is not marked.
 

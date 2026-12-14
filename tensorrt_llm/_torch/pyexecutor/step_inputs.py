@@ -176,12 +176,18 @@ class StepInputPack:
         early_copy: bool = False,
         step_epoch: bool = False,
         prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None,
+        cpp_scatter: bool = False,
     ) -> None:
         self.parallel_scatter = parallel_scatter
+        # No Triton launch: every eager flush takes the native serial scatter, and the in-graph prologue runs only as
+        # the model's prologue_op (without one the pack is issued eagerly before the replay).
+        self.cpp_scatter = cpp_scatter
         self.in_graph = in_graph and parallel_scatter
         self.early_copy = early_copy and self.in_graph
         # The model's one-launch prologue (see the module docstring); None: the scatter launches and the header fill.
         self.prologue_op = prologue_op if self.early_copy else None
+        if cpp_scatter and self.prologue_op is None:
+            self.in_graph = self.early_copy = False
         # The step epoch (see the module docstring); None without step_epoch.
         self.epoch: Optional[torch.Tensor] = (
             torch.zeros(1, dtype=torch.int64, device=device)
@@ -222,7 +228,8 @@ class StepInputPack:
         self._graph_staged: list[torch.Tensor] = []
         self.used = self.data_start
         if parallel_scatter:
-            self._warm_up(device)
+            if not cpp_scatter:
+                self._warm_up(device)
             if self.in_graph:
                 self._warm_up_graph_kernel()
 
@@ -380,7 +387,7 @@ class StepInputPack:
         host[: 8 * len(desc)].view(torch.int64).copy_(torch.tensor(desc, dtype=torch.int64))
         # Descriptors and data in one upload; the gap between them is unused padding.
         self.dev[: self.used].copy_(host[: self.used], non_blocking=True)
-        if self.parallel_scatter and _parallel_ok(self.h2d, self.d2d):
+        if self.parallel_scatter and not self.cpp_scatter and _parallel_ok(self.h2d, self.d2d):
             stage_i64 = self.dev.view(torch.int64)
             if self.h2d:
                 _parallel_scatter_kernel[(len(self.h2d),)](

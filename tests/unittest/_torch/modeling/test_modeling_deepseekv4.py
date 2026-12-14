@@ -613,7 +613,7 @@ def test_deepseek_v4_attention_forward_injects_attn_sink(monkeypatch):
     )
     attn = object.__new__(DeepseekV4TrtllmAttention)
     sink = torch.ones(4, dtype=torch.float32)
-    attn.attn_sink = torch.nn.Parameter(sink, requires_grad=False)
+    setattr(attn, "attn_sink", torch.nn.Parameter(sink, requires_grad=False))
 
     metadata = object()
     assert DeepseekV4TrtllmAttention.forward(attn, "q", None, None, metadata) == "ok"

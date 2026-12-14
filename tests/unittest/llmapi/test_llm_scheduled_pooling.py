@@ -42,7 +42,9 @@ def _llm(**kwargs) -> LLM:
 
 def _pooled(llm: LLM, prompt: list[int], max_tokens: int = 1) -> torch.Tensor:
     params = SamplingParams(max_tokens=max_tokens, return_context_logits=True)
-    return llm.generate(prompt, sampling_params=params).context_logits.float().cpu()
+    result = llm.generate(prompt, sampling_params=params)
+    assert result.context_logits is not None
+    return result.context_logits.float().cpu()
 
 
 def test_over_long_request_fails_alone_with_chunked_prefill():

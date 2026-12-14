@@ -888,8 +888,9 @@ class AbstractPerfScriptTestClass(abc.ABC):
             csv_name = "perf_script_test_results.csv"
             cvs_result_dict = {**test_description_dict, **test_result_dict}
             if "raw_result" in cvs_result_dict:
-                cvs_result_dict["raw_result"] = cvs_result_dict[
-                    "raw_result"].replace("\n", "\\n")
+                raw_text = cvs_result_dict["raw_result"]
+                assert isinstance(raw_text, str)
+                cvs_result_dict["raw_result"] = raw_text.replace("\n", "\\n")
             write_csv(output_dir,
                       csv_name, [cvs_result_dict],
                       list(cvs_result_dict.keys()),
@@ -980,6 +981,8 @@ def generate_one_test_node(session,
     # before the dynamic generation): mirror the legacy session-attached behavior.
     # TODO: TRT-23565
     class TrtexecItem(pytest.Item):
+
+        obj: None
 
         def runtest(self):
             return test_func()

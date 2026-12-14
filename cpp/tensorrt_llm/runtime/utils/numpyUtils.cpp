@@ -173,6 +173,11 @@ int parseNpyHeader(FILE*& f_ptr, uint32_t header_len, tensorrt_llm::DataType& ty
     utils::parseNpyHeader(f_ptr, header_len, type, shape);
 
     tensorrt_llm::Dims dims;
+    if (shape.size() > tensorrt_llm::Dims::MAX_DIMS)
+    {
+        fclose(f_ptr);
+        throw std::runtime_error("Too many dimensions in npy file");
+    }
     dims.nbDims = shape.size();
     std::copy(shape.begin(), shape.end(), dims.d);
 
