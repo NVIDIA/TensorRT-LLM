@@ -13,87 +13,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Check new L0 test-db entries are live, and keep duplicate and contained entries out.
+"""Report newly unscheduled or redundant L0 test-db entries.
 
-Liveness checks added entries and condition lines. Duplicate checking also rechecks
-every surviving entry of a block when its condition lines change.
-
-Usage:
-    When in a development or container environment, run the following command:
-    python $LLM_ROOT/scripts/check_l0_test_db.py
-
-    Run each check by hand against the working tree (diffed against HEAD by default):
-    python $LLM_ROOT/scripts/check_l0_test_db.py --duplicates
-    python $LLM_ROOT/scripts/check_l0_test_db.py --from-ref origin/main
-
-    Through pre-commit, the hook id is validate-l0-test-db, which runs both:
-    pre-commit run validate-l0-test-db
-
-    Run the checker or the release wrapper on a commit range:
-    python $LLM_ROOT/scripts/check_l0_test_db.py --from-ref origin/main --to-ref HEAD
-    python $LLM_ROOT/scripts/release_check.py --diff-base origin/main --diff-head HEAD
-
-Options:
---liveness:        Check the test-db diff for entries no live L0 stage selects.
---duplicates:      Check the diff for an entry listed twice in one block, or in two blocks
-                   that run for the same mako aside from pre-merge vs post-merge, and for
-                   an entry that another entry already covers, such as ``X[a]`` beside ``X``.
-                   Select either or both checks; without flags, both run.
---from-ref REV:    Start of the diff. Lines added after this revision are judged.
-                   Default: $PRE_COMMIT_FROM_REF when set, otherwise HEAD.
-                   The revision must resolve to a commit in this checkout.
---to-ref REV:      End of the diff. Default: $PRE_COMMIT_TO_REF when set, otherwise
-                   the working tree. When set, it must resolve to a commit, and the
-                   test-db and jenkins/L0_Test.groovy are read at that commit.
-                   When omitted, they are read from the working tree.
-
-
-The two checks, which the ``validate-l0-test-db`` hook runs together:
-
-``--liveness`` checks the test-db diff. It fails when:
-
-1. A test-db entry is added to a block that no live ``jenkins/L0_Test.groovy``
-   stage selects. A commented-out stage is not live, even when it is only
-   commented out for temporary maintenance.
-2. A new ``l0_*.yml``, or a new condition in an existing ``l0_*.yml``, has no
-   live stage pointing at a block with tests. Empty placeholder lists are allowed.
-
-When a candidate stage depends on values only available at runtime, liveness
-warns that selection could not be confirmed.
-
-``--duplicates`` fails when this diff adds a duplicate. Entries compare without
-``TIMEOUT`` / ``ISOLATION`` markers, and with their ``[params]`` and ``-k`` / ``-m``
-options, so ``X -k "a"`` and ``X -k "b"`` are different entries. It fails when:
-
-1. A block lists the same entry more than once.
-2. Two blocks both run an entry for the same mako aside from ``stage``. A single
-   block selected in both pre-merge and post-merge contributes one listing.
-3. An entry is covered by another one that runs for the same mako. ``X`` covers
-   ``X[a]``, a file covers its tests, a directory covers its files, and an entry
-   without ``-k`` / ``-m`` covers the same target with them. The reverse never holds,
-   so ``X[a]`` does not cover ``X``. Entries with other options, such as
-   ``--import-mode``, compare only with the same options, and a ``--ignore`` keeps
-   an entry from covering what it ignores. Adding ``X`` over listed ``X[a]`` entries
-   reports those entries. Two entries written differently that select the same tests
-   are reported as one overlap. A pre-merge entry covered only by a post-merge
-   entry is acceptable.
+Run directly with Python and PyYAML, or with
+`pre-commit run --hook-stage manual validate-l0-test-db --from-ref BASE --to-ref HEAD`.
+The checker compares the selected snapshots of the Jenkins stages and test-db.
+An omitted end revision uses the working tree, including untracked L0 lists.
+Runtime-dependent liveness is reported as a warning. GitHub runs the hook in
+advisory mode and displays its output in the job summary.
 """
 
 from __future__ import annotations
 
 import argparse
-import codecs
+import ast
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
-import tempfile
-from collections import defaultdict
-from copy import copy
-from dataclasses import dataclass, replace
-from functools import lru_cache
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from fnmatch import fnmatch
+from functools import cached_property, lru_cache
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -105,259 +48,73 @@ import yaml  # noqa: E402
 from cbts.blocks import (  # noqa: E402
     Block,
     Stage,
+    TestSelector,
     YAMLIndex,
     block_matches_stage,
     normalize_test_id,
-    parse_stages_from_groovy,
+    parse_stage_text,
+    parse_unittest_selector,
+    rendered_stage,
+    strip_groovy_comments,
 )
 
 _GROOVY = "jenkins/L0_Test.groovy"
 _TEST_DB = "tests/integration/test_lists/test-db"
-
-# A report that names many entries lists this many of them.
 _MAX_LISTED_ENTRIES = 5
+_NAMED_LIST_ARCHES = {"l0_sanity_check": ("x86", "sbsa")}
+_NAMED_LIST_CALL = re.compile(r"""\brunLLMTestlistOn\w+\(\s*[^,]+,\s*[^,]+,\s*["'](l0_\w+)["']""")
+_PRE = "pre_merge"
+_POST = "post_merge"
+Mako = tuple[tuple[str, str], ...]
+BlockLocation = tuple[str, str, int]
 
 
-def _stages_from_text(text: str) -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "L0_Test.groovy"
-        path.write_text(text)
-        return parse_stages_from_groovy(path, include_post_merge=True)
+def _stages_from_text(source: str) -> list[Stage]:
+    stages = list(parse_stage_text(source, include_post_merge=True).values())
+    # Package sanity stages pass the list directly. Their GPU and distro come
+    # from sysinfo on the node running the installed wheel.
+    for context in sorted(set(_NAMED_LIST_CALL.findall(strip_groovy_comments(source)))):
+        for arch in _NAMED_LIST_ARCHES.get(context, ()):
+            name = f"PackageSanityCheck-{arch}"
+            stages.append(
+                Stage(
+                    name,
+                    context,
+                    arch,
+                    1,
+                    1,
+                    {
+                        "stage": _PRE,
+                        "auto_trigger": "others",
+                        "orchestrator": "mpi",
+                        "system_gpu_count": "1",
+                    },
+                )
+            )
+    return [rendered_stage(stage) for stage in stages]
 
 
-def _index_from_texts(files: dict[str, str]) -> YAMLIndex:
-    with tempfile.TemporaryDirectory() as tmp:
-        db = Path(tmp)
-        for name, content in files.items():
-            if Path(name).match("l0_*.yml"):
-                (db / Path(name).name).write_text(content)
-        return YAMLIndex.load(db)
+def _location(block: Block) -> BlockLocation:
+    return block.filename, block.yaml_stem, block.block_index
 
 
-def _block_key(block) -> tuple[str, str]:
-    """Identity of a block: its test list and its condition.
-
-    Whether a stage selects a block depends only on these two, so blocks that
-    share them are one block for liveness, and a block index that shifts when a
-    block is inserted does not change the identity.
-    """
-    return block.yaml_stem, json.dumps(block.condition, sort_keys=True, default=str)
+def _condition_key(block: Block) -> str:
+    return json.dumps(block.condition, sort_keys=True, default=str)
 
 
 def _entry_key(raw: str) -> str:
-    """Identity of an entry for the duplicate checks.
-
-    ``normalize_test_id`` drops ``TIMEOUT`` / ``ISOLATION`` / ``SKIP`` markers, a
-    trailing comment and a ``full:<gpu>/`` prefix. The ``[params]`` and pytest
-    options such as ``-k`` stay: ``X -k "a"`` and ``X -k "b"`` select different
-    tests, and test-db lists them side by side, so they are not duplicates.
-    """
-    return " ".join(normalize_test_id(raw).split())
+    return normalize_test_id(raw)
 
 
 @dataclass(frozen=True)
-class _ParsedEntry:
-    """The tests an entry selects: a pytest target and the options that narrow it."""
+class _Listing:
+    block: BlockLocation
+    index: int
+    raw: str
 
-    segments: tuple[str, ...] = ()  # path parts, then ``::`` parts; no ``[params]``
-    params: str | None = None  # ``[a-b]`` as written, or None for every parametrization
-    k: str | None = None  # the ``-k`` expression
-    m: str | None = None  # the ``-m`` expression
-    ignores: frozenset[tuple[str, ...]] = frozenset()  # ``--ignore`` paths
-    extras: frozenset[str] = frozenset()  # every other option, with its values
-    opaque: str | None = None  # an entry that does not parse: only the same text matches
-
-
-def _path_segments(path: str) -> tuple[str, ...]:
-    return tuple(part for part in path.strip().split("/") if part and part != ".")
-
-
-def _split_target(text: str) -> tuple[str, str]:
-    """Split ``text`` at the first space outside ``[...]``; a param may hold spaces."""
-    depth = 0
-    for i, char in enumerate(text):
-        if char == "[":
-            depth += 1
-        elif char == "]":
-            depth = max(0, depth - 1)
-        elif char.isspace() and depth == 0:
-            return text[:i], text[i:]
-    return text, ""
-
-
-@lru_cache(maxsize=None)
-def _parse_entry(entry: str) -> _ParsedEntry:
-    """Parse an entry into what it selects. ``normalize_test_id`` runs first."""
-    text = " ".join(normalize_test_id(entry).split())
-    target, rest = _split_target(text)
-    try:
-        options = shlex.split(rest)
-    except ValueError:
-        return _ParsedEntry(opaque=text)
-    if not target or target.startswith("-"):
-        return _ParsedEntry(opaque=text)
-
-    base, bracket, tail = target.partition("[")
-    path, *nodes = base.split("::")
-    k = m = None
-    ignores: set[tuple[str, ...]] = set()
-    extras: list[str] = []
-    i = 0
-    while i < len(options):
-        option = options[i]
-        value = options[i + 1] if i + 1 < len(options) else None
-        if option == "-k" and value is not None:
-            k, i = value, i + 2
-        elif option == "-m" and value is not None:
-            m, i = value, i + 2
-        elif option == "--ignore" and value is not None:
-            ignores.add(_path_segments(value))
-            i += 2
-        elif option.startswith("--ignore="):
-            ignores.add(_path_segments(option.partition("=")[2]))
-            i += 1
-        else:
-            if not option.startswith("-"):
-                # More positional targets may select tests outside the first target.
-                return _ParsedEntry(opaque=text)
-            # Any other option changes how tests run, so it is kept whole, with its values.
-            group = [option]
-            i += 1
-            while i < len(options) and not options[i].startswith("-"):
-                group.append(options[i])
-                i += 1
-            if len(group) > 1 and not (option == "--import-mode" and len(group) == 2):
-                # An unknown option's following arguments may include positional targets.
-                return _ParsedEntry(opaque=text)
-            extras.append(" ".join(group))
-    return _ParsedEntry(
-        segments=_path_segments(path) + tuple(nodes),
-        params=bracket + tail if bracket else None,
-        k=k,
-        m=m,
-        ignores=frozenset(ignores),
-        extras=frozenset(extras),
-    )
-
-
-def _covers(a: _ParsedEntry, b: _ParsedEntry) -> bool:
-    """True when ``a`` selects every test ``b`` selects. It errs towards False.
-
-    * ``a``'s target must be ``b``'s target or a parent of it: a directory, a file,
-      a class, then a test. A ``[params]`` on ``a`` narrows it to one parametrization,
-      so ``X`` covers ``X[a]`` and ``X[a]`` does not cover ``X``.
-    * ``-k`` and ``-m`` only narrow. An entry without them covers one that has them. An
-      entry with them is compared as written: same target, params and expressions.
-    * Any other option, such as ``--import-mode``, changes how a test runs, so both
-      sides must carry the same ones.
-    * ``--ignore`` removes a path. ``a`` fails to cover ``b`` if ``b`` selects tests under
-      a path that ``a`` ignores and ``b`` does not.
-    """
-    if a.opaque is not None or b.opaque is not None:
-        return a == b
-    if b.segments[: len(a.segments)] != a.segments or a.extras != b.extras:
-        return False
-    if a.params is not None and (a.params != b.params or a.segments != b.segments):
-        return False
-    if (a.k is not None or a.m is not None) and (
-        (a.k, a.m) != (b.k, b.m) or a.segments != b.segments
-    ):
-        return False
-    for ignored in a.ignores:
-        if a.segments[: len(ignored)] == ignored:
-            # Pytest collects an explicit target even underneath an ignored path.
-            continue
-        if len(ignored) > len(b.segments) and ignored in b.ignores:
-            continue
-        shared = min(len(ignored), len(b.segments))
-        if ignored[:shared] == b.segments[:shared]:
-            return False
-    return True
-
-
-_STAGE_LABEL = {"pre_merge": "pre-merge", "post_merge": "post-merge"}
-
-
-def _mako_without_stage(stage) -> tuple[tuple[str, str], ...]:
-    """Stage mako aside from pre-merge vs post-merge."""
-    return tuple(sorted((key, value) for key, value in stage.mako.items() if key != "stage"))
-
-
-def _repeats_in_block(index: YAMLIndex) -> dict[tuple[str, str, str], tuple[int, int]]:
-    """Map ``(test list, block condition, entry)`` to ``(times listed, block index)``.
-
-    Blocks that share a test list and a condition are one block for liveness, so
-    their entries are counted together.
-    """
-    counts: dict[tuple[str, str, str], int] = defaultdict(int)
-    first_block: dict[tuple[str, str], int] = {}
-    for block in index.blocks:
-        stem, condition = _block_key(block)
-        first_block.setdefault((stem, condition), block.block_index)
-        for raw in block.tests:
-            if isinstance(raw, str) and (key := _entry_key(raw)):
-                counts[(stem, condition, key)] += 1
-    return {
-        (stem, condition, key): (n, first_block[(stem, condition)])
-        for (stem, condition, key), n in counts.items()
-    }
-
-
-def _stage_slots(
-    stages: dict, index: YAMLIndex
-) -> dict[tuple, dict[tuple[str, str, str], set[str]]]:
-    """Map ``(entry, mako)`` to the slots that run it.
-
-    A slot is ``(test list, block condition, pre/post stage)`` and holds the
-    stages that reach the entry through it. The mako leaves out ``stage``, so one
-    test on the pre-merge and post-merge twin of a stage lands under one key.
-    """
-    found: dict[tuple, dict[tuple[str, str, str], set[str]]] = {}
-    for block in index.blocks:
-        stem, condition = _block_key(block)
-        entries = {key for raw in block.tests if isinstance(raw, str) and (key := _entry_key(raw))}
-        for stage in stages.values():
-            stage = _stage_as_rendered(stage)
-            term = stage.mako.get("stage")
-            if (
-                term not in _STAGE_LABEL
-                or stage.yaml_stem != block.yaml_stem
-                or not block_matches_stage(block, stage)
-            ):
-                continue
-            mako = _mako_without_stage(stage)
-            for key in entries:
-                found.setdefault((key, mako), {}).setdefault((stem, condition, term), set()).add(
-                    stage.name
-                )
-    return found
-
-
-def _entry_positions(yamls: dict[str, str]) -> dict[tuple[str, int], list[tuple[int, str]]]:
-    """Map ``(test list, block index)`` to the ``(line, entry as written)`` of its tests.
-
-    ``YAMLIndex`` drops line numbers, so they are read from the YAML nodes. The
-    block index counts the way ``YAMLIndex`` does.
-    """
-    found: dict[tuple[str, int], list[tuple[int, str]]] = {}
-    for name, text in yamls.items():
-        if not Path(name).match("l0_*.yml"):
-            continue
-        for context, index, block in _block_nodes(text):
-            found[(context, index)] = [(start, raw) for start, _, raw in _block_entries(block)]
-    return found
-
-
-def _block_entries(block: yaml.MappingNode) -> list[tuple[int, int, str]]:
-    entries = []
-    for key, tests in block.value:
-        if key.value == "tests" and isinstance(tests, yaml.SequenceNode):
-            entries = [
-                (item.start_mark.line + 1, _last_line(item) + 1, item.value.strip())
-                for item in tests.value
-                if isinstance(item, yaml.ScalarNode)
-            ]
-    return entries
+    @property
+    def key(self) -> str:
+        return _entry_key(self.raw)
 
 
 class _OccurrenceLoader(yaml.SafeLoader):
@@ -365,350 +122,73 @@ class _OccurrenceLoader(yaml.SafeLoader):
         event = self.peek_event()
         node = super().compose_node(parent, index)
         if isinstance(event, yaml.AliasEvent) and isinstance(node, yaml.ScalarNode):
-            node = copy(node)
-            node.start_mark = event.start_mark
-            node.end_mark = event.end_mark
+            return yaml.ScalarNode(node.tag, node.value, event.start_mark, event.end_mark)
         return node
 
 
-def _block_nodes(text: str):
-    """Yield ``(test list, block index, block node)`` for each block of a test-db file.
+@dataclass
+class _Snapshot:
+    groovy: str
+    files: dict[str, str]
 
-    The block index counts the way ``YAMLIndex`` does.
-    """
-    try:
-        root = yaml.compose(text, Loader=_OccurrenceLoader)
-    except yaml.YAMLError:
-        return
-    if not isinstance(root, yaml.MappingNode):
-        return
-    for context, blocks in root.value:
-        if context.value == "version" or not isinstance(blocks, yaml.SequenceNode):
-            continue
-        for index, block in enumerate(blocks.value):
-            if isinstance(block, yaml.MappingNode):
-                yield context.value, index, block
+    @cached_property
+    def blocks(self) -> list[Block]:
+        index = YAMLIndex()
+        for name, content in sorted(self.files.items()):
+            index.load_text(name, content)
+        return index.blocks
 
+    @cached_property
+    def stages_by_context(self) -> dict[str, list[Stage]]:
+        stages = defaultdict(list)
+        for stage in _stages_from_text(self.groovy):
+            stages[stage.yaml_stem].append(stage)
+        return stages
 
-def _last_line(node: yaml.Node) -> int:
-    """The last 0-based line with YAML content in this node."""
-    if isinstance(node, yaml.MappingNode):
-        children = [part for pair in node.value for part in pair]
-    elif isinstance(node, yaml.SequenceNode):
-        children = list(node.value)
-    else:
-        return max(node.start_mark.line, node.end_mark.line - (node.end_mark.column == 0))
-    return max([node.start_mark.line, *(_last_line(child) for child in children)])
-
-
-def _listings(
-    positions: dict[tuple[str, int], list[tuple[int, str]]],
-    index: YAMLIndex,
-    block_key: tuple[str, str],
-    key: str,
-) -> list[tuple[int, int, str]]:
-    """``(block index, line, entry as written)`` for each listing of ``key`` in a block."""
-    found = []
-    for block in index.blocks:
-        if _block_key(block) != block_key:
-            continue
-        for line, raw in positions.get((block.yaml_stem, block.block_index), []):
-            if _entry_key(raw) == key:
-                found.append((block.block_index, line, raw))
-    return found
-
-
-@dataclass(frozen=True)
-class _ChangedBlock:
-    filename: str
-    context: str
-    index: int
-    condition_line: int | None
-    entries: list[tuple[int, str]]
-
-
-def _changed_blocks(yamls: dict[str, str], changed: dict[str, set[int]]) -> list[_ChangedBlock]:
-    """Select entries on changed lines, or all entries when their condition changed."""
-    found = []
-    for name, lines in sorted(changed.items()):
-        if name not in yamls or not lines:
-            continue
-        text = yamls[name]
-        blocks = sorted(_block_nodes(text), key=lambda block: block[:2])
-        if not blocks:
-            continue
-        # YAML tokens omit comments and include the contents of multiline scalars.
-        content_lines = {
-            line
-            for token in yaml.scan(text, Loader=yaml.SafeLoader)
-            if token.end_mark.index > token.start_mark.index
-            for line in range(
-                token.start_mark.line + 1,
-                token.end_mark.line + 2 - (token.end_mark.column == 0),
-            )
-        }
-        for context, index, block in blocks:
-            condition_line = None
-            for key, value in block.value:
-                if key.value == "condition":
-                    span = range(key.start_mark.line + 1, _last_line(value) + 2)
-                    condition_line = min(lines.intersection(content_lines, span), default=None)
-            entries = [
-                (start, raw)
-                for start, end, raw in _block_entries(block)
-                if condition_line is not None or not lines.isdisjoint(range(start, end + 1))
+    @cached_property
+    def matches(self) -> dict[BlockLocation, list[Stage]]:
+        return {
+            _location(block): [
+                stage
+                for stage in self.stages_by_context[block.yaml_stem]
+                if block_matches_stage(block, stage)
             ]
-            if entries:
-                found.append(_ChangedBlock(name, context, index, condition_line, entries))
-    return found
-
-
-def _where(key: str, slots: dict, positions: dict, index: YAMLIndex) -> str:
-    """Where an entry is listed: its text, line and file, for a message."""
-    for stem, condition, _term in sorted(slots):
-        if listing := _listings(positions, index, (stem, condition), key):
-            _block, line, raw = listing[0]
-            return f"'{raw}' (line {line} of {stem}.yml)"
-    return f"'{key}'"
-
-
-def _overlap_issues(
-    judged: dict[tuple, set[tuple[str, str]]],
-    slots: dict[tuple, dict[tuple[str, str, str], set[str]]],
-    positions: dict[tuple[str, int], list[tuple[int, str]]],
-    index: YAMLIndex,
-) -> list[str]:
-    """Report each judged entry that another entry runs, or that runs other entries.
-
-    Entries are compared only when some stage runs both, so ``slots`` is grouped by
-    mako. ``judged`` records which blocks changed for each ``(entry, mako)``.
-    Entries with the same text are left to the repeat checks.
-
-    * A judged entry that another covers (``_covers``) is redundant: one report per
-      entry, naming what already runs it. Two entries that select the same tests but
-      are written differently are reported the same way, once.
-    * A judged entry that covers others makes those redundant: one report per entry,
-      listing them, so adding ``X`` over six listed ``X[a]`` is one report.
-
-    A pre-merge entry covered only by a post-merge entry is not redundant. Coverage
-    on the same stage, and a post-merge entry covered by a pre-merge entry, still is.
-    """
-    by_mako: dict[tuple, dict[str, dict]] = defaultdict(dict)
-    for (key, mako), key_slots in slots.items():
-        by_mako[mako][key] = key_slots
-
-    runs: dict[str, dict[str, tuple]] = defaultdict(dict)  # entry -> {covering entry: mako}
-    absorbs: dict[str, dict[str, tuple]] = defaultdict(dict)  # entry -> {entry it covers: mako}
-    same: set[frozenset[str]] = set()
-    for mako, entries in sorted(by_mako.items()):
-        scoped = {key for key in entries if (key, mako) in judged}
-        scoped_terms = {
-            key: {
-                term
-                for stem, condition, term in entries[key]
-                if (stem, condition) in judged[(key, mako)]
-            }
-            for key in scoped
+            for block in self.blocks
         }
-        terms = {key: {term for _, _, term in entry_slots} for key, entry_slots in entries.items()}
-        for key in sorted(scoped):
-            mine = _parse_entry(key)
-            for other in sorted(entries):
-                if other == key:
+
+    @cached_property
+    def nodes(self) -> dict[BlockLocation, yaml.MappingNode]:
+        found = {}
+        for filename, text in self.files.items():
+            root = yaml.compose(text, Loader=_OccurrenceLoader)
+            if not isinstance(root, yaml.MappingNode):
+                continue
+            for context, blocks in root.value:
+                if context.value == "version" or not isinstance(blocks, yaml.SequenceNode):
                     continue
-                theirs = _parse_entry(other)
-                other_covers, key_covers = _covers(theirs, mine), _covers(mine, theirs)
-                if other_covers and key_covers:
-                    if frozenset((key, other)) not in same:
-                        same.add(frozenset((key, other)))
-                        runs[key].setdefault(other, mako)
-                elif other_covers:
-                    if "post_merge" in scoped_terms[key] or "pre_merge" in terms[other]:
-                        runs[key].setdefault(other, mako)
-                elif key_covers:
-                    other_scoped = scoped_terms.get(other, set())
-                    # If the covered occurrence was also judged, it reports the pair.
-                    if "post_merge" in other_scoped or (other_scoped and "pre_merge" in terms[key]):
-                        continue
-                    if "post_merge" in terms[other] or "pre_merge" in scoped_terms[key]:
-                        absorbs[key].setdefault(other, mako)
+                for i, block in enumerate(blocks.value):
+                    if isinstance(block, yaml.MappingNode):
+                        found[(filename, context.value, i)] = block
+        return found
 
-    def mako_text(mako: tuple) -> str:
-        return ", ".join(f"{name}={value}" for name, value in mako)
+    def line(self, entry: _Listing) -> int:
+        node = self.nodes[entry.block]
+        for key, tests in node.value:
+            if key.value == "tests" and isinstance(tests, yaml.SequenceNode):
+                return tests.value[entry.index].start_mark.line + 1
+        return node.start_mark.line + 1
 
-    issues = []
-    for key in sorted(runs):
-        for other, mako in sorted(runs[key].items()):
-            kind = (
-                "selects the same tests as"
-                if _covers(_parse_entry(key), _parse_entry(other))
-                else "is contained by"
-            )
-            issues.append(
-                f"Redundant test-db entry: "
-                f"{_where(key, slots[(key, mako)], positions, index)} {kind} "
-                f"{_where(other, slots[(other, mako)], positions, index)}, "
-                f"and both run for the same mako ({mako_text(mako)})."
-            )
-    for key in sorted(absorbs):
-        covered = sorted(absorbs[key].items())
-        key_mako = covered[0][1]
-        many = len(covered) > 1
-        report = [
-            f"Test-db entry {_where(key, slots[(key, key_mako)], positions, index)} contains "
-            f"{len(covered)} other entr{'ies' if many else 'y'} that "
-            f"{'run' if many else 'runs'} for the same mako, which makes "
-            f"{'them' if many else 'it'} redundant:"
-        ]
-        for other, mako in covered[:_MAX_LISTED_ENTRIES]:
-            report.append(
-                f"  {_where(other, slots[(other, mako)], positions, index)} ({mako_text(mako)})"
-            )
-        if len(covered) > _MAX_LISTED_ENTRIES:
-            report.append(f"  and {len(covered) - _MAX_LISTED_ENTRIES} more")
-        issues.append("\n".join(report))
-    return issues
+    def describe(self, entry: _Listing) -> str:
+        return f"'{entry.raw}' (line {self.line(entry)} of {entry.block[0]})"
 
 
-def _makos_by_block_entry(
-    slots: dict[tuple, dict[tuple[str, str, str], set[str]]],
-) -> dict[tuple[str, str, str], set[tuple]]:
-    """Map ``(test list, condition, entry)`` to the makos whose stages run it.
-
-    The mako is the one ``_stage_slots`` records, with ``stage`` already removed, so
-    a pre-merge block and its post-merge twin share one.
-    """
-    found: dict[tuple[str, str, str], set[tuple]] = defaultdict(set)
-    for (entry, mako), slot_map in slots.items():
-        for stem, condition, _term in slot_map:
-            found[(stem, condition, entry)].add(mako)
-    return found
+def _listings(block: Block) -> Iterator[_Listing]:
+    for i, raw in enumerate(block.tests):
+        if isinstance(raw, str) and _entry_key(raw):
+            yield _Listing(_location(block), i, raw)
 
 
-def _added_mako_blocks(
-    changed_blocks: list[_ChangedBlock], blocks, makos_by_block_entry
-) -> dict[tuple, set[tuple[str, str]]]:
-    """Map ``(entry, mako)`` to the changed blocks that select it."""
-    block_of = {(block.yaml_stem, block.block_index): _block_key(block) for block in blocks}
-    keys: dict[tuple, set[tuple[str, str]]] = defaultdict(set)
-    for changed in changed_blocks:
-        identity = block_of.get((changed.context, changed.index))
-        if identity is None:
-            continue
-        for _line, raw in changed.entries:
-            entry = _entry_key(raw)
-            for mako in makos_by_block_entry.get((*identity, entry), ()):
-                keys[(entry, mako)].add(identity)
-    return keys
-
-
-def find_duplicate_issues(
-    head_groovy: str,
-    head_yamls: dict[str, str],
-    added: dict[str, set[int]],
-) -> list[str]:
-    """Return duplicates of the entries selected by ``added`` head line numbers.
-
-    Each added entry is looked up among entries that run for its mako aside from
-    ``stage``, not only among the added ones. Entries compare by ``_entry_key``:
-    ``TIMEOUT`` is ignored and ``-k`` is kept.
-
-    1. An entry listed more than once in one block.
-    2. An entry that two blocks both run for the same mako aside from ``stage``.
-       The mako covers gpu type, gpu count, backend, orchestrator and
-       auto_trigger, so a different value on any of them is not a duplicate.
-
-    The collector includes surviving entries from blocks with removed condition lines.
-    A block with an added condition line also has all of its entries checked.
-
-    Each report names every occurrence with its line. A duplicate is reported only
-    when one of its occurrences is checked on that same mako.
-    """
-    head_index = _index_from_texts(head_yamls)
-    changed_blocks = _changed_blocks(head_yamls, added)
-    all_slots = _stage_slots(_stages_from_text(head_groovy), head_index)
-    by_block = _makos_by_block_entry(all_slots)
-    added_blocks = _added_mako_blocks(changed_blocks, head_index.blocks, by_block)
-    if not added_blocks:
-        return []
-
-    repeats = []
-    for block_key, (count, block_index) in sorted(_repeats_in_block(head_index).items()):
-        entry = block_key[2]
-        on_added_mako = any(
-            block_key[:2] in added_blocks.get((entry, mako), ())
-            for mako in by_block.get(block_key, ())
-        )
-        if count > 1 and on_added_mako:
-            repeats.append((block_key, count, block_index))
-    positions = _entry_positions(head_yamls)
-    issues = []
-    for (stem, condition, key), count, block_index in repeats:
-        report = [
-            f"Duplicate test-db entry found for '{key}' in {stem}.yml, "
-            f"block {block_index} ({count} occurrences):"
-        ]
-        for i, (_block, line, raw) in enumerate(
-            _listings(positions, head_index, (stem, condition), key), 1
-        ):
-            report.append(f"  Occurrence {i} at line {line}: '{raw}'")
-        issues.append("\n".join(report))
-
-    for key, mako in sorted(added_blocks):
-        slots = all_slots[(key, mako)]
-        # Both merge phases may select the same listing.
-        runs_by_block: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for (stem, condition, term), names in sorted(slots.items()):
-            runs_by_block[(stem, condition)].append(f"{_STAGE_LABEL[term]} {min(names)}")
-        if len(runs_by_block) < 2:
-            continue
-        mako_text = ", ".join(f"{name}={value}" for name, value in mako)
-        report = [
-            f"Duplicate test-db entry found for '{key}' on blocks that run for the same "
-            f"mako ({mako_text}) ({len(runs_by_block)} occurrences):"
-        ]
-        for i, ((stem, condition), runs) in enumerate(runs_by_block.items(), 1):
-            run = ", ".join(runs)
-            listing = _listings(positions, head_index, (stem, condition), key)
-            if listing:
-                block_index, line, raw = listing[0]
-                report.append(
-                    f"  Occurrence {i} at line {line} of {stem}.yml, block {block_index} "
-                    f"({run}): '{raw}'"
-                )
-            else:
-                report.append(f"  Occurrence {i} in {stem}.yml ({run})")
-        issues.append("\n".join(report))
-    return issues + _overlap_issues(added_blocks, all_slots, positions, head_index)
-
-
-def _condition_text(condition: str) -> str:
-    """Compact form of a block condition for a message."""
-    try:
-        parsed = json.loads(condition)
-    except ValueError:
-        return condition
-    if not isinstance(parsed, dict):
-        return condition
-    parts = []
-    for kind in ("terms", "ranges", "wildcards"):
-        for key, value in sorted((parsed.get(kind) or {}).items()):
-            parts.append(f"{key}={value}")
-    return ", ".join(parts) or "no condition"
-
-
-def _stage_as_rendered(stage: Stage) -> Stage:
-    """Stage carrying the mako ``renderTestDB`` adds before it matches.
-
-    Jenkins supplies the architecture and distro for CPU stages.
-    """
-    if not stage.name.startswith("CPU-"):
-        return stage
-    cpu = "aarch64" if stage.cpu_arch == "sbsa" else "x86_64"
-    return replace(stage, mako={**stage.mako, "cpu": cpu, "linux_distribution_name": "ubuntu"})
-
-
-def _runtime_fields(block: Block, stage: Stage) -> set[str]:
+def _unknown_fields(block: Block, stage: Stage) -> set[str]:
     return {
         field
         for kind in ("terms", "ranges", "wildcards")
@@ -717,401 +197,487 @@ def _runtime_fields(block: Block, stage: Stage) -> set[str]:
     }
 
 
-def find_list_issues(
+def _liveness_issues(head: _Snapshot, base: _Snapshot) -> list[str]:
+    prior_entries: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    prior_unconfirmed: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    for block in base.blocks:
+        identity = (block.yaml_stem, _condition_key(block))
+        candidates = base.matches[_location(block)]
+        if not candidates:
+            prior_entries[identity].update(entry.key for entry in _listings(block))
+        elif all(_unknown_fields(block, stage) for stage in candidates):
+            prior_unconfirmed[identity].update(entry.key for entry in _listings(block))
+
+    issues = []
+    for block in head.blocks:
+        identity = (block.yaml_stem, _condition_key(block))
+        location = _location(block)
+        candidates = head.matches[location]
+        missing = [_unknown_fields(block, stage) for stage in candidates]
+        if missing and not all(missing):
+            continue
+        baseline = prior_unconfirmed if candidates else prior_entries
+        known = baseline[identity]
+        entries = []
+        for entry in _listings(block):
+            if known[entry.key]:
+                known[entry.key] -= 1
+            else:
+                entries.append(entry)
+        if not entries:
+            continue
+        if candidates:
+            fields = ", ".join(sorted(set.union(*missing)))
+            print(
+                f"WARNING: {block.filename}:{head.line(entries[0])}: L0 selection for "
+                f"'{block.yaml_stem}' block {block.block_index} depends on runtime values "
+                f"({fields}).",
+                file=sys.stderr,
+            )
+            continue
+        if len(entries) == 1:
+            entry = entries[0]
+            details = f"'{entry.raw}' is in a block that no live L0 stage selects"
+        else:
+            shown = ", ".join(f"'{entry.raw}'" for entry in entries[:_MAX_LISTED_ENTRIES])
+            if len(entries) > _MAX_LISTED_ENTRIES:
+                shown += f" and {len(entries) - _MAX_LISTED_ENTRIES} more"
+            details = (
+                f"no live L0 stage selects {len(entries)} newly unscheduled entries "
+                f"in this block: {shown}"
+            )
+        issues.append(
+            f"{block.filename}:{head.line(entries[0])}: {details} "
+            f"('{block.yaml_stem}' block {block.block_index}). "
+            "Check the condition or the stage in jenkins/L0_Test.groovy."
+        )
+    return issues
+
+
+def _covers(a: TestSelector, b: TestSelector) -> bool:
+    """Return whether one parsed unittest target guarantees coverage of another."""
+    if a.opaque is not None or b.opaque is not None:
+        return False
+    if b.segments[: len(a.segments)] != a.segments or (a.extras, a.ignore_globs) != (
+        b.extras,
+        b.ignore_globs,
+    ):
+        return False
+    if a.params is not None and (a.params != b.params or a.segments != b.segments):
+        return False
+    if (a.k is not None or a.m is not None) and (
+        (a.k, a.m) != (b.k, b.m) or a.segments != b.segments
+    ):
+        return False
+    if a.path_length < b.path_length:
+        name = b.segments[b.path_length - 1]
+        if name.endswith(".py") and not any(
+            fnmatch(name, pattern) for pattern in ("test_*.py", "*_test.py")
+        ):
+            return False
+        for glob in a.ignore_globs:
+            if glob.startswith(("/", "../")) or glob == "..":
+                return False
+            if any(
+                fnmatch("/".join(b.segments[:i]), glob)
+                for i in range(a.path_length + 1, b.path_length + 1)
+            ):
+                return False
+    for ignored in a.ignores:
+        a_path, b_path = a.segments[: a.path_length], b.segments[: b.path_length]
+        if a_path[: len(ignored)] == ignored:
+            # pytest collects an explicitly named target under an ignored path.
+            continue
+        if len(ignored) > len(b_path) and ignored in b.ignores:
+            continue
+        shared = min(len(ignored), len(b_path))
+        if ignored[:shared] == b_path[:shared]:
+            return False
+    return True
+
+
+def _requires_post_merge(node: ast.expr) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id == "post_merge"
+    if isinstance(node, ast.BoolOp):
+        children = map(_requires_post_merge, node.values)
+        return all(children) if isinstance(node.op, ast.Or) else any(children)
+    return False
+
+
+@lru_cache(maxsize=16384)
+def _post_merge_only(key: str) -> bool:
+    expression = parse_unittest_selector(key).m
+    if expression is None:
+        return False
+    try:
+        return _requires_post_merge(ast.parse(expression.strip(), mode="eval").body)
+    except SyntaxError:
+        return False
+
+
+def _covers_phases(covering: set[str], covered: set[str], key: str) -> bool:
+    if not covered:
+        return False
+    return covered <= covering or (
+        covered == {_POST} and _PRE in covering and not _post_merge_only(key)
+    )
+
+
+def _mako_slot(stage: Stage) -> Mako:
+    values = {key: value for key, value in stage.mako.items() if key != "stage"}
+    for variant in ("ModelExpress", "OnDemand", "PackageSanityCheck"):
+        if f"-{variant}-" in stage.name or stage.name.startswith(f"{variant}-"):
+            values[variant] = "true"
+    return tuple(sorted(values.items()))
+
+
+@dataclass
+class _Run:
+    entry: _Listing
+    phases: set[str]
+
+
+@dataclass(frozen=True)
+class _Redundancy:
+    entries: tuple[_Listing, ...]
+    covering: _Listing | None = None
+    equivalent: bool = False
+
+
+FindingKey = tuple[str, str, Mako]
+
+
+def _redundancies(snapshot: _Snapshot) -> dict[FindingKey, list[_Redundancy]]:
+    findings: dict[FindingKey, list[_Redundancy]] = defaultdict(list)
+    runs: dict[Mako, dict[str, list[_Run]]] = defaultdict(lambda: defaultdict(list))
+    for block in snapshot.blocks:
+        stages = snapshot.matches[_location(block)]
+        if not stages:
+            continue
+        entries: dict[str, list[_Listing]] = defaultdict(list)
+        for entry in _listings(block):
+            entries[entry.key].append(entry)
+        phases_by_mako: dict[Mako, set[str]] = defaultdict(set)
+        for stage in stages:
+            mako = _mako_slot(stage)
+            # Distinct runtime constraints may describe disjoint placements.
+            unknown = _unknown_fields(block, stage)
+            runtime = tuple(
+                sorted(
+                    (f"{kind}.{name}", json.dumps(value, sort_keys=True))
+                    for kind in ("terms", "ranges", "wildcards")
+                    for name, value in (block.condition.get(kind) or {}).items()
+                    if name in unknown
+                )
+            )
+            phases_by_mako[mako + runtime].add(stage.mako["stage"])
+        for key, copies in entries.items():
+            for mako, phases in phases_by_mako.items():
+                selected = phases - {_PRE} if _post_merge_only(key) else phases
+                if selected:
+                    runs[mako][key].append(_Run(copies[0], selected))
+            if len(copies) > 1:
+                findings["same block", key, ()].extend(
+                    _Redundancy((copies[0], copy)) for copy in copies[1:]
+                )
+
+    for mako, entries in runs.items():
+        selectors = {key: parse_unittest_selector(key) for key in entries}
+        by_target: dict[tuple[str, ...], list[str]] = defaultdict(list)
+        for key, selector in selectors.items():
+            if selector.opaque is None:
+                by_target[selector.segments].append(key)
+        for key, occurrences in entries.items():
+            # The pre-merge listing takes priority when phase coverage is mutual.
+            ordered = sorted(
+                occurrences, key=lambda run: (_PRE not in run.phases, -len(run.phases))
+            )
+            for i, run in enumerate(ordered):
+                for earlier in ordered[:i]:
+                    if _covers_phases(earlier.phases, run.phases, key):
+                        findings["cross block", key, mako].append(
+                            _Redundancy((earlier.entry, run.entry))
+                        )
+                        break
+
+            selector = selectors[key]
+            if selector.opaque is not None:
+                continue
+            covering_keys = [
+                other
+                for i in range(len(selector.segments), 0, -1)
+                for other in by_target.get(selector.segments[:i], ())
+                if other != key and _covers(selectors[other], selector)
+            ]
+            for run in occurrences:
+                for other in sorted(covering_keys):
+                    equivalent = _covers(selector, selectors[other])
+                    covering = next(
+                        (
+                            candidate.entry
+                            for candidate in entries[other]
+                            if _covers_phases(candidate.phases, run.phases, key)
+                            and (
+                                not equivalent
+                                or other < key
+                                or not _covers_phases(run.phases, candidate.phases, other)
+                            )
+                        ),
+                        None,
+                    )
+                    if covering is not None:
+                        findings["covered", key, mako].append(
+                            _Redundancy((run.entry,), covering, equivalent)
+                        )
+                        break
+    return findings
+
+
+def _mako_text(mako: Mako) -> str:
+    return ", ".join(f"{name}={value}" for name, value in mako)
+
+
+def _duplicate_issues(
+    head: _Snapshot,
+    base: _Snapshot,
+    added: dict[str, set[int]] | None = None,
+) -> list[str]:
+    baseline = _redundancies(base)
+    issues = []
+    overlaps: dict[tuple[_Listing, Mako], list[_Redundancy]] = defaultdict(list)
+    for identity, findings in sorted(_redundancies(head).items()):
+        kind, key, mako = identity
+        new = findings[len(baseline.get(identity, ())) :]
+        if added is not None:
+            new = [
+                finding
+                for finding in new
+                if any(
+                    head.line(entry) in added.get(entry.block[0], ())
+                    for entry in (
+                        *finding.entries,
+                        *((finding.covering,) if finding.covering else ()),
+                    )
+                )
+            ]
+        if not new:
+            continue
+        if kind == "covered":
+            for finding in new:
+                assert finding.covering is not None
+                overlaps[finding.covering, mako].append(finding)
+            continue
+
+        copies = list(dict.fromkeys(entry for finding in new for entry in finding.entries))
+        if kind == "same block":
+            location = f"in {copies[0].block[0]}"
+        else:
+            location = f"on blocks that run for the same mako ({_mako_text(mako)})"
+        report = [
+            f"Duplicate test-db entry found for '{key}' {location} ({len(copies)} occurrences):"
+        ]
+        for i, entry in enumerate(copies, 1):
+            report.append(
+                f"  Occurrence {i} at line {head.line(entry)} of {entry.block[0]}: '{entry.raw}'"
+            )
+        if kind == "cross block" and parse_unittest_selector(key).opaque is None:
+            report.append("Use -m post_merge if the post-merge listing runs deferred tests.")
+        issues.append("\n".join(report))
+
+    for (covering, mako), findings in overlaps.items():
+        contained = [finding.entries[0] for finding in findings if not finding.equivalent]
+        location = f"for the same mako ({_mako_text(mako)})"
+        for finding in findings:
+            if finding.equivalent:
+                issues.append(
+                    f"Redundant test-db entry: {head.describe(finding.entries[0])} selects "
+                    f"the same tests as {head.describe(covering)} {location}."
+                )
+        if len(contained) == 1:
+            issues.append(
+                f"Redundant test-db entry: {head.describe(contained[0])} is contained by "
+                f"{head.describe(covering)} {location}."
+            )
+        elif contained:
+            report = [
+                f"Test-db entry {head.describe(covering)} contains {len(contained)} other "
+                f"entries {location}:",
+                *(f"  {head.describe(entry)}" for entry in contained[:_MAX_LISTED_ENTRIES]),
+            ]
+            if len(contained) > _MAX_LISTED_ENTRIES:
+                report.append(f"  and {len(contained) - _MAX_LISTED_ENTRIES} more")
+            issues.append("\n".join(report))
+    return issues
+
+
+def find_duplicate_issues(
     head_groovy: str,
     head_yamls: dict[str, str],
     added: dict[str, set[int]],
 ) -> list[str]:
-    """Return what ``added`` lines put on a block that no live L0 stage in ``head_groovy`` selects.
-
-    ``added`` maps a test-db file name to the line numbers of that file the diff adds.
-    A block is live when some stage names its test list and the stage's mako (gpu,
-    gpu count, stage, backend, ...) satisfies the block's condition. Two things are judged:
-
-    1. A block with an added condition line: it is reported once, with its entries,
-       since one edit decides whether every entry of the block runs.
-    2. An entry on an added line in any other block: it is reported with its line.
-
-    Entries on lines the diff does not add, in blocks whose condition it leaves alone,
-    are not judged.
-    """
-    stages = [_stage_as_rendered(stage) for stage in _stages_from_text(head_groovy).values()]
-    blocks = {
-        (block.yaml_stem, block.block_index): block
-        for block in _index_from_texts(head_yamls).blocks
-    }
-
-    block_issues = []
-    entry_issues = []
-    for changed in _changed_blocks(head_yamls, added):
-        block = blocks.get((changed.context, changed.index))
-        if block is None:
-            continue
-        candidates = [
-            stage
-            for stage in stages
-            if stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
-        ]
-        if candidates:
-            missing = [_runtime_fields(block, stage) for stage in candidates]
-            if all(missing):
-                fields = ", ".join(sorted(set.union(*missing)))
-                line = changed.condition_line or changed.entries[0][0]
-                print(
-                    f"WARNING: {changed.filename}:{line}: L0 selection for block "
-                    f"{changed.index} depends on runtime values ({fields}).",
-                    file=sys.stderr,
-                )
-            continue
-
-        condition = _condition_text(_block_key(block)[1])
-        if changed.condition_line is None:
-            entry_issues.extend(
-                f"{changed.filename}:{line}: '{raw}' is in a block ({condition}) "
-                "that no live L0 stage selects. Wire it in jenkins/L0_Test.groovy, or add it "
-                "to a block a live stage already runs. A commented-out stage does not count."
-                for line, raw in changed.entries
-            )
-            continue
-
-        count = len(changed.entries)
-        shown = ", ".join(f"'{raw}'" for _line, raw in changed.entries[:_MAX_LISTED_ENTRIES])
-        if count > _MAX_LISTED_ENTRIES:
-            shown += f" and {count - _MAX_LISTED_ENTRIES} more"
-        block_issues.append(
-            f"{changed.filename}:{changed.condition_line}: block {changed.index} "
-            f"of '{changed.context}' ({condition}) was added or had its condition "
-            f"edited, and no live L0 stage selects it. It holds {count} entr"
-            f"{'y' if count == 1 else 'ies'}: {shown}. Wire it in "
-            "jenkins/L0_Test.groovy, or fix the condition so a live stage selects it. "
-            "A commented-out stage does not count."
-        )
-    return block_issues + entry_issues
+    """Find repeats and containment involving the specified head lines."""
+    return _duplicate_issues(_Snapshot(head_groovy, head_yamls), _Snapshot("", {}), added)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    return subprocess.run(["git", *args], cwd=repo, check=False, capture_output=True, text=True)
 
 
 @dataclass(frozen=True)
 class Scope:
-    """What this run judges: the revision the diff starts from, and where it ends.
-
-    ``base`` is the point the diff starts from. ``to_ref`` says where the
-    diff ends. If ``to_ref`` is empty, the diff ends at the working tree.
-    """
-
     base: str
     to_ref: str
 
 
 def _resolve_commit(repo: Path, rev: str, what: str) -> str:
-    """The commit sha ``rev`` names, or ``RuntimeError`` when this checkout lacks it."""
-    result = _git(repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
-    sha = result.stdout.strip()
-    if result.returncode or not sha:
+    result = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}")
+    if result.returncode:
         raise RuntimeError(f"{what} {rev} does not resolve to a commit in this checkout")
-    return sha
+    return result.stdout.strip()
 
 
 def resolve_scope(repo: Path, base: str | None, to_ref: str | None = None) -> Scope:
-    """Validate the two ends of the range this run judges.
-
-    ``base`` and ``to_ref`` are each ``None`` or a revision, normally a commit sha.
-    ``base`` defaults to ``HEAD``, for a local ``git commit``. ``to_ref`` defaults to
-    empty, which means the working tree. Each must resolve to a commit: a PR run
-    whose base is missing is an error, not a pass.
-    """
-    base = base or "HEAD"
-    base = _resolve_commit(repo, base, "base")
-    to_ref = to_ref or ""
-    if to_ref:
-        to_ref = _resolve_commit(repo, to_ref, "--to-ref")
-    return Scope(base, to_ref)
+    """Use the revisions' merge base and read HEAD's worktree if the end is omitted."""
+    base_sha = _resolve_commit(repo, base or "HEAD", "base")
+    end = _resolve_commit(repo, to_ref, "--to-ref") if to_ref else ""
+    ancestor = _git(repo, "merge-base", base_sha, end or "HEAD")
+    if ancestor.returncode == 0:
+        return Scope(ancestor.stdout.strip(), end)
+    if ancestor.returncode != 1:
+        raise RuntimeError(ancestor.stderr.strip() or "git merge-base failed")
+    print(
+        f"WARNING: No merge base for {base_sha[:12]} and {end[:12] or 'HEAD'}. "
+        "Using the requested base.",
+        file=sys.stderr,
+    )
+    return Scope(base_sha, end)
 
 
 def _git_show(repo: Path, rev: str, path: str) -> str:
     result = _git(repo, "show", f"{rev}:{path}")
-    if result.returncode != 0:
-        return ""
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"Could not read {path} at {rev}")
     return result.stdout
 
 
-def _git_yamls(repo: Path, rev: str) -> dict[str, str]:
-    listing = _git(repo, "ls-tree", "-r", "-z", "--name-only", rev, _TEST_DB)
-    if listing.returncode != 0:
+def _files_at(repo: Path, rev: str) -> set[str]:
+    if not rev:
+        return {
+            path.relative_to(repo).as_posix()
+            for pattern in ("l0_*.yml", "l0_*.yaml")
+            for path in (repo / _TEST_DB).glob(pattern)
+            if path.is_file()
+        } | ({_GROOVY} if (repo / _GROOVY).is_file() else set())
+    listing = _git(repo, "ls-tree", "-r", "-z", "--name-only", rev, "--", _TEST_DB, _GROOVY)
+    if listing.returncode:
         raise RuntimeError(listing.stderr.strip() or "git ls-tree failed")
-    files = {}
-    for path in listing.stdout.split("\0"):
-        if Path(path).parent.as_posix() == _TEST_DB and Path(path).match("l0_*.yml"):
-            files[Path(path).name] = _git_show(repo, rev, path)
-    return files
+    return {
+        path
+        for path in listing.stdout.split("\0")
+        if path == _GROOVY
+        or (
+            Path(path).parent.as_posix() == _TEST_DB
+            and Path(path).match("l0_*")
+            and Path(path).suffix in {".yml", ".yaml"}
+        )
+    }
 
 
-def _worktree_yamls(repo: Path) -> dict[str, str]:
-    db = repo / _TEST_DB
-    files = {}
-    if not db.is_dir():
-        return files
-    for path in sorted(db.glob("l0_*.yml")):
-        files[path.name] = path.read_text()
-    return files
+def _read_at(repo: Path, rev: str, paths: set[str]) -> dict[str, str]:
+    return {
+        path: _git_show(repo, rev, path) if rev else (repo / path).read_text()
+        for path in sorted(paths)
+    }
 
 
-@dataclass(frozen=True)
-class _DiffHunk:
-    before: range
-    after: range
-
-
-_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-
-
-def _hunk_lines(start: str, count: str | None) -> range:
-    first = int(start)
-    length = int(count or "1")
-    if not length:
-        # A zero-length Git range names the line just before the change.
-        first += 1
-    return range(first, first + length)
-
-
-def _diff_hunks(diff: str) -> dict[str, list[_DiffHunk]]:
-    """Read old and new line ranges from a zero-context test-db diff."""
-    found: dict[str, list[_DiffHunk]] = defaultdict(list)
-    name = None
-    for line in diff.split("\n"):
-        if line.startswith("diff --git "):
-            name = None
-        elif name is None and line.startswith("+++ "):
-            path = line[4:].removesuffix("\t")
-            if path.startswith('"') and path.endswith('"'):
-                path = os.fsdecode(codecs.escape_decode(os.fsencode(path[1:-1]))[0])
-            if path.startswith(f"b/{_TEST_DB}/"):
-                candidate = Path(path)
-                if candidate.parent.as_posix() == f"b/{_TEST_DB}" and candidate.match("l0_*.yml"):
-                    name = candidate.name
-        elif name is not None and (match := _HUNK_HEADER.match(line)):
-            old_start, old_count, new_start, new_count = match.groups()
-            found[name].append(
-                _DiffHunk(_hunk_lines(old_start, old_count), _hunk_lines(new_start, new_count))
-            )
-    return found
-
-
-def _changed_lines(
-    diffs: dict[str, list[_DiffHunk]], *, before: bool = False
-) -> dict[str, set[int]]:
-    found = {}
-    for name, hunks in diffs.items():
-        lines = {line for hunk in hunks for line in (hunk.before if before else hunk.after)}
-        if lines:
-            found[name] = lines
-    return found
-
-
-def _head_line(old_line: int, hunks: list[_DiffHunk]) -> int | None:
-    """Map an unchanged line to the diff's end, or return None if Git removed it."""
-    offset = 0
-    for hunk in hunks:
-        if old_line < hunk.before.start:
-            break
-        if old_line in hunk.before:
-            return None
-        offset = hunk.after.stop - hunk.before.stop
-    return old_line + offset
-
-
-def _test_db_diff(repo: Path, scope: Scope) -> dict[str, list[_DiffHunk]]:
-    end = [scope.to_ref] if scope.to_ref else []
-    result = _git(
-        repo,
-        "diff",
-        "-U0",
-        "--inter-hunk-context=0",
-        "--no-color",
-        "--no-renames",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        scope.base,
-        *end,
-        "--",
-        _TEST_DB,
+def _snapshot(files: dict[str, str]) -> _Snapshot:
+    return _Snapshot(
+        files.get(_GROOVY, ""),
+        {Path(path).name: text for path, text in files.items() if path.endswith(".yml")},
     )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "git diff failed")
-    return _diff_hunks(result.stdout)
-
-
-def _check_file_extensions(repo: Path, scope: Scope) -> None:
-    end = [scope.to_ref] if scope.to_ref else []
-    result = _git(
-        repo,
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--diff-filter=AMT",
-        scope.base,
-        *end,
-        "--",
-        f":(glob){_TEST_DB}/l0_*.yaml",
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "git diff failed")
-    if result.stdout:
-        names = ", ".join(repr(path) for path in result.stdout.rstrip("\0").split("\0"))
-        raise RuntimeError(f"L0 test-db files must use .yml: {names}")
-
-
-def _lists_at(repo: Path, rev: str) -> tuple[str, dict[str, str]]:
-    """The stage table and the test-db lists as of ``rev``, or the working tree if it is empty."""
-    if rev:
-        return _git_show(repo, rev, _GROOVY), _git_yamls(repo, rev)
-    groovy = (repo / _GROOVY).read_text() if (repo / _GROOVY).is_file() else ""
-    return groovy, _worktree_yamls(repo)
 
 
 def collect_list_issues(repo: Path, scope: Scope) -> list[str]:
-    """Judge each test-db entry the diff adds against the live stages."""
-    added = _changed_lines(_test_db_diff(repo, scope))
-    if not added:
-        return []
-    groovy, yamls = _lists_at(repo, scope.to_ref)
-    return find_list_issues(groovy, yamls, added)
+    """Compare liveness at the base and end of a check."""
+    base, head = _snapshots_at(repo, scope)
+    return _liveness_issues(head, base)
 
 
-def collect_duplicate_issues(repo: Path, scope: Scope) -> list[str]:
-    """Check added entries and entries in blocks whose conditions changed."""
-    diffs = _test_db_diff(repo, scope)
-    added = _changed_lines(diffs)
-    removed = _changed_lines(diffs, before=True)
-    base_yamls = {name: _git_show(repo, scope.base, f"{_TEST_DB}/{name}") for name in removed}
-    for changed in _changed_blocks(base_yamls, removed):
-        if changed.condition_line is None:
-            continue
-        for old_line, _raw in changed.entries:
-            if (line := _head_line(old_line, diffs[changed.filename])) is not None:
-                added.setdefault(changed.filename, set()).add(line)
-    if not added:
-        return []
-    groovy, yamls = _lists_at(repo, scope.to_ref)
-    return find_duplicate_issues(groovy, yamls, added)
+def _snapshots_at(repo: Path, scope: Scope) -> tuple[_Snapshot, _Snapshot]:
+    base_files = _read_at(repo, scope.base, _files_at(repo, scope.base))
+    head_files = _read_at(repo, scope.to_ref, _files_at(repo, scope.to_ref))
+    return _snapshot(base_files), _snapshot(head_files)
 
 
-# mode -> (check name, collector, hint printed after the issues)
-_CHECKS = {
-    "liveness": (
-        "l0 test-db block liveness check",
-        collect_list_issues,
-        "l0 test-db entries on a block no live L0 stage selects found, please wire them in "
-        "jenkins/L0_Test.groovy or move them to a block a live stage runs first!!!\n",
-    ),
-    "duplicates": (
-        "l0 test-db duplicate entry check",
-        collect_duplicate_issues,
-        "Duplicate or contained l0 test-db entries found, please delete the redundant "
-        "one or combine them first!!!\n",
-    ),
+_CHECKS: dict[str, tuple[str, Callable[[_Snapshot, _Snapshot], list[str]]]] = {
+    "liveness": ("L0 test-db liveness check", _liveness_issues),
+    "duplicates": ("L0 test-db duplicate entry check", _duplicate_issues),
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate l0 test-db for liveness and duplicate or contained entries"
+        description="Check new L0 test-db liveness and duplication issues"
     )
     parser.add_argument(
         "--from-ref",
-        dest="base",
-        default=None,
-        help=(
-            "Start of the diff. Lines added after this revision are judged. "
-            "Default: $PRE_COMMIT_FROM_REF when set, otherwise HEAD. "
-            "Must resolve to a commit in this checkout."
-        ),
+        help="Find the merge base with this revision. Defaults to PRE_COMMIT_FROM_REF or HEAD.",
     )
     parser.add_argument(
         "--to-ref",
-        default=None,
-        help=(
-            "End of the diff. Default: $PRE_COMMIT_TO_REF when set, otherwise the "
-            "working tree. When set, must resolve to a commit; the test-db and "
-            "jenkins/L0_Test.groovy are read there. When omitted, they are read "
-            "from the working tree."
-        ),
+        help="End revision. Defaults to PRE_COMMIT_TO_REF or the working tree.",
     )
-    parser.add_argument(
-        "--liveness",
-        action="store_true",
-        help=(
-            "Fail when the test-db diff adds an entry, file, or condition that no live "
-            "stage selects. Both checks run when no check is named."
-        ),
-    )
-    parser.add_argument(
-        "--duplicates",
-        action="store_true",
-        help=(
-            "Fail when this diff lists a test twice in one block, or in two blocks that run "
-            "for the same mako aside from pre-merge vs post-merge, or adds an entry that "
-            "another entry already covers (such as X[a] beside X)."
-        ),
-    )
+    for mode in _CHECKS:
+        parser.add_argument(f"--{mode}", action="store_true", help=f"Run only the {mode} check.")
     args = parser.parse_args(argv)
-    repo = Path(_REPO_ROOT)
-
-    modes = [
-        mode
-        for mode, chosen in (
-            ("liveness", args.liveness),
-            ("duplicates", args.duplicates),
-        )
-        if chosen
-    ] or list(_CHECKS)
-
+    repo = _REPO_ROOT
+    modes = [mode for mode in _CHECKS if getattr(args, mode)] or list(_CHECKS)
+    to_ref = args.to_ref or os.environ.get("PRE_COMMIT_TO_REF")
     try:
-        scope = resolve_scope(
-            repo,
-            args.base or os.environ.get("PRE_COMMIT_FROM_REF"),
-            args.to_ref or os.environ.get("PRE_COMMIT_TO_REF"),
-        )
-        _check_file_extensions(repo, scope)
+        if (
+            not to_ref
+            and _git(repo, "rev-parse", "--quiet", "--verify", "MERGE_HEAD").returncode == 0
+        ):
+            print("Skipping the in-progress local merge. GitHub checks the PR merge commit.")
+            return 0
+        scope = resolve_scope(repo, args.from_ref or os.environ.get("PRE_COMMIT_FROM_REF"), to_ref)
+        end = scope.to_ref[:12] if scope.to_ref else "the working tree"
+        print(f"Scope: L0 test-db changes from {scope.base[:12]} to {end}.", flush=True)
+        base_files = _read_at(repo, scope.base, _files_at(repo, scope.base))
+        head_files = _read_at(repo, scope.to_ref, _files_at(repo, scope.to_ref))
     except (OSError, RuntimeError) as exc:
-        print(f"ERROR: l0 test-db check could not run: {exc}", file=sys.stderr)
+        print(f"ERROR: L0 test-db check could not run: {exc}", file=sys.stderr)
         return 1
 
-    # Exit codes 0 (pass); 1 (fail, including when checker failed to run).
-    exit_code = 0
-    for mode in modes:
-        exit_code = max(exit_code, _run_check(repo, scope, mode))
-    return exit_code
+    extension_issues = [
+        f"{path}: L0 test-db files must use .yml. Rename this file so CBTS can discover it."
+        for path, content in head_files.items()
+        if path.endswith(".yaml") and base_files.get(path) != content
+    ]
+    for issue in extension_issues:
+        print(issue, file=sys.stderr)
+    base, head = _snapshot(base_files), _snapshot(head_files)
+    if base == head:
+        return int(bool(extension_issues))
+    results = [_run_check(head, base, mode) for mode in modes]
+    return max(int(bool(extension_issues)), *results)
 
 
-def _run_check(repo: Path, scope: Scope, mode: str) -> int:
-    """Run one check over ``scope`` and return 0, or 1 for issues or a check that could not run."""
-    name, collect, hint = _CHECKS[mode]
-    print(f"-----------Starting {name}...-----------", flush=True)
-    end = scope.to_ref[:12] if scope.to_ref else "the working tree"
-    print(f"Scope: test-db changes from {scope.base[:12]} to {end}.", flush=True)
+def _run_check(head: _Snapshot, base: _Snapshot, mode: str) -> int:
+    name, collect = _CHECKS[mode]
+    print(f"Starting {name}...", flush=True)
     try:
-        issues = collect(repo, scope)
+        issues = collect(head, base)
     except (OSError, RuntimeError, yaml.YAMLError) as exc:
         print(f"ERROR: {name} could not run: {exc}", file=sys.stderr)
         return 1
     if not issues:
-        print(f"OK: the {name} found no issues in this diff.")
+        print(f"OK: {name} found no new issues.")
         return 0
-    print(f"Found {len(issues)} issue(s) in the {name}:\n", file=sys.stderr)
+    print(f"Found {len(issues)} issue(s) in {name}:\n", file=sys.stderr)
     for issue in issues:
-        print(issue, file=sys.stderr)
-        print(file=sys.stderr)
-    print(hint, file=sys.stderr)
+        print(f"{issue}\n", file=sys.stderr)
     return 1
 
 

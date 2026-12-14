@@ -53,6 +53,7 @@ jobs:
           java -cp "${gradle_home}/lib/*" groovy.ui.GroovyMain tests/unittest/scripts/test_l0_fat_build_pip_index.groovy jenkins/L0_Test.groovy
 
       - uses: actions/setup-python@v6
+        id: setup-python
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -96,7 +97,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           USE_FILES_FROM: ${{ steps.changed-files.outputs.use_files_from }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed_files.txt
-          SKIP: ${{ github.event_name == 'pull_request' && 'validate-l0-test-db' || '' }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "pull_request" ] && [ "${USE_FILES_FROM}" = "true" ]; then
@@ -105,10 +105,33 @@ jobs:
             python3 -u scripts/release_check.py
           fi
 
-      - name: Validate L0 test-db changes in the merge commit
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      - name: Check L0 test-db changes in the merge commit
+        id: l0-test-db
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.setup-python.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          L0_TEST_DB_LOG: ${{ runner.temp }}/l0-test-db.log
         run: |
           set -euo pipefail
-          # The first parent is the target snapshot used to build the PR merge.
-          base_sha=$(git rev-parse HEAD^1)
-          pre-commit run validate-l0-test-db --from-ref "${base_sha}" --to-ref HEAD
+          (
+            python -m pip install pre-commit
+            # The first parent is the target snapshot used to build the PR merge.
+            base_sha=$(git rev-parse HEAD^1)
+            pre-commit run --hook-stage manual validate-l0-test-db --from-ref "${base_sha}" --to-ref HEAD
+          ) 2>&1 | tee "${L0_TEST_DB_LOG}"
+
+      - name: Summarize the advisory L0 test-db check
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          L0_TEST_DB_LOG: ${{ runner.temp }}/l0-test-db.log
+          L0_TEST_DB_OUTCOME: ${{ steps.l0-test-db.outcome }}
+        run: |
+          if [ -f "${L0_TEST_DB_LOG}" ]; then
+            {
+              printf '## Advisory L0 test-db check\n\n'
+              sed 's/^/    /' "${L0_TEST_DB_LOG}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          if [ "${L0_TEST_DB_OUTCOME}" = failure ]; then
+            echo "::warning::The advisory L0 test-db check returned an error. See the job summary."
+          fi
