@@ -1975,6 +1975,9 @@ class TestUnpairedDraftAdmission:
 
         assert ids(out.context_requests) == []
         mgr.revert_allocate_context.assert_called_once_with(req)
+        mgr.suspend_request.assert_called_once_with(req)
+        draft_mgr.suspend_request.assert_called_once_with(req)
+        assert sched._short_manager is draft_mgr
 
     def test_a_joint_draft_pool_is_left_to_its_own_admission(self):
         """Pairing already resumes the draft cache inside its own calls; going
