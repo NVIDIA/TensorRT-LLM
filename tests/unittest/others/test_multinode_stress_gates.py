@@ -136,15 +136,42 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
 
 
 @pytest.mark.parametrize(
-    ("average", "plain_tokens", "minimum", "expected", "threshold", "failure", "completion_error"),
+    (
+        "average",
+        "plain_tokens",
+        "minimum",
+        "expected",
+        "threshold",
+        "failure",
+        "completion_error",
+        "apply_chat_template",
+    ),
     [
-        (None, 6, 1.7, None, 90.05, "Missing speculative counters without non-speculative", False),
-        (3.4, 6, 1.7, None, 90.05, "Missing speculative counters without non-speculative", False),
-        (1, 6, 1.7, 1.75, 90.05, None, False),
-        (1, 6, 1.8, None, 90.05, "Acceptance length 1.750 < 1.8", False),
-        (0, 1, 3.0, 3.0, None, None, False),
-        (None, 6, None, None, 90.05, None, False),
-        (None, 6, None, None, None, "completion failed", True),
+        (
+            None,
+            6,
+            1.7,
+            None,
+            90.05,
+            "Missing speculative counters without non-speculative",
+            False,
+            True,
+        ),
+        (
+            3.4,
+            6,
+            1.7,
+            None,
+            90.05,
+            "Missing speculative counters without non-speculative",
+            False,
+            True,
+        ),
+        (1, 6, 1.7, 1.75, 90.05, None, False, True),
+        (1, 6, 1.8, None, 90.05, "Acceptance length 1.750 < 1.8", False, True),
+        (0, 1, 3.0, 3.0, None, None, False, True),
+        (None, 6, None, None, 90.05, None, False, False),
+        (None, 6, None, None, None, "completion failed", True, True),
     ],
     ids=[
         "unexplained-missing",
@@ -167,6 +194,7 @@ def test_accuracy_acceptance_gate(
     threshold: float | None,
     failure: str | None,
     completion_error: bool,
+    apply_chat_template: bool,
 ) -> None:
     def create_completion(*, prompt: str, **kwargs: object) -> SimpleNamespace:
         if completion_error:
@@ -268,7 +296,7 @@ def test_accuracy_acceptance_gate(
                 ref_accuracy=95.0,
                 threshold=threshold,
                 scores_filter=None,
-                apply_chat_template=True,
+                apply_chat_template=apply_chat_template,
                 min_acceptance_length=minimum,
             ),
         ),
@@ -282,7 +310,7 @@ def test_accuracy_acceptance_gate(
         summary = json.loads((tmp_path / "accuracy.json").read_text())
         assert summary["score"] == 95.0
         assert summary["task"] == "gsm8k"
-        assert summary["apply_chat_template"] is True
+        assert summary["apply_chat_template"] is apply_chat_template
         assert summary["length_limited_requests"] == 1
         assert summary["ref_accuracy"] == 95.0
         assert summary["threshold"] == (computed_threshold if threshold is None else threshold)
@@ -292,7 +320,7 @@ def test_accuracy_acceptance_gate(
             assert summary["acceptance_length"] == pytest.approx(expected)
             assert summary["acceptance_request_count"] == 2
             assert summary["non_speculative_request_count"] == 1
-    assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is True
+    assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is apply_chat_template
     hypothesis_kwargs = hypothesis_params_mock.call_args.kwargs
     assert (hypothesis_kwargs["ref_accuracy"], hypothesis_kwargs["threshold"]) == (95.0, threshold)
     openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
