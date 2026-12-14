@@ -21,25 +21,33 @@ TxSession/RxSession classes with lightweight stub sender/receiver objects.
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgpack
 import numpy as np
 import pytest
 
 from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVSendTask,
+    Receiver,
     RecvReqInfo,
     RxSession,
     Sender,
     TaskStatus,
     TxSession,
+    _make_aux_result_msg,
+    _pack_first_gen_log_probs,
+    _unpack_first_gen_log_probs,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 pytestmark = pytest.mark.cpu_only
 
@@ -87,6 +95,7 @@ def _make_tx_session(num_slices: int, rid: int = 42, prompt_len: int = 8, **kwar
         params=params,
         sender=_stub_sender(),
         prompt_len=prompt_len,
+        prompt_embeds_digest=None,
         **kwargs,
     )
     for i in range(num_slices):
@@ -108,6 +117,7 @@ def _make_rx_session(num_slices: int, rid: int = 42, prompt_len: int = 8) -> RxS
         params=params,
         receiver=_stub_receiver(),
         prompt_len=prompt_len,
+        prompt_embeds_digest=None,
     )
     for i in range(num_slices):
         s = Chunk(
@@ -397,6 +407,7 @@ def test_tx_session_intermediate_slice_cannot_complete_session():
         params=_make_params(),
         sender=_stub_sender(),
         prompt_len=8,
+        prompt_embeds_digest=None,
     )
     session.send(
         Chunk(
@@ -456,6 +467,276 @@ def test_rx_session_process_aux_completes_at_expected_transfers():
 
     session.process_aux_agent_result(1, AgentResult.SUCCESS)
     assert session._aux_status == TaskStatus.TRANSFERRED
+
+
+def test_rx_session_publishes_its_prompt_embeds_digest():
+    """Every receive task carries the session's digest into its REQUEST_DATA."""
+    receiver = _stub_receiver()
+    session = RxSession(
+        request_id=42,
+        params=DisaggregatedParams(
+            disagg_request_id=42, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=receiver,
+        prompt_len=8,
+        prompt_embeds_digest=b"d" * 32,
+    )
+    piece = Chunk(
+        block_ids_per_layer_groups=[[0]],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=8),
+        is_last=False,
+    )
+    session.receive(piece)
+    assert receiver.dispatch_task.call_args.args[0]._prompt_embeds_digest == b"d" * 32
+    assert session.prepare_receive(piece)._prompt_embeds_digest == b"d" * 32
+
+
+@pytest.mark.parametrize("forged_status", [AgentResult.SUCCESS, AgentResult.FAILED])
+@pytest.mark.parametrize("forged_token", [b"forged-token-123", None])
+def test_receiver_drops_aux_result_without_its_report_token(
+    forged_status: AgentResult, forged_token: bytes | None
+) -> None:
+    """Only an auxiliary result echoing the writer's report token reaches the session."""
+    token = b"report-token-123"
+    session = RxSession(
+        request_id=42,
+        params=DisaggregatedParams(
+            disagg_request_id=42, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=_stub_receiver(),
+        prompt_len=8,
+        prompt_embeds_digest=None,
+    )
+    session.receive(
+        Chunk(
+            block_ids_per_layer_groups=[[0]],
+            kind_per_layer_group=[CacheKind.PAGED],
+            token_range=TokenRange(start=0, end=8),
+            is_last=True,
+        )
+    )
+    session._kv_tasks[0].expected_transfers = 1
+    session._kv_tasks[0]._kv_result_report_tokens = {0: token}
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    forged = _make_aux_result_msg(0, 42, forged_status, kv_result_report_token=token)[:4]
+    if forged_token is not None:
+        forged.append(forged_token)
+
+    Receiver._process_aux_agent_result(receiver, b"", forged)
+    assert session._aux_status not in (TaskStatus.TRANSFERRED, TaskStatus.ERROR)
+    assert session.exception is None
+
+    Receiver._process_aux_agent_result(
+        receiver,
+        b"",
+        _make_aux_result_msg(0, 42, AgentResult.SUCCESS, kv_result_report_token=token),
+    )
+    assert session._aux_status == TaskStatus.TRANSFERRED
+
+
+def _log_probs_request(log_probs: list | None) -> SimpleNamespace:
+    return SimpleNamespace(py_result=SimpleNamespace(log_probs=log_probs))
+
+
+@pytest.mark.parametrize(
+    "first_token",
+    [
+        {17: Logprob(-0.25, 2), 5: Logprob(-0.5, 1), 9: Logprob(-float("inf"), 3)},
+        -0.125,
+        -float("inf"),
+    ],
+)
+def test_first_token_logprobs_round_trip(first_token: dict | float) -> None:
+    """Both logprob formats come back as the type and order the sampler stored."""
+    frame = _pack_first_gen_log_probs(_log_probs_request([[first_token, -1.0]]))
+    restored = _unpack_first_gen_log_probs(frame)
+    assert restored == [first_token]
+    if isinstance(first_token, dict):
+        assert list(restored[0]) == list(first_token)
+
+
+@pytest.mark.parametrize("log_probs", [None, [], [[]], [[-0.5], [-0.5]]])
+def test_first_token_logprobs_absent_without_one_beam_entry(log_probs: list | None) -> None:
+    assert _pack_first_gen_log_probs(_log_probs_request(log_probs)) is None
+
+
+def test_first_token_logprobs_frame_is_bounded() -> None:
+    # The sampled token plus MAX_TOP_LOGPROBS others is the largest entry.
+    entries = {token: Logprob(-1.0, token + 1) for token in range(MAX_TOP_LOGPROBS + 1)}
+    frame = _pack_first_gen_log_probs(_log_probs_request([[entries]]))
+    assert _unpack_first_gen_log_probs(frame) == [entries]
+    entries[MAX_TOP_LOGPROBS + 1] = Logprob(-1.0, MAX_TOP_LOGPROBS + 2)
+    with pytest.raises(ValueError):
+        _unpack_first_gen_log_probs(_pack_first_gen_log_probs(_log_probs_request([[entries]])))
+    with pytest.raises(ValueError, match="too large"):
+        _unpack_first_gen_log_probs(msgpack.packb([[1, -1.0, 1]] * 10_000))
+
+
+def test_tx_session_pack_aux_captures_first_token_logprobs() -> None:
+    session = TxSession(
+        request_id=42,
+        params=DisaggregatedParams(
+            disagg_request_id=42, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        sender=_stub_sender(),
+        aux_buffer=AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=0, device="cpu"),
+        prompt_len=8,
+        prompt_embeds_digest=None,
+    )
+    request = MagicMock()
+    request.get_last_tokens.return_value = [5]
+    request.py_draft_tokens = []
+    request.py_disaggregated_params = None
+    request.prompt_len = 8
+    request.cached_tokens = 0
+    request.py_result = SimpleNamespace(log_probs=[[{5: Logprob(-0.5, 1)}]])
+    session.pack_aux(request)
+    assert session._first_gen_log_probs == _pack_first_gen_log_probs(request)
+    assert _unpack_first_gen_log_probs(session._first_gen_log_probs) == [{5: Logprob(-0.5, 1)}]
+
+
+def _logprob_rx_session() -> RxSession:
+    session = RxSession(
+        request_id=42,
+        params=DisaggregatedParams(
+            disagg_request_id=42, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=_stub_receiver(),
+        aux_buffer=AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=0, device="cpu"),
+        prompt_len=8,
+        prompt_embeds_digest=None,
+    )
+    session.receive(
+        Chunk(
+            block_ids_per_layer_groups=[[0]],
+            kind_per_layer_group=[CacheKind.PAGED],
+            token_range=TokenRange(start=0, end=8),
+            is_last=True,
+        )
+    )
+    session._kv_tasks[0].expected_transfers = 2
+    session._kv_tasks[0]._kv_result_report_tokens = {0: b"token-0", 1: b"token-1"}
+    return session
+
+
+def test_receiver_restores_the_first_accepted_first_token_logprobs() -> None:
+    """Only an accepted SUCCESS sets the logprobs; a rejected repeat cannot, even when first."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    session = _logprob_rx_session()
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    first = [{5: Logprob(-0.5, 1)}]
+    other = [{6: Logprob(-0.7, 1)}]
+
+    def success(rank: int, token: bytes, log_probs: list | None) -> list[bytes]:
+        frame = log_probs and _pack_first_gen_log_probs(_log_probs_request([log_probs]))
+        return _make_aux_result_msg(
+            rank, 42, AgentResult.SUCCESS, kv_result_report_token=token, first_gen_log_probs=frame
+        )
+
+    # A forged token never reaches the session, frame included.
+    Receiver._process_aux_agent_result(receiver, b"", success(0, b"forged", other))
+    Receiver._process_aux_agent_result(receiver, b"", success(0, b"token-0", None))
+    Receiver._process_aux_agent_result(receiver, b"", success(0, b"token-0", other))
+    Receiver._process_aux_agent_result(receiver, b"", success(1, b"token-1", first))
+    assert session._aux_status == TaskStatus.TRANSFERRED
+
+    session._aux_buffer.get_slot_data = lambda _slot: ([5], [], (8, 0))
+    request = MagicMock()
+    request.py_disaggregated_params = DisaggregatedParams(request_type="generation_only")
+    session.unpack_aux(request)
+    params = request.py_disaggregated_params
+    assert params.first_gen_log_probs == [first[0]]
+    # A generation request in the simple format reads the sampled token's score.
+    request.py_logprobs_simple_format = True
+    assert PyExecutor._first_gen_log_probs_in_request_format(request, params) == [-0.5]
+
+
+@pytest.mark.parametrize(
+    "status, frame",
+    [
+        (AgentResult.SUCCESS, msgpack.packb(b"x" * 100_000)),
+        (AgentResult.SUCCESS, msgpack.packb([[1, 2]])),
+        (AgentResult.SUCCESS, msgpack.packb([[float("inf"), -0.5, 1]])),
+        (AgentResult.SUCCESS, msgpack.packb([[1, -0.5, "first"]])),
+        (AgentResult.SUCCESS, msgpack.packb([[1, True, 1]])),
+        (AgentResult.SUCCESS, msgpack.packb([])),
+        (AgentResult.SUCCESS, msgpack.packb(float("nan"))),
+        (AgentResult.SUCCESS, msgpack.packb(float("inf"))),
+        (AgentResult.SUCCESS, msgpack.packb([[1, float("nan"), 1]])),
+        (AgentResult.SUCCESS, msgpack.packb([[1, float("inf"), 1]])),
+        (AgentResult.SUCCESS, msgpack.packb([[-1, -0.5, 1]])),
+        (AgentResult.SUCCESS, msgpack.packb([[1, -0.5, 1], [1, -0.7, 2]])),
+        (AgentResult.FAILED, msgpack.packb(-0.5)),
+    ],
+    ids=[
+        "oversized",
+        "malformed",
+        "float-token",
+        "str-rank",
+        "bool-logprob",
+        "empty",
+        "nan",
+        "positive-inf",
+        "nan-entry",
+        "positive-inf-entry",
+        "negative-token",
+        "duplicate-token",
+        "on-failure",
+    ],
+)
+def test_receiver_fails_the_aux_transfer_on_a_bad_first_token_logprobs_frame(
+    status: AgentResult, frame: bytes
+) -> None:
+    """An authenticated writer's unusable logprobs frame fails the transfer instead of stalling it."""
+    session = _logprob_rx_session()
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    message = _make_aux_result_msg(
+        0, 42, status, kv_result_report_token=b"token-0", first_gen_log_probs=frame
+    )
+    Receiver._process_aux_agent_result(receiver, b"", message)
+    assert session._aux_status == TaskStatus.ERROR
+    assert session._first_gen_log_probs is None
+
+
+@pytest.mark.parametrize(
+    "status", [AgentResult.FAILED, AgentResult.FAILED_QUIESCED, AgentResult.IN_DOUBT]
+)
+def test_receiver_keeps_a_non_success_status_that_carries_logprobs(status: AgentResult) -> None:
+    """A logprobs frame on a non-SUCCESS result is ignored; the writer's status stands."""
+    session = _logprob_rx_session()
+    session.process_aux_agent_result = MagicMock()
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    message = _make_aux_result_msg(
+        0, 42, status, kv_result_report_token=b"token-0", first_gen_log_probs=msgpack.packb(-0.5)
+    )
+    Receiver._process_aux_agent_result(receiver, b"", message)
+    session.process_aux_agent_result.assert_called_once_with(0, status, first_gen_log_probs=None)
+    assert session._first_gen_log_probs is None
+
+
+@pytest.mark.parametrize(
+    "shape", ["extra-frame", "unknown-status", "non-ascii-status", "not-submitted"]
+)
+def test_receiver_fails_the_aux_transfer_on_a_malformed_authenticated_result(shape: str) -> None:
+    """An authenticated writer's malformed result fails the transfer instead of stalling it."""
+    session = _logprob_rx_session()
+    receiver = SimpleNamespace(_get_session=lambda _rid: session)
+    message = _make_aux_result_msg(
+        0, 42, AgentResult.SUCCESS, kv_result_report_token=b"token-0", first_gen_log_probs=b""
+    )
+    if shape == "extra-frame":
+        message.append(b"")
+    else:
+        status = {
+            "unknown-status": b"NOT_A_STATUS",
+            "non-ascii-status": b"\xff",
+            "not-submitted": AgentResult.NOT_SUBMITTED.value.encode("ascii"),
+        }[shape]
+        message = message[:3] + [status] + message[4:5]
+    Receiver._process_aux_agent_result(receiver, b"", message)
+    assert session._aux_status == TaskStatus.ERROR
 
 
 def test_rx_session_wait_complete_reports_task_outcome():
@@ -946,6 +1227,7 @@ def test_pipelined_multiple_chunks_use_real_builder_and_tx_session():
         params=_make_params(rid),
         sender=_stub_sender(),
         prompt_len=16,
+        prompt_embeds_digest=None,
     )
 
     transceiver = object.__new__(KvCacheTransceiverV2)

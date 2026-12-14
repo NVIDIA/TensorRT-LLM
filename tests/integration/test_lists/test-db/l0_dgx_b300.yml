@@ -29,8 +29,6 @@ l0_dgx_b300:
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation
   - unittest/_torch/modeling/test_modeling_llama.py
-  - unittest/_torch/modeling/test_modeling_llama_min_latency.py
-  - unittest/_torch/modeling/test_modeling_gpt_oss.py
   - unittest/_torch/multi_gpu_modeling/test_deepseek.py
   # Aggregated Helix TP1 x CP2 GSM8K with BF16 KV and block reuse: a small KV
   # pool with no host tier that forces recompute-pause, and the same pool with

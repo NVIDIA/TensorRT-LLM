@@ -19,10 +19,8 @@ import functools
 import math
 import os
 import types
-from contextlib import (AbstractContextManager, ExitStack, contextmanager,
-                        nullcontext)
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
-                    Optional, Sequence, Union)
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -31,10 +29,15 @@ from torch.utils._pytree import tree_flatten
 import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
-from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, normalize_disagg_role,
-                                 prefer_pinned, str_dtype_to_binding,
-                                 torch_dtype_to_str)
+from tensorrt_llm._utils import (
+    confidential_compute_enabled,
+    get_sm_version,
+    is_sm_100f,
+    normalize_disagg_role,
+    prefer_pinned,
+    str_dtype_to_binding,
+    torch_dtype_to_str,
+)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -42,14 +45,15 @@ from tensorrt_llm.llmapi.llm_args import (
     _KV_CACHE_HOST_HELPER_FIELDS, CacheTransceiverConfig,
     CapacitySchedulerPolicy, ColdPageQuantizationCompressionConfig,
     ContextSchedulingPolicy, KVEventsConfig, KvCacheCompressionConfig,
-    KvCacheConfig, MultimodalEncoderSchedulingPolicy, PeftCacheConfig,
-    SchedulerConfig, SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs,
-    WaitingQueuePolicy)
+    KvCacheConfig, LoadFormat, MultimodalEncoderSchedulingPolicy,
+    PeftCacheConfig, SchedulerConfig, SparseAttentionConfig, SpeculativeConfig,
+    TorchLlmArgs, WaitingQueuePolicy)
 # isort: on
 from tensorrt_llm._torch.peft.lora.config import (
-    LoraConfig, get_default_trtllm_modules_to_hf_modules)
-from tensorrt_llm._torch.peft.lora.manager import (load_torch_lora,
-                                                   supports_native_fp8_lora)
+    LoraConfig,
+    get_default_trtllm_modules_to_hf_modules,
+)
+from tensorrt_llm._torch.peft.lora.manager import load_torch_lora, supports_native_fp8_lora
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -58,73 +62,105 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
-from ..attention.backends.sparse.params import \
-    get_indexer_mqa_logits_workspace_bytes
-from ..disaggregation.kv_cache_transceiver import (AttentionTypeCpp,
-                                                   create_kv_cache_transceiver)
+from ..attention.backends.sparse.params import get_indexer_mqa_logits_workspace_bytes
+from ..disaggregation.kv_cache_transceiver import AttentionTypeCpp, create_kv_cache_transceiver
 from ..distributed.communicator import Distributed, ReduceOp
 from ..hostfunc import set_low_latency_dispatch
 from ..memory.monitor import names as monitor_names
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import startup as monitor_startup
-from ..memory.monitor.providers.kv_cache import (KvCacheProviderV1,
-                                                 KvCacheProviderV2)
+from ..memory.monitor.providers.kv_cache import KvCacheProviderV1, KvCacheProviderV2
 from ..model_config import ModelConfig, _get_kv_cache_layer_specs
-from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
-                                                _active_encoder_layout,
-                                                _run_encoder_on_replica)
-from ..models.modeling_utils import (declares_recurrent_state,
-                                     resolve_model_class,
-                                     resolve_recurrent_kv_cache_manager_cls,
-                                     resolve_recurrent_state_spec)
+from ..models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    _active_encoder_layout,
+    _run_encoder_on_replica,
+)
+from ..models.modeling_utils import (
+    declares_recurrent_state,
+    get_model_config_recurrent_state_spec,
+    resolve_model_class,
+    resolve_recurrent_kv_cache_manager_cls,
+)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
-from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
-                           get_num_extra_kv_tokens, get_num_spec_layers,
-                           get_spec_decoder, should_use_separate_draft_kv_cache)
-from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
-                                            dflash_trtllm_supports_page_size)
-from ..speculative.spec_sampler_base import (
-    SpecSampler, model_target_logprobs_unsupported_reason)
+from ..speculative import (
+    draft_prompt_lookahead,
+    get_draft_block_width,
+    get_num_extra_kv_tokens,
+    get_num_spec_layers,
+    get_spec_decoder,
+    should_use_separate_draft_kv_cache,
+)
+from ..speculative.dflash_attention import (
+    DFLASH_FOLDED_DECODE_LOWERING,
+    dflash_trtllm_supports_page_size,
+)
+from ..speculative.spec_sampler_base import SpecSampler, model_target_logprobs_unsupported_reason
 from ..virtual_memory import preserve_contents
 from . import config_utils
-from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
-                           extract_mamba_kv_cache_params,
-                           get_layer_attention_window, is_decode_only,
-                           is_hybrid_linear, is_kimi_linear, is_mla,
-                           resolve_vocab_size, uses_vswa_kv_cache_layout)
+from .config_utils import (
+    MambaKVCacheParams,
+    _is_sliding_attention_layer,
+    extract_mamba_kv_cache_params,
+    get_layer_attention_window,
+    is_decode_only,
+    is_hybrid_linear,
+    is_kimi_linear,
+    is_mla,
+    resolve_vocab_size,
+    uses_vswa_kv_cache_layout,
+)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
-                                use_mrope)
+from .engine.multimodal import _set_mm_encoder_capacity, is_multimodal, use_mrope
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
-from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
-                                           KVCacheLayerOwner, KVCacheLayerSpec,
-                                           KVCacheManagerV2, Role,
-                                           _resolve_v2_max_attention_window_vec)
-from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
-                                           MambaHybridCacheManagerV2,
-                                           MixedMambaHybridCacheManager,
-                                           use_py_mamba_cache_manager)
+from .kv_cache.kv_cache_manager_v2 import (
+    DRAFT_KV_OPT_IN_KWARGS,
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
+    KVCacheManagerV2,
+    Role,
+    _resolve_v2_max_attention_window_vec,
+)
+from .kv_cache.mamba_cache_manager import (
+    CppMambaHybridCacheManager,
+    MambaHybridCacheManagerV2,
+    MixedMambaHybridCacheManager,
+    use_py_mamba_cache_manager,
+)
+from .kv_cache.mamba_cache_manager.common import (
+    resolve_mamba_layer_masks,
+    resolve_mamba_state_layout,
+)
 from .llm_request import ExecutorResponse, LlmRequestState
 from .model_engine import ModelEngine
 from .py_executor import PyExecutor, PyExecutorResources
-from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
-                               KVCacheManager, PeftCacheManager,
-                               ResourceManager, ResourceManagerType)
+from .resource_manager import (
+    BaseResourceManager,
+    KVCacheCompressionManager,
+    KVCacheManager,
+    PeftCacheManager,
+    ResourceManager,
+    ResourceManagerType,
+)
 from .runtime_hooks import runtime_hooks_of
 from .sampler import TorchSampler
 from .sampler.penalties import PenaltyStore
-from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
-                        KVCacheV2Scheduler, MultimodalEagerEncoderScheduler,
-                        MultimodalScheduler, SimpleScheduler,
-                        SimpleUnifiedScheduler)
-from .scheduler.gen_preemption import (headroom_for_args,
-                                       unsupported_headroom_reason)
+from .scheduler import (
+    BindCapacityScheduler,
+    BindMicroBatchScheduler,
+    KVCacheV2Scheduler,
+    MultimodalEagerEncoderScheduler,
+    MultimodalScheduler,
+    SimpleScheduler,
+    SimpleUnifiedScheduler,
+)
+from .scheduler.gen_preemption import headroom_for_args, unsupported_headroom_reason
 from .seq_slot_manager import SeqSlotManager
 
 if TYPE_CHECKING:
@@ -376,7 +412,7 @@ def get_kv_cache_manager_cls(
         # A missing declaration counts no recurrent layer, which the routes
         # below take for a model without recurrent layers.
         if (model_config.get_num_mamba_layers() == 0
-                and not declares_recurrent_state(config)):
+                and not declares_recurrent_state(model_config)):
             raise ValueError(
                 f"{family_cls.__name__} is declared for this hybrid Mamba / "
                 "linear-attention config, but its model class declares no "
@@ -414,8 +450,7 @@ def get_kv_cache_manager_cls(
                     f"{getattr(config, 'model_type', None)!r}).")
             _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
             return family_cls
-        from ..attention.backends.fp4_mla.cache_manager import \
-            Fp4MlaKVCacheManagerV2
+        from ..attention.backends.fp4_mla.cache_manager import Fp4MlaKVCacheManagerV2
 
         return Fp4MlaKVCacheManagerV2
     use_v2 = kv_cache_config.use_kv_cache_manager_v2 is True
@@ -782,8 +817,7 @@ def get_attention_workspace_fixed_bytes(model_config, mapping,
     if config_utils.is_glm5_next(model_config.pretrained_config):
         # glm5_next layers select the glm_kpool sparse backend themselves, so
         # model_config carries no sparse_attention_config naming it.
-        from ..attention.backends.sparse.glm_kpool import \
-            GlmKpoolSparseAttention as backend
+        from ..attention.backends.sparse.glm_kpool import GlmKpoolSparseAttention as backend
     return backend.runtime_workspace_fixed_bytes(model_config, mapping,
                                                  **capacities)
 
@@ -1085,7 +1119,7 @@ def _derive_v2_layer_type_attention_windows(
             config, max_seq_len)
     if derived_windows is None:
         return None
-    if declares_recurrent_state(config):
+    if declares_recurrent_state(model_config):
         return None
     pool_ratio = kv_cache_config.pool_ratio
     num_layer_groups = len(set(derived_windows))
@@ -1147,7 +1181,8 @@ def _get_num_pool_groups_for_estimation(
             model_config):
         attention_windows = _derive_v2_layer_type_attention_windows(
             kv_cache_config, KVCacheManagerV2, model_config, max_seq_len)
-    if attention_windows is not None and not declares_recurrent_state(config):
+    if attention_windows is not None and not declares_recurrent_state(
+            model_config):
         normalized_windows = _normalize_attention_windows(
             attention_windows, max_seq_len)
         return 1 if normalized_windows is None else len(set(normalized_windows))
@@ -1497,7 +1532,7 @@ class KvCacheCreator:
                 self._model_engine.model).kv_cache_manager_cls is not None)
         cls = self._validate_or_fallback_kv_cache_manager_v2(
             cls, model_config, kv_cache_config)
-        is_hybrid = declares_recurrent_state(model_config.pretrained_config)
+        is_hybrid = declares_recurrent_state(model_config)
         if is_hybrid:
             logger.info_once(
                 f"Selected hybrid KV cache manager: {cls.__name__}",
@@ -1535,7 +1570,7 @@ class KvCacheCreator:
             fp4_mla = (sparse_attn_config is None and is_mla(config)
                        and quant_config is not None
                        and quant_config.quant_mode.has_fp4_kv_cache())
-            is_hybrid = declares_recurrent_state(config)
+            is_hybrid = declares_recurrent_state(model_config)
             incompat = kv_cache_manager_v2_incompatible_features(
                 self._max_beam_width)
             # Sparse attention with its own KV cache manager: ModelEngine only
@@ -3913,7 +3948,9 @@ class KvCacheCreator:
         full-length mirrors instead.
         """
         from .kv_cache.kv_cache_manager_v2 import (
-            _compute_index_mapper_capacity, _get_generation_kv_capacity)
+            _compute_index_mapper_capacity,
+            _get_generation_kv_capacity,
+        )
         if per_token_cost.slope <= 0 or per_token_cost.intercept != 0:
             # A windowed cost (slope 0, fixed part) would fund the pool with
             # zero bytes and the executor would fail to create the KV cache.
@@ -5456,8 +5493,7 @@ def _create_kv_cache_manager(
             "publishing requires KV cache manager V2; events will not be "
             f"published for {kv_cache_manager_cls.__name__}.")
 
-    recurrent_state_spec = resolve_recurrent_state_spec(
-        config, quant_config=quant_config)
+    recurrent_state_spec = get_model_config_recurrent_state_spec(_model_config)
     if recurrent_state_spec is not None:
         # One construction for every recurrent family. It precedes the
         # is_mla(...) route: the Kimi K3 and GLM5-next configs carry MLA
@@ -5467,29 +5503,39 @@ def _create_kv_cache_manager(
         if max_beam_width > 1:
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
-        mamba_params = extract_mamba_kv_cache_params(
-            config,
-            spec_config=spec_config,
-            quant_config=quant_config,
-            ssm_state_pool_geometry=getattr(_model_config,
-                                            "ssm_state_pool_geometry", None),
-        )
-        mamba_layer_mask, full_attention_layer_mask = (
-            _get_mamba_cache_layer_masks(
-                mamba_params,
-                mapping,
-                spec_config,
-                is_draft,
-            ))
         model = model_engine.model if model_engine is not None else None
-        # V2 family managers take MambaKVCacheParams and derive their own
-        # attention geometry and options in __init__ from model_config, model
-        # and sparse_attention_config; V1 hybrid managers resolve them in
+        # V2 family managers take a resolved MambaStateLayout and derive their
+        # own attention geometry and options in __init__ from model_config,
+        # model and sparse_attention_config; V1 hybrid managers resolve them in
         # legacy.py.
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            kv_cache_manager = construct_manager(
-                mamba_params=mamba_params,
+            use_separate_draft_kv_cache = (
+                not mapping.enable_attention_dp
+                and should_use_separate_draft_kv_cache(spec_config))
+            mamba_layer_mask, full_attention_layer_mask = (
+                resolve_mamba_layer_masks(
+                    recurrent_state_spec,
+                    spec_config=spec_config,
+                    is_draft=is_draft,
+                    use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+                ))
+            num_appended_attention_layers = (
+                len(layer_specs) if layer_specs
+                and kv_cache_manager_cls.accepts_appended_draft_layers() else 0)
+            state_layout = resolve_mamba_state_layout(
+                recurrent_state_spec,
+                mapping,
                 mamba_layer_mask=mamba_layer_mask,
+                full_attention_layer_mask=full_attention_layer_mask,
+                max_batch_size=max_batch_size,
+                spec_config=spec_config,
+                num_reserved_index_slots=manager_extra_kwargs.get(
+                    "num_reserved_index_slots", 0),
+                is_disagg=is_disagg,
+                num_appended_attention_layers=num_appended_attention_layers,
+            )
+            kv_cache_manager = construct_manager(
+                state_layout=state_layout,
                 kv_cache_config=kv_cache_config,
                 kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
                 CacheType.SELF,
@@ -5512,8 +5558,16 @@ def _create_kv_cache_manager(
                 **manager_extra_kwargs,
             )
         else:
-            from .kv_cache.mamba_cache_manager.legacy import \
-                legacy_recurrent_manager_arguments
+            mamba_params = extract_mamba_kv_cache_params(
+                _model_config, spec_config=spec_config)
+            mamba_layer_mask, full_attention_layer_mask = (
+                _get_mamba_cache_layer_masks(
+                    mamba_params,
+                    mapping,
+                    spec_config,
+                    is_draft,
+                ))
+            from .kv_cache.mamba_cache_manager.legacy import legacy_recurrent_manager_arguments
             (attention_cache_type, attention_num_kv_heads, attention_head_dim,
              family_kwargs) = legacy_recurrent_manager_arguments(
                  kv_cache_manager_cls,
@@ -5714,8 +5768,7 @@ def _validate_fractional_turboquant_kv_layout(bits: float,
         layout = "attn_backend='VANILLA'"
     sparse = model_config.sparse_attention_config
     if getattr(sparse, "algorithm", None) == "minimax_m3":
-        from ..attention.backends.sparse.minimax_m3 import \
-            MiniMaxM3KVCacheManagerV2
+        from ..attention.backends.sparse.minimax_m3 import MiniMaxM3KVCacheManagerV2
         dtype = tensorrt_llm.bindings.DataType.FP8 if active_kv_is_fp8 else None
         if not MiniMaxM3KVCacheManagerV2.main_kv_is_head_major(sparse, dtype):
             layout = ("MiniMax-M3 sparse attention with the triton "
@@ -5773,8 +5826,9 @@ def create_kv_cache_compression_manager(
                 _validate_fractional_turboquant_kv_layout(
                     config.turboquant_bits, model_config, active_kv_is_fp8)
             # The TurboQuant codec imports Triton; keep executor startup lazy.
-            from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import \
-                TurboQuantColdPageQuantizationCompression
+            from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
+                TurboQuantColdPageQuantizationCompression,
+            )
 
             return TurboQuantColdPageQuantizationCompression(
                 config, pretrained_config=model_config.pretrained_config)
@@ -5786,8 +5840,9 @@ def create_kv_cache_compression_manager(
 
         validate_kv_cache_compression_compatibility(config, kv_cache_config,
                                                     model_engine.spec_config)
-        from ..kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import \
-            Nvfp4ColdPageQuantizationCompression
+        from ..kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import (
+            Nvfp4ColdPageQuantizationCompression,
+        )
 
         return Nvfp4ColdPageQuantizationCompression(
             config,
@@ -5798,8 +5853,7 @@ def create_kv_cache_compression_manager(
         validate_kv_cache_compression_compatibility(config, kv_cache_config,
                                                     model_engine.spec_config)
         # TriAttention imports CuTe/CUTLASS; keep normal executor startup lazy.
-        from ..kv_cache_compression.triattention.triattention import \
-            TriAttentionCompressionManager
+        from ..kv_cache_compression.triattention.triattention import TriAttentionCompressionManager
 
         return TriAttentionCompressionManager(
             config,
@@ -6695,7 +6749,9 @@ def instantiate_sampler(
                 sampler.stores_on_side_stream = True
         return sampler
 
-    return TorchSampler(sampler_args)
+    sampler = TorchSampler(sampler_args)
+    sampler.fail_nonfinite_logits = llm_args.load_format != LoadFormat.DUMMY
+    return sampler
 
 
 _ATTN_MODULES = frozenset({
@@ -6772,8 +6828,7 @@ def _infer_shared_expert_size_from_adapter(adapter_dir: str) -> int:
     import json
 
     try:
-        from tensorrt_llm.models.convert_utils import (get_model_path,
-                                                       load_state_dict)
+        from tensorrt_llm.models.convert_utils import get_model_path, load_state_dict
         model_path = get_model_path(adapter_dir, "adapter_model")
         if model_path is None:
             return 0

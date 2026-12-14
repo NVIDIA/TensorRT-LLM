@@ -105,13 +105,8 @@ def ensure_request_chat_template_allowed(request: Any,
 
 def _logit_bias_to_embedding_bias(
         logit_bias: Optional[Dict[str, float]],
-        vocab_size: Optional[int],
-        materialize: bool = True) -> Optional[EmbeddingBias]:
-    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling.
-
-    With ``materialize=False`` the dict is only validated and None is returned,
-    for a generator that takes ``logit_bias`` as data.
-    """
+        vocab_size: Optional[int]) -> Optional[EmbeddingBias]:
+    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling."""
     if logit_bias is None:
         return None
     if vocab_size is None:
@@ -123,8 +118,7 @@ def _logit_bias_to_embedding_bias(
     elif vocab_size <= 0:
         raise ValueError("vocab_size must be positive when logit_bias is used")
 
-    embedding_bias_dict: Optional[Dict[int,
-                                       float]] = {} if materialize else None
+    embedding_bias_dict: Dict[int, float] = {}
 
     # Apply biases for specified token IDs
     for token_str, bias in logit_bias.items():
@@ -153,12 +147,9 @@ def _logit_bias_to_embedding_bias(
             raise ValueError(
                 f"logit_bias value for token ID {token_id} must be in "
                 f"[{_LOGIT_BIAS_MIN:g}, {_LOGIT_BIAS_MAX:g}]")
-        if embedding_bias_dict is not None:
-            embedding_bias_dict[
-                token_id] = bias_value  # if several keys resolve to same token_id, last one wins
+        embedding_bias_dict[
+            token_id] = bias_value  # if several keys resolve to same token_id, last one wins
 
-    if embedding_bias_dict is None:
-        return None
     return tuple(
         sorted(embedding_bias_dict.items(),
                key=lambda idx_and_val: idx_and_val[0]))
@@ -924,7 +915,6 @@ class CompletionRequest(OpenAIBaseModel):
             vocab_size: Optional[int] = None,
             gather_generation_logits: bool = False,
             backend: Optional[str] = None,
-            materialize_logit_bias: bool = True,
             external_engine: bool = False,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
         sampling_logprobs = None
@@ -1012,7 +1002,7 @@ class CompletionRequest(OpenAIBaseModel):
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size, materialize_logit_bias),
+                self.logit_bias, vocab_size),
 
             # completion-extra-params
             add_special_tokens=self.add_special_tokens,
@@ -1570,7 +1560,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
             gather_generation_logits: bool = False,
             reasoning_parser: Optional[str] = None,
             backend: Optional[str] = None,
-            materialize_logit_bias: bool = True,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
         validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
@@ -1629,7 +1618,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size, materialize_logit_bias),
+                self.logit_bias, vocab_size),
 
             # chat-completion-extra-params
             add_special_tokens=self.add_special_tokens,

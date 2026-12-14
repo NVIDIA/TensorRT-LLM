@@ -438,7 +438,7 @@
 /tests/unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/kernels/fused_ops/test_rmsnorm_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/kernels/fused_ops/test_rmsnorm_residual_add.py @NVIDIA/trt-llm-runtime-devs
-/tests/unittest/_torch/moe/test_ep_group_health.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/moe/features/test_ep_group_health.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-moe-devs
 /tests/unittest/_torch/pyexecutor/kv_cache/test_kv_block_offset_overlap_race.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
 /tests/unittest/_torch/pyexecutor/kv_cache/test_kv_cache_manager_v2_device_page_table.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
 /tests/unittest/_torch/pyexecutor/kv_cache/test_kv_connector_v2_prefix.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs

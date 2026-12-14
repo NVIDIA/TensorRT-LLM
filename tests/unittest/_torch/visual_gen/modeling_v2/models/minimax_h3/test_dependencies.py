@@ -118,8 +118,8 @@ _CATALOG_PROVIDERS = {
         f"{_PRIMTS}.BlockSparseTSWrapper",
         f"{_PRIMTS}.SageAttentionConfig",
         f"{_PRIMTS}.SageAttentionParams",
-        f"{_PRIMTS}._block_sparse.config._validate_block_sparse_static_profile",
-        f"{_PRIMTS}.sage.config._validate_int8_qk_device",
+        f"{_PRIMTS}.variants.block_sparse.config.validate_block_sparse_static_profile",
+        f"{_PRIMTS}.variants.sage.config.validate_int8_qk_device",
         f"{_TORCH}.attention.kernels.sage_quant.sage_quantize",
     },
 }
