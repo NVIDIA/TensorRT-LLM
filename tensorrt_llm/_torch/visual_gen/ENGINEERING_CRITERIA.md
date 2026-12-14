@@ -23,8 +23,9 @@ end-to-end workflow.
    registered `extra_param_specs` (surfaced as `extra_params` on
    `VisualGenParams`), not top-level `VisualGenArgs` /
    `VisualGenParams` fields (§2).
-4. **Example in CI.** At least one example per active model series,
-   exercised in CI (§5).
+4. **Example in CI.** When adding a model series, run at least one
+   example in pre-merge CI. See §5 for when that example can move
+   to post-merge CI.
 5. **E2E vs reference.** One per task per checkpoint (T2I /
    T2V / TI2V) with LPIPS — or an equivalent metric — at an explicit
    threshold, comparing against a baseline image/video produced by a
@@ -142,34 +143,23 @@ Where tests live:
 
 ### Pre-merge CI placement
 
-Pre-merge CI protects fast iteration under tight GPU-hour budgets;
-post-merge carries broader platform, legacy, and heavy coverage with
-distinct regression value (truly redundant checks should be dropped
-per item 3). For `test-db` registration and split mechanics, see
-[`tests/integration/test_lists/AGENTS.md`](../../../tests/integration/test_lists/AGENTS.md).
+Follow the shared guidance on [test placement](../../../tests/AGENTS.md#test-value-and-ci-placement)
+and [hardware cost](../../../tests/AGENTS.md#minimize-runtime-and-hardware-use).
+Compare total GPU-hours and the wall time of the slowest shard when
+[splitting tests across GPU counts](../../../tests/integration/test_lists/AGENTS.md#stage-placement-and-multi-gpu-splits).
 
-1. **Right-size compute tier.** Place each test on the smallest stage
-   that meets its hardware requirements — CPU for pure logic, and
-   1-GPU, 2-GPU, or 4-GPU stages rather than 8-GPU nodes for smaller
-   tests. Split mixed multi-GPU files instead of running the whole file
-   on a larger node.
-2. **Bound pre-merge cost.** Evaluate both total GPU-hours and
-   critical-path wall time. Split oversized tests into smaller,
-   focused checks, or move expensive checks with distinct regression
-   value to post-merge — such as heavy full-weight E2E runs, long
-   quality gates, or secondary task variants (for example, keeping one
-   of T2V/I2V in pre-merge when both share the same architecture).
-3. **One primary platform per coverage path.** When multiple GPU
-   platforms exercise the same code path with no hardware- or
-   kernel-coverage difference (for example, B200 vs VR200), keep one
-   primary target platform in pre-merge and run secondary or older
-   platforms in post-merge. Retain an extra platform in pre-merge only
-   for distinct hardware- or kernel-specific regressions that must
-   block merges.
-4. **Focus pre-merge on active priority models.** Keep pre-merge
-   budget on active P0 model series and core shared features. Once a
-   newer generation supersedes an older model, demote
-   legacy-model-specific tests to post-merge — or retire them (along
-   with superseded examples) when they no longer add distinct coverage
-   — retaining only irreplaceable shared-feature guards in pre-merge
-   until migrated to an active model.
+- **Model series.** A series is active until a newer generation in
+  the same family supersedes it. Keep at least one example per active
+  series in pre-merge CI. For a superseded series, move model-specific
+  checks to post-merge CI. Keep any unique guard for a shared feature
+  in pre-merge until an active model covers it.
+- **Coverage to preserve.** Keep at least one example in CI for each
+  supported series and the reference comparison for every task of
+  every supported checkpoint (§1). Retire redundant tests or examples
+  only if this coverage remains. For example, if T2V and I2V share
+  the same path, one can run post-merge as long as both still get
+  their reference checks.
+- **Hardware coverage.** Compare the kernels each platform exercises.
+  Use one pre-merge platform for equivalent paths. A B200 run
+  cannot cover an SM107-specific path on VR200. Keep both in
+  pre-merge when a regression on either path must block the merge.

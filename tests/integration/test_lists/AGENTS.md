@@ -52,8 +52,10 @@ and native C++ wrappers keep their own case selectors and launch requirements.
 
 - **Avoid duplicate execution.** Reuse an existing file or parent-directory
   entry when its markers and options already select the case. Each `unittest`
-  entry launches a separate inner pytest run; group compatible cases from the
-  same file into one entry per stage to share process-local setup.
+  entry launches a separate inner pytest run. Group compatible cases from the
+  same file in one entry per stage to share setup. For a subset, use a positive
+  selector such as `file.py -k "test_a or test_b"` or one node ID per entry.
+  With several space-separated node IDs, CBTS can miss changes to later IDs.
 - **Preserve execution boundaries.** Keep intentional partial selectors,
   multi-rank launchers, and required `ISOLATION` boundaries. `ISOLATION`
   separates only the outer test-list entry; it does not isolate inner unit tests
@@ -72,13 +74,20 @@ and native C++ wrappers keep their own case selectors and launch requirements.
 Applies when adding or moving `test-db/*.yml` entries across GPU counts,
 orchestrators, or `pre_merge` / `post_merge` stages.
 
-- **Future-proof multi-GPU splits.** Prefer one registered positive GPU-count
-  marker per hardware tier (such as `-m "gpu2"` and `-m "gpu4"`). When markers
-  cannot express the intended split, use explicit allowlists or node IDs rather
-  than negated `-k "not (...)"` expressions (which can interact poorly with
-  CBTS selector matching, and never put a negated complement on a smaller GPU
-  stage where newly added larger-world tests would silently `pytest.skip`).
-  Verify both CBTS-filtered test-db output and pytest collection on each stage.
+- **Check the split as a whole.** Compare collected node IDs across stages
+  with the intended suite. Check for gaps, duplicates and hardware skips
+  with the stage filters applied. Also inspect the CBTS-filtered test lists.
+- **Account for unmarked cases.** For a file split between two and four GPUs
+  with no larger cases, use `-m "gpu2"` on two GPUs and `-m "not gpu2"` on four.
+  This keeps unmarked cases in CI. Put a catch-all only on the largest
+  stage in the split.
+  With positive selectors on every stage, verify that every new case matches
+  one. Prefer positive `-k` selectors because CBTS may misinterpret negation.
+- **Use GPU decorators on test functions.** In `tests/unittest`,
+  [the test utilities](../../unittest/utils/util.py) wrap `pytest.mark.gpu2`
+  and `pytest.mark.gpu4` with GPU-count checks. Passing these decorators to
+  `pytest.param(marks=...)` breaks collection. For a mixed parameter matrix,
+  split out the cases that need a decorator and share the test logic.
 - **Prevent unintended duplicate runs across orchestrators.** Omitted
   `orchestrator` terms match both MPI and Ray stages. Set an explicit
   `orchestrator` term (`mpi` or `ray`) on any `test-db` block that would
