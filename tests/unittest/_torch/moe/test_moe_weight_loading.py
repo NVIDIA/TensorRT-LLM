@@ -167,9 +167,8 @@ def test_mxfp8_single_projection_refit_after_finalize_matches_fresh_load(leaf, b
 @mxfp8.requires_mxfp8_moe
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_fused_gate_up_proj_refit_matches_vanilla_load(backend):
-    """FUSED_GATE_UP_PROJ hands the loader transposed views of the stacked
-    checkpoint tensors; a full load and a bucketed refit from that format must
-    match a VANILLA load of the same weights bit for bit."""
+    """A bucketed FUSED_GATE_UP_PROJ refit must produce the same weights and
+    scales as a full VANILLA load, bit for bit."""
     torch.manual_seed(20260821)
     weights_a = mxfp8.expert_weights(torch.Generator(device="cuda").manual_seed(1))
     weights_b = mxfp8.expert_weights(torch.Generator(device="cuda").manual_seed(2))
