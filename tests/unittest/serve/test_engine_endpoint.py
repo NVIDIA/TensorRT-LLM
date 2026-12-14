@@ -1296,11 +1296,13 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
 
     verify = GenerationExecutorGrpcProxy._verify_tokenizer_fingerprint
 
-    def _check_thread(client: GenerationExecutorGrpcProxy) -> None:
+    def _check_thread(
+        client: GenerationExecutorGrpcProxy,
+    ) -> pb.capabilities_pb2.TokenizerFingerprint | None:
         from threading import current_thread
 
         assert current_thread() is not client._thread
-        verify(client)
+        return verify(client)
 
     monkeypatch.setattr(GenerationExecutorGrpcProxy, "_verify_tokenizer_fingerprint", _check_thread)
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):

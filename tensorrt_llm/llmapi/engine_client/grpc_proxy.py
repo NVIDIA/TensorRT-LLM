@@ -1011,7 +1011,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 timeout=min(self._ready_timeout, max(self._control_timeout, 10.0))
             )
             self._session_gen += 1
-            await asyncio.to_thread(self._verify_tokenizer_fingerprint)
+            await self._verify_session_tokenizer()
             if self._closing or self._engine_is_lost() or not self._session.connected:
                 raise EngineStartupError("Engine session closed during tokenizer verification")
         except BaseException:
@@ -1041,20 +1041,28 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._watch_health(), name="grpc-proxy-health-watcher"
             )
 
-    def _verify_tokenizer_fingerprint(self) -> None:
+    async def _verify_session_tokenizer(self) -> None:
+        checked = await asyncio.to_thread(self._verify_tokenizer_fingerprint)
+        # A capabilities notice may have replaced the snapshot while hashing the files.
+        if checked is not None and checked != self._capabilities.capabilities.tokenizer:
+            raise EngineStartupError("Engine tokenizer changed during fingerprint verification")
+
+    def _verify_tokenizer_fingerprint(self) -> pb.capabilities_pb2.TokenizerFingerprint | None:
         """Check the local tokenizer against the engine's CAP-02 fingerprint.
 
         Without local tokenizer files (``verify_tokenizer_files=False``) only the
         in-memory fields (vocab size, EOS and BOS ids) are compared.
         """
         if not self._check_fingerprint or self._tokenizer is None:
-            return
-        self._capabilities.check_tokenizer_fingerprint(
+            return None
+        snapshot = self._capabilities.capabilities
+        CapabilityCache(snapshot).check_tokenizer_fingerprint(
             self._tokenizer,
             self._hf_model_dir or None,
             tokenizer_dir=self._tokenizer_dir or None,
             verify_files=self._verify_tokenizer_files,
         )
+        return snapshot.tokenizer
 
     def _build_request_mapper(self) -> None:
         return_perf_metrics_default = self._return_perf_metrics_default()
@@ -1107,6 +1115,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             await asyncio.sleep(min(0.1, remaining))
 
     async def _on_session_reconnected(self) -> None:
+        # The reader can already push new stats while GetInfo or verification yields.
+        self._last_iter_seen_by_rank.clear()
+        self._last_load_stat_key = None
+        self._pending_stats_deque = deque()
         if self._control is not None:
             cap_gen_before = self._cap_notice_gen
             try:
@@ -1122,14 +1134,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._server_info_cache = None
         if self._closing:
             return
-        await asyncio.to_thread(self._verify_tokenizer_fingerprint)
+        await self._verify_session_tokenizer()
         if self._closing:
             return
         self._build_request_mapper()
-        self._last_iter_seen_by_rank.clear()
-        self._last_load_stat_key = None
-        # A caller racing this reset can only salvage into the previous session's deque.
-        self._pending_stats_deque = deque()
 
     def _on_session_notice(self, notice: ProtoMessage) -> None:
         typed_notice = cast("_SessionNoticeProto", notice)

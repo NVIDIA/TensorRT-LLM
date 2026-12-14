@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import atexit
+import copy
 import json
 import os
 import socket
@@ -1988,6 +1989,10 @@ class BaseLLM:
         if sampling_params is None:
             sampling_params = SamplingParams()
         if isinstance(sampling_params, SamplingParams):
+            # An earlier result may still need its model's stop tokens for
+            # detokenization. Refresh defaults on a copy when reusing parameters.
+            if sampling_params._model_eos is not None:
+                sampling_params = copy.copy(sampling_params)
             self._apply_generation_config_sampling_defaults(sampling_params)
             use_model_eos = sampling_params._uses_model_eos
             if not use_model_eos:

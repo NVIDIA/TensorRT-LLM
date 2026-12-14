@@ -3757,6 +3757,36 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     assert stale._server_info_cache is None
     assert stale._closing
 
+    async def _change_during_verification(change_eos: bool) -> None:
+        p = _make_proxy()
+        p._tokenizer = _DummyTokenizer()
+        p._last_iter_seen_by_rank = {0: 100}
+        p._capabilities.update(_make_caps())
+        p._capabilities.capabilities.tokenizer.eos_token_ids.append(2)
+        loop = asyncio.get_running_loop()
+
+        def _update() -> None:
+            caps = _make_caps()
+            caps.tokenizer.eos_token_ids.append(9 if change_eos else 2)
+            p._capabilities.update(caps)
+            p._collect_new_iteration_stats([pb.stats_pb2.IterationStats(iter=1, rank=0)])
+
+        def _check() -> pb.capabilities_pb2.TokenizerFingerprint:
+            checked = p._capabilities.capabilities.tokenizer
+            loop.call_soon_threadsafe(_update)
+            return checked
+
+        p._verify_tokenizer_fingerprint = _check
+        if change_eos:
+            with pytest.raises(EngineStartupError, match="tokenizer changed"):
+                await p._on_session_reconnected()
+        else:
+            await p._on_session_reconnected()
+        assert p._last_iter_seen_by_rank == {0: 1}
+
+    asyncio.run(_change_during_verification(False))
+    asyncio.run(_change_during_verification(True))
+
     # A decode failure drops the fragment state of every sequence of that request.
     leaking = _make_proxy()
     leaking._thread = threading.current_thread()
