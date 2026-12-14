@@ -279,11 +279,13 @@ public:
     //! allocation granularity). Safe while ACTIVE KvCaches exist: shrinking only drops tail
     //! DROPPABLE pages (regardless of retention priority and without offloading them to colder
     //! tiers) and free slots above the highest non-droppable local slot index (respecting each pool
-    //! group's minimum slot floor), and expanding grows tail backing without relocating pages,
-    //! stepping down on allocation failure and zeroing newly exposed GPU slots before publishing
-    //! them. Returns true if the level quota reached \p targetQuota or moved toward it.
-    bool adjustCacheLevelBestEfforts(
-        CacheLevel level, size_t targetQuota, TypedVec<PoolGroupIndex, float> const& ratioList);
+    //! group's minimum slot floor and optional \p extraMinSlots floor), and expanding grows tail
+    //! backing without relocating pages, stepping down on allocation failure and zeroing newly
+    //! exposed GPU slots before publishing them. Returns true if the level quota reached
+    //! \p targetQuota or moved toward it.
+    bool adjustCacheLevelBestEfforts(CacheLevel level, size_t targetQuota,
+        TypedVec<PoolGroupIndex, float> const& ratioList,
+        TypedVec<PoolGroupIndex, SlotCount> const& extraMinSlots = {});
     void shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
         std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId = LocalityDomainId{0});
     //! Non-relocating tail shrink of one (poolGroup, localityDomain) toward \p minTargetSlots. Drops only tail

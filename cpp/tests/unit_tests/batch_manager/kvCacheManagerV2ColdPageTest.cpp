@@ -1951,6 +1951,22 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         EXPECT_TRUE(manager->resize(kHotLevel, unalignedTarget, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(kHotLevel), firstUnalignedQuota);
 
+        // Optional hot-level minBatchConstraints floor prevents shrinking below one max-length request.
+        EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+        BatchDesc minReqBatch;
+        KVCacheDesc minReqDesc;
+        minReqDesc.capacity = config.tokensPerBlock * 24;
+        minReqDesc.historyLength = 0;
+        minReqBatch.kvCaches.push_back(minReqDesc);
+        EXPECT_TRUE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true, {minReqBatch}));
+        SlotCount const flooredSlots = storage.getStatistics(kHotLevel, pgIdx).total;
+        EXPECT_GE(flooredSlots, 24);
+        EXPECT_LT(manager->getQuota(kHotLevel), initialQuota);
+        // Already at the floor: another shrink with the same floor refuses without dropping pages.
+        EXPECT_FALSE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true, {minReqBatch}));
+        EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx).total, flooredSlots);
+
         // Poison the highest slot before shrinking further, then regrow and verify zeroing.
         SlotCount const slotsBeforePoison = storage.getStatistics(kHotLevel, pgIdx).total;
         SlotId const tailSlot{slotsBeforePoison - 1};

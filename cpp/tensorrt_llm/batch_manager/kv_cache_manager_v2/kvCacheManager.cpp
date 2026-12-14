@@ -1441,7 +1441,8 @@ TypedVec<CacheGroupId, std::vector<BufferId>> KvCacheManager::bufferGrouping() c
 
 // ---- Resize ---------------------------------------------------------------
 
-bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
+bool KvCacheManager::resize(
+    CacheLevel level, size_t quota, bool bestEfforts, std::vector<BatchDesc> const& minBatchConstraints)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
@@ -1453,7 +1454,21 @@ bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
             // Keep the current pool-group ratio during best-effort live resize so we only move
             // capacities monotonically in the requested direction without rebalancing across groups.
             auto const ratioList = mStorage->getRatioList(level);
-            return mStorage->adjustCacheLevelBestEfforts(level, quota, ratioList);
+            TypedVec<PoolGroupIndex, SlotCount> extraMinSlots;
+            if (level == kHotLevel && !minBatchConstraints.empty())
+            {
+                extraMinSlots = TypedVec<PoolGroupIndex, SlotCount>(mStorage->numPoolGroups(kHotLevel), SlotCount{0});
+                for (auto const& batch : minBatchConstraints)
+                {
+                    auto const slots = mStorage->computePoolGroupSlotsForBatch(
+                        batch, mConfig.tokensPerBlock, mConfig.swaScratchReuse);
+                    for (PoolGroupIndex pgIdx{0}; pgIdx < slots.size(); ++pgIdx)
+                    {
+                        extraMinSlots[pgIdx] = std::max(extraMinSlots[pgIdx], slots[pgIdx]);
+                    }
+                }
+            }
+            return mStorage->adjustCacheLevelBestEfforts(level, quota, ratioList, extraMinSlots);
         }
         catch (OutOfMemoryError const& e)
         {

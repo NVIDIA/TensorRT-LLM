@@ -5859,8 +5859,8 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     return newNumSlots;
 }
 
-bool StorageManager::adjustCacheLevelBestEfforts(
-    CacheLevel level, size_t targetQuota, TypedVec<PoolGroupIndex, float> const& ratioList)
+bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t targetQuota,
+    TypedVec<PoolGroupIndex, float> const& ratioList, TypedVec<PoolGroupIndex, SlotCount> const& extraMinSlots)
 {
     auto& lvlStorage = *mLevels.at(level).storage;
     size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
@@ -5958,7 +5958,12 @@ bool StorageManager::adjustCacheLevelBestEfforts(
             {
                 continue;
             }
-            SlotCount const target = std::max(desiredSlots[pgIdx], minSlots[pgIdx]);
+            SlotCount floorSlots = minSlots[pgIdx];
+            if (pgIdx < extraMinSlots.size())
+            {
+                floorSlots = std::max(floorSlots, extraMinSlots[pgIdx]);
+            }
+            SlotCount const target = std::max(desiredSlots[pgIdx], floorSlots);
             for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
             {
                 SlotCount const prevSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
