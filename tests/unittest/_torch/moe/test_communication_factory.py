@@ -474,7 +474,7 @@ def test_nccl_ep_dispatch_window(monkeypatch: pytest.MonkeyPatch, window_availab
     comm.num_local_experts = comm.max_top_k = 1
     comm.max_tokens_per_rank = comm.max_recv_tokens = 1
     comm.hidden_size = 4
-    comm.use_fp8 = comm.uses_internal_fp8_dispatch = False
+    comm.uses_internal_fp8_dispatch = False
     comm._ctx = None
     comm.set_quant_config(None)
     comm._dispatch_state = {}

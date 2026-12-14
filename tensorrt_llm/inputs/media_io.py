@@ -271,10 +271,15 @@ def _validate_url(url: str) -> None:
     rejection (scheme, hostname, and multicast checks still apply); see
     ``_ALLOW_PRIVATE_URLS_ENV`` above for the security tradeoff.
 
+    Backslashes are always rejected because the validator and HTTP client can
+    interpret the URL authority differently.
+
     Async fetches repeat the address check in the resolver used by their TCP
     connector, so the address admitted here cannot be replaced with an unsafe
     one before connection.
     """
+    if "\\" in url:
+        raise RuntimeError("Backslashes are not allowed in media URLs")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise RuntimeError(f"Only http and https URLs are allowed, got: {parsed.scheme!r}")
@@ -1610,7 +1615,11 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
             decoded = _decode_jpeg_image(data)
             if decoded is not None:
                 return self._postprocess_decoded(decoded)
-        return self._postprocess(_load_and_convert_image(BytesIO(data)))
+        try:
+            image = _load_and_convert_image(BytesIO(data))
+        except OSError:
+            raise ValueError("Invalid image data") from None
+        return self._postprocess(image)
 
     def load_base64(
         self, media_type: str, data: str
@@ -1638,7 +1647,10 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
             )
 
     def load_bytes(self, data: bytes) -> Tuple[np.ndarray, int]:
-        return self._read(BytesIO(data))
+        try:
+            return self._read(BytesIO(data))
+        except soundfile.LibsndfileError:
+            raise ValueError("Invalid audio data") from None
 
     def load_base64(self, media_type: str, data: str) -> Tuple[np.ndarray, int]:
         return self.load_bytes(_decode_base64_with_limit(data))

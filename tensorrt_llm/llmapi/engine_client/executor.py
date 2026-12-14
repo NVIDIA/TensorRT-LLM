@@ -78,6 +78,7 @@ class CppExecutorError(RuntimeError):
 
 
 class GenerationExecutor(ABC):
+    is_external_grpc_engine: bool = False
 
     def __init__(self,
                  num_postprocess_workers: int = 0,
@@ -703,6 +704,8 @@ class GenerationExecutor(ABC):
                 hf_model_dir=hf_model_dir,
                 tokenizer_dir=resolved_tok_dir,
                 verify_tokenizer_files=verify_tokenizer_files,
+                generation_eos_token_ids=args.get("generation_eos_token_ids",
+                                                  ()),
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
                 postproc_worker_config=postproc_worker_config,

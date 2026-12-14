@@ -29,8 +29,8 @@ declaration is found and what else a recurrent family provides.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
@@ -46,6 +46,7 @@ __all__ = [
     "PlaneShard",
     "RecurrentStateSpec",
     "StatePlaneSpec",
+    "build_mamba_layer_masks",
     "mamba_params_from_recurrent_state_spec",
     "recurrent_state_spec_from_mamba_params",
 ]
@@ -81,17 +82,41 @@ class StatePlaneSpec:
 
     Attributes:
         role: Buffer role of the plane.
-        shape: Shape of one slot, before any split across ranks.
-        dtype: Element type.
+        shape: Physical storage shape of one slot, before any split across ranks.
+        dtype: Element type of the backing buffer.
         shard: How the ranks that share a request split the plane.
+        encoding: Optional target-defined storage encoding identifier when the backing tensor
+            packs state differently from the plain logical layout (e.g. quantized codes with
+            inline scales). ``None`` denotes the standard unpacked layout.
+        logical_shape: Logical (unpacked) shape of one slot when ``encoding`` packs the plane
+            into a different physical ``shape``. ``None`` means ``shape`` is also the logical
+            shape.
     """
 
     role: DataRole
     shape: tuple[int, ...]
     dtype: torch.dtype
     shard: PlaneShard = PlaneShard()
+    encoding: str | None = None
+    logical_shape: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
+        if any(dim <= 0 for dim in self.shape):
+            raise ValueError(f"Plane {self.role!r} shape must be positive: {self.shape}")
+        if self.encoding is not None and not self.encoding:
+            raise ValueError(f"Plane {self.role!r} encoding must be a non-empty string or None")
+        if self.logical_shape is not None:
+            if any(dim <= 0 for dim in self.logical_shape):
+                raise ValueError(
+                    f"Plane {self.role!r} logical_shape must be positive: {self.logical_shape}"
+                )
+            if self.encoding is None:
+                raise ValueError(
+                    f"Plane {self.role!r} declares logical_shape={self.logical_shape} without an "
+                    "encoding"
+                )
+            if self.logical_shape == self.shape:
+                object.__setattr__(self, "logical_shape", None)
         axis, sections = self.shard.axis, self.shard.sections
         if axis is None:
             if sections:
@@ -106,9 +131,25 @@ class StatePlaneSpec:
                 f"Sections {sections} of plane {self.role!r} do not add up to its sharded "
                 f"axis of size {self.shape[axis]}"
             )
+        if self.logical_shape is not None:
+            if not 0 <= axis < len(self.logical_shape):
+                raise ValueError(
+                    f"Plane {self.role!r} is sharded on axis {axis}, outside its logical_shape "
+                    f"{self.logical_shape}"
+                )
+            if self.logical_shape[axis] != self.shape[axis]:
+                raise ValueError(
+                    f"Plane {self.role!r} sharded axis {axis} size ({self.shape[axis]}) must "
+                    f"match logical_shape ({self.logical_shape[axis]})"
+                )
+
+    @property
+    def effective_logical_shape(self) -> tuple[int, ...]:
+        """Logical per-slot shape of this plane, defaulting to ``shape`` when unpacked."""
+        return self.logical_shape if self.logical_shape is not None else self.shape
 
     def local_shape(self, num_shards: int) -> tuple[int, ...]:
-        """Return the shape of one slot on one of ``num_shards`` ranks sharing a request."""
+        """Return the physical shape of one slot on one of ``num_shards`` ranks."""
         axis = self.shard.axis
         if axis is None:
             return self.shape
@@ -119,6 +160,20 @@ class StatePlaneSpec:
                 "cannot split evenly"
             )
         return self.shape[:axis] + (size // num_shards,) + self.shape[axis + 1 :]
+
+    def local_logical_shape(self, num_shards: int) -> tuple[int, ...]:
+        """Return the logical (unpacked) shape of one slot on one of ``num_shards`` ranks."""
+        logical = self.effective_logical_shape
+        axis = self.shard.axis
+        if axis is None:
+            return logical
+        size = logical[axis]
+        if size % num_shards != 0:
+            raise ValueError(
+                f"Axis {axis} of plane {self.role!r} has size {size}, which {num_shards} ranks "
+                "cannot split evenly"
+            )
+        return logical[:axis] + (size // num_shards,) + logical[axis + 1 :]
 
     def local_sections(self, num_shards: int) -> tuple[int, ...]:
         """Return the section sizes on one of ``num_shards`` ranks sharing a request.
@@ -143,6 +198,13 @@ class LayerStateSpec:
         if len(set(roles)) != len(roles):
             raise ValueError(f"A layer declares a state plane role more than once: {roles}")
 
+    def plane(self, role: DataRole) -> StatePlaneSpec | None:
+        """Return the plane matching ``role`` in this layer, or ``None``."""
+        for plane in self.planes:
+            if plane.role == role:
+                return plane
+        return None
+
 
 @dataclass(frozen=True)
 class RecurrentStateSpec:
@@ -164,6 +226,76 @@ class RecurrentStateSpec:
     def attention_layer_mask(self) -> tuple[bool, ...]:
         """Whether each target-model layer keeps a KV cache."""
         return tuple(layer.kind is LayerKind.ATTENTION for layer in self.layers)
+
+    def planes_for_role(self, role: DataRole) -> tuple[StatePlaneSpec, ...]:
+        """Return all planes matching ``role`` across recurrent layers in layer order."""
+        return tuple(
+            plane
+            for layer in self.layers
+            if layer.kind is LayerKind.RECURRENT
+            if (plane := layer.plane(role)) is not None
+        )
+
+    def with_plane_storage(
+        self,
+        role: DataRole,
+        *,
+        per_shard_shape: tuple[int, ...],
+        dtype: torch.dtype,
+        encoding: str,
+    ) -> RecurrentStateSpec:
+        """Return a copy where every recurrent layer's ``role`` plane uses packed storage.
+
+        For a plane sharded along axis 0 without sections, ``per_shard_shape`` replaces the
+        trailing axes after axis 0; for an unsharded plane, ``per_shard_shape`` replaces the
+        entire physical shape. In both cases the original logical shape is preserved on
+        ``logical_shape`` whenever the physical shape changes.
+
+        Raises:
+            ValueError: If no recurrent layer declares ``role``, or if a matching plane uses
+                sharded sections or a sharded axis other than 0.
+        """
+        matched = False
+        new_layers: list[LayerStateSpec] = []
+        for layer in self.layers:
+            if layer.kind is not LayerKind.RECURRENT:
+                new_layers.append(layer)
+                continue
+            new_planes: list[StatePlaneSpec] = []
+            for plane in layer.planes:
+                if plane.role == role:
+                    matched = True
+                    if plane.shard.sections:
+                        raise ValueError(
+                            f"with_plane_storage does not support sectioned plane {plane.role!r} "
+                            f"(sections={plane.shard.sections})"
+                        )
+                    if plane.shard.axis not in (None, 0):
+                        raise ValueError(
+                            f"with_plane_storage requires shard axis None or 0 for plane "
+                            f"{plane.role!r}, got axis={plane.shard.axis}"
+                        )
+                    logical = plane.effective_logical_shape
+                    new_shape = (
+                        per_shard_shape
+                        if plane.shard.axis is None
+                        else (logical[0], *per_shard_shape)
+                    )
+                    new_planes.append(
+                        replace(
+                            plane,
+                            shape=new_shape,
+                            dtype=dtype,
+                            encoding=encoding,
+                            logical_shape=logical if new_shape != logical else None,
+                        )
+                    )
+                else:
+                    new_planes.append(plane)
+            new_layers.append(replace(layer, planes=tuple(new_planes)))
+        if not matched:
+            raise ValueError(f"No recurrent layer declares state plane role {role!r}")
+        return RecurrentStateSpec(layers=tuple(new_layers))
 
 
 def _mamba_base_planes(
@@ -196,15 +328,23 @@ def _mamba_base_planes(
         dtype=params.dtype,
         shard=PlaneShard(axis=0, sections=sections),
     )
+    ssm_logical_shape = (params.num_heads, params.head_dim, params.state_size)
+    ssm_storage_shape = (
+        (params.num_heads, *params.ssm_state_storage_shape)
+        if params.ssm_state_storage_shape is not None
+        else ssm_logical_shape
+    )
     ssm_plane = StatePlaneSpec(
         role=MambaRole.SSM_STATE,
-        shape=(params.num_heads, params.head_dim, params.state_size),
+        shape=ssm_storage_shape,
         dtype=(
             params.mamba_ssm_cache_dtype
             if params.mamba_ssm_cache_dtype is not None
             else params.dtype
         ),
         shard=PlaneShard(axis=0),
+        encoding=params.ssm_state_encoding,
+        logical_shape=(ssm_logical_shape if ssm_storage_shape != ssm_logical_shape else None),
     )
     return conv_plane, ssm_plane
 
@@ -252,6 +392,74 @@ def recurrent_state_spec_from_mamba_params(
     return RecurrentStateSpec(layers=tuple(layers))
 
 
+def build_mamba_layer_masks(
+    target_mamba_mask: Sequence[bool],
+    target_attention_mask: Sequence[bool],
+    num_draft_layers: int,
+    *,
+    is_draft: bool = False,
+    use_separate_draft_kv_cache: bool = False,
+) -> tuple[list[bool], list[bool]]:
+    """Return ``(mamba_layer_mask, full_attention_layer_mask)`` for one cache manager.
+
+    Target masks use target-model layer indices. Appended one-model draft layers use indices
+    immediately following the target layers, so a draft-only manager receives target-sized false
+    prefixes while a combined manager receives the concatenated target and draft layouts.
+    """
+    mamba = list(target_mamba_mask)
+    attention = list(target_attention_mask)
+    num_target = len(mamba)
+    draft_attention = [True] * num_draft_layers
+    if is_draft and num_draft_layers > 0:
+        return (
+            [False] * (num_target + num_draft_layers),
+            [False] * num_target + draft_attention,
+        )
+    if use_separate_draft_kv_cache:
+        return mamba, attention
+    return (
+        mamba + [False] * num_draft_layers,
+        attention + draft_attention,
+    )
+
+
+def _extract_standard_base_planes(
+    spec: RecurrentStateSpec,
+) -> tuple[StatePlaneSpec, StatePlaneSpec]:
+    """Validate and return the shared ``(CONV_STATE, SSM_STATE)`` planes of ``spec``."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
+
+    recurrent_layers = [layer for layer in spec.layers if layer.kind is LayerKind.RECURRENT]
+    if not recurrent_layers:
+        raise ValueError("A declaration without a recurrent layer carries no state geometry")
+
+    def _pair(layer: LayerStateSpec) -> tuple[StatePlaneSpec | None, StatePlaneSpec | None]:
+        return layer.plane(MambaRole.CONV_STATE), layer.plane(MambaRole.SSM_STATE)
+
+    conv, ssm = _pair(recurrent_layers[0])
+    if conv is None or ssm is None:
+        raise ValueError("A recurrent layer declares no convolution or no SSM plane")
+    if any(_pair(layer) != (conv, ssm) for layer in recurrent_layers[1:]):
+        raise ValueError("Recurrent layers declare different convolution or SSM planes")
+    ssm_logical = ssm.effective_logical_shape
+    if (
+        len(conv.shape) != 2
+        or conv.encoding is not None
+        or len(ssm.shape) != 3
+        or len(ssm_logical) != 3
+        or conv.shard.axis != 0
+        or not conv.shard.sections
+        or any(width <= 0 for width in conv.shard.sections)
+        or ssm.shard != PlaneShard(axis=0)
+        or ssm_logical[2] < 1
+    ):
+        raise ValueError(
+            f"The cache parameters cannot express the base state {conv} and {ssm}: these are not "
+            "the planes that recurrent_state_spec_from_mamba_params declares"
+        )
+    return conv, ssm
+
+
 def mamba_params_from_recurrent_state_spec(
     spec: RecurrentStateSpec, *, num_draft_layers: int = 0
 ) -> MambaKVCacheParams:
@@ -277,33 +485,24 @@ def mamba_params_from_recurrent_state_spec(
             :func:`recurrent_state_spec_from_mamba_params` declares for some parameters.
     """
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 
-    def base_planes(layer: LayerStateSpec) -> tuple[StatePlaneSpec | None, StatePlaneSpec | None]:
-        planes = {plane.role: plane for plane in layer.planes}
-        return planes.get(MambaRole.CONV_STATE), planes.get(MambaRole.SSM_STATE)
-
-    recurrent_layers = [layer for layer in spec.layers if layer.kind is LayerKind.RECURRENT]
-    if not recurrent_layers:
-        raise ValueError("A declaration without a recurrent layer carries no state geometry")
-    conv, ssm = base_planes(recurrent_layers[0])
-    if conv is None or ssm is None:
-        raise ValueError("A recurrent layer declares no convolution or no SSM plane")
-    if any(base_planes(layer) != (conv, ssm) for layer in recurrent_layers[1:]):
-        raise ValueError("Recurrent layers declare different convolution or SSM planes")
-
+    conv, ssm = _extract_standard_base_planes(spec)
     inexpressible = ValueError(
         f"The cache parameters cannot express the base state {conv} and {ssm}: these are not the "
         "planes that recurrent_state_spec_from_mamba_params declares"
     )
     sections = conv.shard.sections
-    if len(conv.shape) != 2 or len(ssm.shape) != 3 or ssm.shape[2] < 1:
-        raise inexpressible
-    num_heads, head_dim, state_size = ssm.shape
+    num_heads, head_dim, state_size = ssm.effective_logical_shape
     grouped_width = conv.shape[0] - num_heads * head_dim
     n_groups, remainder = divmod(grouped_width, 2 * state_size)
     if n_groups < 0 or remainder:
         raise inexpressible
+    storage_tail = ssm.shape[1:]
+    ssm_state_storage_shape = (
+        storage_tail
+        if ssm.encoding is not None and storage_tail != (head_dim, state_size)
+        else None
+    )
     params = MambaKVCacheParams(
         state_size=state_size,
         conv_kernel=conv.shape[1] + 1,
@@ -316,6 +515,8 @@ def mamba_params_from_recurrent_state_spec(
         num_draft_layers=num_draft_layers,
         dtype=conv.dtype,
         mamba_ssm_cache_dtype=ssm.dtype,
+        ssm_state_encoding=ssm.encoding,
+        ssm_state_storage_shape=ssm_state_storage_shape,
     )
     if (conv, ssm) not in (
         _mamba_base_planes(params, "x_b_c"),

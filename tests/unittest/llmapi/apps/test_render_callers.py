@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Protocol
 from unittest import mock
 
 import pytest
@@ -35,6 +36,14 @@ from .render_helpers import (
     make_tokenizer,
     resources,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm.serve.router import KvCacheAwareRouter
+
+
+class _Patcher(Protocol):
+    def stop(self) -> bool | None: ...
+
 
 pytestmark = pytest.mark.cpu_only
 
@@ -125,7 +134,7 @@ class _Router:
     """A KV-aware router whose tokenizer is the test tokenizer."""
 
     @staticmethod
-    def build(tokenizer, servers):
+    def build(tokenizer, servers: list[str]) -> tuple[KvCacheAwareRouter, _Patcher]:
         from tensorrt_llm.serve.router import KvCacheAwareRouter
 
         router = KvCacheAwareRouter(
@@ -138,8 +147,7 @@ class _Router:
         )
         patcher = mock.patch.object(router, "_get_tokenizer", return_value=tokenizer)
         patcher.start()
-        router._test_patcher = patcher
-        return router
+        return router, patcher
 
     @staticmethod
     def worker_fingerprint(tokenizer, reasoning_parser=None):
@@ -169,9 +177,11 @@ class _Router:
 
 @pytest.fixture
 def router(tokenizer):
-    built = _Router.build(tokenizer, ["server1", "server2"])
-    yield built
-    built._test_patcher.stop()
+    built, patcher = _Router.build(tokenizer, ["server1", "server2"])
+    try:
+        yield built
+    finally:
+        patcher.stop()
 
 
 class TestRouterWriteBack:
@@ -319,9 +329,9 @@ class TestRouterWriteBack:
         "{% if add_generation_prompt %}<assistant><think>{% endif %}"
     )
 
-    def _thinking_router(self, reasoning_parser):
+    def _thinking_router(self, reasoning_parser: str | None) -> tuple[KvCacheAwareRouter, _Patcher]:
         thinking_tokenizer = make_tokenizer(chat_template=self.THINKING_TEMPLATE)
-        built = _Router.build(thinking_tokenizer, ["server1"])
+        built, patcher = _Router.build(thinking_tokenizer, ["server1"])
         built._server_info = {
             "server1": {
                 "render_fingerprint": _Router.worker_fingerprint(
@@ -329,7 +339,7 @@ class TestRouterWriteBack:
                 )
             }
         }
-        return built
+        return built, patcher
 
     @pytest.mark.parametrize("parser", ["poolside_v1", "laguna"])
     def test_ids_are_not_forwarded_to_a_worker_whose_parser_reads_the_mode_off_the_prompt(
@@ -338,7 +348,7 @@ class TestRouterWriteBack:
         # A forwarded request is an ordinary chat request carrying prompt_token_ids: the
         # worker never sees the rendered text, so a reasoning mode read off the prompt (here a
         # template that prefills "<think>") would be lost. The worker must render it itself.
-        built = self._thinking_router(parser)
+        built, patcher = self._thinking_router(parser)
         try:
             request = chat_request()
 
@@ -347,11 +357,11 @@ class TestRouterWriteBack:
             assert ids  # still used for routing
             assert request.prompt_token_ids is None
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     @pytest.mark.parametrize("parser", [None, "qwen3", "deepseek-r1"])
     def test_ids_are_forwarded_to_a_worker_whose_parser_ignores_the_prompt(self, parser) -> None:
-        built = self._thinking_router(parser)
+        built, patcher = self._thinking_router(parser)
         try:
             request = chat_request()
 
@@ -359,10 +369,10 @@ class TestRouterWriteBack:
 
             assert request.prompt_token_ids == ids
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_a_worker_that_does_not_say_which_parser_it_runs_is_not_given_the_ids(self) -> None:
-        built = self._thinking_router(None)
+        built, patcher = self._thinking_router(None)
         try:
             info = built._server_info["server1"]["render_fingerprint"]
             del info["info"]["reasoning_parser"]
@@ -372,7 +382,7 @@ class TestRouterWriteBack:
 
             assert request.prompt_token_ids is None
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_qwen3_without_thinking_is_forwarded_to_a_qwen3_parser_worker(
         self, router, tokenizer
@@ -399,7 +409,7 @@ class TestRouterWriteBack:
         # the worker (which answers the request) rather than fail it itself.
         monkeypatch.setenv("TRTLLM_KIMI_PARAM_POLICY", "1")
         k3 = make_tokenizer(name=KIMI_K3)
-        built = _Router.build(k3, ["server1"])
+        built, patcher = _Router.build(k3, ["server1"])
         try:
             built._model_path = "/model"
             built._model_types["/model"] = "kimi_k3"
@@ -410,7 +420,7 @@ class TestRouterWriteBack:
             assert ids  # routed on the request's text
             assert request.prompt_token_ids is None  # and left to the worker, which answers it
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_the_conversation_key_does_not_depend_on_whether_ids_were_forwarded(
         self, router, tokenizer
@@ -896,6 +906,7 @@ class TestKimiK3MessagesAndCountTokens:
         from unittest.mock import AsyncMock
 
         from test_common.serve.app_factory import AggConfig, isolated_serve_env
+        from test_common.serve.fakes import FakeLLM
 
         from tensorrt_llm.serve import chat_utils
         from tensorrt_llm.serve.postprocess_handlers import chat_response_post_processor
@@ -942,6 +953,7 @@ class TestKimiK3MessagesAndCountTokens:
             server.tool_call_id_type = "random"
             server.multimodal_server_config = None
             # kimi_k3 tokenizes text through its own multimodal input processor.
+            assert isinstance(server.generator, FakeLLM)
             server.generator.input_processor = object()
             server.generator.preprocess = None
             server.generator.generate_async = generate_async

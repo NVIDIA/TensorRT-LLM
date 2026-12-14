@@ -293,6 +293,8 @@ class TestResourceManager(unittest.TestCase):
         Mock model config for testing purposes. Using values defined in peftCacheManagerTest.cpp
         """
 
+        layer_types: list[LayerType]
+
         def __init__(self):
             self.vocab_size = 0
             self.num_hidden_layers = 2
