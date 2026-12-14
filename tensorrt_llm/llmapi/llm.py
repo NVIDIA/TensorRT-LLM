@@ -1720,8 +1720,8 @@ class BaseLLM:
                                             or MultimodalParams(),
                                             multimodal_input=bound)
         if dropped_exports is not None:
-            # Reclaim them once the request is accepted. A rejected request
-            # leaves the caller's prepared inputs whole, as other checks do.
+            # Reclaim them once the request is accepted. generate_async
+            # releases the exports of a request it rejects before the submit.
             if unsubmitted_exports is None:
                 dropped_exports.release_handles()
             else:
