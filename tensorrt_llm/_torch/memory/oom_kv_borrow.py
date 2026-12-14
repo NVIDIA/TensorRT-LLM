@@ -124,8 +124,16 @@ class OomKvCacheBorrower:
         error: BaseException,
         site: str,
         device: torch.device | int | None = None,
+        report_recovery: bool = True,
     ) -> int:
-        """Record the OOM via the memory monitor and shrink KV cache GPU backing.
+        """Shrink KV cache GPU backing to relieve a runtime OOM.
+
+        When ``report_recovery`` is True (the default for direct callers),
+        immediately emits a recovered-OOM monitor report if any bytes were
+        freed. Callers that retry the failed allocation (such as
+        :func:`alloc_with_oom_kv_borrow`) pass ``report_recovery=False`` and
+        call :meth:`report_recovery` only after the retry succeeds, so a failed
+        retry preserves the fatal OOM reporting slot.
 
         Returns the number of bytes released by the KV cache manager (0 if
         borrowing is unavailable, inapplicable, or unable to reclaim any chunk).
@@ -166,23 +174,38 @@ class OomKvCacheBorrower:
                 )
                 freed_bytes = 0
 
-        # Only consume the memory monitor's fault-time OOM snapshot and rate-limit
-        # slot when the borrow actually reclaimed memory; otherwise let the
-        # re-raised OOM flow untouched to the standard fatal notify_error path.
-        if freed_bytes > 0:
-            recovery = f"borrowed {freed_bytes / (1 << 20):.1f} MiB from KV cache v2"
-            monitor_triggers.notify_recovered_oom(
-                error,
+        if freed_bytes > 0 and report_recovery:
+            self.report_recovery(
+                freed_bytes,
+                required_bytes=required_bytes,
+                error=error,
                 site=site,
-                recovery=recovery,
-                owner=self._monitor_owner,
-                background=True,
-            )
-            logger.warning(
-                f"OOM recovery at {site}: temporarily shrank KVCacheManagerV2 GPU tier by "
-                f"{freed_bytes / (1 << 20):.1f} MiB (requested {required_bytes / (1 << 20):.1f} MiB)"
             )
         return freed_bytes
+
+    def report_recovery(
+        self,
+        freed_bytes: int,
+        *,
+        required_bytes: int,
+        error: BaseException,
+        site: str,
+    ) -> None:
+        """Emit the recovered-OOM monitor report after a retry succeeds. Never raises."""
+        if freed_bytes <= 0:
+            return
+        recovery = f"borrowed {freed_bytes / (1 << 20):.1f} MiB from KV cache v2"
+        monitor_triggers.notify_recovered_oom(
+            error,
+            site=site,
+            recovery=recovery,
+            owner=self._monitor_owner,
+            background=True,
+        )
+        logger.warning(
+            f"OOM recovery at {site}: temporarily shrank KVCacheManagerV2 GPU tier by "
+            f"{freed_bytes / (1 << 20):.1f} MiB (requested {required_bytes / (1 << 20):.1f} MiB)"
+        )
 
     def restore(self) -> int:
         """Best-effort restore of previously borrowed KV cache GPU quota.
@@ -259,6 +282,7 @@ def borrow_kv_cache_on_oom(
     error: BaseException,
     site: str,
     device: torch.device | int | None = None,
+    report_recovery: bool = True,
 ) -> int:
     """Attempt to reclaim GPU memory from the active KVCacheManagerV2 after an OOM."""
     if getattr(_in_borrow, "active", False):
@@ -268,7 +292,13 @@ def borrow_kv_cache_on_oom(
         return 0
     _in_borrow.active = True
     try:
-        return borrower.borrow(required_bytes, error=error, site=site, device=device)
+        return borrower.borrow(
+            required_bytes,
+            error=error,
+            site=site,
+            device=device,
+            report_recovery=report_recovery,
+        )
     finally:
         _in_borrow.active = False
 
@@ -292,15 +322,25 @@ def alloc_with_oom_kv_borrow(
     try:
         return alloc_fn()
     except torch.OutOfMemoryError as oom_err:
+        borrower = get_active_kv_borrower()
         freed = borrow_kv_cache_on_oom(
             required_bytes,
             error=oom_err,
             site=site,
             device=device,
+            report_recovery=False,
         )
         if freed <= 0:
             raise
-        return alloc_fn()
+        result = alloc_fn()
+        if borrower is not None:
+            borrower.report_recovery(
+                freed,
+                required_bytes=required_bytes,
+                error=oom_err,
+                site=site,
+            )
+        return result
 
 
 def resize_tensor_with_oom_kv_borrow(
@@ -309,11 +349,32 @@ def resize_tensor_with_oom_kv_borrow(
     *,
     site: str,
 ) -> torch.Tensor:
-    """Grow ``tensor`` in place via ``resize_``; on OOM, borrow from KV cache v2 and retry once."""
+    """Grow ``tensor`` in place via ``resize_``; on OOM, borrow from KV cache v2 and retry once.
+
+    Grows the underlying storage before calling ``tensor.resize_`` (and restores
+    pre-attempt shape/stride metadata if ``resize_`` still raises OOM) so a
+    PyTorch CUDA ``resize_`` OOM cannot leave the tensor's logical shape updated
+    on undersized storage and cause the retry to short-circuit as a no-op.
+    """
     target_shape = (shape,) if isinstance(shape, int) else shape
-    required_bytes = math.prod(target_shape) * tensor.element_size()
+    required_bytes = (tensor.storage_offset() + math.prod(target_shape)) * tensor.element_size()
+    prev_shape = tuple(tensor.shape)
+    prev_stride = tuple(tensor.stride())
+    prev_offset = tensor.storage_offset()
+
+    def _grow() -> torch.Tensor:
+        storage = tensor.untyped_storage()
+        if storage.nbytes() < required_bytes:
+            storage.resize_(required_bytes)
+        try:
+            return tensor.resize_(target_shape)
+        except torch.OutOfMemoryError:
+            if tuple(tensor.shape) != prev_shape or tuple(tensor.stride()) != prev_stride:
+                tensor.as_strided_(prev_shape, prev_stride, prev_offset)
+            raise
+
     return alloc_with_oom_kv_borrow(
-        lambda: tensor.resize_(target_shape),
+        _grow,
         required_bytes,
         site=site,
         device=tensor.device,
