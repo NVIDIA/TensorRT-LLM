@@ -6,6 +6,7 @@ import functools
 import uuid
 from collections.abc import Sequence
 from contextlib import ExitStack
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -29,7 +30,11 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     CSA2CacheRole,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+from tensorrt_llm._torch.disaggregation.native import transfer as transfer_module
+from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import PeerIncompatibleError, RankInfoServer
+from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
@@ -55,11 +60,14 @@ def _managers(
     reuse: bool = False,
     remote_tail: bool = False,
     draft_stages: int = 0,
+    kv_cache_dtype: str = "fp8_ds_mla",
 ) -> list[CSA2CacheManager]:
     assert pp == 1  # CSA2 PP remains explicitly unsupported.
     return [
         CSA2CacheManager(
-            KvCacheConfig(max_gpu_total_bytes=128 << 20, enable_block_reuse=reuse, dtype="fp8"),
+            KvCacheConfig(
+                max_gpu_total_bytes=128 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
+            ),
             CacheType.SELFKONLY,
             num_layers=len(layout.compress_ratios),
             tokens_per_block=TOKENS_PER_BLOCK,
@@ -193,12 +201,14 @@ def _verify(
     ],
 )
 @pytest.mark.parametrize("update_before_transfer", [False, True])
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
 def test_csa2_shared_owner_kv_transfer(
     ctx_tp: int,
     gen_tp: int,
     ctx_enable_dp: bool,
     gen_enable_dp: bool,
     update_before_transfer: bool,
+    kv_cache_dtype: str,
 ) -> None:
     layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
     run_kv_transfer_test(
@@ -209,7 +219,7 @@ def test_csa2_shared_owner_kv_transfer(
         ctx_enable_dp=ctx_enable_dp,
         gen_enable_dp=gen_enable_dp,
         update_before_transfer=update_before_transfer,
-        manager_factory=functools.partial(_managers, layout=layout),
+        manager_factory=functools.partial(_managers, layout=layout, kv_cache_dtype=kv_cache_dtype),
         init_fn=_init_csa2_pool_data,
         verify_fn=_verify,
     )
@@ -265,11 +275,12 @@ def test_csa2_shared_draft_kv_handoff(monkeypatch, ctx_tp, gen_tp):
 
 
 @pytest.mark.timeout(120)
-def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
+def test_csa2_draft_handoff_recovers_after_same_endpoint_rollout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An incompatible reply remains cached until a fresh generation worker validates CTX."""
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+    recheck_delay_s = 120.0
+    monkeypatch.setattr(transfer_module, "_PEER_INCOMPATIBILITY_RECHECK_S", recheck_delay_s)
     layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
     config = CacheTransceiverConfig(
         backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
@@ -296,7 +307,7 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
             return manager, tc
 
         _, incompatible_ctx = start(0)
-        _, gen = start(3)
+        target, gen = start(3)
         endpoint = get_ctx_info_endpoint(incompatible_ctx)
         assert endpoint
         gen_req = make_request(1, LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY)
@@ -322,12 +333,15 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
         )
         assert sender.rank_info_server_endpoint == endpoint
 
-        with pytest.raises(PeerIncompatibleError, match="restart this generation worker") as cached:
+        with pytest.raises(PeerIncompatibleError) as cached:
             gen._transfer_worker.prepare_rank_info(gen_req)
         assert str(cached.value) == str(first.value)
 
-        gen.shutdown()
-        target, fresh_gen = start(3)
+        real_time = transfer_module.time
+        clock = Mock(wraps=real_time)
+        clock.monotonic.side_effect = lambda: real_time.monotonic() + recheck_delay_s
+        monkeypatch.setattr(transfer_module, "time", clock)
+        gen._transfer_worker.prepare_rank_info(gen_req)
         ctx_req = make_request(0, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
         ctx_req.py_disaggregated_params = DisaggregatedParams(
             disagg_request_id=gen_req.py_disaggregated_params.disagg_request_id
@@ -347,10 +361,10 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
         for stage, layer in enumerate(source.draft_layer_ids, start=1):
             source.get_buffers(layer, kv_layout="HND").fill_(stage)
 
-        fresh_gen.request_and_receive_async(gen_req)
+        gen.request_and_receive_async(gen_req)
         ctx.respond_and_send_async(ctx_req)
         ctx.check_context_transfer_status(None, mark_complete=True)
-        result = fresh_gen.check_gen_transfer_status(None)
+        result = gen.check_gen_transfer_status(None)
         assert result.completed_request_ids == [gen_req.py_disaggregated_params.disagg_request_id]
         _verify([prompt_len], [source], [target], 1, 1, 1, 1, False, False, [0], [1])
         assert len(source.draft_layer_ids) == 3
@@ -367,6 +381,93 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
                 src_page, dst_page = src_pages[logical], dst_pages[logical]
                 assert src_page >= 0 and dst_page >= 0
                 torch.testing.assert_close(dst[dst_page], src[src_page], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("local_dtype,peer_dtype", [("fp8", "fp8_ds_mla"), ("fp8_ds_mla", "fp8")])
+def test_csa2_transfer_rejects_mismatched_swa_layout(local_dtype, peer_dtype):
+    layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
+    managers = _managers(1, 1, False, layout, kv_cache_dtype=local_dtype)
+    try:
+        managers.extend(_managers(1, 1, False, layout, kv_cache_dtype=peer_dtype))
+        local = RankInfo.from_kv_cache_manager("local", managers[0], torch.cuda.current_device())
+        peer = RankInfo.from_kv_cache_manager("peer", managers[1], torch.cuda.current_device())
+        peer = RankInfo.from_bytes(peer.to_bytes())
+        assert local.page_table is not None
+        registrar = PeerRegistrar(local, KVRegionExtractorV1(local.page_table))
+        # The SWA records of the two dtypes differ in size, so the peer is rejected when it
+        # registers, before any request is admitted.
+        with pytest.raises(ValueError, match=r"replicated view .* kv_cache_config\.dtype") as error:
+            registrar.register(peer.instance_name, peer.instance_rank, peer)
+        assert str(CSA2CacheRole.SWA.role) in str(error.value)
+    finally:
+        for manager in managers:
+            manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("ctx_dtype,gen_dtype", [("fp8", "fp8_ds_mla"), ("fp8_ds_mla", "fp8")])
+def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
+    monkeypatch: pytest.MonkeyPatch, ctx_dtype: str, gen_dtype: str
+) -> None:
+    """A generation worker rejects a context peer of another SWA record size unregistered.
+
+    The rejection comes before the worker sends that peer its registration, and later
+    requests fail on the cached rejection.
+    """
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+    layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
+    )
+
+    with ExitStack() as workers:
+
+        def start(kv_cache_dtype: str):
+            (manager,) = _managers(1, 1, False, layout, kv_cache_dtype=kv_cache_dtype)
+            workers.callback(manager.shutdown)
+            (tc,) = create_instance_transceivers(1, 1, False, [manager], config)
+            workers.callback(tc.shutdown)
+            return tc
+
+        ctx, gen = start(ctx_dtype), start(gen_dtype)
+        endpoint = get_ctx_info_endpoint(ctx)
+        assert endpoint
+        gen_req = LlmRequest(
+            request_id=1,
+            max_new_tokens=1,
+            input_tokens=list(range(2 * TOKENS_PER_BLOCK)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        )
+        gen_req.py_disaggregated_params = DisaggregatedParams(
+            ctx_request_id=0,
+            ctx_dp_rank=0,
+            ctx_info_endpoint=endpoint,
+            disagg_request_id=uuid.uuid4().int & 0x7FFFFFFFFFFFFFFF,
+        )
+
+        registrations: list[list[bytes]] = []
+        orig_send = transfer_module.ZMQMessenger.send
+
+        def spy_send(messenger, messages, *args, **kwargs):
+            if messages and messages[0] == transfer_module.MessageType.REGISTER_RANK_INFO:
+                registrations.append(list(messages))
+            return orig_send(messenger, messages, *args, **kwargs)
+
+        monkeypatch.setattr(transfer_module.ZMQMessenger, "send", spy_send)
+        with pytest.raises(
+            PeerIncompatibleError, match=r"replicated view .* kv_cache_config\.dtype"
+        ) as first:
+            gen._transfer_worker.prepare_rank_info(gen_req)
+        assert str(CSA2CacheRole.SWA.role) in str(first.value)
+        assert len(registrations) == 0
+        with pytest.raises(PeerIncompatibleError) as cached:
+            gen._transfer_worker.prepare_rank_info(gen_req)
+        assert str(cached.value) == str(first.value)
+        assert len(registrations) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -387,8 +488,9 @@ def test_csa2_draft_handoff_requires_gen_restart_after_same_endpoint_rollout(
         )
     ],
 )
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
 def test_csa2_ced_transfer_with_generation_prefix_reuse(
-    monkeypatch, ctx_tp, gen_tp, policy, remote_tail
+    monkeypatch, ctx_tp, gen_tp, policy, remote_tail, kv_cache_dtype
 ):
     """A Global hit cannot suppress missing Encoder or private Decoder transfers."""
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
@@ -398,12 +500,16 @@ def test_csa2_ced_transfer_with_generation_prefix_reuse(
     layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
     reuse = policy != "required-no-reuse"
     draft_stages = 3 if policy == "hit" and not remote_tail and ctx_tp == gen_tp == 1 else 0
-    ctx_managers = _managers(
-        ctx_tp, 1, False, layout, reuse=reuse, remote_tail=remote_tail, draft_stages=draft_stages
+    factory = functools.partial(
+        _managers,
+        layout=layout,
+        reuse=reuse,
+        remote_tail=remote_tail,
+        kv_cache_dtype=kv_cache_dtype,
+        draft_stages=draft_stages,
     )
-    gen_managers = _managers(
-        gen_tp, 1, False, layout, reuse=reuse, remote_tail=remote_tail, draft_stages=draft_stages
-    )
+    ctx_managers = factory(ctx_tp, 1, False)
+    gen_managers = factory(gen_tp, 1, False)
     ctx_tcs, gen_tcs = [], []
     cached_tokens = 256
     prompt_len = cached_tokens + 1 + (replay_window if remote_tail else 0)

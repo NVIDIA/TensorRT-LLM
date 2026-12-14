@@ -1041,6 +1041,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         adaln_indices_i32: dict[tuple[int, int], torch.Tensor] = {}
         if timestep_plan is not None:
             cpu_pairs = cpu_timestep_plan if cpu_timestep_plan is not None else timestep_plan
+            # Steps may share one index tensor; scan each distinct tensor once.
+            index_bounds: dict[int, tuple[int, int]] = {}
             for (unique_ts, ts_idx), (cpu_unique_ts, cpu_ts_idx) in zip(
                 timestep_plan, cpu_pairs, strict=True
             ):
@@ -1049,8 +1051,11 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                         "token_tags and timestep_indices must match the packed sequence length."
                     )
                 if cpu_ts_idx.numel():
-                    idx_min = int(cpu_ts_idx.min().item())
-                    idx_max = int(cpu_ts_idx.max().item())
+                    bounds = index_bounds.get(id(cpu_ts_idx))
+                    if bounds is None:
+                        bounds = (int(cpu_ts_idx.min().item()), int(cpu_ts_idx.max().item()))
+                        index_bounds[id(cpu_ts_idx)] = bounds
+                    idx_min, idx_max = bounds
                     if idx_min < 0 or idx_max >= cpu_unique_ts.shape[0]:
                         raise ValueError(
                             "timestep_indices contains an index outside the timestep table."

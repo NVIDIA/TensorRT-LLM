@@ -36,12 +36,24 @@ HEAD_DIM = 128  # channels of q, k, v and o per head
 KEY_TILE = 128  # keys of a KV tile of the attention, and of a block of the preparation passes
 INV_SQRT_HEAD_DIM = HEAD_DIM**-0.5
 QK_BLOCK = 16  # channels of an NVFP4 block of Q' / K', which has one scale: a compensation term fills whole blocks
+MXFP8_BLOCK = 32  # channels of an MXFP8 scale block (one UE8M0 scale per 32 E4M3 values)
+# Supported QK quantization formats; "nvfp4" is the default.
+QK_FORMATS = ("nvfp4", "mxfp8")
+DEFAULT_QK = "nvfp4"
 # Compensation: Q' and K' carry, after the rotated head channels, the r_q channels of the Q-residual term, the r_k
 # channels of the K-residual term (multiples of QK_BLOCK; the rank of a call is the pair (r_q, r_k)) and zero blocks
-# up to the compensation channels of the QK build: COMP_CHANNELS, or twice as many where a family's
-# max_comp_channels() offers them and r_q + r_k is above COMP_CHANNELS
+# up to the compensation channels of the QK build.
 COMP_CHANNELS = 64
-QK_ROW_BYTES = 128  # a packed token row of Q' / K': room for 256 E2M1 codes, the first qk_channels(rank) of them used
+MXFP8_COMP_CHANNELS = 64
+# Fused Q/K smoothing (prepare: qk_smoothing=True): K is centered by its sampled mean m, then channel c of Q is
+# multiplied and channel c of (K - m) divided by d_c = clamp(sqrt(rms(K_c - m_c) / rms(Q_c)), 1 / MAX_FACTOR,
+# MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
+QK_SMOOTHING_MIN_RMS = 1.0e-6
+QK_SMOOTHING_MAX_FACTOR = 32.0
+# Per-(batch, head) record of fused Q/K smoothing: d and 1 / d as BF16 [128] each, then rotated center c as FP32 [128].
+TRANSFORM_BYTES = 1024
+TRANSFORM_D, TRANSFORM_INV_D, TRANSFORM_CENTER = 0, 256, 512
+QK_ROW_BYTES = 128  # a packed token row of NVFP4 Q' / K': room for 256 E2M1 codes
 # The bases kinds of the two compensation terms: "shared", the leading eigenvectors of one weighted sum of the Gram
 # matrices of Q and K; "separate", each term on the leading eigenvectors of the other operand's Gram matrix
 BASES = ("shared", "separate")
@@ -51,17 +63,53 @@ def key_tiles(s: int) -> int:
     return (s + KEY_TILE - 1) // KEY_TILE
 
 
-def qk_channels(rank: tuple[int, int]) -> int:
-    """Return the channels of Q' and K' of the QK build that holds the compensation terms of a rank (r_q, r_k): the
-    rotated head channels, then COMP_CHANNELS compensation channels, or twice as many for terms above them."""
-    wide = rank[0] + rank[1] > COMP_CHANNELS
-    return HEAD_DIM + (2 * COMP_CHANNELS if wide else COMP_CHANNELS)
+def qk_channels(
+    rank: tuple[int, int],
+    qk: str = DEFAULT_QK,
+    *,
+    mxfp8_k: int = MXFP8_BLOCK,
+) -> int:
+    """Return the channels of Q' and K' of the QK build for `rank` and format `qk`.
+
+    * "nvfp4": 192 (up to 64 compensation channels) or 256 (up to 128 compensation channels).
+    * "mxfp8": 128 (uncompensated), 160 (up to 32 compensation channels on K=32 targets), or 192 (up to 64
+      compensation channels, or any compensated rank on K=64 targets). mxfp8_k is the K of the MXFP8 QK MMA of the
+      target (target.mxfp8_mma_k).
+    """
+    comp = rank[0] + rank[1]
+    if qk == "mxfp8":
+        if comp == 0:
+            return HEAD_DIM
+        if mxfp8_k == 64 or comp > MXFP8_BLOCK:
+            return HEAD_DIM + MXFP8_COMP_CHANNELS
+        return HEAD_DIM + MXFP8_BLOCK
+    if qk == "nvfp4":
+        wide = comp > COMP_CHANNELS
+        return HEAD_DIM + (2 * COMP_CHANNELS if wide else COMP_CHANNELS)
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
-def qk_scale_atoms(channels: int) -> int:
-    """Return the 512-byte atoms of the Q' / K' scale factors of a tile of a QK build of that many channels, one per
-    64 channels."""
-    return channels // 64
+def qk_row_bytes(channels: int, qk: str = DEFAULT_QK) -> int:
+    """Return the byte stride per head of a Q' / K' token row in global memory.
+
+    MXFP8 rows round up to a multiple of 64 bytes (128 or 192) so TMA and SMEM stay on 128B/64B swizzling
+    (K_SW128/K_SW64). Trailing bytes past `channels` are neither written nor read.
+    """
+    if qk == "mxfp8":
+        return ((channels + 63) // 64) * 64
+    if qk == "nvfp4":
+        return QK_ROW_BYTES
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
+
+
+def qk_scale_atoms(channels: int, qk: str = DEFAULT_QK) -> int:
+    """Return the 512-byte atoms of the Q' / K' scale factors of a tile of `channels` channels: one per 64 channels
+    for NVFP4 (sf_vec_size=16) and one per 128 channels for MXFP8 (sf_vec_size=32)."""
+    if qk == "mxfp8":
+        return (channels + 127) // 128
+    if qk == "nvfp4":
+        return channels // 64
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
 # The channels and the scale atoms of the QK build of COMP_CHANNELS compensation channels, the one build of the sm120
