@@ -86,6 +86,7 @@ l0_h100:
   # Qwen3.5 watermarking (Qwen3.5-35B-A3B is ~70 GB in BF16, exceeding a 24 GB A10) runs on Hopper.
   # test_beam_search.py and HW-agnostic sampler unit tests run on A10 (l0_a10) and CPU (l0_cpu).
   - unittest/_torch/sampler/test_watermark_qwen35.py
+  - unittest/_torch/speculative/test_eagle3_qwen2.py
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_fused_sampling_op.py
   - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
