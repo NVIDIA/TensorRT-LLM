@@ -275,6 +275,12 @@ class CausalChunk:
     def frames(self) -> range:
         return range(self.start, self.stop)
 
+    def video_frames(self, temporal_compression: int) -> range:
+        """The video frames of this chunk: latent frame 0 is one frame, every later one is
+        ``temporal_compression`` frames."""
+        first = 0 if self.start == 0 else temporal_compression * (self.start - 1) + 1
+        return range(first, temporal_compression * (self.stop - 1) + 1)
+
 
 def causal_chunks(num_latent_frames: int, frames_per_chunk: int) -> List[CausalChunk]:
     """Chunks of a rollout: ``[0]``, then ``frames_per_chunk`` frames each, the last clipped."""

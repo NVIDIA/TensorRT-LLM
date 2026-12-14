@@ -3,6 +3,7 @@
 
 import asyncio
 import atexit
+import functools
 import os
 import queue
 import socket
@@ -13,7 +14,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -381,6 +382,12 @@ class DiffusionRequest:
     # ``DiffusionExecutor._broadcast_request``.
     ref_sizes: Optional[List[int]] = field(default=None, repr=False)
     batch_info: Optional[BatchInfo] = None
+    # Streaming: the pipeline passes each part of the output to ``partial_output_callback``,
+    # which rank 0's executor sets after the broadcast; the final response carries no media.
+    streaming: bool = False
+    partial_output_callback: Optional[Callable[[PipelineOutput], None]] = field(
+        default=None, repr=False, compare=False
+    )
 
     def refs_to_shm(self) -> None:
         """Move reference payloads into shared memory, in place (producer side).
@@ -444,6 +451,8 @@ class DiffusionResponse:
             (valid request does not fit the deployment → 503 /
             ``MemoryError``), or ``None`` for unclassified runtime failures
             (500 / ``RuntimeError``).
+        final: ``False`` for a part of a streaming request's output; the request's last
+            response is final.
         generation: Wall-clock time the executor measured around request
             preparation and the engine's inference call (host
             ``time.perf_counter()``), in seconds. Default ``0.0`` so the
@@ -455,6 +464,7 @@ class DiffusionResponse:
     output: Optional[PipelineOutput] = None
     error_msg: Optional[str] = None
     error_type: Optional[str] = None
+    final: bool = True
     generation: float = 0.0
 
 
@@ -721,6 +731,16 @@ class DiffusionExecutor:
             self._reset_cuda_peak_memory_stats()
         try:
             self._merge_defaults(req)
+            if req.streaming:
+                if not self.pipeline.supports_streaming:
+                    raise ValueError(
+                        f"{type(self.pipeline).__name__} does not stream its output; "
+                        "send the request without streaming."
+                    )
+                if self.rank == 0:
+                    req.partial_output_callback = functools.partial(
+                        self._send_partial_output, req.request_id
+                    )
             # Include request preparation in executor-side generation latency.
             # Model-specific preparation runs before the warmup lookup so it
             # can resolve shape-dependent request fields such as output size.
@@ -791,6 +811,13 @@ class DiffusionExecutor:
                     )
             # After the error response is queued: the report takes a while.
             self.memory_monitor.report_error(e)
+
+    def _send_partial_output(self, request_id: int, output: PipelineOutput) -> None:
+        """Queue one part of a streaming request's output (rank 0)."""
+        output.to_handle(local=self.in_client_process)
+        self.response_queue.put(
+            DiffusionResponse(request_id=request_id, output=output, final=False)
+        )
 
     def _reset_cuda_peak_memory_stats(self) -> None:
         """Reset CUDA peak memory stats for this worker if CUDA is available."""
@@ -1053,6 +1080,8 @@ class DiffusionRemoteClient:
             self.responses_ipc = None
             self.pending_requests = queue.Queue()
             self.completed_responses: Dict[int, DiffusionResponse] = {}
+            # Parts of streaming requests' outputs, in arrival order, until they are read.
+            self.partial_responses: Dict[int, Deque[DiffusionResponse]] = {}
             # Request ids the caller has given up on (e.g., aresult timed out).
             # _store_response drops late-arriving responses for these ids so a
             # full PipelineOutput tensor does not pin in completed_responses for
@@ -1243,6 +1272,7 @@ class DiffusionRemoteClient:
                 for req_id in ids:
                     if req_id in self.completed_responses:
                         results[req_id] = self.completed_responses.pop(req_id)
+                        self.partial_responses.pop(req_id, None)
 
             # All responses collected
             if len(results) == len(ids):
@@ -1404,6 +1434,11 @@ class DiffusionRemoteClient:
         ``completed_responses`` for the process lifetime.
         """
         async with self.lock:
+            if not response.final:
+                if response.request_id not in self._abandoned_request_ids:
+                    self.partial_responses.setdefault(response.request_id, deque()).append(response)
+                    self.response_event.set()
+                return
             if response.request_id in self._abandoned_request_ids:
                 self._abandoned_request_ids.discard(response.request_id)
                 # The request was abandoned — still mark it complete in the
@@ -1478,7 +1513,39 @@ class DiffusionRemoteClient:
         """
         async with self.lock:
             self.completed_responses.pop(request_id, None)
+            self.partial_responses.pop(request_id, None)
             self._abandoned_request_ids.add(request_id)
+
+    async def next_stream_response(
+        self, request_id: int, timeout: Optional[float] = None
+    ) -> Optional[DiffusionResponse]:
+        """The oldest unread part of a streaming request's output, else its final response.
+
+        Returns ``None`` if neither arrives within ``timeout`` seconds (``None`` waits
+        indefinitely).
+        """
+        start_time = time.time()
+        while True:
+            async with self.lock:
+                parts = self.partial_responses.get(request_id)
+                if parts:
+                    return parts.popleft()
+                if request_id in self.completed_responses:
+                    self.partial_responses.pop(request_id, None)
+                    return self.completed_responses.pop(request_id)
+            if self._worker_failure is not None:
+                return DiffusionResponse(request_id=request_id, error_msg=self._worker_failure)
+            wait_time = AWAIT_TIMEOUT
+            if timeout is not None:
+                elapsed = time.time() - start_time
+                if elapsed >= timeout:
+                    return None
+                wait_time = min(timeout - elapsed, AWAIT_TIMEOUT)
+            try:
+                await asyncio.wait_for(self.response_event.wait(), timeout=wait_time)
+            except asyncio.TimeoutError:
+                pass
+            self.response_event.clear()
 
     def _cleanup_ipc(self):
         """Cleanup IPC."""

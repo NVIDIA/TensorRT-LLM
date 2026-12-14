@@ -90,6 +90,7 @@ def request_batch_key(req: DiffusionRequest) -> str | None:
         or req.prepared_inputs
         or req.ref_handles
         or req.batch_info is not None
+        or req.streaming
     ):
         return None
     try:

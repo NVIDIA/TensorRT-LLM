@@ -352,6 +352,9 @@ class BasePipeline(nn.Module):
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
     supports_dynamic_batching: bool = False
+    # Streaming requests: ``infer`` passes each part of the output, as it is ready, to the
+    # request's ``partial_output_callback`` (rank 0) and returns no media.
+    supports_streaming: bool = False
     # With Cache-DiT + CUDA graphs, capture each transformer block as its own graph. Block
     # graphs are captured only during warmup, so opt in only when the warmup shapes give the
     # block graph keys of the requests to serve (e.g. text padded to a fixed length). Blocks

@@ -27,6 +27,7 @@ memory holding chunk 0 and chunk ``k - 1``:
   tolerance, float32 capture times). Chunk 0's conditioning frame reads no other camera.
 """
 
+import contextlib
 import copy
 import math
 from types import SimpleNamespace
@@ -37,6 +38,10 @@ from cosmos3_sim_auto_test_config import SIM_AUTO_CAMERA_IDS as _CAMERA_IDS
 from cosmos3_sim_auto_test_config import sim_auto_block
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import transformer_cosmos3
+from tensorrt_llm._torch.visual_gen.models.cosmos3.causal_vae import (
+    CausalVideoDecoder,
+    CausalVideoEncoder,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import parse_multiview_rig_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     CROSS_VIEW_WINDOW_EPS,
@@ -48,12 +53,15 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_request import (
     DEFAULT_FLOW_SHIFT,
     MULTIVIEW_EXTRA_PARAM,
+    Cosmos3MultiviewRequest,
+    Cosmos3MultiviewView,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_rolling import (
     Cosmos3RollingForward,
     Cosmos3RollingKVCache,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
+    Cosmos3MultiviewPipeline,
     MultiviewTextInputs,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_sim_auto import (
@@ -72,6 +80,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
     compute_mrope_position_ids_vision,
 )
+from tensorrt_llm._torch.visual_gen.models.wan.wan_vae import WanVAE, WanVAEConfig
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
 
 pytestmark = [pytest.mark.cosmos3]
@@ -686,27 +695,46 @@ class _RecordingTransformer:
         return SimpleNamespace(video=torch.zeros_like(hidden_states))
 
 
-@pytest.mark.cpu_only
-def test_rollout_denoises_each_chunk_then_writes_it_into_the_memory():
-    config = parse_sim_auto_config(sim_auto_block(), _top_level())
-    transformer = _RecordingTransformer(config)
+def _bare_pipeline(transformer) -> Cosmos3SimAutoPipeline:
     pipeline = object.__new__(Cosmos3SimAutoPipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
     pipeline._device = torch.device("cpu")
-    pipeline.offloader = SimpleNamespace(context_if_requested=None)
+    pipeline.offloader = SimpleNamespace(
+        context_if_requested=lambda *_: contextlib.nullcontext(), requested_components=set
+    )
     pipeline.transformer = transformer
+    return pipeline
+
+
+@pytest.mark.cpu_only
+def test_rollout_denoises_each_chunk_then_writes_it_into_the_memory():
+    config = parse_sim_auto_config(sim_auto_block(), _top_level())
+    transformer = _RecordingTransformer(config)
+    pipeline = _bare_pipeline(transformer)
     num_views, frames = 2, 7
-    target = torch.randn(1, 4, num_views * frames, 2, 2)
-    latent = pipeline._rollout(
+    condition = torch.randn(1, 4, num_views, 2, 2)
+    controls, finished = [], []
+
+    def control_chunk(chunk):
+        controls.append(chunk.index)
+        return torch.zeros(1, 4, num_views * chunk.num_frames, 2, 2)
+
+    def on_chunk(chunk, latent):
+        # A chunk is final before it is written into the memory.
+        assert len(transformer.commits) == chunk.index
+        finished.append((chunk.index, latent.clone()))
+
+    pipeline._rollout(
         SimpleNamespace(seed=0, fps=30.0),
-        torch.zeros_like(target),
-        target,
+        control_chunk,
+        condition,
         MultiviewTextInputs(torch.ones(2, 3), torch.ones(2, 3), (3, 3)),
         view_ids=torch.tensor([0, 1]),
         num_views=num_views,
         frames_per_view=frames,
         latent_hw=(2, 2),
+        on_chunk=on_chunk,
     )
     # (chunk, raw timestep, noisy, writes the memory): chunk 0 is only written into the memory;
     # every later chunk is denoised in 4 steps and then, unless it is the last, written clean.
@@ -722,7 +750,267 @@ def test_rollout_denoises_each_chunk_then_writes_it_into_the_memory():
     expected += [((4, 3), *call) for call in denoise]
     assert transformer.calls == expected
     assert transformer.commits == [Cosmos3RollingSegment(0, 1), Cosmos3RollingSegment(1, 3)]
-    latent = latent.view(1, 4, num_views, frames, 2, 2)
-    target = target.view(1, 4, num_views, frames, 2, 2)
-    assert torch.equal(latent[:, :, :, 0], target[:, :, :, 0])
-    assert not torch.equal(latent[:, :, :, 1:], target[:, :, :, 1:])
+    assert controls == [0, 1, 2]
+    assert [index for index, _ in finished] == [0, 1, 2]
+    assert torch.equal(finished[0][1], condition)
+    assert [latent.shape[2] for _, latent in finished] == [num_views, 3 * num_views, 3 * num_views]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "latent_frames,expected",
+    [(1, [(0, 1)]), (6, [(0, 1), (1, 13), (13, 21)]), (5, [(0, 1), (1, 13), (13, 17)])],
+)
+def test_chunk_video_frames_tile_the_video(latent_frames, expected):
+    chunks = causal_chunks(latent_frames, 3)
+    rows = [chunk.video_frames(4) for chunk in chunks]
+    assert [(r.start, r.stop) for r in rows] == expected
+    assert rows[-1].stop == 4 * (latent_frames - 1) + 1
+
+
+# ---------------------------------------------------------------------------
+# Causal VAE encode/decode and chunked output
+# ---------------------------------------------------------------------------
+
+_TINY_VAE = dict(
+    base_dim=8,
+    decoder_base_dim=8,
+    z_dim=4,
+    dim_mult=[1, 2, 2, 2],
+    num_res_blocks=1,
+    attn_scales=[],
+    temperal_downsample=[False, True, True],
+    is_residual=True,
+    in_channels=12,
+    out_channels=12,
+    patch_size=2,
+    latents_mean=[0.1, -0.2, 0.3, 0.0],
+    latents_std=[1.5, 0.5, 2.0, 1.0],
+)
+
+
+def _tiny_vae(kind: str) -> torch.nn.Module:
+    torch.manual_seed(0)
+    if kind == "native":
+        vae = WanVAE(WanVAEConfig.from_dict(_TINY_VAE))
+    else:
+        from diffusers import AutoencoderKLWan
+
+        vae = AutoencoderKLWan(**_TINY_VAE)
+    return vae.eval()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("offload", [False, True], ids=["resident", "offload"])
+@pytest.mark.parametrize("kind", ["native", "diffusers"])
+def test_causal_vae_in_parts_equals_one_call(kind, offload):
+    vae = _tiny_vae(kind)
+    video = torch.rand(2, 3, 21, 32, 32) * 2 - 1
+    with torch.no_grad():
+        latent = vae.encode(video).latent_dist.mode()
+        decoded = vae.decode(latent, return_dict=False)[0]
+    encoder = CausalVideoEncoder(vae, offload=offload)
+    parts = [encoder(video[:, :, :1]), encoder(video[:, :, 1:13]), encoder(video[:, :, 13:])]
+    assert [p.shape[2] for p in parts] == [1, 3, 2]
+    # Same ops in the same order; only the memory layout (channels-last) may differ.
+    torch.testing.assert_close(torch.cat(parts, dim=2), latent, rtol=0, atol=1e-5)
+    decoder = CausalVideoDecoder(vae, offload=offload)
+    parts = [decoder(latent[:, :, :1]), decoder(latent[:, :, 1:4]), decoder(latent[:, :, 4:])]
+    assert [p.shape[2] for p in parts] == [1, 12, 8]
+    torch.testing.assert_close(torch.cat(parts, dim=2), decoded, rtol=0, atol=1e-5)
+
+
+@pytest.mark.cpu_only
+def test_causal_vae_cache_keeps_only_its_own_frames():
+    vae = _tiny_vae("native")
+    encoder, decoder = CausalVideoEncoder(vae), CausalVideoDecoder(vae)
+    encoder(torch.zeros(1, 3, 9, 32, 32))
+    decoder(torch.zeros(1, 4, 3, 2, 2))
+    for coder in (encoder, decoder):
+        entries = [e for e in coder._cache.entries if isinstance(e, torch.Tensor)]
+        assert entries
+        for entry in entries:
+            assert entry.untyped_storage().nbytes() == entry.numel() * entry.element_size()
+
+
+@pytest.mark.cpu_only
+def test_causal_vae_encoder_refuses_frames_off_the_temporal_groups():
+    encoder = CausalVideoEncoder(_tiny_vae("native"))
+    with pytest.raises(ValueError, match="1 \\+ 4 \\* k"):
+        encoder(torch.zeros(1, 3, 4, 32, 32))
+    encoder(torch.zeros(1, 3, 1, 32, 32))
+    with pytest.raises(ValueError, match="4 \\* k"):
+        encoder(torch.zeros(1, 3, 5, 32, 32))
+
+
+class _RolloutTransformer(_RecordingTransformer):
+    def __init__(self, config):
+        super().__init__(config)
+        self.multiview_rig = SimpleNamespace(camera_ids=_CAMERA_IDS, num_embeddings=16)
+        self.reset_calls = 0
+
+    def reset_cache(self):
+        self.reset_calls += 1
+
+    def __call__(self, *, hidden_states, control_latents, **kwargs):
+        # A velocity that depends on the input and the control, so the chunks differ.
+        super().__call__(hidden_states=hidden_states, control_latents=control_latents, **kwargs)
+        return SimpleNamespace(video=0.1 * hidden_states + 0.05 * control_latents)
+
+
+def _forward_pipeline(num_views, frames):
+    config = parse_sim_auto_config(sim_auto_block(), _top_level())
+    pipeline = _bare_pipeline(_RolloutTransformer(config))
+    pipeline.vae = _tiny_vae("native")
+    pipeline.guardrails_disabled = True
+    pipeline.safety_checker = None
+    generator = torch.Generator().manual_seed(1)
+    controls = [
+        torch.randint(0, 256, (3, frames, 32, 32), dtype=torch.uint8, generator=generator)
+        for _ in range(num_views)
+    ]
+    targets = [
+        torch.randint(0, 256, (3, 1, 32, 32), dtype=torch.uint8, generator=generator).expand(
+            -1, frames, -1, -1
+        )
+        for _ in range(num_views)
+    ]
+    pipeline.prepare_view_media = lambda request: (controls, targets)
+    pipeline.build_prompts = lambda request: (None, [[1, 2, 3]] * num_views, [])
+    pipeline._text_inputs = lambda ids: MultiviewTextInputs(
+        torch.ones(num_views, 3), torch.ones(num_views, 3), (3,) * num_views
+    )
+    request = Cosmos3MultiviewRequest(
+        views=tuple(
+            Cosmos3MultiviewView(camera_key=camera, caption="c", control=b"x", vision=b"x")
+            for camera in list(_CAMERA_IDS)[:num_views]
+        ),
+        model_mode="image2video",
+        per_view_negative_prompt=None,
+        flow_shift=DEFAULT_FLOW_SHIFT,
+        height=32,
+        width=32,
+        num_frames=frames,
+        fps=30.0,
+        num_inference_steps=4,
+        guidance_scale=1.0,
+        seed=3,
+        aspect_ratio="1,1",
+    )
+    return pipeline, request, controls, targets
+
+
+@pytest.mark.cpu_only
+def test_chunked_forward_equals_a_whole_video_encode_and_decode():
+    """Per-chunk causal encode/decode gives the video of encoding the whole control video and
+    decoding the whole latent (the camera-major layout of ``encode_views``/``decode_views``)."""
+    num_views, frames = 2, 25
+    pipeline, request, controls, targets = _forward_pipeline(num_views, frames)
+    latents, control_latents = [], []
+    rollout = pipeline._rollout
+
+    def recording_rollout(request, control_chunk, condition, text, *, on_chunk, **kwargs):
+        def control(chunk):
+            value = control_chunk(chunk)
+            control_latents.append(value)
+            return value
+
+        def finish(chunk, latent):
+            latents.append(latent.clone())
+            on_chunk(chunk, latent)
+
+        return rollout(request, control, condition, text, on_chunk=finish, **kwargs)
+
+    pipeline._rollout = recording_rollout
+    output = pipeline.forward(request, use_guardrails=False)
+    assert pipeline.transformer.reset_calls == 1
+    assert output.video.shape == (1, num_views * frames, 32, 32, 3)
+
+    def camera_major(parts):
+        per_view = [p.chunk(num_views, dim=2) for p in parts]
+        return torch.cat([torch.cat([p[v] for p in per_view], dim=2) for v in range(num_views)], 2)
+
+    whole_control = pipeline.encode_views(controls)
+    torch.testing.assert_close(camera_major(control_latents), whole_control, rtol=0, atol=1e-5)
+    latent = camera_major(latents)
+    condition = pipeline.encode_views([t[:, :1] for t in targets])
+    torch.testing.assert_close(latent[:, :, :: latent.shape[2] // num_views], condition)
+    expected = pipeline.decode_views(latent, num_views, frames)
+    # uint8 truncation may move a value by one level where float32 rounding differs.
+    assert (output.video.int() - expected.int()).abs().max() <= 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("components", [set(), {"vae"}], ids=["resident", "vae-offloaded"])
+def test_vae_caches_wait_on_the_host_when_the_vae_is_offloaded(monkeypatch, components):
+    reference_pipeline, request, _, _ = _forward_pipeline(2, 9)
+    reference = reference_pipeline.forward(request, use_guardrails=False).video
+    pipeline = _forward_pipeline(2, 9)[0]
+    pipeline.offloader.requested_components = lambda: components
+    made = []
+    for cls in (CausalVideoEncoder, CausalVideoDecoder):
+
+        def record(vae, offload=False, _cls=cls):
+            made.append(offload)
+            return _cls(vae, offload=offload)
+
+        monkeypatch.setattr(f"{Cosmos3SimAutoPipeline.__module__}.{cls.__name__}", record)
+    output = pipeline.forward(request, use_guardrails=False)
+    assert made == [bool(components)] * 4
+    assert torch.equal(output.video, reference)
+
+
+@pytest.mark.cpu_only
+def test_streamed_chunks_concatenate_to_the_video():
+    num_views, frames = 2, 25
+    pipeline, request, _, _ = _forward_pipeline(num_views, frames)
+    whole = pipeline.forward(request, use_guardrails=False).video
+    chunks = []
+    pipeline._partial_output_callback = chunks.append
+    streamed = pipeline.forward(request, use_guardrails=False)
+    assert streamed.video is None
+    sizes = [chunk.video.shape[1] // num_views for chunk in chunks]
+    assert sizes == [1, 12, 12]
+    assert all(chunk.frame_rate == 30.0 for chunk in chunks)
+    per_view = [chunk.video.view(num_views, -1, 32, 32, 3) for chunk in chunks]
+    video = torch.cat(per_view, dim=1).reshape(1, num_views * frames, 32, 32, 3)
+    assert torch.equal(video, whole)
+
+
+@pytest.mark.cpu_only
+def test_infer_installs_the_callback_only_for_the_request(monkeypatch):
+    pipeline = object.__new__(Cosmos3SimAutoPipeline)
+    seen = []
+    monkeypatch.setattr(
+        Cosmos3MultiviewPipeline,
+        "infer",
+        lambda self, req: seen.append(self._partial_output_callback) or "out",
+    )
+    callback = object()
+    assert pipeline.infer(SimpleNamespace(partial_output_callback=callback)) == "out"
+    assert pipeline.infer(SimpleNamespace()) == "out"
+    assert seen == [callback, None]
+    assert pipeline._partial_output_callback is None
+
+
+@pytest.mark.cpu_only
+def test_streaming_stops_at_a_chunk_the_guardrail_rejects():
+    num_views, frames = 2, 25
+    pipeline, request, _, _ = _forward_pipeline(num_views, frames)
+    pipeline.guardrails_disabled = False
+    pipeline._is_text_blocked = lambda request: False
+    checked = []
+
+    class Checker:
+        def check_video_safety(self, frames):
+            checked.append(frames.shape[0])
+            return None if len(checked) == 3 else frames
+
+    pipeline.safety_checker = Checker()
+    chunks = []
+    pipeline._partial_output_callback = chunks.append
+    with pytest.raises(RuntimeError, match="rejected chunk 1"):
+        pipeline.forward(request, use_guardrails=True)
+    # Chunk 0 passed (both cameras), chunk 1's first camera was rejected; nothing after it.
+    assert checked == [1, 1, 12]
+    assert len(chunks) == 1

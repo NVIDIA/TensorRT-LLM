@@ -481,3 +481,9 @@ The Cosmos3-Nano-Sim-Auto pipeline runs eager, on 1 GPU or with Ulysses parallel
 (`parallel_config.ulysses_size: 2`; every rank keeps its own attention heads of the rolling
 memory). It rejects CFG parallelism (there is no unconditional branch), CUDA graphs and
 torch.compile (`pipeline_config` `enable_torch_compile`).
+
+### Long rollouts
+
+The pipeline VAE-encodes each chunk's control frames when it generates the chunk and decodes the
+chunk's frames as soon as the chunk is final, each camera through its own causal VAE cache, so its
+GPU memory does not grow with `num_frames` apart from the returned video.

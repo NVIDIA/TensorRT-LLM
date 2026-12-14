@@ -31,16 +31,17 @@ step count and guidance 1.
 
 import dataclasses
 from types import SimpleNamespace
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Tuple
 
 import torch
 
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
-from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import synchronize_media_prepare_status
 from tensorrt_llm.logger import logger
 
+from .causal_vae import CausalVideoDecoder, CausalVideoEncoder
 from .defaults import COSMOS3_EXTRA_SPECS
 from .guardrails import COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT, check_multiview_video_safety
 from .multiview_attention import Cosmos3RollingSegment
@@ -54,7 +55,10 @@ from .multiview_inputs import (
 from .multiview_request import (
     DEFAULT_FLOW_SHIFT,
     MULTIVIEW_EXTRA_PARAM,
+    TEMPORAL_COMPRESSION,
     Cosmos3MultiviewRequest,
+    frames_to_uint8,
+    normalize_levels,
     resolve_multiview_request,
 )
 from .multiview_rolling import Cosmos3RollingForward
@@ -65,7 +69,13 @@ from .pipeline_cosmos3_multiview import (
     Cosmos3MultiviewPipeline,
     MultiviewTextInputs,
 )
-from .sim_auto import Cosmos3SimAutoConfig, FixedStepSDESampler, causal_chunks, chunk_initial_noise
+from .sim_auto import (
+    CausalChunk,
+    Cosmos3SimAutoConfig,
+    FixedStepSDESampler,
+    causal_chunks,
+    chunk_initial_noise,
+)
 
 SIM_AUTO_MODEL_MODE = "image2video"
 SIM_AUTO_REQUEST_DESCRIPTION = (
@@ -117,6 +127,8 @@ def check_sim_auto_request(request: Cosmos3MultiviewRequest, config: Cosmos3SimA
     doc="Cosmos3 causal multiview (camera-rig) world models, generated chunk by chunk.",
 )
 class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
+    supports_streaming = True
+
     def __init__(self, pipeline_config) -> None:
         super().__init__(pipeline_config)
         if self.transformer.sim_auto is None:
@@ -233,6 +245,19 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
         cond_ids, _ = tokenize_per_view_prompts(prompts, self.tokenizer)
         return prompts, cond_ids, []
 
+    def infer(self, req) -> PipelineOutput:
+        """Generate one request; a request with a ``partial_output_callback`` streams its chunks.
+
+        The callback (set on rank 0 by the executor for a streaming request) receives every
+        chunk's frames as a :class:`PipelineOutput` as soon as they are decoded, and the request
+        returns no video.
+        """
+        self._partial_output_callback = getattr(req, "partial_output_callback", None)
+        try:
+            return super().infer(req)
+        finally:
+            self._partial_output_callback = None
+
     @torch.no_grad()
     def forward(
         self,
@@ -240,7 +265,16 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
         *,
         use_guardrails: bool = COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM].default,
     ) -> PipelineOutput:
-        """Generate ``request`` chunk by chunk, screened by the guardrails unless disabled."""
+        """Generate ``request`` chunk by chunk, screened by the guardrails unless disabled.
+
+        Every chunk's control frames are VAE-encoded when the chunk is generated and its frames
+        are VAE-decoded as soon as it is final, each camera through its own causal encoder and
+        decoder, so the memory does not grow with the video length apart from the returned video.
+        When the VAE is CPU-offloaded, the cameras' encoder and decoder caches also wait in host
+        memory between chunks.
+        When streaming (see :meth:`infer`) each chunk's frames are passed to the callback, after
+        the guardrail check of that chunk, instead of being collected.
+        """
         if not isinstance(request, Cosmos3MultiviewRequest):
             raise TypeError("Cosmos3SimAutoPipeline.forward takes a Cosmos3MultiviewRequest.")
         config = self.sim_auto
@@ -248,6 +282,7 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
         use_guardrails = use_guardrails and not self.guardrails_disabled
         if use_guardrails and self._is_text_blocked(request):
             return PipelineOutput()
+        stream = getattr(self, "_partial_output_callback", None)
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
         num_views = len(request.views)
@@ -266,59 +301,138 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
         model_inputs = None
         try:
             control_pixels, target_pixels = self.prepare_view_media(request)
-            control_x0 = self.encode_views(control_pixels)
-            target_x0 = self.encode_views(target_pixels)
-            del control_pixels, target_pixels
-            model_inputs = (control_x0, target_x0, self._text_inputs(cond_ids))
+            # Only the initial frame is a condition; every later latent frame is generated.
+            condition = self.encode_views([pixels[:, :1] for pixels in target_pixels])
+            del target_pixels
+            model_inputs = (control_pixels, condition, self._text_inputs(cond_ids))
         except Exception as exc:
             prepare_error = exc
         try:
             synchronize_media_prepare_status(prepare_error)
         finally:
             prepare_error = None
-        control_x0, target_x0, text = model_inputs
+        control_pixels, condition, text = model_inputs
         del model_inputs
 
         timer.mark_denoise_start()
+        decodes = self.rank == 0
+        video = None
+        if decodes and stream is None:
+            video = torch.empty(
+                (1, num_views * request.num_frames, request.height, request.width, 3),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+        offload = self._offloads_vae()
+        encoders = [CausalVideoEncoder(self.vae, offload=offload) for _ in range(num_views)]
+        decoders = (
+            [CausalVideoDecoder(self.vae, offload=offload) for _ in range(num_views)]
+            if decodes
+            else []
+        )
+        blocked = []
+
+        def finish(chunk: CausalChunk, latent: torch.Tensor) -> None:
+            if not decodes or blocked:
+                return
+            frames = self._decode_chunk(decoders, latent, num_views)
+            if video is not None:
+                rows = chunk.video_frames(TEMPORAL_COMPRESSION)
+                video.view(num_views, request.num_frames, *video.shape[2:])[
+                    :, rows.start : rows.stop
+                ] = frames.view(num_views, len(rows), *frames.shape[2:])
+                return
+            if use_guardrails and self.safety_checker is not None:
+                with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
+                    frames = check_multiview_video_safety(frames, num_views, self.safety_checker)
+                if frames is None:
+                    blocked.append(chunk.index)
+                    return
+            stream(PipelineOutput(video=frames, frame_rate=request.fps))
+
         try:
-            latent = self._rollout(
+            self._rollout(
                 request,
-                control_x0,
-                target_x0,
+                lambda chunk: self._encode_control_chunk(encoders, control_pixels, chunk),
+                condition,
                 text,
                 view_ids=view_ids,
                 num_views=num_views,
                 frames_per_view=frames_per_view,
                 latent_hw=(latent_h, latent_w),
+                on_chunk=finish,
             )
         finally:
             self.transformer.reset_cache()
 
         timer.mark_post_start()
-        video = self.decode_latents(
-            latent, lambda value: self.decode_views(value, num_views, request.num_frames)
-        )
-        if use_guardrails and self.rank == 0 and self.safety_checker is not None:
+        if blocked:
+            raise RuntimeError(
+                f"Cosmos3 Sim-Auto: the video guardrail rejected chunk {blocked[0]}; the stream "
+                "stopped before it."
+            )
+        if video is not None and use_guardrails and self.safety_checker is not None:
             with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
                 video = check_multiview_video_safety(video, num_views, self.safety_checker)
         timer.mark_end()
         return timer.fill(PipelineOutput(video=video, frame_rate=request.fps))
 
+    def _offloads_vae(self) -> bool:
+        """Whether the VAE is CPU-offloaded; its per-camera feature caches then wait on the host."""
+        return PipelineComponent.VAE.value in self.offloader.requested_components()
+
+    def _encode_control_chunk(
+        self,
+        encoders: List[CausalVideoEncoder],
+        control_pixels: List[torch.Tensor],
+        chunk: CausalChunk,
+    ) -> torch.Tensor:
+        """A chunk's control latents, float32 ``[1, C, V*n, h, w]`` camera-major (as
+        :meth:`encode_views` of the whole control video, restricted to the chunk)."""
+        mean, inv_std = self._latent_scale()
+        rows = chunk.video_frames(TEMPORAL_COMPRESSION)
+        latents = []
+        for encoder, levels in zip(encoders, control_pixels, strict=True):
+            video = normalize_levels(levels[:, rows.start : rows.stop], self.device)
+            with self.offloader.context_if_requested(PipelineComponent.VAE.value):
+                mu = encoder(video.to(self.vae.dtype))
+            latents.append(((mu - mean) * inv_std).contiguous().float())
+            del video
+        return torch.cat(latents, dim=2)
+
+    def _decode_chunk(
+        self, decoders: List[CausalVideoDecoder], latent: torch.Tensor, num_views: int
+    ) -> torch.Tensor:
+        """A final chunk ``[1, C, V*n, h, w]`` -> uint8 ``[1, V*f, H, W, 3]`` camera-major (as
+        :meth:`decode_views` of the whole video, restricted to the chunk)."""
+        mean, inv_std = self._latent_scale()
+        frames = []
+        for decoder, view_latent in zip(decoders, latent.chunk(num_views, dim=2), strict=True):
+            z = view_latent.to(self.vae.dtype) / inv_std + mean
+            with self.offloader.context_if_requested(PipelineComponent.VAE.value):
+                decoded = decoder(z).float()
+            frames.append(frames_to_uint8(((1.0 + decoded) / 2).clamp(0, 1)[0]))
+        return torch.cat(frames, dim=0).unsqueeze(0)
+
     def _rollout(
         self,
         request: Cosmos3MultiviewRequest,
-        control_x0: torch.Tensor,
-        target_x0: torch.Tensor,
+        control_chunk: Callable[[CausalChunk], torch.Tensor],
+        condition: torch.Tensor,
         text: MultiviewTextInputs,
         *,
         view_ids: torch.Tensor,
         num_views: int,
         frames_per_view: int,
         latent_hw: Tuple[int, int],
-    ) -> torch.Tensor:
-        """Generate every chunk; returns the float32 latent ``[1, C, V*T, h, w]``, camera-major.
+        on_chunk: Callable[[CausalChunk, torch.Tensor], None],
+    ) -> None:
+        """Generate every chunk and pass it to ``on_chunk`` once it is final.
 
-        Latent frame 0 of every camera is the encoded initial frame.
+        ``control_chunk(chunk)`` gives the chunk's float32 control latents ``[1, C, V*n, h, w]``;
+        ``condition`` ``[1, C, V, h, w]`` is latent frame 0 of every camera, which is chunk 0.
+        ``on_chunk(chunk, latent)`` receives the chunk's float32 latent ``[1, C, V*n, h, w]``,
+        camera-major, before the chunk is written into the memory.
         """
         config = self.sim_auto
         transformer = self.transformer
@@ -333,21 +447,15 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
             dtype=self.dtype,
             offload_context=self.offloader.context_if_requested,
         )
-        latent = target_x0.float().clone()
         chunks = causal_chunks(frames_per_view, config.frames_per_chunk)
-        channels = latent.shape[1]
+        channels = condition.shape[1]
         logger.info(
             f"Cosmos3 Sim-Auto: {num_views} cameras, {frames_per_view} latent frames in "
             f"{len(chunks)} chunks."
         )
         for chunk in chunks:
             segment = Cosmos3RollingSegment(start=chunk.start, num_frames=chunk.num_frames)
-            frames = [
-                view * frames_per_view + frame
-                for view in range(num_views)
-                for frame in chunk.frames
-            ]
-            control = control_x0[:, :, frames].to(self.dtype)
+            control = control_chunk(chunk).to(self.dtype)
             is_last = chunk.index == len(chunks) - 1
             inputs = transformer.rolling_forward_inputs(
                 cache,
@@ -359,7 +467,9 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
                 device=self.device,
                 dtype=self.dtype,
             )
-            if chunk.index > 0:
+            if chunk.index == 0:
+                x = condition.float()
+            else:
                 denoise_inputs = dataclasses.replace(inputs, kv_destinations=None)
                 shape = (1, channels, num_views * chunk.num_frames, latent_h, latent_w)
                 x = chunk_initial_noise(request.seed, chunk.start, shape, self.device)
@@ -376,11 +486,11 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
                     x = sampler.step(
                         x, velocity, step_index, seed=request.seed, chunk_start=chunk.start
                     )
-                latent[:, :, frames] = x
+            on_chunk(chunk, x)
             if not is_last:
                 # The clean chunk enters the memory: no timestep embedding, output unused.
                 self._chunk_velocity(
-                    latent[:, :, frames],
+                    x,
                     0.0,
                     control,
                     inputs,
@@ -389,7 +499,6 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
                     noisy=False,
                 )
                 cache.commit(segment)
-        return latent
 
     def _chunk_velocity(
         self,

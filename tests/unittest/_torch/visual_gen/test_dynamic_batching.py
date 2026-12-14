@@ -256,7 +256,9 @@ def test_inline_image_references_remain_separate_before_preparation():
     assert requests.poll_timeouts == []
 
 
-@pytest.mark.parametrize("reason", ["unseeded", "prepared", "handles", "opaque_extra", "nested"])
+@pytest.mark.parametrize(
+    "reason", ["unseeded", "prepared", "handles", "opaque_extra", "nested", "streaming"]
+)
 def test_unsafe_requests_remain_singletons(reason):
     req = _request()
     if reason == "unseeded":
@@ -267,6 +269,8 @@ def test_unsafe_requests_remain_singletons(reason):
         req.ref_handles = [{"handle": "opaque"}]
     elif reason == "opaque_extra":
         req.params.extra_params = {"opaque": object()}
+    elif reason == "streaming":
+        req.streaming = True
     else:
         req.batch_info = BatchInfo((1, 2), (1, 1), (1, 2))
     assert request_batch_key(req) is None
@@ -457,6 +461,7 @@ def test_abandoning_one_request_keeps_its_batch_peers():
         client.lock = asyncio.Lock()
         client.response_event = asyncio.Event()
         client.completed_responses = {}
+        client.partial_responses = {}
         client._abandoned_request_ids = set()
         client._iter_stats = Mock()
         client.pending_requests = queue.Queue()
@@ -508,5 +513,93 @@ def test_coordinator_drains_ready_batch_responses_without_repeated_input_wait():
             1:
         ] == [0, 0]
         client._cleanup_ipc.assert_called_once()
+
+    asyncio.run(check())
+
+
+def _streaming_executor(run_inference, supports_streaming=True):
+    executor = DiffusionExecutor.__new__(DiffusionExecutor)
+    executor.rank = 0
+    executor.device_id = 0
+    executor.in_client_process = True
+    executor.memory_monitor = Mock()
+    executor.response_queue = queue.Queue()
+    executor.pipeline = SimpleNamespace(
+        default_generation_params={},
+        extra_param_specs={},
+        _warmed_up_shapes=set(),
+        supports_streaming=supports_streaming,
+        prepare_request=Mock(),
+        request_warmup_cache_key=Mock(return_value=(256, 256)),
+        run_inference=run_inference,
+        classify_request_failure=lambda exc: "client" if isinstance(exc, ValueError) else None,
+    )
+    return executor
+
+
+def test_streaming_request_sends_each_part_before_the_final_response():
+    def run_inference(req):
+        for index in range(3):
+            req.partial_output_callback(PipelineOutput(video=torch.full((1, 2, 4, 4, 3), index)))
+        return PipelineOutput(frame_rate=30.0)
+
+    executor = _streaming_executor(run_inference)
+    req = _request(5)
+    req.streaming = True
+    with patch.object(PipelineOutput, "to_handle"):
+        executor.process_request(req)
+    responses = [executor.response_queue.get_nowait() for _ in range(4)]
+    assert executor.response_queue.empty()
+    assert [r.request_id for r in responses] == [5] * 4
+    assert [r.final for r in responses] == [False, False, False, True]
+    assert [int(r.output.video[0, 0, 0, 0, 0]) for r in responses[:3]] == [0, 1, 2]
+    assert responses[3].output.video is None and responses[3].error_msg is None
+
+
+def test_streaming_request_to_a_pipeline_without_streaming_is_a_client_error():
+    run_inference = Mock()
+    executor = _streaming_executor(run_inference, supports_streaming=False)
+    req = _request(5)
+    req.streaming = True
+    executor.process_request(req)
+    response = executor.response_queue.get_nowait()
+    assert response.final and response.error_type == "client"
+    assert "does not stream" in response.error_msg
+    run_inference.assert_not_called()
+
+
+def test_client_hands_out_parts_in_order_then_the_final_response():
+    async def check():
+        client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client.lock = asyncio.Lock()
+        client.response_event = asyncio.Event()
+        client.completed_responses = {}
+        client.partial_responses = {}
+        client._abandoned_request_ids = set()
+        client._iter_stats = Mock()
+        client.pending_requests = queue.Queue()
+        client._worker_failure = None
+        parts = [DiffusionResponse(3, output=PipelineOutput(), final=False) for _ in range(2)]
+        final = DiffusionResponse(3, output=PipelineOutput())
+        for response in parts + [final]:
+            await client._store_response(response)
+        # Parts do not complete the request.
+        assert client._iter_stats.record_request_completed.call_count == 1
+        got = [await client.next_stream_response(3, timeout=1.0) for _ in range(3)]
+        assert got[0] is parts[0] and got[1] is parts[1] and got[2] is final
+        assert await client.next_stream_response(3, timeout=0.01) is None
+        assert client.partial_responses == {} and client.completed_responses == {}
+
+        # Awaiting only the final response drops the unread parts.
+        await client._store_response(DiffusionResponse(4, output=PipelineOutput(), final=False))
+        await client._store_response(DiffusionResponse(4, output=PipelineOutput()))
+        assert (await client.await_responses(4, timeout=1.0)).final
+        assert client.partial_responses == {}
+
+        # Parts of an abandoned request are dropped, also when they arrive late.
+        await client._store_response(DiffusionResponse(6, output=PipelineOutput(), final=False))
+        await client.abandon_request_id(6)
+        await client._store_response(DiffusionResponse(6, output=PipelineOutput(), final=False))
+        assert client.partial_responses == {}
 
     asyncio.run(check())
