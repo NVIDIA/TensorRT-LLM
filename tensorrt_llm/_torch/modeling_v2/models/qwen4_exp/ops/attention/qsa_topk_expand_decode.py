@@ -85,7 +85,8 @@ _WIDE_PAD = 10 * 128
 
 #: Rows at and above which a call over a table of at most `WARP_MAX_WIDTH` columns takes the
 #: warp kernel (`_TopkExpandWarpKernel`); below it the CTA-a-row kernel's shorter per-row
-#: latency wins.
+#: latency wins. Set for index scores, which rarely tie at the threshold: on tie-heavy
+#: scores the warp kernel can be slower.
 WARP_MIN_ROWS = 1536
 #: Rows (warps) a CTA of the warp kernel.
 WARP_ROWS_PER_CTA = 8
@@ -1675,6 +1676,13 @@ class QsaTopkExpandDecode(OpWrapper):
             spec=dict(rows=1536, requests=_mtp3_verify_12k(384), lognormal=True, width=_WIDTH_12K),
         ),
         Cell(
+            why="context chunk, 1541 rows (positions 10875..12415) at the 3104-wide table, "
+            "relu-sum, written through `out`: the warp kernel's last CTA 3 warps short",
+            spec=dict(
+                rows=1541, chunk=(10875, 1541), relu_sum=True, out_margin=64, width=_WIDTH_12K
+            ),
+        ),
+        Cell(
             why="MTP3 verify at 256 requests: 1024 rows at the 3104-wide table, log-normal "
             "scores at bf16 resolution, one CTA a row (its last warp partial)",
             spec=dict(rows=1024, requests=_mtp3_verify_12k(256), lognormal=True, width=_WIDTH_12K),
@@ -1745,7 +1753,7 @@ class QsaTopkExpandDecode(OpWrapper):
 
     JIT-compiled: `cute.compile` (`--enable-tvm-ffi`) on a key's first call, for the device
     that makes it. The cells ran that path on sm_103 and sm_107 at widths 2560, 2304 and 4096
-    one CTA a row; the warp kernel's cells and the 3104-wide ones on sm_90.
+    one CTA a row; the warp kernel's cells and the 3104-wide ones on sm_90 and sm_103.
 
     Certified, every cell bitwise against `reference` (block list and token selection):
     - tp1's cells at 2560 columns: decode 1 row of near-equal scores, 4 rows, 16 rows of
@@ -1763,7 +1771,8 @@ class QsaTopkExpandDecode(OpWrapper):
       log-normal scores at bf16 resolution (ties at a nonzero threshold), and 2048 decode
       rows of relu-sum scores (the search ending on exactly k keys).
     - One warp a row (`WARP_MIN_ROWS` rows and more, up to `WARP_MAX_WIDTH` columns): the
-      3104-wide cells but the 1024-row step, and the 2048-row context chunks at 2560 and
+      3104-wide cells but the 1024-row step, among them a 1541-row context chunk through
+      `out` whose last CTA is 3 warps short, and the 2048-row context chunks at 2560 and
       2304 above.
     - The tune's tables (`max_seq_len` 262144: 65568 columns with MTP's pages, 65536
       without), the wide kernel: a 4-row MTP3 verify at ~84k tokens and 16 decode rows at
