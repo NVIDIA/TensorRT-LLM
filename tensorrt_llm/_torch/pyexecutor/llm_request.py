@@ -997,6 +997,29 @@ class LlmResponse:
                 py_result._context_logits = None
 
 
+@dataclass(frozen=True, slots=True)
+class PromptSplit:
+    """Full-layer handoff at a boundary in the expanded prompt."""
+    mode: Literal["source", "destination"]
+    start: int
+
+
+def get_remote_tail_mode(request: "LlmRequest") -> Optional[str]:
+    """Scheduling role shared by full-layer handoff and CSA2 replay."""
+    split = getattr(request, "py_prompt_split", None)
+    if isinstance(split, PromptSplit):
+        return split.mode
+    return getattr(request, "py_csa2_remote_tail_mode", None)
+
+
+def get_remote_tail_start(request: "LlmRequest") -> Optional[int]:
+    """Number of prompt tokens transferred, independent of replay strategy."""
+    split = getattr(request, "py_prompt_split", None)
+    if isinstance(split, PromptSplit):
+        return split.start
+    return getattr(request, "py_csa2_remote_tail_start", None)
+
+
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
@@ -1430,7 +1453,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_csa2_remote_tail_mode = None
         self.py_csa2_remote_tail_start = None
         self.py_csa2_remote_tail_split = None
-        self.py_is_disagg_prefix_only = False
+        self.py_prompt_split: Optional[PromptSplit] = None
         self._cached_tokens = 0
         self._cached_tokens_set = False
 
@@ -1452,10 +1475,14 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         return self.py_llm_request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
 
     @property
+    def py_is_disagg_prefix_only(self) -> bool:
+        return self.py_prompt_split is not None and self.py_prompt_split.mode == "source"
+
+    @property
     def context_remaining_length(self):
         """Context rows left on this worker, accounting for remote-tail handoff."""
-        if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
-            end = self.py_csa2_remote_tail_start
+        if get_remote_tail_mode(self) == "source":
+            end = get_remote_tail_start(self)
             if end is not None:
                 # An empty transferred prefix still needs a schedulable source
                 # step. Run the prompt through the encoder only; the generation
@@ -1468,8 +1495,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     @property
     def is_last_context_chunk(self):
         """Whether this chunk reaches this worker's effective context end."""
-        if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
-            end = self.py_csa2_remote_tail_start
+        if get_remote_tail_mode(self) == "source":
+            end = get_remote_tail_start(self)
             if end is not None:
                 if end == 0:
                     end = self.prompt_len
@@ -1529,8 +1556,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             is_final,
             time_breakdown_metrics=time_breakdown_metrics,
         )
-        if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
-            llm_result.remote_tail_start = self.py_csa2_remote_tail_start
+        if get_remote_tail_mode(self) == "source":
+            llm_result.remote_tail_start = get_remote_tail_start(self)
         llm_result.cached_tokens = self.cached_tokens
         if is_final and not self.is_generation_only_request:
             # A generation-only request runs no context pass here.

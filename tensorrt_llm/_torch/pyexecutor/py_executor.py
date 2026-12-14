@@ -151,8 +151,9 @@ from .kv_cache_stats import (ConversationActivityStats,
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           ExecutorRequest, LlmRequest, LlmRequestState,
                           LlmResponse, MultimodalEncoderRequestError,
-                          SequenceGroupState, generation_progress,
+                          PromptSplit, SequenceGroupState, generation_progress,
                           get_draft_token_length, get_mm_pending_items,
+                          get_remote_tail_mode, get_remote_tail_start,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -10576,9 +10577,9 @@ class PyExecutor:
     def _configure_prompt_split(self, request: LlmRequest, start: int) -> None:
         """Schedule an explicit full-layer prefix and a text-only suffix."""
         params = request.py_disaggregated_params
-        prefix_ids = getattr(self.model_engine.model, "disagg_prefix_token_ids",
-                             None)
-        if prefix_ids is None:
+        validate_suffix = getattr(self.model_engine.model,
+                                  "validate_prompt_suffix", None)
+        if validate_suffix is None:
             raise ValueError("Model does not support an explicit prompt split")
         if not 0 < start < request.prompt_len:
             raise ValueError(
@@ -10602,9 +10603,7 @@ class PyExecutor:
         if spec is not None and not spec.spec_dec_mode.is_mtp_eagle_one_model():
             raise ValueError("Prompt split supports only one-model MTP")
         suffix = request.get_tokens_range(0, start, request.prompt_len)
-        if any(token in suffix for token in prefix_ids):
-            raise ValueError(
-                "Prompt split must follow the last vision end token")
+        validate_suffix(suffix)
         if request.is_context_only_request:
             mode = "source"
         elif request.is_generation_only_request:
@@ -10617,11 +10616,7 @@ class PyExecutor:
                     raise ValueError("Prompt suffix exceeds the prefill budget")
         else:
             raise ValueError("Prompt split requires a disaggregated request")
-        # The remote-tail scheduler isolates source batches and re-enters
-        # context on receive. Leave the layer split unset to transfer all layers.
-        request.py_is_disagg_prefix_only = mode == "source"
-        request.py_csa2_remote_tail_mode = mode
-        request.py_csa2_remote_tail_start = start
+        request.py_prompt_split = PromptSplit(mode=mode, start=start)
 
     def _configure_csa2_remote_tail(self, request: LlmRequest) -> None:
         """Attach the model-derived remote-tail contract to a disagg request."""
@@ -13815,11 +13810,13 @@ class PyExecutor:
     def _activate_completed_remote_tails(self) -> None:
         """Make completed generation-side handoffs schedulable as local context."""
         for req in self.active_requests:
-            if (getattr(req, "py_csa2_remote_tail_mode", None) != "destination"
+            if (get_remote_tail_mode(req) != "destination"
                     or not req.is_disagg_generation_transmission_complete):
                 continue
             req.state = LlmRequestState.CONTEXT_INIT
-            req.context_current_position = req.py_csa2_remote_tail_start
+            start = get_remote_tail_start(req)
+            assert start is not None
+            req.context_current_position = start
             req.context_chunk_size = 0
             req.decoding_iter = 0
             req.py_decoding_iter = 0
@@ -13995,7 +13992,7 @@ class PyExecutor:
         completed_receives = self.disagg.completed_gen_receives(scheduled_batch)
         cache_trans_complete_requests = [
             req for req in completed_receives
-            if getattr(req, "py_csa2_remote_tail_mode", None) != "destination"
+            if get_remote_tail_mode(req) != "destination"
         ]
         if not cache_trans_complete_requests:
             return
@@ -14017,7 +14014,7 @@ class PyExecutor:
                                        cache_trans_complete_requests)
 
         for req in completed_receives:
-            if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
+            if get_remote_tail_mode(req) == "destination":
                 raise RuntimeError(
                     "remote-tail request reached generation scheduling before activation"
                 )
@@ -16257,8 +16254,8 @@ class PyExecutor:
                 # token has already been emitted previously
                 if request.is_disagg_generation_transmission_in_progress or (
                         not self.disable_overlap_scheduler
-                        and getattr(request, "py_csa2_remote_tail_mode", None)
-                        != "destination" and request.py_decoding_iter <= 1):
+                        and get_remote_tail_mode(request) != "destination"
+                        and request.py_decoding_iter <= 1):
                     if perf_metrics_enabled:
                         self.perf_manager.append_step_metrics(
                             request,

@@ -347,6 +347,59 @@ async def test_prompt_split_requires_context_first() -> None:
         CompletionRequest(model="test-model", prompt=[1, 2], context_token_count=0)
 
 
+def test_prefill_backoff_validation() -> None:
+    for invalid in (True, 0, -1, 1.5, "2", "vision_end"):
+        with pytest.raises(ValueError, match="prefill_backoff"):
+            CompletionRequest(model="test", prompt=[1, 2], prefill_backoff=invalid)
+    with pytest.raises(ValueError, match="only one"):
+        ChatCompletionRequest(
+            model="test", messages=[], context_token_count=1, prefill_backoff="auto"
+        )
+    with pytest.raises(ValueError, match="single prompt"):
+        CompletionRequest(model="test", prompt=["one", "two"], prefill_backoff=1)
+    with pytest.raises(ValueError, match="single prompt"):
+        CompletionRequest(model="test", prompt=[[1, 2], [3, 4]], context_token_count=1)
+    with pytest.raises(ValueError, match="does not support prompt_embeds"):
+        CompletionRequest(model="test", prompt_embeds="AA==", prefill_backoff="auto")
+    request = CompletionRequest(model="test", prompt=[1, 2], prefill_backoff=2)
+    server = object.__new__(OpenAIServer)
+    params = LlmDisaggregatedParams(request_type="context_only")
+    with pytest.raises(ValueError, match="nonempty"):
+        server._apply_prefill_backoff(request, params, 2)
+    server._apply_prefill_backoff(request, params, 5)
+    assert params.remote_tail_start == 3
+    with pytest.raises(ValueError, match="remote_tail_start"):
+        server._apply_prefill_backoff(request, params, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backoff", [2, "auto"])
+async def test_prefill_backoff_handoff(backoff: int | str) -> None:
+    service = _make_service("context_first")
+    request = ChatCompletionRequest(
+        model="test", messages=[{"role": "user", "content": "describe"}], prefill_backoff=backoff
+    )
+    assert await service._check_conditional_disagg(request, 42) == (None, True)
+    with pytest.raises(HTTPException) as error:
+        await _make_service("generation_first")._send_disagg_request_gen_first(request)
+    assert error.value.status_code == 400
+    ctx = service._get_ctx_request(request, 42)
+    assert ctx.prefill_backoff == backoff
+    assert ctx.disaggregated_params.remote_tail_start is None
+    response = _make_chat_response("length")
+    response.usage.prompt_tokens = 3
+    params = response.choices[0].disaggregated_params
+    params.remote_tail_start = None if backoff == "auto" else 2
+    with pytest.raises(HTTPException) as error:
+        service._get_gen_request(request.model_copy(), response, 42)
+    assert error.value.status_code == 502
+    params.remote_tail_start = 2 if backoff == "auto" else 1
+    params.first_gen_tokens = []
+    gen = service._get_gen_request(request, response, 42)
+    assert gen.prefill_backoff is None
+    assert gen.disaggregated_params.remote_tail_start == (2 if backoff == "auto" else 1)
+
+
 def test_split_chat_relays_boundary_and_multimodal_state() -> None:
     service = _make_service("context_first")
     request = ChatCompletionRequest(

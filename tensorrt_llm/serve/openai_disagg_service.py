@@ -552,6 +552,21 @@ class OpenAIDisaggregatedService(OpenAIService):
         if ctx_response:
             request.disaggregated_params = _ctx_handoff_slots(ctx_response)[0].disaggregated_params
             count = getattr(request, "context_token_count", None)
+            backoff = getattr(request, "prefill_backoff", None)
+            if backoff is not None:
+                boundary = request.disaggregated_params.remote_tail_start
+                usage = _ctx_usage_info(ctx_response)
+                if (
+                    boundary is None
+                    or usage is None
+                    or not 0 < boundary < usage.prompt_tokens
+                    or (backoff != "auto" and usage.prompt_tokens - boundary != backoff)
+                ):
+                    raise HTTPException(
+                        status_code=502, detail="Context worker returned an invalid prefill backoff"
+                    )
+                # Only the context worker chooses the boundary. Relay its actual cut.
+                request.prefill_backoff = None
             if count is not None and request.disaggregated_params.remote_tail_start != count:
                 raise HTTPException(
                     status_code=502, detail="Context worker returned a different prompt boundary"
@@ -614,7 +629,10 @@ class OpenAIDisaggregatedService(OpenAIService):
     async def _check_conditional_disagg(
         self, request: UCompletionRequest, req_id: int
     ) -> tuple[str | None, bool]:
-        if getattr(request, "context_token_count", None) is not None:
+        if (
+            getattr(request, "context_token_count", None) is not None
+            or getattr(request, "prefill_backoff", None) is not None
+        ):
             return None, True
         if self.conditional_disagg_config:
             local_gen_router = (
@@ -728,7 +746,10 @@ class OpenAIDisaggregatedService(OpenAIService):
     ) -> UCompletionResponseOrGenerator:
         if hooks:
             hooks.on_req_begin(request)
-        if getattr(request, "context_token_count", None) is not None:
+        if (
+            getattr(request, "context_token_count", None) is not None
+            or getattr(request, "prefill_backoff", None) is not None
+        ):
             raise HTTPException(
                 status_code=400, detail="Prompt split requires context-first scheduling"
             )

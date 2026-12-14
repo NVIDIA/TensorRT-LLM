@@ -46,7 +46,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, PromptSplit
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
@@ -424,11 +424,12 @@ def test_context_prompt_lookahead_stops_at_prompt_boundary() -> None:
     request.py_csa2_remote_tail_start = 4
     assert request.is_last_context_chunk
     assert _get_context_prompt_lookahead_token(request, 4) == INVALID_PROMPT_LOOKAHEAD_TOKEN
-    request.py_is_disagg_prefix_only = True
+    request.py_csa2_remote_tail_mode = None
+    request.py_csa2_remote_tail_start = None
+    request.py_prompt_split = PromptSplit("source", 4)
     assert request.is_last_context_chunk
     assert _get_context_prompt_lookahead_token(request, 4) == 14
-    request.py_csa2_remote_tail_mode = None
-    request.py_is_disagg_prefix_only = False
+    request.py_prompt_split = None
 
     # Final chunk [2, 5): nothing follows in the prompt, so the drafter falls
     # back to the token the target just sampled.

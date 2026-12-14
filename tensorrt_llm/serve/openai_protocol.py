@@ -811,7 +811,29 @@ def _record_sampling_params_request_fields(
         if getattr(request, field_name, None) is not None)
 
 
-class CompletionRequest(OpenAIBaseModel):
+class _PromptSplitRequest(OpenAIBaseModel):
+    context_token_count: Optional[int] = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        description="Disaggregated proxy only. Number of expanded prompt "
+        "tokens to prefill on the context worker. Leave a nonempty text suffix."
+    )
+    prefill_backoff: Optional[Union[Annotated[
+        int, Field(strict=True, gt=0)], Literal["auto"]]] = Field(
+            default=None,
+            description="Number of expanded prompt tokens left for generation, "
+            "or 'auto' for the model's recurrent and MTP requirements.")
+
+    @model_validator(mode="after")
+    def validate_prompt_split(self) -> "_PromptSplitRequest":
+        if self.prefill_backoff is not None and self.context_token_count is not None:
+            raise ValueError(
+                "Set only one of prefill_backoff and context_token_count")
+        return self
+
+
+class CompletionRequest(_PromptSplitRequest):
     kv_hints: Optional[KvHintsEnvelope] = Field(
         default=None,
         repr=False,
@@ -887,13 +909,6 @@ class CompletionRequest(OpenAIBaseModel):
          "{'type': 'ebnf'}, {'type': 'structural_tag'} are supported."),
     )
 
-    context_token_count: Optional[int] = Field(
-        default=None,
-        strict=True,
-        gt=0,
-        description="Disaggregated proxy only. Number of expanded prompt "
-        "tokens to prefill on the context worker. Leave a nonempty text suffix."
-    )
     disaggregated_params: Optional[DisaggregatedParams] = Field(
         default=None,
         description=("Parameters for disaggregated serving"),
@@ -1050,6 +1065,17 @@ class CompletionRequest(OpenAIBaseModel):
         if data.get("suffix"):
             raise ValueError("suffix is not supported")
         return data
+
+    @model_validator(mode="after")
+    def check_split_prompt(self) -> "CompletionRequest":
+        if self.prefill_backoff is None and self.context_token_count is None:
+            return self
+        if self.prompt_embeds is not None:
+            raise ValueError("Prompt split does not support prompt_embeds")
+        if (isinstance(self.prompt, list) and len(self.prompt) > 1
+                and not isinstance(self.prompt[0], int)):
+            raise ValueError("Prompt split requires a single prompt")
+        return self
 
     @model_validator(mode="after")
     def check_prompt_embeds(self) -> "CompletionRequest":
@@ -1348,7 +1374,7 @@ class ChatCompletionThinkingParam(OpenAIBaseModel):
     effort: Optional[Literal["low", "high", "max"]] = None
 
 
-class ChatCompletionRequest(OpenAIBaseModel):
+class ChatCompletionRequest(_PromptSplitRequest):
     kv_hints: Optional[KvHintsEnvelope] = Field(
         default=None,
         repr=False,
@@ -1533,13 +1559,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Example: `{\"video\": {\"num_frames\": 32}}`."),
     )
 
-    context_token_count: Optional[int] = Field(
-        default=None,
-        strict=True,
-        gt=0,
-        description="Disaggregated proxy only. Number of expanded prompt "
-        "tokens to prefill on the context worker. Leave a nonempty text suffix."
-    )
     disaggregated_params: Optional[DisaggregatedParams] = Field(
         default=None,
         description=("Parameters for disaggregated serving"),

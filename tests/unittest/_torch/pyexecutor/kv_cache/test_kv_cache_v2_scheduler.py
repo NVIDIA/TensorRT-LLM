@@ -6034,9 +6034,19 @@ def test_parked_connector_load_keeps_kv_pressure_retryable() -> None:
     assert output.recompute_paused_requests == []
 
 
-@pytest.mark.parametrize("remote_mode", [None, "source", "destination"])
+@pytest.mark.parametrize(
+    "remote_mode,explicit",
+    [
+        (None, False),
+        ("source", False),
+        ("destination", False),
+        ("source", True),
+        ("destination", True),
+    ],
+)
 def test_remote_tail_source_defers_generation_and_destination_mixes(
     remote_mode: str | None,
+    explicit: bool,
 ) -> None:
     """Only a source-only batch must clear the deferred decode's overlap state."""
     manager = make_kv_cache_manager()
@@ -6044,7 +6054,13 @@ def test_remote_tail_source_defers_generation_and_destination_mixes(
     decoding = make_gen_request(0)
     decoding.py_batch_idx = 7
     replay = make_ctx_request(1, context_remaining_length=128)
-    replay.py_csa2_remote_tail_mode = remote_mode
+    if explicit:
+        from tensorrt_llm._torch.pyexecutor.llm_request import PromptSplit
+
+        assert remote_mode in ("source", "destination")
+        replay.py_prompt_split = PromptSplit(remote_mode, 128)
+    else:
+        replay.py_csa2_remote_tail_mode = remote_mode
 
     first = scheduler.schedule_request([decoding, replay], set())
     assert ids(first.context_requests) == [1]

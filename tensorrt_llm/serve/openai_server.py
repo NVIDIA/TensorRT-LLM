@@ -1392,6 +1392,35 @@ class OpenAIServer(_VideoRoutesMixin):
                 return int(vocab_size)
         return int(self.tokenizer.tokenizer.vocab_size)
 
+    def _apply_prefill_backoff(self, request: Union[ChatCompletionRequest,
+                                                    CompletionRequest],
+                               params: Optional[LlmDisaggregatedParams],
+                               prompt_length: int) -> None:
+        """Resolve a suffix length once, after template and media expansion."""
+        backoff = request.prefill_backoff
+        if backoff is None:
+            return
+        if (params is None or params.request_type != "context_only"
+                or params.remote_tail_start is not None):
+            raise ValueError("prefill_backoff requires a context-only request "
+                             "without a remote_tail_start")
+        if backoff == "auto":
+            from tensorrt_llm._torch.models.modeling_utils import \
+                resolve_model_class
+            model_cls = resolve_model_class(self.model_config)
+            policy = getattr(model_cls, "get_prefill_backoff", None)
+            if policy is None or not isinstance(self.generator, LLM):
+                raise ValueError(
+                    "Model does not support automatic prefill backoff")
+            backoff = policy(self.model_config,
+                             mtp_enabled=self.generator.args.speculative_config
+                             is not None)
+        if not 0 < backoff < prompt_length:
+            raise ValueError(
+                "prefill_backoff must leave a nonempty prompt prefix and suffix"
+            )
+        params.remote_tail_start = prompt_length - backoff
+
     def _validate_internal_disagg_request(
             self, request, raw_request: Optional[Request]) -> None:
         if (request_requires_internal_disagg_auth(request)
@@ -3237,7 +3266,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     generate_inputs = PreprocessedInputs(
                         prompt_token_ids=tokens, multimodal_params=params)
                 elif (wire_params is not None
-                      and wire_params.remote_tail_start is not None
+                      and (wire_params.remote_tail_start is not None
+                           or request.prefill_backoff is not None)
                       and wire_params.request_type == "context_only"
                       and (mm_data or mm_embeddings)):
                     if not isinstance(self.generator, LLM) or not isinstance(
@@ -3252,6 +3282,13 @@ class OpenAIServer(_VideoRoutesMixin):
                     generate_inputs = await self._run_input_processor(preprocess
                                                                       )
 
+            if request.prefill_backoff is not None:
+                if not isinstance(generate_inputs, PreprocessedInputs):
+                    raise ValueError(
+                        "prefill_backoff requires preprocessed prompt tokens")
+                self._apply_prefill_backoff(
+                    request, disaggregated_params,
+                    len(generate_inputs.prompt_token_ids))
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
                 sampling_params=sampling_params,
@@ -3974,6 +4011,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     postproc_args.prompt_token_ids = list(
                         tokens_prompt["prompt_token_ids"])
 
+                if request.prefill_backoff is not None:
+                    self._apply_prefill_backoff(
+                        request, disaggregated_params,
+                        len(tokens_prompt["prompt_token_ids"]))
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,

@@ -497,11 +497,32 @@ def test_remote_tail_generation_first_derives_destination_boundary(
     assert request.py_csa2_remote_tail_start == expected_start
 
 
+def test_qwen_prompt_backoff_uses_mtp_layers_not_draft_depth() -> None:
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5VLModel
+
+    config = types.SimpleNamespace(text_config=types.SimpleNamespace(mtp_num_hidden_layers=1))
+    assert Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=False) == 1
+    assert Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=True) == 1
+    del config.text_config.mtp_num_hidden_layers
+    assert Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=True) == 1
+    config.text_config.mtp_num_hidden_layers = 2
+    with pytest.raises(ValueError, match="single shared MTP"):
+        Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=True)
+
+
 def test_explicit_prompt_split_checks_boundary_and_transfers_all_layers() -> None:
     executor, request = _make_remote_tail_executor_and_request(prompt_len=5)
-    executor.model_engine.model = types.SimpleNamespace(
-        disagg_prefix_token_ids=(10, 11, 12),
-    )
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5VLModel
+    from tensorrt_llm._torch.pyexecutor.llm_request import PromptSplit
+
+    model = object.__new__(Qwen3_5VLModel)
+    model._disagg_prefix_token_ids = (10, 11, None, 12)
+    with pytest.raises(ValueError, match="visual token IDs"):
+        model.validate_prompt_suffix([3, 4])
+    model._disagg_prefix_token_ids = (10, 11, 13, 12)
+    with pytest.raises(ValueError, match="vision end"):
+        model.validate_prompt_suffix([13])
+    executor.model_engine.model = model
     executor.model_engine.spec_config = None
     executor._is_kv_manager_v2 = True
     executor.enable_kv_cache_reuse = False
@@ -514,9 +535,9 @@ def test_explicit_prompt_split_checks_boundary_and_transfers_all_layers() -> Non
         with pytest.raises(ValueError, match="remote_tail_start|vision end"):
             PyExecutor._configure_prompt_split(executor, request, invalid)
     PyExecutor._configure_prompt_split(executor, request, 3)
-    assert request.py_csa2_remote_tail_mode == "source"
-    assert request.py_csa2_remote_tail_start == 3
-    assert request.py_is_disagg_prefix_only
+    assert request.py_prompt_split == PromptSplit("source", 3)
+    assert request.py_csa2_remote_tail_mode is None
+    assert request.py_csa2_remote_tail_start is None
     assert request.py_csa2_remote_tail_split is None
 
     request.is_context_only_request = False
@@ -524,9 +545,9 @@ def test_explicit_prompt_split_checks_boundary_and_transfers_all_layers() -> Non
     request.py_disaggregated_params.first_gen_tokens = []
     request.py_disaggregated_params.draft_tokens = []
     PyExecutor._configure_prompt_split(executor, request, 3)
-    assert request.py_csa2_remote_tail_mode == "destination"
-    assert request.py_csa2_remote_tail_start == 3
-    assert not request.py_is_disagg_prefix_only
+    assert request.py_prompt_split == PromptSplit("destination", 3)
+    assert request.py_csa2_remote_tail_mode is None
+    assert request.py_csa2_remote_tail_start is None
     executor.max_num_tokens = 1
     with pytest.raises(ValueError, match="prefill budget"):
         PyExecutor._configure_prompt_split(executor, request, 3)

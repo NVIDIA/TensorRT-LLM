@@ -80,7 +80,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, get_remote_tail_start
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     CacheTypeCpp,
     cache_keeps_recurrent_state,
@@ -980,7 +980,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         tpb = adapter.tokens_per_block
         assert self._page_table is not None
         layer_groups = self._page_table.layer_groups
-        remote_tail_start = getattr(req, "py_csa2_remote_tail_start", None)
+        remote_tail_start = get_remote_tail_start(req)
         transfer_len = remote_tail_start if remote_tail_start is not None else req.prompt_len
         prompt_blocks = (transfer_len + tpb - 1) // tpb
         remote_tail_split = getattr(req, "py_csa2_remote_tail_split", None)
@@ -2674,7 +2674,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         fill-phase).
 
         """
-        prompt_len = getattr(req, "py_csa2_remote_tail_start", None)
+        prompt_len = get_remote_tail_start(req)
         if prompt_len is None:
             prompt_len = getattr(req, "prompt_len", None)
         if not prompt_len or prompt_len <= 0:

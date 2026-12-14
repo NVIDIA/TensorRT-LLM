@@ -814,13 +814,31 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
+    @staticmethod
+    def get_prefill_backoff(config: PretrainedConfig, *, mtp_enabled: bool) -> int:
+        """Leave one GDN update and enough known tokens for MTP lookahead."""
+        # Qwen3Next reuses one MTP layer at every draft step. Older configs
+        # can omit the layer count. GDN and MTP both need the same last token.
+        text_config = getattr(config, "text_config", None) or config
+        if mtp_enabled and getattr(text_config, "mtp_num_hidden_layers", 1) != 1:
+            raise ValueError("Prompt split requires a single shared MTP layer")
+        return 1
+
+    def validate_prompt_suffix(self, suffix: list[int]) -> None:
+        """All visual inputs and their end markers must stay on context."""
+        if None in self._disagg_prefix_token_ids:
+            raise ValueError("Prompt split requires configured visual token IDs")
+        if any(token in suffix for token in self._disagg_prefix_token_ids):
+            raise ValueError("Prompt split must follow the last vision end token")
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         # The VLM wrapper switches to the text config during initialization.
         config = model_config.pretrained_config
-        self.disagg_prefix_token_ids = (
-            config.image_token_id,
-            config.video_token_id,
-            config.vision_end_token_id,
+        self._disagg_prefix_token_ids = (
+            getattr(config, "image_token_id", None),
+            getattr(config, "video_token_id", None),
+            getattr(config, "vision_start_token_id", None),
+            getattr(config, "vision_end_token_id", None),
         )
         kwargs["vision_model_class"] = Qwen3VisionModel
         kwargs["disable_fuse_rope"] = kwargs.get("disable_fuse_rope", False)

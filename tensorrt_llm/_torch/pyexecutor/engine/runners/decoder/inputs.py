@@ -43,6 +43,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     get_draft_token_length,
+    get_remote_tail_mode,
+    get_remote_tail_start,
     get_request_tokens_per_gen_step,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -3208,32 +3210,34 @@ class DecoderInputPreparer:
         attn_metadata.prompt_lens = host.lists.prompt_lengths
         attn_metadata.num_contexts = scheduled_requests.num_context_requests
         remote_tail_modes = {
-            getattr(request, "py_csa2_remote_tail_mode", None)
-            for request in scheduled_requests.context_requests
+            get_remote_tail_mode(request) for request in scheduled_requests.context_requests
         }
         remote_tail_modes.discard(None)
-        host.is_prefix_only = (
-            remote_tail_modes == {"source"}
-            and scheduled_requests.context_requests[0].py_is_disagg_prefix_only
-        )
+        contexts = scheduled_requests.context_requests
+        host.is_prefix_only = False
         if remote_tail_modes:
+            if len(remote_tail_modes) != 1:
+                raise ValueError("Cannot mix remote-tail sources and destinations")
+            if "source" in remote_tail_modes:
+                host.is_prefix_only = contexts[0].py_is_disagg_prefix_only
+                if any(
+                    get_remote_tail_mode(req) != "source"
+                    or req.py_is_disagg_prefix_only != host.is_prefix_only
+                    for req in contexts
+                ):
+                    raise ValueError("Remote-tail source context batches must be homogeneous")
+        if remote_tail_modes and any(
+            getattr(req, "py_csa2_remote_tail_mode", None) is not None for req in contexts
+        ):
             from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderCheckpoint, EncoderReplay
 
             remote_tail_mode = next(iter(remote_tail_modes))
-            if len(remote_tail_modes) != 1 or (
-                remote_tail_mode == "source"
-                and any(
-                    getattr(request, "py_csa2_remote_tail_mode", None) is None
-                    for request in scheduled_requests.context_requests
-                )
-            ):
-                raise ValueError("CSA2 remote-tail source context batches must be homogeneous")
-            attn_metadata.csa2_remote_tail_mode = None if host.is_prefix_only else remote_tail_mode
+            attn_metadata.csa2_remote_tail_mode = remote_tail_mode
             context_starts = []
             for request in scheduled_requests.context_requests:
-                mode = getattr(request, "py_csa2_remote_tail_mode", None)
+                mode = get_remote_tail_mode(request)
                 if mode is not None:
-                    context_starts.append(request.py_csa2_remote_tail_start)
+                    context_starts.append(get_remote_tail_start(request))
                 else:
                     recovery = getattr(request, "py_ced_replay", None)
                     if isinstance(recovery, EncoderReplay):

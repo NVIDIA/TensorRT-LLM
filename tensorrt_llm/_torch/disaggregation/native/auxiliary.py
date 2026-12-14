@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, get_remote_tail_mode
 
 
 @dataclass
@@ -274,7 +274,7 @@ class AuxBuffer(AuxBufferBase):
                 f"Cannot fill slot {slot}: slot is not currently allocated. "
                 "Call `alloc_slot` first."
             )
-        remote_tail = getattr(request, "py_csa2_remote_tail_mode", None) == "source"
+        remote_tail = get_remote_tail_mode(request) == "source"
         first_gen_tokens = [] if remote_tail else request.get_last_tokens()
         draft_tokens = [] if remote_tail else request.py_draft_tokens
 
