@@ -1034,6 +1034,20 @@ class TestIpcInvalidFrameHandling:
     """Test invalid-frame and multipart-arity handling in ZeroMqQueue."""
 
     @staticmethod
+    def _track_hmac_rejections(queue: ZeroMqQueue) -> list[int]:
+        rejected = [0]
+        orig_verify = queue._verify_hmac
+
+        def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
+            ok = orig_verify(data, actual_hmac)
+            if not ok:
+                rejected[0] += 1
+            return ok
+
+        queue._verify_hmac = tracked_verify
+        return rejected
+
+    @staticmethod
     def _make_preloaded_pull(
         name: str, *, is_async: bool = False
     ) -> tuple[ZeroMqQueue, zmq.Socket]:
@@ -1068,11 +1082,21 @@ class TestIpcInvalidFrameHandling:
             forged_frame = forged_body + forged_sig
 
             # Blocking get() skips forged and malformed multipart frames on the same pipe.
-            raw_push.send(forged_frame)
-            raw_push.send(b"short")
-            raw_push.send_multipart([server._prepare_data({"malformed": 1}), b"part2"])
-            raw_push.send(server._prepare_data({"step": 1}))
-            assert server.get() == {"step": 1}
+            warnings: list[str] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    ipc_module.logger,
+                    "warning",
+                    lambda msg, *a, **k: warnings.append(str(msg)),
+                )
+                raw_push.send(forged_frame)
+                raw_push.send(b"short")
+                raw_push.send_multipart([server._prepare_data({"malformed": 1}), b"part2"])
+                raw_push.send_multipart([b"junk", server._prepare_data({"smuggled": 1})])
+                raw_push.send(server._prepare_data({"step": 1}))
+                assert server.get() == {"step": 1}
+            assert any("Dropping unauthenticated" in msg for msg in warnings)
+            assert any("Dropping malformed multipart" in msg for msg in warnings)
 
             # Timed get() raises Empty when only invalid frames arrive.
             raw_push.send(forged_frame)
@@ -1288,8 +1312,10 @@ class TestIpcInvalidFrameHandling:
             server.setup_lazily()
             client.setup_lazily()
             server.put({"from": "server"})
+            from tensorrt_llm.executor.ipc import HmacVerificationError
+
             assert client.poll(2.0) is True
-            with pytest.raises(RuntimeError, match="HMAC verification failed"):
+            with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
                 client.get(timeout=2.0)
         finally:
             client.socket.setsockopt(zmq.LINGER, 0)
@@ -1320,25 +1346,22 @@ class TestIpcInvalidFrameHandling:
             valid_identity = server._last_identity
             assert valid_identity is not None
 
-            rejected_count = 0
-            orig_verify = server._verify_hmac
+            rejected = self._track_hmac_rejections(server)
 
-            def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
-                nonlocal rejected_count
-                ok = orig_verify(data, actual_hmac)
-                if not ok:
-                    rejected_count += 1
-                return ok
-
-            server._verify_hmac = tracked_verify
-
-            # Send forged single-frame and malformed 2-frame DEALER payloads (3 frames at ROUTER).
+            # Send forged single-frame and malformed 2-part DEALER payloads (3 frames at ROUTER),
+            # signing the first data part so ROUTER arity rejection is tested independently of HMAC.
             raw_dealer.send(b"forged" + b"\x00" * 32)
-            raw_dealer.send_multipart([b"part1", b"part2"])
+            raw_dealer.send_multipart([server._prepare_data({"malformed_router": 1}), b"part2"])
             assert server.socket.poll(timeout=2000)
-            with pytest.raises(Empty):
-                server.get(timeout=0.3)
-            assert rejected_count >= 1
+            assert server.poll(0.3) is False
+            assert rejected[0] >= 1
+            assert server._last_identity == valid_identity
+
+            # Exercise sync ROUTER staging poll() + get() (as used by proxy init-status queue).
+            raw_dealer.send(b"forged-before-poll" + b"\x00" * 32)
+            valid_dealer.put({"msg": "via_poll"})
+            assert server.poll(2.0) is True
+            assert server.get(timeout=2.0) == {"msg": "via_poll"}
             assert server._last_identity == valid_identity
 
             # Reply using preserved _last_identity still reaches the valid DEALER.
@@ -1363,17 +1386,7 @@ class TestIpcInvalidFrameHandling:
         raw_dealer = None
         valid_identity: bytes | None = None
         try:
-            rejected_count = 0
-            orig_verify = receiver._verify_hmac
-
-            def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
-                nonlocal rejected_count
-                ok = orig_verify(data, actual_hmac)
-                if not ok:
-                    rejected_count += 1
-                return ok
-
-            receiver._verify_hmac = tracked_verify
+            rejected = self._track_hmac_rejections(receiver)
 
             if is_router:
                 await sender.put_async({"seed": 0})
@@ -1389,7 +1402,9 @@ class TestIpcInvalidFrameHandling:
                 raw_dealer.setsockopt(zmq.IDENTITY, b"async-untrusted")
                 raw_dealer.connect(receiver.address_endpoint)
                 raw_dealer.send(b"forged-async" + b"\x00" * 32)
-                raw_dealer.send_multipart([b"p1", b"p2"])
+                raw_dealer.send_multipart(
+                    [receiver._prepare_data({"malformed_router_async": 1}), b"p2"]
+                )
             else:
                 await sender.socket.send(b"forged-async" + b"\x00" * 32)
                 await sender.socket.send_multipart(
@@ -1400,7 +1415,7 @@ class TestIpcInvalidFrameHandling:
             with pytest.raises(asyncio.TimeoutError):
                 await receiver.get_async_noblock(timeout=0.25, return_identity=is_router)
 
-            assert rejected_count >= 1
+            assert rejected[0] >= 1
             if is_router:
                 assert receiver._last_identity == valid_identity
                 assert raw_dealer is not None
@@ -1496,7 +1511,7 @@ class TestIpcInvalidFrameHandling:
                 def __getattr__(self, name: str) -> Any:
                     return getattr(asyncio, name)
 
-                def get_event_loop(self) -> Any:
+                def get_event_loop(self) -> SimpleNamespace:
                     return fake_clock_loop
 
             async def tracked_poll(
@@ -1508,13 +1523,19 @@ class TestIpcInvalidFrameHandling:
                 clock_now += max(timeout or 0, 1) / 1000.0
                 return result
 
-            send_late_on_poll = False
+            poll_mode = "idle"
 
             async def tracked_poll_with_late(
                 poller_self: zmq.asyncio.Poller, timeout: int | None = None
             ) -> list[tuple[object, int]]:
+                nonlocal clock_now
+                if poll_mode == "empty_retry":
+                    poll_timeouts.append(timeout)
+                    clock_now += 0.001
+                    zmq.Socket.send(raw_push, server._prepare_data({"pull_step": "retry"}))
+                    return []
                 result = await tracked_poll(poller_self, timeout=timeout)
-                if send_late_on_poll:
+                if poll_mode == "late":
                     zmq.Socket.send(raw_push, server._prepare_data({"pull_step": "late"}))
                 return result
 
@@ -1526,13 +1547,46 @@ class TestIpcInvalidFrameHandling:
                 assert poll_timeouts == [1]
                 assert clock_now >= 100.0005
 
+                # An empty poll before deadline loops back to pick up a ready frame.
+                poll_mode = "empty_retry"
+                assert await server.get_async_noblock(timeout=2.0) == {"pull_step": "retry"}
+
                 # A record becoming ready only after an expired empty poll stays queued.
                 poll_timeouts.clear()
-                send_late_on_poll = True
+                poll_mode = "late"
                 with pytest.raises(asyncio.TimeoutError):
                     await server.get_async_noblock(timeout=0.0005)
                 assert poll_timeouts == [1]
             assert await server.get_async_noblock(timeout=1.0) == {"pull_step": "late"}
+
+            # Concurrent get_async() readers must re-arm waiters after direct sync recv.
+            conc_server, conc_push = self._make_preloaded_pull(
+                "async_pull_concurrent_readers", is_async=True
+            )
+            reader_a = asyncio.create_task(conc_server.get_async())
+            try:
+                await asyncio.sleep(0)
+                zmq.Socket.send(conc_push, conc_server._prepare_data({"concurrent": 1}))
+                zmq.Socket.send(conc_push, conc_server._prepare_data({"concurrent": 2}))
+                second = await conc_server.get_async()
+                first = await asyncio.wait_for(reader_a, timeout=2.0)
+                assert {first["concurrent"], second["concurrent"]} == {1, 2}
+
+                # Mixed blocking get_async() + timed get_async_noblock() readers both receive.
+                reader_a = asyncio.create_task(conc_server.get_async())
+                await asyncio.sleep(0)
+                zmq.Socket.send(conc_push, conc_server._prepare_data({"mixed": 1}))
+                zmq.Socket.send(conc_push, conc_server._prepare_data({"mixed": 2}))
+                timed_msg = await conc_server.get_async_noblock(timeout=2.0)
+                blocked_msg = await asyncio.wait_for(reader_a, timeout=2.0)
+                assert {timed_msg["mixed"], blocked_msg["mixed"]} == {1, 2}
+            finally:
+                if not reader_a.done():
+                    reader_a.cancel()
+                    await asyncio.gather(reader_a, return_exceptions=True)
+                conc_push.close()
+                conc_server.socket.setsockopt(zmq.LINGER, 0)
+                conc_server.close()
         finally:
             raw_push.close()
             server.socket.setsockopt(zmq.LINGER, 0)

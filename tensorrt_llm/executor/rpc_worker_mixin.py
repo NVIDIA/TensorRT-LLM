@@ -180,12 +180,10 @@ class RpcWorkerMixin:
                     # batches ride the RPC stream exactly like final responses.
                     self._response_queue.put(batch)
             finally:
-                close = getattr(collector, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
+                try:
+                    collector.close()
+                except zmq.ZMQError as exc:
+                    logger.debug(f"Closing postproc collector queue failed ({exc})")
 
         self._postproc_collector_thread = threading.Thread(
             target=_collect_postproc_outputs, name="rpc_worker_postproc_collector", daemon=True

@@ -36,9 +36,9 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 # Linger applied by ZeroMqQueue.close() to a socket still at zmq's infinite
 # default, so closing never waits forever for a peer that has exited.
 CLOSE_LINGER_MS = 1000
-# Bounded number of immediately-readable rejected frames skipped on explicit
-# zero-timeout poll(0) / get(timeout=0) calls so a ready valid frame behind
-# invalid traffic is still observed without spinning indefinitely.
+# Bounded number of immediately-readable rejected frames skipped on bound
+# listener zero-timeout poll(0) / get(timeout=0) and drain() calls so a ready
+# valid frame behind invalid traffic is still observed without spinning.
 _MAX_ZERO_TIMEOUT_DROPS = 64
 # Protocol 5 writes large buffers (PickleBuffer) into the payload without an extra copy.
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
@@ -52,7 +52,10 @@ SERVE_ENGINE_MIN_FRAME_SIZE = 38
 
 
 class HmacVerificationError(RuntimeError):
-    """Raised when an inbound IPC frame fails HMAC-SHA256 verification."""
+    """Raised on connected sockets or direct _parse_data() calls on HMAC failure.
+
+    Bound listener sockets drop unauthenticated frames with a warning.
+    """
 
 
 class RawServeEngineFrame(NamedTuple):
@@ -250,8 +253,8 @@ class ZeroMqQueue:
         """
         self._zmq_thread_id = None
 
-    def _drop_invalid_frames(self) -> bool:
-        """Drop invalid inbound frames on bound listener sockets; raise on connected peers."""
+    def _is_bound_listener(self) -> bool:
+        """Return True on bound listener sockets (which drop invalid inbound frames)."""
         return self.should_bind_socket()
 
     def poll(self, timeout: float) -> bool:
@@ -273,7 +276,7 @@ class ZeroMqQueue:
 
         if (self.is_async or not self.use_hmac_encryption
                 or self.parse_gate is not None
-                or not self._drop_invalid_frames()):
+                or not self._is_bound_listener()):
             events = dict(self.poller.poll(timeout=timeout * 1000))
             return bool(events.get(self.socket, 0) & zmq.POLLIN)
 
@@ -290,13 +293,12 @@ class ZeroMqQueue:
             if not (events.get(self.socket, 0) & zmq.POLLIN):
                 return False
             try:
-                valid, data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
+                data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
             except zmq.Again:
                 if deadline is not None and time.monotonic() >= deadline:
                     return False
                 continue
-            if valid:
-                assert data is not None
+            if data is not None:
                 if self._is_hmac_valid(data):
                     self._staged_message = (data, identity)
                     return True
@@ -530,9 +532,8 @@ class ZeroMqQueue:
                         return result
                     dropped = True
                 except zmq.Again as exc:
-                    # Readiness can become stale. PyZMQ's failed receive Future
-                    # retains its exception; break the traceback cycle so it
-                    # cannot retain this frame and later payloads with GC off.
+                    # Readiness can become stale; break the exception traceback
+                    # cycle so this frame cannot retain later payloads with GC off.
                     exc.__traceback__ = None
             # Keep the wait outside the exception handler so its traceback
             # cannot remain active while this coroutine receives another item.
@@ -626,7 +627,7 @@ class ZeroMqQueue:
                     raise FrameAuthError("HMAC verification failed")
                 raise HmacVerificationError("HMAC verification failed")
             if self._serve_engine_wire_enabled:
-                raw = self._parse_serve_engine_frame(data, _hmac_verified=True)
+                raw = self._parse_serve_engine_frame(data)
                 if raw is not None:
                     return raw
             return pickle.loads(memoryview(data)[:-32])  # nosec B301
@@ -638,23 +639,18 @@ class ZeroMqQueue:
         return pickle.loads(data)  # nosec B301
 
     def _parse_serve_engine_frame(
-            self,
-            data: bytes,
-            *,
-            _hmac_verified: bool = False) -> Optional["RawServeEngineFrame"]:
+            self, data: bytes) -> Optional["RawServeEngineFrame"]:
         """Return an authenticated serve_engine.v1 frame, or None for a pickled message.
 
-        HMAC verification runs before length, channel-tag, or strict-mode checks. Frames
-        starting with the serve_engine magic byte (0x53) are never passed to pickle.loads:
-        bad signatures raise FrameAuthError (a RuntimeError subclass), and authenticated
-        truncated frames or unknown channel tags raise FrameFormatError. In strict mode
-        authenticated non-serve_engine frames are rejected before pickle.loads.
+        Called by ``_parse_data()`` after HMAC verification when ``use_hmac_encryption``
+        is enabled. Frames starting with the serve_engine magic byte (0x53) are never
+        passed to pickle.loads; authenticated truncated frames or unknown channel tags
+        raise FrameFormatError. In strict mode authenticated non-serve_engine frames
+        are rejected before pickle.loads.
         """
         if (self.use_hmac_encryption and data
                 and data[0] == SERVE_ENGINE_FRAME_MAGIC):
-            from .zmq_wire.transport import FrameAuthError, FrameFormatError
-            if not _hmac_verified and not self._is_hmac_valid(data):
-                raise FrameAuthError("HMAC verification failed")
+            from .zmq_wire.transport import FrameFormatError
             if len(data) < SERVE_ENGINE_MIN_FRAME_SIZE:
                 raise FrameFormatError(
                     f"Truncated serve_engine frame: {len(data)}B < minimum "
@@ -802,9 +798,7 @@ class ZeroMqQueue:
 
     def _socket_recv_sync(self, flags: int = 0) -> bytes:
         """Read a single ZMQ frame synchronously without event-loop yielding."""
-        if isinstance(self.socket, zmq.Socket):
-            return zmq.Socket.recv(self.socket, flags=flags)
-        return self.socket.recv(flags=flags)
+        return zmq.Socket.recv(self.socket, flags=flags)
 
     def _drain_extra_frames(self) -> int:
         """Drain any unexpected trailing frames of an already-received multipart message."""
@@ -818,32 +812,36 @@ class ZeroMqQueue:
         self,
         *,
         flags: int = 0,
-    ) -> tuple[bool, Optional[bytes], Optional[bytes]]:
-        """Atomically consume one ZMQ message, rejecting unexpected multipart arity."""
+    ) -> tuple[Optional[bytes], Optional[bytes]]:
+        """Consume one ZMQ message (or one part on connected non-ROUTER peers).
+
+        Returns ``(data, identity)``, or ``(None, None)`` when malformed multipart
+        arity was dropped on a ROUTER or bound non-ROUTER listener socket.
+        """
         if self.socket_type == zmq.ROUTER:
             identity = self._socket_recv_sync(flags=flags)
             if not self.socket.getsockopt(zmq.RCVMORE):
                 logger.warning(
                     f"Dropping malformed single-frame IPC message on ROUTER queue [{self.name}]"
                 )
-                return False, None, None
+                return None, None
             data = self._socket_recv_sync(flags=zmq.NOBLOCK)
             if self.socket.getsockopt(zmq.RCVMORE):
                 extra = self._drain_extra_frames()
                 logger.warning(
                     f"Dropping malformed multipart IPC message ({2 + extra} frames) "
                     f"on ROUTER queue [{self.name}]")
-                return False, None, None
-            return True, data, identity
+                return None, None
+            return data, identity
 
         data = self._socket_recv_sync(flags=flags)
-        if self._drop_invalid_frames() and self.socket.getsockopt(zmq.RCVMORE):
+        if self._is_bound_listener() and self.socket.getsockopt(zmq.RCVMORE):
             extra = self._drain_extra_frames()
             logger.warning(
                 f"Dropping malformed multipart IPC message ({1 + extra} frames) "
                 f"on queue [{self.name}]")
-            return False, None, None
-        return True, data, None
+            return None, None
+        return data, None
 
     def _verify_and_parse(
         self,
@@ -857,7 +855,7 @@ class ZeroMqQueue:
         if wait_parse_gate:
             self._wait_for_parse_gate()
         if (self.use_hmac_encryption and not hmac_verified
-                and self._drop_invalid_frames()):
+                and self._is_bound_listener()):
             if not self._is_hmac_valid(data):
                 logger.warning(
                     f"Dropping unauthenticated IPC frame ({len(data)} bytes) "
@@ -883,10 +881,9 @@ class ZeroMqQueue:
             obj = self.socket.recv_pyobj(flags=flags)
             return True, (obj, None) if return_identity else obj
 
-        valid, data, identity = self._recv_raw_frame(flags=flags)
-        if not valid:
+        data, identity = self._recv_raw_frame(flags=flags)
+        if data is None:
             return False, None
-        assert data is not None
         return self._verify_and_parse(data,
                                       identity,
                                       wait_parse_gate=True,
@@ -908,18 +905,20 @@ class ZeroMqQueue:
             return True, (obj, None) if return_identity else obj
 
         if flags & zmq.NOBLOCK:
-            valid, data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
+            data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
         else:
             while True:
                 try:
-                    valid, data, identity = self._recv_raw_frame(
-                        flags=zmq.NOBLOCK)
+                    data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
                     break
                 except zmq.Again:
                     await self.socket.poll(flags=zmq.POLLIN)
-        if not valid:
+            # A direct zmq.Socket.recv can consume ZeroMQ's edge-triggered FD
+            # signal; reading EVENTS through the asyncio socket re-arms other
+            # coroutines waiting on this socket.
+            self.socket.get(zmq.EVENTS)
+        if data is None:
             return False, None
-        assert data is not None
         return self._verify_and_parse(data,
                                       identity,
                                       wait_parse_gate=False,

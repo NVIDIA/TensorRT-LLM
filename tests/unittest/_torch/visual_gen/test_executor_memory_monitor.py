@@ -685,7 +685,7 @@ def test_gatherer_stays_bounded_and_preserves_identity_after_unauthenticated_fra
         assert len(drain_box) == 1 and len(drain_box[0]) == 1
         assert drain_box[0][0]["status"] == "unavailable"
 
-        def _blocking_report(tag, rank=None, **kw):
+        def _blocking_report(tag: str, rank: int | None = None, **kw: object) -> dict:
             report_started.set()
             release_report.wait(5.0)
             return {"tag": tag, "rank": rank, "status": "ok", "groups": {}}
@@ -699,10 +699,17 @@ def test_gatherer_stays_bounded_and_preserves_identity_after_unauthenticated_fra
             pass
         monitor.arm()
 
-        valid_reply = gatherer.gather(timeout=3.0)
-        assert len(valid_reply) == 1
-        assert valid_reply[0]["status"] == "ok"
-        assert valid_reply[0]["rank"] == 0
+        valid_box: list[list[dict]] = []
+        valid_thread = threading.Thread(
+            target=lambda: valid_box.append(gatherer.gather(timeout=3.0)), daemon=True
+        )
+        owned_threads.append(valid_thread)
+        valid_thread.start()
+        valid_thread.join(timeout=5.0)
+        assert not valid_thread.is_alive(), "gatherer.gather() blocked during valid reply"
+        assert len(valid_box) == 1 and len(valid_box[0]) == 1
+        assert valid_box[0][0]["status"] == "ok"
+        assert valid_box[0][0]["rank"] == 0
 
         # With the worker reply withheld, an invalid frame during reply-wait must not
         # block past concurrent close() or leave the gatherer lock held.
@@ -733,10 +740,10 @@ def test_gatherer_stays_bounded_and_preserves_identity_after_unauthenticated_fra
     finally:
         release_report.set()
         gatherer._stop.set()
-        queue = gatherer._queue
-        if any(thread.is_alive() for thread in owned_threads) and queue is not None:
+        report_queue = gatherer._queue
+        if any(thread.is_alive() for thread in owned_threads) and report_queue is not None:
             try:
-                raw_dealer.send(queue._prepare_data(("wake",)), flags=zmq.NOBLOCK)
+                raw_dealer.send(report_queue._prepare_data(("wake",)), flags=zmq.NOBLOCK)
             except zmq.ZMQError:
                 pass
         for thread in owned_threads:
