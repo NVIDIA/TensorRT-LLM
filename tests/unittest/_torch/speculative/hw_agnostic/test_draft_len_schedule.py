@@ -409,6 +409,11 @@ def test_draft_len_schedule_functionality(
     }
 
     assert iteration_data, "Expected at least one scheduled iteration"
+    observed_draft_limits = {it["drafter_max_draft_tokens"] for it in iteration_data}
+    assert observed_draft_limits >= set(draft_schedule.values()), (
+        f"Expected draft limits {sorted(set(draft_schedule.values()))}, "
+        f"got {sorted(observed_draft_limits)}"
+    )
     for idx, it in enumerate(iteration_data):
         bs = it["batch_size_active"]
         drafter_tokens = it["drafter_max_draft_tokens"]
