@@ -32,8 +32,8 @@ else:
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, upload
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -501,9 +501,7 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
 
 def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tensor:
     """Upload the slots needed immediately for reset, relocation or snapshot handling."""
-    return device_copy.upload(
-        device_copy.CopySite.RECURRENT_SLOT_IDS, slots, dtype=torch.long, device=device
-    )
+    return upload(CopySite.RECURRENT_SLOT_IDS, slots, dtype=torch.long, device=device)
 
 
 def _get_mamba_hybrid_pool_size(max_batch_size: int, mapping: Mapping) -> int:

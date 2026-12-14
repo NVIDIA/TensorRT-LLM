@@ -418,6 +418,7 @@ class _Pack:
         self.staged: list[torch.Tensor] = []
         # The tensors of the segment in the graph window, kept alive until the replay that issues them is queued.
         self.graph_staged: list[torch.Tensor] = []
+        self.graph_drops: list[Callable[[], None]] = []
         # The callers' on_drop callbacks of the segment's copies, called if the pack is discarded.
         self.drops: list[Callable[[], None]] = []
         # Check mode: (site, destination) of every staged copy, and (site, source, snapshot) of every device copy.
@@ -558,6 +559,7 @@ class _Pack:
 
     def on_graph_replay(self) -> None:
         """Release the window's operands once the graph reading their addresses has been queued."""
+        self.graph_drops.clear()
         if self.graph_staged:
             stream = torch.cuda.current_stream(self.dev.device)
             for tensor in self.graph_staged:
@@ -733,6 +735,7 @@ class _Pack:
                 self._verify()
             if self._fill_graph_window():
                 self.graph_staged.extend(self.staged)
+                self.graph_drops.extend(self.drops)
                 self._clear()
                 return
             self.quiesce_graph_window()
@@ -740,7 +743,9 @@ class _Pack:
 
     def discard(self) -> None:
         """Close the pack without issuing it (its step failed); the unissued copies' on_drop callbacks run."""
-        drops = list(self.drops)
+        drops = self.graph_drops + self.drops
+        self.graph_drops.clear()
+        self.graph_staged.clear()
         self.open = False
         self.seg = 0
         self._clear()
@@ -1154,8 +1159,16 @@ class DeviceCopyBuffer:
 
     @property
     def can_reuse(self) -> bool:
-        """Whether an owner that knows its inputs are unchanged may reuse the previous upload."""
-        return self._last_host_values is not None and not _capturing(self._tensor)
+        """Whether an owner with unchanged inputs can reuse a default-layout upload."""
+        if self._last_host_values is None or self._copy_key is not None or _capturing(self._tensor):
+            return False
+        if CHECK_MODE:
+            if self._site is None:
+                return False
+            src = self._last_host_values
+            dst = self._tensor.view(-1)[: src.numel()]
+            _check_unchanged_copy(self._site, dst, src, _active.get())
+        return True
 
     @property
     def host_values(self) -> Optional[torch.Tensor]:

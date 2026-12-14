@@ -10,7 +10,7 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer, expect_landed
 from tensorrt_llm._utils import prefer_pinned
 
 
@@ -87,31 +87,30 @@ class KimiK3MambaMetadata(Mamba2Metadata):
         batch_size = attn_metadata.seq_lens.shape[0]
         kv_cache_manager = attn_metadata.kv_cache_manager
         if getattr(kv_cache_manager, "use_kda_replay_update", False) and batch_size > num_contexts:
-            if device_copy.CHECK_MODE:
-                device_copy.expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
-                device_copy.expect_landed(
-                    CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices
-                )
             if self._generation_slot_pairs is not None and getattr(
                 kv_cache_manager, "use_kda_mtp_replay", False
             ):
                 # The KDA MTP replay reads only the pairs, whatever the slices' alignment.
                 pairs = self._generation_slot_pairs[: batch_size - num_contexts]
+                if device_copy.CHECK_MODE:
+                    expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+                    expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
                 pairs[:, 0].copy_(self.state_indices[num_contexts:batch_size])
                 pairs[:, 1].copy_(self.replay_state_indices[num_contexts:batch_size])
                 self.generation_slot_pairs = pairs
             else:
                 self.generation_state_indices = self._aligned_generation_indices(
-                    self.state_indices, self._generation_state_indices, num_contexts, batch_size
+                    self.state_indices[num_contexts:batch_size],
+                    self._generation_state_indices,
+                    CopySite.RECURRENT_METADATA_INDICES,
                 )
                 if self.replay_state_indices is self.state_indices:
                     self.generation_replay_state_indices = self.generation_state_indices
                 else:
                     self.generation_replay_state_indices = self._aligned_generation_indices(
-                        self.replay_state_indices,
+                        self.replay_state_indices[num_contexts:batch_size],
                         self._generation_replay_state_indices,
-                        num_contexts,
-                        batch_size,
+                        CopySite.RECURRENT_REPLAY_INDICES,
                     )
 
         n = num_contexts
@@ -145,15 +144,13 @@ class KimiK3MambaMetadata(Mamba2Metadata):
 
     @staticmethod
     def _aligned_generation_indices(
-        indices: torch.Tensor, aligned: torch.Tensor, num_contexts: int, batch_size: int
+        generation_indices: torch.Tensor, aligned: torch.Tensor, site: CopySite
     ) -> torch.Tensor | None:
-        """Copy ``indices[num_contexts:batch_size]`` into ``aligned`` when it is misaligned.
-
-        Returns the aligned copy, or ``None`` when the slice is already 16-byte aligned.
-        """
-        generation_indices = indices[num_contexts:batch_size]
+        """Return an aligned copy only when the generation slice is misaligned."""
         if generation_indices.data_ptr() % 16 == 0:
             return None
+        if device_copy.CHECK_MODE:
+            expect_landed(site, generation_indices)
         aligned_indices = aligned[: generation_indices.shape[0]]
         aligned_indices.copy_(generation_indices)
         return aligned_indices

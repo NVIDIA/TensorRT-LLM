@@ -113,7 +113,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 )
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import has_state_layers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, CopySiteEnum, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PAGE_PRIORITY_DEFAULT,
     PAGE_PRIORITY_MIN,
@@ -7157,10 +7157,14 @@ def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
     assert not mgr.kv_cache_map[1].is_active
 
 
-@pytest.mark.parametrize("seeded", [False, True], ids=["before_seeding", "after_seeding"])
+@pytest.mark.parametrize(
+    "seeded, resume_slot",
+    [(False, 0), (False, 2), (True, 2)],
+    ids=["before_seeding_same_slot", "before_seeding", "after_seeding"],
+)
 @pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
 def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
-    monkeypatch, seeded, manager_cls
+    monkeypatch, seeded, resume_slot, manager_cls
 ):
     """A disaggregated generation request whose transferred state has not seeded its replay caches yet is seeded when
     it resumes, in the slot it resumes in; a transfer completion while it is suspended seeds nothing. A seeded request
@@ -7199,23 +7203,28 @@ def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
         mgr.seed_kda_replay_caches_for_disagg_gen([1])
         assert _kda_replay_slot(mgr, 0) == (0, [5.0] * len(mgr._kda_replay._layer_replay_buffers()))
 
-    mgr.kv_cache_map[1].slot = 2
+    mgr.kv_cache_map[1].slot = resume_slot
     mgr.kv_cache_map[1].is_active = True
     # Before _setup_state_indices refreshes _request_id_to_state_index, the active
     # cache already holds the resumed slot.
-    assert mgr.get_request_state_slot(1, mgr.ssm_layer_group_id) == 2
-    mgr.all_conv_states[0][2] = window
+    assert mgr.get_request_state_slot(1, mgr.ssm_layer_group_id) == resume_slot
+    mgr.all_conv_states[0][resume_slot] = window
     mgr._setup_state_indices([request], num_contexts=0)
+    assert mgr.get_state_indices([1]) == [resume_slot]
     if seeded:
         # Nothing is seeded again: the request's replay state moved with it (this stub keeps its replay buffers at
         # the state slots).
-        assert _kda_replay_slot(mgr, 2) == (1, [3.0] * len(mgr._kda_replay._layer_replay_buffers()))
+        assert _kda_replay_slot(mgr, resume_slot) == (
+            1,
+            [3.0] * len(mgr._kda_replay._layer_replay_buffers()),
+        )
     else:
         for section, name in enumerate(("kda_conv_q", "kda_conv_k", "kda_conv_v")):
             assert torch.equal(
-                getattr(mgr._kda_replay, name)[0, 2][:, :3], window[2 * section : 2 * section + 2]
+                getattr(mgr._kda_replay, name)[0, resume_slot][:, :3],
+                window[2 * section : 2 * section + 2],
             )
-        assert int(mgr._kda_replay.prev_num_accepted_tokens[2]) == 0
+        assert int(mgr._kda_replay.prev_num_accepted_tokens[resume_slot]) == 0
     assert not mgr._kda_replay.unseeded_requests
     assert not mgr._kda_replay.seed_on_resume
 
@@ -9419,8 +9428,16 @@ def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch) -> None:
     issued = []
     copy = device_copy.copy
 
-    def record_copy(site, dst, src, **kwargs):
-        copied = copy(site, dst, src, **kwargs)
+    def record_copy(
+        site: CopySiteEnum,
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        *,
+        unchanged: bool = False,
+        on_drop: Callable[[], None] | None = None,
+        snapshot: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> bool:
+        copied = copy(site, dst, src, unchanged=unchanged, on_drop=on_drop, snapshot=snapshot)
         if copied:
             issued.append(dst.data_ptr())
         return copied

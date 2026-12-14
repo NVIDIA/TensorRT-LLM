@@ -38,7 +38,6 @@ else:
     from typing_extensions import override
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
-from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
@@ -1714,7 +1713,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 and isinstance(request_ids, list)
                 and request_ids == key[0]
                 and (is_padding is None or not any(is_padding))
-                and not device_copy.CHECK_MODE
                 and self._dummy_request_mask_buffer.can_reuse
             ):
                 return indices
@@ -1735,17 +1733,20 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def get_max_resource_count(self) -> int:
         return self.max_batch_size
 
+    def _forget_state_index(self, request_id: int) -> None:
+        """A resumed request can reclaim the same slot before the next batch."""
+        self._request_id_to_state_index.pop(request_id, None)
+        self._steady_state_index_key = None
+
     @override
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         kv_cache = self.kv_cache_map.get(request.py_request_id)
         if kv_cache is not None and kv_cache.is_active:
             self.try_commit_blocks(request, kv_cache)
-        self._request_id_to_state_index.pop(request.py_request_id, None)
+        self._forget_state_index(request.py_request_id)
         self._request_id_to_is_dummy.pop(request.py_request_id, None)
         self._branch_snapshot_points.pop(request.py_request_id, None)
         self._context_fork_hints.pop(request.py_request_id, None)
-        # A freed request ends any steady decode run.
-        self._steady_state_index_key = None
         super().free_resources(request, pin_on_release)
 
     def update_mamba_states(

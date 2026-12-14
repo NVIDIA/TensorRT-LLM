@@ -8,7 +8,7 @@ from itertools import accumulate
 import torch
 
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, snapshot_host
 
 
 class KdaPrefillSchedule:
@@ -34,7 +34,5 @@ class KdaPrefillSchedule:
                 accumulate(((length + 15) // 16 for length in lengths), initial=0)
             )
             rows[1, n + 1 :] = 0
-            device_copy.copy(
-                CopySite.KDA_SCHEDULE, self._table, self._host, snapshot=device_copy.snapshot_host
-            )
+            device_copy.copy(CopySite.KDA_SCHEDULE, self._table, self._host, snapshot=snapshot_host)
         return self._table[0, :n], self._table[1, : n + 1]

@@ -15,8 +15,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
-from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, upload
 
 KDA_PREFILL_CHUNK_SIZE = 64
 
@@ -77,13 +76,13 @@ def build_kda_snapshot_plan(
         slots.append(slot)
         token_indices.append(starts[seq] + offset)
     num_snapshots = len(slots)
-    snapshot_vectors = device_copy.upload(
+    snapshot_vectors = upload(
         CopySite.KDA_SNAPSHOT, [*slots, *token_indices], dtype=torch.int64, device=device
     )
     # The kernel reads the per-sequence vectors as 16-byte aligned int32 arrays.
     stride = (num_contexts + 3) // 4 * 4
     padding = [-1] * (stride - num_contexts)
-    sequence_vectors = device_copy.upload(
+    sequence_vectors = upload(
         CopySite.KDA_SNAPSHOT,
         [*chunks, *padding, *pool_rows, *padding, *staged_rows, *padding],
         dtype=torch.int32,

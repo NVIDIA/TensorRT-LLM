@@ -39,8 +39,8 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     validate_kda_replay_sleep,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
-from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, upload
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -369,7 +369,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
                 # it while suspended; it is seeded when it resumes.
                 replay.unseeded_requests.remove(request_id)
                 replay.seed_on_resume.add(request_id)
-                del self._request_id_to_state_index[request_id]
+                self._forget_state_index(request_id)
         super().suspend_request(request)
 
     @override
@@ -543,20 +543,20 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         if not active_requests:
             return
         device = replay.prev_num_accepted_tokens.device
-        replay_indices = device_copy.upload(
-            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
+        replay_indices = upload(
+            CopySite.KDA_DRAFT_ACCEPTANCE,
             self.get_replay_state_indices([request.py_request_id for request in active_requests]),
             dtype=torch.int32,
             device=device,
         )
-        accepted_drafts = device_copy.upload(
-            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
+        accepted_drafts = upload(
+            CopySite.KDA_DRAFT_ACCEPTANCE,
             [request.py_num_accepted_draft_tokens for request in active_requests],
             dtype=torch.int32,
             device=device,
         )
-        is_dummy_request = device_copy.upload(
-            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
+        is_dummy_request = upload(
+            CopySite.KDA_DRAFT_ACCEPTANCE,
             [dummy_map.get(request.py_request_id, False) for request in active_requests],
             dtype=torch.bool,
             device=device,

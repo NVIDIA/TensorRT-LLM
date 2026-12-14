@@ -18,7 +18,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer, expect_landed
 from tensorrt_llm._utils import prefer_pinned
 
 from .mamba2_metadata import Mamba2Metadata
@@ -372,8 +372,8 @@ class ReplayMamba2Metadata(Mamba2Metadata):
         if replay_metadata is None or num_decodes == 0:
             return
         if device_copy.CHECK_MODE:
-            device_copy.expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
-            device_copy.expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
+            expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
         build_replay_work_items(
             replay_metadata,
             self.state_indices[num_contexts:batch_size],

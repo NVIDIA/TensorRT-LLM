@@ -23,7 +23,7 @@ from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     snapshot_gdn_mtp_replay_work_items,
 )
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, expect_landed, snapshot_host
 
 from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
@@ -162,7 +162,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         num_decodes = batch_size - num_contexts
         if num_contexts > 0 and num_decodes > 0:
             if device_copy.CHECK_MODE:
-                device_copy.expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+                expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
             self.state_indices_decode[:num_decodes].copy_(
                 self.state_indices[num_contexts:batch_size], non_blocking=True
             )
@@ -217,24 +217,24 @@ class GDNMambaMetadata(Mamba2Metadata):
         # FlashInfer ring replay folds in-kernel and never reads work items.
         if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
             return
+        use_mtp = getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+        # Fused small-batch replay reads the slots directly in the forward.
+        if (
+            not use_mtp
+            and getattr(kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False)
+            and not kv_cache_manager.gdn_replay_partitioned(num_decodes)
+        ):
+            return
         if device_copy.CHECK_MODE:
-            device_copy.expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
-            device_copy.expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
-        if getattr(kv_cache_manager, "use_gdn_mtp_replay", False):
+            expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
+        if use_mtp:
             snapshot_gdn_mtp_replay_work_items(
                 self.state_indices[num_contexts:batch_size],
                 self.replay_state_indices[num_contexts:batch_size],
                 replay_metadata.prev_num_accepted_tokens,
                 self.replay_work_items,
             )
-            return
-        use_gdn_all_layer_commit = getattr(
-            kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False
-        )
-        # The fused small-batch GDN kernel commits its checkpoint in-layer
-        # and indexes cache metadata directly. Work items are only consumed
-        # by the partitioned replay + all-layer commit path.
-        if use_gdn_all_layer_commit and not kv_cache_manager.gdn_replay_partitioned(num_decodes):
             return
         build_replay_work_items(
             replay_metadata,
@@ -340,7 +340,7 @@ class GDNMambaMetadata(Mamba2Metadata):
             CopySite.GDN_INFORWARD_SPLIT,
             self._inforward_split_buf,
             self._inforward_split_host,
-            snapshot=device_copy.snapshot_host,
+            snapshot=snapshot_host,
         )
         views = {
             name: self._inforward_split_buf[start : start + len(vals[name])]
