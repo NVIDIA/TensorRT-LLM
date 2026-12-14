@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
-from defs.conftest import skip_pre_blackwell, skip_x86
+from defs.conftest import skip_no_sm100f, skip_pre_blackwell, skip_x86
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
     check_peer,
@@ -47,7 +47,6 @@ from multinode_utils import (
     slurm_topology,
     wait_for_signal,
 )
-
 
 if TYPE_CHECKING:
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
@@ -739,7 +738,8 @@ def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.timeout(12000)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(180000)
+@skip_no_sm100f
 def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
-    """QA stress coverage for the built-in MiniMax M3.1 Flash path."""
+    """QA stress coverage for the built-in MiniMax M3.1 Flash MSA path."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
