@@ -13352,6 +13352,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ..attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
         Fp4MqaTactic, Fp4PagedMqaLogitsRunner)
 
+    @functools.cache
+    def _fp4_mqa_num_sms(device: torch.device) -> int:
+        return torch.cuda.get_device_properties(device).multi_processor_count
+
     class CuteDSLFP4PagedMQALogitsRunner:
         """Runner for CuTe DSL FP4 Paged MQA Logits kernel (SM100 family).
 
@@ -13717,7 +13721,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             phys_block_kv = kv_fused.shape[1]
             compute_block_kv = 128
             num_phys_blocks = kv_fused.shape[0]
-            num_sms = _get_num_sms()
+            if tactic is not None and not tactic.supports_batch(B):
+                raise ValueError("Batch exceeds the FP4 MQA schedule capacity")
+            num_sms = _fp4_mqa_num_sms(q.device)
 
             # Reshape Q: [B, next_n, H, D/2] -> [B, N, D/2] -> [N, D/2, B]
             # NOTE: do NOT call .contiguous() — that would repack memory and
@@ -14047,10 +14053,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
             ]
             if block_max32_out is not None:
                 inputs.extend((block_max32_out, row_visible))
-            runner = Fp4PagedMqaLogitsRunner(q.shape[2],
-                                             q.shape[1], max_context_len,
-                                             _get_num_sms(), block_max32_out
-                                             is not None)
+            runner = Fp4PagedMqaLogitsRunner(q.shape[2], q.shape[1],
+                                             max_context_len,
+                                             _fp4_mqa_num_sms(q.device),
+                                             block_max32_out is not None)
             return runner.run(inputs)
         ret = CuteDSLFP4PagedMQALogitsRunner.forward(
             q,

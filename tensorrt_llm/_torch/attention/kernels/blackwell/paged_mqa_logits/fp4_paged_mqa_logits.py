@@ -565,6 +565,9 @@ class Fp4MqaTactic(NamedTuple):
     mid_opt: bool = False
     stream_store: bool = False
 
+    def supports_batch(self, batch: int) -> bool:
+        return self.v4_dws == "0" or batch <= _MAX_DWS_BATCH
+
 
 _STATIC = Fp4MqaTactic()
 _K2 = (
@@ -579,6 +582,9 @@ _PACKED = (
     Fp4MqaTactic(three_pipe="1", mid_opt=True, stream_store=True),
 )
 _MAX_DWS_BATCH = 1024
+# Match deepgemm_mqa_logits_relu24.patch per logical 32-head row. Doubling
+# an accumulator >= 2**127 overflows, so this cannot depend on register pressure.
+_RELU_FMA_HEADS = 24
 
 
 def _tactics(heads: int, rows: int) -> tuple[Fp4MqaTactic, ...]:
@@ -618,7 +624,7 @@ class Fp4PagedMqaLogitsRunner(TunableRunner):
         return [
             i
             for i, config in enumerate(self.configs())
-            if config.v4_dws == "0" or inputs[0].shape[0] <= _MAX_DWS_BATCH
+            if config.supports_batch(inputs[0].shape[0])
         ]
 
     def configs(self) -> tuple[Fp4MqaTactic, ...]:
@@ -655,8 +661,13 @@ class Fp4PagedMqaLogitsRunner(TunableRunner):
 
     def run(self, inputs: list[torch.Tensor]) -> torch.Tensor:
         tuner = AutoTuner.get()
-        tactic = -1
-        if not (torch.cuda.is_current_stream_capturing() and tuner.is_tuning_mode):
+        if tuner.is_tuning_mode and torch.cuda.is_current_stream_capturing():
+            # Reuse the warmup winner without profiling or priming kernels inside capture.
+            shapes = tuple(t.size() for t in inputs)
+            tactic = tuner.profiling_cache.search_cache(
+                self.op, [self], shapes, self.tuning_config
+            )[2]
+        else:
             _, tactic = tuner.choose_one(self.op, [self], self.tuning_config, inputs)
         return self.forward(inputs, tactic=tactic)
 
@@ -926,7 +937,15 @@ class FP4MQALogitsKernel:
 
         # CSA2 also uses DeepGEMM's pairwise sum for three unpacked rows.
         # Other callers keep the ordinary left-to-right 32-head reduction.
-        self.paired_sum = self.split_rows > 1 or (tactic is not None and num_heads == 32)
+        self.csa2_tactic = tactic is not None
+        # The static path pre-scales register weights only. Cache through
+        # head 23 of the second query. On SM103, 56 cached weights also
+        # avoid the slowdown seen with 60 or 64 for two packed rows.
+        if self.csa2_tactic and num_heads == 64 and next_n >= 2:
+            self.block_max_w_cut = _max_num_w_in_reg(epi_dtype, next_n, num_heads) - (
+                32 + _RELU_FMA_HEADS
+            )
+        self.paired_sum = self.split_rows > 1 or (self.csa2_tactic and num_heads == 32)
         tactic = tactic or _STATIC
         self.fast_rows = tactic != _STATIC
         if self.fast_rows and (
@@ -950,11 +969,6 @@ class FP4MQALogitsKernel:
         self.prefix_size = _MAX_DWS_BATCH + 1 if self.taper else 1
         self.stream_store = tactic.stream_store
         self.cache_weights = not self.four_wg or next_n == 1
-        self.reg_heads = (
-            min(_max_num_w_in_reg(epi_dtype, next_n, num_heads) - self.block_max_w_cut, num_heads)
-            if self.fast_rows
-            else 0
-        )
         self.double_buffer = tactic.mid_opt and next_n == 3
         self.kv_policy = 0 if tactic.mid_opt else _TMA_L2_EVICT_FIRST
         self.math_regs = 112 if self.four_wg else (232 if self.fast_rows else 240)
@@ -1182,7 +1196,9 @@ class FP4MQALogitsKernel:
                     x1 = acc_vec[n0 + 1]
                     x2 = acc_vec[n0 + 2]
                     x3 = acc_vec[n0 + 3]
-                    if cutlass.const_expr(self.use_relu_trick):
+                    if cutlass.const_expr(
+                        self.use_relu_trick and (not self.csa2_tactic or h_g % 32 < _RELU_FMA_HEADS)
+                    ):
                         # 2*relu(x); w_cache is pre-halved at preload.
                         a0, a1 = cute.arch.add_packed_f32x2(
                             (x0, x1), (abs(x0), abs(x1)), rnd=_RND_RN
@@ -1191,10 +1207,10 @@ class FP4MQALogitsKernel:
                             (x2, x3), (abs(x2), abs(x3)), rnd=_RND_RN
                         )
                     else:
-                        a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=True)
-                        a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=True)
-                        a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=True)
-                        a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=True)
+                        a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                        a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                        a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                        a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.csa2_tactic)
                     r0 = t * NUM_W_IN_REG + h_g
                     w0 = w_cache[r0]
                     w1 = w_cache[r0 + 1]
@@ -1232,10 +1248,10 @@ class FP4MQALogitsKernel:
                     x1 = acc_vec[n0 + 1]
                     x2 = acc_vec[n0 + 2]
                     x3 = acc_vec[n0 + 3]
-                    a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=True)
-                    a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=True)
-                    a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=True)
-                    a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=True)
+                    a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                    a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                    a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                    a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.csa2_tactic)
                     w_i = t * num_heads + h_g
                     w0 = sw_col[w_i]
                     w1 = sw_col[w_i + 1]
@@ -1349,22 +1365,23 @@ class FP4MQALogitsKernel:
 
     @cute.jit
     def _reduce_row(self, acc, weights, row, stage, cache, local):
-        """Match the register/SMEM ReLU boundary and pairwise FP32 sums of a CSA2 row."""
+        """Match DeepGEMM's per-row ReLU and pairwise FP32 sums."""
         x0, y0 = cutlass.Float32(0), cutlass.Float32(0)
         x1, y1 = cutlass.Float32(0), cutlass.Float32(0)
         for p in cutlass.range_constexpr(16):
             h = p * 2
             a, b = acc[h], acc[h + 1]
-            if cutlass.const_expr((row % self.split_rows) * 32 + h < self.reg_heads):
+            if cutlass.const_expr(h < _RELU_FMA_HEADS):
                 a, b = cute.arch.add_packed_f32x2((a, b), (abs(a), abs(b)), rnd=_RND_RN)
                 if cutlass.const_expr(self.cache_weights):
-                    w0, w1 = cache[local * 32 + h], cache[local * 32 + h + 1]
+                    idx = local * _RELU_FMA_HEADS + h
+                    w0, w1 = cache[idx], cache[idx + 1]
                 else:
                     w0 = weights[row * 32 + h, stage] * 0.5
                     w1 = weights[row * 32 + h + 1, stage] * 0.5
             else:
-                a = cute.arch.fmax(a, cutlass.Float32(0), nan=True)
-                b = cute.arch.fmax(b, cutlass.Float32(0), nan=True)
+                a = cute.arch.fmax(a, cutlass.Float32(0), nan=False)
+                b = cute.arch.fmax(b, cutlass.Float32(0), nan=False)
                 w0, w1 = weights[row * 32 + h, stage], weights[row * 32 + h + 1, stage]
             if cutlass.const_expr(p % 2 == 0):
                 x0, y0 = cute.arch.fma_packed_f32x2((a, b), (w0, w1), (x0, y0), rnd=_RND_RN)
@@ -1405,7 +1422,7 @@ class FP4MQALogitsKernel:
         coords = thread.partition_D(cute.make_identity_tensor(tile))
         acc = cute.make_fragment_like(coords, self.acc_dtype)
         second = cute.make_fragment_like(coords, self.acc_dtype)
-        cache = cute.make_rmem_tensor((count * 32,), cutlass.Float32)
+        cache = cute.make_rmem_tensor((count * _RELU_FMA_HEADS,), cutlass.Float32)
         result = cute.make_rmem_tensor((count,), cutlass.Float32)
         vis = cute.make_rmem_tensor((count,), Int32)
         qs = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_q_stages)
@@ -1421,8 +1438,10 @@ class FP4MQALogitsKernel:
                 q_pipe.consumer_wait(qs)
                 if cutlass.const_expr(self.cache_weights):
                     for r in cutlass.range_constexpr(count):
-                        for h in cutlass.range_constexpr(32):
-                            cache[r * 32 + h] = weights[(first + r) * 32 + h, qs.index] * 0.5
+                        for h in cutlass.range_constexpr(_RELU_FMA_HEADS):
+                            cache[r * _RELU_FMA_HEADS + h] = (
+                                weights[(first + r) * 32 + h, qs.index] * 0.5
+                            )
             previous = q
             base = self._atom_out_row_base(q) + first
             if cutlass.const_expr(self.emit_block_max):
@@ -2713,7 +2732,11 @@ class FP4MQALogitsKernel:
                     if prefetch_kv < num_kv:
                         base_phys = prefetch_kv * NUM_BLOCKS_PER_MMA
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), base_phys + i)]
+                            page = base_phys + i
+                            if cutlass.const_expr(self.csa2_tactic and i > 0):
+                                # An odd final 64-token page only fills half the tile.
+                                page = min(page, mBlockTable.shape[1] - 1)
+                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), page)]
                     else:
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
                             cached_blks[i] = cutlass.Int32(0)
@@ -2829,7 +2852,11 @@ class FP4MQALogitsKernel:
                     if prefetch_kv < num_kv:
                         base_phys = prefetch_kv * NUM_BLOCKS_PER_MMA
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), base_phys + i)]
+                            page = base_phys + i
+                            if cutlass.const_expr(self.csa2_tactic and i > 0):
+                                # An odd final 64-token page only fills half the tile.
+                                page = min(page, mBlockTable.shape[1] - 1)
+                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), page)]
                     else:
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
                             cached_blks[i] = cutlass.Int32(0)
@@ -3454,7 +3481,9 @@ class FP4MQALogitsKernel:
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
                                 if cutlass.const_expr(
-                                    self.epi_dtype == cutlass.Float32 and self.use_relu_trick
+                                    self.epi_dtype == cutlass.Float32
+                                    and self.use_relu_trick
+                                    and (not self.csa2_tactic or w_j % 32 < _RELU_FMA_HEADS)
                                 ):
                                     w_val = w_val * 0.5
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
@@ -4270,7 +4299,9 @@ class FP4MQALogitsKernel:
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
                                 if cutlass.const_expr(
-                                    self.epi_dtype == cutlass.Float32 and self.use_relu_trick
+                                    self.epi_dtype == cutlass.Float32
+                                    and self.use_relu_trick
+                                    and (not self.csa2_tactic or w_j % 32 < _RELU_FMA_HEADS)
                                 ):
                                     w_val = w_val * 0.5
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = w_val

@@ -27,21 +27,16 @@ def _inputs(next_n: int, batch: int, width: int) -> list[torch.Tensor]:
     lengths = torch.randint(
         width // 2 + next_n, width, (batch,), dtype=torch.int32, device="cuda", generator=gen
     )
+    if width % 128:
+        # Exercise a final half-tile at the end of a compact table.
+        table = table.contiguous()
+        lengths[-1] = width
     visible = lengths[:, None] - torch.arange(next_n - 1, -1, -1, dtype=torch.int32, device="cuda")
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     schedule = deep_gemm.get_paged_mqa_logits_metadata(lengths[:, None], 64, sms)
-    maxima = torch.empty(batch * next_n, width // 32, device="cuda")
-    return [
-        q,
-        scales,
-        kv.view(pages, 64, 1, 68),
-        weights,
-        lengths,
-        table,
-        schedule,
-        maxima,
-        visible.flatten(),
-    ]
+    maxima = torch.empty(batch * next_n, ((width + 255) // 256) * 8, device="cuda")
+    kv = kv.view(pages, 64, 1, 68)
+    return [q, scales, kv, weights, lengths, table, schedule, maxima, visible.flatten()]
 
 
 @pytest.mark.skipif(
@@ -64,9 +59,19 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     )
 
     monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
-    batch, width = 40, 4096
+    batch, width = 40, 4160 if next_n == 3 else 4096
     inputs = _inputs(next_n, batch, width)
     q, scales, kv, weights, lengths, table, schedule, maxima, visible = inputs
+    # A dot product of 128 ones with two 2**60 scales gives 2**127.
+    # Doubling overflows on head 23 but must stay finite on head 24.
+    q[0].fill_(0x22)
+    sf = scales[0].view(torch.uint8).view(next_n, 32, 4)
+    sf.fill_(127)
+    sf[1:, 24] = 187
+    weights.view(batch, next_n, 32)[0].fill_(0.5)
+    pages = kv.view(-1, 4352)
+    pages[table[0, :1], :4096] = 0x22
+    pages[table[0, :1], 4096:] = 187
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     runner = Fp4PagedMqaLogitsRunner(q.shape[2], q.shape[1], width, sms, True)
     causal = visible.view(batch, next_n)
@@ -79,6 +84,7 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
         deep_gemm.get_paged_mqa_logits_metadata(causal, 64, sms),
         width,
     ).clone()
+    assert ref[1, 0] == 2.0**126
     live = torch.arange(width, device="cuda")[None, :] < visible[:, None]
     ref.masked_fill_(~live, -torch.inf)
     top = ref.topk(2048).indices
@@ -90,7 +96,7 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
         got = logits.masked_fill(~live, -torch.inf)
         assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
         assert torch.equal(got.topk(2048).indices, top)
-        assert torch.equal(maxima[valid_blocks], blocks[valid_blocks])
+        assert torch.equal(maxima[:, : blocks.size(1)][valid_blocks], blocks[valid_blocks])
         # The next tactic reuses this arena. Poison both outputs to catch missing tiles.
         logits.fill_(torch.nan)
         maxima.fill_(torch.nan)
@@ -145,9 +151,26 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
         check(production())
     _, selected = AutoTuner.get().choose_one(runner.op, [runner], runner.tuning_config, inputs)
     assert selected in valid
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = production()
-    for _ in range(2):
-        graph.replay()
-        check(captured)
+    # A capture nested in a tuning scope must also use the cached winner.
+    observed = []
+    forward = Fp4PagedMqaLogitsRunner.forward
+
+    def record(self, tensors, *, tactic=-1, **kwargs):
+        observed.append(tactic)
+        return forward(self, tensors, tactic=tactic, **kwargs)
+
+    monkeypatch.setattr(Fp4PagedMqaLogitsRunner, "forward", record)
+    for tuning in (False, True):
+        graph = torch.cuda.CUDAGraph()
+        with autotune(tune_mode=tuning), torch.cuda.graph(graph):
+            captured = production()
+        for _ in range(2):
+            graph.replay()
+            check(captured)
+    assert observed == [selected, selected]
+    # Older DeepGEMM wheels lack the first-24-head ReLU patch. Check the
+    # overflow side of the boundary directly on a replay with updated scales.
+    sf[0, 23] = 187
+    graph.replay()
+    assert torch.isposinf(captured[0, 0])
+    assert captured[1, 0] == 2.0**126
