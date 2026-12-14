@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
+from argparse import Namespace
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
@@ -383,11 +384,11 @@ class PeriodicJUnitXML:
 
         # Ensure required attributes exist on config
         if not hasattr(config, 'option'):
-            config.option = type('Namespace', (), {})()
-        if not hasattr(config.option, 'xmlpath'):
-            config.option.xmlpath = self.xmlpath
-        if not hasattr(config.option, 'junit_logging'):
-            config.option.junit_logging = 'out-err'
+            config.option = Namespace()
+        for name, default in (('xmlpath', self.xmlpath), ('junit_logging',
+                                                          'out-err')):
+            if not hasattr(config.option, name):
+                setattr(config.option, name, default)
 
         config.add_cleanup(
             config.pluginmanager.add_hookcall_monitoring(
@@ -480,7 +481,6 @@ class PeriodicJUnitXML:
             'pytest',  # suite_name
             'out-err',  # logging - capture stdout and stderr only
         )
-        self.logxml.config = self.config
         self.logxml.stats = dict.fromkeys(
             ['error', 'passed', 'failure', 'skipped'], 0)
         self.logxml.node_reporters = {}  # type: ignore

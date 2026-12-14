@@ -23,6 +23,8 @@ question into an assistant turn.
 import asyncio
 
 import pytest
+import torch
+from openai.types.responses import ResponseFunctionToolCall
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
@@ -191,6 +193,7 @@ def test_assistant_item_keeps_its_id():
         ],
     )
     items = request.input
+    assert isinstance(items, list)
     assistant = items[1]
     assistant = assistant if isinstance(assistant, dict) else assistant.model_dump()
     assert assistant.get("id") == "msg_a", "assistant id must survive"
@@ -346,8 +349,13 @@ def test_null_optionals_on_echoed_function_call_are_unset():
             },
         ],
     )
+    assert isinstance(request.input, list)
     call = request.input[1]
-    call_id = call["call_id"] if isinstance(call, dict) else call.call_id
+    if isinstance(call, dict):
+        call_id = call["call_id"]
+    else:
+        assert isinstance(call, ResponseFunctionToolCall)
+        call_id = call.call_id
     assert call_id == "call_0123456789abcdef"
 
 
@@ -516,6 +524,10 @@ def _additional_tools_item(tools):
 
 
 def _namespace(name, *functions):
+    from openai.types.responses import tool
+
+    if not hasattr(tool, "NamespaceTool"):
+        pytest.skip("The installed OpenAI SDK does not support namespace tools")
     return {
         "type": "namespace",
         "name": name,
@@ -542,8 +554,11 @@ def test_additional_tools_are_hoisted_after_the_declared_tools():
         ],
     )
 
-    assert [item.get("type") for item in request.input] == [None]
-    assert [t.name for t in request.tools] == ["existing", "collaboration"]
+    (item,) = request.input
+    assert isinstance(item, dict) and item.get("type") is None
+    existing, collaboration = request.tools
+    assert existing.type == "namespace" and collaboration.type == "namespace"
+    assert [existing.name, collaboration.name] == ["existing", "collaboration"]
     offered = [t.function.name for t in _get_chat_completion_function_tools(request.tools)]
     assert offered == ["existing.a", "collaboration.spawn_agent"]
     resolution = _tool_resolution(request.tools)
@@ -899,3 +914,69 @@ def test_image_request_reaches_the_chat_messages(image_part):
             ],
         }
     ]
+
+
+def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
+    import base64
+    import io
+
+    import torch
+
+    buffer = io.BytesIO()
+    torch.save(embedding, buffer)
+    video = {
+        "type": "video_embeds",
+        "video_embeds": {
+            "data": base64.b64encode(buffer.getvalue()).decode(),
+            "video_grid_thw": [1, 4, 4],
+            "fps": 2.0,
+        },
+    }
+    describe = {"type": "text", "text": "Describe it."}
+    return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
+
+
+async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm.serve import responses_utils
+    from tensorrt_llm.serve.render import chat as render_chat
+
+    async def render(**kwargs):
+        return "rendered prompt"
+
+    monkeypatch.setattr(render_chat, "async_apply_chat_template", render)
+    monkeypatch.setattr(responses_utils, "rendered_hf_chat_template_source", lambda **_: None)
+    return await responses_utils._create_input_tokens(
+        request=request,
+        prev_response=None,
+        prev_msgs=[],
+        conversation_store=None,
+        enable_store=False,
+        tokenizer=Mock(),
+        model_config=SimpleNamespace(model_type="qwen3_vl"),
+        processor=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_reach_the_model_inputs(monkeypatch):
+    import torch
+
+    embedding = torch.randn(4, 8)
+    inputs = await _responses_inputs(monkeypatch, _video_embeds_request(embedding))
+    (item,) = inputs["multi_modal_embeddings"]["video"]
+    assert torch.equal(item.pop("mm_embeddings"), embedding)
+    assert item == {"video_grid_thw": [1, 4, 4], "fps": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
+    import torch
+
+    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+
+    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
+    with pytest.raises(ValueError, match="exceed the"):
+        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))

@@ -94,6 +94,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         ", bool inverse"
         ", bool is_neox"
         ") -> ()");
+    // TRTLLM_MLA_ROPE_HADAMARD as the MLA RoPE kernels read it, once per process.
+    m.def("mla_rope_hadamard_enabled() -> bool", &tensorrt_llm::kernels::mlaRopeHadamardEnabled);
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

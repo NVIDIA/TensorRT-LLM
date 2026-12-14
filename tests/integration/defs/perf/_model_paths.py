@@ -129,6 +129,10 @@ MODEL_PATH_DICT = {
     # is the separate Inferact-Kimi-K3-DSpark checkpoint, given per config as
     # `speculative_model`.
     "kimi_k3_nvfp4": "Kimi-K3-NVFP4",
+    # Kimi K3.1 Pro (KDA linear attention + DSA sparse MLA MoE, MXFP4 routed experts).
+    # Its DFlash2 drafter is the separate Kimi-K3.1-Dflash2-Preview checkpoint, given per
+    # config as `speculative_model`.
+    "kimi_k3.1_pro_mxfp4": "Kimi-K3.1-Pro",
     # Keys below are sanity-side aliases; some point to the same weights as
     # entries above but are kept under sanity's historical naming.
     "deepseek_v32_fp4": "DeepSeek-V3.2-Exp-FP4-v2",
