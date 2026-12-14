@@ -20,7 +20,6 @@ worker_config:
   pipeline_parallel_size: 1
   moe_expert_parallel_size: 4
   enable_attention_dp: true
-  modeling_v2: "off"
   scheduler_config:
     capacity_scheduler_policy: MAX_UTILIZATION
   max_batch_size: 64
