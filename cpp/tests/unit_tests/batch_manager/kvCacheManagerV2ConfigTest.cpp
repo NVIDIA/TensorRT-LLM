@@ -16,6 +16,7 @@
  */
 
 #include "kvCacheManagerV2TestUtils.h"
+#include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/config.h"
 
@@ -115,6 +116,35 @@ TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityValidationRejectsNonPositive
     SparseCacheConfig const cache{.numSelectedBlocks = 2, .maxCachedUnits = 4, .unitTokens = 1};
     EXPECT_THROW(cache.validate(0), std::runtime_error);
     EXPECT_THROW(cache.validate(-1), std::runtime_error);
+}
+
+TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsRequireIndependentSelections)
+{
+    SparseCacheConfig cache{.numSelectedBlocks = 16, .maxCachedUnits = 17, .unitTokens = 128};
+    EXPECT_FALSE(cache.includePartialUnits);
+    cache.includePartialUnits = true;
+    EXPECT_NO_THROW(cache.validate(128));
+    cache.selectionId = 1;
+    EXPECT_THROW(cache.validate(128), std::runtime_error);
+    cache.includePartialUnits = false;
+    EXPECT_NO_THROW(cache.validate(128));
+}
+
+TEST(KvCacheManagerV2ConfigTest, ReuseMatchAlignmentMustDivideTokensPerBlock)
+{
+    auto config = makeConfig();
+    ASSERT_EQ(config.tokensPerBlock, 4);
+    EXPECT_EQ(config.reuseMatchAlignment, 1);
+    for (int const alignment : {1, 2, 4})
+    {
+        config.reuseMatchAlignment = alignment;
+        EXPECT_NO_THROW(config.validate()) << "alignment " << alignment;
+    }
+    for (int const alignment : {0, -4, 3, 8})
+    {
+        config.reuseMatchAlignment = alignment;
+        EXPECT_THROW(config.validate(), AssertionError) << "alignment " << alignment;
+    }
 }
 
 TEST(KvCacheManagerV2ConfigTest, OneLayerMayMixSparseAndDenseBuffers)

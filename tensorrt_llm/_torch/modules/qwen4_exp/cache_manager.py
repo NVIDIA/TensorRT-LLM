@@ -33,6 +33,8 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     ReplayStateUpdateMetadata,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
+    uses_gdn_fused_verify,
+    uses_gdn_mtp_replay,
     validate_gdn_layout,
 )
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
@@ -42,7 +44,8 @@ from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
     InforwardSnapshots,
 )
 from tensorrt_llm._torch.modules.fla.replay_region import REPLAY_STATE_REGION, GDNReplayRegion
-from tensorrt_llm._torch.pyexecutor.config_utils import resolve_hf_torch_dtype
+from tensorrt_llm._torch.modules.qwen4_exp.ple import PLESpeculativeRecord
+from tensorrt_llm._torch.pyexecutor.config_utils import is_qwen4_exp, resolve_hf_torch_dtype
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -52,16 +55,23 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec, Replicated
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
-from tensorrt_llm._torch.pyexecutor.resource_manager import get_pp_layers
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheManager,
+    SpeculativeAcceptance,
+    get_pp_layers,
+)
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
 if TYPE_CHECKING:
     import transformers
 
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.indexer import QSASpeculativeRecord
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 # Storage-layout constants; model geometry comes from QSASparseParams.
@@ -148,8 +158,6 @@ def _qwen4_exp_ple_state_bytes_per_rank(
     use_separate_draft_kv_cache: bool,
 ) -> int:
     """Bytes this rank needs for Qwen4-Exp PLE recurrent state; 0 otherwise."""
-    from tensorrt_llm._torch.pyexecutor.config_utils import is_qwen4_exp
-
     # The estimator is also called with minimal model-config stubs that carry no
     # `pretrained_config`; such a config is definitionally not Qwen4-Exp.
     pretrained_config = getattr(model_config, "pretrained_config", None)
@@ -247,23 +255,42 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     @override
     def __init__(
         self,
-        *args,
+        *,
         sparse_attention_config=None,
         pretrained_config=None,
         layer_mask=None,
         use_replay_state_update: bool | None = None,
         qwen4_exp_ple_cache_params: Qwen4ExpPLECacheParams | None = None,
-        gdn_fused_verify: bool = False,
-        gdn_mtp_replay: bool = False,
-        inforward_snapshot_min_main: int = 0,
-        **kwargs,
+        gdn_fused_verify: bool | None = None,
+        gdn_mtp_replay: bool | None = None,
+        inforward_snapshot_min_main: int | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        **pool_args,
     ) -> None:
-        kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        pool_args.pop("mamba_ssm_stochastic_rounding", False)
+        if gdn_fused_verify is None:
+            gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        if gdn_mtp_replay is None:
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if model_config is not None:
+            if pretrained_config is None:
+                pretrained_config = model_config.pretrained_config
+            # QSA selects this manager for other GDN models too; they have no PLE
+            # state and no in-forward snapshot split of it.
+            if not is_qwen4_exp(model_config.pretrained_config):
+                sparse_attention_config = None
+            elif inforward_snapshot_min_main is None and model is not None:
+                inforward_snapshot_min_main = int(
+                    getattr(model, "inforward_snapshot_min_main", 0) or 0
+                )
+        if inforward_snapshot_min_main is None:
+            inforward_snapshot_min_main = 0
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         # The model implements the in-forward snapshot split (GDN and PLE state at P) and opts in
         # by naming its fewest chunk tokens before P; 0 leaves the path off.
@@ -277,6 +304,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         self.qsa_sparse_layer_ids = []
         self.qsa_position_layer_id = None
         self.qsa_side_planes_size: int | None = None
+        self._qsa_speculative_records: dict[int, QSASpeculativeRecord] = {}
         self._qsa_enabled = (
             sparse_attention_config is not None and sparse_attention_config.algorithm == "qsa"
         )
@@ -291,9 +319,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                 params.index_kv_heads,
             )
             self.qsa_sparse_layer_ids = [i for i, active in enumerate(layer_mask) if active]
-        self._is_ple_draft = kwargs.get("is_draft", False)
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, layer_mask=layer_mask, **kwargs)
+        self._is_ple_draft = pool_args.get("is_draft", False)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(layer_mask=layer_mask, **pool_args)
 
     @cached_property
     def qsa_local_sparse_layer_ids(self) -> list[int]:
@@ -520,6 +548,41 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             page_shape=page_shape,
         )
 
+    def commits_qsa_speculative_record(self, layer_idx: int) -> bool:
+        """Whether acceptance restores the side-cache entries of the layer's rejected tokens.
+
+        Only the steps of a worker that has this state committed do, and only in the target's
+        layers; no other layer needs a record.
+
+        Args:
+            layer_idx: The layer's index among all layers of the engine. The target's layers
+                come first, so an index from ``num_hidden_layers`` on is a draft layer's.
+        """
+        return (
+            self._commits_speculative_records
+            and layer_idx < self._pretrained_config.num_hidden_layers
+        )
+
+    def hold_qsa_speculative_record(self, layer_idx: int, record: QSASpeculativeRecord) -> None:
+        """Keep the side-cache entries a layer's verification forward overwrote.
+
+        Every record held is committed at the next acceptance, so only a layer for which
+        :meth:`commits_qsa_speculative_record` is true holds one.
+
+        Args:
+            layer_idx: The layer's index among all layers of the engine.
+            record: The entries as they were before the forward.
+        """
+        self._qsa_speculative_records[layer_idx] = record
+
+    def drop_qsa_speculative_record(self, layer_idx: int) -> None:
+        """Forget what an earlier forward of the layer overwrote.
+
+        Args:
+            layer_idx: The layer's index among all layers of the engine.
+        """
+        self._qsa_speculative_records.pop(layer_idx, None)
+
     @torch.compiler.disable
     def get_qsa_position_buffer(self) -> Optional[torch.Tensor]:
         """Return per-token three-axis RoPE/mRoPE position coordinates."""
@@ -664,6 +727,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         self._ple_conv_state_dtype = default_state_dtype
         self._ple_conv_states: dict[int, torch.Tensor] = {}
         self._ple_ngram_contexts: dict[int, torch.Tensor] = {}
+        self._ple_speculative_records: dict[int, PLESpeculativeRecord] = {}
         if params is None:
             return
         if len(params.ple_layer_mask) != total_layers:
@@ -723,6 +787,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                 )
             self._ple_conv_states[layer_id] = conv_state
             self._ple_ngram_contexts[layer_id] = ngram_context
+            self._ple_speculative_records[layer_id] = PLESpeculativeRecord()
         logger.info(
             "PLE state views bound to V2 lifecycle buffers for local layers "
             f"{sorted(self._ple_conv_states)}: conv "
@@ -789,6 +854,48 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if conv is None or ngram is None:
             return None
         return conv, ngram
+
+    def ple_speculative_record(self, layer_idx: int) -> Optional[PLESpeculativeRecord]:
+        """Return the record a layer's verification forward leaves its state candidates on.
+
+        None when acceptance commits no PLE state, so that the layer stages none.
+
+        Args:
+            layer_idx: The PLE layer, by the index :meth:`ple_layer_cache` takes.
+        """
+        if not self._commits_speculative_records:
+            return None
+        return self._ple_speculative_records[layer_idx]
+
+    @cached_property
+    def _commits_speculative_records(self) -> bool:
+        """Whether the worker of this configuration has the PLE and QSA state committed.
+
+        The one-model MTP workers do, except the MTP-Eagle dynamic tree, which raises no
+        auxiliary phase.
+        """
+        spec_config = self.spec_config
+        if spec_config is None:
+            return False
+        mode = spec_config.spec_dec_mode
+        return mode.is_mtp_vanilla() or (
+            mode.is_mtp_eagle_one_model() and not spec_config.use_dynamic_tree
+        )
+
+    @override
+    def _commit_auxiliary_speculative_state(self, acceptance: SpeculativeAcceptance) -> None:
+        """Keep the PLE state and the QSA side-cache entries of the accepted tokens.
+
+        Only the steps of a worker that has them committed do. The QSA records leave the manager
+        before any commit, so a commit that raises leaves none behind.
+        """
+        if not self._commits_speculative_records:
+            return
+        qsa_records, self._qsa_speculative_records = self._qsa_speculative_records, {}
+        for record in self._ple_speculative_records.values():
+            record.commit(acceptance.num_accepted_tokens, acceptance.num_contexts)
+        for record in qsa_records.values():
+            record.commit(acceptance.num_accepted_tokens)
 
     def _ple_buffer_configs(self) -> list[BufferConfig]:
         if not self._ple_layer_ids:
@@ -943,6 +1050,12 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         return region.request_indices(request_ids)
 
     @override
+    def _restore_memory_bindings(self) -> None:
+        super()._restore_memory_bindings()
+        if self._replay_region is not None and self.local_num_mamba_layers:
+            self._replay_region.restore_indices(self.kv_cache_map)
+
+    @override
     def _setup_state_indices(self, requests, num_contexts: int = 0) -> None:
         super()._setup_state_indices(requests, num_contexts)
         if self._replay_region is not None and self.local_num_mamba_layers:
@@ -979,6 +1092,48 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
 
     @classmethod
     @override
+    def _estimate_attention_cache_cost(
+        cls, model_config, mapping, *, max_batch_size: int, tokens_per_block: int, **kwargs
+    ) -> tuple[int | None, int, int]:
+        """Include QSA side pages in the pre-allocation attention cost estimate."""
+        base_cost = super()._estimate_attention_cache_cost(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            tokens_per_block=tokens_per_block,
+            **kwargs,
+        )
+        sparse = getattr(model_config, "sparse_attention_config", None)
+        if getattr(sparse, "algorithm", None) != "qsa" or not is_qwen4_exp(
+            model_config.pretrained_config
+        ):
+            return base_cost
+        _, _, local_attention_layers = _get_local_mamba_cache_layout(
+            model_config,
+            mapping,
+            spec_config=kwargs.get("spec_config"),
+            is_draft=kwargs.get("is_draft", False),
+            use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
+        )
+        if not local_attention_layers:
+            return base_cost
+        slope, intercept, page_bytes = base_cost
+        if slope is None:
+            slope = KVCacheManager.get_cache_size_per_token(
+                model_config, mapping, num_layers=local_attention_layers, **kwargs
+            )
+        params = sparse.to_sparse_params(pretrained_config=model_config.pretrained_config)
+        index_bytes = params.index_kv_heads * params.index_head_dim * _INDEX_K_ELEMENT_BYTES
+        # Index keys are per layer; positions are shared. Reserve one packing step per block.
+        side_bytes = (
+            local_attention_layers * index_bytes
+            + QSA_POSITION_COORDINATE_AXES * _POSITION_ELEMENT_BYTES
+            + ceil_div(_SIDE_PLANES_SIZE_STEP, tokens_per_block)
+        )
+        return slope + side_bytes, intercept, page_bytes
+
+    @classmethod
+    @override
     def _extra_state_bytes_per_rank(cls, model_config, mapping, **kwargs) -> int:
         # FlashInfer rings share every recurrent-state slot.
         ring_bytes = estimate_gdn_replay_bytes_per_slot(
@@ -1007,6 +1162,8 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             self._replay_region.shutdown()
         self._ple_conv_states.clear()
         self._ple_ngram_contexts.clear()
+        self._ple_speculative_records.clear()
+        self._qsa_speculative_records.clear()
         self._inforward_snapshots.shutdown()
         self._inforward_stage_ple = {}
         super().shutdown()

@@ -24,6 +24,7 @@ Tests for:
 """
 
 import inspect
+import json
 import random
 from dataclasses import replace
 from types import SimpleNamespace
@@ -32,7 +33,9 @@ from unittest.mock import MagicMock, Mock
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import ConversationActivityStats
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.request_utils import get_from_waiting_queue
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
@@ -58,6 +61,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.gen_admission_queue import (
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import (
     RankKvCacheStats,
+    RankMoeLoadBalancerStats,
     RankSchedulingCounters,
     RankSpecDecodingStats,
 )
@@ -244,6 +248,28 @@ class TestBuildActiveRequestsForOverlap:
 
 
 class TestRankState:
+    @pytest.mark.parametrize("outcomes", [None, (13, 2, 3)])
+    @pytest.mark.parametrize("activity", [None, ConversationActivityStats(3, 1, 0, 2, 9, 0, 1, 4)])
+    def test_rank_observations_roundtrip(self, outcomes, activity):
+        payload = RankIterStatsPayload(
+            kv_cache_stats=RankKvCacheStats(20, 12, 8, 16, 10, 4, 6, 2, 0.75),
+            scheduling_counters=RankSchedulingCounters(num_deferred_gen_receives=3),
+            has_pending_work=True,
+            num_queued_context_requests=2,
+            kv_transfer_outcomes=outcomes,
+            conversation_activity=activity,
+        )
+        state = RankState(rank=2, iter_stats=payload, num_connector_transfers=5)
+        for include_load in (False, True):
+            assert RankState.deserialize(state.serialize(include_load)) == state
+        wire = payload.serialize(include_kv_cache_load=True)
+        with pytest.raises(ValueError):
+            RankIterStatsPayload.deserialize(wire[:-1])
+        if activity is not None:
+            wire[-4] = 2  # The 1h completeness field must be boolean.
+            with pytest.raises(ValueError):
+                RankIterStatsPayload.deserialize(wire)
+
     # RankState is the wire payload shared across attention-DP ranks. Keep its
     # serialization stable because iter-stats now ride on the same allgather.
     def test_creation(self):
@@ -2664,3 +2690,121 @@ class TestDefaultADPRouterKVBalance:
         queue = _gen_queue([8000, 300, 400])
         chosen, placement = router.pop_requests(queue, _states([20000, 21000], [8, 7]), 1, 8)
         assert _ids(chosen) == [0] and placement == {}
+
+
+def test_moe_snapshot_rank_state_roundtrip_and_legacy_frame():
+    """Transport each rank's counters, all of ``AdaptiveRuntime.counters`` (the last decision's keys
+    with a fractional gain, and their -1 sentinels before a decision), without changing messages
+    that lack MoE stats."""
+    for rank in range(4):
+        payload = RankIterStatsPayload(has_iter_stats=1, iter_stats_iter=11)
+        legacy = payload.serialize()
+        assert legacy == [1, 11, 0, 0, 0, 0, 0, 0, 0]
+        decided = rank % 2 == 1
+        counters = dict(
+            windows=rank + 1,
+            installs=rank * 2,
+            installedLayers=rank * 3,
+            copiedBytes=rank * 4096,
+            imbalance=1.25 + rank,
+            enabled=1,
+            decisions=rank + 3 if decided else 0,
+            decisionWindow=rank + 5 if decided else -1,
+            decisionReason=rank if decided else -1,
+            predictedGainMs=0.375 + rank if decided else 0.0,
+            movedLayers=rank + 2 if decided else 0,
+            replicas=rank + 7 if decided else 0,
+        )
+        payload.moe_load_balancer_stats = RankMoeLoadBalancerStats.of(counters)
+        state = RankState(
+            rank=rank, iter_stats=payload, num_context_requests=7, num_generation_requests=5
+        )
+        for include_load in (False, True):
+            encoded = state.serialize(include_load)
+            restored = RankState.deserialize(encoded)
+            assert restored == state
+            moe = restored.iter_stats.moe_load_balancer_stats
+            assert moe.as_dict() == counters
+            assert type(moe.predicted_gain_ms) is float and type(moe.decision_window) is int
+            with pytest.raises(ValueError):
+                RankState.deserialize(encoded[:-1])
+        payload.moe_load_balancer_stats = None
+        assert payload.serialize() == legacy
+
+
+def test_moe_snapshot_coexists_with_old_snapshots():
+    """The MoE counters have a wire version of their own, which extends the observations layout by
+    one flag: the earlier frames stay intact, and one frame carries the observations and the MoE
+    counters."""
+    kv = RankKvCacheStats(100, 80, 20, 16, 40, 30, 7, 5, 0.375)
+    payload = RankIterStatsPayload(
+        has_iter_stats=1, kv_cache_stats=kv, specdec_stats=RankSpecDecodingStats(3, 2, 1)
+    )
+    old = payload.serialize()
+    assert old[0] == -3
+    assert RankIterStatsPayload.deserialize(old) == payload
+    payload.moe_load_balancer_stats = RankMoeLoadBalancerStats(0, 0, 0)
+    new = payload.serialize()
+    assert new[0] == -6
+    assert RankIterStatsPayload.deserialize(new) == payload
+    bad = new.copy()
+    bad[8] = 2
+    with pytest.raises(ValueError):
+        RankIterStatsPayload.deserialize(bad)
+    # The queued counters, the pending-work flag and the observations travel with the MoE counters.
+    payload.num_queued_gen_requests = 4
+    payload.has_pending_work = True
+    payload.kv_transfer_outcomes = (5, 1, 0)
+    assert RankIterStatsPayload.deserialize(payload.serialize()) == payload
+    payload.moe_load_balancer_stats = None
+    assert payload.serialize()[0] == -5
+    assert RankIterStatsPayload.deserialize(payload.serialize()) == payload
+    payload.kv_transfer_outcomes = None
+    assert payload.serialize()[0] == -4
+    payload.num_queued_gen_requests = 0
+    payload.has_pending_work = False
+    assert payload.serialize() == old
+
+
+def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
+    """Each ADP row carries the MoE stats of the rank that owns it, every counter of the runtime
+    through the rank-state gather (the decision keys and a fractional gain too): rank zero's counts
+    are not copied to other owners or to idle ranks."""
+    buffer = ADPIterStatsBuffer()
+    stats = SimpleNamespace(
+        to_json_str=lambda: json.dumps(
+            dict(inflightBatchingStats={}, kvCacheStats=None, specDecodingStats=None)
+        )
+    )
+    buffer._make_rank_iter_stats = lambda original, state: stats
+    counters = [  # AdaptiveRuntime.counters of ranks 0-2; rank 1 has made no decision yet
+        dict(
+            windows=rank + 1,
+            installs=rank * 2,
+            installedLayers=rank * 3,
+            copiedBytes=rank * 4096,
+            imbalance=1.5 + rank,
+            enabled=1,
+            decisions=0 if rank == 1 else rank + 3,
+            decisionWindow=-1 if rank == 1 else rank + 5,
+            decisionReason=-1 if rank == 1 else rank,
+            predictedGainMs=0.0 if rank == 1 else 0.125 + rank,
+            movedLayers=0 if rank == 1 else rank + 2,
+            replicas=0 if rank == 1 else rank + 7,
+        )
+        for rank in range(3)
+    ]
+    states = [RankState(rank=rank) for rank in range(4)]
+    for state in states[:3]:
+        snapshot = RankMoeLoadBalancerStats.of(counters[state.rank])
+        state.iter_stats.moe_load_balancer_stats = snapshot
+    states = [RankState.deserialize(state.serialize()) for state in states]
+    rows = [
+        json.loads(row)
+        for row in buffer._rank_rows(
+            SimpleNamespace(specdec_stats=None), states, None, None, {}, is_queue_snapshot=False
+        )
+    ]
+    for rank in range(3):
+        assert rows[rank]["moeLoadBalancerStats"] == counters[rank]
+    assert "moeLoadBalancerStats" not in rows[3]

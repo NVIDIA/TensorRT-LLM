@@ -13,7 +13,11 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    QuantAttentionConfig,
+    VCQuantAttentionConfig,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -62,9 +66,9 @@ def _model(vc_attention: bool, vc_repair_budget: float = 0.0) -> tuple[BaseDiffu
         model.model_config = DiffusionModelConfig(
             attention=AttentionConfig(
                 backend="TRTLLM",
-                quant_attention_config=QuantAttentionConfig(
-                    qk_dtype="bf16", vc_attention=vc_attention, vc_repair_budget=vc_repair_budget
-                ),
+                quant_attention_config=VCQuantAttentionConfig(repair_budget=vc_repair_budget)
+                if vc_attention
+                else QuantAttentionConfig(qk_dtype="bf16"),
             ),
             attention_metadata_state={"metadata_cache": {}},
         )

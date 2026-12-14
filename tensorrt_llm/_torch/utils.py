@@ -54,6 +54,14 @@ def is_gdn_replay_enabled() -> bool:
     return os.environ.get("TRTLLM_USE_GDN_REPLAY", "1") == "1"
 
 
+def is_kda_mtp_replay_enabled() -> bool:
+    """Return whether KDA may verify drafts with the KDA MTP replay (default: enabled).
+
+    ``TRTLLM_USE_KDA_MTP_REPLAY=0`` keeps the fused KDA verify.
+    """
+    return os.environ.get("TRTLLM_USE_KDA_MTP_REPLAY", "1") == "1"
+
+
 def is_gdn_flashinfer_replay_enabled() -> bool:
     """Return whether GDN replay may use the FlashInfer ring kernel (default: disabled)."""
     return os.environ.get("TRTLLM_USE_GDN_FLASHINFER_REPLAY",
@@ -174,6 +182,16 @@ _model_extra_attrs = threading.local()
 
 def get_model_extra_attrs():
     return getattr(_model_extra_attrs, 'attrs', None)
+
+
+MOE_TRIM_GRAPH_PADDING = os.environ.get("TLLM_MOE_TRIM_GRAPH_PADDING",
+                                        "1") == "1"
+
+
+def get_moe_graph_padding() -> Optional[torch.Tensor]:
+    """Return the live device padding mask shared by BCG MoE layers."""
+    attrs = get_model_extra_attrs()
+    return attrs.get("moe_graph_padding") if attrs is not None else None
 
 
 def is_nvfp4_marlin_supported_sm(sm_version: int | None = None) -> bool:
@@ -614,8 +632,8 @@ def get_device_uuid(device_idx: int) -> str:
     """Get the UUID of a CUDA device using torch cuda api"""
 
     property = torch.cuda.get_device_properties(device_idx)
-    uuid = "GPU-" + str(property.uuid)
-    return uuid
+    uuid = str(property.uuid)
+    return uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid
 
 
 def maybe_compile(func=None, **compile_kwargs):

@@ -1,4 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+import weakref
 from unittest import mock
 
 import pytest
@@ -9,8 +10,9 @@ from tensorrt_llm._torch import model_config as model_config_lib
 from tensorrt_llm._torch.models import modeling_radio
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_radio import RADIOVisionModel, VisionTransformer
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
-from tensorrt_llm._torch.utils import is_torch_compiling, torch_compiling
+from tensorrt_llm._torch.utils import is_torch_compiling, model_extra_attrs, torch_compiling
 from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -337,6 +339,94 @@ def test_radio_blocks_cuda_graph_matches_eager_multi_context(tiny_vit_config):
     maybe_run.assert_called_once()
 
     torch.testing.assert_close(graph_out, eager_out, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_apply_pos_enc_dynamic_concatenates_per_image_encodings():
+    """Verify apply_pos_enc_dynamic uses a single torch.cat, deduplicates get_pos_enc by size,
+    preserves trailing rows, and handles empty image_sizes on CPU."""
+    patch_gen = modeling_radio.ViTPatchGenerator(
+        patch_size=16, embed_dim=64, input_dims=32, max_input_dims=64
+    )
+    image_sizes = [(32, 32), (16, 16), (32, 32)]
+    seq_len = sum(modeling_radio.calc_seq_lens(image_sizes, 16))
+    patches = torch.randn(1, seq_len, 64)
+    with (
+        torch.no_grad(),
+        mock.patch.object(torch, "cat", wraps=torch.cat) as cat_spy,
+        mock.patch.object(patch_gen, "get_pos_enc", wraps=patch_gen.get_pos_enc) as pos_spy,
+    ):
+        out_patches, full_pos = patch_gen.apply_pos_enc_dynamic(patches, image_sizes)
+    assert cat_spy.call_count == 1
+    assert pos_spy.call_count == 2  # (32, 32) computed once despite appearing twice
+    assert full_pos is not None
+    expected_pos = torch.cat([patch_gen.get_pos_enc(input_size=s) for s in image_sizes], dim=1)
+    torch.testing.assert_close(full_pos, expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(out_patches, patches + expected_pos, rtol=0, atol=0)
+
+    # Trailing-patch fallback (patches.shape[1] > pos_len): only the prefix rows
+    # receive positional encodings, trailing rows stay untouched, and two
+    # torch.cat calls occur (one for full_pos_enc, one for the padded output).
+    trailing = torch.randn(1, 2, 64)
+    padded_patches = torch.cat([patches, trailing], dim=1)
+    with torch.no_grad(), mock.patch.object(torch, "cat", wraps=torch.cat) as pad_cat_spy:
+        pad_out, pad_full_pos = patch_gen.apply_pos_enc_dynamic(padded_patches, image_sizes)
+    assert pad_cat_spy.call_count == 2
+    assert pad_full_pos is not None
+    assert pad_full_pos.shape[1] == seq_len
+    torch.testing.assert_close(pad_full_pos, expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(pad_out[:, :seq_len, :], patches + expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(pad_out[:, seq_len:, :], trailing, rtol=0, atol=0)
+
+    # Empty image_sizes should return patches untouched without allocating.
+    empty_out, empty_pos = patch_gen.apply_pos_enc_dynamic(patches, [])
+    assert empty_out is patches
+    assert empty_pos is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("vision_attn_backend", ["FLASHINFER", "TRTLLM"])
+def test_radio_forward_under_breakable_cuda_graph_uses_tower_metadata(
+    tiny_vit_config, vision_attn_backend
+):
+    """An inline RADIO tower under the breakable graph flag keeps its own metadata.
+
+    The decoder's forward installs its metadata for registered attention layers;
+    RADIO attention must not pick it up.
+    """
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+
+    torch.manual_seed(0)
+    pixel_values = torch.randn(1, 3, 32, 32, device=device, dtype=dtype)
+
+    def build():
+        model = RADIOVisionModel(
+            _make_bf16_model_config(),
+            disable_quantization=True,
+            vision_attn_backend=vision_attn_backend,
+        )
+        return model.to(device).to(dtype).eval()
+
+    model = build()
+    # Its attention layers left the attention layer map.
+    assert not model.model_config.extra_attrs.get("attn_layers")
+    _init_finite_weights(model)
+    # Stand-in for the decoder's metadata: same backend, different length.
+    other_tower = build().radio_model.model
+    decoder_metadata = other_tower.prepare_attn_metadata(1, [4], other_tower.attn_metadata)
+    attrs = {
+        **model.model_config.extra_attrs,
+        "attention_metadata": weakref.ref(decoder_metadata),
+    }
+
+    with torch.inference_mode():
+        expected = model.forward(pixel_values).clone()
+        with model_extra_attrs(attrs), enable_breakable_cuda_graph():
+            actual = model.forward(pixel_values)
+    assert not expected.isnan().any(), "eager fixture produced NaN; tighten init"
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _make_temporal_model_config() -> model_config_lib.ModelConfig:

@@ -5,15 +5,17 @@ import bisect
 import contextlib
 import os
 from dataclasses import dataclass, field
-from typing import (Any, Callable, Dict, Iterator, List, NamedTuple, Optional,
-                    Sequence, Tuple, TypeAlias)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
+                    NamedTuple, Optional, Sequence, Tuple, TypeAlias)
 
 import torch
 
+from tensorrt_llm._profiler import MetadataValue, record_workflow_scope
 from tensorrt_llm._utils import prefer_pinned, wait_event
 from tensorrt_llm.llmapi.llm_args import (BaseSparseAttentionConfig,
                                           DecodingBaseConfig,
                                           EncodeExtraInputSpec,
+                                          QSASparseAttentionConfig,
                                           SeqLenAwareSparseAttentionConfig)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -41,6 +43,11 @@ from .resource_manager import (BaseResourceManager, NoFreeSlotsError,
 from .sampler import SampleStateTensors
 from .sampler.sampler_common import SampleType
 from .scheduler import ScheduledRequests
+
+if TYPE_CHECKING:
+    from ..attention.backends.sparse.qsa.prims_ts_core import \
+        PrimsTSGraphResources
+    from ..modules.engram import EngramPreReplayHook
 
 
 # Opt-in: catches attn_metadata/spec_metadata tensors rebound between capture
@@ -171,6 +178,107 @@ def sampling_variant(spec_metadata: Optional[SpecMetadata]) -> str:
     return "advanced"
 
 
+def _capture_warmup_steps(runner: "CUDAGraphRunner") -> int:
+    """The eager forwards ``CUDAGraphRunner.capture`` runs of a shape: before capturing it, or
+    instead of capturing it in a warmup-only pass. A capture pass that skips them
+    (``skip_capture_warmup``) runs none."""
+    if runner.skip_capture_warmup and not runner.is_warmup_only:
+        return 0
+    return runner.WARMUP_STEPS
+
+
+def _decoder_graph_workflow_metadata(
+        runner: "CUDAGraphRunner", key: KeyType, inputs: dict[str, Any],
+        operation: str) -> dict[str, MetadataValue]:
+    """Observe graph specialization and physical rows, never live occupancy."""
+    key = KeyType(*key)
+    kv_regime = None
+    packed_split = None
+    for variant, value in zip(runner.graph_variants, key.variants):
+        if variant.name == "kv_regime":
+            kv_regime = value
+        elif variant.name == "packed_split":
+            packed_split = bool(value)
+    fields: dict[str, MetadataValue] = {
+        "workflow.graph.kind":
+        "decoder",
+        "workflow.graph.operation":
+        operation,
+        "workflow.graph.padding_enabled":
+        runner.padding_enabled,
+        "workflow.graph.warmup_steps":
+        _capture_warmup_steps(runner) if operation != "replay" else 0,
+        "workflow.graph.batch_capacity":
+        key.batch_size,
+        "workflow.graph.token_capacity":
+        runner._get_num_tokens_for_key(key),
+        "workflow.graph.max_beam_width":
+        runner.max_beam_width,
+        "workflow.graph.key.batch_size":
+        key.batch_size,
+        "workflow.graph.key.draft_len":
+        key.draft_len,
+        "workflow.graph.key.short_seq_len_mode":
+        key.short_seq_len_mode,
+        "workflow.graph.key.is_all_greedy_sample":
+        key.is_all_greedy_sample,
+        "workflow.graph.key.sample_type":
+        key.sample_type.name,
+        "workflow.graph.key.num_contexts":
+        key.num_contexts,
+        "workflow.graph.key.context_query_len":
+        key.context_query_len,
+        "workflow.graph.key.num_encoder_tokens":
+        key.num_encoder_tokens,
+        "workflow.graph.key.peft_cache_data_type":
+        str(key.peft_cache_data_type)
+        if key.peft_cache_data_type is not None else None,
+        "workflow.graph.key.use_lora_graph":
+        key.use_lora_graph,
+        "workflow.graph.key.temperature_only":
+        key.temperature_only,
+        "workflow.graph.key.ragged_verify_bucket":
+        key.ragged_verify_bucket,
+        "workflow.graph.key.kv_regime":
+        kv_regime,
+        "workflow.graph.key.packed_split":
+        packed_split,
+    }
+    for name, field_name in (("input_ids", "input_token_rows"),
+                             ("encoder_hidden_states",
+                              "encoder_hidden_state_rows")):
+        tensor = inputs.get(name)
+        if isinstance(tensor, torch.Tensor):
+            fields[f"workflow.graph.{field_name}"] = tensor.shape[0]
+    return fields
+
+
+def _decoder_capture_workflow_metadata(
+        runner: "CUDAGraphRunner",
+        key: KeyType,
+        forward_fn: Callable,
+        initial_inputs: dict[str, Any],
+        enable_spec_decode: bool = False,
+        postprocess_fn: Callable | None = None,
+        **_kwargs: object) -> dict[str, MetadataValue]:
+    """Describe decoder capture capacity and distinguish warmup-only work."""
+    return _decoder_graph_workflow_metadata(
+        runner, key, initial_inputs,
+        "warmup_only" if runner.is_warmup_only else "capture")
+
+
+def _decoder_replay_workflow_metadata(
+    runner: "CUDAGraphRunner",
+    key: KeyType,
+    current_inputs: dict[str, Any],
+    *,
+    position_id_offsets: Optional[torch.Tensor] = None,
+    **_kwargs: object,
+) -> dict[str, MetadataValue]:
+    return _decoder_graph_workflow_metadata(runner, key, current_inputs,
+                                            "replay")
+
+
 def _save_spec_decode_capture_state(
         attn_metadata: Any, enable_spec_decode: bool) -> Optional[torch.Tensor]:
     if not enable_spec_decode or not hasattr(attn_metadata, 'kv_lens_cuda'):
@@ -291,6 +399,9 @@ class CUDAGraphRunner:
     _adp_graph_batch_hint: Optional[List[Tuple[bool, int, int]]] = None
     # Whether _agree_graph_shape can agree on a replay key (config.skip_adp_count_gather).
     _agreement_carries_replay_key = True
+    # Set for a capture pass whose shapes were all warmed by the warmup-only
+    # pass: capture() then starts without an eager forward.
+    skip_capture_warmup: bool = False
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -737,6 +848,34 @@ class CUDAGraphRunner:
         so the captured preprocessing still applies that correction exactly once.
         """
         self._pre_replay_hooks.append(hook)
+
+    def unregister_pre_replay_hook(
+        self, hook: Callable[[KeyType, int, Dict[str, Any], Dict[str, Any]],
+                             None]
+    ) -> None:
+        """Remove this observer without mutating an in-progress hook iteration."""
+        self._pre_replay_hooks = [
+            other for other in self._pre_replay_hooks if other != hook
+        ]
+
+    @property
+    def fusible_engram_hook(self) -> "EngramPreReplayHook | None":
+        """The sole Engram hook, which can run early without reordering another hook."""
+        if len(self._pre_replay_hooks) != 1:
+            return None
+        from ..modules.engram import EngramPreReplayHook
+
+        hook = self._pre_replay_hooks[0]
+        return hook if isinstance(hook, EngramPreReplayHook) else None
+
+    def pre_replay_hook_positions(self, num_tokens: int) -> torch.Tensor:
+        """Flat storage of the hooks' corrected positions for a ``num_tokens``
+        replay, for a preparation that does the hooks' work itself."""
+        assert not self.config.use_mrope
+        if self._pre_replay_position_ids is None:
+            self._pre_replay_position_ids = torch.empty_like(
+                self.shared_static_tensors["position_ids"])
+        return self._pre_replay_position_ids.view(-1)[:num_tokens]
 
     def _resolve_sample_type(
         self,
@@ -1218,6 +1357,8 @@ class CUDAGraphRunner:
                 (key.batch_size * self.max_beam_width - key.num_contexts) *
                 token_per_generation)
 
+    @record_workflow_scope("trtllm::cuda_graph_capture",
+                           metadata_factory=_decoder_capture_workflow_metadata)
     def capture(
         self,
         key: KeyType,
@@ -1299,6 +1440,9 @@ class CUDAGraphRunner:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
             # This also lets us initialize states in the attn_metadata and
             # resize the shared attention workspace before any graph is captured.
+            # With skip_capture_warmup, the warmup-only pass has already run
+            # this shape's forward and its state is kept, so capture starts
+            # without one.
             def run_warmup():
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
@@ -1307,7 +1451,7 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            for _ in range(self.WARMUP_STEPS):
+            for _ in range(_capture_warmup_steps(self)):
                 if self.is_warmup_only:
                     output = run_warmup()
                 else:
@@ -1323,8 +1467,17 @@ class CUDAGraphRunner:
             output = None
             graph_pool = self.memory_pool or torch.cuda.graph_pool_handle()
             num_hostfuncs = len(HOSTFUNC_USER_DATA_HANDLES)
+            qsa_resources: "PrimsTSGraphResources" = {}
+            qsa_scope: contextlib.AbstractContextManager = contextlib.nullcontext(
+            )
+            if isinstance(self.sparse_config, QSASparseAttentionConfig):
+                from ..attention.backends.sparse.qsa import prims_ts_core
+
+                qsa_scope = prims_ts_core.capture_prims_ts_graph_resources(
+                    qsa_resources)
             with capture_scope(), nccl_window_graph_capture(
-                    graph, graph_pool, stream=self._priority_capture_stream()):
+                    graph, graph_pool,
+                    stream=self._priority_capture_stream()), qsa_scope:
                 # A pre-replay hook reads the static inputs before the replay, so their copies must land before it.
                 prologue_pack = (None if self._pre_replay_hooks else
                                  step_inputs.capture_prologue())
@@ -1343,6 +1496,8 @@ class CUDAGraphRunner:
                                                saved_kv_lens_cuda)
 
         self.graphs[key] = graph
+        if qsa_resources:
+            self.graph_metadata[key]["qsa_prims_ts_resources"] = qsa_resources
         graph_output = make_weak_ref(output)
         self.graph_outputs[key] = graph_output
         self.memory_pool = graph.pool()
@@ -1358,6 +1513,8 @@ class CUDAGraphRunner:
         else:
             step_inputs.copy_(dst, src)
 
+    @record_workflow_scope("trtllm::cuda_graph_replay",
+                           metadata_factory=_decoder_replay_workflow_metadata)
     def replay(
         self,
         key: KeyType,
@@ -1365,6 +1522,7 @@ class CUDAGraphRunner:
         *,
         position_id_offsets: Optional[torch.Tensor] = None,
         static_inputs_staged: int = 0,
+        pre_replay_staged: bool = False,
     ) -> Optional[torch.Tensor]:
         """Replay a graph, applying optional per-generation-token offsets to hooks.
 
@@ -1373,6 +1531,8 @@ class CUDAGraphRunner:
         ``static_inputs_staged``: the number of tokens whose static input ids and
         positions the input preparation already wrote (see PreparedInputs); the
         replay copies them only when it runs another token count.
+        ``pre_replay_staged``: with those staged tokens and the offsets, the
+        preparation also wrote the sole Engram hook's positions and refreshed its hashes.
         """
         stored_meta = self.graph_metadata[key]
         assert current_inputs["attn_metadata"] is stored_meta["attn_metadata"]
@@ -1399,6 +1559,9 @@ class CUDAGraphRunner:
         static_input_ids = static_tensors["input_ids"][:seqlen]
         copy_input_ids = (not prestaged and input_ids.data_ptr()
                           != static_input_ids.data_ptr())
+        hooks_done = (prestaged and pre_replay_staged
+                      and position_id_offsets is not None
+                      and self.fusible_engram_hook is not None)
 
         position_ids = current_inputs["position_ids"]
         # Hooks get their own corrected positions: the captured preprocessing
@@ -1518,7 +1681,7 @@ class CUDAGraphRunner:
         device_copy.flush(in_graph=captured_copier_active)
         if prologue_copier is not None and not captured_copier_active:
             prologue_copier.quiesce_graph_window()
-        if self._pre_replay_hooks:
+        if self._pre_replay_hooks and not hooks_done:
             hook_tensors = static_tensors
             if hook_positions is not None:
                 if not staged:
@@ -1936,6 +2099,20 @@ class CUDAGraphRunner:
                 managers.append(manager)
         return managers
 
+    def retiring_padding_ids(self, resource_manager: ResourceManager,
+                             manager: BaseResourceManager) -> set[int]:
+        """Request IDs release_padding_dummies will free from this manager."""
+        ids = {
+            req.py_request_id
+            for cache in self._padding_dummy_caches()
+            for req in cache.values()
+        }
+        if ids and any(
+                owner is manager
+                for owner in self._padding_dummy_managers(resource_manager)):
+            return ids
+        return set()
+
     def release_padding_dummy(self, resource_manager: ResourceManager,
                               runtime_draft_len: int) -> bool:
         """Releases the padding dummy for ``runtime_draft_len`` from every
@@ -1979,6 +2156,46 @@ class CUDAGraphRunner:
             if batch_size < padded <= self.config.batch_size:
                 return True
         return False
+
+    def release_padding_dummies(
+            self,
+            resource_manager: ResourceManager) -> tuple[tuple[int, int], ...]:
+        """Release internal requests without destroying captured graphs.
+
+        Args:
+            resource_manager: Owners of the drained requests. The caller must
+                retire GPU readers before releasing their resources.
+
+        Returns:
+            Draft-length and variant pairs to recreate before execution resumes.
+        """
+        variants = tuple(
+            (draft_len, variant)
+            for variant, cache in enumerate(self._padding_dummy_caches())
+            for draft_len in sorted(cache))
+        for draft_len in sorted({draft_len for draft_len, _ in variants}):
+            self.release_padding_dummy(resource_manager, draft_len)
+        return variants
+
+    def restore_padding_dummies(self, resource_manager: ResourceManager,
+                                variants: tuple[tuple[int, int], ...]) -> None:
+        """Recreate prior padding requests through normal model initialization.
+
+        Args:
+            resource_manager: Owners with usable native and tagged backing.
+            variants: Draft-length and variant pairs returned by release.
+
+        Raises:
+            RuntimeError: A prior padding request could not be reallocated.
+                The caller must keep inference admission closed.
+        """
+        for draft_len, variant in variants:
+            if self._get_or_create_padding_dummy(resource_manager,
+                                                 draft_len,
+                                                 variant=variant) is None:
+                raise RuntimeError(
+                    "Could not restore CUDA graph padding request "
+                    f"(draft_len={draft_len}, variant={variant})")
 
     def preallocate_padding_dummies(self,
                                     resource_manager: ResourceManager) -> None:
@@ -2123,9 +2340,34 @@ class CUDAGraphRunner:
                 scheduled_requests.generation_requests = scheduled_requests.generation_requests[:
                                                                                                 -padding_size]
 
+    def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
+        """Retire selected captures after their last replay has completed."""
+        for key in tuple(self.graphs):
+            if not matches(key):
+                continue
+            self.graphs[key].reset()
+            del self.graphs[key]
+            self.graph_outputs.pop(key, None)
+            self.graph_metadata.pop(key, None)
+            self._step_input_prologue_keys.pop(key, None)
+            self._prologue_copiers.pop(key, None)
+            self._hostfunc_graph_keys.discard(key)
+            if self._adp_replay_key == key:
+                self._adp_replay_key = None
+
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
         graph_pool = self.memory_pool
+        # PrimTS scratch was allocated before capture and can still be in use
+        # by asynchronously queued replays.
+        devices = {
+            workspace.device
+            for metadata in self.graph_metadata.values()
+            for _, workspace in metadata.get("qsa_prims_ts_resources",
+                                             {}).values()
+        }
+        for device in devices:
+            torch.cuda.synchronize(device)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
@@ -2397,6 +2639,73 @@ class DSparkCUDAGraphRunner(CUDAGraphRunner):
 EncoderKeyType: TypeAlias = Tuple[int, int, int]
 _ENCODER_SOURCE_SEQ_LENS = "_encoder_source_seq_lens"
 _ENCODER_SOURCE_TO_SLOT = "_encoder_source_to_slot"
+
+
+def _encoder_graph_workflow_metadata(
+        runner: "EncoderCUDAGraphRunner", key: EncoderKeyType,
+        inputs: dict[str, Any], operation: str) -> dict[str, MetadataValue]:
+    """Observe encoder buckets and retained unpadded host sequence lengths."""
+    fields: dict[str, MetadataValue] = {
+        "workflow.graph.kind":
+        "encoder",
+        "workflow.graph.operation":
+        operation,
+        "workflow.graph.padding_enabled":
+        runner.padding_enabled,
+        "workflow.graph.warmup_steps":
+        runner.WARMUP_STEPS if operation != "replay" else 0,
+        "workflow.graph.key.padded_batch_size":
+        key[0],
+        "workflow.graph.key.padded_total_tokens":
+        key[1],
+        "workflow.graph.key.max_seq_len_bucket":
+        key[2],
+        "workflow.graph.batch_capacity":
+        key[0],
+        "workflow.graph.token_capacity":
+        key[1],
+    }
+    input_ids = inputs.get("input_ids")
+    if isinstance(input_ids, torch.Tensor):
+        fields["workflow.graph.input_token_rows"] = input_ids.shape[0]
+    features = inputs.get("input_features")
+    if isinstance(features, torch.Tensor):
+        fields["workflow.graph.input_feature_shape"] = list(features.shape)
+    elif isinstance(features, list) and features:
+        first = features[0]
+        if isinstance(first, torch.Tensor) and first.ndim > 0 and all(
+                isinstance(feature, torch.Tensor) and feature.ndim == first.ndim
+                and all(type(extent) is int
+                        for extent in feature.shape) and feature.shape[1:] ==
+                first.shape[1:] and feature.dtype == first.dtype
+                for feature in features):
+            fields["workflow.graph.input_feature_shape"] = [
+                sum(feature.shape[0] for feature in features), *first.shape[1:]
+            ]
+    source_lengths = inputs.get(_ENCODER_SOURCE_SEQ_LENS)
+    if isinstance(source_lengths, list) and all(
+            type(length) is int for length in source_lengths):
+        fields["workflow.graph.source_requests"] = len(source_lengths)
+        fields["workflow.graph.source_tokens"] = sum(source_lengths)
+        fields["workflow.graph.padding_requests"] = key[0] - len(source_lengths)
+        fields["workflow.graph.padding_tokens"] = key[1] - sum(source_lengths)
+    return fields
+
+
+def _encoder_capture_workflow_metadata(
+        runner: "EncoderCUDAGraphRunner", key: EncoderKeyType,
+        forward_fn: Callable, inputs: dict[str, Any],
+        **_kwargs: object) -> dict[str, MetadataValue]:
+    """Describe encoder capture buckets and available source lengths."""
+    return _encoder_graph_workflow_metadata(
+        runner, key, inputs,
+        "warmup_only" if runner.is_warmup_only else "capture")
+
+
+def _encoder_replay_workflow_metadata(
+        runner: "EncoderCUDAGraphRunner", key: EncoderKeyType,
+        inputs: dict[str, Any], **_kwargs: object) -> dict[str, MetadataValue]:
+    return _encoder_graph_workflow_metadata(runner, key, inputs, "replay")
 
 
 @dataclass
@@ -3152,6 +3461,9 @@ class EncoderCUDAGraphRunner:
         # Lock FMHA kernel launch params to the padded max_seq_len so the
         # cubin + grid dims stay constant across replays for this key.
         graph_attn_metadata.max_context_q_len_override = padded_max_seq_len
+        graph_attn_metadata.zero_fill_attention_output = (self.padding_enabled
+                                                          and
+                                                          not self.feature_mode)
 
         # Bind graph metadata to stable host seq_lens storage. The storage may
         # be pinned or pageable; only captured H2D copies require pinned memory.
@@ -3362,6 +3674,8 @@ class EncoderCUDAGraphRunner:
                                         sequence_length])
         return torch.cat(output_slices, dim=0)
 
+    @record_workflow_scope("trtllm::cuda_graph_capture",
+                           metadata_factory=_encoder_capture_workflow_metadata)
     def capture(
         self,
         key: EncoderKeyType,
@@ -3567,6 +3881,8 @@ class EncoderCUDAGraphRunner:
         self.num_feature_replays += 1
         return self.graph_outputs[key]
 
+    @record_workflow_scope("trtllm::cuda_graph_replay",
+                           metadata_factory=_encoder_replay_workflow_metadata)
     def replay(
         self,
         key: EncoderKeyType,

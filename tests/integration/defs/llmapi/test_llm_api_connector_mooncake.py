@@ -31,6 +31,7 @@ import json
 import math
 import os
 import socket
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -49,10 +50,21 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.master import (
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (
     MooncakeStoreConnectorScheduler,
 )
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, KvCacheConnectorConfig, MooncakeStoreConfig
+from tensorrt_llm._torch.pyexecutor.connectors.page_codec import KvCachePageCodec
+from tensorrt_llm.llmapi.llm_args import (
+    ColdPageQuantizationCompressionConfig,
+    KvCacheConfig,
+    KvCacheConnectorConfig,
+    MooncakeStoreConfig,
+)
 
-from ..conftest import llm_models_root
+from ..conftest import is_sm_100f, llm_models_root
 from .test_llm_api_connector import E2E_MIN_TOKEN_AGREEMENT
+
+#: The NVFP4 cold-page kernels are built for the SM100 family only.
+skip_no_nvfp4_cold_pages = pytest.mark.skipif(
+    not is_sm_100f(), reason="NVFP4 cold-page kernels need an SM100-family GPU"
+)
 
 MODEL_PATH = "Qwen3/Qwen3-0.6B"
 #: What the fixture lends the pool. Small enough to pass the node budget check
@@ -202,9 +214,13 @@ def mooncake_pool(_mooncake_pool_for_module, request):
 
     Keys begin with `<namespace>/<model key>`, so the namespace is what keeps
     the tests apart. Rewritten in the shared config rather than rendered per
-    test, so a worker reading the path late still gets the current test's.
+    test, so a worker reading the path late still gets the current test's. The
+    random suffix gives each invocation its own namespace so in-session retries
+    (`pytest --reruns`) never collide with pages a failed attempt published.
     """
-    _set_namespace(_mooncake_pool_for_module.config_path, f"trtllm-{request.node.name}")
+    _set_namespace(
+        _mooncake_pool_for_module.config_path, f"trtllm-{request.node.name}-{uuid.uuid4().hex[:8]}"
+    )
     yield _mooncake_pool_for_module
 
 
@@ -294,6 +310,140 @@ def test_mooncake_e2e_cross_engine_prefix_reuse(
     )
 
     assert_tokens_agree(cold_token_ids, warm_token_ids, context="Cross-engine prefix reuse")
+
+
+@pytest.fixture
+def codec_calls(monkeypatch):
+    """How many pages the engine encoded into and decoded out of the pool.
+
+    Only usable when the executor runs in this process.
+    """
+    calls = {"encode": 0, "decode": 0}
+    original_encode, original_decode = KvCachePageCodec.encode, KvCachePageCodec.decode
+
+    def encode(self, layer_group_id, base, slots, pages, stream):
+        calls["encode"] += len(pages)
+        return original_encode(self, layer_group_id, base, slots, pages, stream)
+
+    def decode(self, layer_group_id, base, pages, slots, stream):
+        calls["decode"] += len(pages)
+        return original_decode(self, layer_group_id, base, pages, slots, stream)
+
+    monkeypatch.setattr(KvCachePageCodec, "encode", encode)
+    monkeypatch.setattr(KvCachePageCodec, "decode", decode)
+    return calls
+
+
+@pytest.fixture
+def lossless_page_codec(monkeypatch):
+    """Send pages through the codec path with the cache's lossless default codec.
+
+    A cache without compression keeps raw pages in the pool; naming its default
+    codec makes the connector encode and decode through it instead, so a
+    replay exercises everything around the codec with no numerical change.
+    Only usable when the executor runs in this process.
+    """
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    monkeypatch.setattr(
+        KVCacheManagerV2,
+        "cold_page_encoding_fingerprint",
+        property(lambda self: None if self.is_estimating_kv_cache else "lossless-default"),
+    )
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_mooncake_e2e_cross_engine_prefix_reuse_through_the_page_codec(
+    single_process_worker, mooncake_pool, matched_token_counts, codec_calls, lossless_page_codec
+):
+    """A prefix stored and replayed through the page codec reproduces the reference run.
+
+    The codec here is lossless, so any disagreement is the connector's: the
+    staging layout, the page indices it hands the codec, or the ordering of
+    the decode against the forward pass.
+    """
+    sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
+
+    cold = LLM(**llm_kwargs(mooncake_pool))
+    try:
+        cold_output = cold.generate([PROMPT], sampling_params)
+    finally:
+        cold.shutdown()
+    assert codec_calls["encode"] > 0, "The engine published no page through the codec."
+    assert matched_token_counts and not any(matched_token_counts), (
+        f"The first run was not a cold start (matched counts {matched_token_counts})."
+    )
+    matched_token_counts.clear()
+
+    warm = LLM(**llm_kwargs(mooncake_pool))
+    try:
+        warm_output = warm.generate([PROMPT], sampling_params)
+    finally:
+        warm.shutdown()
+    assert matched_token_counts and max(matched_token_counts) > 0, (
+        "The second engine read nothing back from the pool."
+    )
+    assert codec_calls["decode"] > 0, "The pages read back were not decoded by the codec."
+
+    assert_tokens_agree(
+        list(cold_output[0].outputs[0].token_ids),
+        list(warm_output[0].outputs[0].token_ids),
+        context="Cross-engine prefix reuse through the page codec",
+    )
+
+
+@pytest.mark.parametrize(
+    "quant", [pytest.param("nvfp4", marks=skip_no_nvfp4_cold_pages), "turboquant"]
+)
+@pytest.mark.threadleak(enabled=False)
+def test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages(
+    single_process_worker, mooncake_pool, matched_token_counts, codec_calls, quant
+):
+    """With cold-page compression, the pool holds the encoded pages and they replay.
+
+    The first engine must encode what it publishes and the second must decode
+    what it reads, or compression never reached the pool. Both formats are
+    lossy, so a replay is not held to the uncompressed run's tokens; the
+    lossless test above covers the connector's correctness. Two engines
+    replaying the same stored pages must agree with each other, since they
+    decode the same bytes.
+    """
+    sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
+    kwargs = llm_kwargs(
+        mooncake_pool,
+        kv_cache_compression_config=ColdPageQuantizationCompressionConfig(quant=quant),
+    )
+
+    cold = LLM(**kwargs)
+    try:
+        cold.generate([PROMPT], sampling_params)
+    finally:
+        cold.shutdown()
+    assert codec_calls["encode"] > 0, "The engine published no page through the cold-page codec."
+    assert matched_token_counts and not any(matched_token_counts), (
+        f"The first run was not a cold start (matched counts {matched_token_counts})."
+    )
+
+    replays = []
+    for _ in range(2):
+        matched_token_counts.clear()
+        decoded_before = codec_calls["decode"]
+        warm = LLM(**kwargs)
+        try:
+            replays.append(list(warm.generate([PROMPT], sampling_params)[0].outputs[0].token_ids))
+        finally:
+            warm.shutdown()
+        assert matched_token_counts and max(matched_token_counts) > 0, (
+            "A replaying engine read nothing back from the pool."
+        )
+        assert codec_calls["decode"] > decoded_before, (
+            "The pages read back were not decoded by the cold-page codec."
+        )
+
+    assert replays[0] == replays[1], (
+        f"Two engines decoding the same stored {quant} pages generated different tokens: "
+        f"{replays[0]} against {replays[1]}."
+    )
 
 
 @pytest.mark.skip_less_device(2)

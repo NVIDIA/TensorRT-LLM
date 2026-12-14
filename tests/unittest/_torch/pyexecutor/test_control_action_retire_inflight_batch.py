@@ -69,6 +69,10 @@ class _Rank:
         self.iter_counter = 7
         self.calls = []
         self.gathers = 0  # attention-DP collectives this rank takes part in
+        self.unprocessed_reports = []
+
+    def _report_unprocessed_context(self, batch):
+        self.unprocessed_reports.append(batch)
 
     def _update_requests(self, sample_state):
         self.calls.append("update_requests")
@@ -115,6 +119,8 @@ class TestRetireInflightBatch:
             "process_previous_batch",
         ]
         assert rank.previous_batch is None
+        # The retired batch no longer holds context requests back from preemption.
+        assert rank.unprocessed_reports == [None]
         rank.perf_manager.compute_batch_gpu_times.assert_called_once_with(["r1", "r2"])
         assert rank.has_previous_draft_tokens is False
 
@@ -147,6 +153,7 @@ class _ControlExecutor:
     _control_drain_ready = PyExecutor._control_drain_ready
     _has_pending_connector_transfers = PyExecutor._has_pending_connector_transfers
     _has_pending_context_retirement = PyExecutor._has_pending_context_retirement
+    _pop_sleep_wakeup_abort = PyExecutor._pop_sleep_wakeup_abort
     _dist_size = staticmethod(PyExecutor._dist_size)
 
     def __init__(self, *, drain, active=(), transfers=0, connector=None):
@@ -169,9 +176,6 @@ class _ControlExecutor:
 
     def _num_inflight_kv_transfers(self):
         return self._transfers
-
-    def _pop_sleep_wakeup_abort(self, control_id):
-        return None
 
     def _retire_inflight_batch_for_control(self):
         self.order.append("retire")

@@ -88,7 +88,16 @@ def test_module_sends_whole_context_and_generation_phases(monkeypatch, implement
         torch.testing.assert_close(index, hidden[:, :128], atol=0, rtol=0)
         published.append(("global", layer))
 
-    def write_layer_rows(layer, slots, values, transform=None, *, global_rows=None, index_q=None):
+    def write_layer_rows(
+        layer,
+        slots,
+        values,
+        transform=None,
+        *,
+        global_rows=None,
+        index_q=None,
+        release_after_wait=False,
+    ):
         write_swa(layer, slots, values, transform)
         if global_rows is not None:
             write_global(*global_rows)
@@ -144,21 +153,38 @@ def test_module_sends_whole_context_and_generation_phases(monkeypatch, implement
         native_fp8=False,
         fused_decode=False,
         gen_fmha_serves=lambda *args: False,
+        direct_decode_applies=lambda *args: False,
         layer_idx=0,
         num_heads=1,
         indexer=indexer,
     )
     backend._native_slot_mapping = lambda logical: CSA2TrtllmAttention._native_slot_mapping(
-        backend, logical
+        backend,
+        logical,
     )
-    backend._resolve_sparse_inputs = lambda count, args: (
-        CSA2TrtllmAttention._resolve_sparse_inputs(backend, count, args)
+    backend.publish_layer_rows = lambda state, **kwargs: CSA2TrtllmAttention.publish_layer_rows(
+        backend,
+        state,
+        **kwargs,
+    )
+    backend._resolve_sparse_inputs = lambda count, args, **kwargs: (
+        CSA2TrtllmAttention._resolve_sparse_inputs(
+            backend,
+            count,
+            args,
+            **kwargs,
+        )
     )
 
     def compute(query, k, v, metadata, *, forward_args):
         start = forward_args.sparse_backend_args.query_start
         calls.append((forward_args.attention_input_type, start, query.shape[0]))
-        selected = CSA2TrtllmAttention.prepare_sparse_inputs(backend, query, metadata, forward_args)
+        selected = CSA2TrtllmAttention.prepare_sparse_inputs(
+            backend,
+            query,
+            metadata,
+            forward_args,
+        )
         torch.testing.assert_close(
             selected.swa_indices[:, 0], row_ids[start : start + query.shape[0]], atol=0, rtol=0
         )
@@ -215,7 +241,9 @@ def test_module_sends_whole_context_and_generation_phases(monkeypatch, implement
         global_hidden,
         global_hidden[:, :128],
     )
-    model._project_output = lambda output, position, inverse_rope_applied: output.flatten(1)
+    model._project_output = lambda output, position, inverse_rope_applied, rotated_back: (
+        output.flatten(1)
+    )
     actual = model(hidden, positions, source)
     expected = hidden + (row_ids[:, None].remainder(7) + 1).to(hidden.dtype)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -420,12 +448,13 @@ def _check_ratio2_module_partial_groups(monkeypatch, module_cache, overlap, impl
 
     monkeypatch.setattr(model.backend, "prepare_sparse_inputs", record_prepare)
     if implementation != "auto":
-        from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+        from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 
         def unexpected_native(*args, **kwargs):
             pytest.fail("Module Flash helper fell through to native attention")
 
-        monkeypatch.setattr(FallbackFmha, "forward", unexpected_native)
+        for native_cls in NATIVE_FMHA_LIBS:
+            monkeypatch.setattr(native_cls, "forward", unexpected_native)
         assert model._flash_attention is not None
     native_rope = torch.ops.trtllm.mla_rope_inplace
     rope_rows = []
@@ -742,16 +771,23 @@ def test_native_mxfp8_projection_checkpoint_and_atomic_load(monkeypatch, q_lora_
 @pytest.mark.parametrize("lowm_qkv", [False, True])
 @pytest.mark.parametrize("rows", [6])
 @torch.inference_mode()
-def test_decode_graph_query_projections_match_unfused(rows, lowm_qkv):
+def test_decode_graph_query_projections_match_unfused(monkeypatch, rows, lowm_qkv):
     """Decode-graph query/SWA, Q and index-Q projections (index Q with its RoPE) on the small-M
     kernel, with and without the fused Q-A and KV projection on it, match the plain path at the
     model's shapes (hidden 5120, 8 heads, 32 index heads)."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_module
     from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modules import low_m_gemm
     from tensorrt_llm._torch.modules.linear import (
         flashinfer_mxfp8_autotune,
         flashinfer_mxfp8_decode_graph_capture,
     )
+    from tensorrt_llm._utils import get_sm_version
 
+    # The BF16 index query, which the cache write packs.
+    monkeypatch.setattr(
+        csa2_module.DeepseekV41Attention, "_packs_index_q", lambda self, rows, positions: False
+    )
     torch.manual_seed(946)
     model, _ = _native_model(q_lora_rank=1280, hidden_size=5120)
     model._lowm_qkv_projection = lowm_qkv
@@ -762,6 +798,12 @@ def test_decode_graph_query_projections_match_unfused(rows, lowm_qkv):
         assert model._lowm_projects_qkv(rows) == lowm_qkv
     x = torch.randn(rows, 5120, dtype=torch.bfloat16, device="cuda")
     positions = torch.randint(0, 32, (rows,), dtype=torch.int32, device="cuda")
+    mma_options = {}
+    lowm_linear = low_m_gemm.mxfp8_lowm_linear
+
+    def record_mma_options(x, weight, *args, **kwargs):
+        mma_options[id(weight)] = kwargs.get("mma_options")
+        return lowm_linear(x, weight, *args, **kwargs)
 
     def plain():
         qr = model.q_norm(model.wq_a(x))
@@ -779,9 +821,14 @@ def test_decode_graph_query_projections_match_unfused(rows, lowm_qkv):
             model._project_query_and_swa(x, decode_only=True)
             plain()
         graph = torch.cuda.CUDAGraph()
+        monkeypatch.setattr(low_m_gemm, "mxfp8_lowm_linear", record_mma_options)
         with torch.cuda.graph(graph):
             qr, q, swa = model._project_query_and_swa(x, decode_only=True)
             index_q, _ = model._project_index_q(qr, positions)
+    expected_mma = (True, False) if get_sm_version() == 107 else None
+    assert mma_options[id(model.wq_b.weight)] == expected_mma
+    if lowm_qkv:
+        assert mma_options[id(model._fused_qkv_weight)] == expected_mma
     x.normal_()
     graph.replay()
     expected_qr, expected_q, expected_index_q, expected_swa = plain()
@@ -798,6 +845,20 @@ def test_decode_graph_query_projections_match_unfused(rows, lowm_qkv):
             rtol=0,
             atol=5e-2 * expected.abs().max().item(),
         )
+
+
+def test_sm107_query_mma_options_at_decode_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
+
+    monkeypatch.setattr(module, "get_sm_version", lambda: 107)
+    for shape in ((1792, 5120), (4096, 1280)):
+        weight = torch.empty(shape, device="meta")
+        assert module._lowm_query_mma_options(weight, 0) is None
+        assert module._lowm_query_mma_options(weight, 8) == (True, False)
+        assert module._lowm_query_mma_options(weight, 9) is None
+    assert module._lowm_query_mma_options(torch.empty((8192, 1280), device="meta"), 8) is None
+    monkeypatch.setattr(module, "get_sm_version", lambda: 103)
+    assert module._lowm_query_mma_options(torch.empty((4096, 1280), device="meta"), 8) is None
 
 
 @skip_pre_blackwell
@@ -829,11 +890,20 @@ def test_decode_graph_q_b_normalizes_without_indexer(monkeypatch, rows):
     AutoTuner.get().clear_cache()
     norms = []
     norm = projection.rms_norm_mxfp8
-    monkeypatch.setattr(
-        projection,
-        "rms_norm_mxfp8",
-        lambda *args, **kwargs: norms.append(1) or norm(*args, **kwargs),
-    )
+
+    def record_norm(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        prefetch: tuple[torch.Tensor, ...] = (),
+        normalized: bool = True,
+        quantize: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        norms.append(1)
+        return norm(x, weight, eps, prefetch=prefetch, normalized=normalized, quantize=quantize)
+
+    monkeypatch.setattr(projection, "rms_norm_mxfp8", record_norm)
     with flashinfer_mxfp8_decode_graph_capture():
         with flashinfer_mxfp8_autotune():
             model._project_query_and_swa(x, decode_only=True)
@@ -1086,6 +1156,111 @@ def test_native_module_auxiliary_stream_and_graph(monkeypatch, module_cache):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_cache):
+    """A direct-decode step whose index-query projection packs the queries (cache rows published on a
+    side stream) leaves the cache bytes, selections and output of the cache write's packing."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import cache_manager
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.modules.linear import (
+        flashinfer_mxfp8_autotune,
+        flashinfer_mxfp8_decode_graph_capture,
+    )
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("The packing projection runs on SM100/SM103")
+    torch.manual_seed(951)
+    manager, request = module_cache
+    model, _ = _native_model(
+        aux_stream=torch.cuda.Stream(), layout=manager.layout, kv_cache_dtype="fp8"
+    )
+    for linear in (model.wq_a, model.wq_b, model.wkv):
+        linear.quant_method.tune_mxfp8_backends = True
+    monkeypatch.setattr(csa2_module, "do_multi_stream", lambda: True)
+    side_streams = []
+    side_stream = csa2_module.csa2_side_stream
+    monkeypatch.setattr(
+        csa2_module,
+        "csa2_side_stream",
+        lambda device, index=0: side_streams.append(index) or side_stream(device, index),
+    )
+    packed_queries = []
+    store = cache_manager.store_layer_rows
+    monkeypatch.setattr(
+        cache_manager,
+        "store_layer_rows",
+        lambda *args, index_q=None, **kwargs: packed_queries.append(index_q is not None)
+        or store(*args, index_q=index_q, **kwargs),
+    )
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=8, kv_cache_manager=manager)
+    metadata.request_ids = [request.py_request_id]
+    metadata.num_contexts = 1
+    metadata.prompt_lens = [4]
+    metadata.seq_lens = torch.tensor([1], dtype=torch.int32, device="cpu")
+    hidden = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
+    metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+    metadata.prepare()
+    model(hidden, metadata.csa2_positions, metadata)
+    metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[1])
+    metadata.num_contexts = 0
+    metadata.is_cuda_graph = True
+    metadata.prepare()
+    positions = metadata.csa2_positions
+    pools = (manager.get_swa_buffer(0), manager.get_main_buffer(0), manager.get_index_pages(0))
+    torch.cuda.synchronize()
+    base = [pool.clone() for pool in pools]
+
+    packs_index_q = csa2_module.DeepseekV41Attention._packs_index_q
+
+    def run(pack):
+        monkeypatch.setattr(
+            csa2_module.DeepseekV41Attention,
+            "_packs_index_q",
+            packs_index_q if pack else (lambda self, rows, positions: False),
+        )
+        for pool, saved in zip(pools, base):
+            pool.copy_(saved)
+        metadata.reset_routing()
+        return model(hidden, positions, metadata)
+
+    def observe(output):
+        torch.cuda.synchronize()
+        return [output.clone(), metadata.csa2_indices[0].clone(), *(p.clone() for p in pools)]
+
+    with flashinfer_mxfp8_decode_graph_capture():
+        with flashinfer_mxfp8_autotune():
+            run(True)
+        for _ in range(2):
+            hidden.normal_()
+            side_streams.clear()
+            packed_queries.clear()
+            expected = observe(run(False))
+            assert packed_queries == [True] and 4 not in side_streams
+            side_streams.clear()
+            packed_queries.clear()
+            actual = observe(run(True))
+            assert packed_queries == [False] and 4 in side_streams
+            for got, want in zip(actual, expected):
+                assert torch.equal(got, want)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(True)
+        for sign in (-1.0, 1.0):
+            hidden.mul_(sign)
+            for pool, saved in zip(pools, base):
+                pool.copy_(saved)
+            graph.replay()
+            actual = observe(captured)
+            expected = observe(run(False))
+            for got, want in zip(actual, expected):
+                assert torch.equal(got, want)
+    torch.cuda.synchronize()
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("module_cache", [2], indirect=True)
 @pytest.mark.parametrize("overlap", [True])
 @torch.inference_mode()
@@ -1101,7 +1276,11 @@ def test_small_step_query_amax_word_decode_and_graph(monkeypatch, module_cache, 
     )
 
     # FP8 staging path: keep the direct decode, which takes <= 16-row generation tiles, out.
-    monkeypatch.setattr(CSA2TrtllmAttention, "direct_decode_serves", lambda *args: False)
+    monkeypatch.setattr(
+        CSA2TrtllmAttention,
+        "direct_decode_serves",
+        lambda *args: False,
+    )
     torch.manual_seed(949)
     manager, request = module_cache
     model, _ = _native_model(
@@ -1194,7 +1373,11 @@ def test_fp8_query_projection_decode_and_graph(monkeypatch, module_cache, overla
     from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 
     # FP8 staging path: keep the direct decode, which takes <= 16-row generation tiles, out.
-    monkeypatch.setattr(CSA2TrtllmAttention, "direct_decode_serves", lambda *args: False)
+    monkeypatch.setattr(
+        CSA2TrtllmAttention,
+        "direct_decode_serves",
+        lambda *args: False,
+    )
     torch.manual_seed(948)
     manager, request = module_cache
     model, _ = _native_model(
@@ -1395,8 +1578,11 @@ def test_fused_compression_step_matches_native(monkeypatch, ratio):
         for parameter in (*compressor.parameters(), *index_wk.parameters()):
             parameter.normal_(std=0.05)
         compressor.norm.weight.normal_(1.0, 0.2)
-        native = [torch.randn(pages, page_size, width) for _ in range(2)]
-        fused = [pool.clone() for pool in native]
+        native = (
+            torch.randn(pages, page_size, width),
+            torch.randn(pages, page_size, width),
+        )
+        fused = native[0].clone(), native[1].clone()
         kv_pages, score_pages = (torch.randperm(pages).int().view(2, 8) for _ in range(2))
 
     def ints(values):
@@ -1410,7 +1596,7 @@ def test_fused_compression_step_matches_native(monkeypatch, ratio):
         ends = [start + length for start, length in zip(starts, lengths)]
         windows = [end // 2 - start // 2 for start, end in zip(starts, ends)]
 
-        def batch(pools):
+        def batch(pools: tuple[torch.Tensor, torch.Tensor]):
             if ratio == 1:
                 return None
             return CSA2CompressionBatch(
@@ -1426,9 +1612,17 @@ def test_fused_compression_step_matches_native(monkeypatch, ratio):
                 max(-(-length // 2) for length in lengths),
             )
 
-        monkeypatch.setattr(CSA2Compressor, "_fuses", lambda *args: False)
+        monkeypatch.setattr(
+            CSA2Compressor,
+            "_fuses",
+            lambda *args: False,
+        )
         latent_ref, index_ref = compressor.project(x, batch(native), index_wk)
-        monkeypatch.setattr(CSA2Compressor, "_fuses", fuses)
+        monkeypatch.setattr(
+            CSA2Compressor,
+            "_fuses",
+            fuses,
+        )
         assert compressor._fuses(x, batch(fused), index_wk.weight)
         latent, index_k = compressor.project(x, batch(fused), index_wk)
         for pool, pool_ref in zip(fused, native):
@@ -2165,6 +2359,7 @@ def test_checkpoint_owned_config_and_cache_factory():
         "enable_heuristic_topk": False,
         "use_self_sampling_topk": True,
         "use_gvr_emission": False,
+        "enable_mxfp8_splitk": False,
     }
     assert {key: config.model_dump()[key] for key in expected} == expected
     assert not config.needs_separate_short_long_cuda_graphs()
@@ -2172,10 +2367,16 @@ def test_checkpoint_owned_config_and_cache_factory():
     metadata = config.to_sparse_metadata_params(pretrained_config=SimpleNamespace(**text))
     assert lowered.layout == metadata.layout
     assert lowered.use_fp8_staging is None
+    assert not lowered.enable_mxfp8_splitk
     tuned = CSA2SparseAttentionConfig(
-        indexer_max_chunk_size=4096, q_split_threshold=-1, use_cute_dsl_topk=False
+        indexer_max_chunk_size=4096,
+        q_split_threshold=-1,
+        use_cute_dsl_topk=False,
+        enable_mxfp8_splitk=True,
     )
-    assert not tuned.to_sparse_params(pretrained_config={"text_config": text}).use_cute_dsl_topk
+    tuned_params = tuned.to_sparse_params(pretrained_config={"text_config": text})
+    assert not tuned_params.use_cute_dsl_topk
+    assert tuned_params.enable_mxfp8_splitk
     tuned_metadata = tuned.to_sparse_metadata_params(pretrained_config=SimpleNamespace(**text))
     assert (tuned_metadata.indexer_max_chunk_size, tuned_metadata.q_split_threshold) == (4096, -1)
     assert metadata.layout.compress_ratios == (0, 2, 2, 1)
@@ -2573,7 +2774,11 @@ def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings():
         max_position_embeddings=8,
     )
     with torch.device("cuda"):
-        reference = DeepseekV41Attention.from_hf_config(config, 0, kv_cache_dtype="auto")
+        reference = DeepseekV41Attention.from_hf_config(
+            config,
+            0,
+            kv_cache_dtype="auto",
+        )
     # Either FP8 spelling reaches native E4M3 staging on its own, because this
     # factory builds the trtllm-gen path that serves it. ``auto`` requests no FP8
     # at all, and an explicit ``False`` still pins BF16 against an FP8 KV dtype.
@@ -2591,7 +2796,10 @@ def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings():
         )
         with torch.device("cuda"):
             model = DeepseekV41Attention.from_hf_config(
-                config, 0, kv_cache_dtype=requested, sparse_params=params
+                config,
+                0,
+                kv_cache_dtype=requested,
+                sparse_params=params,
             )
         assert model.backend.compute_backend == "trtllm"
         assert model.backend.native_fp8 is fp8
@@ -2601,14 +2809,17 @@ def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings():
 
 @pytest.fixture
 def fused_context_cache(request):
-    """Manager with SWA-only, Full and Reuse layers (index_topk 512) and four requests to prefill."""
+    """Manager with SWA-only, Full and Reuse layers (index_topk 512) and requests to prefill."""
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.bindings import DataType, SamplingConfig
     from tensorrt_llm.bindings.internal.batch_manager import CacheType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
-    ratio = request.param
+    if isinstance(request.param, tuple):
+        ratio, lengths, max_num_tokens = request.param
+    else:
+        ratio, lengths, max_num_tokens = request.param, (2300, 1, 640, 129), 8192
     layout = CSA2Layout((0, ratio, ratio), (1,), (1,), index_topk=512, window_size=128)
     manager = CSA2CacheManager(
         KvCacheConfig(
@@ -2623,29 +2834,31 @@ def fused_context_cache(request):
         tokens_per_block=128,
         mapping=Mapping(),
         max_seq_len=4096,
-        max_batch_size=4,
+        max_batch_size=len(lengths),
         max_input_len=4096,
-        max_num_tokens=8192,
+        max_num_tokens=max_num_tokens,
         dtype=DataType.BF16,
         vocab_size=1024,
     )
     requests = []
-    for request_id, length in zip((21, 22, 23, 24), (2300, 1, 640, 129)):
-        llm_request = LlmRequest(
-            request_id=request_id,
-            max_new_tokens=4,
-            input_tokens=list(range(length)),
-            sampling_config=SamplingConfig(),
-            is_streaming=False,
-        )
-        assert manager.prepare_context(llm_request)
-        assert manager.resize_context(llm_request, llm_request.context_chunk_size)
-        requests.append(llm_request)
-    manager._stream.synchronize()
-    yield manager, requests
-    for llm_request in requests:
-        manager.free_resources(llm_request)
-    manager.shutdown()
+    try:
+        for request_id, length in enumerate(lengths, start=21):
+            llm_request = LlmRequest(
+                request_id=request_id,
+                max_new_tokens=4,
+                input_tokens=list(range(length)),
+                sampling_config=SamplingConfig(),
+                is_streaming=False,
+            )
+            assert manager.prepare_context(llm_request)
+            requests.append(llm_request)
+            assert manager.resize_context(llm_request, llm_request.context_chunk_size)
+        manager._stream.synchronize()
+        yield manager, requests
+    finally:
+        for llm_request in requests:
+            manager.free_resources(llm_request)
+        manager.shutdown()
 
 
 def _fused_context_layers(layout):
@@ -2858,7 +3071,11 @@ def _prefill_outputs(layers, manager, requests, hidden):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.metadata import KVCacheParams
 
-    metadata = CSA2TrtllmMetadata(max_num_requests=4, max_num_tokens=8192, kv_cache_manager=manager)
+    metadata = CSA2TrtllmMetadata(
+        max_num_requests=manager.max_batch_size,
+        max_num_tokens=manager.max_num_tokens,
+        kv_cache_manager=manager,
+    )
     metadata.request_ids = [request.py_request_id for request in requests]
     metadata.num_contexts = len(requests)
     metadata.prompt_lens = [request.prompt_len for request in requests]
@@ -2919,6 +3136,113 @@ def test_context_query_stays_unit_scale_fp8(monkeypatch, fused_context_cache, kv
         error = (actual.float() - expected.float()).norm() / expected.float().norm()
         previous_error = (previous.float() - expected.float()).norm() / expected.float().norm()
         assert error <= max(previous_error * 1.01, 0.02), (error, previous_error)
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (1024,), 1024)], indirect=True)
+@torch.inference_mode()
+def test_fused_query_rope_prewarm_avoids_first_use_compiles(
+    monkeypatch: pytest.MonkeyPatch, fused_context_cache: tuple
+) -> None:
+    """DecoderWarmup's decode-kernel prewarm compiles query_gemm_rope and _fixup_fp8_query once
+    for eligible layers (including the i64 N>=2^31 boundary) and skips ineligible configs."""
+    from typing import Any
+
+    import cutlass.cute as cute
+    import triton
+    from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    manager, requests = fused_context_cache
+    max_num_tokens = manager.max_num_tokens
+    fixup_caches = query_projection._fixup_fp8_query.device_caches
+    saved_fixup_caches = {dev: dict(entry[0]) for dev, entry in fixup_caches.items()}
+    try:
+        torch.manual_seed(79)
+        layers, weights = _native_context_layers(manager.layout)
+        bf16_layers, _ = _native_context_layers(manager.layout, "auto", weights)
+        for model in layers:
+            model._unit_scale_context_query = False
+        hidden = torch.randn(
+            sum(req.prompt_len for req in requests), 256, device="cuda", dtype=torch.bfloat16
+        )
+
+        cute_compiles: list[str] = []
+        triton_compiles: list[str] = []
+        orig_cute_compile = cute.compile
+        prev_triton_hook = triton.knobs.runtime.jit_post_compile_hook
+
+        def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
+            return orig_cute_compile(fn, *args, **kwargs)
+
+        def spy_triton_compile(*args: Any, **kwargs: Any) -> Any:
+            fn = kwargs.get("fn")
+            triton_compiles.append(
+                getattr(fn, "name", getattr(getattr(fn, "fn", fn), "__name__", str(fn)))
+            )
+            return prev_triton_hook(*args, **kwargs) if prev_triton_hook is not None else None
+
+        monkeypatch.setattr(cute, "compile", spy_cute_compile)
+        monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", spy_triton_compile)
+
+        def run_decode_prewarm(module_layers: list[nn.Module], token_limit: int) -> None:
+            warmup = decoder_warmup(
+                decoder_config(max_num_tokens=token_limit),
+                model=torch.nn.ModuleList(module_layers),
+            )
+            warmup._prewarm_model_decode_kernels(None)
+
+        monkeypatch.setattr(query_projection, "_COMPILED", {})
+        if hasattr(query_projection, "_FIXUP_PREWARMED"):
+            monkeypatch.setattr(query_projection, "_FIXUP_PREWARMED", set())
+        for entry in fixup_caches.values():
+            entry[0].clear()
+
+        run_decode_prewarm(bf16_layers, 2048)
+        run_decode_prewarm(layers, 1023)
+        assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+
+        run_decode_prewarm(layers, max_num_tokens)
+        assert any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" in triton_compiles, triton_compiles
+        cute_compiles.clear()
+        triton_compiles.clear()
+
+        dispatched: set[str] = set()
+        for fn_name in ("query_gemm_rope", "fixup_fp8_query"):
+
+            def spy_dispatch(
+                *args: Any,
+                _orig: Any = getattr(query_projection, fn_name),
+                _name: str = fn_name,
+                **kwargs: Any,
+            ) -> Any:
+                dispatched.add(_name)
+                return _orig(*args, **kwargs)
+
+            monkeypatch.setattr(query_projection, fn_name, spy_dispatch)
+
+        _prefill_outputs(layers, manager, requests, hidden)
+
+        assert {"query_gemm_rope", "fixup_fp8_query"}.issubset(dispatched), dispatched
+        assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+
+        tiny_q = torch.zeros((1,), dtype=torch.bfloat16, device="cuda")
+        tiny_quant_q = torch.zeros((1,), dtype=torch.float8_e4m3fn, device="cuda")
+        unit_scale = torch.ones((1,), dtype=torch.float32, device="cuda")
+        query_projection._fixup_fp8_query.warmup(
+            tiny_q, tiny_quant_q, unit_scale, 1 << 31, 1024, grid=(1,)
+        )
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+    finally:
+        for dev, entry in fixup_caches.items():
+            entry[0].clear()
+            if dev in saved_fixup_caches:
+                entry[0].update(saved_fixup_caches[dev])
 
 
 @skip_no_fused_context
@@ -3050,6 +3374,83 @@ def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
         assert error <= 1e-2, error
 
 
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_prefill_fused_swa_publication(monkeypatch, fused_context_cache):
+    """On SM103 with q_lora_rank=1280 and latent_mxfp8, SWA/REUSE prefill runs fused SWA
+    publication, enters each layer once, skips backend republication, and matches fallback."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    if not projection._sm103_norm_quant_supported():
+        pytest.skip("SM103 norm/quant kernels required")
+
+    manager, requests = fused_context_cache
+    torch.manual_seed(91)
+    layers = []
+    for layer_idx in range(len(manager.layout.compress_ratios)):
+        model, _ = _native_model(
+            layout=manager.layout,
+            layer_idx=layer_idx,
+            attention_heads=64,
+            num_groups=8,
+            grouped_block=128,
+            kv_cache_dtype="fp8",
+            max_positions=4096,
+            hidden_size=256,
+            q_lora_rank=1280,
+        )
+        layers.append(model)
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+
+    entered_layers: list[int] = []
+    orig_enter = CSA2TrtllmMetadata.enter_layer
+
+    def spy_enter(self_meta, layer):
+        entered_layers.append(layer.layer_idx)
+        return orig_enter(self_meta, layer)
+
+    monkeypatch.setattr(CSA2TrtllmMetadata, "enter_layer", spy_enter)
+    backend_published: list[int] = []
+    for model in layers:
+        orig_pub = model.backend.publish_layer_rows
+
+        def spy_pub(state, *args, _orig=orig_pub, _idx=model.layer.layer_idx, **kwargs):
+            backend_published.append(_idx)
+            return _orig(state, *args, **kwargs)
+
+        model.backend.publish_layer_rows = spy_pub
+
+    # Initialize SWA cache pools with a non-zero sentinel before each run so stale bytes cannot
+    # mask missing writes and stray writes to unwritten slots fail exact equality.
+    for idx in (0, 2):
+        manager.get_swa_buffer(idx).fill_(0xA5)
+    fused_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    fused_swa_caches = {idx: manager.get_swa_buffer(idx).clone() for idx in range(len(layers))}
+    for idx in (0, 2):
+        assert (fused_swa_caches[idx] != 0xA5).any()
+    # Layer 0 (SWA-only) and layer 2 (REUSE) publish via fused SM103 scatter; layer 1 (FULL)
+    # publishes via the backend. Every layer must be entered exactly once.
+    assert entered_layers == [0, 1, 2]
+    assert backend_published == [1]
+
+    entered_layers.clear()
+    backend_published.clear()
+    for idx in (0, 2):
+        manager.get_swa_buffer(idx).fill_(0xA5)
+    monkeypatch.setattr(projection, "_sm103_norm_quant_supported", lambda: False)
+    fallback_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    assert entered_layers == [0, 1, 2]
+    assert backend_published == [0, 1, 2]
+    for idx in (0, 2):
+        assert torch.equal(fused_swa_caches[idx], manager.get_swa_buffer(idx))
+    for actual, expected in zip(fused_outputs, fallback_outputs, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _inverse_rope_reference(output, positions, cos_sin):
     """FP64 GPT-J inverse RoPE of each 512-channel head's last 64 channels."""
     rows = output.shape[0]
@@ -3160,13 +3561,16 @@ def test_small_m_rope_matches_cuda_rope(rows, heads, depth, positions_dtype):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("pdl,rows,width", [(True, 6, 5120), (False, 130, 256)])
+@pytest.mark.parametrize("pdl,rows,width", [(True, 6, 5120), (False, 130, 256), (True, 1024, 1280)])
 @torch.inference_mode()
 def test_mxfp8_quantize_rows_and_prefetch(monkeypatch, rows, width, pdl):
     """Row quantization is mxfp8_quantize byte for byte; L2 prefetches change no output."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
 
-    monkeypatch.setattr(projection, "_pdl", lambda: pdl)
+    def _mock_pdl() -> bool:
+        return pdl
+
+    monkeypatch.setattr(projection, "_pdl", _mock_pdl)
     gen = torch.Generator(device="cuda").manual_seed(rows * 13 + width)
     x = torch.randn(rows, width, device="cuda", generator=gen) * 4
     x[0, :64] = 0.0
@@ -3555,3 +3959,265 @@ def test_inverse_rope_mxfp8_rows_past_int32_offsets():
         full = unswizzle(scales.view(groups, sf_rows, depth // 32)[group])[rows - 2 : rows]
         alone = unswizzle(tail_scales.view(groups, 128, depth // 32)[group])[:2]
         assert torch.equal(full, alone)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [24, 130])
+@torch.inference_mode()
+def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, rows):
+    """AutoTuner-selected grouped O-A MXFP8 tactics with wide_fp8_epi + reclaim_sc match
+    bf16->mxfp8_quantize bit for bit and replay in CUDA graphs."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        GroupedOutputMXFP8Runner,
+        grouped_output_mxfp8,
+        inverse_rope_mxfp8,
+        mxfp8_weight_scale,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+    gen = torch.Generator(device="cuda").manual_seed(rows * 17)
+    groups, heads, rank = 2, 4, 256
+    depth = heads * 512
+    weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    weight_scale = mxfp8_weight_scale(scale)
+    assert weight_scale is not None
+    cos_sin = (torch.rand(256, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    positions = torch.randint(0, 256, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    alpha = torch.ones(1, device="cuda")
+
+    bf16_ref = grouped_output_mxfp8(output, positions, cos_sin, weight, weight_scale, alpha)
+    expected, expected_scale = torch.ops.trtllm.mxfp8_quantize(bf16_ref, True)
+    sf_rows = (rows + 127) // 128 * 128
+    unswizzle = torch.ops.trtllm.block_scale_interleave_reverse
+
+    quantized, scales = inverse_rope_mxfp8(output, positions, cos_sin, groups)
+    bf16_runner = GroupedOutputMXFP8Runner(quantize_output=False)
+    runner = GroupedOutputMXFP8Runner(quantize_output=True)
+    runner_inputs = [quantized, scales, weight, weight_scale, alpha]
+    bf16_tactics = bf16_runner.get_valid_tactics(runner_inputs, None)
+    assert bf16_tactics
+    for tactic in bf16_tactics:
+        bf16_out = bf16_runner(runner_inputs, tactic=tactic)
+        assert torch.equal(bf16_out, bf16_ref), tactic
+    tactics = runner.get_valid_tactics(runner_inputs, None)
+    assert tactics
+    for tactic in tactics:
+        latent, latent_scale = runner(runner_inputs, tactic=tactic)
+        assert torch.equal(latent.view(torch.uint8), expected.view(torch.uint8)), tactic
+        assert torch.equal(
+            unswizzle(latent_scale.view(sf_rows, -1))[:rows],
+            unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+        ), tactic
+
+    # Full AutoTuner selection + CUDA graph replay (assert capture reuses the tuned tactic).
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    tuned_q, tuned_sf = grouped_output_mxfp8(
+        output,
+        positions,
+        cos_sin,
+        weight,
+        weight_scale,
+        alpha,
+        quantize_output=True,
+        prequantized=(quantized, scales),
+        tune=True,
+    )
+    assert torch.equal(tuned_q.view(torch.uint8), expected.view(torch.uint8))
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        dense_mxfp8_gemm,
+    )
+
+    hit, _, tuned_tactic, _ = tuner.profiling_cache.search_cache(
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        [runner],
+        tuple(t.shape for t in runner_inputs),
+        runner.tuning_config,
+        apply_map_to_tuning_buckets=False,
+    )
+    assert hit and tuned_tactic != -1
+    captured_tactics: list[int] = []
+    orig_forward = GroupedOutputMXFP8Runner.forward
+
+    def record_forward(self, inputs, *, tactic=-1):
+        captured_tactics.append(tactic)
+        return orig_forward(self, inputs, tactic=tactic)
+
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "forward", record_forward)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cap_q, cap_sf = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            prequantized=(quantized, scales),
+            tune=False,
+        )
+    assert captured_tactics == [tuned_tactic]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cap_q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(
+        unswizzle(cap_sf.view(sf_rows, -1))[:rows],
+        unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+    )
+
+    # Production call without prequantized must derive matching lookup shapes and hit tuned_tactic.
+    captured_tactics.clear()
+    prod_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(prod_graph):
+        prod_q, prod_sf = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert captured_tactics == [tuned_tactic]
+    prod_graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(prod_q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(
+        unswizzle(prod_sf.view(sf_rows, -1))[:rows],
+        unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+    )
+
+    # Capture-time cache miss must skip inverse_rope_mxfp8 completely instead of recording a
+    # discarded inverse-RoPE kernel into the CUDA graph.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as proj_mod
+
+    empty_cache: dict = {}
+    monkeypatch.setattr(proj_mod, "_COMPILED", empty_cache)
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "kernel_cache", empty_cache)
+    monkeypatch.setattr(
+        proj_mod,
+        "inverse_rope_mxfp8",
+        lambda *args, **kwargs: pytest.fail(
+            "inverse_rope_mxfp8 must not run on capture cache miss"
+        ),
+    )
+    miss_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(miss_graph):
+        missed = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert missed is None
+
+    # Skip-warmup capture fallback: if M=24 compiled a non-default tactic (tid=1) and M=48 enters
+    # graph capture with a profiling cache miss (tactic=-1), capture reuses compiled tid=1 cleanly.
+    if rows == 24:
+        skip_cache: dict = {}
+        monkeypatch.setattr(proj_mod, "_COMPILED", skip_cache)
+        monkeypatch.setattr(GroupedOutputMXFP8Runner, "kernel_cache", skip_cache)
+        monkeypatch.setattr(proj_mod, "inverse_rope_mxfp8", inverse_rope_mxfp8)
+        monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+        runner(runner_inputs, tactic=1)
+        out48 = torch.randn(48, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+        pos48 = torch.randint(0, 256, (48,), device="cuda", dtype=torch.int32, generator=gen)
+        g48 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g48):
+            res48 = grouped_output_mxfp8(
+                out48, pos48, cos_sin, weight, weight_scale, alpha, quantize_output=True, tune=False
+            )
+        assert res48 is not None
+        g48.replay()
+        torch.cuda.synchronize()
+        ref48_bf16 = grouped_output_mxfp8(
+            out48, pos48, cos_sin, weight, weight_scale, alpha, quantize_output=False, tune=False
+        )
+        ref48_q, _ = torch.ops.trtllm.mxfp8_quantize(ref48_bf16, True)
+        assert torch.equal(res48[0].view(torch.uint8), ref48_q.view(torch.uint8))
+
+    # Exercise quantized 2x2 cluster + mode-2 PDL tactic (idx=12) at rank=512.
+    if rows == 130:
+        rank512 = 512
+        w512 = (torch.randn(groups, rank512, depth, device="cuda", generator=gen) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        ws512 = mxfp8_weight_scale(
+            torch.exp2(
+                torch.randint(
+                    -9, -4, (groups, rank512 // 128, depth // 128), device="cuda", generator=gen
+                ).float()
+            )
+        )
+        assert ws512 is not None
+        monkeypatch.setattr(proj_mod, "inverse_rope_mxfp8", inverse_rope_mxfp8)
+        bf16_512 = grouped_output_mxfp8(
+            output, positions, cos_sin, w512, ws512, alpha, quantize_output=False, tune=False
+        )
+        exp512_q, exp512_sf = torch.ops.trtllm.mxfp8_quantize(bf16_512, True)
+        inp512 = [quantized, scales, w512, ws512, alpha]
+        tactics512 = runner.get_valid_tactics(inp512, None)
+        assert 12 in tactics512
+        q512, sf512 = runner(inp512, tactic=12)
+        assert torch.equal(q512.view(torch.uint8), exp512_q.view(torch.uint8))
+        assert torch.equal(
+            unswizzle(sf512.view(sf_rows, -1))[:rows],
+            unswizzle(exp512_sf.view(sf_rows, -1))[:rows],
+        )
+
+    # dense_mxfp8_gemm preserves the 256-column alignment requirement of its (256, 256) tile.
+    w_bad = weight[0, :128].contiguous()
+    ws_bad = weight_scale.reshape(groups, -1)[0, : 128 * depth // 32].contiguous()
+    with pytest.raises(ValueError, match="unsupported input"):
+        dense_mxfp8_gemm(
+            quantized[0].contiguous(),
+            scales.reshape(groups, -1)[0].contiguous(),
+            w_bad,
+            ws_bad,
+            alpha,
+        )
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_csa2_mxfp8_splitk_opt_in_controls_all_projections():
+    """Split-K stays off by default on wq_a/wkv/o_b_proj and opts all three in only when
+    CSA2Params.enable_mxfp8_splitk=True with MXFP8 quantization on SM100/SM103."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SM100/SM103 only")
+
+    default_model, _ = _native_model(projection_quantization="mxfp8")
+    for proj in (default_model.wq_a, default_model.wkv, default_model.o_b_proj):
+        assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends
+
+    optin_model, _ = _native_model(
+        projection_quantization="mxfp8", sparse_options={"enable_mxfp8_splitk": True}
+    )
+    for proj in (optin_model.wq_a, optin_model.wkv, optin_model.o_b_proj):
+        assert "cutedsl_splitk" in proj.mxfp8_allowed_backends
+    assert optin_model.wq_a.mxfp8_allowed_backends == optin_model.wkv.mxfp8_allowed_backends
+
+    bf16_model, _ = _native_model(
+        projection_quantization="bf16", sparse_options={"enable_mxfp8_splitk": True}
+    )
+    for proj in (bf16_model.wq_a, bf16_model.wkv, bf16_model.o_b_proj):
+        assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends

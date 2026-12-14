@@ -49,7 +49,7 @@ def _mock_llmapi_modules(
     )
     monkeypatch.setitem(
         sys.modules,
-        "tensorrt_llm.llmapi.mpi_session",
+        "tensorrt_llm.executor.mpi_session",
         SimpleNamespace(split_mpi_env=split_mpi_env),
     )
 
@@ -496,7 +496,7 @@ def test_grpc_cli_propagates_rank_info_key(tmp_path, monkeypatch, protocol, key,
     )
 
     launch.assert_called_once()
-    llm_args = launch.call_args.args[2]
+    llm_args = launch.call_args.kwargs["llm_args"]
     transceiver = llm_args.get("cache_transceiver_config")
     if not with_transceiver:
         assert transceiver is None

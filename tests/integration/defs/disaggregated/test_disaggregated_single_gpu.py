@@ -14,19 +14,26 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import os
 import pickle
-import platform
 import sys
+from collections.abc import Iterator
 
 import cloudpickle
 import pytest
-from defs.conftest import get_sm_version, skip_no_hopper, skip_pre_hopper
+from defs.common import single_host_ucx_env
+from defs.conftest import skip_no_hopper, skip_pre_hopper
+# MPI in this pytest process starts at import time, with the process's own
+# environment. MPIPoolExecutor applies env= in each worker after the worker's
+# MPI_Init, so env= sets the UCX that the workers' KV transfer uses, not
+# their MPI traffic.
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams
 from tensorrt_llm._utils import set_mpi_comm
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.llmapi import (CacheTransceiverConfig, CudaGraphConfig,
                                  KvCacheConfig, MpiCommSession)
 from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, SchedulerConfig
@@ -80,21 +87,6 @@ def unpublish_port_after_test():
     MPI.Close_port(port_name)
 
 
-def get_ucx_tls():
-    """Get UCX_TLS value based on GPU architecture.
-
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
-    On some gb300 cluster, we need to set `cuda_copy,cuda_ipc,sm,self,tcp`
-    for UCX_TLS.
-    """
-    sm = get_sm_version()
-    if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    return "^ib,gdr_copy"
-
-
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(
     cloudpickle.dumps,
@@ -119,6 +111,34 @@ MODEL_PATHS = {
     "Qwen3-8B-FP8": "Qwen3/Qwen3-8B-FP8",
     "Qwen3-8B": "Qwen3/Qwen3-8B",
 }
+
+
+@contextlib.contextmanager
+def mpi_worker_pool(
+        env: dict[str, str],
+        mpi_info: MPI.Info | None = None) -> Iterator[MPIPoolExecutor]:
+    """Spawn the context and generation workers through ``MpiPoolSession``.
+
+    Unless ``FLASHINFER_WORKSPACE_BASE`` is set explicitly or
+    ``TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`` turns isolation off, each
+    worker gets its own FlashInfer workspace. An explicit
+    ``FLASHINFER_CUBIN_DIR`` is shared by both workers; populate it before
+    they start.
+
+    Args:
+        env: Variables to set in the workers, on top of those that
+            ``MpiPoolSession`` forwards from this process.
+        mpi_info: MPI info for spawning the workers; ``None`` for the
+            defaults.
+
+    Yields:
+        The pool's executor, which runs each submitted task on an idle worker.
+    """
+    session = MpiPoolSession(n_workers=2, env_overrides=env, mpi_info=mpi_info)
+    try:
+        yield session.mpi_pool
+    finally:
+        session.shutdown()
 
 
 def mpi_publish_name():
@@ -452,16 +472,14 @@ def verify_disaggregated(model: str,
                        for rank, args in enumerate(worker_args)]
     port_name = mpi_publish_name()
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS":
-                             get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING":
-                             "y",
-                             **({
-                                 "TLLM_GEN_ADMISSION_TTFT_PERCENTILE": "90"
-                             } if gen_preemption else {})
-                         }) as executor:
+    with mpi_worker_pool(
+            env={
+                **single_host_ucx_env(), "UCX_MM_ERROR_HANDLING":
+                "y",
+                **({
+                    "TLLM_GEN_ADMISSION_TTFT_PERCENTILE": "90"
+                } if gen_preemption else {})
+            }) as executor:
         futures = []
         worker_arg = None
         try:
@@ -595,11 +613,10 @@ def test_disaggregated_llama_context_capacity(model, enable_cuda_graph,
 
     prompt = "European Union is a political and economic union of 27 countries. The European Union is headquartered in Brussels, Belgium. The first president of the European Union was Jean-Claude Juncker. The current president is Ursula von der Leyen. The European Union is a major economic and political entity."
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         worker_arg = None
         try:
@@ -702,13 +719,12 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
     prompt = "What is the capital of Germany?"
     mpi_info = MPI.Info.Create()
     mpi_info.Set("oversubscribe", "true")
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y",
-                             "OMPI_MCA_rmaps_base_oversubscribe": "1"
-                         },
-                         mpi_info=mpi_info) as executor:
+    worker_env = {
+        **single_host_ucx_env(),
+        "UCX_MM_ERROR_HANDLING": "y",
+        "OMPI_MCA_rmaps_base_oversubscribe": "1",
+    }
+    with mpi_worker_pool(env=worker_env, mpi_info=mpi_info) as executor:
         futures = []
         worker_arg = None
         try:
@@ -766,6 +782,95 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
             print("All workers terminated.")
 
 
+@pytest.mark.parametrize("model", ["Qwen3-8B"])
+@pytest.mark.parametrize("spec_dec_model_path", ["Qwen3-8B-eagle3"])
+def test_disaggregated_spec_dec_logprobs(model, spec_dec_model_path):
+    """One-model speculative decoding scores every emitted token across the context/generation split.
+
+    The context side scores the first token and hands it over in DisaggregatedParams; the generation side scores
+    the rest. The result must equal an aggregated run of the same request: same tokens, the first logprob carried
+    over unchanged, and the others within BF16 noise.
+
+    The context and generation engines are separate processes (TP1 each, one-model Eagle3, KV transfer through the
+    default cache transceiver) that share one GPU, as in the other tests of this file.
+    """
+    spec_dec_config = Eagle3DecodingConfig(
+        speculative_model=model_path(spec_dec_model_path), max_draft_len=3)
+    worker_pytorch_configs = [
+        dict(disable_overlap_scheduler=True,
+             speculative_config=spec_dec_config),
+        dict(disable_overlap_scheduler=False,
+             speculative_config=spec_dec_config),
+    ]
+    kv_cache_configs = [
+        KvCacheConfig(max_tokens=512,
+                      enable_block_reuse=False,
+                      free_gpu_memory_fraction=0.4) for _ in range(2)
+    ]
+    cache_transceiver_configs = [
+        CacheTransceiverConfig(backend="DEFAULT") for _ in range(2)
+    ]
+    model_names = [model_path(model) for _ in range(2)]
+    worker_args = list(
+        zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
+            model_names, [0, 1]))
+
+    port_name = mpi_publish_name()
+    prompt = "What is the capital of Germany? Answer in one long sentence."
+    max_tokens = 24
+    sampling_params = SamplingParams(max_tokens=max_tokens,
+                                     ignore_eos=True,
+                                     top_k=1,
+                                     logprobs=0,
+                                     logprobs_simple_format=True)
+    mpi_info = MPI.Info.Create()
+    mpi_info.Set("oversubscribe", "true")
+    worker_env = {
+        **single_host_ucx_env(),
+        "UCX_MM_ERROR_HANDLING": "y",
+        "OMPI_MCA_rmaps_base_oversubscribe": "1",
+    }
+    with mpi_worker_pool(env=worker_env, mpi_info=mpi_info) as executor:
+        futures = [
+            executor.submit(worker_entry_point, *worker_arg)
+            for worker_arg in worker_args
+        ]
+        intercomm = None
+        try:
+            intercomm = mpi_initialize_intercomm(port_name)
+            mpi_wait_for_workers_ready(intercomm)
+
+            reference = send_requests_to_worker(
+                [(prompt, sampling_params, None)], 0, intercomm)[0][0]
+            assert len(reference.logprobs) == len(reference.token_ids)
+
+            ctx = send_requests_to_worker(
+                [(prompt, sampling_params,
+                  DisaggregatedParams(request_type="context_only"))], 0,
+                intercomm)[0][0]
+            params = ctx.disaggregated_params
+            assert len(ctx.token_ids) == 1
+            # The first token's logprob travels with it.
+            assert params.first_gen_log_probs is not None
+            first = float(params.first_gen_log_probs[0])
+            assert first <= 0.0
+
+            params.request_type = "generation_only"
+            gen = send_requests_to_worker([(prompt, sampling_params, params)],
+                                          1, intercomm)[0][0]
+            assert gen.token_ids == reference.token_ids
+            assert len(gen.logprobs) == len(gen.token_ids)
+            assert gen.logprobs[0] == first
+            diffs = [
+                abs(a - b) for a, b in zip(gen.logprobs, reference.logprobs)
+            ]
+            assert max(diffs) < 0.5 and sum(diffs) / len(diffs) < 0.1, diffs
+        finally:
+            mpi_send_termination_request(intercomm)
+            for future in futures:
+                future.result()
+
+
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
 @pytest.mark.parametrize("generation_overlap", [False, True])
 def test_disaggregated_logprobs(model, generation_overlap):
@@ -793,11 +898,10 @@ def test_disaggregated_logprobs(model, generation_overlap):
     max_tokens = 10
     prompt = "What is the capital of Germany?"
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         worker_arg = None
         try:
@@ -902,11 +1006,10 @@ def test_disaggregated_cancel_gen_requests(model):
     num_cancel = 8
     max_tokens = 50
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y",
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         try:
             futures.append(
@@ -1015,11 +1118,10 @@ def test_disaggregated_logits(model, generation_overlap):
     prompt = "What is the capital of Germany?"
     max_tokens = 10
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         worker_arg = None
         try:
@@ -1203,11 +1305,10 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
 
     prompt = "What is the capital of Germany?"
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": "^ib,gdr_copy",
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         worker_arg = None
         try:
@@ -1365,11 +1466,10 @@ def test_arbitrary_kv_cache_transfer_missing_blocks(model, generation_overlap):
 
     prompt = "What is the capital of Germany?"
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": "^ib,gdr_copy",
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         worker_arg = None
         try:

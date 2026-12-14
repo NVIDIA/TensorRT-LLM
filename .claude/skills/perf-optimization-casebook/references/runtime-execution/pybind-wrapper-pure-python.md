@@ -63,7 +63,7 @@ measured: []
   `tensorrt_llm/_torch/pyexecutor/llm_request.py` (`LlmResponse` / `LlmResult`,
   `py_*` fields), the loop `tensorrt_llm/_torch/pyexecutor/py_executor.py`
   (`_handle_responses`), the lazy-deserialize seam
-  `tensorrt_llm/executor/result.py` (`_handle_response`), and the C++
+  `tensorrt_llm/llmapi/engine_client/result.py` (`_handle_response`), and the C++
   bulk-serialize entry points `createSerializedResult` / `deserialize_result`
   (`cpp/.../batch_manager/llmRequest.cpp` + pybind bindings).
 - **Expected effect:** lower host/CPU time per executor iteration in

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Rank launchers for the collective matrices beside it, which import it from launcher code only.
+"""Rank launcher for the collective matrices beside it, which import it from launcher code only.
 Module scope imports only the standard library, since `_rank_job` runs a matrix's module scope
 from pytest. The deadlines are there because a broken collective hangs rather than raising."""
 
@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import os
 import signal
-import socket
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Sequence
 
@@ -72,56 +70,3 @@ def mpirun_ranks(entry_file: str, world: int, args: Sequence[str], deadline_s: i
             f"the {world}-rank MPI run did not finish in {deadline_s}s (wedged)"
         ) from None
     assert code == 0, f"the {world}-rank MPI run exited {code}"
-
-
-def spawn_pg_ranks(entry_file: str, world: int, args: Sequence[str], deadline_s: int) -> None:
-    """Start `entry_file` as `world` torch.distributed ranks (`env://` on a free local port), each
-    in its own session; kill them all and raise on the first nonzero exit or past `deadline_s`."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    env = dict(
-        os.environ,
-        CUDA_VISIBLE_DEVICES=_claim(world),
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
-        WORLD_SIZE=str(world),
-        TLLM_DISABLE_MPI="1",
-    )
-    # Drop the srun step's PMIx/PMI/OMPI namespace: a child that inherits it joins the step, and
-    # its hard exit makes srun SIGKILL the whole step before any error is reported.
-    env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
-    print(f"[launcher] spawning {world} torch.distributed ranks, rendezvous on :{port}", flush=True)
-    children = [
-        subprocess.Popen(
-            [sys.executable, str(Path(entry_file).resolve()), *args],
-            env=dict(env, RANK=str(r)),
-            start_new_session=True,
-        )
-        for r in range(world)
-    ]
-    deadline = time.monotonic() + deadline_s
-    live = set(range(world))
-    failure = None
-    while live and failure is None:
-        if time.monotonic() > deadline:
-            failure = f"did not finish in {deadline_s}s (wedged)"
-            break
-        for r in sorted(live):
-            code = children[r].poll()
-            if code is None:
-                continue
-            live.discard(r)
-            if code != 0:
-                failure = f"rank {r} exited {code}"
-                break
-        time.sleep(0.5)
-    if failure is not None:
-        for p in children:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for p in children:
-            p.wait()
-        raise AssertionError(f"the {world}-rank torch.distributed run failed: {failure}")

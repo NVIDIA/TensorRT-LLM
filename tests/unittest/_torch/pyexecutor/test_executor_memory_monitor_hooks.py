@@ -26,7 +26,7 @@
 
 import contextlib
 import threading
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -141,6 +141,9 @@ def _error_handling_executor(events, *, fatal, attention_dp=False, world_size=1)
     executor.active_requests = []
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
+    executor._publish_responses_and_terminate = MethodType(
+        pe.PyExecutor._publish_responses_and_terminate, executor
+    )
     executor._enqueue_responses.side_effect = lambda *_: events.append("responses")
     return executor
 
@@ -422,8 +425,8 @@ def test_a_late_report_request_says_the_ranks_are_shutting_down(teardown):
     executor._release_memory_monitor()
 
     assert executor.gather_memory_reports() == [
-        "rank 1: not gathered; shutting down",
-        "rank 2: not gathered; shutting down",
+        triggers.unavailable_report(1, "not gathered; shutting down"),
+        triggers.unavailable_report(2, "not gathered; shutting down"),
     ]
 
 
@@ -444,12 +447,13 @@ def test_a_full_mode_executor_without_rank_reports_says_why(mode):
     (line,) = executor.gather_memory_reports()
 
     if mode == "full":
-        assert line == (
-            "rank 1: not gathered; MPI does not provide MPI_THREAD_MULTIPLE, "
+        assert line["rank"] == 1 and line["status"] == "unavailable"
+        assert line["reason"] == (
+            "not gathered; MPI does not provide MPI_THREAD_MULTIPLE, "
             "which the ranks' report listeners need"
         )
     else:
-        assert "mode='full'" in line
+        assert "mode='full'" in line["reason"]
 
 
 def test_an_unmonitored_executor_says_why_it_has_no_reports(monkeypatch):
@@ -464,12 +468,20 @@ def test_an_unmonitored_executor_says_why_it_has_no_reports(monkeypatch):
     executor._memory_monitor_released = False
     executor._disable_mpi = False
     executor.dist = SimpleNamespace(rank=0, world_size=2)
-    expected = f"rank 1: {providers.NOT_MONITORED}"
-    assert executor.gather_memory_reports() == [expected]
+    rank_one = {
+        "tag": "on_demand",
+        "rank": 1,
+        "status": "unavailable",
+        "reason": providers.NOT_MONITORED,
+    }
+    assert executor.gather_memory_reports() == [rank_one]
 
     monkeypatch.setattr(triggers, "report_now", mock.Mock(side_effect=AssertionError("built")))
     worker = SimpleNamespace(engine=executor)
-    assert BaseWorker.get_memory_report(worker) == [f"rank 0: {providers.NOT_MONITORED}", expected]
+    assert BaseWorker.get_memory_report(worker) == [
+        {"tag": "on_demand", "rank": 0, "status": "unavailable", "reason": providers.NOT_MONITORED},
+        rank_one,
+    ]
 
 
 class _Comm:
@@ -539,23 +551,49 @@ def creator(monitor_state, monkeypatch):
     from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator_module
 
     providers, settings = monitor_state
-    seen = SimpleNamespace(windows=[], builds=[], armed=[], full_mode_after=[])
+    seen = SimpleNamespace(
+        windows=[], snapshot_windows=[], builds=[], armed=[], full_mode_after=[], scope_events=[]
+    )
+    snapshot_active = [False]
 
     @contextlib.contextmanager
     def startup_window():
         seen.windows.append(settings.full_mode(rank=0))
-        yield
+        seen.scope_events.append("enter_tagging")
+        try:
+            yield
+        finally:
+            seen.scope_events.append("exit_tagging")
+
+    @contextlib.contextmanager
+    def startup_snapshot_window():
+        seen.snapshot_windows.append(settings.full_mode(rank=0))
+        seen.scope_events.append("enter_snapshot")
+        snapshot_active[0] = True
+        try:
+            yield
+        except Exception as exc:
+            seen.scope_events.append(("snapshot_saw_exc", type(exc).__name__))
+            raise
+        finally:
+            snapshot_active[0] = False
+            seen.scope_events.append("exit_snapshot")
 
     def build(**_):
         seen.full_mode_after.append(settings.full_mode(rank=0))
         seen.builds.append(
             SimpleNamespace(
-                recording_paused=startup._paused > 0, reporting_suspended=trig._suspended > 0
+                recording_paused=startup._paused > 0,
+                reporting_suspended=trig._suspended > 0,
+                snapshot_active=snapshot_active[0],
             )
         )
         return SimpleNamespace(device_id=0)
 
     monkeypatch.setattr(creator_module.monitor_tagging, "startup_window", startup_window)
+    monkeypatch.setattr(
+        creator_module.monitor_triggers, "startup_snapshot_window", startup_snapshot_window
+    )
     monkeypatch.setattr(
         creator_module.monitor_triggers,
         "install_oom_reporter",
@@ -596,7 +634,8 @@ def test_a_rank_filter_outside_the_job_still_records_startup(creator, monkeypatc
     assert creator.windows == [True], "the filter is ignored before startup is recorded"
 
 
-def test_only_the_first_executor_in_a_process_is_monitored(creator):
+def test_only_the_first_executor_in_a_process_is_monitored(creator, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator_module
     from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
 
     first = creator.create(MemoryMonitorConfig(mode="full"))
@@ -606,11 +645,32 @@ def test_only_the_first_executor_in_a_process_is_monitored(creator):
     assert not second._memory_monitor_token.monitored
     assert creator.armed == [first._memory_monitor_token], "only the first is armed"
     assert creator.windows == [True], "only the first records its startup"
+    assert creator.snapshot_windows == [True], "only the first opens a startup snapshot window"
     assert [b.recording_paused for b in creator.builds] == [False, True]
     assert [b.reporting_suspended for b in creator.builds] == [True, False], (
         "the first executor's OOMs are still reported while the second is built"
     )
+    assert [b.snapshot_active for b in creator.builds] == [True, False]
     assert creator.full_mode_after == [True, True], "the second's config is not applied"
+
+    # Verify nesting order on an escaping build error: tagging exits before
+    # startup_snapshot_window handles the exception.
+    creator.scope_events.clear()
+    monkeypatch.setattr(
+        creator_module,
+        "_create_py_executor_impl",
+        lambda **_: (_ for _ in ()).throw(torch.OutOfMemoryError("startup oom")),
+    )
+    creator_module.monitor_providers.end_executor(first._memory_monitor_token)
+    with pytest.raises(torch.OutOfMemoryError):
+        creator.create(MemoryMonitorConfig(mode="full"))
+    assert creator.scope_events == [
+        "enter_snapshot",
+        "enter_tagging",
+        "exit_tagging",
+        ("snapshot_saw_exc", "OutOfMemoryError"),
+        "exit_snapshot",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -629,20 +689,69 @@ def test_only_the_first_executor_in_a_process_is_monitored(creator):
         (KeyError("model.layers.0.weight"), None),
     ],
 )
-def test_startup_explains_the_oom_errors_the_monitor_reports(error, explained):
+def test_startup_explains_the_oom_errors_the_monitor_reports(
+    error, explained, monitor_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Startup's explanation and the monitor classify errors the same way."""
+    from tensorrt_llm._torch.memory.monitor import startup
+    from tensorrt_llm._torch.memory.monitor.startup import StageSample
     from tensorrt_llm._torch.pyexecutor.py_executor_creator import _ExecutorMemoryMonitor
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
     monitor = object.__new__(_ExecutorMemoryMonitor)
     monitor._total_gpu_memory_bytes = 80 << 30
-    monitor._samples = []
+    monitor._samples = [
+        StageSample(
+            ExecutorMemoryType.MODEL_ENGINE_MAIN.value, "Model", 80 << 30, 68 << 30, 8 << 30
+        ),
+        StageSample(ExecutorMemoryType.SAMPLER.value, "Sampler", 68 << 30, 70 << 30, None),
+        StageSample(ExecutorMemoryType.KV_CACHE.value, "KV cache", 70 << 30, 71 << 30, None),
+    ]
 
-    message = monitor._maybe_explain_if_oom(
-        error, current_stage=ExecutorMemoryType.KV_CACHE, free_gpu_memory_bytes_pre=1 << 30
+    failed = StageSample(
+        ExecutorMemoryType.KV_CACHE.value, ExecutorMemoryType.KV_CACHE.value, 1 << 30, None
     )
+    message = monitor._maybe_explain_if_oom(error, failed)
 
     if explained is None:
         assert message is None
     else:
-        assert explained in message
+        assert message is not None and explained in message
+        if explained == "GPU memory":
+            assert "The following component could not be created: KV cache" in message
+            assert "+8.00 GiB  Model (this process)" in message
+            assert "-2.00 GiB  Sampler (device-wide)" in message
+            assert startup.DEVICE_WIDE_NOTE in message
+            assert "Process memory change by exception handling: unavailable" in message
+            kv_advice = monitor.memory_type_tuning_suggestion[ExecutorMemoryType.KV_CACHE]
+            assert message.count(kv_advice) == 1
+
+    # Exercise real observe_creation_stage wiring in default oom mode (CPU-only):
+    # passing begin_stage -> record_stage for completed and failed steps even
+    # if another monitored executor calls startup.clear() mid-startup.
+    if isinstance(error, torch.OutOfMemoryError):
+        GIB = 1 << 30
+        startup.clear()
+        try:
+            monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
+            monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: True)
+            free_reads = iter([80 * GIB, 80 * GIB, 68 * GIB, 68 * GIB, 70 * GIB, 10 * GIB])
+            proc_reads = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
+            monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free_reads), 80 * GIB))
+            monkeypatch.setattr(startup, "_process_used", lambda: next(proc_reads))
+            live_monitor = _ExecutorMemoryMonitor()
+            startup.clear()
+            with live_monitor.observe_creation_stage(ExecutorMemoryType.MODEL_ENGINE_MAIN):
+                pass
+            with live_monitor.observe_creation_stage(ExecutorMemoryType.SAMPLER):
+                pass
+            with pytest.raises(RuntimeError) as exc_info:
+                with live_monitor.observe_creation_stage(ExecutorMemoryType.KV_CACHE):
+                    raise error
+            text = str(exc_info.value)
+            assert "The following component could not be created: KV cache" in text
+            assert "Model (this process)" in text and "Sampler (device-wide)" in text
+            assert startup.DEVICE_WIDE_NOTE in text
+            assert "Process memory change by exception handling: +2.00 GiB" in text
+        finally:
+            startup.clear()

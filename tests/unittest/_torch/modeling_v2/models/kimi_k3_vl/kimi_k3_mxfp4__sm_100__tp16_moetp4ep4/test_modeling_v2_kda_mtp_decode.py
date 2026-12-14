@@ -51,23 +51,29 @@ NAMES = (*STATE, *REPLAY)
 def _build_manager(num_spec: int, layers: int, max_batch_size: int):
     """``_kda_cells.build_manager`` with the replay caches and without the draft records."""
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
+    mamba_mask = [True] * layers + [False]
+    attn_mask = [False] * layers + [True]
     return KimiK3HybridCacheManager(
-        mamba_d_state=kc.K,
-        mamba_d_conv=kc.W,
-        mamba_num_heads=kc.H,
-        mamba_n_groups=kc.H,
-        mamba_head_dim=kc.V,
-        mamba_num_layers=layers,
-        mamba_layer_mask=[True] * layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=kc.K,
+            conv_kernel=kc.W,
+            num_heads=kc.H,
+            n_groups=kc.H,
+            head_dim=kc.V,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=64 * max_batch_size, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -76,7 +82,7 @@ def _build_manager(num_spec: int, layers: int, max_batch_size: int):
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=num_spec),
-        layer_mask=[False] * layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_replay_num_spec=num_spec,

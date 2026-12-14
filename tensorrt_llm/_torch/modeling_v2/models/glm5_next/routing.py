@@ -456,13 +456,21 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
     return [name for name, present in refused.items() if present]
 
 
-def fp8_model_refused(model_config: ModelConfig, compute_capability: Tuple[int, int]) -> list[str]:
+def fp8_model_refused(
+    model_config: ModelConfig,
+    compute_capability: Tuple[int, int],
+    *,
+    pin_num_layers: bool = True,
+) -> list[str]:
     """What the block-FP8 target does not run among the facts ``model_config`` states; empty when
     it runs them.
 
     The GPU, the checkpoint's shape and geometry, the mapping and the speculative configuration.
     ``route`` declines these together with the engine settings in :func:`_fp8_refused`, and the
     target's constructor raises on them for a direct construction.
+
+    ``pin_num_layers=False`` leaves the layer count out of the shape: the constructor builds the
+    layers the config lists, so a config of fewer layers (a layer-wise benchmark) builds too.
     """
     text_config = getattr(model_config.pretrained_config, "text_config", None)
     mapping = model_config.mapping
@@ -471,6 +479,9 @@ def fp8_model_refused(model_config: ModelConfig, compute_capability: Tuple[int, 
         return None if text_config is None else {name: _field(text_config, name) for name in names}
 
     shape = None if text_config is None else tuple(_field(text_config, n) for n in _SHAPE_FIELDS)
+    want_shape = _SHAPE
+    if not pin_num_layers and shape is not None:
+        shape, want_shape = shape[1:], _SHAPE[1:]  # _SHAPE_FIELDS[0] is num_hidden_layers
     geometry = fields(_FP8_GEOMETRY)
     routing = fields(FP8_MOE_ROUTING)
     linear = None if text_config is None else _field(text_config, "linear_attn_config")
@@ -480,7 +491,7 @@ def fp8_model_refused(model_config: ModelConfig, compute_capability: Tuple[int, 
     refused = {
         f"compute capability {compute_capability} (only sm_100 or sm_103)": compute_capability
         not in _FP8_SMS,
-        f"text_config shape {shape} (only {_SHAPE})": shape != _SHAPE,
+        f"text_config shape {shape} (only {want_shape})": shape != want_shape,
         f"text_config geometry {geometry} (only {_FP8_GEOMETRY})": geometry != _FP8_GEOMETRY,
         f"MoE routing {routing} (only {FP8_MOE_ROUTING})": routing != FP8_MOE_ROUTING,
         "a KDA gate without gate_lower_bound": gate_lower_bound is None,

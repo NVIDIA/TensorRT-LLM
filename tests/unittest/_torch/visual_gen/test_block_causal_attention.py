@@ -24,6 +24,7 @@ resident must not be seen.
 import gc
 import weakref
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ import torch
 from utils.block_causal_reference import exact_reference as _exact_reference
 from utils.block_causal_reference import reference_attention
 
+from tensorrt_llm._torch.attention.backends.fmha import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention as BaseTrtllmAttention
 from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
@@ -253,12 +255,12 @@ def check_causal_blocks(attn, cache, prompt_k, prompt_v, hk, hv, num_causal_bloc
 def expected_fmha_library(dtype, num_causal_blocks):
     """The FMHA library the TRTLLM backend should pick for a cached forward. On
     SM100/SM103 FlashInfer's TRTLLM-Gen kernels serve it, except a BF16 context batch
-    of at most 4 requests (one per causal block), which goes to the fallback for LLM
-    time to first token. Elsewhere only the fallback is available."""
+    of at most 4 requests (one per causal block), which goes to the native libraries for
+    LLM time to first token. Elsewhere only the native libraries are available."""
     if get_sm_version() not in (100, 103):
-        return "FallbackFmha"
+        return "native"
     if dtype == torch.bfloat16 and num_causal_blocks <= 4:
-        return "FallbackFmha"
+        return "native"
     return "FlashInferTrtllmGenFmha"
 
 
@@ -269,7 +271,7 @@ def record_fmha_libraries(attn, served):
 
     def recording_select(*args, **kwargs):
         fmha = select(*args, **kwargs)
-        served.add(type(fmha).__name__)
+        served.add("native" if isinstance(fmha, NATIVE_FMHA_LIBS) else type(fmha).__name__)
         return fmha
 
     manager.select = recording_select
@@ -921,8 +923,9 @@ def test_trtllm_reads_fused_qkv_slices_without_a_copy(cache, monkeypatch, pad):
 def test_trtllm_metadata_lives_on_the_cache():
     """The TRTLLM backend keeps the metadata it builds over a cache on that cache and
     holds no reference to the cache itself. A closed cache keeps its metadata, since
-    graphs captured over it still read it; shutdown() drops it. A cache dropped without
-    shutdown() is reclaimed by the cyclic garbage collector."""
+    graphs captured over it still read it; drop_spec_metadata() drops that of one spec
+    and shutdown() all of it. A cache dropped without shutdown() is reclaimed by the cyclic
+    garbage collector."""
     attn = make_backend("trtllm")
     cache = make_cache(32)
     try:
@@ -935,6 +938,15 @@ def test_trtllm_metadata_lives_on_the_cache():
         assert len(cache.attention_metadata) == 2
         open_with_prompt(cache, 9)
         assert attn.metadata.prepare_with_kv_cache(cache, 4, CHUNK // 4) is four
+        spec = cache.spec
+        cache.close()
+        cache.drop_spec_metadata(replace(spec, window_tokens=spec.window_tokens + 1))
+        assert len(cache.attention_metadata) == 2, "another spec's metadata was dropped"
+        cache.drop_spec_metadata(spec)
+        assert cache.attention_metadata == {}
+        open_with_prompt(cache, 9)
+        rebuilt = attn.metadata.prepare_with_kv_cache(cache, 1, CHUNK)
+        assert rebuilt is not one and len(cache.attention_metadata) == 1
         cache.shutdown()
         assert cache.attention_metadata == {}
     finally:

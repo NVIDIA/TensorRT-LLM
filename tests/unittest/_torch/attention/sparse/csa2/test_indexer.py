@@ -27,6 +27,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 
 from ._utils import _plan_indexer, _prediction_reference, _run_indexer, _run_modes, _selection_state
@@ -223,6 +224,88 @@ def test_topk_opt_in_native_and_graph(implementation, is_prefill):
             expected = scores[row, :length].topk(512).indices
             # These deterministic, continuous scores have no boundary ties.
             torch.testing.assert_close(output[row].long().sort().values, expected.sort().values)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 GVR selection",
+)
+@torch.inference_mode()
+def test_sm107_capped_gvr_masks_holes_during_graph_replay(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import INDEX_PAGE_ROWS
+
+    width = 132096
+    rows, top_k = 2, 512
+    layout = CSA2Layout((1,), (0,), (0,), index_topk=top_k)
+    indexer = CSA2Indexer(
+        layout, 0, 8, 128, CSA2Params(enable_heuristic_topk=True, use_cute_dsl_topk=False)
+    )
+    assert indexer.top_k.decode_implementation == TopKImplementation.CUTE_DSL_GVR
+    metadata = CSA2TrtllmMetadata(max_num_requests=rows, max_num_tokens=rows)
+    metadata.mapping = Mapping(world_size=8, tp_size=8, rank=0)
+    valid = torch.ones(rows, width // INDEX_PAGE_ROWS, device="cuda", dtype=torch.bool)
+    visible = torch.tensor([width, 1024], device="cuda", dtype=torch.int32)
+    metadata.csa2_indexer_valid_pages = valid
+    metadata.csa2_indexer_visible_lengths = visible
+    metadata.csa2_indexer_radix_aux_indices = None
+    metadata.csa2_indexer_radix_aux_logits = None
+    logits = torch.arange(width, device="cuda", dtype=torch.float32).repeat(rows, 1)
+    output = torch.empty(rows, top_k, device="cuda", dtype=torch.int32)
+    select = indexer.select_prepared_scores
+
+    selection_captures = []
+
+    def checked_select(*args, **kwargs):
+        assert kwargs["gvr_r_cap"] == 4
+        assert not kwargs["gvr_pdl"]
+        assert kwargs["gvr_finalize"] is not None
+        result = select(*args, **kwargs)
+        assert kwargs["gvr_finalize"]["done"], "the cluster launch must finalize its own output"
+        selection_captures.append(torch.cuda.is_current_stream_capturing())
+        return result
+
+    monkeypatch.setattr(indexer, "select_prepared_scores", checked_select)
+
+    def run():
+        indexer._select_paged_logits(metadata, logits.clone(), None, output, None)
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    assert selection_captures == [False, True]
+
+    columns = torch.arange(width, device="cuda")
+
+    def check_replay():
+        graph.replay()
+        valid_columns = valid[:, columns // INDEX_PAGE_ROWS] & (columns < visible[:, None])
+        expected = torch.full_like(output, -1, dtype=torch.long)
+        for row, mask in enumerate(valid_columns):
+            valid_indices = columns[mask]
+            count = min(top_k, valid_indices.numel())
+            selected = logits[row, valid_indices].topk(count).indices
+            expected[row, :count] = valid_indices[selected].sort().values
+        torch.testing.assert_close(output.long(), expected)
+
+    # Keep scores fixed. Each metadata update removes columns from the previous Top-K.
+    full_lengths = visible.new_tensor([width - 17, 768])
+    visible.copy_(full_lengths)
+    check_replay()
+    valid[0, -2:] = False
+    valid[1, 10] = False
+    check_replay()
+
+    visible.copy_(visible.new_tensor([0, top_k - 1]))
+    check_replay()
+
+    # Refill the output before shortening a row by invalidating pages alone.
+    visible.copy_(full_lengths)
+    check_replay()
+    valid[1].fill_(False)
+    valid[1, 1] = True
+    check_replay()
 
 
 def _reference_candidate_mask(
@@ -2649,3 +2732,466 @@ def test_batched_candidate_prefill_matches_per_request(monkeypatch, random, budg
     assert batched[2] == {"sparse_prefill": 1 if budget is None else 2, "sparse_paged": 1}
     assert per_request[3] == [(137, 169), (67, 211)]
     assert batched[3] == ([(204, 512)] if budget is None else [(137, 256), (67, 256)])
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(
+    not _sparse_kernels_available() or get_sm_version() != 103,
+    reason="SM103 TMA SparseTopK V2, Pre-MQA 4->1, and FullLogits require SM103",
+)
+@torch.inference_mode()
+def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch):
+    """Verify SM103 TMA SparseTopK V2, fused Pre-MQA metadata, and 2D FullLogits are bitwise exact."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import (
+        sm103_sparse_topk_blocks_,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.full_logits import full_logits_
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+        sparse_logits_topk_,
+    )
+    from tensorrt_llm.deep_gemm import fp8_fp4_paged_mqa_logits, get_paged_mqa_logits_metadata
+
+    assert torch.ops.trtllm.csa2_indexer_sm103_supported()
+    torch.manual_seed(202604)
+
+    # 1. TMA SparseTopK V2 vs CuTe-DSL sparse_logits_topk_ (including ties, +/-0, NaN, n <= 512).
+    rows = 32
+    logits = torch.randn(rows, 16384, device="cuda", dtype=torch.bfloat16)
+    logits[0, :1024] = 0.0
+    logits[0, 1024:2048] = -0.0
+    logits[1, ::5] = 2.0
+    logits[2, 17] = float("nan")
+    # Row 3: negative NaN (0xFFC0) in a low-scoring group with 512 distinct higher-scoring groups
+    # verifies per-element ordered-key pruning matches sparse_logits_topk_ bit-for-bit.
+    logits[3].fill_(-10.0)
+    logits[3, 0:8] = -10.0
+    logits[3].view(torch.uint16)[0] = 0xFFC0
+    logits[3, 8 : 8 + 512 * 8 : 8] = torch.linspace(
+        1.0, 10.0, 512, device="cuda", dtype=torch.bfloat16
+    )
+    counts = torch.full((rows,), 16384, device="cuda", dtype=torch.int32)
+    counts[0] = 300
+    counts[1] = 512
+    counts[2] = 7777
+    sparse_blocks = (
+        torch.arange(2048, device="cuda", dtype=torch.int32)[None, :].expand(rows, -1).contiguous()
+        + torch.arange(rows, device="cuda", dtype=torch.int32)[:, None]
+    )
+    positions = (
+        sparse_blocks[:, :, None] * 8 + torch.arange(8, device="cuda", dtype=torch.int32)
+    ).reshape(rows, 16384)
+    out_sm103 = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+    out_dsl = torch.empty_like(out_sm103)
+    sm103_sparse_topk_blocks_(logits, counts, sparse_blocks, out_sm103, pdl=True)
+    sparse_logits_topk_(logits, counts, positions, out_dsl, pdl=False)
+    assert torch.equal(out_sm103, out_dsl)
+    # Overlapping output rows must be rejected before launch.
+    with pytest.raises(RuntimeError, match="non-overlapping"):
+        torch.ops.trtllm.csa2_sparse_topk_blocks_sm103(
+            logits, counts, sparse_blocks, out_sm103[:1].expand(rows, 512), True
+        )
+
+    # 2. Pre-MQA 4->1 metadata vs _fill_indexer_descriptors + get_paged_mqa_logits_metadata
+    #    (both masked and unmasked, both split_heads=False and True, shrinking lengths).
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    n_reqs, next_n, src_pages, pps = 6, 4, 12, 4
+    count = n_reqs * next_n
+    owner_pages = src_pages * pps
+    table = torch.randint(0, 32, (n_reqs, src_pages), device="cuda", dtype=torch.int32)
+    table[:, 0] = torch.arange(n_reqs, device="cuda", dtype=torch.int32)
+    table[:, 2] = -1  # deterministic unbacked hole page to verify DEEPGEMM_MASKED_PAGE (1 << 30)
+    tok_req = torch.arange(n_reqs, device="cuda", dtype=torch.int64).repeat_interleave(next_n)
+    dec_vis = torch.tensor(
+        [100 + 300 * r + t for r in range(n_reqs) for t in range(next_n)],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    for split_heads in (False, True):
+        for with_masked in (False, True):
+            b_sm = torch.full((count, owner_pages), 99, device="cuda", dtype=torch.int32)
+            b_rf = torch.full_like(b_sm, 99)
+            m_sm = torch.full_like(b_sm, 99) if with_masked else None
+            m_rf = torch.full_like(b_sm, 99) if with_masked else None
+            c_sm = torch.empty((count, 1), device="cuda", dtype=torch.int32)
+            c_rf = torch.empty_like(c_sm)
+            v_sm = torch.empty(count, device="cuda", dtype=torch.int32)
+            v_rf = torch.empty_like(v_sm)
+            val_sm = torch.ones((count, owner_pages), device="cuda", dtype=torch.bool)
+            val_rf = torch.ones_like(val_sm)
+            rc_sm = torch.empty(n_reqs, device="cuda", dtype=torch.int32) if split_heads else None
+            sched_sm = torch.empty((num_sms + 1, 2), device="cuda", dtype=torch.int32)
+
+            torch.ops.trtllm.csa2_pre_mqa_metadata_sm103(
+                table,
+                tok_req,
+                dec_vis,
+                0,
+                pps,
+                b_sm,
+                c_sm.view(-1),
+                v_sm,
+                val_sm,
+                m_sm,
+                rc_sm,
+                sched_sm,
+                next_n,
+                num_sms,
+                256,
+                split_heads,
+                True,
+            )
+            from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+            csa2_kernel.fill_indexer_descriptors(
+                table, tok_req, dec_vis, 0, pps, b_rf, c_rf, v_rf, val_rf, m_rf
+            )
+            rc_rf = c_rf.view(-1, next_n)[:, -1].contiguous()
+            sched_rf = get_paged_mqa_logits_metadata(
+                rc_rf.view(-1, 1) if split_heads else c_rf.view(-1, next_n),
+                64,
+                num_sms,
+            )
+            assert torch.equal(b_sm, b_rf)
+            assert torch.equal(c_sm, c_rf)
+            assert torch.equal(v_sm, v_rf)
+            assert torch.equal(val_sm, val_rf)
+            if with_masked:
+                assert torch.equal(m_sm, m_rf)
+            if split_heads:
+                assert torch.equal(rc_sm, rc_rf)
+            assert torch.equal(sched_sm, sched_rf)
+
+    # 3. 2D FullLogits (num_reqs=1 and num_reqs=4) vs DeepGEMM fp8_fp4_paged_mqa_logits + mask.
+    for num_reqs in (1, 4):
+        fl_next_n = 4
+        fl_rows = num_reqs * fl_next_n
+        fl_pages = 16
+        width = fl_pages * 64
+        packed_k = pack_rows(
+            torch.randn(num_reqs * fl_pages * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+        )
+        index_pages = _index_pages_from_rows(packed_k)
+        q_raw = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        packed_q = pack_rows(q_raw.view(-1, 128), "index").view(fl_rows, 32, 68)
+        q_data = packed_q[:, :, :64].contiguous().view(torch.int8)
+        sf_q = packed_q[:, :, 64:].contiguous().view(torch.int32).reshape(fl_rows, 32)
+        w = torch.randn(fl_rows, 32, device="cuda", dtype=torch.float32)
+        bt = torch.arange(num_reqs * fl_pages, device="cuda", dtype=torch.int32).view(
+            num_reqs, fl_pages
+        )
+        valid_pages = torch.ones((fl_rows, fl_pages), device="cuda", dtype=torch.bool)
+        # Introduce one unbacked hole page in request 0 to verify in-kernel -inf masking.
+        valid_pages[:fl_next_n, 2] = False
+        masked_bt = bt.clone()
+        masked_bt[0, 2] = 1 << 30
+        vis = torch.tensor(
+            [
+                width - 10 * r - (fl_next_n - 1 - t)
+                for r in range(num_reqs)
+                for t in range(fl_next_n)
+            ],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        ctx = vis.clamp_min(1)
+        out_fl = torch.empty((fl_rows, width), device="cuda", dtype=torch.float32)
+        full_logits_(
+            q_data,
+            sf_q,
+            w,
+            index_pages,
+            bt[0] if num_reqs == 1 else bt,
+            ctx,
+            out_fl,
+            visible=vis,
+            valid=valid_pages,
+            num_reqs=num_reqs,
+        )
+        sched = get_paged_mqa_logits_metadata(ctx.view(num_reqs, fl_next_n), 64, num_sms)
+        out_dg = fp8_fp4_paged_mqa_logits(
+            (q_data.view(num_reqs, fl_next_n, 32, 64), sf_q.view(num_reqs, fl_next_n, 32)),
+            index_pages,
+            w,
+            ctx.view(num_reqs, fl_next_n),
+            masked_bt,
+            sched,
+            width,
+            page_mask=True,
+        )
+        for r in range(fl_rows):
+            vlen = int(vis[r].item())
+            assert torch.equal(out_fl[r, :vlen], out_dg[r, :vlen])
+
+    # 3b. Skewed & multi-tile FullLogits (exercises dynamic SM balancing, kv_empty/acc_empty waits,
+    #     16-tile table/valid refresh, and diverse (num_reqs, next_n) shapes).
+    skew_pages = 80  # 5120 keys -> 40 tiles; with num_ctas=8 long req runs >16 tiles per CTA.
+    skew_width = skew_pages * 64
+    skew_pool = _index_pages_from_rows(
+        pack_rows(
+            torch.randn(skew_pages * 2 * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+        )
+    )
+    for num_reqs, fl_next_n, req_lens, test_ctas in (
+        (4, 2, [skew_width - 7, 128, 64, 192], 8),
+        (4, 2, [128, skew_width - 13, 64, 192], 8),
+        (3, 6, [skew_width - 3, 256, 1024], 12),
+        # Single CTA processes all 40 tiles, crossing the 16-tile table & valid refresh guards.
+        (1, 1, [skew_width - 5], 1),
+    ):
+        fl_rows = num_reqs * fl_next_n
+        q_raw = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        packed_q = pack_rows(q_raw.view(-1, 128), "index").view(fl_rows, 32, 68)
+        q_data = packed_q[:, :, :64].contiguous().view(torch.int8)
+        sf_q = packed_q[:, :, 64:].contiguous().view(torch.int32).reshape(fl_rows, 32)
+        w = torch.randn(fl_rows, 32, device="cuda", dtype=torch.float32)
+        bt = torch.randint(
+            0, skew_pool.shape[0], (num_reqs, skew_pages), device="cuda", dtype=torch.int32
+        )
+        valid_pages = torch.ones((fl_rows, skew_pages), device="cuda", dtype=torch.bool)
+        # Hole on page 35 tests post-16-tile valid refresh.
+        valid_pages[:fl_next_n, 35] = False
+        masked_bt = bt.clone()
+        masked_bt[0, 35] = 1 << 30
+        vis = torch.tensor(
+            [
+                max(1, req_lens[r] - (fl_next_n - 1 - t))
+                for r in range(num_reqs)
+                for t in range(fl_next_n)
+            ],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        ctx = vis.clamp_min(1)
+        out_fl = torch.empty((fl_rows, skew_width), device="cuda", dtype=torch.float32)
+        full_logits_(
+            q_data,
+            sf_q,
+            w,
+            skew_pool,
+            bt[0] if num_reqs == 1 else bt,
+            ctx,
+            out_fl,
+            visible=vis,
+            valid=valid_pages,
+            num_ctas=test_ctas,
+            num_reqs=num_reqs,
+        )
+        sched = get_paged_mqa_logits_metadata(ctx.view(num_reqs, fl_next_n), 64, num_sms)
+        out_dg = fp8_fp4_paged_mqa_logits(
+            (q_data.view(num_reqs, fl_next_n, 32, 64), sf_q.view(num_reqs, fl_next_n, 32)),
+            skew_pool,
+            w,
+            ctx.view(num_reqs, fl_next_n),
+            masked_bt,
+            sched,
+            skew_width,
+            page_mask=True,
+        )
+        for r in range(fl_rows):
+            vlen = int(vis[r].item())
+            assert torch.equal(out_fl[r, :vlen], out_dg[r, :vlen])
+
+    # 4. End-to-end CSA2Indexer._paged_decode dispatch -> _full_logits + mask_logits_ skip.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as idx_mod
+
+    for num_reqs in (1, 4):
+        fl_next_n = 4
+        fl_rows = num_reqs * fl_next_n
+        fl_pages = 16
+        width = fl_pages * 64
+        layout = CSA2Layout((1,), (0,), (0,), index_topk=512)
+        packed_k = pack_rows(
+            torch.randn(num_reqs * fl_pages * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+        )
+        manager = _StridedOwner(layout, packed_k)
+        setattr(manager, "max_total_draft_tokens", fl_next_n - 1)
+        metadata = CSA2TrtllmMetadata(max_num_requests=num_reqs, max_num_tokens=fl_rows)
+        metadata.kv_cache_manager = manager
+        metadata.mapping = Mapping()
+        metadata.csa2_kv_sources = {0: 0}
+        metadata.csa2_num_context_requests = 0
+        metadata.csa2_request_query_ranges = [
+            (r * fl_next_n, (r + 1) * fl_next_n) for r in range(num_reqs)
+        ]
+        metadata.csa2_request_start_positions = [
+            width - 16 * r - fl_next_n for r in range(num_reqs)
+        ]
+        metadata.csa2_request_lengths = [fl_next_n] * num_reqs
+        metadata.csa2_global_max_positions = {0: width}
+        metadata.csa2_global_page_sizes = {0: 128}
+        src_pages = fl_pages // 2
+        tbl = torch.arange(num_reqs * src_pages, device="cuda", dtype=torch.int32).view(
+            num_reqs, src_pages
+        )
+        tbl[0, 1] = -1  # unbacked 128-token global block -> hole at index columns 128..255
+        row_req = torch.arange(num_reqs, device="cuda").repeat_interleave(fl_next_n)
+        vis_e2e = torch.tensor(
+            [width - 16 * r - fl_next_n + t + 1 for r in range(num_reqs) for t in range(fl_next_n)],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        metadata.csa2_global_page_tables = {0: tbl}
+        metadata.csa2_visible_lengths = {0: vis_e2e}
+        metadata.csa2_token_requests = row_req.to(torch.int64)
+        metadata.csa2_decode_row_requests = row_req.to(torch.int32)
+        metadata.csa2_indices = {}
+        metadata.indexer_max_chunk_size = 16
+        metadata.indexer_q_split_threshold = -1
+        _plan_indexer(metadata)
+        q_e2e = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        w_e2e = torch.randn(fl_rows, 32, device="cuda", dtype=torch.float32)
+        state = CSA2ForwardState(
+            metadata=metadata,
+            swa_kv=torch.zeros(fl_rows, 512, device="cuda", dtype=torch.bfloat16),
+            index_q=q_e2e,
+            index_weights=w_e2e,
+        )
+        indexer_obj = CSA2Indexer(layout, 0, 32, 128)
+        fl_hits: list[bool] = []
+        mask_hits: list[bool] = []
+        seen_logits: list[torch.Tensor] = []
+        orig_fl = indexer_obj._full_logits
+        orig_mask = idx_mod.mask_logits_
+        orig_sel = indexer_obj._select_paged_logits
+
+        def spy_fl(*args, **kwargs):
+            res = orig_fl(*args, **kwargs)
+            fl_hits.append(res is not None)
+            return res
+
+        def spy_mask(*args, **kwargs):
+            mask_hits.append(True)
+            return orig_mask(*args, **kwargs)
+
+        def spy_sel(md, logits_in, *args, **kwargs):
+            out_sel = orig_sel(md, logits_in, *args, **kwargs)
+            seen_logits.append(logits_in.clone())
+            return out_sel
+
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer_obj, "_full_logits", spy_fl)
+            patch.setattr(indexer_obj, "_deepgemm_page_mask", lambda *a, **kw: False)
+            patch.setattr(indexer_obj, "_select_paged_logits", spy_sel)
+            patch.setattr(idx_mod, "mask_logits_", spy_mask)
+            patch.setattr(idx_mod, "fused_decode_select_supported", lambda *a, **kw: False)
+            metadata._csa2_forward_serial = 10 + num_reqs
+            out_with_fl = indexer_obj(state, 0, fl_rows).clone()
+        assert fl_hits == [True]
+        assert not mask_hits
+
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer_obj, "_full_logits", lambda *a, **kw: None)
+            patch.setattr(indexer_obj, "_deepgemm_page_mask", lambda *a, **kw: False)
+            patch.setattr(indexer_obj, "_select_paged_logits", spy_sel)
+            patch.setattr(idx_mod, "mask_logits_", spy_mask)
+            patch.setattr(idx_mod, "fused_decode_select_supported", lambda *a, **kw: False)
+            metadata._csa2_forward_serial = 20 + num_reqs
+            out_without_fl = indexer_obj(state, 0, fl_rows).clone()
+        assert mask_hits, "control run must call mask_logits_"
+        logits_fl, logits_dg = seen_logits
+        for r in range(fl_rows):
+            vlen = int(metadata.csa2_indexer_visible_lengths[r].item())
+            assert torch.equal(logits_fl[r, :vlen], logits_dg[r, :vlen])
+        # Unbacked global page 1 (columns 128..255) of request 0 must be -inf and never selected.
+        assert torch.isneginf(logits_fl[:fl_next_n, 128:256]).all()
+        assert not ((out_with_fl[:fl_next_n] >= 128) & (out_with_fl[:fl_next_n] < 256)).any()
+        assert torch.equal(
+            logits_fl.gather(1, out_with_fl.long()).sort(dim=1).values,
+            logits_dg.gather(1, out_without_fl.long()).sort(dim=1).values,
+        )
+
+    # 5. FullLogits CUDA-graph capture: warm capture uses FullLogits, cold capture falls back
+    #    cleanly to DeepGEMM with identical visible logits.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import full_logits as fl_mod
+
+    fl_next_n = 4
+    fl_pages = 16
+    width = fl_pages * 64
+    layout = CSA2Layout((1,), (0,), (0,), index_topk=512)
+    packed_k = pack_rows(
+        torch.randn(fl_pages * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+    )
+    manager = _StridedOwner(layout, packed_k)
+    setattr(manager, "max_total_draft_tokens", fl_next_n - 1)
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=fl_next_n)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = True
+    metadata.csa2_kv_sources = {0: 0}
+    metadata.csa2_num_context_requests = 0
+    metadata.csa2_request_query_ranges = [(0, fl_next_n)]
+    metadata.csa2_request_start_positions = [width - fl_next_n]
+    metadata.csa2_request_lengths = [fl_next_n]
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: 128}
+    tbl = torch.arange(fl_pages // 2, device="cuda", dtype=torch.int32).view(1, fl_pages // 2)
+    tbl[0, 1] = -1
+    row_req = torch.zeros(fl_next_n, device="cuda", dtype=torch.int32)
+    vis_g = torch.tensor(
+        [width - fl_next_n + t + 1 for t in range(fl_next_n)], device="cuda", dtype=torch.int32
+    )
+    metadata.csa2_global_page_tables = {0: tbl}
+    metadata.csa2_visible_lengths = {0: vis_g}
+    metadata.csa2_token_requests = row_req.to(torch.int64)
+    metadata.csa2_decode_row_requests = row_req
+    metadata.csa2_indices = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    q_g = torch.randn(fl_next_n, 32, 128, device="cuda", dtype=torch.bfloat16)
+    w_g = torch.randn(fl_next_n, 32, device="cuda", dtype=torch.float32)
+    state_g = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(fl_next_n, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q_g,
+        index_weights=w_g,
+    )
+    indexer_g = CSA2Indexer(layout, 0, 32, 128)
+    # Warm up DeepGEMM and FullLogits once before testing cold vs warm capture.
+    metadata._csa2_forward_serial = 100
+    warm_eager = indexer_g(state_g, 0, fl_next_n).clone()
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer_g, "_full_logits", lambda *a, **kw: None)
+        metadata._csa2_forward_serial = 101
+        indexer_g(state_g, 0, fl_next_n)
+    torch.cuda.synchronize()
+
+    # Warm capture: FullLogits caches are populated, so capture records FullLogits.
+    warm_fl_hits: list[bool] = []
+    orig_fl_g = indexer_g._full_logits
+
+    def spy_fl_g(*args, **kwargs):
+        res = orig_fl_g(*args, **kwargs)
+        warm_fl_hits.append(res is not None)
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer_g, "_full_logits", spy_fl_g)
+        metadata._csa2_forward_serial = 102
+        graph_warm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_warm):
+            warm_cap_out = indexer_g(state_g, 0, fl_next_n)
+    assert warm_fl_hits == [True]
+    graph_warm.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(warm_cap_out, warm_eager)
+
+    # Cold capture: clear FullLogits caches so capture falls back to DeepGEMM without raising.
+    cold_fl_hits: list[bool] = []
+
+    def spy_fl_cold(*args, **kwargs):
+        res = orig_fl_g(*args, **kwargs)
+        cold_fl_hits.append(res is not None)
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fl_mod, "_TENSOR_MAPS", {})
+        patch.setattr(indexer_g, "_full_logits", spy_fl_cold)
+        metadata._csa2_forward_serial = 103
+        graph_cold = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_cold):
+            cold_cap_out = indexer_g(state_g, 0, fl_next_n)
+    assert cold_fl_hits == [False]
+    graph_cold.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cold_cap_out, warm_cap_out)

@@ -52,6 +52,9 @@ from integration.defs.utils import periodic_junit
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import xdist_phase
+from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
+from test_common.waive import waive_candidates
 
 
 def dump_threads(signum, frame):
@@ -287,6 +290,7 @@ def pytest_addoption(parser):
                      default=None,
                      help="output directory for test logs")
     s3_output.add_options(parser)
+    xdist_phase.add_options(parser)
 
 
 def _is_cpu_only_markexpr(config) -> bool:
@@ -305,7 +309,7 @@ def pytest_ignore_collect(collection_path, config):
         return None
 
     try:
-        return "pytest.mark.cpu_only" not in path.read_text()
+        return True if "pytest.mark.cpu_only" not in path.read_text() else None
     except OSError:
         return None
 
@@ -343,28 +347,11 @@ def apply_waives_ut(waives_file, items: list[pytest.Item], config):
         else:
             filtered_dict[waiver] = test_name_to_marker_dict[waiver]
 
-    # Fuzzy match is supported in the following order:
-    # 1. exact match
-    # 2. remove parameterization part in square brackets and try again (function level)
-    # 3. remove the last part after '::' and try again, until no '::' left (file level)
-    # Note: directory level match is not supported.
-    def match_waiver(id: str):
-        if id in filtered_dict:
-            return filtered_dict[id]
-        if id.endswith("]"):
-            id = id.split("[")[0]
-            if id in filtered_dict:
-                return filtered_dict[id]
-        while "::" in id:
-            id = id.rsplit("::", 1)[0]
-            if id in filtered_dict:
-                return filtered_dict[id]
-
-        return None
-
     # For each item in the list, apply waives if a waive entry exists
     for item in items:
-        waiver = match_waiver(item.nodeid)
+        waiver = next((filtered_dict[name]
+                       for name in waive_candidates(item.nodeid)
+                       if name in filtered_dict), None)
         if waiver:
             marker, reason, _ = waiver
             if marker:
@@ -400,6 +387,9 @@ def pytest_collection_modifyitems(session, config, items):
             if "ray" in item.keywords:
                 item.add_marker(skip_marker)
 
+    # Last, so a waived no_xdist test is still reported as skipped by the serial phase.
+    xdist_phase.split_items(config, items)
+
 
 def pytest_sessionstart(session):
     if session.config.getoption("--run-ray"):
@@ -410,6 +400,10 @@ def pytest_sessionstart(session):
     # To counter TransformerEngine v2.3's lazy_compile deferral,
     # which will cause Pytest thinks there's a thread leakage.
     import torch._inductor.async_compile  # noqa: F401
+
+
+# Bound at import, before any test can monkeypatch torch.cuda.is_initialized.
+_cuda_is_initialized = torch.cuda.is_initialized
 
 
 @pytest.fixture(autouse=True)
@@ -425,7 +419,13 @@ def cuda_error_early_quit(capfd):
                                                     None):
         try:
             yield
-            torch.cuda.synchronize()
+            # The test's torch.cuda monkeypatches are still active here: a
+            # mocked synchronize(), current_device(), device_count() or
+            # is_initialized() must not decide whether this worker quits.
+            # Synchronize the device CUDA really uses through the C binding,
+            # and only if this process has initialized CUDA.
+            if _cuda_is_initialized():
+                torch._C._cuda_synchronize()
         except RuntimeError as e:
             msg = str(e)
             if 'CUDA error:' in msg:

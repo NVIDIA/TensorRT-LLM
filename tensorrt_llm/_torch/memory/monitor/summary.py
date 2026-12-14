@@ -29,7 +29,7 @@ mapping is required to be total (and a test enforces it).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from . import startup
 from .frame import DeviceReading, Frame, derived_entries
@@ -67,6 +67,8 @@ class GroupTotals:
     process_total_is_upper_bound: bool
     #: What each group is made of, by owner, largest first.
     members: dict[Group, list[tuple[str, int]]] = None
+
+    released: dict[str, int] = field(default_factory=dict)
 
 
 def group_totals(frame: Frame) -> GroupTotals:
@@ -125,6 +127,7 @@ def group_totals(frame: Frame) -> GroupTotals:
     return GroupTotals(
         sizes=sizes,
         unmeasured=tuple(unmeasured),
+        released=_released_parts(frame),
         process_total=frame.device.effective_process_used,
         process_total_is_upper_bound=frame.device.process_used_is_upper_bound,
         members={
@@ -151,11 +154,9 @@ def _released_parts(frame: Frame) -> dict[str, int]:
     return parts
 
 
-def _released_line(frame: Frame) -> str:
+def _released_line(released: dict[str, int]) -> str:
     """One line for what sleep mode has released; the rows leave it out."""
-    parts = sorted(
-        ((n, b) for n, b in _released_parts(frame).items() if b >= _SHOWN), key=lambda kv: -kv[1]
-    )
+    parts = sorted(((n, b) for n, b in released.items() if b >= _SHOWN), key=lambda kv: -kv[1])
     if not parts:
         return ""
     listed = ", ".join(f"{name} {size / GIB:.2f} GiB" for name, size in parts)
@@ -199,10 +200,12 @@ def render_summary(
     totals: GroupTotals,
     *,
     baseline: dict[Group, int | None] | None = None,
+    baseline_sites: dict[str, int] | None = None,
     headline: str = "",
     advice: dict[Group, str] | None = None,
     suggestion: str = "",
     startup_steps: bool = False,
+    startup_report: startup.StartupReport | None = None,
     unattributed_sites: dict[str, int] | None = None,
 ) -> list[str]:
     """Lines for the summary section, largest group first.
@@ -211,26 +214,22 @@ def render_summary(
     group, for when the cause is already known (a startup step that failed).
     """
     if unattributed_sites:
-        # Parts sum to the row: whatever no recorded stack covers -- blocks
-        # allocated before recording began -- is listed as such.
+        # Parts sum to the row: whatever carries no recorded stack -- blocks
+        # allocated when stack recording was inactive -- is listed as such.
         row = totals.sizes.get(Group.TORCH_UNATTRIBUTED) or 0
         parts = dict(unattributed_sites)
         parts["no stack recorded"] = row - sum(parts.values())
         members = dict(totals.members or {})
         members[Group.TORCH_UNATTRIBUTED] = sorted(parts.items(), key=lambda kv: -abs(kv[1]))
-        totals = GroupTotals(
-            sizes=totals.sizes,
-            unmeasured=totals.unmeasured,
-            process_total=totals.process_total,
-            process_total_is_upper_bound=totals.process_total_is_upper_bound,
-            members=members,
-        )
+        totals = replace(totals, members=members)
 
+    if startup_report is None:
+        startup_report = startup.StartupReport.capture(startup_steps)
     out: list[str] = []
     device = frame.device
 
     if headline:
-        out.append(f"  {headline}")
+        out.extend(f"  {line}" for line in headline.splitlines())
 
     bound = (
         f" (upper bound: {frame.device.process_missing_reason})"
@@ -287,7 +286,7 @@ def render_summary(
             more = f", +{len(parts) - 5} more" if len(parts) > 5 else ""
             out.append(f"  {'':<28s}  of which (GiB): {listed}{more}")
 
-    asleep = _released_line(frame)
+    asleep = _released_line(totals.released)
     if asleep:
         out.append(asleep)
     out.append("")
@@ -295,8 +294,9 @@ def render_summary(
     # one it would only report the released memory as savings.
     plan = (
         None
-        if asleep
+        if totals.released
         else startup.render_plan_lines(
+            startup_report.plan,
             device.device_used,
             _kv_pool_bytes(frame),
             totals.sizes.get(Group.TORCH_CACHE),
@@ -305,8 +305,8 @@ def render_summary(
     if plan:
         out.extend(plan)
         out.append("")
-    if startup_steps:
-        steps = startup.render_stage_lines()
+    if startup_report.steps is not None:
+        steps = startup.render_stage_lines(startup_report.steps, startup_report.failed)
         if steps:
             out.extend(steps)
             out.append("")
@@ -321,7 +321,9 @@ def render_summary(
             suggestion,
             device,
             sites=unattributed_sites,
+            baseline_sites=baseline_sites,
             alarm=bool(headline),
+            activation=startup_report.plan.activation if startup_report.plan else None,
         )
     )
     return out
@@ -334,7 +336,9 @@ def _conclusion(
     suggestion: str = "",
     device: DeviceReading | None = None,
     sites: dict[str, int] | None = None,
+    baseline_sites: dict[str, int] | None = None,
     alarm: bool = False,
+    activation: int | None = None,
 ) -> list[str]:
     known = {g: s for g, s in totals.sizes.items() if s is not None}
     grew = 0
@@ -390,7 +394,6 @@ def _conclusion(
     # Growth after warmup, which already ran the largest batch, is the most
     # specific evidence a report has; when it is large or memory ran out it
     # outranks the generic advice for the row.
-    activation = _profiled_activation()
     explained = _growth_suggestion(
         focus,
         grew,
@@ -398,6 +401,7 @@ def _conclusion(
         sites,
         activation,
         includes_other_processes=totals.process_total_is_upper_bound,
+        baseline_sites=baseline_sites,
     )
     unexplained = grew
     if focus is Group.TORCH_UNATTRIBUTED and activation:
@@ -416,12 +420,6 @@ def _conclusion(
 _GROWTH_WORTH_NAMING = GIB
 
 
-def _profiled_activation() -> int | None:
-    """PyTorch memory the profiled forward pass allocated, if startup measured it."""
-    plan = startup.memory_plan()
-    return plan.activation if plan is not None else None
-
-
 def _growth_suggestion(
     focus: Group,
     grew: int,
@@ -429,6 +427,7 @@ def _growth_suggestion(
     sites: dict[str, int] | None,
     activation: int | None = None,
     includes_other_processes: bool = False,
+    baseline_sites: dict[str, int] | None = None,
 ) -> str:
     """What to do about a row that grew since warmup, or ``""``.
 
@@ -455,8 +454,17 @@ def _growth_suggestion(
             )
         else:
             beyond = "and no forward pass was profiled to tell activations apart"
-        if sites:
-            site, size = max(sites.items(), key=lambda kv: kv[1])
+        # Rank sites by their growth since the warmup baseline so live startup
+        # blocks that already carried stacks at baseline are not blamed for
+        # post-warmup growth.
+        base = baseline_sites or {}
+        grown_sites = (
+            {site: delta for site, size in sites.items() if (delta := size - base.get(site, 0)) > 0}
+            if sites
+            else {}
+        )
+        if grown_sites:
+            site, size = max(grown_sites.items(), key=lambda kv: kv[1])
             if 2 * size > grew:
                 where = (
                     f"most of it was allocated by {site} ({size / GIB:.2f} GiB) and is still held"

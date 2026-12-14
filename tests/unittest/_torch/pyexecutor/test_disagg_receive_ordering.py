@@ -15,6 +15,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.bindings import LlmRequestState
 
 
 @pytest.fixture(params=["async", "sync"])
@@ -63,11 +64,15 @@ def _manager() -> Mock:
     manager._on_allocation_stream = set()
     manager._allocation_ready = {}
     manager._pending_preemption = {}
+    # No completion reservation: the bound ledgers are empty.
+    manager._disagg_completion_pool_counts = {}
+    manager._disagg_completion_limits = {}
     manager.is_draft = False
     manager.kv_connector_manager = None
     manager.enable_block_reuse = False
     manager._has_cp_helix = False
     manager.num_locality_domains = 1
+    manager._keep_growth_block = False
     manager.num_extra_kv_tokens = 0
     manager._kv_alloc_extra_tokens = 0
     manager.kv_cache_map = {}
@@ -86,6 +91,8 @@ def _manager() -> Mock:
 def _request(manager: Mock, request_id: int = 1) -> SimpleNamespace:
     request = SimpleNamespace(
         py_request_id=request_id,
+        is_disagg_generation_transmission_complete=False,
+        state=LlmRequestState.DISAGG_GENERATION_INIT,
         prompt_len=128,
         py_draft_tokens=[],
         is_first_context_chunk=True,
@@ -242,6 +249,7 @@ def test_cancelled_admission_releases_event() -> None:
     ready = Mock()
     manager._disagg_receive_ready[request.py_request_id] = ready
     manager.conversation_manager = None
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     manager._request_stats_enabled_ids = set()

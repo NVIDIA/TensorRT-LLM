@@ -34,7 +34,7 @@ from tensorrt_llm._torch.modules.low_m_gemm import (
     mxfp8_lowm_linear,
 )
 from tensorrt_llm._torch.modules.mxfp8_utils import dequant_mxfp8_weight
-from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 
 # ---------------------------------------------------------------------------
 # Skip helpers — apply to tests that need hardware, not to mocked unit tests.
@@ -689,7 +689,7 @@ def test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise(m, monkeypatch):
 
 @_skip_no_lowm_fp8
 @torch.inference_mode()
-@pytest.mark.parametrize("m", [1, 12])
+@pytest.mark.parametrize("m", [1, 6, 12, 16])
 def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
     """The packed index queries are ``pack_index_queries_split`` of the RoPE'd projection, bit for
     bit, with zero, tiny, huge, NaN and infinite rows."""
@@ -714,16 +714,18 @@ def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_blackwell_datacenter(),
-    reason="the shared expert stores the SwiGLU on SM100/SM103",
+    not torch.cuda.is_available() or not (is_blackwell_datacenter() or get_sm_version() == 107),
+    reason="the fused shared expert requires SM100, SM103 or SM107",
 )
 @torch.inference_mode()
-@pytest.mark.parametrize("m", [6])
+@pytest.mark.parametrize("m", [8, 9] if get_sm_version() in (103, 107) else [6])
 def test_shared_expert_piece_stores_the_swiglu(m, monkeypatch):
     """The full-TP shared-expert piece's gate_up GEMM stores the clamped SwiGLU: the bits of the
     GEMM, the separate SwiGLU launch and the down GEMM, eagerly and in graph replays."""
     from tensorrt_llm._torch.models.modeling_deepseekv4 import full_tp_shared_expert_forward
+    from tensorrt_llm._torch.modules import low_m_gemm
     from tensorrt_llm._torch.modules import swiglu as swiglu_module
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     limit, k, inter = 10.0, 5120, 320
@@ -736,29 +738,56 @@ def test_shared_expert_piece_stores_the_swiglu(m, monkeypatch):
 
     (w13, s13), (w2, s2) = weight(2 * inter, k), weight(k, inter)
     x = torch.empty(m, k, device="cuda", dtype=torch.bfloat16)
+    sm103_opt_in = get_sm_version() == 103 and decode_moe.sm103_lowm_moe_supported(x.device)
+    fast = sm103_opt_in and m <= 8
 
     def new_input(scale):
         x.copy_(torch.randn(m, k, device="cuda", generator=g) * scale)
         x[0] *= 16  # past the clamp limit
 
+    mma_options = (True, False) if get_sm_version() == 107 and m <= 8 else None
+
     def separate():
-        gate_up = mxfp8_lowm_linear(x, w13, s13)
-        return mxfp8_lowm_linear(swiglu_module.swiglu(gate_up, swiglu_limit=limit), w2, s2)
+        gate_up = mxfp8_lowm_linear(x, w13, s13, mma_options=mma_options)
+        hidden = swiglu_module.swiglu(gate_up, swiglu_limit=limit)
+        return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
 
     def no_swiglu(*args, **kwargs):
         raise AssertionError("the shared expert launched the separate SwiGLU")
 
-    def folded():
+    def folded(use_sm103_fast_fc1: bool = False):
+        options = []
+        fast_calls = []
+        orig_fast = getattr(torch.ops.trtllm, "sm103_fast_shared_fc1_swiglu", None)
+
+        def record_mma_options(*args, **kwargs):
+            options.append(kwargs.get("mma_options"))
+            return mxfp8_lowm_linear(*args, **kwargs)
+
+        def record_fast(*args, **kwargs):
+            fast_calls.append(True)
+            return orig_fast(*args, **kwargs)
+
         with monkeypatch.context() as patch:
             patch.setattr(swiglu_module, "swiglu", no_swiglu)
-            return full_tp_shared_expert_forward(x, (w13, s13, w2, s2), limit)
+            patch.setattr(low_m_gemm, "mxfp8_lowm_linear", record_mma_options)
+            if orig_fast is not None:
+                patch.setattr(torch.ops.trtllm, "sm103_fast_shared_fc1_swiglu", record_fast)
+            out = full_tp_shared_expert_forward(
+                x, (w13, s13, w2, s2), limit, use_sm103_fast_fc1=use_sm103_fast_fc1
+            )
+        expect_fast = use_sm103_fast_fc1 and fast
+        assert options == ([mma_options] if expect_fast else [mma_options, mma_options])
+        assert len(fast_calls) == int(expect_fast)
+        return out
 
     new_input(2)
-    assert torch.equal(folded(), separate())
+    assert torch.equal(folded(use_sm103_fast_fc1=False), separate())
+    assert torch.equal(folded(use_sm103_fast_fc1=True), separate())
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = folded()
+        out = folded(use_sm103_fast_fc1=sm103_opt_in)
     for scale in (1, 4, 8):
         new_input(scale)
         graph.replay()

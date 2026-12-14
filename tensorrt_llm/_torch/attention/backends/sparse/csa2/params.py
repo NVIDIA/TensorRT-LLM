@@ -176,6 +176,7 @@ class CSA2Params(SparseParams):
     fuse_index_q: bool = False
     use_packed_sparse_attention: bool = False
     fuse_packed_output_rope: bool = False
+    enable_mxfp8_splitk: bool = False
     # Native E4M3 compute staging on trtllm-gen. ``None`` stages wherever the
     # native path supports it: trtllm-gen without packed attention, and only
     # when an FP8 staging dtype is requested. An explicit ``True`` still demands
@@ -285,12 +286,18 @@ class CSA2ForwardState:
     output_mxfp8: tuple[torch.Tensor, ...] | None = None
     # (positions, cos/sin) when the query still awaits its RoPE, which the direct decode applies.
     query_rope: tuple[torch.Tensor, torch.Tensor] | None = None
+    # With ``query_rope``: the direct decode writes its output rotated back for the O-A.
+    output_rope: bool = False
     swa_transform: RowTransform | None = None
     main_transform: RowTransform | None = None
     index_transform: RowTransform | None = None
     # Recorded on a side stream after the index weights and the paged indexer descriptors;
     # the indexer waits for it before scoring.
     index_ready: torch.cuda.Event | None = None
+    # Recorded on the model stream right before the fused decode kernel launches.
+    decode_start: torch.cuda.Event | None = None
+    # The module entered the layer and published its cache rows (``publish_layer_rows``) itself.
+    rows_published: bool = False
 
 
 @dataclass(frozen=True)

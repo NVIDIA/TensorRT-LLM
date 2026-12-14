@@ -38,7 +38,8 @@ def _clean(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_site_names():
+def test_site_names(monkeypatch):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/var/cache/custom_inductor")
     torch_empty = {"filename": "/usr/lib/python3/site-packages/torch/_tensor.py", "name": "empty"}
     cases = [
         (
@@ -63,6 +64,34 @@ def test_site_names():
                 },
             ],
             "attention/backends/trtllm.py:forward",
+        ),
+        (
+            "inductor generated modules are skipped",
+            [
+                {"filename": "/tmp/torchinductor_root/ab/cab123.py", "name": "call"},
+                {"filename": "/var/cache/custom_inductor/xy/cxy456.py", "name": "call"},
+                {"filename": "/repo/tensorrt_llm/_torch/modules/linear.py", "name": "forward"},
+            ],
+            "modules/linear.py:forward",
+        ),
+        (
+            "native allocator frames without Python frames return None",
+            [
+                {
+                    "filename": "/opt/pytorch/pytorch/c10/cuda/CUDACachingAllocator.cpp",
+                    "name": "gather_with_cpp",
+                },
+            ],
+            None,
+        ),
+        (
+            "python pseudo-files count as user frames",
+            [
+                torch_empty,
+                {"filename": "<string>", "name": "custom_logits"},
+                {"filename": "/repo/tensorrt_llm/_torch/pyexecutor/runner.py", "name": "run"},
+            ],
+            "<string>:custom_logits",
         ),
         (
             "third-party library without our frames",
@@ -112,6 +141,9 @@ def test_off_by_default_and_handed_over_when_asked(monkeypatch):
     assert stacks.stacks_enabled() is False
     with tagging.startup_window():
         pass
+    assert calls[0][1].get("enabled") == "all"
+    assert calls[0][1].get("context") == "state"
+    assert calls[0][1].get("stacks") == "python"
     # The last call ends recording; serving pays nothing.
     assert calls[-1][0] == (None,), "recording must stop after startup by default"
 

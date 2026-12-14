@@ -34,7 +34,7 @@ in-kernel gated RMSNorm epilogue reproduce the promoted-state semantics.
 Requires 1 Blackwell GPU, fla-core, nvidia-cutlass-dsl. Skips otherwise.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -48,8 +48,13 @@ try:
 
     # The model module transitively imports the optional deps above, so it
     # must stay behind the guard too or collection fails instead of skipping.
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
     from tensorrt_llm._torch.modules.kimi_kda import KimiKDALinearAttention
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        MambaAcceptanceBatch,
+    )
+    from tensorrt_llm._utils import get_sm_version, is_sm_100f
 except ImportError as e:
     _HAVE_DEPS = False
     _DEP_ERR = str(e)
@@ -239,25 +244,29 @@ def _make_kvcm_replay_manager(num_heads):
     Its batch size leaves room for more living caches than the recurrent-state pool has slots, so newer caches can push
     the suspended requests' recurrent states to the host tier."""
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     return KimiK3HybridCacheManager(
-        mamba_d_state=K,
-        mamba_d_conv=W,
-        mamba_num_heads=num_heads,
-        mamba_n_groups=num_heads,
-        mamba_head_dim=K,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=K,
+            conv_kernel=W,
+            num_heads=num_heads,
+            n_groups=num_heads,
+            head_dim=K,
+            mamba_layer_mask=[True, True],
+            target_full_attention_layer_mask=[False, False],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=128, host_cache_size=64 << 20, enable_block_reuse=False
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=0,
         num_kv_heads=0,
         head_dim=K,
         tokens_per_block=32,
@@ -639,14 +648,16 @@ def test_fused_verify_mxfp8_output_gating(allow, with_output):
 def test_fused_verify_mxfp8_output_matches_bf16_projection():
     """SM107: epilogue-quantized o_proj input matches the BF16 core path."""
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
-    from tensorrt_llm._torch.models.modeling_kimi_linear import _Fp8BlockScaleWeightReadLinear
+    from tensorrt_llm._torch.modules.fp8_block_scale_weight_read_linear import (
+        Fp8BlockScaleWeightReadLinear,
+    )
 
     if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
         pytest.skip("needs the Rubin CuTe DSL")
     batch = 4
     runtime = _make_runtime(seed=11)
     runtime.finalize_decode_weights()
-    runtime.o_proj = _Fp8BlockScaleWeightReadLinear.from_linear(runtime.o_proj)
+    runtime.o_proj = Fp8BlockScaleWeightReadLinear.from_linear(runtime.o_proj)
     assert runtime.o_proj.supports_prequantized_input
     calls = _capture_mtp_verify(runtime)
     x = (torch.randn(batch * (M + 1), HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
@@ -659,3 +670,198 @@ def test_fused_verify_mxfp8_output_matches_bf16_projection():
     assert mxfp8_core.activation.dtype is torch.float8_e4m3fn
     assert mxfp8_core.scale.dtype is torch.uint8
     assert _rep("mxfp8 vs bf16 o_proj input", mxfp8_out, bf16_out)
+
+
+def _make_replay_state(B, conv_pool, ssm_pool, *, num_heads=H):
+    """A KDA MTP replay state over the given pools, one replay slot per state slot, and its layer cache."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAMtpReplayState
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    layout = MambaStateLayout(
+        layer_mask=(True,),
+        pp_layers=(0,),
+        mamba_pp_layers=(0,),
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        conv_state_shape=tuple(conv_pool.shape[1:]),
+        ssm_state_shape=tuple(ssm_pool.shape[1:]),
+        conv_state_dtype=conv_pool.dtype,
+        ssm_state_dtype=ssm_pool.dtype,
+        n_groups_per_rank=num_heads,
+        max_batch_size=B,
+        state_index_capacity=B,
+        slot_capacity=B,
+        spec_config=MTPDecodingConfig(max_draft_len=M),
+        conv_section_dims=(num_heads * K,) * 3,
+        conv_state_layout="q_k_v",
+    )
+    state = KDAMtpReplayState(M)
+    state.validate(layout)
+    state.bind(layout, [ssm_pool], [conv_pool])
+    return state, state.make_layer_cache(0, conv_pool, ssm_pool)
+
+
+def _verify_step_metadata(layer_cache, slots, verify_lens, *, ragged):
+    """Generation-only attention metadata of one verify step, as ``_forward_impl`` reads it: request ``i`` owns
+    ``verify_lens[i]`` packed rows of a layer cache that holds its pools."""
+    lens = torch.tensor(verify_lens, dtype=torch.int32)
+    num_requests, num_rows = len(verify_lens), int(lens.sum())
+    no_dummies = torch.zeros(num_requests, dtype=torch.bool, device="cuda")
+    metadata = SimpleNamespace(
+        mamba_metadata=SimpleNamespace(
+            state_indices=slots,
+            replay_state_indices=slots,
+            query_start_loc_long=torch.zeros(1, dtype=torch.long, device="cuda"),
+        ),
+        num_contexts=0,
+        num_ctx_tokens=0,
+        num_seqs=num_requests,
+        num_generations=num_requests,
+        num_tokens=num_rows,
+        seq_lens=lens,
+        seq_lens_cuda=lens.cuda(),
+        is_ragged_verify=ragged,
+        row_req_idx_cuda=torch.repeat_interleave(torch.arange(num_requests), lens.long()).cuda(),
+        ragged_uniform_source_rows=torch.empty(
+            num_requests * (M + 1), dtype=torch.long, device="cuda"
+        ),
+        ragged_uniform_kept_rows=torch.empty(num_rows, dtype=torch.long, device="cuda"),
+        _ragged_num_rows=num_rows,
+        _ragged_uniform_rows_width=0,
+        kv_cache_manager=SimpleNamespace(
+            mamba_layer_cache=lambda _: layer_cache,
+            get_replay_dummy_request_mask=lambda: no_dummies,
+        ),
+    )
+    # The attention metadata's own row maps, over this step's rows.
+    metadata.ragged_uniform_rows = MethodType(TrtllmAttentionMetadata.ragged_uniform_rows, metadata)
+    return metadata
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("path", ["fused", "sequential", "replay"])
+def test_ragged_verify_matches_uniform(path):
+    """A ragged verify step, where request ``i`` verifies only its first ``n_i`` rows, gives those rows the outputs
+    of the uniform step over the same tokens and leaves the state the next round continues from: with every
+    verified draft accepted, the next round matches too."""
+    if path == "replay" and not is_sm_100f(get_sm_version()):
+        pytest.skip("KDA MTP replay requires an SM100/SM103 GPU")
+    steps = M + 1
+    verify_lens = [steps, 2, 1, 2]
+    batch = len(verify_lens)
+    runtime = _make_runtime(seed=1)
+    if path != "sequential":
+        runtime.finalize_decode_weights()
+    slots = torch.arange(batch, dtype=torch.int32, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    x1, x2 = (
+        (torch.randn(batch * steps, HIDDEN, generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
+        for _ in range(2)
+    )
+    # The ragged step's packed rows: the first n_i rows of each request.
+    kept = torch.tensor(
+        [i * steps + j for i, n in enumerate(verify_lens) for j in range(n)], device="cuda"
+    )
+    # Every verified draft is accepted: the most a ragged request can replay or promote.
+    accept = torch.tensor(verify_lens, device="cuda") - 1
+
+    def run(ragged):
+        conv_pool, ssm_pool = _make_pools(batch, seed=2)
+        if path == "replay":
+            state, cache = _make_replay_state(batch, conv_pool, ssm_pool)
+        else:
+            cache = (
+                _make_fused_layer_cache(batch, conv_pool)
+                if path == "fused"
+                else _make_seq_layer_cache(batch)
+            )
+            cache.conv, cache.temporal = conv_pool, ssm_pool
+
+        def metadata(lens, is_ragged):
+            return _verify_step_metadata(cache, slots, lens, ragged=is_ragged)
+
+        if ragged:
+            # The breakable-CUDA-graph contract: the packed rows' core goes to the caller's buffer.
+            core1 = x1.new_empty(kept.numel(), H, K)
+            result = runtime._forward_impl(
+                x1.index_select(0, kept), metadata(verify_lens, True), output=core1
+            )
+            assert result is core1
+        else:
+            core1 = runtime._forward_impl(x1, metadata([steps] * batch, False))
+            core1 = core1.index_select(0, kept)
+        if path == "fused":
+            cache.prev_num_accepted_tokens.copy_(accept)
+        elif path == "sequential":
+            _promote_sequential(cache, conv_pool, ssm_pool, accept)
+        else:
+            # The replay commits the accepted rows' Conv window and history after sampling.
+            state.update(
+                MambaAcceptanceBatch(
+                    attention_metadata=None,
+                    num_contexts=0,
+                    num_generations=batch,
+                    num_accepted_tokens=accept + 1,
+                    accepted_positions=accept,
+                    source_state_indices=slots,
+                    destination_state_indices=slots,
+                    is_dummy_request=torch.zeros(batch, dtype=torch.bool, device="cuda"),
+                )
+            )
+        committed = ssm_pool.clone(), conv_pool.clone()
+        core2 = runtime._forward_impl(x2, metadata([steps] * batch, False))
+        return core1, *committed, core2, ssm_pool
+
+    names = (
+        "round 1 kept rows",
+        "committed state",
+        "committed conv window",
+        "round 2",
+        "state after round 2",
+    )
+    for name, actual, expected in zip(names, run(True), run(False)):
+        assert actual.shape == expected.shape, name
+        assert _rep(name, actual, expected), name
+
+
+@torch.no_grad()
+def test_ragged_verify_routing(monkeypatch):
+    """A ragged step is verification whatever its row count, on the uniform layout the caches are sized for and
+    without the MXFP8 handoffs, which carry the batch's own rows."""
+    batch = 3
+    runtime = _make_runtime(seed=5)
+    runtime.accept_prequantized_qkvg_input(lambda num_rows: True)
+    conv_pool, ssm_pool = _make_pools(batch, seed=6)
+    cache = _make_fused_layer_cache(batch, conv_pool)
+    cache.conv, cache.temporal = conv_pool, ssm_pool
+    slots = torch.arange(batch, dtype=torch.int32, device="cuda")
+    calls = []
+
+    def forward_verify(x2d, num_steps, *args, **kwargs):
+        calls.append((x2d, num_steps, kwargs))
+        return x2d.new_zeros(x2d.shape[0], H, K)
+
+    def forward_decode(*args, **kwargs):
+        raise AssertionError("a ragged step must not take the plain decode path")
+
+    monkeypatch.setattr(runtime, "forward_verify", forward_verify)
+    monkeypatch.setattr(runtime, "forward_decode", forward_decode)
+
+    # One row per request: the row count of a plain decode step.
+    x = (torch.randn(batch, HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
+    metadata = _verify_step_metadata(cache, slots, [1] * batch, ragged=True)
+    core = runtime._forward_impl(x, metadata, prequantized_input=(x, x))
+
+    assert core.shape == (batch, H, K)
+    ((x_uniform, num_steps, kwargs),) = calls
+    assert num_steps == M + 1
+    assert torch.equal(x_uniform, x.repeat_interleave(M + 1, dim=0))
+    assert kwargs["output"] is None
+    assert not kwargs["allow_prequantized_output"]
+    assert kwargs["prequantized_input"] is None
+
+    metadata = _verify_step_metadata(cache, slots, [2, 1, 2], ragged=True)
+    assert not runtime.takes_prequantized_input(metadata.num_tokens, metadata)
+    metadata.is_ragged_verify = False
+    assert runtime.takes_prequantized_input(metadata.num_tokens, metadata)
