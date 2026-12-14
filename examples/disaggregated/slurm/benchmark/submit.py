@@ -25,7 +25,7 @@ import subprocess
 import sys
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import yaml
 
@@ -132,12 +132,14 @@ REMOTE_CACHE_DIR_NAME = 'kvcm2_remote'
 
 
 def resolve_remote_cache(worker_config: Dict[str, Any],
-                         num_ranks: Dict[str, int], directory: str) -> None:
+                         role_layout: Dict[str, Tuple[int, int]],
+                         directory: str) -> None:
     """Fill the job-wide fields of the KV cache remote level from the layout.
 
     Each role's kv_cache_config.remote_cache_config gets the job's rendezvous
     directory; a role with a `level` also gets `level.expected`: the number of
-    donating ranks and the bytes all ranks with a level claim, which only the
+    donating ranks (excluding ranks below `donor.min_rank` within each server's
+    MPI world) and the bytes all ranks with a level claim, which only the
     launcher can count. The claim is the sum of level.size: ranks round each
     layer group up to whole chunks, which the launcher cannot see, so a claim
     that runs out stops once every expected donor has reported. An explicit
@@ -145,11 +147,13 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
 
     Args:
         worker_config: {'ctx': ..., 'gen': ...} worker configs, edited in place.
-        num_ranks: {'ctx': ..., 'gen': ...} ranks of each role in the job.
+        role_layout: {'ctx': (num_servers, world_size), 'gen': ...} server count
+            and per-server MPI world size for each role in the job.
         directory: Rendezvous directory to use when none is set.
 
     Raises:
-        ValueError: Roles sharing a directory set different transports.
+        ValueError: Roles sharing a directory set different transports, or a
+            donor sets an invalid `min_rank`.
     """
     remote = {}
     for role in ('ctx', 'gen'):
@@ -172,10 +176,23 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
                 f"remote_cache_config of roles {', '.join(roles)} share "
                 f"directory {shared!r} with different transports {transports}; "
                 "use one transport, or a directory per role")
-        num_donors = sum(num_ranks[role] for role in roles
-                         if remote[role].get('donor'))
-        claim_size = sum(num_ranks[role] * remote[role]['level']['size']
-                         for role in roles if remote[role].get('level'))
+        num_donors = 0
+        for role in roles:
+            donor = remote[role].get('donor')
+            if donor:
+                min_rank = donor.get('min_rank', 0)
+                if min_rank is None:
+                    min_rank = 0
+                if (isinstance(min_rank, bool) or not isinstance(min_rank, int)
+                        or min_rank < 0):
+                    raise ValueError(
+                        f"remote_cache_config.donor.min_rank for role {role!r} "
+                        f"must be a non-negative integer, got {min_rank!r}")
+                num_servers, world_size = role_layout[role]
+                num_donors += num_servers * max(0, world_size - min_rank)
+        claim_size = sum(role_layout[role][0] * role_layout[role][1] *
+                         remote[role]['level']['size'] for role in roles
+                         if remote[role].get('level'))
         for role in roles:
             level = remote[role].get('level')
             if level and num_donors and 'expected' not in level:
@@ -719,8 +736,8 @@ def submit_job(config, log_dir, dry_run):
     gen_uses_mooncake = resolve_mooncake_pool(worker_config['gen'],
                                               mooncake_pool_file)
     resolve_remote_cache(worker_config, {
-        'ctx': ctx_num * ctx_world_size,
-        'gen': gen_num * gen_world_size
+        'ctx': (ctx_num, ctx_world_size),
+        'gen': (gen_num, gen_world_size)
     }, os.path.join(log_dir, REMOTE_CACHE_DIR_NAME))
     save_worker_config(worker_config['ctx'], ctx_config_path)
     save_worker_config(worker_config['gen'], gen_config_path)

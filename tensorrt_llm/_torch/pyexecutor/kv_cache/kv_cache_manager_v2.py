@@ -1043,6 +1043,20 @@ def _donor_skipped_for_rank(mapping: Mapping, remote_config: Optional[RemoteCach
     return min_rank > 0 and mapping.rank < min_rank
 
 
+def _local_host_identity() -> str:
+    """Return a per-physical-host identifier resilient to shared container hostnames."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            boot_id = f.read().strip()
+        if boot_id:
+            return boot_id
+    except OSError:
+        pass
+    import socket
+
+    return socket.gethostname()
+
+
 def _count_unstarted_local_donors(
     mapping: Mapping,
     remote_config: Optional[RemoteCacheConfig],
@@ -1051,21 +1065,19 @@ def _count_unstarted_local_donors(
     """Count co-located ranks on this host whose remote donation has not started yet.
 
     Only called when ``remote_config.donor.min_rank > 0``: gathers
-    ``(hostname, will_donate, donation_started)`` across all ranks after early
+    ``(host_id, will_donate, donation_started)`` across all ranks after early
     donors finish ``wait_started()`` so both donating and skipped ranks measure
     post-donation host memory and subtract the exact unstarted local donation.
     """
     will_donate = not _donor_skipped_for_rank(mapping, remote_config)
     if mapping.world_size <= 1:
         return 1 if (will_donate and not donation_started) else 0
-    import socket
-
-    hostname = socket.gethostname()
-    entries = Distributed.get(mapping).allgather((hostname, will_donate, donation_started))
+    host_id = _local_host_identity()
+    entries = Distributed.get(mapping).allgather((host_id, will_donate, donation_started))
     return sum(
         1
         for peer_host, peer_will_donate, peer_started in entries
-        if peer_host == hostname and peer_will_donate and not peer_started
+        if peer_host == host_id and peer_will_donate and not peer_started
     )
 
 
@@ -3657,7 +3669,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 donors_to_subtract = (
                     (0 if donation_started else local_ranks)
                     if unstarted_local_donors is None
-                    else unstarted_local_donors
+                    else min(unstarted_local_donors, local_ranks)
                 )
                 if donors_to_subtract > 0:
                     # Every unstarted co-located donor faults in this much after this sizing.
@@ -9827,11 +9839,15 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             extra_tokens = self._get_disagg_prealloc_tokens()
             if extra_tokens > 0:
+                extra_tokens = min(extra_tokens, max(0, req.max_new_tokens))
+            if extra_tokens > 0:
                 max_cap = (
                     self._lazy_max_cap
                     if self._lazy_max_cap is not None
                     else self.max_seq_len + self._kv_alloc_extra_tokens
                 )
+                if limit is not None:
+                    max_cap = min(max_cap, limit * self._ledger_tokens_per_block)
                 target = max(base_target, min(max_cap, base_target + extra_tokens))
                 prealloc_added = max(0, target - base_target)
         capacity = max(kv_cache.capacity, target)
