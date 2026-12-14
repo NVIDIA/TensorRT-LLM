@@ -14,8 +14,9 @@
 # limitations under the License.
 """Host planning of the MiniMax-M3.1 MegaMoE local backend (``TrtllmCutedslMegaMoeLocalNvfp4Impl``).
 
-The switches of the backend and its levers, the shared-expert placement around its launches (serial after the launch,
-or beside it on the aux stream with an optional pinned GEMM), and the deployments the backend cannot serve.
+The switches of the backend and its levers, the default tactics of its launches, the shared-expert placement around
+its launches (serial after the launch, or beside it on the aux stream with an optional pinned GEMM), and the deployments
+the backend cannot serve.
 
 Pure Python with no torch dependency: everything here is integer bookkeeping that has to be identical on every rank.
 """
@@ -57,6 +58,57 @@ LEVERS = (
 )
 
 NUM_DOMAINS = 2
+
+
+def _shape_key(problem_key: Tuple) -> Tuple:
+    """The fields of a MegaMoE problem key that pick a tactic here: shape, bucket, output dtype, top-k placement,
+    reduce form and combine format. The activation constants do not change the schedule."""
+    return tuple(problem_key[:10]) + tuple(problem_key[13:15])
+
+
+#: MiniMax-M3.1 NVFP4 MegaMoE launches whose default tactic differs from the shared tables, by ``_shape_key``. Each
+#: tactic keeps the K tile and reduce form of the shared default, so the outputs are bitwise the same; only the work
+#: schedule (and at 16384 rows the token-back warps and FC2 store) changes.
+DEFAULT_TACTICS: Dict[Tuple, Tuple] = {
+    # HINT8, DEP8 generation phase, bucket 128: the phase-interleave schedule with hint 8 on the 256x256 tile.
+    (107, 8, 4, 16, 6144, 3072, 6144, 128, "torch.bfloat16", False, False, "bf16"): (
+        [256, 256, 256],
+        [4, 1, 1],
+        None,
+        ("phase_interleave", 8),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        1,
+        1,
+        (1, 4),
+        "expert",
+        False,
+    ),
+    # T16K, DEP2 context phase, bucket 16384: grouped schedule, standalone token-back warps and the FC2 TMA store.
+    (107, 2, 4, 64, 6144, 3072, 6144, 16384, "torch.bfloat16", False, False, "bf16"): (
+        [256, 256, 256],
+        [2, 1, 1],
+        None,
+        ("grouped", 512),
+        "grid_stride",
+        "standalone_warps",
+        True,
+        None,
+        1,
+        (2, 4),
+        "expert",
+        False,
+    ),
+}
+
+
+def default_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """The M3.1 default tactic for a MegaMoE problem key, or None when the shared tables decide: no entry for the
+    shape, or a launch with helper experts."""
+    if problem_key[17] != 0:
+        return None
+    return DEFAULT_TACTICS.get(_shape_key(problem_key))
 
 
 def megamoe_local_requested(environ: Mapping[str, str]) -> bool:

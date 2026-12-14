@@ -19,7 +19,7 @@ class the loader resolves and the engine holds as ``model_engine.model``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Sequence, Tuple
 
 if TYPE_CHECKING:
     import torch
@@ -133,6 +133,33 @@ class MsaKvUpdate(Protocol):
     ) -> bool: ...
 
 
+class MsaKvUpdateTail(Protocol):
+    """``MsaKvUpdate`` that also writes -1 over ``out_cache_loc[tail_start:]`` (the slots past the live ones, which
+    the metadata otherwise invalidates with a fill of its own inside the forward) in the same launch.
+
+    The metadata calls it only with ``total_q <= tail_start < len(out_cache_loc)``. Returns False, having written
+    nothing, when it cannot take the step; the metadata then fills the tail and runs the plain update.
+    """
+
+    def __call__(
+        self,
+        kv_lens: "torch.Tensor",
+        kv_lens_staged: "torch.Tensor",
+        seq_lens: "torch.Tensor",
+        q_batch_row: "torch.Tensor",
+        q_intra: "torch.Tensor",
+        block_table: "torch.Tensor",
+        tokens_per_block: int,
+        batch: int,
+        total_q: int,
+        msa_seq_lens: "torch.Tensor",
+        cu_kv_lens: Optional["torch.Tensor"],
+        out_cache_loc: "torch.Tensor",
+        n_valid_blocks: Optional["torch.Tensor"],
+        tail_start: int,
+    ) -> bool: ...
+
+
 @dataclass(frozen=True)
 class MsaRuntimePolicy:
     """MiniMax-M3 MSA metadata preparation a model may opt into.
@@ -152,6 +179,23 @@ class MsaRuntimePolicy:
     skip_unchanged_block_offsets: bool = False
     # Build each KV pool view once per pool geometry instead of on every attention call.
     reuse_pool_views: bool = False
+    # kv_update that also invalidates the out-cache-loc tail in its launch, instead of the metadata's own fill
+    # before it (one launch fewer per step).
+    # MV2-EXCEPTION(modelcore): engine attention metadata - msa.kv_update_tail: the MSA step metadata's KV-length update
+    # calls the model's one-launch update that also fills the out-cache-loc tail; the engine builds that metadata and
+    # hands it the policy before the model runs.
+    kv_update_tail: Optional[MsaKvUpdateTail] = None
+
+
+@dataclass(frozen=True)
+class SparseAttentionClasses:
+    """A model's own warmup steps for its sparse attention algorithm, used in place of the engine's. Its attention
+    backend and KV cache manager classes are ``RuntimeHooks.attention_backend_cls`` / ``kv_cache_manager_cls``."""
+
+    # Wraps the decoder warmup (``DecoderRunner.warmup``); called with the runner, returns a context manager.
+    warmup_scope: Optional[Callable[[Any], Any]] = None
+    # Replaces the sparse indexer prewarm the decoder warmup runs (called with the runner and its KV cache manager).
+    indexer_prewarm: Optional[Callable[[Any, Any], None]] = None
 
 
 @dataclass(frozen=True)
@@ -336,6 +380,26 @@ class RuntimeHooks:
     # Record the per-request perf-metrics timing events (return_perf_metrics) on a side stream that waits for
     # the current stream, so a timing record does not cost the current stream. The elapsed times are unchanged.
     perf_metrics_timing_side_stream: bool = False
+    # The one-model speculative sampler's tail bookkeeping without its no-op launches, bitwise the same outputs
+    # (copied to spec_metadata.tail_bookkeep).
+    # MV2-EXCEPTION(modelcore): engine executor loop - spec_tail_bookkeep: the engine copies it to
+    # SpecMetadata.tail_bookkeep, which the shared one-model speculative sampler reads to drop its no-op tail launches;
+    # those sampler methods have no protected seam a model-owned worker could override.
+    spec_tail_bookkeep: bool = False
+    # Write the context one-hot draft-probability rows with index_fill_ instead of an advanced-index put that
+    # synchronizes the host with the GPU (SpecMetadata.context_onehot_index_fill, set by the decoder runner on this
+    # model's spec metadata only).
+    # MV2-EXCEPTION(modelcore): engine executor loop - context_onehot_index_fill: the engine's input preparation writes
+    # the context one-hot draft-prob rows with index_fill_ (no host sync); model code is not on that path.
+    context_onehot_index_fill: bool = False
+    # The model's DSpark worker draws sampled Markov-head drafts through the installed ancestral block or glue
+    # override even when ``use_ancestral_draft_sampling`` is unset (DSparkWorker.enable_ancestral_override, called by
+    # the decoder runner on this model's spec worker only). An explicit False keeps it off.
+    # MV2-EXCEPTION(modelcore): engine executor loop - dspark_ancestral_override: the engine turns ancestral draft
+    # sampling on for the DSpark worker that the shared one-model speculative model builds, which gives the target no
+    # worker subclass; it changes the acceptance length, so its load-time switch
+    # TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE stays.
+    dspark_ancestral_override: bool = False
     # MiniMax-M3 MSA metadata preparation.
     msa: MsaRuntimePolicy = MsaRuntimePolicy()
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
@@ -360,6 +424,139 @@ class RuntimeHooks:
     # built by the attention-only or MLA branch of `_create_kv_cache_manager`; the recurrent-state
     # developer guide says what it then handles itself. None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
+    # The model's own sparse attention warmup steps (None: the engine's).
+    # MV2-EXCEPTION(modelcore): engine executor warmup - sparse_attention (warmup_scope, indexer_prewarm): the model's
+    # MSA indexer prewarm and phase scope run inside DecoderRunner.warmup, which the engine owns; the backend / KV-
+    # manager classes use the attention_backend_cls / kv_cache_manager_cls fields.
+    sparse_attention: Optional[SparseAttentionClasses] = None
+    # Standalone-drafter KV pool: ceil(heads / tp) per-rank cost and the history-first context resize
+    # (kv_cache_manager_v2.py). Passed by the KV-cache creator to this model's draft manager and its sizing.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - draft_pool_fixes: standalone-drafter pool per-rank cost and
+    # history-first resize; pool sizing happens in the KV cache creator before the model serves.
+    draft_pool_fixes: bool = False
+    # DFlash / DSpark draft KV manager: reserve the drafter's block width per generation step and keep page 0 as an
+    # unowned guard page, so drafter writes through unallocated block-table entries cannot land in another request's
+    # page (kv_cache_manager_v2.py). Passed by the KV-cache creator to this model's draft manager and its sizing.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - draft_kv_reserve_guard: reserve the drafter's block width and
+    # keep page 0 as a guard page; page allocation is the cache manager's.
+    draft_kv_reserve_guard: bool = False
+    # A separate draft KV cache manager (KVCacheManagerV2) skips a decode-only block-table copy whose destination,
+    # copied rows and those rows' page indices equal the previous copy's (the standalone DSpark drafter's table is
+    # unchanged on most decode steps).
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - skip_unchanged_draft_block_offsets: the draft cache manager
+    # skips an unchanged block-table copy (and the engine gives graph metadata a private buffer pool); the copy is the
+    # manager's.
+    skip_unchanged_draft_block_offsets: bool = False
+    # With skip_unchanged_draft_block_offsets: a decode-only draft block-table copy whose rows changed in a few page
+    # indices (the drafter's sliding window) rewrites the rows with one host-to-device row copy instead of the copy
+    # kernel.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - patch_unchanged_draft_block_offsets: a draft block-table copy
+    # that changed in a few pages is patched with one host row copy; the copy is the manager's.
+    patch_unchanged_draft_block_offsets: bool = False
+    # A non-blocking request fetch skips batch_wait_timeout_ms while the executor already holds context work for its
+    # next step (a waiting request that is not generation-only, or an active request still in CONTEXT_INIT): the
+    # wait then only delays that step. Read by this model's executor at construction; kill switch
+    # TRTLLM_DISABLE_CTX_BATCH_WAIT_SKIP=1.
+    # MV2-EXCEPTION(modelcore): engine executor loop - ctx_batch_wait_skip: skips batch_wait_timeout_ms while context
+    # work is pending; request fetching is the executor's.
+    ctx_batch_wait_skip: bool = False
+    # Post-launch admission on an attention-DP disaggregated generation server: build fetched generation-only
+    # requests and prepare their gen-init resources after the step's forward is launched
+    # (PyExecutor._init_postlaunch_admit). Kill switch TRTLLM_DISABLE_POSTLAUNCH_ADMISSION=1.
+    # MV2-EXCEPTION(modelcore): engine executor loop - postlaunch_admission: builds admitted generation-only requests
+    # after the forward launch on attention-DP disagg generation servers; admission is the executor's.
+    postlaunch_admission: bool = False
+    # Time the executor (per-request perf metrics, the iteration log's device step) with %globaltimer stamps
+    # recorded on a follower stream instead of timed CUDA events, whose record waits for the stream to drain
+    # (perf_metrics_manager.GpuTimestamp). Read by this model's executor at construction; kill switch
+    # TRTLLM_DISABLE_GPU_TIMESTAMPS=1.
+    # MV2-EXCEPTION(modelcore): engine executor loop - gpu_timestamps: executor timing with %globaltimer stamps instead
+    # of CUDA events; perf metrics are recorded by the executor.
+    gpu_timestamps: bool = False
+    # Re-probe the stored prefix of waiting first-chunk requests so a store that leases looked-up keys keeps it
+    # (attention DP with a loading KV connector only). Passed to the KV cache manager V2 scheduler;
+    # TLLM_STORE_LEASE_TOUCH=1 / 0 turns it on / off either way. Needs a connector whose probe_num_matched_tokens
+    # renews the store's leases; inert otherwise.
+    # MV2-EXCEPTION(modelcore): engine scheduler - store_lease_touch: re-probes waiting first chunks' stored prefix so a
+    # leasing KV store keeps it; the KV cache manager V2 scheduler owns the probe.
+    store_lease_touch: bool = False
+    # On a disaggregated context worker, a started context-only request stays a preemption victim, and the victim is
+    # the eligible request with the least prefill progress. Passed to the KV cache manager V2 scheduler;
+    # TLLM_V2_CTX_ONLY_PREEMPTION and TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS (1 / 0) override either way.
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_only_preemption: on a disagg context worker, started context-only
+    # requests stay victims and the least-progress one is preempted; victim choice is the scheduler's.
+    ctx_only_preemption: bool = False
+    # Shortest-uncached-first aging (from arrival: 600 passes or 120 s, one aged slot) and protection of started
+    # context requests from first-chunk preemption. Passed to the KV cache manager V2 scheduler;
+    # TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it either way (0 turns it off).
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
+    # protection; context ordering is the scheduler's.
+    ctx_srpt_aging: bool = False
+    # Replay a failed first context chunk's outcome (SKIP or preemption) while the pool's page counts are unchanged,
+    # instead of a real attempt every pass (chunked prefill only). Passed to the KV cache manager V2 scheduler;
+    # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
+    # page counts are unchanged; admission retries are the scheduler's.
+    ctx_oop_retry_gate: bool = False
+    # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
+    # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
+    # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_cache_gil_fast_path: probe_reuse / no-alloc resize run with
+    # the GIL held when the manager lock is free; the manager's locking is engine-owned.
+    kv_cache_gil_fast_path: bool = False
+    # Generation-only requests a disaggregated generation worker admits beyond max_batch_size so their KV lands while
+    # the batch decodes (disagg_gen_prefetch.py; where it applies). Read by the engine before any pool is sized;
+    # TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS overrides it.
+    # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_prefetch_requests: extra generation-only admissions beyond
+    # max_batch_size so KV lands while decoding; read before any pool is sized.
+    disagg_gen_prefetch_requests: int = 0
+    # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
+    # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
+    # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - disagg_gen_completion_reservation: a generation worker with no
+    # lower tier reserves completion headroom per admitted request.
+    disagg_gen_completion_reservation: bool = False
+    # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
+    # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
+    # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
+    # its GPU's NUMA node; host threading is the executor's.
+    executor_thread_pin_cores: int = 0
+    # Write KV to peers whose pools export fabric handles with batched copy-engine copies instead of one transfer
+    # agent operation per fragment (disaggregation/native/fabric_writer.py). Applied before the KV cache transceiver
+    # is created, so the context and generation workers of the model agree; TRTLLM_KV_FABRIC_WRITE overrides it.
+    # MV2-EXCEPTION(modelcore): engine KV transfer - kv_fabric_write: batched copy-engine KV writes to fabric peers;
+    # both disagg sides must agree before the transceiver is built.
+    kv_fabric_write: bool = False
+    # The transfer agent's bounce buffer scatters received KV on the execution stream, between forwards, the copy
+    # engines scatter where no order stream is registered, and its private copy streams take the default priority
+    # (agent_bounce_params scatter_on_order_stream=1, scatter_copy_engine=1, copy_stream_priority=default). Applied
+    # before the transfer agent is created; agent_bounce_params and the TRTLLM_NIXL_BOUNCE_* variables override it.
+    # MV2-EXCEPTION(modelcore): engine KV transfer - bounce_scatter_on_order_stream: NIXL bounce scatter on the
+    # execution stream / copy engine / default priority; applied before the transfer agent is created.
+    bounce_scatter_on_order_stream: bool = False
+    # Prefill CUDA graph token buckets the model adds to the configured capture list (breakable backend only; each
+    # one at most the engine's capturable ceiling). They extend a configured list and never start prefill graphs on
+    # their own: an empty configured list stays empty. Applied once by the engine (apply_prefill_capture_hooks).
+    # MV2-EXCEPTION(modelcore): engine executor (CUDA graph capture) - prefill_capture_extra_num_tokens: model buckets
+    # added to the breakable prefill capture list; the capture list is the engine's.
+    prefill_capture_extra_num_tokens: Tuple[int, ...] = ()
+    # The extra buckets join only a configured list whose top bucket is at least this. A shorter list would otherwise
+    # pad every step between its top bucket and the first extra one up to that extra bucket; such a list keeps its
+    # own buckets and the engine logs a warning.
+    # MV2-EXCEPTION(modelcore): engine executor (CUDA graph capture) - prefill_capture_extra_min_top: extra buckets join
+    # only a list whose top bucket reaches this; guards padding for short lists.
+    prefill_capture_extra_min_top: int = 0
+    # Cap on the final breakable prefill capture list (None: no cap).
+    # MV2-EXCEPTION(modelcore): engine executor (CUDA graph capture) - prefill_capture_max_num_tokens: cap on the final
+    # breakable prefill capture list.
+    prefill_capture_max_num_tokens: Optional[int] = None
+    # Called with the model after the engine releases that model's breakable prefill graphs
+    # (DecoderRunner._release_decoder_graphs), so state the model instance keeps per captured graph (the addresses a
+    # captured producer baked) ends with the graphs. The engine releases them, among other times, between the
+    # KV-estimation executor and the final one, which recaptures on a new KV pool and new metadata.
+    # MV2-EXCEPTION(modelcore): engine executor (graph lifecycle) - prefill_graphs_released: the engine tells the model
+    # it released its prefill graphs so per-graph model state ends with them; only the engine knows when.
+    prefill_graphs_released: Optional[Callable[[Any], None]] = None
     # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
     # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
     # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
@@ -373,7 +570,11 @@ class RuntimeHooks:
         Such a skip is sound only while no other engine writes those buffers, so the engine
         then gives its CUDA graph metadata a buffer pool of its own.
         """
-        return self.skip_unchanged_h2d or self.msa.skip_unchanged_block_offsets
+        return (
+            self.skip_unchanged_h2d
+            or self.msa.skip_unchanged_block_offsets
+            or self.skip_unchanged_draft_block_offsets
+        )
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()
@@ -393,3 +594,46 @@ def runtime_hooks_of(model: object) -> RuntimeHooks:
             f"{type(model).__name__}.runtime_hooks must be a RuntimeHooks, got {type(hooks).__name__}"
         )
     return hooks
+
+
+def apply_prefill_capture_hooks(
+    kept: Sequence[int], hooks: RuntimeHooks, *, max_num_tokens: int, breakable: bool
+) -> Tuple[List[int], List[int], List[int]]:
+    """The prefill capture list after a model's hooks: ``(final, added, dropped)``.
+
+    ``kept`` is the engine's filtered list. On the breakable backend (any other backend keeps ``kept``),
+    ``prefill_capture_extra_num_tokens`` entries in (0, ``max_num_tokens``] join a non-empty ``kept`` whose top bucket
+    is at least ``prefill_capture_extra_min_top`` (``added`` lists the new ones; a shorter list gets none and a
+    warning); then every entry above ``prefill_capture_max_num_tokens`` is removed (``dropped``). ``final`` is sorted
+    ascending and deduplicated.
+    """
+    final = sorted({int(n) for n in kept})
+    added: List[int] = []
+    if not breakable:
+        return final, added, []
+    if (
+        final
+        and hooks.prefill_capture_extra_num_tokens
+        and final[-1] < hooks.prefill_capture_extra_min_top
+    ):
+        from tensorrt_llm.logger import logger
+
+        logger.warning(
+            f"Prefill CUDA graph capture list tops out at {final[-1]} (< {hooks.prefill_capture_extra_min_top}): "
+            f"the model's extra buckets {list(hooks.prefill_capture_extra_num_tokens)} are not added, since every "
+            f"step between {final[-1]} and the first of them would pad up to it. List the buckets up to "
+            f"{hooks.prefill_capture_extra_min_top} to take them."
+        )
+    elif final:
+        extra = {
+            int(n) for n in hooks.prefill_capture_extra_num_tokens if 0 < int(n) <= max_num_tokens
+        }
+        added = sorted(extra - set(final))
+        final = sorted(set(final) | extra)
+    cap = hooks.prefill_capture_max_num_tokens
+    dropped: List[int] = []
+    if cap is not None:
+        dropped = [n for n in final if n > cap]
+        final = [n for n in final if n <= cap]
+        added = [n for n in added if n <= cap]
+    return final, added, dropped

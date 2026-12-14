@@ -90,6 +90,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     csa2_mxfp8_gemm_prewarm,
     mxfp8_swizzled_scales,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_remote_tail import (
+    SOURCE,
+    csa2_enter_context_only,
+    csa2_remote_tail_mode,
+    csa2_remote_tail_policy,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
     csa2_rope_table,
 )
@@ -108,9 +114,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.embedding.token_emb
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_history_slots import (
     EngramHistorySlots,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_image_rows import (
+    engram_image_rows,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     ShardedFp8MultiHeadEmbedding,
     engram_table_mxfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_image import (
+    dsv4_route_image,
+    dsv4_route_nvfp4_quant_image,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (
     dsv4_route,
@@ -134,6 +147,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.engram_gat
     engram_gate,
     engram_gate_kv,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_collapse import hc_collapse
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
     hc_mega_boundary,
     hc_mega_boundary_prewarm,
@@ -146,6 +160,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_map
     hc_pre_mapping,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import step_hooks
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model import (
+    DeepseekV41ImageModel,
+    refuse_image_request,
+    refuse_image_step,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -156,7 +175,6 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..image_input import refuse_image_request, refuse_image_step
 from ..limits import checkpoint_dir, dep2_refused
 from ..loaders import dequant_block32, load_head
 from ..shared_expert import SharedExpertFp8
@@ -372,6 +390,7 @@ class _Moe(nn.Module):
 
         self.gate_weight = buf(cfg.n_routed_experts, h, dtype=torch.bfloat16)
         self.gate_bias = buf(cfg.n_routed_experts, dtype=f32)
+        self.register_parameter("gate_bias_vl", None)
         self.fc1_w = buf(e, 2 * i, h // 2, dtype=u8)
         self.fc1_s = buf(e, 2 * i, h // _SF_VEC, dtype=f8)
         self.fc2_w = buf(e, h, i // 2, dtype=u8)
@@ -385,11 +404,30 @@ class _Moe(nn.Module):
         self.fc2_alpha = buf(e, dtype=f32)
         self.fc2_global = buf(1, dtype=f32)
 
-    def _route_quant(self, x: torch.Tensor, pre=None):
+    def _route_quant(self, x: torch.Tensor, pre=None, image: Optional[torch.Tensor] = None):
         """Routing and the NVFP4 quantization of `x`'s rows, one launch: (ids, weights, x_fp4, x_sf). `pre`: `x`
         already quantized (x_fp4, x_sf), as the FFN boundary's `nvfp4_fp8_quantize` hands it; routing alone then."""
         logits = cublas_mm(x, self.gate_weight.t(), None, torch.float32)
         scale, wdt = self.cfg.routed_scaling_factor, self.weights_dtype
+        if image is not None:
+            assert self.gate_bias_vl is not None, "an image step needs the vision routing bias"
+            if pre is not None:
+                return (
+                    *dsv4_route_image(
+                        logits,
+                        self.gate_bias,
+                        self.gate_bias_vl,
+                        image,
+                        self.topk,
+                        scale,
+                        x.shape[1],
+                        wdt,
+                    ),
+                    *pre,
+                )
+            return dsv4_route_nvfp4_quant_image(
+                logits, self.gate_bias, self.gate_bias_vl, image, x, self.g1, self.topk, scale, wdt
+            )
         if pre is not None:
             return (*dsv4_route(logits, self.gate_bias, self.topk, scale, x.shape[1], wdt), *pre)
         return dsv4_route_nvfp4_quant(logits, self.gate_bias, x, self.g1, self.topk, scale, wdt)
@@ -440,6 +478,7 @@ class _Moe(nn.Module):
         shared=None,
         pre=None,
         unrouted: Optional[torch.Tensor] = None,
+        image: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Attention DP over the all-to-all: route and quantize this rank's rows, dispatch them to the ranks that hold
         their experts, run this rank's experts over what it received straight into the workspace's combine region,
@@ -448,7 +487,7 @@ class _Moe(nn.Module):
         a, n, h = self.a2a, x.shape[0], self.cfg.hidden_size
         rows = max(max(1, int(c)) for c in counts)
         if n:
-            ids, w, xq, xsf = self._route_quant(x, pre)
+            ids, w, xq, xsf = self._route_quant(x, pre, image)
             if (
                 unrouted is not None
             ):  # a pass graph's padding rows go to no expert (stock's `unrouted_rows`)
@@ -501,6 +540,7 @@ class _Moe(nn.Module):
         shared=None,
         pre=None,
         unrouted: Optional[torch.Tensor] = None,
+        image: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The routed experts' output for `x`'s rows, plus the shared expert's output: `addend` when given, else
         `shared(x)` (a callable), which the all-to-all path overlaps with the routed experts on large steps. `pre`:
@@ -523,20 +563,23 @@ class _Moe(nn.Module):
             )
             if shared is not None and not fork:
                 addend, shared = shared(x), None
-            return self._forward_a2a(x, all_rank_num_tokens, addend, shared, pre, unrouted)
+            return self._forward_a2a(x, all_rank_num_tokens, addend, shared, pre, unrouted, image)
         # a step of more rows per rank than the workspace holds: the all-gather / reduce-scatter
         if shared is not None:
             addend = shared(x)
-        routed = self._forward_collectives(x, all_rank_num_tokens, pre)
+        routed = self._forward_collectives(x, all_rank_num_tokens, pre, image)
         return routed if addend is None else routed + addend
 
-    def _forward_collectives(self, x: torch.Tensor, all_rank_num_tokens, pre=None) -> torch.Tensor:
+    def _forward_collectives(
+        self, x: torch.Tensor, all_rank_num_tokens, pre=None, image: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         # Each rank routes and quantizes its own rows once; the quantized rows travel (a quarter of the bytes of bf16
         # rows) and every rank runs its experts over all of them.
         n = x.shape[0]
         rows = max(int(c) for c in all_rank_num_tokens)
         xp = x if rows == n else F.pad(x, [0, 0, 0, rows - n])
-        rq = self._route_quant(xp, pre if rows == n else None)
+        imp = None if image is None else (image if rows == n else F.pad(image, [0, rows - n]))
+        rq = self._route_quant(xp, pre if rows == n else None, imp)
         gathered = [cat_allgather(t.contiguous(), None, self.group) for t in rq]
         routed = cat_reducescatter(self._run_experts(*gathered), None, self.group)
         return routed if rows == n else torch.split(routed, [n, rows - n], dim=0)[0]
@@ -579,7 +622,11 @@ class _Layer(nn.Module):
         self.engram = _Engram(cfg, self.mapping, engram_slot) if engram_slot is not None else None
 
     def _ffn(
-        self, x: torch.Tensor, all_rank_num_tokens, unrouted: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        all_rank_num_tokens,
+        unrouted: Optional[torch.Tensor] = None,
+        image: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # The shared expert is replicated and the routed partial sums are already reduced, so the
         # two meet here exactly once.
@@ -597,8 +644,10 @@ class _Layer(nn.Module):
                     a, a_sf
                 )  # the MoE joined that stream (see `_Moe._fork_shared`)
 
-            return self.moe(x, all_rank_num_tokens, shared=shared, pre=(fp4, sf), unrouted=unrouted)
-        return self.moe(x, all_rank_num_tokens, shared=self.shared, unrouted=unrouted)
+            return self.moe(
+                x, all_rank_num_tokens, shared=shared, pre=(fp4, sf), unrouted=unrouted, image=image
+            )
+        return self.moe(x, all_rank_num_tokens, shared=self.shared, unrouted=unrouted, image=image)
 
     def _boundary(self, which: str, h, residual, post, comb, pre_mix):
         """The previous sub-layer's post update (`h`, `post`, `comb` into `residual`) and this sub-layer's mixes,
@@ -674,6 +723,7 @@ class _Layer(nn.Module):
         defer: bool = False,
         live=None,
         unrouted: Optional[torch.Tensor] = None,
+        image: Optional[torch.Tensor] = None,
     ):
         """x [n, hc, d] bf16; pre_mix [n, hc] fp32 -> (x, next pre_mix). `counts`: rows of every attention-DP
         rank at this layer (the decoder half of a bounded replay has fewer than the encoder half).
@@ -695,9 +745,10 @@ class _Layer(nn.Module):
                 x = self._engram_live(x, live)
             else:
                 enc = attn_metadata.all_rank_num_tokens if enc_counts is None else enc_counts
-                x = self.engram(
+                gated = self.engram(
                     x, engram_ids[:, self.engram.hash_index], enc, plain=enc_counts is not None
                 )
+                x = gated if image is None else engram_image_rows(gated, x, image)
         if pending is not None:
             x, a_pre, a_post, a_comb, h = self._boundary(
                 "attn", *pending[:1], x, *pending[1:], pre_mix
@@ -709,7 +760,7 @@ class _Layer(nn.Module):
             )  # fmt: skip
         h = self.attn(h, ctx) if live is None else self._attn_live(h, live)
         x, f_pre, f_post, f_comb, h = self._boundary("ffn", h, x, a_post, a_comb, a_pre)
-        h = self._ffn(h, counts, unrouted)
+        h = self._ffn(h, counts, unrouted, image)
         if defer:
             return x, f_pre, (h, f_post, f_comb)
         return hc_post_mapping(h, x, f_post, f_comb), f_pre
@@ -774,13 +825,19 @@ class ModelingV2Core(DecoderModel):
         # cache manager's PRIVATE decoder pages and the replay recovery apply to this model.
         self.decoder_replay_split, self.decoder_replay_window = _replay_policy(cfg, model_config)
         self.ced_kv_precompute = self.decoder_replay_split is not None
+        self.disagg_remote_tail_replay, self.disagg_context_only = csa2_remote_tail_policy(
+            model_config, self.decoder_replay_split
+        )
+        self.serves_images = False
         self._replay_reuse_warned = False
         self._replay_logged = False
         # The breakable pass graphs (`_forward_bcg`): when the engine runs breakable prefill graphs
         # (`prefill_cuda_graph_backend: breakable`, as stock's), on the context role (two attention-DP ranks) with a
         # bounded replay; every other context step runs eagerly.
         self._bcg = bool(model_config.extra_attrs.get("breakable_prefill_cuda_graph", False))
-        self._prefill_graph = self._bcg and self.decoder_replay_split is not None
+        self._prefill_graph = (
+            self._bcg and self.decoder_replay_split is not None and not self.disagg_context_only
+        )
         # this step's Encoder recovery `(hist_end, floor)` per request row (`csa2_encoder_recovery`)
         self._recovery = None
         self._recovery_logged = False
@@ -824,13 +881,25 @@ class ModelingV2Core(DecoderModel):
             self.cfg.n_routed_experts,
         )
         for layer in self.layers:
-            layer.moe.a2a = a2a
+            if hasattr(layer, "moe"):
+                layer.moe.a2a = a2a
         logger.info(
             f"DeepSeek-V4.1 dep2 experts on the NVLink all-to-all: {rows} rows per rank, "
             f"{a2a.workspace.shape[1] / 2**20:.0f} MiB per rank, sentinel transport up to "
             f"{a2a.sentinel_max_rows} rows per rank"
         )
         return a2a
+
+    def serve_images(self) -> None:
+        """Called by the image model (`DeepseekV41ImageModel`) before the weights load: load the vision routing bias on
+        every retained MoE layer and run image-serving steps eagerly (without prefill pass graphs)."""
+        self.serves_images = True
+        self._prefill_graph = False
+        for layer in self.layers:
+            if hasattr(layer, "moe"):
+                layer.moe.gate_bias_vl = nn.Parameter(
+                    torch.empty_like(layer.moe.gate_bias), requires_grad=False
+                )
 
     # ---- weights: see weights.py ---------------------------------------------------
     def load(self, weights: dict) -> None:
@@ -860,7 +929,12 @@ class ModelingV2Core(DecoderModel):
         if self.a2a is None:
             self.a2a = self._build_a2a()
         dev = torch.device("cuda")
-        for layer in self.layers:
+        prep_end = (
+            self.decoder_replay_split
+            if getattr(self, "disagg_context_only", False)
+            else len(self.layers)
+        )
+        for layer in self.layers[:prep_end]:
             layer.attn.prep_projections(dev)
         c = self.cfg
         rs = c.rope_scaling
@@ -995,6 +1069,8 @@ class ModelingV2Core(DecoderModel):
         # they write no GLOBAL / compressor rows (the replay's Global claim holds them), and every request's Encoder SWA
         # reads start at its recovery floor. The plan is consumed only after the forward succeeds, as stock does.
         requests = kwargs.pop("context_requests", None)
+        if getattr(self, "disagg_context_only", False):
+            csa2_enter_context_only(attn_metadata)
         nreq = len(attn_metadata.seq_lens)
         self._recovery = csa2_encoder_recovery(requests, nreq)
         if self._recovery is not None and not self._recovery_logged and any(self._recovery[0]):
@@ -1014,7 +1090,12 @@ class ModelingV2Core(DecoderModel):
     def _forward(
         self, attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs
     ) -> torch.Tensor:
-        assert input_ids is not None and inputs_embeds is None
+        assert input_ids is not None, (
+            "the raw token ids (the Engram hashes them), with or without image embeddings"
+        )
+        if inputs_embeds is not None:
+            assert self.serves_images, "image embeddings require DeepseekV41ImageModel in front"
+            kwargs["inputs_embeds"] = inputs_embeds
         # MV2-EXCEPTION(modelcore): the JIT kernels compile on the first eager forward (the engine's warm-up), where the
         # device is current and no capture runs; each prewarm is once per process and device and returns at once after.
         csa2_mxfp8_gemm_prewarm(
@@ -1081,7 +1162,8 @@ class ModelingV2Core(DecoderModel):
         positions, n = step.positions, step.n
         slot = self.req_slot[step.tok_req].long()
         engram_ids = self.engram_hash.lookback(input_ids, positions, slot, self.hist)
-        h = token_embedding(self.embed_tokens, input_ids)
+        embeds, image = kwargs.get("inputs_embeds"), kwargs.get("image_mask")
+        h = token_embedding(self.embed_tokens, input_ids) if embeds is None else embeds
         x = torch.stack(
             [h] * self.hc, dim=1
         )  # as stock (one batched cat; `repeat` runs a strided copy ~2.5x slower)
@@ -1094,12 +1176,20 @@ class ModelingV2Core(DecoderModel):
         )
         counts, rows = attn_metadata.all_rank_num_tokens, None
         enc_counts = None
+        mode = csa2_remote_tail_mode(attn_metadata)
+        if mode not in (None, SOURCE):
+            raise ValueError(
+                "the dep2 target runs no remote-tail destination (bounded_replay_on_generation's "
+                "generation side is the dep / tep8 targets')"
+            )
         pending = None  # the previous layer's FFN post update, applied by the next boundary (`_Layer.forward`)
         for li, layer in enumerate(self.layers):
             if (
                 li == stop
             ):  # the encoder pass of the two-pass graphs: the residual state entering layer `stop`
                 return resolve_hc(x, pending), pre_mix
+            if mode == SOURCE and li == self.decoder_replay_split:
+                return self._finish_source(layer, resolve_hc(x, pending), pre_mix, ctx)
             if plan is not None and li == self.decoder_replay_split:
                 if plan.replay_all_rank_num_tokens is None:
                     raise ValueError(
@@ -1116,8 +1206,19 @@ class ModelingV2Core(DecoderModel):
                         layer.publish_global(x, pre_mix, ctx)
                     return h.new_zeros(n, h.shape[-1])
                 x, pre_mix, ctx, rows = self._enter_decoder(layer, x, pre_mix, ctx, plan)
+                if image is not None and rows is not None:
+                    image = image.index_select(0, rows)
             x, pre_mix, pending = layer(
-                x, pre_mix, ctx, attn_metadata, engram_ids, counts, enc_counts, pending, defer=True
+                x,
+                pre_mix,
+                ctx,
+                attn_metadata,
+                engram_ids,
+                counts,
+                enc_counts,
+                pending,
+                defer=True,
+                image=image,
             )
         x = resolve_hc(x, pending)
         h = hc_pre(x, pre_mix) if x.shape[0] else x.new_empty(0, h.shape[-1])
@@ -1125,6 +1226,19 @@ class ModelingV2Core(DecoderModel):
         if rows is None:
             return h
         return h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
+
+    def _finish_source(self, layer, x, pre_mix, ctx: StepCtx) -> torch.Tensor:
+        """A remote-tail source at the replay boundary (stock's `_enter_remote_tail_boundary` / `prepare_ced_global_kv`
+        source branch): the boundary state collapsed with its pre-mix, normalized by the owner layer's input norm, gives
+        the owner's compressed KV and index keys of every row; the collapse itself is the output."""
+        if x.shape[0] == 0:
+            return x.new_empty(0, x.shape[-1])
+        collapsed = hc_collapse(x, pre_mix) if x.is_contiguous() else hc_pre(x, pre_mix)
+        if not ctx.paged:
+            layer.attn.publish_global(
+                flashinfer_rmsnorm(collapsed, layer.attn_norm, self.norm_eps), ctx
+            )
+        return collapsed
 
     def _enter_decoder(self, layer, x, pre_mix, ctx: StepCtx, plan):
         """The bounded-replay boundary: publish the owner layer's compressed rows for every row, then keep only the
@@ -1181,7 +1295,13 @@ class ModelingV2Core(DecoderModel):
         of the largest rank's replayed rows. None (run it eagerly) when a pass has no bucket: decided from the exchanged
         counts alone, so every attention-DP rank decides alike, whichever target its own rows take (a peer with only
         generation rows replays the graphs too, or the experts' collectives would run at different shapes)."""
-        if step.capturing or not self._prefill_graph:
+        if (
+            step.capturing
+            or not self._prefill_graph
+            or self.serves_images
+            or self.disagg_context_only
+            or csa2_remote_tail_mode(attn_metadata) is not None
+        ):
             return None
         plan = getattr(attn_metadata, "decoder_replay_plan", None)
         counts = [int(c) for c in (attn_metadata.all_rank_num_tokens or ())]
@@ -1347,6 +1467,38 @@ class DecodeTarget:
         )
 
 
+class _OmittedContextDecoder(nn.Module):
+    """A context-only worker's decoder layer, final norm or head (stock's `_OmittedContextDecoder`): keeps the layer
+    indices stable and holds no parameter; running it is an error."""
+
+    engram = None
+
+    def forward(self, *args, **kwargs):
+        raise RuntimeError("Decoder execution is unavailable on a context-only worker")
+
+
+class _ContextOnlyLogits(nn.Module):
+    """A context-only worker's logits (stock's `_ContextOnlyLogitsProcessor`): zero rows for the sampler, whose token
+    the remote-tail handoff discards."""
+
+    def __init__(self, vocab_size: int):
+        super().__init__()
+        self.vocab_size = vocab_size
+
+    def forward(
+        self, hidden_states, lm_head, attn_metadata, return_context_logits: bool = False
+    ) -> torch.Tensor:
+        if return_context_logits:
+            raise ValueError("Context decoder skipping does not support context logits")
+        return hidden_states.new_zeros(
+            (attn_metadata.seq_lens_cuda.numel(), self.vocab_size), dtype=torch.float32
+        )
+
+
+_BOUNDARY_KEEP = {"attn_norm"}
+_BOUNDARY_ATTN_KEEP = {"c_norm", "c_wkv", "c_wgate", "i_wk", "i_knorm"}
+
+
 class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
     DecoderModelForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
@@ -1359,17 +1511,56 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         return step_hooks(None)
 
     def __init__(self, model_config: ModelConfig):
-        model_config = text_model_config(model_config)
         # what routing declines (`limits.dep2_refused`), for a construction routing did not see: `auto` then falls back
         refused = dep2_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 dep2 target does not implement: {'; '.join(refused)}")
+        model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         super().__init__(
             ModelingV2Core(model_config),
             config=model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
+        )
+
+    def __pp_init__(self) -> None:
+        """Stock's `DeepseekV41ForCausalLM.__pp_init__`: prune decoder weights before materialization on a context-only
+        worker, and publish `csa2_context_swa_layer_limit` so the cache omits decoder SWA."""
+        super().__pp_init__()
+        core = self.model
+        core.model_config.extra_attrs.pop("csa2_context_swa_layer_limit", None)
+        if not core.disagg_context_only:
+            return
+        split = core.decoder_replay_split
+        for index in range(split, len(core.layers)):
+            if index > split:
+                core.layers[index] = _OmittedContextDecoder()
+                continue
+            layer = core.layers[index]
+            for name in list(layer._modules):
+                if name != "attn":
+                    delattr(layer, name)
+            layer.engram = None
+            for name in list(layer._parameters):
+                if name not in _BOUNDARY_KEEP:
+                    delattr(layer, name)
+            attention = layer.attn
+            for name in list(attention._modules):
+                delattr(attention, name)
+            for name in list(attention._parameters):
+                if name not in _BOUNDARY_ATTN_KEEP:
+                    delattr(attention, name)
+        core.norm = None
+        num_embeddings = self.lm_head.num_embeddings
+        self.lm_head = _OmittedContextDecoder()
+        self.lm_head.num_embeddings = num_embeddings
+        self.epilogue = [self.lm_head]
+        self.logits_processor = _ContextOnlyLogits(core.cfg.vocab_size)
+        core.model_config.extra_attrs["csa2_context_swa_layer_limit"] = split
+        logger.info(
+            f"DeepSeek-V4.1 dep2 context-only weight loading: omitted decoder layers {split}-"
+            f"{core.cfg.num_hidden_layers - 1} and output head; retained boundary GLOBAL KV projections=True."
         )
 
     def forward(
@@ -1389,7 +1580,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         (`py_ced_replay`) and consumes them after the forward succeeds. The engine's base forward drops every extra
         keyword, so without this the core never saw a recovery and a replay was never consumed: the request's next
         chunk then failed the metadata's Global-claim check."""
-        refuse_image_step(kwargs.get("multimodal_params"))
+        refuse_image_step(kwargs.get("multimodal_params"), self.model.serves_images)
         output = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,
@@ -1398,15 +1589,15 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
             spec_metadata=spec_metadata,
             lora_params=lora_params,
             context_requests=kwargs.get("context_requests"),
+            image_mask=kwargs.get("image_mask"),
         )
         return self.logits_processor.forward(
             output, self.lm_head, attn_metadata, return_context_logits
         )
 
     def validate_request(self, request) -> None:
-        """Engine hook at admission: this target serves text only, so a context request with image input is refused
-        (`image_input.refuse_image_request`)."""
-        refuse_image_request(request)
+        """Engine hook at admission: a context request with image input needs the image model in front."""
+        refuse_image_request(request, self.model.serves_images)
 
     def prepare_adp_inputs(
         self, attn_metadata, *, all_token_states_required: bool, requests=None
@@ -1435,8 +1626,16 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
 
     def load_weights(self, weights, *args, **kwargs) -> None:
         self.model.load(weights)
-        load_head(self, weights)
+        if not self.model.disagg_context_only:
+            load_head(self, weights)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
         self.model.post_load()
+
+
+class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images(DeepseekV41ImageModel):
+    """Image + text requests on the dep2 target: the family's image encoder in front of
+    `ModelingV2DeepseekV41FlashNvfp4Sm103Dep2` (`vision/image_model.py`)."""
+
+    TEXT_TARGET = ModelingV2DeepseekV41FlashNvfp4Sm103Dep2

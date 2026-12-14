@@ -1,0 +1,443 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Process engine responses in the frontend that owns their formatters."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Callable, Mapping
+from copy import copy, deepcopy
+from queue import Empty, SimpleQueue
+from threading import Lock, Thread
+from time import monotonic
+from types import MappingProxyType
+from weakref import WeakSet
+
+import zmq
+
+from ..._torch.pyexecutor.llm_request import release_undelivered_response
+from ...executor.utils import EngineDeadError, ErrorResponse, PostprocWorkerConfig, ResponseWrapper
+from ...executor.zmq_wire.codec import ZmqStepResponse
+from ...executor.zmq_wire.transport import StrictProtoWireError
+from ...logger import logger
+from ..utils import AsyncQueue
+from .postproc_worker import PostprocProcessor, PostprocWorker
+from .result import CompletionOutput, GenerationResult
+
+Response = ZmqStepResponse | ResponseWrapper | ErrorResponse | EngineDeadError
+Retire = Callable[[int, GenerationResult], None]
+_CompletionState = tuple[list[int], int, object, int, int]
+
+
+_IMMUTABLE_SCALARS = (bool, int, float, complex, str, bytes)
+
+
+def _snapshot_formatter_output(value: object) -> object:
+    # Deep-copy the formatter's output so later decoding steps cannot mutate a
+    # delivered streaming chunk, matching the isolation of IPC pickling.
+    if value is None or type(value) in _IMMUTABLE_SCALARS:
+        return value
+    memo: dict[int, object] = {}
+    seen: set[int] = set()
+    proxies: list[MappingProxyType[object, object]] = []
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if item is None or type(item) in _IMMUTABLE_SCALARS:
+            continue
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        if isinstance(item, CompletionOutput):
+            memo[item_id] = _snapshot_completion(item)
+            continue
+        if isinstance(item, Mapping):
+            if isinstance(item, MappingProxyType):
+                proxies.append(item)
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset, deque)):
+            pending.extend(item)
+        attrs = getattr(item, "__dict__", None)
+        if isinstance(attrs, dict):
+            pending.extend(attrs.values())
+        for cls in type(item).__mro__:
+            slots = cls.__dict__.get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for name in slot_names:
+                if name in ("__dict__", "__weakref__"):
+                    continue
+                stripped = cls.__name__.lstrip("_")
+                attr = (
+                    f"_{stripped}{name}"
+                    if stripped and name.startswith("__") and not name.endswith("__")
+                    else name
+                )
+                if hasattr(item, attr):
+                    pending.append(getattr(item, attr))
+    # Register every MappingProxyType in memo before populating any backing dict
+    # so nested or shared MappingProxyType instances resolve regardless of order.
+    proxy_backings: list[tuple[MappingProxyType[object, object], dict[object, object]]] = []
+    for proxy in proxies:
+        backing: dict[object, object] = {}
+        memo[id(proxy)] = MappingProxyType(backing)
+        proxy_backings.append((proxy, backing))
+    for proxy, backing in proxy_backings:
+        for k, v in proxy.items():
+            backing[deepcopy(k, memo)] = deepcopy(v, memo)
+    return deepcopy(value, memo)
+
+
+def _snapshot_completion(output: CompletionOutput) -> CompletionOutput:
+    chunk = copy(output)
+    chunk.token_ids = copy(chunk.token_ids)
+    chunk.logprobs = deepcopy(chunk.logprobs)
+    chunk.prompt_logprobs = deepcopy(chunk.prompt_logprobs)
+    if isinstance(chunk.additional_context_outputs, dict):
+        chunk.additional_context_outputs = chunk.additional_context_outputs.copy()
+    if isinstance(chunk.additional_generation_outputs, dict):
+        chunk.additional_generation_outputs = chunk.additional_generation_outputs.copy()
+    return chunk
+
+
+def _handoff_completion(
+    state: dict[tuple[int, int], _CompletionState],
+    client_id: int,
+    seq_idx: int,
+    output: CompletionOutput,
+    *,
+    is_final: bool = False,
+) -> CompletionOutput | PostprocWorker.CompletionDelta:
+    key = (client_id, seq_idx)
+    prev = state.get(key)
+    token_ids = output.token_ids
+    logprobs = output.logprobs
+    can_delta = (
+        not is_final
+        and output.finish_reason is None
+        and output._text_append_only
+        and prev is not None
+        and token_ids is not None
+        and prev[0] is token_ids
+        and len(token_ids) >= prev[1]
+        and output._last_token_ids_len == prev[1]
+        and output._last_text_len == prev[4]
+        and len(output.text) >= prev[4]
+        and (
+            (prev[2] is None and logprobs is None)
+            or (
+                prev[2] is logprobs
+                and logprobs is not None
+                and len(logprobs) >= prev[3]
+                and output._last_logprobs_len == prev[3]
+            )
+        )
+    )
+    if can_delta:
+        assert prev is not None and token_ids is not None
+        text_delta = output.text[prev[4] :]
+        token_ids_delta = token_ids[prev[1] :]
+        logprobs_delta = deepcopy(logprobs[prev[3] :]) if logprobs is not None else None
+        state[key] = (
+            token_ids,
+            len(token_ids),
+            logprobs,
+            len(logprobs) if logprobs is not None else 0,
+            len(output.text),
+        )
+        return PostprocWorker.CompletionDelta(
+            index=output.index,
+            text_delta=text_delta,
+            token_ids_delta=token_ids_delta,
+            logprobs_delta=logprobs_delta,
+            last_text_len=output._last_text_len,
+            last_token_ids_len=output._last_token_ids_len,
+            last_logprobs_len=output._last_logprobs_len,
+            cumulative_logprob=output.cumulative_logprob,
+            prompt_logprobs=deepcopy(output.prompt_logprobs),
+            finish_reason=output.finish_reason,
+            stop_reason=output.stop_reason,
+            generation_logits=output.generation_logits,
+            additional_context_outputs=(
+                output.additional_context_outputs.copy()
+                if isinstance(output.additional_context_outputs, dict)
+                else output.additional_context_outputs
+            ),
+            additional_generation_outputs=(
+                output.additional_generation_outputs.copy()
+                if isinstance(output.additional_generation_outputs, dict)
+                else output.additional_generation_outputs
+            ),
+            disaggregated_params=output.disaggregated_params,
+            request_perf_metrics=output.request_perf_metrics,
+            wire_prompt_len=output._wire_prompt_len,
+            wire_prompt_text=output._wire_prompt_text,
+            spec_dec_counters=output._spec_dec_counters,
+        )
+    if token_ids is not None:
+        state[key] = (
+            token_ids,
+            len(token_ids),
+            logprobs,
+            len(logprobs) if logprobs is not None else 0,
+            len(output.text),
+        )
+    else:
+        state.pop(key, None)
+    return _snapshot_completion(output)
+
+
+def _clear_completion_state(state: dict[tuple[int, int], _CompletionState], client_id: int) -> None:
+    for key in [k for k in state if k[0] == client_id]:
+        state.pop(key, None)
+
+
+class _Shard:
+    def __init__(
+        self,
+        config: PostprocWorkerConfig,
+        index: int,
+        process: Callable[["_Shard", Response, GenerationResult], None],
+        on_exit: Callable[["_Shard"], None],
+    ) -> None:
+        self.index = index
+        self.dead = False
+        self.completion_state: dict[tuple[int, int], _CompletionState] = {}
+        self.processor = PostprocProcessor(
+            config.postprocess_tokenizer_dir,
+            PostprocWorker.default_record_creator,
+            config.post_processor_hook,
+            allow_logits=True,
+        )
+        self.queue: SimpleQueue[tuple[Response, GenerationResult] | None] = SimpleQueue()
+        self._on_exit = on_exit
+        # A formatter is user code and may never return. Its thread must also
+        # allow the process to exit after the frontend has shut down.
+        self.thread = Thread(
+            target=self._run, args=(process,), name=f"frontend_postproc_{index}", daemon=True
+        )
+
+    def _run(self, process: Callable[["_Shard", Response, GenerationResult], None]) -> None:
+        try:
+            while (item := self.queue.get()) is not None:
+                process(self, *item)
+        finally:
+            self.completion_state.clear()
+            self.processor.close_records()
+            self._on_exit(self)
+
+
+class FrontendPostprocPool:
+    """Run one FIFO postprocessing lane per client-id shard."""
+
+    def __init__(self, config: PostprocWorkerConfig) -> None:
+        self._lock = Lock()
+        self._closed = False
+        self._finished: WeakSet[GenerationResult] = WeakSet()
+        self._pending: dict[GenerationResult, Retire] = {}
+        self._shards = [
+            _Shard(config, index, self._process, self._on_shard_exit)
+            for index in range(config.num_postprocess_workers)
+        ]
+        for shard in self._shards:
+            shard.thread.start()
+
+    def _on_shard_exit(self, shard: _Shard) -> None:
+        error = EngineDeadError(
+            RuntimeError(f"Frontend postprocessing shard {shard.index} exited unexpectedly")
+        )
+        with self._lock:
+            shard.dead = True
+            if not self._closed:
+                num_shards = len(self._shards)
+                for result, retire in list(self._pending.items()):
+                    if result.request_id % num_shards == shard.index:
+                        self._publish_locked(result, retire, error, final=True)
+        while True:
+            try:
+                item = shard.queue.get_nowait()
+            except Empty:
+                break
+            if item is not None:
+                release_undelivered_response(item[0])
+
+    def submit(self, response: Response, result: GenerationResult, retire: Retire) -> None:
+        if isinstance(response, EngineDeadError):
+            self.fail(result, response, retire)
+            return
+        shard = self._shards[result.request_id % len(self._shards)]
+        with self._lock:
+            if not self._closed and result not in self._finished:
+                if shard.dead:
+                    error = EngineDeadError(
+                        RuntimeError(
+                            f"Frontend postprocessing shard {shard.index} exited unexpectedly"
+                        )
+                    )
+                    self._publish_locked(result, retire, error, final=True)
+                else:
+                    self._pending[result] = retire
+                    shard.queue.put((response, result))
+                    return
+        release_undelivered_response(response)
+
+    def fail(self, result: GenerationResult, error: EngineDeadError, retire: Retire) -> None:
+        """Deliver a terminal error even when this request's formatter is blocked."""
+        with self._lock:
+            if result not in self._finished:
+                self._publish_locked(result, retire, error, final=True)
+
+    def _publish_locked(
+        self,
+        result: GenerationResult,
+        retire: Retire,
+        output: Response | PostprocWorker.Output,
+        *,
+        final: bool,
+    ) -> None:
+        if final:
+            self._finished.add(result)
+            self._pending.pop(result, None)
+            retire(result.request_id, result)
+        try:
+            result.queue.put(output)
+        except AsyncQueue.EventLoopShutdownError:
+            logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
+
+    def _process(self, shard: _Shard, response: Response, result: GenerationResult) -> None:
+        processor = shard.processor
+        client_id = result.request_id
+        with self._lock:
+            pending = result in self._pending
+        if not pending:
+            _clear_completion_state(shard.completion_state, client_id)
+            processor.end_record(client_id, "shutdown")
+            release_undelivered_response(response)
+            return
+
+        abort = False
+        try:
+            output: Response | PostprocWorker.Output | None
+            if isinstance(response, (EngineDeadError, ErrorResponse)) or response.has_error():
+                _clear_completion_state(shard.completion_state, client_id)
+                processor.end_record(client_id, "error")
+                output = response
+                final = True
+            else:
+                output = processor.process(
+                    PostprocWorker.Input(
+                        rsp=response,
+                        sampling_params=result.sampling_params,
+                        postproc_params=result.postproc_params,
+                        disaggregated_params=result.disaggregated_params,
+                        streaming=result._streaming,
+                    ),
+                    client_id,
+                    request=result._generation_request,
+                )
+                if isinstance(output, PostprocWorker.Output):
+                    # Each IPC handoff owns a snapshot of the mutable record.
+                    value = output.res
+                    if isinstance(value, CompletionOutput):
+                        value = (
+                            _snapshot_completion(value)
+                            if result.postproc_params is not None
+                            else _handoff_completion(
+                                shard.completion_state,
+                                client_id,
+                                0,
+                                value,
+                                is_final=output.is_final,
+                            )
+                        )
+                    elif isinstance(value, PostprocWorker.SequenceOutputs):
+                        value = PostprocWorker.SequenceOutputs(
+                            tuple(
+                                _snapshot_completion(chunk)
+                                if result.postproc_params is not None
+                                else _handoff_completion(
+                                    shard.completion_state,
+                                    client_id,
+                                    seq_idx,
+                                    chunk,
+                                    is_final=output.is_final,
+                                )
+                                for seq_idx, chunk in enumerate(value.outputs)
+                            )
+                        )
+                    else:
+                        value = _snapshot_formatter_output(value)
+                    output = output._replace(
+                        res=value,
+                        metrics=output.metrics.copy() if output.metrics is not None else None,
+                    )
+                    final = output.is_final
+                    abort = output.should_abort
+                else:
+                    final = abort = isinstance(output, ErrorResponse)
+        except (
+            Exception,
+            asyncio.CancelledError,
+        ) as exc:  # noqa: BLE001 - isolate formatter cancellation and snapshot failures
+            logger.error(f"Postprocessing failed for request {client_id}: {exc}")
+            _clear_completion_state(shard.completion_state, client_id)
+            processor.end_record(client_id, "postprocessing_error")
+            output = ErrorResponse(client_id, f"Postprocessing error: {exc}", client_id)
+            final = abort = True
+        if final:
+            _clear_completion_state(shard.completion_state, client_id)
+
+        with self._lock:
+            pending = result in self._pending
+        if abort and pending and not result._aborted:
+            try:
+                result.abort()
+            except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+                logger.debug(f"Unable to cancel postprocessed request {client_id}: {exc}")
+        if abort and result._aborted and isinstance(output, PostprocWorker.Output):
+            output = output._replace(abort_sent=True)
+
+        with self._lock:
+            retire = self._pending.get(result)
+            if retire is not None and output is not None:
+                self._publish_locked(result, retire, output, final=final)
+        if retire is None:
+            _clear_completion_state(shard.completion_state, client_id)
+            processor.end_record(client_id, "shutdown")
+        if retire is None or (isinstance(output, ErrorResponse) and output is not response):
+            release_undelivered_response(response)
+
+    def shutdown(self, timeout: float = 5.0, *, error: EngineDeadError | None = None) -> None:
+        """Close admission and drain accepted work up to a shared deadline."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for shard in self._shards:
+                shard.queue.put(None)
+        deadline = monotonic() + timeout
+        for shard in self._shards:
+            shard.thread.join(timeout=max(0.0, deadline - monotonic()))
+
+        if error is None:
+            error = EngineDeadError(RuntimeError("Frontend postprocessing shut down"))
+        with self._lock:
+            for result, retire in list(self._pending.items()):
+                self._publish_locked(result, retire, error, final=True)
+
+        # Release any responses still waiting in any shard queue (including a
+        # blocked shard or one that exited concurrently with shutdown).
+        for shard in self._shards:
+            while True:
+                try:
+                    item = shard.queue.get_nowait()
+                except Empty:
+                    break
+                if item is not None:
+                    release_undelivered_response(item[0])
+            if shard.thread.is_alive():
+                shard.queue.put(None)

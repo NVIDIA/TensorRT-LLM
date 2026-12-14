@@ -969,13 +969,17 @@ def test_deepseek_v4_module_decode_start_event(monkeypatch: pytest.MonkeyPatch) 
 
 
 @skip_pre_blackwell
-def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
+# 16 local heads is the TP=4 Flash shape. With a single one-token request the
+# dynamic sparse SwapsMmaAb autotuner halves the Q tile when it can, so 8, 16 and
+# 32 heads run the Q8 (full and half tile) and Q16 kernels.
+@pytest.mark.parametrize("local_num_heads", [8, 16, 32])
+def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro(local_num_heads: int):
     """Reproduce the tp=4 Flash warmup sparse-MLA kernel shape.
 
     The full DeepSeek-V4 model has 64 effective Q heads when rope_append=False.
     With TP=4, each rank launches the sparse MLA kernel with 16 local Q heads.
-    This single-rank test directly uses that local head count to cover the
-    attention kernel argument shape without involving TP collectives.
+    This single-rank test uses that local head count, plus 8 and 32 heads, to
+    cover the attention kernel argument shape without involving TP collectives.
     """
     scenario = Scenario()
     device = torch.device("cuda")
@@ -983,7 +987,6 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     torch.manual_seed(42)
 
     context_lengths = [1]
-    local_num_heads = 16
     layer_idx = 0
     ratio = scenario.compress_ratios[layer_idx]
     assert ratio == 1

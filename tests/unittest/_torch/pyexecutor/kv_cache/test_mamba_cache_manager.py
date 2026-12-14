@@ -129,6 +129,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaCacheManager,
     MambaHybridCacheManagerV2,
     MambaRole,
+    MambaStateLayout,
     MixedMambaHybridCacheManager,
     PythonMambaCacheManager,
     _estimate_mamba_hybrid_cache_cost,
@@ -497,18 +498,18 @@ def test_kimi_explicit_v2_manager_geometry(monkeypatch: pytest.MonkeyPatch) -> N
     manager, args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
     assert args == ()
     assert isinstance(kwargs, dict)
-    mamba_params = kwargs["mamba_params"]
-    assert isinstance(mamba_params, MambaKVCacheParams)
-    assert mamba_params.state_size == 8
-    assert mamba_params.conv_kernel == 4
-    assert mamba_params.num_heads == 4
-    assert mamba_params.n_groups == 4
-    assert mamba_params.head_dim == 8
-    assert mamba_params.num_mamba_layers == 2
-    assert mamba_params.mamba_layer_mask == [True, False, True, False]
-    assert mamba_params.dtype == torch.bfloat16
-    assert mamba_params.mamba_ssm_cache_dtype == torch.float32
-    assert kwargs["mamba_layer_mask"] == [True, False, True, False]
+    state_layout = kwargs["state_layout"]
+    assert isinstance(state_layout, MambaStateLayout)
+    assert state_layout.layer_mask == (True, False, True, False)
+    assert state_layout.mamba_pp_layers == (0, 2)
+    assert state_layout.conv_state_shape == (96, 3)
+    assert state_layout.ssm_state_shape == (4, 8, 8)
+    assert state_layout.conv_section_dims == (32, 32, 32)
+    assert state_layout.conv_state_dtype == torch.bfloat16
+    assert state_layout.ssm_state_dtype == torch.float32
+    assert state_layout.global_n_groups == 4
+    assert state_layout.n_groups_per_rank == 4
+    assert kwargs["conv_state_layout"] == "q_k_v"
     assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert kwargs["layer_mask"] == [False, True, False, True]
     assert kwargs["num_kv_heads"] == 1
@@ -1250,23 +1251,24 @@ def _capture_nemotron_manager_kwargs(
     if nested_vocab_size:
         config.llm_config = SimpleNamespace(vocab_size=config.vocab_size)
         config.vocab_size = None
-    mamba_params = MambaKVCacheParams(
-        state_size=8,
-        conv_kernel=4,
-        num_heads=4,
-        n_groups=1,
-        head_dim=8,
-        mamba_layer_mask=[True, False],
-        target_full_attention_layer_mask=[False, True],
-        num_mamba_layers=1,
-        num_draft_layers=0,
-        dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=ssm_cache_dtype,
-    )
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
-        lambda *args, **kwargs: mamba_params,
-    )
+    if not issubclass(manager_cls, MambaHybridCacheManagerV2):
+        mamba_params = MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=ssm_cache_dtype,
+        )
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
+            lambda *args, **kwargs: mamba_params,
+        )
     manager = _create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=target_cls,
@@ -1304,6 +1306,7 @@ def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls,
     if manager_cls is NemotronHybridCacheManager:
         assert isinstance(manager, NemotronHybridCacheManager)
         assert manager._mamba_ssm_stochastic_rounding is False
+        assert captured["state_layout"].ssm_state_dtype == torch.bfloat16
         assert captured["vocab_size"] == 131072
         # The manager tells its draft layers apart by the model's layer count.
         assert captured["pretrained_config"] is config
@@ -1327,6 +1330,7 @@ def test_nemotron_factory_keeps_rounding_seeds_on_an_fp16_ssm_cache(monkeypatch,
     if manager_cls is NemotronHybridCacheManager:
         assert isinstance(manager, NemotronHybridCacheManager)
         assert manager._mamba_ssm_stochastic_rounding is True
+        assert captured["state_layout"].ssm_state_dtype == torch.float16
     else:
         assert captured["mamba_ssm_stochastic_rounding"] is True
 
@@ -1782,30 +1786,54 @@ def test_v2_disagg_gen_init_without_local_mamba_layers_keeps_complete_blocks():
     assert not manager._disagg_transfer_overwrites_whole_cached_prefix()
 
 
-def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
+def test_v2_disagg_slice_reads_active_state_slot_without_refreshing_batch_mask() -> None:
     from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 
     manager = object.__new__(MambaHybridCacheManagerV2)
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
-    manager.local_num_mamba_layers = 1
-    manager._request_id_to_state_index = {123: 7}
+    manager.impl = SimpleNamespace(buffer_grouping=[(), ()])
+    manager.kv_cache_map = {123: _SlotCache({0: 3, 1: 7})}
+    manager._request_id_to_state_index = {123: 99}
     manager.get_state_indices = MagicMock(
         side_effect=AssertionError("state-index lookup must not refresh the dummy mask")
     )
-    # Provide a mamba layer group so _create_chunk places the slot ID
+    # Put the viewed STATE group at index 1 so the lookup must forward the group id
+    # and read the active cache rather than _request_id_to_state_index.
+    empty_state_lg = SimpleNamespace(kind=CacheKind.STATE, pool_views=[])
     mamba_lg = SimpleNamespace(kind=CacheKind.STATE, pool_views=[object()])
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = manager
     transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=32)
-    transceiver._page_table = SimpleNamespace(layer_groups=[mamba_lg])
+    transceiver._page_table = SimpleNamespace(layer_groups=[empty_state_lg, mamba_lg])
     request = _make_v2_prompt_request(123, [])
 
     chunk = transceiver._create_chunk(request)
 
-    # Slot index 7 should be in the STATE group's block_ids
-    assert chunk.block_ids_per_layer_groups[0][0] == 7
+    assert chunk.block_ids_per_layer_groups[0].tolist() == []
+    assert chunk.block_ids_per_layer_groups[1].tolist() == [7]
     manager.get_state_indices.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "manager_cls, expected",
+    [
+        (MambaHybridCacheManagerV2, True),
+        (MixedMambaHybridCacheManager, True),
+        (CppMambaHybridCacheManager, True),
+        (MambaCacheManager, True),
+        (PythonMambaCacheManager, True),
+        (KVCacheManager, False),
+        (KVCacheManagerV2, False),
+    ],
+)
+def test_cache_keeps_recurrent_state_flag_mro(manager_cls: type, expected: bool) -> None:
+    """Every V1/V2 recurrent cache manager class reports keeps_recurrent_state through MRO."""
+    from tensorrt_llm._torch.pyexecutor.resource_manager import cache_keeps_recurrent_state
+
+    assert cache_keeps_recurrent_state(manager_cls) is expected
+    assert cache_keeps_recurrent_state(object.__new__(manager_cls)) is expected
 
 
 @pytest.mark.parametrize(
@@ -3765,6 +3793,7 @@ def _live_quota_floor_stub(
     pp_size: int = 1,
     gen_preemption_headroom: int = 0,
     spec_config: MTPDecodingConfig | None = None,
+    min_reserved_dummy_slots: int = 0,
 ) -> MambaHybridCacheManagerV2:
     """A V2 hybrid manager stub for live GPU-quota checks. No CUDA."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
@@ -3781,8 +3810,10 @@ def _live_quota_floor_stub(
     mgr.ssm_bytes = 64
     mgr.conv_bytes = 32
     mgr.spec_config = spec_config
-    mgr._num_reserved_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-        spec_config, max_batch_size
+    mgr._min_reserved_dummy_slots = min_reserved_dummy_slots
+    mgr._num_reserved_dummy_slots = max(
+        _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size),
+        min_reserved_dummy_slots,
     )
     mgr.tokens_per_block = 32
     mgr.num_local_layers = 2
@@ -3895,6 +3926,16 @@ def test_v2_hybrid_quota_search_recomputes_dummy_slots_per_batch_size():
     # The search must not leave the configured state mutated.
     assert mgr.max_batch_size == 2
     assert mgr._num_reserved_dummy_slots == 2
+
+    # Explicit reservation above the default padding count stays as a floor during search.
+    reserved_mgr = _live_quota_floor_stub(max_batch_size=4, min_reserved_dummy_slots=3)
+    reserved_one = _live_quota_floor_stub(max_batch_size=1, min_reserved_dummy_slots=3)
+    assert reserved_mgr._num_reserved_dummy_slots == 3
+    assert reserved_one._num_reserved_dummy_slots == 3
+    reserved_quota = reserved_one._minimum_live_gpu_quota()
+    assert reserved_mgr._largest_max_batch_size_for_gpu_quota(reserved_quota) == 1
+    assert reserved_mgr.max_batch_size == 4
+    assert reserved_mgr._num_reserved_dummy_slots == 3
 
 
 @skip_no_cuda
@@ -6338,7 +6379,24 @@ def test_v2_hybrid_private_ssm_buffer_uses_buffer_group_lookups():
         assert mgr.get_state_indices([123], [False]) == [
             kv_cache.get_ssm_block_base_index(required)
         ]
+        assert mgr.get_request_state_slot(123, required) == (
+            kv_cache.get_ssm_block_base_index(required)
+        )
+        assert mgr.get_request_state_slot(123, private) == (
+            kv_cache.get_ssm_block_base_index(private)
+        )
+        assert mgr.get_request_state_slot(123, attention) is None
+        assert mgr.get_request_state_slot(999999, required) is None
         assert kv_cache.get_ssm_block_base_index(private) >= 0
+        # Verify group-id dispatch directly even when both pools allocate slot 0 for a single request.
+        original_kv_cache = mgr.kv_cache_map[123]
+        try:
+            mgr.kv_cache_map[123] = _SlotCache({required: 11, private: 29})
+            assert mgr.get_request_state_slot(123, required) == 11
+            assert mgr.get_request_state_slot(123, private) == 29
+            assert mgr.get_request_state_slot(123, attention) is None
+        finally:
+            mgr.kv_cache_map[123] = original_kv_cache
         private_view = mgr._get_state_buffer(0, private_role, torch.uint8, [256])
         num_private_pages = mgr.impl.get_page_index_upper_bound(LayerId(0), private_role)
         assert private_view.shape[0] == num_private_pages // mgr.impl.get_page_index_scale(
@@ -6595,6 +6653,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1
+    mgr._min_reserved_dummy_slots = 0
     # No speculative config: one CUDA-graph padding dummy slot, as set above. The
     # quota error's max_batch_size search recomputes the slots from it.
     mgr.spec_config = None
@@ -6943,13 +7002,15 @@ _KDA_REPLAY_BUFFERS = (
 
 
 class _SlotCache:
-    """A V2 KV cache stand-in that reports one SSM slot and can be suspended."""
+    """A V2 KV cache stand-in that reports per-group SSM slots and can be suspended."""
 
-    def __init__(self, slot: int) -> None:
+    def __init__(self, slot: int | dict[int, int]) -> None:
         self.slot = slot
         self.is_active = True
 
-    def get_ssm_block_base_index(self, _layer_group_id) -> int:
+    def get_ssm_block_base_index(self, layer_group_id: int) -> int:
+        if isinstance(self.slot, dict):
+            return self.slot.get(int(layer_group_id), -1)
         return self.slot
 
     def suspend(self) -> None:
@@ -6977,6 +7038,7 @@ def _v2_kda_replay_stub(num_slots=4, manager_cls=KimiK3HybridCacheManager, draft
     mgr._dummy_request_mask_host = torch.zeros(num_slots, dtype=torch.bool)
     mgr.kv_cache_map = {}
     mgr.ssm_layer_group_id = 0
+    mgr.impl = SimpleNamespace(buffer_grouping=[()])
     mgr._kda_replay.prev_num_accepted_tokens = torch.zeros(num_slots, dtype=torch.int32)
     for name in _KDA_REPLAY_BUFFERS:
         setattr(mgr._kda_replay, name, torch.zeros(1, num_slots, 2, 4))
@@ -7116,6 +7178,7 @@ def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
 
     mgr.suspend_request(request)
     assert (1 in mgr._request_id_to_state_index) == seeded
+    assert mgr.get_request_state_slot(1, mgr.ssm_layer_group_id) is None
     assert mgr._kda_replay.seed_on_resume == (set() if seeded else {1})
     assert not mgr.kv_cache_map[1].is_active
     if not seeded:
@@ -7125,6 +7188,9 @@ def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
 
     mgr.kv_cache_map[1].slot = 2
     mgr.kv_cache_map[1].is_active = True
+    # Before _setup_state_indices refreshes _request_id_to_state_index, the active
+    # cache already holds the resumed slot.
+    assert mgr.get_request_state_slot(1, mgr.ssm_layer_group_id) == 2
     mgr.all_conv_states[0][2] = window
     mgr._setup_state_indices([request], num_contexts=0)
     if seeded:

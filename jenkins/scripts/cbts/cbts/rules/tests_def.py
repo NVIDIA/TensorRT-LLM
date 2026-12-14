@@ -17,7 +17,8 @@ Handles any path under `tests/` whose first component (after the
 `tests/integration/defs/` strip) appears in some YAML entry's namespace.
 For `test_*.py` files, AST scope mapping yields function-level anchors
 (`file::TestC::test_m`) when every changed line lands in a pytest scope;
-otherwise file-level. For Python helpers, direct static imports identify
+otherwise file-level. L0 tests that import a changed test module are also
+selected. For Python helpers, direct static imports identify
 their test-file consumers. Ambiguous helpers and other non-test paths
 (conftest and data files) walk up enclosing directories to the narrowest
 YAML-covered ancestor.
@@ -398,6 +399,15 @@ class TestsDefRule(Rule):
             repo_root / DEFS_GIT_PREFIX,
             module_prefixes=("tests.integration.defs", "defs"),
         )
+        self._test_module_references = RepositoryReferenceIndex(
+            repo_root,
+            module_prefixes=(
+                "tests",
+                "tests.unittest",
+                "tests.integration",
+                "tests.integration.defs",
+            ),
+        )
         self._total_blocks = len(yaml_index.blocks)
         self._acc_class_indexes: Optional[tuple[dict[str, list[str]], dict[str, list[str]]]] = None
         self._acc_reference_consumers: dict[str, set[str]] = {}
@@ -693,6 +703,13 @@ class TestsDefRule(Rule):
             yaml_path = self.yaml_index.git_path_to_yaml_key(git_path)
             qa_perf = git_path in QA_PERF_HARNESS_SOURCES
             basename = PurePosixPath(git_path).name
+            is_test_module = basename.startswith("test_") and basename.endswith(".py")
+            importer_anchors = []
+            if is_test_module:
+                for path in sorted(self._test_module_references.static_importer_paths(git_path)):
+                    if path.startswith("tests/") and PurePosixPath(path).name.startswith("test_"):
+                        if anchor := self.yaml_index.git_path_to_yaml_key(path):
+                            importer_anchors.append(anchor)
             if (
                 not qa_perf
                 and git_path.startswith(DEFS_GIT_PREFIX)
@@ -714,13 +731,10 @@ class TestsDefRule(Rule):
                 if not qa_blocks:
                     # Without the CPU harness test, narrowing cannot protect QA execution.
                     return None
-            if yaml_path is None and not qa_perf:
-                base = git_path.rsplit("/", 1)[-1]
-                if base.startswith("test_") and base.endswith(".py"):
-                    # Standalone test_*.py not referenced by any L0 YAML —
-                    # pytest doesn't auto-import test files into other
-                    # tests, so this file's edits can't affect what L0
-                    # runs. Claim as noop contribution.
+            if yaml_path is None and not qa_perf and not importer_anchors:
+                if is_test_module:
+                    # An unregistered test module with no identified L0 importer
+                    # contributes no test anchors.
                     handled.add(git_path)
                     no_match.add(git_path)
                     continue
@@ -760,7 +774,9 @@ class TestsDefRule(Rule):
                 ]
                 if whole_file:
                     anchors = list(dict.fromkeys([*anchors, *group_anchors]))
-                file_bf, _ = lookup_paths_into_block_filters(self.yaml_index, anchors)
+                file_bf, _ = lookup_paths_into_block_filters(
+                    self.yaml_index, [*anchors, *importer_anchors]
+                )
                 if group_anchors and not whole_file:
                     group_bf, _ = lookup_paths_into_block_filters(self.yaml_index, group_anchors)
                     for key, prefixes in group_bf.items():
