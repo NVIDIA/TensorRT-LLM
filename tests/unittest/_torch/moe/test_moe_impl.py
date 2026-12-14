@@ -4501,7 +4501,7 @@ def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatc
     mpi_comm = MagicMock()
     mpi_comm.Get_rank.return_value = 1
     mpi_comm.Get_size.return_value = 4
-    mpi_comm.bcast.return_value = ("model-host", 29501, False, None)
+    mpi_comm.bcast.return_value = ("model-host", 29501, False, None, None)
     store = MagicMock()
     tcp_store = MagicMock(return_value=store)
     init_process_group = MagicMock()

@@ -83,7 +83,7 @@ def test_mpi_root_broadcasts_routable_address_via_get_local_ip(
     assert tcp_store.call_args.kwargs["is_master"] is True
     assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
     assert tcp_store.call_args.kwargs["wait_for_workers"] is False
-    comm.bcast.assert_called_once_with(("10.20.30.40", 23456, False, None), root=0)
+    comm.bcast.assert_called_once_with(("10.20.30.40", 23456, False, None, None), root=0)
     assert os.environ["MASTER_ADDR"] == ""
     assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
@@ -120,7 +120,7 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
 
 
 def test_mpi_nonroot_uses_broadcast_address(monkeypatch, process_group):
-    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456, False, None))
+    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456, False, None, None))
     discover = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
     open_socket = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous port"))

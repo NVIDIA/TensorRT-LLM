@@ -71,12 +71,11 @@ def _create_mpi_tcp_store(
         store_kwargs["use_libuv"] = False
     if rank == 0:
         try:
-            launcher_addr = (
-                os.environ["MASTER_ADDR"].strip()
-                if prefer_launcher_addr and _has_matching_launcher_env(rank, world_size)
-                else None
+            launcher_endpoint = (
+                _matching_launcher_endpoint(rank, world_size) if prefer_launcher_addr else None
             )
-            addr = launcher_addr if launcher_addr is not None else resolve_host()
+            addr = launcher_endpoint[0] if launcher_endpoint is not None else resolve_host()
+            launcher_port = launcher_endpoint[1] if launcher_endpoint is not None else None
             loopback = _is_loopback_address(addr)
             store = dist.TCPStore(
                 addr,
@@ -87,10 +86,22 @@ def _create_mpi_tcp_store(
                 wait_for_workers=False,
                 **store_kwargs,
             )
-            payload = (addr, store.port, loopback, None)
+            payload = (
+                (addr, store.port, loopback, launcher_port, None)
+                if prefer_launcher_addr
+                else (addr, store.port, loopback, None)
+            )
         except Exception as err:
-            payload = (None, None, False, repr(err))
-    host, port, loopback, error = comm.bcast(payload, root=0)
+            payload = (
+                (None, None, False, None, repr(err))
+                if prefer_launcher_addr
+                else (None, None, False, repr(err))
+            )
+    if prefer_launcher_addr:
+        host, port, loopback, root_launcher_port, error = comm.bcast(payload, root=0)
+    else:
+        host, port, loopback, error = comm.bcast(payload, root=0)
+        root_launcher_port = None
     if error is not None:
         raise RuntimeError(
             f"[{tag}] rank 0 could not host the torch.distributed rendezvous store: {error}"
@@ -108,32 +119,45 @@ def _create_mpi_tcp_store(
                 f"Map rank 0's hostname to a routable address."
             )
     if store is None:
+        peer_endpoint = (
+            _matching_launcher_endpoint(rank, world_size)
+            if prefer_launcher_addr and root_launcher_port is not None
+            else None
+        )
+        peer_host = (
+            peer_endpoint[0]
+            if peer_endpoint is not None and peer_endpoint[1] == root_launcher_port
+            else host
+        )
         store = dist.TCPStore(
-            host,
+            peer_host,
             port,
             world_size,
             is_master=False,
             timeout=default_pg_timeout,
             **store_kwargs,
         )
+        host = peer_host
     return store, host, port
 
 
-def _has_matching_launcher_env(rank: int, world: int) -> bool:
-    """True when the process environment carries a valid rendezvous for (rank, world)."""
+def _matching_launcher_endpoint(rank: int, world: int) -> tuple[str, int] | None:
+    """Return ``(master_addr, master_port)`` when env matches ``(rank, world)``, else None."""
     master_addr = os.environ.get("MASTER_ADDR", "").strip()
     master_port = os.environ.get("MASTER_PORT", "").strip()
     env_rank = os.environ.get("RANK", "").strip()
     env_world = os.environ.get("WORLD_SIZE", "").strip()
     if not (master_addr and master_port and env_rank and env_world):
-        return False
+        return None
     try:
         port = int(master_port)
         parsed_rank = int(env_rank)
         parsed_world = int(env_world)
     except ValueError:
-        return False
-    return 0 < port <= 65535 and parsed_rank == rank and parsed_world == world
+        return None
+    if not (0 < port <= 65535 and parsed_rank == rank and parsed_world == world):
+        return None
+    return master_addr, port
 
 
 def init_torch_distributed(
@@ -347,7 +371,7 @@ def ensure_lamport_torch_distributed(
         comm = None
         use_launcher_env = True
 
-    if use_launcher_env and _has_matching_launcher_env(rank, world):
+    if use_launcher_env and _matching_launcher_endpoint(rank, world) is not None:
         init_torch_distributed(
             backend="nccl",
             rank=rank,

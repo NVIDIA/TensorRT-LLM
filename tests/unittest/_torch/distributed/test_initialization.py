@@ -49,6 +49,14 @@ def _set_mock_mpi_comm(monkeypatch: pytest.MonkeyPatch, comm: Mock) -> None:
     monkeypatch.setattr(utils, "mpi_comm", lambda c=comm: c)
 
 
+def _apply_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]) -> None:
+    for key, val in env.items():
+        if val is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, val)
+
+
 def _run_root_and_peer(
     monkeypatch,
     caller_rank0,
@@ -56,6 +64,8 @@ def _run_root_and_peer(
     *,
     root_host: str = "loopback-host",
     peer_host: str = "loopback-host",
+    root_env: dict[str, str | None] | None = None,
+    peer_env: dict[str, str | None] | None = None,
 ) -> tuple[dist.TCPStore, dist.TCPStore]:
     """Run rank 0 then rank 1 with real TCPStore creation and return both stores."""
     captured_stores: list[dist.TCPStore] = []
@@ -69,6 +79,8 @@ def _run_root_and_peer(
         dist, "init_process_group", lambda **kwargs: captured_stores.append(kwargs.get("store"))
     )
 
+    if root_env is not None:
+        _apply_env(monkeypatch, root_env)
     comm_rank0 = _mock_comm(rank=0, world=2, bcast=_bcast_root)
     comm_rank0.allgather.side_effect = lambda _name: [root_host, peer_host]
     monkeypatch.setattr(socket, "gethostname", lambda: root_host)
@@ -79,6 +91,8 @@ def _run_root_and_peer(
     assert isinstance(root_store, dist.TCPStore)
     assert root_store.host == "127.0.0.1"
 
+    if peer_env is not None:
+        _apply_env(monkeypatch, peer_env)
     comm_rank1 = _mock_comm(rank=1, world=2, bcast=lambda _val, root: broadcast_payload[0])
     comm_rank1.allgather.side_effect = lambda _name: [root_host, peer_host]
     monkeypatch.setattr(socket, "gethostname", lambda: peer_host)
@@ -113,6 +127,8 @@ def _tcp_store_supports_libuv() -> bool:
 
 def test_lamport_reused_worker_uses_distinct_tcp_stores_and_fresh_namespaces(monkeypatch):
     """Repeated Lamport inits under stale launcher env get distinct real TCPStore ports."""
+    if not _tcp_store_supports_libuv():
+        monkeypatch.setenv("USE_LIBUV", "0")
     for key, val in {
         "MASTER_ADDR": "127.0.0.2",
         "MASTER_PORT": "62792",
@@ -165,7 +181,7 @@ def test_lamport_split_model_comm_uses_subcomm_fresh_store(monkeypatch, env_rank
         monkeypatch.setenv(key, val)
 
     sub_comm = _mock_comm(
-        rank=1, world=4, bcast=lambda _val, root: ("10.0.0.10", 41234, False, None)
+        rank=1, world=4, bcast=lambda _val, root: ("10.0.0.10", 41234, False, None, None)
     )
     _set_mock_mpi_comm(monkeypatch, sub_comm)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
@@ -179,6 +195,10 @@ def test_lamport_split_model_comm_uses_subcomm_fresh_store(monkeypatch, env_rank
     glm_lamport.ensure_process_group(rank=1, world=4)
 
     sub_comm.bcast.assert_called_once_with(None, root=0)
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.0.0.10", 41234, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
     init_pg.assert_called_once_with(
         backend="nccl",
         rank=1,
@@ -265,6 +285,104 @@ def test_rank_zero_mpi_launcher_addr_selection(
         device_id=torch.device("cuda", 0),
         store=fake_store,
     )
+
+
+@pytest.mark.parametrize(
+    ("root_env", "peer_env", "expected_peer_host"),
+    [
+        (
+            {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500", "RANK": "0", "WORLD_SIZE": "2"},
+            {"MASTER_ADDR": "127.0.0.2", "MASTER_PORT": "29500", "RANK": "1", "WORLD_SIZE": "2"},
+            "127.0.0.2",
+        ),
+        (
+            {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": None, "RANK": "0", "WORLD_SIZE": "2"},
+            {
+                "MASTER_ADDR": "unrelated.invalid",
+                "MASTER_PORT": "29500",
+                "RANK": "1",
+                "WORLD_SIZE": "2",
+            },
+            "127.0.0.1",
+        ),
+        (
+            {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500", "RANK": "0", "WORLD_SIZE": "2"},
+            {
+                "MASTER_ADDR": "unrelated.invalid",
+                "MASTER_PORT": "29501",
+                "RANK": "1",
+                "WORLD_SIZE": "2",
+            },
+            "127.0.0.1",
+        ),
+        (
+            {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500", "RANK": "0", "WORLD_SIZE": "2"},
+            {
+                "MASTER_ADDR": "unrelated.invalid",
+                "MASTER_PORT": "29500",
+                "RANK": "0",
+                "WORLD_SIZE": "1",
+            },
+            "127.0.0.1",
+        ),
+    ],
+    ids=[
+        "matching_alias",
+        "root_rejected_launcher",
+        "mismatched_launcher_port",
+        "stale_peer_world",
+    ],
+)
+def test_mpi_peer_launcher_addr_follows_root_broadcast(
+    monkeypatch, root_env, peer_env, expected_peer_host
+):
+    """Peers use their launcher alias only when rank 0 accepted the same launcher port."""
+    if not _tcp_store_supports_libuv():
+        monkeypatch.setenv("USE_LIBUV", "0")
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(socket, "gethostbyname", lambda _name: "127.0.0.1")
+    monkeypatch.setattr(initialization, "default_pg_timeout", timedelta(seconds=2))
+
+    root_store, peer_store = _run_root_and_peer(
+        monkeypatch,
+        lambda: glm_lamport.ensure_process_group(rank=0, world=2),
+        lambda: glm_lamport.ensure_process_group(rank=1, world=2),
+        root_env=root_env,
+        peer_env=peer_env,
+    )
+    assert peer_store.host == expected_peer_host
+    assert peer_store.port == root_store.port
+    root_store.set("alias_check", "ok")
+    assert peer_store.get("alias_check") == b"ok"
+
+
+def test_lamport_root_store_failure_propagates_to_all_ranks(monkeypatch):
+    """Launcher-aware rank-0 store failures broadcast cleanly and raise RuntimeError on all ranks."""
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(socket, "gethostbyname", lambda _name: "127.0.0.1")
+    monkeypatch.setattr(dist, "TCPStore", Mock(side_effect=RuntimeError("bind failed")))
+    init_pg = Mock()
+    monkeypatch.setattr(dist, "init_process_group", init_pg)
+
+    broadcast_payload: list[object] = []
+
+    def _bcast_root(value, root):
+        broadcast_payload.append(value)
+        return value
+
+    _set_mock_mpi_comm(monkeypatch, _mock_comm(rank=0, world=2, bcast=_bcast_root))
+    with pytest.raises(RuntimeError, match=r"rank 0 could not host.*bind failed"):
+        glm_lamport.ensure_process_group(rank=0, world=2)
+
+    assert len(broadcast_payload) == 1
+    _set_mock_mpi_comm(
+        monkeypatch, _mock_comm(rank=1, world=2, bcast=lambda _val, root: broadcast_payload[0])
+    )
+    with pytest.raises(RuntimeError, match=r"rank 0 could not host.*bind failed"):
+        glm_lamport.ensure_process_group(rank=1, world=2)
+    init_pg.assert_not_called()
 
 
 @pytest.mark.parametrize("mpi_mode", ["singleton_mpi", "disabled_mpi", "uninitialized_mpi"])
