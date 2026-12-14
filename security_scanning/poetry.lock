@@ -388,6 +388,108 @@ files = [
 ]
 
 [[package]]
+name = "backports-zstd"
+version = "1.9.0"
+description = "Backport of compression.zstd"
+optional = false
+python-versions = "<3.14,>=3.10"
+groups = ["main"]
+files = [
+    {file = "backports_zstd-1.9.0-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:c003c9986dd81d61791ef470e78849f448569cdb8a75272451b1848da46ff648"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:5f7cfc43d54911aa323bfd136b89821377cc523ca1a6e0b8762aeed9e508c185"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:c934435f6b4caa4412583726de2633a1d6699b915b65c19c4fcea9951a31a7ad"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f0a21f525b5c393cda0c615412b49694dbec2567f8ae0967260464ebb8227ee5"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:1eb0f1cbafb24a55ec2a4a4bc789fd57add197bacb76de13f173f9b967c18eb3"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-manylinux2014_s390x.manylinux_2_17_s390x.manylinux_2_28_s390x.whl", hash = "sha256:a5196c16653d71f1824f9f7a781af51ea9ec3e5e5e5d995461be0cbdc6e78347"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a4448b34962974b0b4359511c7df4e937604afb1b94472f16a3829897b6938f7"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:a20b70180e18e707df39cfee32c1826e69ee1efbb6ada0f40f10039903cc9c5b"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-musllinux_1_2_aarch64.whl", hash = "sha256:39e2f8f2ffd92173a2578574ec5cf90a8b800b4e09dd54112df1582c706ae29a"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-musllinux_1_2_i686.whl", hash = "sha256:366af484a2b7d296c38d1b5c2ab898b67526167c3a27f3ead1a2a3ab52bc5787"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-musllinux_1_2_ppc64le.whl", hash = "sha256:1f3834e171e1c2cb3a5fba74a3001274ba0ed17ee85571859d3420c17419485c"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-musllinux_1_2_riscv64.whl", hash = "sha256:bd2239596d069e256d4273b13d4531575e443a49147e2ec969de2aaf76fcd8e7"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-musllinux_1_2_s390x.whl", hash = "sha256:3649fa3bcc943bf2cb9217b52876c4e9b7d1616a4ad23adbd2cd3769acfb1fef"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:9ced3f6f35a68943b4b0b922b64e06ca8f5c81d347c747e2b5249136063d411b"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-win32.whl", hash = "sha256:49c2865524cfc93697deb5bae44bc491a050ed936c765167f310184931bd6788"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-win_amd64.whl", hash = "sha256:6c699683ee888f0d14be50a2c4194286e3886f7411541944541764677025e732"},
+    {file = "backports_zstd-1.9.0-cp310-cp310-win_arm64.whl", hash = "sha256:374455c10675094a6f5c240364633e525ba02d512902c300cd9521bc6a9ee6dc"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:e011b64bbd0e0727a413c0dd31b00e61a78038648966978854ac9daad2461212"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:76364e1cc779d88becd975785bac3a259ea6148710496d4a7a0b9c47c8fed6b3"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:9fff68301edd021b887c7e9d6594eaffeeba2e57bf32db2c3fc4ec64f24c70de"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:00fce7acbe9c9a7a9548367e93a3f6ba14d400ef2bbe634d81ccda30e0297105"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:f644522f3fc562a4ce270e40959621f554af936301d0ba3265e7b39718533847"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-manylinux2014_s390x.manylinux_2_17_s390x.manylinux_2_28_s390x.whl", hash = "sha256:2ba31daf517140ce270fbce2b5caaeab0f0d43797726dfb87893dff78752e709"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fe96329225c7957a3f7c552c8fe75c9478dd1cf48cb45572db43087b31a94c0b"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:872662daa1000f0c178273559a345324cbf140459566cc9e1169e0c6cadb6050"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:be4971bbb67d1f15238ecc413c6d35d0ed18f0c0b3b75eff761dd5f104f2c786"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-musllinux_1_2_i686.whl", hash = "sha256:8677a7450995193ab855c9d7f372f74d2308dd3d0e37fe6b0461dcc52bfba0c1"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-musllinux_1_2_ppc64le.whl", hash = "sha256:ef6240a914af50a57db6594eca2a73b474425d687ae7768ec54f23bdd1a6b57b"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-musllinux_1_2_riscv64.whl", hash = "sha256:5805885fa13e911474578c1ac318b7ece0c75895c6f6054f0b87d56c77a6fbc4"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-musllinux_1_2_s390x.whl", hash = "sha256:de5ffc11dd6a156093d8b58028d3895ba737f74f077684954ae4c5caf7f48401"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:ffa80a482bd4cce22befabc48f326ebac6dcb70a22b315612c13a642bef2c270"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-win32.whl", hash = "sha256:05b68323d448d3882b6a45904de011f41e0484b4dee9d897efbd106a29961c3e"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-win_amd64.whl", hash = "sha256:c3b5d132d0634a1c840aac1f953cd6c8e6d33f2ca3d020286e06375c0cd576c6"},
+    {file = "backports_zstd-1.9.0-cp311-cp311-win_arm64.whl", hash = "sha256:58064dca4a154d6f947f48245a1fdaafd214088eed02393aea4048ec93e1aa01"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:9b81b4ad566c338eaea844edeacd9b93d89383ea2bc184ad4bbf7362a04a08e3"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:8b1de28c01cd0fb0e51bd818409c8ff55aadff618780b35c461fd81be215280d"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:4587d07312bda1e3d421b07c4b9909eaf83261d2ed88fdbc24b24add76b66372"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:de9f13201ddeb311cc6674a2306468157c800ca494f5683f96c8f277b09dc79f"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:8fe53ae89d764376163a7a3e607a1a80b468347dac7b2e024d09baad9f10d618"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-manylinux2014_s390x.manylinux_2_17_s390x.manylinux_2_28_s390x.whl", hash = "sha256:1078621b3bdfd132b552c922fddde9f6761e16ea79292767d8f2b10dccc29959"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:30d3589e6aeee6253a06333efc5452b8eef96e8f2deca6c6fea532bcf01eed32"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:88a2f70255624e3dfd9f8fa099d26960eaea0e25b1617e2a72802e19ae89e715"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:511891cd742bb3882e6a551a51fef2b6b8eafb3b7894f9292adb8fc5730e8707"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:9f1074eac1af3e6a6201d8abc28933a80d46b8fd0daf8921fac61d93754f3d84"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_ppc64le.whl", hash = "sha256:86047dd13835f18a3b158ced6dc643b767a0538cd41241b598fae2c8b6e91c2b"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_riscv64.whl", hash = "sha256:44ff12e77bec8be9aa609b04cce5d3722da380db56a5db760fe4b379e1cbfe4e"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_s390x.whl", hash = "sha256:893844fb34f79983db53a317f5d575f1132a0ade3e8fb8955765299d136eba68"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:591e0b53fac82afea1835d512e7a8002814f6c1807f3d962c429a35a52befdfd"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-win32.whl", hash = "sha256:d9bc4a86af1eacda9f8925823147559b1ab74dc78b826cdb54de9a4ab074b8f2"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-win_amd64.whl", hash = "sha256:5deb0144ceaa8f37cfbe3a41dafe421473ab2c99a48f72ffe5ec94bb7bcdfd38"},
+    {file = "backports_zstd-1.9.0-cp312-cp312-win_arm64.whl", hash = "sha256:37cccc752ecbaa2cdda9a88cb9fc4739fa1d3374903d2d8e057e6d4e931a9d21"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-android_24_arm64_v8a.whl", hash = "sha256:89152e0c96d601fea37c003d7895d5948d074caac74a2628c62d075639aae12e"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-android_24_x86_64.whl", hash = "sha256:bac54cb06378e73b086c29e24f6788d2e10cd56e78dacc96d3c7fb7f052648e9"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-ios_13_0_arm64_iphoneos.whl", hash = "sha256:9a4dfee7476b91484ab88f9cf4a5f5b3936e756da237de2711e92d7920a6b20b"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-ios_13_0_arm64_iphonesimulator.whl", hash = "sha256:4e89146c698dd8cb4907f2309824253addda70f59104a2367381c21d8c7239ef"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-ios_13_0_x86_64_iphonesimulator.whl", hash = "sha256:cda2d60849adbc46bf635ba0c00465ee344278452c2a0ed22fa4cecf2c1dce47"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:b6ebb6b0d9bec7bf8a9ecc369f2779467e38487881792d649436f47aa09bd363"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:c0c85868fff1fa41990d96841b97dd1167ca42a49eac914fe03d31a7d6bc1eb5"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:7127d6c40e56554cb8552a705dc17bdc9b419410961d033c88b2db3a5f02a952"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ce29c37de074b12122d983260b0eab49c306920e3c55da45bd91500480ee9572"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:ec825d4c9d883b15159c2a5393e1525cee33725894f6ac5bb75530cda4fca6a0"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-manylinux2014_s390x.manylinux_2_17_s390x.manylinux_2_28_s390x.whl", hash = "sha256:30640e7d1158e916b98520ec8a8da416094c28d104e9264a919d5445e597b4c6"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5a557737da63ece172a0d7265fda2818d2dfdb4f4764cf4ec996c6657f42da20"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:7a59b5bd86c9afe41f8d49bde225dd8b0541bb980c7794f346f6dd6d66ed4e6c"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:3d5c8c29480ab729a59a622b8e0175d6cd19293cafb85a5d1a970c4afb4020e4"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-musllinux_1_2_i686.whl", hash = "sha256:7b31950eee273da72c934a5e4ca068300edfff09c0bc36060c2f3a68b54574f1"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-musllinux_1_2_ppc64le.whl", hash = "sha256:3d7acedc81adfe45bce9f175ac56366973559a81bf2f225c00666ee34a3c432f"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-musllinux_1_2_riscv64.whl", hash = "sha256:d5793abd1e3bf5c47b488b437bf0e4ea8905193605ec0519f5e41df96f490112"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-musllinux_1_2_s390x.whl", hash = "sha256:fa1c1ed9a849cd80ec51aaa6fac0b1c5280b3a0cb39db76bf8d81b616cfac40d"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:dd28eb0c9c93507b379e09282812317e75bc92f56793af3de3dbd72ddf467171"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-win32.whl", hash = "sha256:c7ea932422f9903572ee10588e3b8d930e898a7e41bf3ccc2c8164eff6f88f88"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-win_amd64.whl", hash = "sha256:da8ca536da8c9e6b87d339914708fd815489aa44c6696022e5675d98dadbf65c"},
+    {file = "backports_zstd-1.9.0-cp313-cp313-win_arm64.whl", hash = "sha256:365ed6745662d83d05c80bbe676d39224130f0e342eaa993f1688d32336c41e7"},
+    {file = "backports_zstd-1.9.0-pp310-pypy310_pp73-macosx_10_15_x86_64.whl", hash = "sha256:8aaab7b7430d384d70e394f084e57790dd1a0270d209da46583586a7a8c07bc6"},
+    {file = "backports_zstd-1.9.0-pp310-pypy310_pp73-macosx_11_0_arm64.whl", hash = "sha256:39ff156c75fc4d6c5039060cbf4df82aea4f3b2b3595eadbb598c48abb35f6b5"},
+    {file = "backports_zstd-1.9.0-pp310-pypy310_pp73-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:0c002e4bc2f87e916658a2477db2169152d8a412eaa5ef67758d7eebb43b970b"},
+    {file = "backports_zstd-1.9.0-pp310-pypy310_pp73-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0f6ad8782c8527e10f059dc116f1c1d6f74db35f7b21d3601cf20e8bef9f8240"},
+    {file = "backports_zstd-1.9.0-pp310-pypy310_pp73-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:86dd34df9c4108a0e678b77774037e6c96a4bd1d3f716bfb4790d7eeac228180"},
+    {file = "backports_zstd-1.9.0-pp310-pypy310_pp73-win_amd64.whl", hash = "sha256:cc6c625392816741c4abce7a9912e4cd89f53a58f8691156b1e31e9b1977d620"},
+    {file = "backports_zstd-1.9.0-pp311-pypy311_pp80-macosx_10_15_x86_64.whl", hash = "sha256:5bc0cd0cdf33ad4e5f37dfc5400df154771c75e3dab519c0cfd6f5e3facd6cf7"},
+    {file = "backports_zstd-1.9.0-pp311-pypy311_pp80-macosx_11_0_arm64.whl", hash = "sha256:fea1e125ec01651357f2f7c0ae507848d66af5890ff258380b01e53d994fd8c0"},
+    {file = "backports_zstd-1.9.0-pp311-pypy311_pp80-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:350da3be924166d570054f098e5dfe81f6a5ef89c2e21cef7c2b622932b4fb9c"},
+    {file = "backports_zstd-1.9.0-pp311-pypy311_pp80-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f315f089cc562d35d0d360753a0b052796f48dc236f043f02dc68fad255574ad"},
+    {file = "backports_zstd-1.9.0-pp311-pypy311_pp80-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e56c28f4f70728421da561e3224c874bb4cac4ea75fdbb6e80e04031df488b22"},
+    {file = "backports_zstd-1.9.0-pp311-pypy311_pp80-win_amd64.whl", hash = "sha256:f3e3c2461840a17b12424cd2fe97437756426702089e39469402f0d12f826165"},
+    {file = "backports_zstd-1.9.0-pp312-pypy312_pp81-macosx_10_15_x86_64.whl", hash = "sha256:3c08c0fc4120f6f93592566075f87b02a63867fa8917b2169ed34a0ac846c0c2"},
+    {file = "backports_zstd-1.9.0-pp312-pypy312_pp81-macosx_11_0_arm64.whl", hash = "sha256:3cc97ebf49c6dded060ba6491ea07e651cacd939fed38694fcba34f0773dd32d"},
+    {file = "backports_zstd-1.9.0-pp312-pypy312_pp81-manylinux2010_i686.manylinux_2_12_i686.manylinux_2_28_i686.whl", hash = "sha256:c0e1dc383e4be1245c6301040e75f6d663f18b1f793f1c95f0baa7d9f2b0f63b"},
+    {file = "backports_zstd-1.9.0-pp312-pypy312_pp81-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:41a590ce8383b78d582db270e0d425bafc07006b5317a17c28ec59472fba0f10"},
+    {file = "backports_zstd-1.9.0-pp312-pypy312_pp81-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:701c772f72e527987a8e081dde29982d4eec8a8b30f55f6f9f7b9c02c3bfcbab"},
+    {file = "backports_zstd-1.9.0-pp312-pypy312_pp81-win_amd64.whl", hash = "sha256:bf4e905da7fccf87372be9b8d38a62fa37090e037999ae49cc9761634d267d7d"},
+    {file = "backports_zstd-1.9.0.tar.gz", hash = "sha256:18d072683dbfb748642acb90a42a115d67486892828ef39601d1ccd35e7bbe66"},
+]
+
+[[package]]
 name = "blake3"
 version = "1.0.12"
 description = "Python bindings for the Rust blake3 crate"
@@ -1555,14 +1657,14 @@ standard-no-fastapi-cloud-cli = ["email-validator (>=2.0.0)", "fastapi-cli[stand
 
 [[package]]
 name = "filelock"
-version = "4.5.0"
+version = "4.5.3"
 description = "A platform independent file lock."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "filelock-4.5.0-py3-none-any.whl", hash = "sha256:a8ddb01559ffd4c9c946fca85ab44e6f02510d6274b95a6a6c465644b953fa36"},
-    {file = "filelock-4.5.0.tar.gz", hash = "sha256:1b2ac1aef79147ee7493314a3e2699cf5d84987f18880b3fd6454fbd16c65a7b"},
+    {file = "filelock-4.5.3-py3-none-any.whl", hash = "sha256:06886998a31a109eba424856c325ba935bc3a3d4c78e902b64a0179780f33ea9"},
+    {file = "filelock-4.5.3.tar.gz", hash = "sha256:d61a1ef06e7eb38e07eff592fc365bbb57e1811fc3f916cd571518a1f2743f60"},
 ]
 
 [[package]]
@@ -4307,36 +4409,36 @@ nvidia-cublas = "*"
 
 [[package]]
 name = "nvidia-cudnn-frontend"
-version = "1.35.0"
+version = "1.35.1"
 description = "NVIDIA cuDNN Frontend — Python and C++ Graph API with SOTA attention (SDPA / Flash Attention), MoE grouped GEMM fusions, and FP8/MXFP8 kernels for Hopper, Blackwell, and Rubin GPUs."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "nvidia_cudnn_frontend-1.35.0-cp310-cp310-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d36eb7a82a71736504ec28f5e928c71d5ae9fd3954a599b770f73d5ec8b3fa7f"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8ae0687636762378cf1043c92636a6bec93074d4ed32dabe53f4ab1129c5a88e"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp310-cp310-win_amd64.whl", hash = "sha256:52695a678656bd21edece22260a60d57d9772d065a55e0bed85ccdf16a080b0f"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:329c1e53b31547eeebc03f36c4e2cd64eb6056d7a27e0d8ee9db7cf82a522e1a"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a613d8cf3bc9bfc675474da5d7dd9081b21409ddc1d211163a82948ad6eb7c02"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp311-cp311-win_amd64.whl", hash = "sha256:1fcbc7a2d49b5897733e45aca4e7bbfd518787aaa2f563c2be28ab539d12b39d"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp311-cp311-win_arm64.whl", hash = "sha256:f30b0cfa5e9b68492e413255fc857ad86b3f7993cd9b4b171e8f928cd9cfc97b"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:51efbf040a66bdb08fe14c0fae19ac3ebd04d3b8f4fdd86acf0b818c1ad0a227"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:eed03fe9550ea4dd8b6413c6b412b22a9ec4a4c4f9cd5aacccd7626b34e12318"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp312-cp312-win_amd64.whl", hash = "sha256:4f42cb60889b9d021c01e2247adb91dfaac1b566a162bd0635117b35eb8aba6b"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp312-cp312-win_arm64.whl", hash = "sha256:9ab819f1b3852e79ad57226b47799bc26e4088a192c6ced4d72b923aed94852b"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9bc4d547ad5adb1d5485fc9127a83ac62c28cfa422fc89e0655577d4a108ec9e"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d9f278a4fabbfc210da51b6dd2f032d46e8d66b53495e6189cfa13d64bc493be"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp313-cp313-win_amd64.whl", hash = "sha256:b4bfc43d0e7816305c3223ed5111ea90c8615bf799f8080f24f018d6ae58cb1c"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp313-cp313-win_arm64.whl", hash = "sha256:3b0536b77bcd6ef55c1257940d869cc4aea6070688e2e845b459869aba34cf7f"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:74de87f1831818dd13036a867f063f9eb0f13947c4c7dcc79fb5db49b28a9717"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5260341422ae39e24a1e3c7fc752c8533b8b755f0288349473bf18cca1f90f9e"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314-win_amd64.whl", hash = "sha256:94085889a00ab6bbdb5ed20ceb23cabbbf4edd4710da584419871585d6728ec2"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314-win_arm64.whl", hash = "sha256:9df4693a99e0e60759a2063e3e7bec55f8eafc844c737dfe11b5d121ba66b951"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1a3e0223a27787d94f52a9e9216c7f4d4434402a15074b15c137e91a1d28d8d4"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:23829ba2c35e408499eb5ca103edec5579bcb2adab97833ca52d95c08d4239de"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314t-win_amd64.whl", hash = "sha256:7449e9fac7a2cbe7050b751e714336eacde267260bee981e809f22779740ecdf"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp314-cp314t-win_arm64.whl", hash = "sha256:bc5718c787e827dfd4249e19c872dccce3201808d4def18fb61fba99b2199015"},
-    {file = "nvidia_cudnn_frontend-1.35.0-cp315-cp315-win_arm64.whl", hash = "sha256:ce8ce0a683f09d2e149ada0333e095fce027a8cab36733bd9ef6be7df56dd398"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp310-cp310-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d550e1e715e582bac0d0d5b7a06dcf923175753f4cabe9bbbc77d1c7c6c45685"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b9e829120c542cf46b9409653688cc60d67c93da8de898c08ecca95392c56d97"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp310-cp310-win_amd64.whl", hash = "sha256:b58136840fe5336239eb28252dedc81a6aef81278bce859f41f25f59fe33065b"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1eef582b874093ac0b8015912376dcdb7bcbe9380ea47c4f2cbc8e165d2932a7"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fde19f36d52b93a2a99f01b7d6f3226a7bb1b36a82f27e7e044d261683a263a2"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp311-cp311-win_amd64.whl", hash = "sha256:bdfad4d893a50855980a6375f649bf16b6c4d096f929a723ee275e185d2b75ee"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp311-cp311-win_arm64.whl", hash = "sha256:03ee906a1242e4a28458994c47a503efe0fac22eb621684b17bf363df991f2a5"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a6d3025ba0589b990d2826cea7e5b8d1ee4cccd77dfa90b01ed7494b04eab0e4"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:77087c5d4a61f4a2003b754bd4a6d5033ae817dfa3affb07300a562940b2e219"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp312-cp312-win_amd64.whl", hash = "sha256:b879a78533ff16a0a2946df76185ef16495b44103b14ac49e88975e0c18ef93c"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp312-cp312-win_arm64.whl", hash = "sha256:00d51d9cc0c332bb9f7f4d85522f2b2303a26f7e3c0842f2fa02c090136aa17c"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:aa9b62610aecdfdb205bd579001390bb794528ea3701e4a40b0c11d17ec48a4f"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d5f0e53015e88796fd0d0974a573346027cb34270fbf3f5c6e3db9e0839e7532"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp313-cp313-win_amd64.whl", hash = "sha256:eb20a0036153ecea03a3c844ed43130efb6a5973b4001a8669f5e3d8710fbf2a"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp313-cp313-win_arm64.whl", hash = "sha256:e09ec097fc9c43918baf371980d34b1aa7195e086a9ec7c4d5c00d5519696da4"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e78fedcc3eca9bca768146fce9839ebe2cd745e0b55fb2141ad93f9cb5217d84"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c201dc6809319ff7800acefeae8bb5a4a3d456e98235045b1fb45d17c4926065"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314-win_amd64.whl", hash = "sha256:ac383cacbdfa7d3198ad8501dce15f9ee7aa9964ed0c7fd27f9f2cd6eea8f4a6"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314-win_arm64.whl", hash = "sha256:d082a51cb3bf2b1dbd36e2b444c295b4756b24e49d88ec37586b9191bc13468d"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ae44bea6f52541d5a71cbf659b9a94fbf88b75a85d39aa186edd5fea1efaed9b"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5b81e3b0b39a1a7a5304ed96bca47de0a201e3cc43e345698555d22416d5f9b3"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314t-win_amd64.whl", hash = "sha256:2a2355ab13cabac70ddc17f93a031f44d47fb8fb9ecad7bb46f27d801b96c590"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp314-cp314t-win_arm64.whl", hash = "sha256:c23f1cbe45ccfd02dc86ef7c83657a0ecd2f01284f64170fc71b23627648a5e4"},
+    {file = "nvidia_cudnn_frontend-1.35.1-cp315-cp315-win_arm64.whl", hash = "sha256:e1482289d1862cd1e8803a9ee55f344db3049e01040e51b7362707559a356cbc"},
 ]
 
 [package.dependencies]
@@ -4706,14 +4808,14 @@ test = ["pandas", "pytest", "setuptools"]
 
 [[package]]
 name = "openai"
-version = "3.66.0"
+version = "3.68.0"
 description = "The official Python library for the openai API"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "openai-3.66.0-py3-none-any.whl", hash = "sha256:8c7436cd737cc08dc33f6154f284065ebed17643ece9558982efa908fb76e794"},
-    {file = "openai-3.66.0.tar.gz", hash = "sha256:2764e304af68a61827c3f27f9e6aaf613fbdcad7c37a34b098f5a51e5fe4c934"},
+    {file = "openai-3.68.0-py3-none-any.whl", hash = "sha256:02f47b83d2cb76bc9b6717a41910d142ab5e99c5e1eeed66b1577bcb09f400aa"},
+    {file = "openai-3.68.0.tar.gz", hash = "sha256:a04a68c6806814da43fef48d889533437f7407b0ac676444447604b6032e006a"},
 ]
 
 [package.dependencies]
@@ -5794,31 +5896,31 @@ crypto = ["cryptography (>=3.4.0)"]
 
 [[package]]
 name = "pynvvideocodec"
-version = "2.2.4"
+version = "3.0.0"
 description = "pynvvideocodec (PyNvVideoCodec) is NVIDIA's Python library for hardware-accelerated video encode/decode on NVIDIA GPUs."
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "pynvvideocodec-2.2.4-cp310-cp310-manylinux_2_28_aarch64.whl", hash = "sha256:6fb3f279a78723ff1a21d8ca03953caaf6cce4a4ce0fcbbbcd566b22370c72a3"},
-    {file = "pynvvideocodec-2.2.4-cp310-cp310-manylinux_2_28_x86_64.whl", hash = "sha256:b9b0d5a6c009eae02f606aac4d7fe79264aa3a7890d945c45e74584bf02ab732"},
-    {file = "pynvvideocodec-2.2.4-cp310-cp310-win_amd64.whl", hash = "sha256:2010ba6cc45eced32182da70e0d15bf561ae83cf0ed95af54ebee2b588b7bd04"},
-    {file = "pynvvideocodec-2.2.4-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:1c3cd1ff54350c47c16464bdf0f7ca1991fa09a1b5ae77bc489e05830876ca71"},
-    {file = "pynvvideocodec-2.2.4-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:fa19da4df068341863c651ae72c1a29557bfd3b68f2e8297ccbce7c391d148d6"},
-    {file = "pynvvideocodec-2.2.4-cp311-cp311-win_amd64.whl", hash = "sha256:b61dc720fe7285e667dc30b3392bf3330c2d8ef108e9102cbdb5bee20e3cb923"},
-    {file = "pynvvideocodec-2.2.4-cp311-cp311-win_arm64.whl", hash = "sha256:aa52cd553f1c15a1f941b0cfc0bd3bcc8ad262d4dcfa1e42c63c9e04cb6209f2"},
-    {file = "pynvvideocodec-2.2.4-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:62f0bc339d465997e9a78c85f7f396b5c45fc938ea8300fabfa44d437246c763"},
-    {file = "pynvvideocodec-2.2.4-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:41ad2b4d010ed22eb46c849d3e792789ae06281f6b41767c1b25f76f130aee98"},
-    {file = "pynvvideocodec-2.2.4-cp312-cp312-win_amd64.whl", hash = "sha256:7bb8375be3987a3a9dfc2919894aa19784f4bffa2338bfe7686120ae50011446"},
-    {file = "pynvvideocodec-2.2.4-cp312-cp312-win_arm64.whl", hash = "sha256:fdac7f9d0b4e8291ff174f4cc567fea6ae1f7bd33e9d1ce5b2ec3e8a06ed5808"},
-    {file = "pynvvideocodec-2.2.4-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:2812d920651e19f3ed3f626e044c79471b20754b58ee9b9afebc71784e41def7"},
-    {file = "pynvvideocodec-2.2.4-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:25e64ae27327d1896343587a8632303ab0f9c984de6ab49c659221c70a8b0726"},
-    {file = "pynvvideocodec-2.2.4-cp313-cp313-win_amd64.whl", hash = "sha256:8bfa2fd929ccb030c47fa83b8fbea5c2d8acb6a217a035a58b1de92232c20118"},
-    {file = "pynvvideocodec-2.2.4-cp313-cp313-win_arm64.whl", hash = "sha256:b49d83411dd198df3dfdbcd222b29c8eea00414b94b8787c1099a6b2ed50a9df"},
-    {file = "pynvvideocodec-2.2.4-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:20edd9c9327b941b21eb365b51eafcbe3efffbcbfdcc9d9819a6e97a02f33050"},
-    {file = "pynvvideocodec-2.2.4-cp314-cp314-manylinux_2_34_aarch64.whl", hash = "sha256:179e2be80b6d77fc2f64f632f617b97f0743fdef4ba44a27e4c695d61153f346"},
-    {file = "pynvvideocodec-2.2.4-cp314-cp314-win_amd64.whl", hash = "sha256:c99c29ff5e86c66db7b25df8f4b433643599660de2749c9ec77008cf63aa12e1"},
-    {file = "pynvvideocodec-2.2.4-cp314-cp314-win_arm64.whl", hash = "sha256:085fe5c04ea7af6a742cc12e26419c00030b4c474084b9d92814d0eb9ac49f83"},
+    {file = "pynvvideocodec-3.0.0-cp310-cp310-manylinux_2_28_aarch64.whl", hash = "sha256:a70f0c474713ea269cdb780c4e5aa80562e0ca76848b253bd71d0eccd179a22f"},
+    {file = "pynvvideocodec-3.0.0-cp310-cp310-manylinux_2_28_x86_64.whl", hash = "sha256:ba33e3fdaf9e9045464ec70ad59146ef8af02c2bd195b69727733d47ad9e86a6"},
+    {file = "pynvvideocodec-3.0.0-cp310-cp310-win_amd64.whl", hash = "sha256:46629ee178b55b3026933b721e3c443754a90e62220f2d116da7221e9e29c168"},
+    {file = "pynvvideocodec-3.0.0-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:94c5b8b949f71fa1564129532590ad873da2375f34f07536ab16b7c9fa3db0b9"},
+    {file = "pynvvideocodec-3.0.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:b0397dd1cf9d703cd74a9c932963eb47bd9a28d5d55e67b68cc4f290a216a355"},
+    {file = "pynvvideocodec-3.0.0-cp311-cp311-win_amd64.whl", hash = "sha256:e3f6c1618ad7e07e133fb052c0e204f141fb203a4f614bdf7f0d0b7dc0a91a45"},
+    {file = "pynvvideocodec-3.0.0-cp311-cp311-win_arm64.whl", hash = "sha256:3fccff4443b5ff11b2c65cef7424c1a238b2db3c467e383b3ac2d41aa97ef5f7"},
+    {file = "pynvvideocodec-3.0.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:fc4e187b18fe222d5efed5cd61086bf6bdb85962db869ab4c61269b1a34a5112"},
+    {file = "pynvvideocodec-3.0.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:c914ebf8745be2fcc1d112e109ea76317478e6d46ed2946afe704cf2a7687f2f"},
+    {file = "pynvvideocodec-3.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:b0f68bd598b9f2db46e8e23abbf562d6c8c59c545135469859762fa909c168a7"},
+    {file = "pynvvideocodec-3.0.0-cp312-cp312-win_arm64.whl", hash = "sha256:ce864515416be64e28169bb81e95d10193eef0c98573fc28eee018a2a3ac3a8a"},
+    {file = "pynvvideocodec-3.0.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:9e9af00d190dc964c42fde9009e331cea58cdc528b0d0192c9bf18e043bab012"},
+    {file = "pynvvideocodec-3.0.0-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:2df3a54468fa1c35d62cc93204b1e82c07657e4b58738403a07c184526f6b837"},
+    {file = "pynvvideocodec-3.0.0-cp313-cp313-win_amd64.whl", hash = "sha256:0f7c3f226c73e9ccf91a57199d457b7b92f3899da8d9b121fe7a51b221b59088"},
+    {file = "pynvvideocodec-3.0.0-cp313-cp313-win_arm64.whl", hash = "sha256:9aa015cac696cb480a90932ee45b205df9292480ef555a29cf5fe4e9889f9254"},
+    {file = "pynvvideocodec-3.0.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:e258d25e95e5bd2ee6379ff725b7f878e79f14055d4153964a7b7b42716fe5d0"},
+    {file = "pynvvideocodec-3.0.0-cp314-cp314-manylinux_2_34_aarch64.whl", hash = "sha256:9bf4cbc01068a16c6235eff5293b51b47ccab2c9afba8ac6094c953b8dcf204a"},
+    {file = "pynvvideocodec-3.0.0-cp314-cp314-win_amd64.whl", hash = "sha256:833e6195e8fd1fe046e1857bd01f3017ec72c2e8a1c5cd092e7beeff530b89b3"},
+    {file = "pynvvideocodec-3.0.0-cp314-cp314-win_arm64.whl", hash = "sha256:3bf6275c86db2735ef9368d318451098e128df24b295ccd616473551f4b45010"},
 ]
 
 [[package]]
@@ -6824,14 +6926,14 @@ test = ["pytest"]
 
 [[package]]
 name = "sse-starlette"
-version = "3.7.1"
+version = "3.8.0"
 description = "SSE plugin for Starlette"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "sse_starlette-3.7.1-py3-none-any.whl", hash = "sha256:c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f"},
-    {file = "sse_starlette-3.7.1.tar.gz", hash = "sha256:9a8256e3e80a0fdc8d1dec14f2bb0b3f304c99f23a6d4d26c61ff50145761597"},
+    {file = "sse_starlette-3.8.0-py3-none-any.whl", hash = "sha256:c368af8b8ce94ec2d61fd4ac0fb9203c4278ca963db27f1d084906dea9b771f0"},
+    {file = "sse_starlette-3.8.0.tar.gz", hash = "sha256:cc5261ce8a4bb397131ea72b41cdc23b570c5aee279b66e08ee5e2a324094b65"},
 ]
 
 [package.dependencies]
@@ -7959,4 +8061,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "dced1aa1d8447b229e8218fdfbc84218016fc395bbfe269a3d0f4a2608fa909f"
+content-hash = "992bd1205e59b1d41e10c1f1564979df9678030f1a6cb4a3941786ee5002db60"

@@ -60,7 +60,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     RouterConfig,
     ServerRole,
 )
-from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, MemoryMonitorConfig
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
@@ -224,6 +224,11 @@ class ServeTestEnv:
             ),
             sleep_config=SimpleNamespace() if config.runtime_control else None,
             encode_only=config.role in (ServerRole.EMBEDDING, ServerRole.RERANK),
+            cache_transceiver_config=(
+                CacheTransceiverConfig(backend="DEFAULT")
+                if config.role in (ServerRole.CONTEXT, ServerRole.GENERATION)
+                else None
+            ),
             reasoning_parser=config.reasoning_parser,
             num_postprocess_workers=config.num_postprocess_workers,
             num_serve_frontends=config.num_serve_frontends,
