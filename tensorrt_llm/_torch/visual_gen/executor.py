@@ -30,6 +30,7 @@ from tensorrt_llm._torch.visual_gen.batching import (
 )
 from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
 from tensorrt_llm.bindings.internal import start_coordinator_watchdog
@@ -789,6 +790,10 @@ class DiffusionExecutor:
                             error_type=self.pipeline.classify_request_failure(e),
                         )
                     )
+            if isinstance(e, CeTransportUnrecoverableError):
+                # A live rank cannot safely reuse this group. Exiting the worker
+                # makes the coordinator retire its peers before another request.
+                raise
             # After the error response is queued: the report takes a while.
             self.memory_monitor.report_error(e)
 

@@ -24,6 +24,7 @@ import threading
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -111,6 +112,26 @@ def test_a_failed_request_is_reported_after_its_error_response(monkeypatch):
     response = executor.response_queue.get_nowait()
     assert response.request_id == 7 and "CUDA out of memory" in response.error_msg
     assert seen == [(torch.OutOfMemoryError, 1)]
+
+
+@pytest.mark.cpu_only
+def test_unrecoverable_ce_failure_exits_worker_after_error_response() -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    monitor = MagicMock()
+    executor = _executor(monitor)
+    failure = CeTransportUnrecoverableError("restart the process group")
+    executor.pipeline.run_inference = MagicMock(side_effect=failure)
+    request = SimpleNamespace(
+        request_id=7, batch_info=None, params=SimpleNamespace(extra_params=None)
+    )
+
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group"):
+        executor.process_request(request)
+
+    response = executor.response_queue.get_nowait()
+    assert response.request_id == 7 and response.error_msg == str(failure)
+    monitor.report_error.assert_not_called()
 
 
 @pytest.mark.cpu_only

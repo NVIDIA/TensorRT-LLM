@@ -25,7 +25,7 @@ import torch
 from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.logger import logger
 
-from .ce_transport import CeTransport
+from .ce_transport import CeTransport, CeTransportUnrecoverableError
 
 
 def _copy_head_stripe(
@@ -97,7 +97,7 @@ def ulysses_ce_exchange(
     if not groups or any(width < 1 for width in groups) or sum(groups) != local_heads:
         raise ValueError(f"Head groups must be positive and sum to {local_heads}, got {groups}")
     if transport.interrupted:
-        raise RuntimeError(
+        raise CeTransportUnrecoverableError(
             "Previous Ulysses exchange could not recover. Restart the process group."
         )
     plane_size = batch * sequence * dim
@@ -195,12 +195,20 @@ def ulysses_ce_exchange(
         if not transport.interrupted:
             raise
         if capturing:
-            raise RuntimeError("Ulysses graph capture failed. Restart the process group.") from exc
+            raise CeTransportUnrecoverableError(
+                "Ulysses graph capture failed. Restart the process group."
+            ) from exc
         # A peer may have reached the completion fence already. Report the original
         # failure before recovery, which then waits until the process-group deadline.
         logger.error(f"Rank {rank} interrupted its Ulysses exchange:\n{traceback.format_exc()}")
-        if not transport.recover():
-            raise RuntimeError(
+        try:
+            recovered = transport.recover()
+        except Exception as recovery_exc:
+            raise CeTransportUnrecoverableError(
+                "Ulysses exchange recovery failed. Restart the process group."
+            ) from recovery_exc
+        if not recovered:
+            raise CeTransportUnrecoverableError(
                 "Ulysses exchange could not recover. Restart the process group."
             ) from exc
         # A cached graph can replay directly on another stream after the exception.

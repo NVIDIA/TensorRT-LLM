@@ -25,6 +25,10 @@ from tensorrt_llm.logger import logger
 from .symm_mem_pool import SymmMemPool, probe_symmetric_memory
 
 
+class CeTransportUnrecoverableError(RuntimeError):
+    """The process group must be retired after an interrupted CE exchange."""
+
+
 def _peer_atomics_error(member_ids: list[str], ranks: list[int] | None = None) -> str:
     """Check outgoing system-scope atomics to each member using this process's CUDA ordinals.
 
@@ -327,7 +331,9 @@ class CeTransport:
             (src, rank, ch) for rank, peer_state in enumerate(states) for src, ch in peer_state[4]
         }
         if received - sent:
-            raise RuntimeError("A CE wait lacks a matching signal. Restart the process group.")
+            raise CeTransportUnrecoverableError(
+                "A CE wait lacks a matching signal. Restart the process group."
+            )
         self._can_drain = False  # An interrupted recovery cannot safely be retried.
         for src, dst, channel in sorted(sent - received):
             if dst == self.pool.rank:
