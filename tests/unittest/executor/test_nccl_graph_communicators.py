@@ -10,6 +10,7 @@ import contextlib
 import gc
 import importlib.util
 import sys
+import threading
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -265,9 +266,10 @@ def test_late_break_capture_keeps_owner_and_steady_replay_is_async(
     class Graph:
         def capture_begin(self, **kwargs: Any) -> None:
             assert runtime.stack == [("warmup", 7), ("capture", 7)]
+            assert not gc.isenabled()
 
         def capture_end(self) -> None:
-            pass
+            assert not gc.isenabled()
 
         def replay(self) -> None:
             runtime.events.append(("replay",))
@@ -281,8 +283,19 @@ def test_late_break_capture_keeps_owner_and_steady_replay_is_async(
         "nullcontext": contextlib.nullcontext,
         "preparing_nccl_communicators": runtime.module.preparing_nccl_communicators,
         "NcclGraphCommunicators": runtime.module.NcclGraphCommunicators,
+        "contextlib": contextlib,
+        "gc": gc,
+        "_capture_gc_lock": threading.Lock(),
+        "_capture_gc_depth": 0,
+        "_capture_gc_was_enabled": False,
     }
-    module = ast.fix_missing_locations(ast.Module(body=[original], type_ignores=[]))
+    window_source = _ROOT / "tensorrt_llm/_torch/nccl_window_graph.py"
+    defer_gc = next(
+        node
+        for node in ast.parse(window_source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "defer_capture_gc"
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[defer_gc, original], type_ignores=[]))
     exec(
         compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace
     )
@@ -294,7 +307,9 @@ def test_late_break_capture_keeps_owner_and_steady_replay_is_async(
             lambda: 1,
         )
     runtime.events.clear()
+    gc_was_enabled = gc.isenabled()
     graph_break(capture_pool=(1, 2))
+    assert gc.isenabled() == gc_was_enabled
     assert calls == [(("warmup", 7),), (("warmup", 7), ("capture", 7))]
     graph = graph_break.graphs[1]
     lease = weakref.ref(graph._nccl_communicator_lease)
