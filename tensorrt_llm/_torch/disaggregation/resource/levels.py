@@ -86,8 +86,20 @@ def low_bytes(low_pools: List[LowPool], chunk) -> int:
     return sum(int((tables[p.layer_group_id] >= 0).sum()) * p.pool.slot_bytes for p in low_pools)
 
 
+def _alignment_key(rank_info):
+    if rank_info.low_pools is None:
+        return None
+    return (
+        int(rank_info.tp_size_per_dp_group),
+        tuple(
+            (int(low.layer_group_id), str(low.format), int(low.pool.slot_bytes))
+            for low in rank_info.low_pools
+        ),
+    )
+
+
 def _page_use(rank_info) -> str:
-    """What makes a gpu.lo page of one rank usable as it is on its peer, in words."""
+    """Human-readable summary of a rank's gpu.lo layout for error messages."""
     if rank_info.low_pools is None:
         return "no low-precision GPU level (gpu.lo)"
     pools = "; ".join(
@@ -99,11 +111,10 @@ def _page_use(rank_info) -> str:
 
 def validate_levels_aligned(local, peer) -> None:
     """Refuse a peer (``RankInfo``) whose gpu.lo pages could not be used here as they are."""
-    here, there = _page_use(local), _page_use(peer)
-    if here != there:
+    if _alignment_key(local) != _alignment_key(peer):
         raise ValueError(
-            f"cache levels are not aligned: this server has {here}, the peer has {there}. Both servers must "
-            "be configured alike (the same kv_cache_compression_config, block reuse on)."
+            f"cache levels are not aligned: this server has {_page_use(local)}, the peer has {_page_use(peer)}. "
+            "Both servers must be configured alike (the same kv_cache_compression_config, block reuse on)."
         )
 
 

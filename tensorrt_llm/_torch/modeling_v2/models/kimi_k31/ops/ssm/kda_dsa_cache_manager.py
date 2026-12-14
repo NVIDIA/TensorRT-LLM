@@ -78,33 +78,6 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
             lambda f: super(KimiK3DSAHybridCacheManager, cls).cache_levels_low_formats(f),
         )
 
-    @classmethod
-    @override
-    def create_cache_levels_codec_provider(
-        cls,
-        low_format: Optional[str],
-        model_engine: object,
-        kv_cache_config: KvCacheConfig,
-        compression_config: Optional[object] = None,
-    ) -> Optional[object]:
-        if low_format == cls.cache_levels_sparse_record_format:
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
-                CacheLevelsRecordCodecProvider,
-            )
-
-            return CacheLevelsRecordCodecProvider()
-        return super().create_cache_levels_codec_provider(
-            low_format, model_engine, kv_cache_config, compression_config
-        )
-
-    @override
-    def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
-            attach_cache_levels_read,
-        )
-
-        return attach_cache_levels_read(self, codec_provider)
-
     @override
     def __init__(
         self,

@@ -427,11 +427,8 @@ def dense_formats(manager_cls: type, facts: object) -> tuple:
         nvfp4_rows_problem,
     )
 
-    problems = (
-        [nvfp4_rows_problem(facts)]
-        if nvfp4_rows_problem(facts)
-        else dense_staging_reasons(manager_cls, facts)
-    )
+    row_problem = nvfp4_rows_problem(facts)
+    problems = [row_problem] if row_problem else dense_staging_reasons(manager_cls, facts)
     return (
         LowFormat(NVFP4_ROWS, True, "; ".join(problems) or None, NVFP4_ROWS_PROVIDER),
         LowFormat(COLD_PAGE_BLOB, False, cold_page_blob_problem(facts), COLD_PAGE_BLOB_PROVIDER),

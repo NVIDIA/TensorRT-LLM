@@ -219,10 +219,30 @@ def test_the_level_list_names_the_gpu_lo_blocks_of_every_rank_that_holds_the_req
     assert transfer.decode_level_list(blob) == {0: {0: [2, 8]}, 1: {0: [2, 10]}}
 
     def manager(tp_rank, read_in_place=(0,)):
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+            AttentionLayerConfig,
+            BufferConfig,
+            CacheTier,
+            GpuCacheTierConfig,
+            KVCacheManagerConfig,
+        )
+
+        skip = [g for g in (0, 1) if g not in read_in_place]
+        cfg = KVCacheManagerConfig(
+            tokens_per_block=T,
+            cache_tiers=[
+                GpuCacheTierConfig(quota=8 << 20, transfer=[1]),
+                GpuCacheTierConfig(quota=8 << 20, codec_index=0, skip_groups=skip),
+            ],
+            layers=[
+                AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)]),
+                AttentionLayerConfig(layer_id=1, buffers=[BufferConfig(role="key", size=2048)]),
+            ],
+        )
         native = SimpleNamespace(
-            read_in_place_level=1,
+            init_config=cfg,
+            cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM],
             get_life_cycle_pool_group_indices=lambda level: [0, 0],
-            is_read_in_place_layer_group=lambda group: group in read_in_place,
         )
         mapping = SimpleNamespace(enable_attention_dp=False, tp_rank=tp_rank)
         return SimpleNamespace(impl=native, tokens_per_block=T, mapping=mapping)
@@ -299,9 +319,19 @@ def test_what_gpu_lo_cannot_serve_is_refused_at_start_up_or_when_a_request_arriv
     params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     assert "needs schedule_style 'context_first'" in transceiver.level_method_refusal(request)
     # The pairing is per TP rank: pipeline and context parallelism are refused when a rank describes itself.
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, GpuCacheTierConfig
+
     for pp_size, cp_size in ((2, 1), (1, 2)):
         manager = MagicMock(spec=KVCacheManagerV2, low_level_format="fp8rope")
-        manager.impl = SimpleNamespace(read_in_place_level=1)
+        manager.impl = SimpleNamespace(
+            init_config=SimpleNamespace(
+                cache_tiers=[
+                    GpuCacheTierConfig(quota=8 << 20, transfer=[1]),
+                    GpuCacheTierConfig(quota=8 << 20, codec_index=0),
+                ]
+            ),
+            cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM],
+        )
         manager.mapping = SimpleNamespace(pp_size=pp_size, cp_size=cp_size)
         with pytest.raises(ValueError, match="needs pipeline_parallel_size 1 and no context"):
             lv.describe_low_pools(manager)

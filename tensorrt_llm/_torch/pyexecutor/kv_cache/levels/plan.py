@@ -640,13 +640,25 @@ def holds_layer_group(native: object, level: int, layer_group: int) -> bool:
     return int(layer_group) not in getattr(levels[level], "skip_groups", ())
 
 
-def read_in_place_layer_groups(native: object) -> set:
-    """Layer groups read in place at any compressed GPU level of ``native``."""
+_READ_IN_PLACE_GROUPS_CACHE: Dict[int, Tuple[object, frozenset]] = {}
+
+
+def read_in_place_layer_groups(native: object) -> frozenset:
+    """Layer groups read in place at any compressed GPU level of ``native`` (cached per manager)."""
     if first_read_in_place_level(native) is None:
-        return set()
+        return frozenset()
+    key = id(native)
+    cfg = native.init_config
+    cached = _READ_IN_PLACE_GROUPS_CACHE.get(key)
+    if cached is not None and cached[0] is cfg:
+        return cached[1]
     from tensorrt_llm.runtime.kv_cache_manager_v2 import plan_layer_groups
 
-    return {g for g, info in enumerate(plan_layer_groups(native.init_config)) if info.read_in_place}
+    groups = frozenset(g for g, info in enumerate(plan_layer_groups(cfg)) if info.read_in_place)
+    if len(_READ_IN_PLACE_GROUPS_CACHE) > 64:
+        _READ_IN_PLACE_GROUPS_CACHE.clear()
+    _READ_IN_PLACE_GROUPS_CACHE[key] = (cfg, groups)
+    return groups
 
 
 def is_read_in_place_layer_group(native: object, layer_group: int) -> bool:
@@ -657,52 +669,79 @@ def is_read_in_place_layer_group(native: object, layer_group: int) -> bool:
 def _apply_plan_routes(
     tiers: Sequence[object], plan: LevelPlan, skipped: Optional[Sequence[Sequence[int]]] = None
 ) -> list:
-    """Attach declarative level attributes directly onto ``tiers`` (zero extra enums or config classes)."""
+    """Populate declarative ``codec_index / evict / transfer / restore / skip_groups`` directly on ``tiers``."""
     n = len(plan.levels)
     index = {name: level for level, name in enumerate(plan.names)}
-    grid = [[""] * n for _ in range(n)]
+    evict_primary: List[Optional[int]] = [None] * n
+    evict_alt: List[List[int]] = [[] for _ in range(n)]
+    transfer: List[List[int]] = [[] for _ in range(n)]
+    restore: List[List[int]] = [[] for _ in range(n)]
+
+    # Base defaults: same-precision deeper eviction, native/gpu.lo restore, non-GPU same-precision prefetch.
     for src, s_spec in enumerate(plan.levels):
         for dst in range(src + 1, n):
             if plan.levels[dst].precision is s_spec.precision:
-                grid[src][dst] = "pressure"
+                evict_primary[src] = dst
                 break
         for dst in range(src):
             d_spec = plan.levels[dst]
             if dst == 0 and s_spec.precision is Precision.HI:
-                grid[src][dst] = "return"
+                restore[src].append(0)
             elif s_spec.precision is d_spec.precision:
                 if d_spec.hardware is Hardware.GPU and d_spec.precision is Precision.LO:
-                    grid[src][dst] = "return"
+                    restore[src].insert(0, dst)
                 elif s_spec.hardware is not Hardware.GPU and d_spec.hardware is not Hardware.GPU:
-                    grid[src][dst] = "algorithm"
+                    transfer[src].append(dst)
+
+    def _clear_edge(s: int, d: int) -> None:
+        if evict_primary[s] == d:
+            evict_primary[s] = None
+        if d in evict_alt[s]:
+            evict_alt[s].remove(d)
+        if d in transfer[s]:
+            transfer[s].remove(d)
+        if d in restore[s]:
+            restore[s].remove(d)
 
     for src_name, dst_name, kind in plan.cells:
         s, d = index[src_name], index[dst_name]
         k = kind.lower()
+        _clear_edge(s, d)
         if k in ("pressure", "both"):
-            for other in range(n):
-                if other != d:
-                    if grid[s][other] == "pressure":
-                        grid[s][other] = ""
-                    elif grid[s][other] == "both":
-                        grid[s][other] = "algorithm"
-        grid[s][d] = "" if k == "forbidden" else k
+            evict_primary[s] = d
+            if k == "both":
+                transfer[s].append(d)
+        elif k == "page_pressure":
+            evict_alt[s].append(d)
+        elif k == "algorithm":
+            transfer[s].append(d)
+        elif k == "return":
+            if d == 0:
+                restore[s].append(0)
+            else:
+                restore[s].insert(0, d)
 
     out = []
     for s, (tier_obj, s_spec) in enumerate(zip(tiers, plan.levels)):
         tier = copy(tier_obj)
-        evict = [d for d in range(n) if grid[s][d] in ("pressure", "both")]
-        evict.extend(d for d in range(n) if grid[s][d] == "page_pressure")
-        transfer = [d for d in range(n) if grid[s][d] in ("algorithm", "both")]
-        restore = [d for d in range(1, n) if grid[s][d] == "return"]
-        if s != 0 and grid[s][0] == "return":
-            restore.append(0)
+        evict = ([evict_primary[s]] if evict_primary[s] is not None else []) + [
+            d for d in evict_alt[s] if d != evict_primary[s]
+        ]
         tier.codec_index = None if s_spec.precision is Precision.HI else 0
         tier.evict = evict
-        tier.transfer = transfer
-        tier.restore = restore
+        tier.transfer = transfer[s]
+        tier.restore = restore[s]
         tier.skip_groups = list(skipped[s]) if skipped is not None and s < len(skipped) else []
         out.append(tier)
+    # Reject any compressed tier below GPU that has no incoming evict or transfer edge (e.g. unreachable disk.lo).
+    for dst in range(1, n):
+        if out[dst].codec_index is not None and not any(
+            dst in out[src].evict or dst in out[src].transfer for src in range(n) if src != dst
+        ):
+            raise ValueError(
+                f"{plan.choice.configuration}: cache level {dst} ({plan.names[dst]}) has no incoming "
+                "evict or transfer route; check host/disk low_precision_fraction settings"
+            )
     return out
 
 

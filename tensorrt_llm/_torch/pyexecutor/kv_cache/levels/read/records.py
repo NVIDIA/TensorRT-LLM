@@ -361,7 +361,6 @@ class RecordFormat:
     #: Divisors of tokens_per_block a layer's rows per block may be.
     ratios: tuple[int, ...]
     rows_of: Callable[[object, int], Optional[int]]
-    encode: Callable[[torch.Tensor], torch.Tensor]
     decode: Callable[[torch.Tensor], torch.Tensor]
 
 
@@ -372,7 +371,6 @@ FP8ROPE = RecordFormat(
     RECORD_BYTES,
     (1,),
     _fp8rope_rows,
-    encode_records,
     decode_records,
 )
 DSV4_RECORDS = RecordFormat(
@@ -382,7 +380,6 @@ DSV4_RECORDS = RecordFormat(
     DSV4_RECORD_BYTES,
     COMPRESS_RATIOS,
     _dsv4_rows,
-    encode_dsv4_records,
     decode_dsv4_records,
 )
 #: Tried in this order; a manager's layers fit one format at most.

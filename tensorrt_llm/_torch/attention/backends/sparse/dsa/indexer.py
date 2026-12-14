@@ -2514,7 +2514,6 @@ class Indexer(nn.Module):
                             **dsl_split_kwargs,
                         )
             else:
-                run_dual_logits = None
                 decode_q_scale = (
                     q_scale[token_offset : token_offset + num_gen_tokens, ...]
                     if self.use_fp4

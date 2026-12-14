@@ -909,148 +909,6 @@ def _alloc_dsv4_scratch(num_rows: int, device: torch.device) -> torch.Tensor:
 
 
 @triton.jit
-def _fused_gather_two_level_gen_kernel(
-    requests_ptr,
-    indices_ptr,
-    ti_stride0,
-    ti_stride1,
-    table0_ptr,
-    bt0_stride0,
-    bt0_stride1,
-    bt0_cols,
-    stride0,
-    offset0_rows,
-    level0_u32_ptr,
-    pool0_rows,
-    table1_ptr,
-    bt1_stride0,
-    bt1_stride1,
-    bt1_cols,
-    stride1,
-    offset1_rows,
-    pool1_ptr,
-    pool1_rows,
-    decode_table_ptr,
-    scratch_u16_ptr,
-    scratch_u32_ptr,
-    compact_ptr,
-    compact_stride0,
-    compact_col_offset,
-    num_pairs,
-    width,
-    rows_per_block,
-    HAS_LEVEL1: tl.constexpr,
-    NOPE_DIM_C: tl.constexpr,
-    ROPE_DIM_C: tl.constexpr,
-    RECORD_BYTES_C: tl.constexpr,
-    ROPE_OFFSET_C: tl.constexpr,
-    SCALE_OFFSET_C: tl.constexpr,
-    SWIZZLED_SCALES: tl.constexpr,
-    BLOCK_P: tl.constexpr,
-):
-    """Vectorized fused generation gather for both sparse record formats (fp8rope and dsv4_records): processes
-    BLOCK_P pairs per CTA, resolving level-0/level-1 page tables, copying level-0 FP8 rows via uint32 vectors or
-    decoding level-1 NVFP4 records via single-load 256B packed + uint16 interleaved stores, and writing compact
-    indices in one launch."""
-    ROW_DIM_C: tl.constexpr = NOPE_DIM_C + ROPE_DIM_C
-    NOPE_U32: tl.constexpr = NOPE_DIM_C // 4
-    ROPE_U32: tl.constexpr = ROPE_DIM_C // 4
-    ROW_U32: tl.constexpr = ROW_DIM_C // 4
-    ROW_U16: tl.constexpr = ROW_DIM_C // 2
-    PACKED_BYTES: tl.constexpr = NOPE_DIM_C // 2
-
-    u32_offs = tl.arange(0, NOPE_U32)
-    packed_offs = tl.arange(0, PACKED_BYTES)
-    grp = packed_offs // 8
-    if SWIZZLED_SCALES:
-        scale_offs = SCALE_OFFSET_C + 8 * (grp & 3) + (grp >> 2)
-    else:
-        scale_offs = SCALE_OFFSET_C + grp
-
-    base_pair = tl.program_id(0) * BLOCK_P
-    for p_idx in range(BLOCK_P):
-        pair = base_pair + p_idx
-        if pair < num_pairs:
-            q_row = pair // width
-            col = pair - q_row * width
-            out_idx_ptr = (
-                compact_ptr + q_row.to(tl.int64) * compact_stride0 + (compact_col_offset + col)
-            )
-            tok = tl.load(
-                indices_ptr + q_row.to(tl.int64) * ti_stride0 + col.to(tl.int64) * ti_stride1
-            )
-            req = tl.load(requests_ptr + q_row)
-            valid_tok = (tok >= 0) & (req >= 0)
-            if not valid_tok:
-                tl.store(out_idx_ptr, -1)
-            else:
-                blk = tok // rows_per_block
-                rem = tok - blk * rows_per_block
-                slot0 = tl.load(
-                    table0_ptr + req.to(tl.int64) * bt0_stride0 + blk.to(tl.int64) * bt0_stride1,
-                    mask=blk < bt0_cols,
-                    other=-1,
-                )
-                if slot0 >= 0:
-                    row0 = slot0.to(tl.int64) * stride0 + offset0_rows + rem
-                    if row0 < pool0_rows:
-                        src0_u32 = level0_u32_ptr + row0 * ROW_U32
-                        dst_u32 = scratch_u32_ptr + pair.to(tl.int64) * ROW_U32
-                        tl.store(dst_u32 + u32_offs, tl.load(src0_u32 + u32_offs))
-                        if ROPE_U32 > 0:
-                            r_u32 = tl.arange(0, ROPE_U32)
-                            tl.store(
-                                dst_u32 + NOPE_U32 + r_u32,
-                                tl.load(src0_u32 + NOPE_U32 + r_u32),
-                            )
-                        tl.store(out_idx_ptr, pair)
-                    else:
-                        tl.store(out_idx_ptr, -1)
-                else:
-                    if HAS_LEVEL1:
-                        slot1 = tl.load(
-                            table1_ptr
-                            + req.to(tl.int64) * bt1_stride0
-                            + blk.to(tl.int64) * bt1_stride1,
-                            mask=blk < bt1_cols,
-                            other=-1,
-                        )
-                        if slot1 >= 0:
-                            row1 = slot1.to(tl.int64) * stride1 + offset1_rows + rem
-                            if row1 < pool1_rows:
-                                rec_ptr = pool1_ptr + row1 * RECORD_BYTES_C
-                                packed = tl.load(rec_ptr + packed_offs).to(tl.int32)
-                                lo_nib = packed & 0xF
-                                hi_nib = (packed >> 4) & 0xF
-                                scale = tl.load(rec_ptr + scale_offs).to(tl.int32)
-                                lo_val = tl.load(decode_table_ptr + lo_nib * 256 + scale)
-                                hi_val = tl.load(decode_table_ptr + hi_nib * 256 + scale)
-                                pair16 = (lo_val.to(tl.uint16) | (hi_val.to(tl.uint16) << 8)).to(
-                                    tl.int16, bitcast=True
-                                )
-                                tl.store(
-                                    scratch_u16_ptr + pair.to(tl.int64) * ROW_U16 + packed_offs,
-                                    pair16,
-                                )
-                                if ROPE_U32 > 0:
-                                    r_u32 = tl.arange(0, ROPE_U32)
-                                    rope_src = (rec_ptr + ROPE_OFFSET_C).to(
-                                        tl.pointer_type(tl.int32)
-                                    )
-                                    dst_u32 = (
-                                        scratch_u32_ptr + pair.to(tl.int64) * ROW_U32 + NOPE_U32
-                                    )
-                                    tl.store(dst_u32 + r_u32, tl.load(rope_src + r_u32))
-                                tl.store(out_idx_ptr, pair)
-                            else:
-                                tl.store(out_idx_ptr, -1)
-                        else:
-                            tl.store(out_idx_ptr, -1)
-                    else:
-                        tl.store(out_idx_ptr, -1)
-
-
-@triton.jit
 def _decode_u16_to_fp8x4_ptx_sm100(p16_u32, sc_u8):
     """Decode four packed E2M1 nibbles with one E4M3 scale into four E4M3 bytes via SM100 PTX."""
     sc32 = sc_u8.to(tl.uint32)
@@ -1217,7 +1075,6 @@ def fused_gather_two_level_gen(
     stride1: int,
     offset1_rows: int,
     pool1: torch.Tensor,
-    decode_table: torch.Tensor,
     scratch: torch.Tensor,
     compact: torch.Tensor,
     compact_col_offset: int,
@@ -1325,45 +1182,8 @@ def fused_gather_two_level_gen(
             num_warps=1,
         )
         return
-    _fused_gather_two_level_gen_kernel[grid](
-        requests,
-        indices,
-        indices.stride(0),
-        indices.stride(1),
-        table0,
-        table0.stride(0),
-        table0.stride(1),
-        table0.shape[1],
-        stride0,
-        offset0_rows,
-        level0_u8.view(torch.int32),
-        level0_u8.numel() // row_dim,
-        table1,
-        table1.stride(0),
-        table1.stride(1),
-        table1.shape[1],
-        stride1,
-        offset1_rows,
-        pool1_u8,
-        pool1_u8.numel() // record_bytes,
-        decode_table,
-        scratch_u8.view(torch.int16),
-        scratch_u8.view(torch.int32),
-        compact,
-        compact.stride(0),
-        compact_col_offset,
-        num_pairs,
-        width,
-        rows_per_block,
-        HAS_LEVEL1=has_level1,
-        NOPE_DIM_C=nope_dim,
-        ROPE_DIM_C=rope_dim,
-        RECORD_BYTES_C=record_bytes,
-        ROPE_OFFSET_C=rope_offset,
-        SCALE_OFFSET_C=scale_offset,
-        SWIZZLED_SCALES=swizzled_scales,
-        BLOCK_P=block_p,
-        num_warps=1,
+    raise RuntimeError(
+        "Sparse read-in-place generation gather requires Blackwell (SM100+) PTX support"
     )
 
 
@@ -1653,9 +1473,6 @@ class CacheLevelsBatch:
         self.ctx_key_mapping_fp8: Optional[torch.Tensor] = None
         self.ctx_key_mapping_scale: Optional[torch.Tensor] = None
         self.ctx_keys_in_level1: Optional[torch.Tensor] = None
-        # Indexer, one pass per level: per KV position of every request, whether its block is in the
-        # read-in-place level (filled once per step by prepare; the merge of each layer reads it).
-        self.level1_columns: Optional[torch.Tensor] = None
 
     # ---- per batch ----------------------------------------------------------------------------------------------
 
@@ -1683,12 +1500,6 @@ class CacheLevelsBatch:
         self.ctx_key_mapping_scale = None
         self.ctx_keys_in_level1 = None
         self._gen_decode_cache = {}
-        self._level1_columns_ready = False
-
-    def _ensure_level1_columns(self, metadata: object) -> None:
-        if not self._level1_columns_ready:
-            self._prepare_level1_columns(metadata, metadata.num_seqs)
-            self._level1_columns_ready = True
 
     def _reads_level1(self, has_level1: bool) -> bool:
         # A captured graph (and its pre-capture warmup/prepare) replays the same kernels for every later batch:
@@ -1749,7 +1560,6 @@ class CacheLevelsBatch:
                 self.reader.layout.rows_per_page,
                 self.reader.layout.row_offsets[local_layer],
                 self.reader.pool_bytes(),
-                self._decode_table,
                 scratch[:num_rows],
                 compact,
                 0,
@@ -1941,24 +1751,6 @@ class CacheLevelsBatch:
         """Key rows the indexer counts per block (the tokens of a block; DeepSeek-V4: its compressed rows)."""
         return self.reader.layout.tokens_per_block
 
-    def _prepare_level1_columns(self, metadata: object, num_seqs: int) -> None:
-        """Per KV position of the batch, whether its block is in the read-in-place level (one pass per level)."""
-        if not self._reads_level1(self.gen_has_level1):
-            return
-        rows_per_block = self._key_rows_per_block(metadata)
-        if self.level1_columns is None:
-            self.level1_columns = metadata.get_empty(
-                metadata.cuda_graph_buffers,
-                [metadata.max_num_sequences, self.block_table.shape[1] * rows_per_block],
-                cache_name="cache_levels_level1_columns",
-                dtype=torch.bool,
-                capture_graph=metadata.is_cuda_graph,
-            )
-            self.level1_columns.zero_()
-        self.level1_columns[:num_seqs] = (self.block_table[:num_seqs] >= 0).repeat_interleave(
-            rows_per_block, dim=1
-        )
-
     def decode_logits(
         self,
         indexer: "Indexer",
@@ -2039,15 +1831,10 @@ class CacheLevelsBatch:
         mask_key = (cache_key, rows, columns)
         expanded_in_level1 = cache.get(mask_key)
         if expanded_in_level1 is None:
-            # Per KV position: whether its block is in the read-in-place level.
-            if not torch.cuda.is_current_stream_capturing():
-                self._ensure_level1_columns(metadata)
-            if self.level1_columns is not None and columns <= self.level1_columns.shape[1]:
-                in_level1 = self.level1_columns[metadata.num_contexts : metadata.num_seqs, :columns]
-            else:
-                block = torch.arange(columns, device=logits.device) // rows_per_block
-                in_table = block < table1.shape[1]
-                in_level1 = (table1[:, block.clamp(max=table1.shape[1] - 1)] >= 0) & in_table
+            # Always derive mask from the live generation block_table (CUDA-graph safe across placement changes).
+            block = torch.arange(columns, device=logits.device) // rows_per_block
+            in_table = block < table1.shape[1]
+            in_level1 = (table1[:, block.clamp(max=table1.shape[1] - 1)] >= 0) & in_table
             expanded_in_level1 = expand_requests(in_level1, rows)
             cache[mask_key] = expanded_in_level1
         return torch.where(expanded_in_level1, level1_logits, logits, out=logits)
@@ -2175,7 +1962,6 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
                 layout.rows_per_page,
                 layout.row_offsets[layer_id],
                 self.reader.pool_bytes(),
-                self._decode_table,
                 scratch,
                 global_indices,
                 global_indices.shape[1] - width,

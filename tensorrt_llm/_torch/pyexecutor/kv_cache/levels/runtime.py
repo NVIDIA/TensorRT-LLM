@@ -19,16 +19,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
-_CONVERSION = {
-    "RAW_COPY": "copy",
-    "ENCODE_HIGH": "pack",
-    "DECODE_HIGH": "unpack",
-    "ENCODE_LOW": "encode",
-    "DECODE_LOW": "decode",
-    "ENCODE": "encode",
-    "DECODE": "decode",
-}
-
 
 def _level(level: int) -> object:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
@@ -133,6 +123,14 @@ def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
     choice, capacity = manager._level_plan.choice, manager._cache_levels_capacity
     if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or capacity is None:
         return False
+    # Window demotion requires full chunks to be committed mid-prefill.
+    kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
+    if kv_cfg is not None:
+        if getattr(kv_cfg, "enable_block_reuse", True) is False:
+            return False
+        reuse_mode = str(getattr(kv_cfg, "block_reuse_mode", "") or "").lower()
+        if reuse_mode in ("per_request", "per_conversation"):
+            return False
     native = manager.impl
     rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
     per_block = int(manager.tokens_per_block)
@@ -210,38 +208,6 @@ class CacheLevelsRuntime:
         self._retry: Dict[int, Tuple[int, int]] = {}
         self.window_steps = 0
 
-    def transition(self, src: str, dst: str) -> Tuple[str, Optional[str]]:
-        from .plan import native_levels
-
-        s = self._level_by_name[src][0]
-        d = self._level_by_name[dst][0]
-        levels = native_levels(self.manager.impl)
-        if not levels or s == d:
-            return "forbidden", None
-        lvl = levels[s]
-        in_evict = d in lvl.evict
-        in_transfer = d in lvl.transfer
-        in_restore = d in lvl.restore
-        if in_restore:
-            kind = "return"
-        elif in_evict and in_transfer:
-            kind = "both"
-        elif in_evict:
-            kind = "pressure" if (lvl.evict and lvl.evict[0] == d) else "page_pressure"
-        elif in_transfer:
-            kind = "algorithm"
-        else:
-            kind = "forbidden"
-        if s == 0:
-            op = "encode"
-        elif d == 0:
-            op = "decode"
-        elif levels[s].codec_index == levels[d].codec_index:
-            op = "raw_copy"
-        else:
-            op = "transcode"
-        return kind, op
-
     def kv_cache(self, request: object) -> Optional[object]:
         req_id = request if isinstance(request, int) else int(request.py_request_id)
         return self.manager.kv_cache_map.get(req_id)
@@ -287,15 +253,20 @@ class CacheLevelsRuntime:
         num_lockers = info["num_lockers"]
         shared = [b for b in blocks if int(num_lockers[b]) > 1]
         dst_level_idx, dst_level = self._level_by_name[level]
+
+        def _update_peer_cache(rid: int, moved_blocks: Sequence[int]) -> None:
+            if peer_cache is None or not moved_blocks or rid not in peer_cache:
+                return
+            if dst_level_idx == 0:
+                peer_cache.pop(rid, None)
+            else:
+                c_lv, c_slot = peer_cache[rid]
+                c_lv[moved_blocks] = dst_level_idx
+                c_slot[moved_blocks] = -1
+
         if not shared:
             moved, retry = manager.impl.transfer_blocks([kv_cache], [list(blocks)], dst_level)[0]
-            if peer_cache is not None and request_id in peer_cache and moved:
-                if dst_level_idx == 0:
-                    peer_cache.pop(request_id, None)
-                else:
-                    c_lv, c_slot = peer_cache[request_id]
-                    c_lv[moved] = dst_level_idx
-                    c_slot[moved] = -1
+            _update_peer_cache(request_id, moved)
             return list(moved), bool(retry)
 
         own_lv, own_slot = np.asarray(info["level"]), np.asarray(info["slot"])
@@ -366,15 +337,7 @@ class CacheLevelsRuntime:
         moved0, retry0 = all_results[0]
         if peer_cache is not None:
             for rid, (moved_r, _retry_r) in zip(cache_ids, all_results):
-                cached = peer_cache.get(rid)
-                if cached is None or not moved_r:
-                    continue
-                if dst_level_idx == 0:
-                    peer_cache.pop(rid, None)
-                else:
-                    c_lv, c_slot = cached
-                    c_lv[moved_r] = dst_level_idx
-                    c_slot[moved_r] = -1
+                _update_peer_cache(rid, moved_r)
         return list(moved0), bool(retry0 or busy)
 
     def set_pressure_target(

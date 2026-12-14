@@ -555,7 +555,7 @@ def cute_dsl_fp8_paged_mqa_logits_dual(
     runner = _dsl_ops.CuteDSLPagedMQALogitsDualRunner
     batch, next_n, num_heads, head_dim = q.shape
     atom = validate_atom_split(
-        next_n, num_heads, num_next_n_atoms, atom, legal_atoms(num_heads, _MAX_N_TILE, 8)
+        next_n, num_heads, num_next_n_atoms, atom, legal_atoms(num_heads, MAX_N_TILE, 8)
     )
     atom_rows = batch * num_next_n_atoms
     if is_uneven_split(next_n, num_next_n_atoms, atom):
@@ -573,7 +573,7 @@ def cute_dsl_fp8_paged_mqa_logits_dual(
     num_sms = _dsl_ops._get_num_sms()
     kv_hi_flat = runner._flatten_strided_kv(kv_cache_hi)
     kv_lo_flat = runner._flatten_strided_kv(kv_cache_lo)
-    if pdl and num_next_n_atoms == 1 and atom is None and next_n * num_heads <= _MAX_N_TILE:
+    if pdl and num_next_n_atoms == 1 and atom == next_n and next_n * num_heads <= MAX_N_TILE:
         compiled = _compiled_dual_pdl(page, num_heads, head_dim, next_n, num_sms)
     else:
         f32 = torch.float32

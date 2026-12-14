@@ -227,31 +227,16 @@ class CacheLevelsReader:
             )
         return next(iter(self.layer_group_ids))
 
-    def manager_layer_ids(self, layer_idx: int) -> Tuple[int, ...]:
-        """The manager's layer ids of a (model) layer (DeepSeek-V4: one per attention type); empty for a layer the
-        manager does not hold."""
-        by_attention = getattr(self.manager, "_layer_attn_to_layer_id", None)
-        if by_attention:
-            return tuple(
-                sorted(
-                    int(layer_id)
-                    for (layer, _attn), layer_id in by_attention.items()
-                    if int(layer) == int(layer_idx)
-                )
-            )
-        local_layer = getattr(self.manager, "layer_offsets", {}).get(layer_idx)
-        return () if local_layer is None else (int(local_layer),)
-
     def reads_layer(self, layer_idx: int) -> bool:
-        """Whether this reader reads pages of the (model) layer at gpu.lo: one of the layer's manager layer ids
-        (:meth:`manager_layer_ids`) is in a layer group of :attr:`layer_group_ids`."""
-        own = set(self.manager_layer_ids(layer_idx))
-        if not own:
-            return False
-        # A layer whose buffers are split over several layer groups has a reader when one of them has.
-        return any(
-            group in self.layer_group_ids
-            and not own.isdisjoint(int(layer_id) for layer_id in layer_ids)
+        """Whether this reader reads pages of ``layer_idx`` at gpu.lo."""
+        by_attn = getattr(self.manager, "_layer_attn_to_layer_id", None)
+        if by_attn:
+            own = {int(lid) for (layer, _), lid in by_attn.items() if int(layer) == int(layer_idx)}
+        else:
+            local = getattr(self.manager, "layer_offsets", {}).get(layer_idx)
+            own = set() if local is None else {int(local)}
+        return bool(own) and any(
+            group in self.layer_group_ids and not own.isdisjoint(int(lid) for lid in layer_ids)
             for group, layer_ids in enumerate(self.manager._layer_ids_by_group)
         )
 
@@ -271,11 +256,6 @@ class CacheLevelsReader:
         if self._kv_cache_of is not None:
             return self._kv_cache_of(request_id)
         return self.manager.kv_cache_map.get(request_id)
-
-    def num_blocks(self, request_id: int) -> int:
-        """Blocks the request's KV cache holds (in whatever level); 0 for a request the manager does not know."""
-        kv_cache = self.kv_cache_of(request_id)
-        return 0 if kv_cache is None else int(kv_cache.num_blocks)
 
     def level1_table(
         self, request_ids: Sequence[int], num_blocks: int, layer_group_id: Optional[int] = None

@@ -170,13 +170,12 @@ class ColdPage(KVCacheCompressionManager):
         self.levels = levels
         names = levels.level_names
         groups = levels.layer_groups()
-        if self.cold_page_v2:
-            if (
-                HOST_HI in names
-                and GPU_LO in names
-                and levels.transition(GPU_HI, HOST_HI)[0] == "page_pressure"
-            ):
-                kept, low = names.index(HOST_HI), names.index(GPU_LO)
+        if self.cold_page_v2 and HOST_HI in names and GPU_LO in names:
+            from ..plan import native_levels
+
+            kept, low = names.index(HOST_HI), names.index(GPU_LO)
+            cfg_levels = native_levels(kv_cache_manager.impl)
+            if cfg_levels and kept in cfg_levels[0].evict[1:]:
                 self._tail_groups = [
                     g["layer_group"]
                     for g in groups
