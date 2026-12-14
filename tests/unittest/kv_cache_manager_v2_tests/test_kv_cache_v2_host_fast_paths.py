@@ -53,12 +53,24 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 
 
 class _FakeKvCache:
-    def __init__(self, capacity: int, history_length: int, *, fail_above: Optional[int] = None):
+    def __init__(
+        self,
+        capacity: int,
+        history_length: int,
+        *,
+        fail_above: Optional[int] = None,
+        tokens_per_block: int = 32,
+    ):
         self.capacity, self.history_length = capacity, history_length
+        self.tokens_per_block = tokens_per_block
         self.is_active, self.has_scratch_slots, self.suspended = True, False, False
         self.batch_row: Optional[int] = None
         self.fail_above = fail_above
         self.resize_calls: list[tuple[Optional[int], Optional[int]]] = []
+
+    @property
+    def num_blocks(self) -> int:
+        return (self.capacity + self.tokens_per_block - 1) // self.tokens_per_block
 
     def resize(self, capacity: Optional[int] = None, history_length: Optional[int] = None) -> bool:
         new_cap = self.capacity if capacity is None else capacity
@@ -128,6 +140,10 @@ def _make_stub_manager(
     ]
     mgr.__dict__.update(
         tokens_per_block=tpb,
+        _ledger_tokens_per_block=tpb,
+        _generation_kv_capacity_headroom=1,
+        _disagg_completion_pool_counts={},
+        _disagg_completion_limits={},
         max_seq_len=max_seq_len,
         _lazy_max_cap=max_seq_len,
         max_draft_len=max_draft_len,
@@ -154,11 +170,13 @@ def _make_req(
     draft_len: int = 0,
     accepted: int = 0,
     state: LlmRequestState = LlmRequestState.GENERATION_IN_PROGRESS,
+    max_new_tokens: int = 512,
 ) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         py_request_id=req_id,
         prompt_len=prompt_len,
         max_beam_num_tokens=num_tokens,
+        max_new_tokens=max_new_tokens,
         py_draft_tokens=[0] * draft_len,
         py_num_accepted_draft_tokens=accepted,
         py_num_accepted_draft_tokens_indices=[],
@@ -363,6 +381,101 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
 
 
 @pytest.mark.cpu_only
+def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+
+    # Without completion reservation, preallocation must still stop at base_target + max_new_tokens.
+    mgr_short = _make_stub_manager(tpb=32, max_seq_len=2048, disagg_gen_prealloc_tokens=96)
+    mgr_short.prepare_context_cache = lambda req: 0
+    kv_short = _FakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
+    mgr_short.kv_cache_map[30] = kv_short
+    assert mgr_short._prepare_disagg_gen_init_cache(_make_req(30, 1000, 1000, max_new_tokens=8))
+    assert kv_short.capacity == 1008 and mgr_short._disagg_prealloc_credit[30] == 8
+
+    kv_zero = _FakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
+    mgr_short.kv_cache_map[31] = kv_zero
+    assert mgr_short._prepare_disagg_gen_init_cache(_make_req(31, 1000, 1000, max_new_tokens=0))
+    assert kv_zero.capacity == 1000 and 31 not in mgr_short._disagg_prealloc_credit
+
+    # With completion reservation on a shared 11-slot pool (tpb=32, prealloc=96):
+    # Request A (limit=9) holds 4 blocks and needs 5 more; Request B (max_new_tokens=1, limit=2)
+    # fits because 2 + 5 == 7 <= 7 free slots. Preallocation must stay within B's 2-block bound
+    # so A can still grow through all 5 of its reserved blocks.
+    total_slots = 11
+    pool = {"used": 0}
+
+    class _PooledFakeKvCache(_FakeKvCache):
+        def resize(
+            self, capacity: Optional[int] = None, history_length: Optional[int] = None
+        ) -> bool:
+            new_cap = self.capacity if capacity is None else capacity
+            old_blocks = self.num_blocks
+            new_blocks = (new_cap + self.tokens_per_block - 1) // self.tokens_per_block
+            delta = new_blocks - old_blocks
+            if pool["used"] + delta > total_slots:
+                return False
+            ok = super().resize(capacity, history_length)
+            if ok:
+                pool["used"] += delta
+            return ok
+
+    mgr = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
+    mgr._disagg_completion_pool_counts = {0: 1}
+    mgr._get_storage_statistics = lambda _lvl: {
+        0: types.SimpleNamespace(available=total_slots - pool["used"])
+    }
+
+    kv_a = _PooledFakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
+    assert kv_a.resize(128, 128)  # 4 blocks held by already-admitted request A
+    mgr.kv_cache_map[1] = kv_a
+    mgr._disagg_completion_limits[1] = 9  # needs 5 more blocks out of 7 free
+    assert pool["used"] == 4
+
+    kv_b = _PooledFakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
+
+    def _prepare_ctx(req: types.SimpleNamespace) -> int:
+        mgr.kv_cache_map[req.py_request_id] = kv_b
+        return 0
+
+    mgr.prepare_context_cache = _prepare_ctx
+    req_b = _make_req(2, 32, 32, max_new_tokens=1)
+    assert mgr._disagg_generation_limit(req_b, 32) == 2
+    assert mgr._prepare_disagg_gen_init_cache(req_b)
+    assert kv_b.capacity == 33 and kv_b.num_blocks == 2
+    assert mgr._disagg_prealloc_credit[2] == 1
+    assert mgr._disagg_completion_limits[2] == 2
+    assert total_slots - pool["used"] == 5
+
+    # Request A must now be able to allocate all 5 of its reserved completion blocks (160 tokens).
+    req_a = _make_req(1, 128, 128, max_new_tokens=159)
+    for _ in range(159):
+        assert mgr.try_allocate_generation(req_a)
+    assert kv_a.num_blocks == 9 and pool["used"] == total_slots
+
+    # Even when base_target includes draft tokens that would push base_target + max_new_tokens
+    # past limit * _ledger_tokens_per_block, preallocation is capped at the completion bound.
+    pool["used"] = 0
+    mgr._disagg_completion_limits.clear()
+    mgr.kv_cache_map.clear()
+    kv_c = _PooledFakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
+    mgr.prepare_context_cache = lambda req: (
+        mgr.kv_cache_map.__setitem__(req.py_request_id, kv_c),
+        0,
+    )[1]
+    req_c = _make_req(3, 32, 32, draft_len=3, max_new_tokens=30)
+    assert (
+        mgr._disagg_generation_limit(req_c, 32) == 2
+    )  # ceil((32 + 30 + 1) / 32) == 2 -> 64 tokens
+    assert mgr._prepare_disagg_gen_init_cache(req_c)
+    assert kv_c.capacity == 64 and kv_c.num_blocks == 2
+    assert mgr._disagg_prealloc_credit[3] == 29
+
+
+@pytest.mark.cpu_only
 def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -481,12 +594,11 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
 
 @pytest.mark.cpu_only
 def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatch) -> None:
-    import socket
-
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
     remote_cfg = RemoteCacheConfig(directory="d", donor=RemoteDonorConfig(size=1 << 30, min_rank=2))
-    host = socket.gethostname()
+    host = kv2_mod._local_host_identity()
+    assert host
 
     # Simulate 4 co-located ranks on this host (ranks 0-1 skipped, ranks 2-3 donating) + 2 remote.
     unstarted_entries = [
@@ -584,15 +696,13 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.cpu_only
 def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyPatch) -> None:
     """KVCacheManagerV2.__init__ subtracts only unstarted donating co-located ranks when min_rank > 0."""
-    import socket
-
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
     gib = 1 << 30
     donor_size = 10 * gib
     gpu_quota = 40 * gib
     mem_available = 60 * gib
-    host = socket.gethostname()
+    host = kv2_mod._local_host_identity()
 
     # 4 co-located ranks, min_rank=2: ranks 0-1 skipped, rank 2 already started, rank 3 pending.
     # Subtracting only the 1 pending donor leaves 50 GiB available (vs 20 GiB if 4*10 GiB subtracted).
@@ -669,6 +779,37 @@ def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyP
             execution_stream=types.SimpleNamespace(cuda_stream=0),
         )
     assert exc_info.value.host_quota == expected_host_quota
+
+    # Defense in depth: even if foreign containers collide on host identity,
+    # donors_to_subtract is clamped to the physical local_ranks count (4), never aborting init.
+    colliding_entries = [(host, True, False)] * 8
+    fake_dist_collide = types.SimpleNamespace(
+        local_world_size=4,
+        allgather=lambda _v: colliding_entries,
+        allreduce=lambda v, **_kw: v,
+    )
+    monkeypatch.setattr(kv2_mod.Distributed, "get", staticmethod(lambda _m: fake_dist_collide))
+    with pytest.raises(_CapturedQuota) as exc_collide:
+        KVCacheManagerV2(
+            KvCacheConfig(
+                max_gpu_total_bytes=gpu_quota,
+                remote_cache_config=RemoteCacheConfig(
+                    directory="d", donor=RemoteDonorConfig(size=donor_size, min_rank=2)
+                ),
+            ),
+            CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=2,
+            head_dim=64,
+            tokens_per_block=16,
+            max_seq_len=128,
+            max_batch_size=2,
+            mapping=Mapping(world_size=8, rank=0, tp_size=8, pp_size=1),
+            dtype=DataType.HALF,
+            vocab_size=1024,
+            execution_stream=types.SimpleNamespace(cuda_stream=0),
+        )
+    assert exc_collide.value.host_quota == wrong_all_ranks_quota
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

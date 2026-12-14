@@ -908,3 +908,77 @@ def test_example_server_config_copies_a_null_ctx_kv_transfer_timeout(
     )
     assert config["context_servers"].get("cache_transceiver_config") == expected
     assert "cache_transceiver_config" not in config["generation_servers"]
+
+
+@pytest.mark.cpu_only
+def test_resolve_remote_cache_accounts_for_donor_min_rank(
+    example_submit_module: ModuleType,
+) -> None:
+    """`level.expected.num_donors` counts only ranks `>= donor.min_rank` per server."""
+    gib = 1 << 30
+    worker_config = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "min_rank": 2},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib},
+                    "level": {"size": 16 * gib},
+                }
+            }
+        },
+    }
+    # ctx: 2 servers * (4 - 2) = 4 donating ranks; gen: 3 servers * 8 = 24 donating ranks.
+    # claim_size still sums over all ranks: (2 * 4) * 32 GiB + (3 * 8) * 16 GiB = 640 GiB.
+    example_submit_module.resolve_remote_cache(
+        worker_config,
+        {"ctx": (2, 4), "gen": (3, 8)},
+        "/shared/kvcm2_remote",
+    )
+    expected = {"num_donors": 28, "claim_size": 640 * gib}
+    assert worker_config["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
+        expected
+    )
+    assert worker_config["gen"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
+        expected
+    )
+
+    # min_rank >= world_size skips all ranks of that role; explicit expected is left untouched.
+    worker_config_all_skipped = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "min_rank": 8},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "level": {
+                        "size": 16 * gib,
+                        "expected": {"num_donors": 1, "claim_size": 16 * gib},
+                    },
+                }
+            }
+        },
+    }
+    example_submit_module.resolve_remote_cache(
+        worker_config_all_skipped,
+        {"ctx": (2, 4), "gen": (1, 4)},
+        "/shared/kvcm2_remote",
+    )
+    assert (
+        "expected"
+        not in (worker_config_all_skipped["ctx"]["kv_cache_config"]["remote_cache_config"]["level"])
+    )
+    assert worker_config_all_skipped["gen"]["kv_cache_config"]["remote_cache_config"]["level"][
+        "expected"
+    ] == {"num_donors": 1, "claim_size": 16 * gib}

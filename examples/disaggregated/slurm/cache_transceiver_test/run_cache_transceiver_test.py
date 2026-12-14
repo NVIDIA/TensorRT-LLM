@@ -132,6 +132,9 @@ class KvCacheConfigV2:
     # Mirrors KvCacheConfig.enable_disagg_completion_reservation in
     # tensorrt_llm/llmapi/llm_args.py; KVCacheManagerV2.__init__() reads it.
     enable_disagg_completion_reservation: bool = False
+    # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
+    defer_decode_resize: bool = False
+    disagg_gen_prealloc_tokens: int = 0
 
 
 class _Timeout(Exception):
