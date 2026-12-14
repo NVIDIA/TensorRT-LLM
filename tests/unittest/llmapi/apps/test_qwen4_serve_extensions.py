@@ -166,9 +166,9 @@ def test_serving_extension_precedence_and_guards() -> None:
     for fields, expected in cases:
         req = _extended(**fields)
         assert req.chat_template_kwargs == expected
-        client_keys = {
-            k for k, v in (fields.get("chat_template_kwargs") or {}).items() if v is not None
-        }
+        template_kwargs = fields.get("chat_template_kwargs") or {}
+        assert isinstance(template_kwargs, dict)
+        client_keys = {k for k, v in template_kwargs.items() if v is not None}
         assert set(req.injected_chat_template_kwargs or ()) == set(expected) - client_keys
 
     pruned = _extended(
