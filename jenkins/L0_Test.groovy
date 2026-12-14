@@ -596,10 +596,12 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
 }
 
 // A successful SLURM verdict stands only on the results its final copy brought back: a
-// results.xml left by a progress snapshot may be partial.
+// results.xml left by a progress snapshot may be partial. Empty CBTS shards emit
+// results-cbts-empty.xml instead of results.xml.
 def requireFinalSlurmResults(String stageName, String finalXmlMarker) {
-    if (!fileExists(finalXmlMarker) || !fileExists("${stageName}/results.xml") ||
-            !readFile("${stageName}/results.xml").trim()) {
+    def hasResults = (fileExists("${stageName}/results.xml") && readFile("${stageName}/results.xml").trim()) ||
+        (fileExists("${stageName}/results-cbts-empty.xml") && readFile("${stageName}/results-cbts-empty.xml").trim())
+    if (!fileExists(finalXmlMarker) || !hasResults) {
         throw new InfraFailure("The final test results of ${stageName} were not copied back; refusing to report success.",
             null, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-final-results-missing>")
     }
