@@ -3744,9 +3744,9 @@ class TestPEFT:
             for request_id in (0, 1, 99)
         ]
         context = [
-            make_ctx_request(2, 1, lora_task_id=10),
-            make_ctx_request(3, 1),
             make_ctx_request(4, 1, lora_task_id=5),
+            make_ctx_request(3, 1),
+            make_ctx_request(2, 1, lora_task_id=10),
         ]
 
         out = sched.schedule_request([*context, *generation], set())
