@@ -279,6 +279,23 @@ def _run_fp8_blockscale_runner(rank: int) -> None:
             atol=0,
         )
 
+    # Reuse a warmed lane for capture and replay the cooperative multi-wave
+    # tail case with changing scales. Keep replays explicitly ordered.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=streams[0]):
+        captured = runner.run_gemm(input_fp8, weight_fp8, input_scale, weight_scale, -1)
+    for factor in (1, 2):
+        with torch.cuda.stream(streams[0]):
+            input_scale.fill_(factor)
+            graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            captured,
+            torch.full_like(captured, k * process_group.size() * factor),
+            rtol=0,
+            atol=0,
+        )
+
 
 def _run_distinct_process_groups(rank: int) -> None:
     groups = [dist.new_group([0, 1], backend="cuda:nccl,cpu:gloo") for _ in range(2)]
@@ -423,7 +440,7 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
     mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
     process_group = mapping.tp_group_pg
     linear = Linear(
-        in_features=256 * world_size,
+        in_features=128 * (world_size + 1),
         out_features=256,
         bias=True,
         dtype=torch.bfloat16,
@@ -435,8 +452,10 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
     assert linear.use_fused_gemm_allreduce
 
     torch.manual_seed(8642 + rank)
-    input = torch.randn(2, 5, 256, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    # Uneven row-parallel shards retain aligned but rank-local K (256/128).
+    local_k = linear.weight.shape[1]
+    input = torch.randn(2, 5, local_k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(256, local_k, device="cuda", dtype=torch.bfloat16)
     weight_fp8, weight_scale = _quantize_weight_128x128(weight)
     linear.bias.data.fill_(0.5)
     linear.weight.data.copy_(weight_fp8)

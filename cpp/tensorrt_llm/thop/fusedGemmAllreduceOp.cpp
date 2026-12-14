@@ -71,20 +71,6 @@ struct AllocationKey
             && input_dtype == other.input_dtype && output_dtype == other.output_dtype
             && runner_kind == other.runner_kind;
     }
-
-    std::string toString() const
-    {
-        std::stringstream ss;
-        ss << "AllocationKey(device: " << device_index << ", group: [";
-        for (int rank : group)
-        {
-            ss << rank << ", ";
-        }
-        ss << "], rendezvous: " << rendezvous_identity << ", input dtype: " << static_cast<int>(input_dtype)
-           << ", output dtype: " << static_cast<int>(output_dtype)
-           << ", runner kind: " << static_cast<int64_t>(runner_kind) << ")";
-        return ss.str();
-    }
 };
 
 struct AllocationKeyHash
@@ -123,8 +109,7 @@ class IpcNvlsHandleWrapper
 {
 public:
     IpcNvlsHandleWrapper(size_t size, tensorrt_llm::runtime::IpcNvlsRendezvousPtr rendezvous)
-        : mSize(size)
-        , mRendezvous(std::move(rendezvous))
+        : mRendezvous(std::move(rendezvous))
     {
         TLLM_CHECK_WITH_INFO(mRendezvous != nullptr, "NVLS rendezvous must not be null");
         mHandle = mRendezvous->allocate(size);
@@ -135,18 +120,12 @@ public:
         return mHandle;
     }
 
-    size_t getSize() const
-    {
-        return mSize;
-    }
-
     ~IpcNvlsHandleWrapper()
     {
         tensorrt_llm::runtime::ipcNvlsFree(mHandle);
     }
 
 private:
-    size_t mSize;
     tensorrt_llm::runtime::IpcNvlsRendezvousPtr mRendezvous;
     tensorrt_llm::runtime::IpcNvlsHandle* mHandle{nullptr};
 };
@@ -212,20 +191,22 @@ public:
             auto const groupKey = std::make_tuple(key.device_index, key.group, key.rendezvous_identity);
             auto const nextSlot = mNextSlot[groupKey];
             int64_t const slot = found == mEntries.end() ? -1 : found->second.slot;
-            std::vector<int64_t> metadata{m, n, std::get<2>(problem.problem_size),
-                static_cast<int64_t>(key.input_dtype), static_cast<int64_t>(key.output_dtype),
-                static_cast<int64_t>(key.runner_kind), static_cast<int64_t>(capacity), slot, nextSlot,
+            // Row-parallel shards may have different local K; only the shared
+            // output shape and workspace binding must agree across ranks.
+            std::vector<int64_t> metadata{m, n, static_cast<int64_t>(key.input_dtype),
+                static_cast<int64_t>(key.output_dtype), static_cast<int64_t>(key.runner_kind),
+                static_cast<int64_t>(capacity), slot, nextSlot,
                 mEntriesPerDevice[key.device_index] < kMaxSlotsPerDevice};
             auto const peers = rendezvous->allGather(metadata);
             bool available = true;
             for (int peer = 0; peer < rendezvous->size(); ++peer)
             {
                 auto const offset = peer * metadata.size();
-                TLLM_CHECK_WITH_INFO(std::equal(metadata.begin(), metadata.begin() + 7, peers.begin() + offset),
+                TLLM_CHECK_WITH_INFO(std::equal(metadata.begin(), metadata.begin() + 6, peers.begin() + offset),
                     "GEMM+allreduce workspace descriptors must match across ranks");
-                TLLM_CHECK_WITH_INFO(peers[offset + 7] == slot && peers[offset + 8] == nextSlot,
+                TLLM_CHECK_WITH_INFO(peers[offset + 6] == slot && peers[offset + 7] == nextSlot,
                     "GEMM+allreduce stream bindings differ across ranks; warm a new stream on every rank together");
-                available = available && peers[offset + 9];
+                available = available && peers[offset + 8];
             }
             TLLM_CHECK_WITH_INFO(requiredSize <= capacity,
                 "Please set TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least %zu bytes", requiredSize);
