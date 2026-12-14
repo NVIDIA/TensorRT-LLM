@@ -44,6 +44,7 @@ def enforce_single_worker(monkeypatch):
 # # ============================================================================
 # # test 1:  Generation correctness check
 # # ============================================================================
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "drafter_type,schedule",
     [
@@ -207,6 +208,7 @@ def test_correctness_across_batch_sizes(
 # # ============================================================================
 # # test 2:  Drafting side functionality check
 # # ============================================================================
+@pytest.mark.post_merge
 @pytest.mark.parametrize("draft_schedule", [{1: 5, 4: 4, 5: 3, 6: 2, 7: 1}])
 @pytest.mark.high_cuda_memory
 def test_draft_len_schedule_functionality(enforce_single_worker, draft_schedule: dict):

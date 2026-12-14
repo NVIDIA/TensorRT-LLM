@@ -85,6 +85,7 @@ def test_trtllm_worker_generation(default_prompt, trtllm_model_path):
         worker.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.asyncio(loop_scope="module")
 def test_trtoai_worker_generation(default_prompt, model_name, server):
     worker = create_trtoai_worker(model_name, server.get_async_client())
@@ -97,6 +98,7 @@ def test_trtoai_worker_generation(default_prompt, model_name, server):
         worker.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.asyncio(loop_scope="module")
 def test_trtoai_worker_chat(default_prompt, model_name, server):
     worker = create_trtoai_worker(model_name, server.get_async_client())

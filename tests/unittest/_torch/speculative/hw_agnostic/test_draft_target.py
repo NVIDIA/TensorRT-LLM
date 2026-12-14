@@ -23,6 +23,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, DraftTargetDecodingConfig, KvCacheConfig
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("use_cuda_graph,attn_backend", [[False, "TRTLLM"], [True, "TRTLLM"]])
 @pytest.mark.high_cuda_memory
 def test_qwen3_draft_target(use_cuda_graph: bool, attn_backend: str):
@@ -83,6 +84,7 @@ def test_qwen3_draft_target(use_cuda_graph: bool, attn_backend: str):
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.high_cuda_memory
 def test_qwen3_draft_target_rejection():
     """DraftTarget one-model with rejection sampling on: the rejection path

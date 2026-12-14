@@ -218,6 +218,7 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
         torch.testing.assert_close(scores.cpu().double(), expected, atol=2e-4, rtol=1e-5)
 
 
+@pytest.mark.post_merge
 def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs():
     """A request that asks for logprobs runs on the sampled variant; its greedy tokens must not change."""
     root = llm_models_root() / "Qwen3"

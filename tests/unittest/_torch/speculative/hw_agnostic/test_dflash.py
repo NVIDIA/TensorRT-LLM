@@ -68,6 +68,7 @@ def _run_and_check(llm_config: dict):
         assert out.outputs[0].text.strip()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
 def test_dflash_qwen3_8b(disable_overlap_scheduler: bool):
     """Test DFlash with Qwen3-8B BF16: CUDA graphs, padding, and draft acceptance."""
@@ -100,6 +101,7 @@ def test_dflash_qwen3_5_4b(disable_overlap_scheduler: bool):
     _run_and_check(llm_config)
 
 
+@pytest.mark.post_merge
 @pytest.mark.high_cuda_memory
 def test_dflash_qwen3_8b_rejection():
     """DFlash with rejection sampling on: the block-capture rejection path
