@@ -47,7 +47,11 @@ _RECORD_BYTES = 352
 _INDEXER_BYTES = 128 + 4
 
 
-def _make_manager(sparse_config):
+class _GatherTarget:
+    prefers_nvfp4_mla_residual_layout = True
+
+
+def _make_manager(sparse_config, **cache_kwargs):
     pretrained_config = SimpleNamespace(
         num_hidden_layers=_NUM_LAYERS, kv_lora_rank=512, qk_rope_head_dim=64
     )
@@ -64,6 +68,7 @@ def _make_manager(sparse_config):
         dtype=DataType.NVFP4,
         sparse_attention_config=sparse_config,
         pretrained_config=pretrained_config,
+        **cache_kwargs,
     )
 
 
@@ -85,20 +90,26 @@ def _set_record_reader(monkeypatch, unsupported_reason):
 
 
 @pytest.mark.parametrize(
-    "layout, reader_unsupported_reason, expected",
+    "layout, reader_unsupported_reason, target, cache_mode, expected",
     [
-        (None, None, NVFP4_MLA_RECORD_LAYOUT),
-        (None, "no reader.", NVFP4_MLA_RESIDUAL_LAYOUT),
-        ("residual", None, NVFP4_MLA_RESIDUAL_LAYOUT),
+        (None, None, None, {}, NVFP4_MLA_RECORD_LAYOUT),
+        (None, "no reader.", None, {}, NVFP4_MLA_RESIDUAL_LAYOUT),
+        ("residual", None, None, {}, NVFP4_MLA_RESIDUAL_LAYOUT),
         # An explicit request for records is kept; generation then gathers them.
-        ("fp8rope", "no reader.", NVFP4_MLA_RECORD_LAYOUT),
+        ("fp8rope", "no reader.", None, {}, NVFP4_MLA_RECORD_LAYOUT),
+        (None, None, _GatherTarget, {}, NVFP4_MLA_RESIDUAL_LAYOUT),
+        ("fp8rope", None, _GatherTarget, {}, NVFP4_MLA_RECORD_LAYOUT),
+        (None, None, _GatherTarget, {"is_draft": True}, NVFP4_MLA_RECORD_LAYOUT),
+        (None, None, _GatherTarget, {"is_disagg": True}, NVFP4_MLA_RECORD_LAYOUT),
     ],
 )
-def test_record_layout_has_no_scale_pool(monkeypatch, layout, reader_unsupported_reason, expected):
+def test_record_layout_has_no_scale_pool(
+    monkeypatch, layout, reader_unsupported_reason, target, cache_mode, expected
+):
     _request_layout(monkeypatch, layout)
     _set_record_reader(monkeypatch, reader_unsupported_reason)
     sparse_config = DeepSeekSparseAttentionConfig(index_head_dim=128)
-    manager = _make_manager(sparse_config)
+    manager = _make_manager(sparse_config, modeling_v2_target=target, **cache_mode)
     try:
         roles = manager._get_layer_roles_by_local_id(0)
         pointers = manager.kv_cache_pool_pointers
@@ -123,6 +134,7 @@ def test_record_layout_has_no_scale_pool(monkeypatch, layout, reader_unsupported
         assert manager.get_cache_bytes_per_token() == _NUM_LAYERS * (latent_bytes + _INDEXER_BYTES)
 
         model_config = SimpleNamespace(
+            modeling_v2_target=target,
             pretrained_config=SimpleNamespace(
                 num_hidden_layers=_NUM_LAYERS, kv_lora_rank=512, qk_rope_head_dim=64
             ),
@@ -130,7 +142,7 @@ def test_record_layout_has_no_scale_pool(monkeypatch, layout, reader_unsupported
             quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
         )
         estimate = DSACacheManagerV2.get_cache_size_per_token(
-            model_config, Mapping(), num_layers=_NUM_LAYERS
+            model_config, Mapping(), num_layers=_NUM_LAYERS, **cache_mode
         )
         assert estimate == manager.get_cache_bytes_per_token()
     finally:

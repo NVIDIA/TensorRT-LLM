@@ -63,6 +63,8 @@ fastapi>=0.136.3,<0.140.0
 starlette>=1.3.1; python_version < "3.11"
 starlette>=1.10.0; python_version >= "3.11"
 uvicorn
+# Decodes zstd request bodies for /v1/systemone; Python 3.14 provides compression.zstd.
+backports.zstd>=1.0.0; python_version < "3.14"
 setuptools<80
 # FlashInfer source builds (--no-build-isolation) need packaging>=24.2 for setuptools license-expression validation
 packaging>=24.2

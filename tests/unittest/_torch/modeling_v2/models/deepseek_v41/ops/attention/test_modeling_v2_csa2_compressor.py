@@ -12,7 +12,7 @@ import itertools
 
 import pytest
 import torch
-from _v41_util import DEV, IS_SM103, gen_for
+from _v41_util import DEV, gen_for
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
@@ -24,7 +24,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_comp
 )
 
 pytestmark = pytest.mark.skipif(
-    not IS_SM103, reason="the engine's compressor kernels are certified on sm_103 only"
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (12, 0)),
+    reason="the engine's compressor kernels are certified on sm_103 and sm_120",
 )
 D, NI = 512, 128
 I32 = dict(dtype=torch.int32, device=DEV)

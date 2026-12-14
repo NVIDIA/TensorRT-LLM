@@ -121,8 +121,15 @@ def prepare_vc_operands(
         return vc_quantize_repair(k, v, budget=repair_budget, q=vc_q)
     if preprocessor is None:
         raise ValueError("the tile-mean VC-Attention recipe needs a preprocessor")
+    qk_kwargs = {"qk_dtype": torch.float8_e4m3fn} if qk_fp8 else {}
     return preprocessor.prepare(
-        k, v, q=vc_q, denoise_step=denoise_step, grouped_tokens=grouped_tokens, mode=mode
+        k,
+        v,
+        q=vc_q,
+        denoise_step=denoise_step,
+        grouped_tokens=grouped_tokens,
+        mode=mode,
+        **qk_kwargs,
     )
 
 
@@ -297,7 +304,8 @@ class TrtllmAttentionMetadata:
 
         One object per (spec, causal block count and size), stored on the cache
         (``kv_cache.attention_metadata``) and shared by every layer that attends over it;
-        ``BlockCausalKVCacheManager.shutdown`` drops it. It is built once, eagerly, and
+        ``BlockCausalKVCacheManager.shutdown`` drops it, and ``drop_spec_metadata`` the
+        objects of one spec. It is built once, eagerly, and
         then bound to the cache's own device tensors: the page offsets and the
         per-causal-block key counts read by kernel are owned by the cache, rewritten in place by
         ``commit``. So nothing here changes after a commit, and a CUDA graph captured

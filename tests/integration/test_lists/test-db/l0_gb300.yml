@@ -80,8 +80,6 @@ l0_gb300:
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_prequantized_matches_bf16_kernel
   - unittest/_torch/kernels/parallel/test_locality_domain_utils.py::TestLocalityDomainInitialization::test_initialize_allocators_concurrent_across_devices
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
-  - unittest/_torch/visual_gen/kernels/parallel
-  - unittest/_torch/visual_gen/test_attention_deco.py
   - unittest/_torch/moe/test_moe_sorted_routing.py
   # Qwen3.5 decode kernels: low-M warp-MMA GEMM, TRTLLM-gen NVFP4 MoE decode / route fronts, draft experts,
   # GDN fused target verify.
@@ -89,6 +87,8 @@ l0_gb300:
   - unittest/_torch/modules/mamba/test_gdn_kernel_optimizations.py
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
+  # Adaptive EPLB route and statistics kernels against their host versions, incl. a CUDA graph.
+  - unittest/_torch/moe/test_adaptive_eplb_kernels.py
   - unittest/_torch/modules/test_embedding_lookup.py
   # One-model speculative decoding: step copies, MXFP8 draft head, MTP fc input, steady prepare.
   - unittest/_torch/kernels/test_spec_step_copies.py
