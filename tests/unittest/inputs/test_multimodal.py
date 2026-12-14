@@ -1734,6 +1734,9 @@ _AUDIO = ("audio", 0)
         # An item that lost its declared closing, as when the prompt was truncated
         # inside it, is not placed; the token typed before it does not close it.
         ([9, 7, 7, 8, 7], [_IMAGE], [3], {"framing": {"image": ([[]], [[9]])}}, None),
+        # So is an item whose closing was its only framing token: the prompt then
+        # holds no framing token at all.
+        ([7, 7], [_IMAGE], [2], {"framing": {"image": ([[]], [[9]])}}, None),
     ],
 )
 def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):

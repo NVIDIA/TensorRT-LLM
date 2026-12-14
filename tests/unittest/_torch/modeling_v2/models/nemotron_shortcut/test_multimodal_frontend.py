@@ -210,6 +210,18 @@ def test_typed_image_delimiter_stays_out_of_the_item(processor: ShortcutInputPro
     assert layout.multimodal_positions == [0] and layout.multimodal_lengths == [2]
 
 
+def test_image_that_lost_its_end_token_is_rejected(processor: ShortcutInputProcessor) -> None:
+    # An 8 x 4 image is one line of patches without an image break token, so
+    # the end token is its only framing token. Truncation that cuts it keeps
+    # both embedding slots of an image that never ends.
+    process = create_input_processor_with_hash(processor)
+    request = {"prompt": "<nemo:img>", "multi_modal_data": {"image": [Image.new("RGB", (8, 4))]}}
+    ids, _ = process(request, SamplingParams(add_special_tokens=False))
+    assert ids == [1, 1, 3]
+    with pytest.raises(ValueError, match="cannot place the media items"):
+        process(request, SamplingParams(add_special_tokens=False, truncate_prompt_tokens=2))
+
+
 def test_patch_order_follows_learned_merge(processor: ShortcutInputProcessor) -> None:
     image = torch.arange(64, dtype=torch.float32).view(1, 8, 8) / 64
     patches, size = processor.preprocess_image(image)
