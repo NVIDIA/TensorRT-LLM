@@ -35,6 +35,7 @@ from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
 from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ...sampling_params import LogprobParams, SamplingParams
+from ...tokenizer import TransformersTokenizer
 from ..tracer import global_tracer
 from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
@@ -1144,6 +1145,25 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 hasattr(self.tokenizer, 'decode_incrementally')
                 and self._streaming
                 and not self.sampling_params.use_beam_search)
+            hold_trailing_ws = self.__dict__.get('_hold_trailing_whitespace')
+            if hold_trailing_ws is None:
+                # Hold whitespace-only tokens when an excluded stop string starts
+                # with whitespace, so streaming deltas do not leak its prefix.
+                stop_opt = self.sampling_params.stop
+                stops = ([stop_opt] if isinstance(stop_opt, str) else
+                         (stop_opt or ()))
+                tok_cls = type(self.tokenizer)
+                hold_trailing_ws = (
+                    can_decode_incrementally
+                    and not self.sampling_params.include_stop_str_in_output
+                    and any(
+                        isinstance(s, str) and bool(s) and s[0].isspace()
+                        for s in stops)
+                    and getattr(tok_cls, 'decode_incrementally', None)
+                    is TransformersTokenizer.decode_incrementally
+                    and getattr(tok_cls, 'trtllm_decode_incrementally', None)
+                    is TransformersTokenizer.trtllm_decode_incrementally)
+                self.__dict__['_hold_trailing_whitespace'] = hold_trailing_ws
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1187,6 +1207,9 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         and token_ids[-1] == self.tokenizer.eos_token_id):
                     token_ids = token_ids[:-1]
                 if use_incremental:
+                    decode_extra = ({
+                        'hold_trailing_whitespace': True
+                    } if hold_trailing_ws else {})
                     beam_output.text, beam_output._incremental_states = self.tokenizer.decode_incrementally(
                         token_ids,
                         prev_text=beam_output.text,
@@ -1194,6 +1217,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         flush=(self._done
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
+                        **decode_extra,
                         **kwargs)
                 else:
                     beam_output.text = self.tokenizer.decode(

@@ -478,9 +478,10 @@ class BaseToolParser(ABC):
         """Return True if this detector supports structural tag format."""
         return True
 
-    # Set True on parsers whose build_strict_structural_tag_format() can apply
-    # a server-side strict default even when tools omit strict=True.
-    has_strict_tool_default: bool = False
+    @classmethod
+    def applies_strict_tool_default(cls) -> bool:
+        """Whether this parser applies a server-side strict default when tools omit ``strict``."""
+        return False
 
     def build_strict_structural_tag_format(
             self, tools: List[Tool]) -> Optional[Dict[str, Any]]:
@@ -489,8 +490,9 @@ class BaseToolParser(ABC):
         Override on parsers whose wire format cannot be expressed through
         the `structure_info` begin/end/trigger triples (e.g. kimi_k3's
         XTML call tags). Returns the xgrammar structural-tag format dict,
-        or None to fall back to the `structure_info` path. Called even when
-        tools omit `strict`, so the parser can apply a server-side default.
+        or None to fall back to the `structure_info` path (when at least one
+        tool has explicit ``strict=True``) or to skip constrained decoding
+        (when called solely for ``applies_strict_tool_default()`` on xgrammar).
         """
         return None
 

@@ -452,28 +452,22 @@ def _record_generator_termination(generator) -> None:
         ))
 
 
-_GUIDED_BACKEND_UNSET = object()
-
-
 def _build_tool_strict_guided_decoding_params(
-        tools,
-        tool_parser_name,
-        *,
-        guided_decoding_backend=_GUIDED_BACKEND_UNSET):
-    """Build GuidedDecodingParams with structural tags for tools with strict=True.
+    tools: Optional[List[ChatCompletionToolsParam]],
+    tool_parser_name: Optional[str],
+    *,
+    guided_decoding_backend: Optional[str] = None,
+) -> Optional[GuidedDecodingParams]:
+    """Build GuidedDecodingParams with structural tags for strict tool calls.
 
-    When a tool has ``strict=True`` in its function definition, the server
-    should use constrained decoding to guarantee that the generated tool call
-    arguments exactly match the function's ``parameters`` JSON Schema.
+    When a tool has ``strict=True`` in its function definition, the server uses
+    constrained decoding to guarantee that the generated tool call arguments
+    match the function's ``parameters`` JSON Schema.
 
-    This function builds structural tag items from each tool parser's
-    ``structure_info()`` and the tool's ``parameters`` schema, then returns
-    a ``GuidedDecodingParams`` with the structural tag format.
-
-    Custom parsers with ``has_strict_tool_default = True`` may supply a
-    server-side strict default when ``guided_decoding_backend == "xgrammar"``.
-    Otherwise returns None if no tool has strict=True or the parser doesn't
-    support structural tags.
+    Custom parsers whose ``applies_strict_tool_default()`` returns True may
+    supply a server-side strict default for omitted ``strict`` fields when
+    ``guided_decoding_backend == "xgrammar"``. Otherwise returns None if no tool
+    has ``strict=True`` or the parser doesn't support structural tags.
     """
     if not tools or not tool_parser_name:
         return None
@@ -488,12 +482,17 @@ def _build_tool_strict_guided_decoding_params(
         return None
 
     uses_server_default = (not has_strict
-                           and tool_parser_cls.has_strict_tool_default)
+                           and tool_parser_cls.applies_strict_tool_default())
     if not has_strict and not uses_server_default:
         return None
-    if (uses_server_default
-            and guided_decoding_backend is not _GUIDED_BACKEND_UNSET
-            and guided_decoding_backend != "xgrammar"):
+    if uses_server_default and guided_decoding_backend != "xgrammar":
+        logger.warning_once(
+            f"Tool parser '{tool_parser_name}' strict-tool default requires "
+            f"guided_decoding_backend='xgrammar' (got {guided_decoding_backend!r}); "
+            "skipping server-default tool grammar.",
+            key=("strict_tool_default_non_xgrammar", tool_parser_name,
+                 guided_decoding_backend),
+        )
         return None
 
     parser = tool_parser_cls()
@@ -2853,7 +2852,8 @@ class OpenAIServer(_VideoRoutesMixin):
             if self.tool_parser and all_tools:
                 # Apply tool constraints via structural tags when requested by
                 # the client or parser default (unless response_format already
-                # sets guided decoding). Include dynamic tools too.
+                # sets guided decoding). Dynamic tools must be in the grammar
+                # too, or their calls would be masked out.
                 if sampling_params.guided_decoding is None and not required_tool_grammar:
                     if (forced_tool_name is not None
                             and _parser_extracts_forced_tool_calls(
@@ -2886,12 +2886,34 @@ class OpenAIServer(_VideoRoutesMixin):
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
                         # semantics; the parser may supply a default for omitted strict.
-                        strict_guided = _build_tool_strict_guided_decoding_params(
-                            all_tools,
-                            self.tool_parser,
-                            guided_decoding_backend=getattr(
-                                self.generator.args, "guided_decoding_backend",
-                                None))
+                        # VisualGenArgs does not define guided_decoding_backend.
+                        guided_backend = getattr(self.generator.args,
+                                                 "guided_decoding_backend",
+                                                 None)
+                        parser_cls = ToolParserFactory.parsers.get(
+                            self.tool_parser.lower())
+                        if (parser_cls is not None
+                                and parser_cls.applies_strict_tool_default()
+                                and guided_backend == "xgrammar"
+                                and any(t.function.strict is None
+                                        and t.function.parameters
+                                        for t in all_tools)):
+                            # Pre-compiling server-default client schemas can
+                            # take seconds for nested schemas; keep it off the
+                            # event loop.
+                            build_strict = functools.partial(
+                                _build_tool_strict_guided_decoding_params,
+                                all_tools,
+                                self.tool_parser,
+                                guided_decoding_backend=guided_backend)
+                            strict_guided = await asyncio.get_running_loop(
+                            ).run_in_executor(self._input_proc_executor,
+                                              build_strict)
+                        else:
+                            strict_guided = _build_tool_strict_guided_decoding_params(
+                                all_tools,
+                                self.tool_parser,
+                                guided_decoding_backend=guided_backend)
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
             elif forced_tool_name is not None:

@@ -124,10 +124,11 @@ class IncrementalDetokenizer:
     text while it ends in an incomplete multi-byte character; in byte-level
     vocabularies a token can carry complete characters before such a partial
     one, and those are held back with it. ``trtllm_decode_incrementally`` also
-    holds back text while the latest tokens add only whitespace; when releasing
-    that whitespace would complete a stop string, it is released with the
-    token that added it, so stop strings ending in whitespace are found as on
-    the other path. A stop string that ends in held-back text is reported as
+    holds back text while the latest tokens add only whitespace (except for
+    byte-level tokenizers that set ``keeps_trailing_whitespace`` with cleanup
+    off); when releasing that whitespace would complete a stop string, it is
+    released with the token that added it, so stop strings ending in whitespace
+    are found as on the other path. A stop string that ends in held-back text is reported as
     completed by the token that released it; text still held back when
     :meth:`finish` is called counts as text of the last token.
     With ``DecodeStream``, the tokenizer's ``clean_up_tokenization_spaces`` is
@@ -203,7 +204,7 @@ class IncrementalDetokenizer:
         self._token_matcher = _TokenStopMatcher(words) if words else None
         # Tokens LLM's sampler bans until the output has min_tokens tokens.
         self._banned_before_min = {ids[0] for _, ids in words if len(ids) == 1}
-        # trtllm_decode_incrementally holds back whitespace only, so only these
+        # When trtllm_decode_incrementally holds back whitespace, only these
         # stop strings can end in the text it holds (see _whitespace_completing_a_stop).
         self._whitespace_stops = tuple(s for s in stop_strs if s[-1].isspace())
         # While that decoder holds whitespace: a copy of the text matcher, and the
