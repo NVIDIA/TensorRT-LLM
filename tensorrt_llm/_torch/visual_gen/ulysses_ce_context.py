@@ -117,6 +117,7 @@ class HeadChunkedUlysses:
             raise RuntimeError(
                 f"Ulysses CE head plan {self.plan!r} cannot run: {self.unavailable_reason}"
             )
+        log_ulysses_ce_fallback(self.plan, self.group, self.unavailable_reason)
 
     @torch.inference_mode(False)
     def prepare(self) -> None:

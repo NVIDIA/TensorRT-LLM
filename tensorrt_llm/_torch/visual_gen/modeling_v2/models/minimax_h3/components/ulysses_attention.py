@@ -251,7 +251,9 @@ class H3UlyssesAttention:
         v: torch.Tensor,
         **kwargs: Any,
     ) -> torch.Tensor:
-        if self.ce_exchange is not None:
+        if self.ce_exchange is not None and (
+            self.ce_exchange.sm_count or self.ce_exchange.plan != "auto"
+        ):
             out = self._try_head_groups(q, k, v, kwargs)
             if out is not None:
                 return out

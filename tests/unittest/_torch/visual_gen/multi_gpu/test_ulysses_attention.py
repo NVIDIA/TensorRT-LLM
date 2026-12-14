@@ -87,9 +87,12 @@ def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool =
 
 def _run_ce_test(test_fn: Callable, world_size: int = 2) -> None:
     ranks = range(world_size)
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"Copy-engine Ulysses requires {world_size} GPUs")
+    devices = [torch.cuda.get_device_properties(rank) for rank in ranks]
     if (
-        torch.cuda.device_count() < world_size
-        or any(torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3)) for rank in ranks)
+        len({(device.major, device.minor, device.multi_processor_count) for device in devices}) != 1
+        or (devices[0].major, devices[0].minor) not in ((10, 0), (10, 3))
         or any(
             not torch.cuda.can_device_access_peer(src, dst)
             for src in ranks
@@ -98,9 +101,9 @@ def _run_ce_test(test_fn: Callable, world_size: int = 2) -> None:
         )
     ):
         pytest.skip(
-            f"Copy-engine Ulysses requires {world_size} SM100 or SM103 GPUs with peer access"
+            f"Copy-engine Ulysses requires {world_size} matching SM100 or SM103 GPUs with peer access"
         )
-    member_ids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in ranks]
+    member_ids = [str(device.uuid) for device in devices]
     for rank in ranks:
         with torch.cuda.device(rank):
             error = _peer_atomics_error(member_ids)

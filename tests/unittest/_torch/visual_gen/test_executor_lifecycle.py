@@ -536,7 +536,12 @@ def test_external_rank_zero_ce_failure_terminates_process(
     error_type: type[Exception],
     failure_stage: str,
     expected_exit: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    for var in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.setenv(var, "0")
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+
     events = []
     failure = error_type("inference failed")
     worker = SimpleNamespace(

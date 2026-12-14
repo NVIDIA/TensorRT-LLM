@@ -561,7 +561,9 @@ class UlyssesAttention(AttentionBackend):
         # grouped-query models take the per-tensor path, and so does the K/V cache
         # path, whose backends take q, k, v separately.
         kv = kwargs.get("kv")
-        if self._ce_exchange is not None:
+        if self._ce_exchange is not None and (
+            self._ce_exchange.sm_count or self._ce_exchange.plan != "auto"
+        ):
             output = self._try_head_groups(q, k, v, kwargs)
             if output is not None:
                 return output
