@@ -1948,6 +1948,44 @@ def test_oom_kv_borrow_records_recovered_oom_and_restores(armed, monkeypatch):
         assert oom_kv_borrow.get_active_kv_borrower() is borrower
         with oom_kv_borrow.use_kv_cache_borrower(borrower_a):
             assert oom_kv_borrow.get_active_kv_borrower() is borrower_a
+
+        # Unmonitored executor passing its own non-owning monitor_owner must NOT publish under the
+        # monitored executor's armed reporter or consume its report slot.
+        reset()
+        monitored_owner = object()
+        unmonitored_owner = object()
+        monkeypatch.setattr(
+            mod, "_armed", mod._Armed(owner=monitored_owner, rank=None, device=0, hooks=True)
+        )
+        impl_unmon = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+        kv_unmon = _make_fake_kv_mgr(impl_unmon)
+        borrower_unmon = oom_kv_borrow.OomKvCacheBorrower(
+            kv_unmon, device=0, monitor_owner=unmonitored_owner
+        )
+        unmon_attempts = [0]
+
+        def _alloc_unmon() -> str:
+            unmon_attempts[0] += 1
+            if unmon_attempts[0] == 1:
+                raise torch.OutOfMemoryError(_TORCH_OOM)
+            return "ok-unmon"
+
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+        with oom_kv_borrow.use_kv_cache_borrower(borrower_unmon):
+            assert (
+                oom_kv_borrow.alloc_with_oom_kv_borrow(
+                    _alloc_unmon, 1 << 30, site="Buffers.get_buffer:unmonitored", device=0
+                )
+                == "ok-unmon"
+            )
+        assert impl_unmon.quota < 2 * GIB
+        assert emitted == []
+        # Monitored executor's report slot remains intact for its own fatal OOM.
+        mod.notify_error(
+            error=torch.OutOfMemoryError(_TORCH_OOM), owner=monitored_owner, background=False
+        )
+        assert len(emitted) == 1
+        borrower_unmon.restore()
     finally:
         oom_kv_borrow.unregister_kv_cache_borrower(borrower)
     assert oom_kv_borrow.get_active_kv_borrower() is None

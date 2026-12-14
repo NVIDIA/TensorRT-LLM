@@ -2406,7 +2406,7 @@ def create_py_executor(
             kv_mgr,
             device=torch.cuda.current_device()
             if torch.cuda.is_available() else None,
-            monitor_owner=monitor_token if monitor_token.monitored else None,
+            monitor_owner=monitor_token,
         )
     # Classify the pools startup created now, in every mode, rather than
     # inside the first report: that may be an OOM report on the executor
