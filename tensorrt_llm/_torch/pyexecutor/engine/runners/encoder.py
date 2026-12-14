@@ -986,20 +986,23 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             return None
         assert metadata is not None
 
-        if model_inputs.keys() != {spec.name for spec in runner.extra_input_specs}:
+        declared_names = {spec.name for spec in runner.extra_input_specs}
+        if declared_names:
+            # Extra kwargs can force eager execution, but declared inputs must still match.
+            self._check_cuda_graph_model_inputs(
+                {name: model_inputs[name] for name in declared_names if name in model_inputs},
+                num_packed_tokens=len(input_ids),
+                batch_size=len(seq_lens),
+            )
+        if model_inputs.keys() != declared_names:
             return None
 
         needs_padding = tuple(seq_lens) != key.seq_lens
-        if model_inputs:
-            if not self._check_cuda_graph_model_inputs(
-                model_inputs, num_packed_tokens=len(input_ids), batch_size=len(seq_lens)
-            ):
-                return None
-            # The ordinary extra-input buffer only pads the end of a tensor.
-            if needs_padding and any(
-                spec.symbolic_dim()[0] == "num_tokens" for spec in runner.extra_input_specs
-            ):
-                return None
+        # The ordinary extra-input buffer only pads the end of a tensor.
+        if needs_padding and any(
+            spec.symbolic_dim()[0] == "num_tokens" for spec in runner.extra_input_specs
+        ):
+            return None
 
         padded_input_ids = input_ids
         padded_parts = multi_item_part_lens
