@@ -52,7 +52,7 @@ Perhaps the most important property is ```dtype``` which specifies what data typ
 
 ### How Much Memory is Allocated to KV Cache
 
-Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If ```max_tokens``` is also set, KV cache will determine how much memory is needed to hold ```max_tokens``` and will allocate the lesser of ```max_tokens``` and ```free_gpu_memory_fraction```.
+Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). Creator-side automatic fraction sizing (`configure_kv_cache_capacity()` — excluding V1 VSWA — and Helix sizing) first reserves up to 1 GiB per GPU (`min(torch_mem_safety_margin, 1 GiB)`) for the PyTorch driver safety margin before applying `free_gpu_memory_fraction`. If ```max_tokens``` is also set, KV cache will determine how much memory is needed to hold ```max_tokens``` and will allocate the lesser of ```max_tokens``` and ```free_gpu_memory_fraction```.
 
 ### Enable/Disable Cross Request Reuse
 

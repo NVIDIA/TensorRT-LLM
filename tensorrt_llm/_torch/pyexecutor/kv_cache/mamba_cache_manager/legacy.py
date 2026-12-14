@@ -1452,7 +1452,6 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
         # Lets a single manager host pools with mixed shapes (e.g. Gemma4
         # hybrid attention). See KVCacheManager.__init__.
         pool_configurations: Optional[List[PoolConfiguration]] = None,
-        free_gpu_memory_reserve: int = 0,
     ) -> None:
         # mamba hybrid cache requires block reuse to be disabled in KV cache config
         warn_legacy_mamba_cache_manager("python", type(self).__name__)
@@ -1524,7 +1523,6 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             execution_stream=execution_stream,
             is_draft=is_draft,
             pool_configurations=pool_configurations,
-            free_gpu_memory_reserve=free_gpu_memory_reserve,
         )
 
     def prepare_resources(self, scheduled_batch: ScheduledRequests):

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The PyTorch memory cap leaves up to 1 GiB, or the model's declared margin, to the driver."""
 
+from collections.abc import Callable
+
 import pytest
 
 from tensorrt_llm._torch.pyexecutor import _util
@@ -240,7 +242,26 @@ def test_py_executor_shutdown_continues_if_memory_fraction_query_fails(monkeypat
     assert py_executor_mod._ACTIVE_TORCH_MEM_FRACTIONS == {}
 
 
-# --- Driver safety margin KV-sizing reserve & V1/V2 budget coordination -------
+# --- Creator-side driver safety margin KV-sizing reserve ---------------------
+
+
+class _RankDist:
+    """Per-rank view onto ``_BarrierDistributed`` with collective-op verification."""
+
+    def __init__(self, parent: "_BarrierDistributed", rank: int) -> None:
+        self._parent = parent
+        self._rank = rank
+
+    def allreduce(self, value: object, op: object) -> object:
+        from tensorrt_llm._torch.distributed.communicator import ReduceOp
+
+        snapshot = self._parent._exchange(self._rank, ("allreduce", op), value)
+        if op == ReduceOp.MAX:
+            return max(snapshot)
+        raise ValueError(f"Unsupported ReduceOp: {op}")
+
+    def allgather(self, value: object) -> list[object]:
+        return self._parent._exchange(self._rank, ("allgather", None), value)
 
 
 class _BarrierDistributed:
@@ -249,41 +270,28 @@ class _BarrierDistributed:
     def __init__(self, world_size: int = 2, timeout: float = 5.0) -> None:
         import threading
 
-        self._world_size = world_size
-        self._timeout = timeout
-        self._lock = threading.Lock()
         self._barrier = threading.Barrier(world_size, timeout=timeout)
+        self._tags: list[tuple[str, object] | None] = [None] * world_size
         self._values: list[object] = [None] * world_size
 
-    def for_rank(self, rank: int):
-        parent = self
+    def _exchange(self, rank: int, tag: tuple[str, object], value: object) -> list[object]:
+        self._tags[rank] = tag
+        self._values[rank] = value
+        self._barrier.wait()
+        tags = list(self._tags)
+        snapshot = list(self._values)
+        self._barrier.wait()
+        assert len(set(tags)) == 1, f"Mismatched collectives across ranks: {tags}"
+        return snapshot
 
-        class _RankDist:
-            def allreduce(self, value, op):
-                from tensorrt_llm._torch.distributed.communicator import ReduceOp
-
-                parent._values[rank] = value
-                parent._barrier.wait()
-                snapshot = list(parent._values)
-                parent._barrier.wait()
-                if op == ReduceOp.MAX:
-                    return max(snapshot)
-                if op == ReduceOp.MIN:
-                    return min(snapshot)
-                raise ValueError(f"Unsupported ReduceOp: {op}")
-
-            def allgather(self, value):
-                parent._values[rank] = value
-                parent._barrier.wait()
-                snapshot = list(parent._values)
-                parent._barrier.wait()
-                return snapshot
-
-        return _RankDist()
+    def for_rank(self, rank: int) -> _RankDist:
+        return _RankDist(self, rank)
 
 
-def _run_two_ranks(fn):
-    """Run ``fn(rank, dist)`` concurrently on 2 threads and return per-rank (result, exc)."""
+def _run_two_ranks(
+    worker_fn: "Callable[[int, _RankDist], object]",
+) -> list[tuple[object, BaseException | None]]:
+    """Run ``worker_fn(rank, dist)`` concurrently on 2 threads and return per-rank (result, exc)."""
     import threading
 
     coord = _BarrierDistributed(world_size=2)
@@ -291,7 +299,7 @@ def _run_two_ranks(fn):
 
     def _worker(rank: int) -> None:
         try:
-            outcomes[rank] = (fn(rank, coord.for_rank(rank)), None)
+            outcomes[rank] = (worker_fn(rank, coord.for_rank(rank)), None)
         except BaseException as exc:
             outcomes[rank] = (None, exc)
 
@@ -304,7 +312,7 @@ def _run_two_ranks(fn):
     return outcomes
 
 
-def test_negative_safety_margin_rejected(monkeypatch):
+def test_negative_safety_margin_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="non-negative"):
         _torch_cap(monkeypatch, mem_free=10 * GiB, mem_reserved=0, margin=-1)
 
@@ -312,26 +320,20 @@ def test_negative_safety_margin_rejected(monkeypatch):
 def _make_simple_model_config(
     *,
     num_layers: int = 2,
-    num_kv_heads: int | list[int] = 2,
+    num_kv_heads: int = 2,
     head_dim: int = 128,
-    dtype=None,
-    attn_backend: str = "TRTLLM",
     layer_types: list[str] | None = None,
     sliding_window: int | None = None,
     kv_lora_rank: int | None = None,
     qk_rope_head_dim: int | None = None,
-    kv_cache_quant_algo=None,
-):
+    quant_config: object = None,
+) -> object:
     import torch
     from transformers import PretrainedConfig
 
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm.models.modeling_utils import QuantConfig
 
-    if dtype is None:
-        dtype = torch.bfloat16
-    num_heads = num_kv_heads if isinstance(num_kv_heads, int) else max(num_kv_heads)
-    num_heads = max(num_heads, 2)
+    num_heads = max(num_kv_heads, 2)
     extra: dict[str, object] = {}
     if layer_types is not None:
         extra["layer_types"] = layer_types
@@ -343,104 +345,79 @@ def _make_simple_model_config(
     pretrained = PretrainedConfig(
         vocab_size=1024,
         hidden_size=num_heads * head_dim,
+        intermediate_size=num_heads * head_dim * 2,
+        architectures=["LlamaForCausalLM"],
         num_hidden_layers=num_layers,
         num_attention_heads=num_heads,
         num_key_value_heads=num_kv_heads,
         head_dim=head_dim,
-        torch_dtype=dtype,
+        torch_dtype=torch.bfloat16,
         max_position_embeddings=32768,
+        is_encoder_decoder=False,
         **extra,
     )
-    quant_config = (
-        QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
-        if kv_cache_quant_algo is not None
-        else None
-    )
     return ModelConfig(
-        pretrained_config=pretrained,
-        quant_config=quant_config,
-        attn_backend=attn_backend,
+        pretrained_config=pretrained, quant_config=quant_config, attn_backend="TRTLLM"
     )
 
 
 def _make_creator_for_sizing(
     *,
-    kv_cache_config,
+    kv_cache_config: object,
     margin: int | None = None,
-    mapping=None,
-    manager_cls=None,
-    target_model_config=None,
-    draft_config=None,
-    speculative_config=None,
+    mapping: object = None,
+    manager_cls: type | None = None,
     max_seq_len: int = 4096,
-    max_num_tokens: int = 2048,
-    max_batch_size: int = 8,
     tokens_per_block: int = 64,
     is_disagg: bool = False,
-    kv_cache_compression_config=None,
     skip_est: bool = False,
-    enable_chunked_prefill: bool = False,
-    use_real_selector: bool = False,
-):
+    draft_config: object = None,
+    speculative_config: object = None,
+) -> object:
     from types import SimpleNamespace
     from unittest.mock import patch
 
     from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
     from tensorrt_llm.mapping import Mapping
 
     if mapping is None:
-        mapping = Mapping()
-    if target_model_config is None:
-        target_model_config = _make_simple_model_config()
+        mapping = Mapping(world_size=1, rank=0, tp_size=1)
     if manager_cls is None:
         manager_cls = KVCacheManagerV2
+    model_config = _make_simple_model_config()
     model = SimpleNamespace(
-        model_config=target_model_config,
-        config=target_model_config.pretrained_config,
+        model_config=model_config,
+        config=model_config.pretrained_config,
         runtime_hooks=RuntimeHooks(torch_mem_safety_margin=margin),
     )
     model_engine = SimpleNamespace(
         model=model,
-        mapping=mapping,
-        input_processor=None,
-        cuda_graph_batch_sizes=[],
-        cuda_graph_padding_enabled=False,
-        max_cuda_graph_batch_size=max_batch_size,
-        attn_runtime_features=AttentionRuntimeFeatures(chunked_prefill=enable_chunked_prefill),
+        attn_runtime_features=AttentionRuntimeFeatures(),
         mm_encoder_output_budget_bytes=None,
         mm_encoder_cache=None,
+        cuda_graph_batch_sizes=[],
+        cuda_graph_padding_enabled=False,
     )
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
-
     llm_args = TorchLlmArgs(
         model="dummy",
         checkpoint_format="HF",
         kv_cache_config=kv_cache_config,
-        enable_chunked_prefill=enable_chunked_prefill,
-        kv_cache_compression_config=kv_cache_compression_config,
+        enable_chunked_prefill=False,
     )
-    from contextlib import nullcontext
-
-    selector_ctx = (
-        nullcontext()
-        if use_real_selector
-        else patch.object(
-            KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=manager_cls
-        )
-    )
-    with selector_ctx:
+    with patch.object(KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=manager_cls):
         return KvCacheCreator(
             model_engine=model_engine,
             mapping=mapping,
             net_max_seq_len=max_seq_len,
             kv_connector_manager=None,
-            max_num_tokens=max_num_tokens,
+            max_num_tokens=2048,
             max_beam_width=1,
             tokens_per_block=tokens_per_block,
             max_seq_len=max_seq_len,
-            max_batch_size=max_batch_size,
+            max_batch_size=8,
             kv_cache_config=kv_cache_config,
             llm_args=llm_args,
             speculative_config=speculative_config,
@@ -453,7 +430,7 @@ def _make_creator_for_sizing(
 
 
 def _run_configure_kv_capacity(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     margin: int | None,
     total_bytes: int = 80 * GiB,
@@ -462,10 +439,12 @@ def _run_configure_kv_capacity(
     torch_peak: int = 55 * GiB,
     temp_kv_bytes: int = 2 * GiB,
     fraction: float = 0.9,
-    max_gpu_total_bytes: int | None = None,
     use_v2: bool = True,
-    mapping=None,
-):
+    max_seq_len: int = 4096,
+    profiling_max_seq_len: int | None = None,
+    draft_config: object = None,
+    speculative_config: object = None,
+) -> object:
     from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -476,17 +455,17 @@ def _run_configure_kv_capacity(
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
-    kv_cfg = KvCacheConfig(
-        free_gpu_memory_fraction=fraction,
-        max_gpu_total_bytes=max_gpu_total_bytes or 0,
-        use_kv_cache_manager_v2=use_v2,
-    )
+    kv_cfg = KvCacheConfig(free_gpu_memory_fraction=fraction, use_kv_cache_manager_v2=use_v2)
     creator = _make_creator_for_sizing(
         kv_cache_config=kv_cfg,
         margin=margin,
-        mapping=mapping,
         manager_cls=KVCacheManagerV2 if use_v2 else KVCacheManager,
+        max_seq_len=max_seq_len,
+        draft_config=draft_config,
+        speculative_config=speculative_config,
     )
+    if profiling_max_seq_len is not None:
+        creator._max_seq_len = profiling_max_seq_len
     kv_mgr = SimpleNamespace(
         get_kv_cache_stats=lambda: SimpleNamespace(allocated_bytes=temp_kv_bytes)
     )
@@ -497,10 +476,7 @@ def _run_configure_kv_capacity(
     py_executor = SimpleNamespace(
         sampler=None,
         enable_iter_perf_stats=False,
-        dist=SimpleNamespace(
-            mapping=creator._mapping,
-            broadcast=lambda value, root: value,
-        ),
+        dist=SimpleNamespace(mapping=creator._mapping, broadcast=lambda value, root: value),
         resource_manager=SimpleNamespace(resource_managers=resources_map),
         set_gather_responses=Mock(),
         enqueue_requests=Mock(return_value=[1]),
@@ -520,8 +496,8 @@ def _run_configure_kv_capacity(
             "allocated_bytes.all.peak": torch_peak,
         },
     )
-    monkeypatch.setattr(_util, "get_attention_workspace_fixed_bytes", lambda *a, **kw: 0)
-    monkeypatch.setattr(_util, "get_attention_workspace_bytes_per_token", lambda *a, **kw: 0)
+    monkeypatch.setattr(_util, "get_attention_workspace_fixed_bytes", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(_util, "get_attention_workspace_bytes_per_token", lambda *args, **kwargs: 0)
     creator.configure_kv_cache_capacity(py_executor)
     return creator._kv_cache_config
 
@@ -530,13 +506,14 @@ def _run_configure_kv_capacity(
     ("margin", "expected_reserve"),
     [
         (None, GiB),
-        (GiB, GiB),
         (0, 0),
         (512 * MiB, 512 * MiB),
         (4 * GiB, GiB),
     ],
 )
-def test_configure_kv_cache_capacity_reserves_driver_margin(monkeypatch, margin, expected_reserve):
+def test_configure_kv_cache_capacity_reserves_driver_margin(
+    monkeypatch: pytest.MonkeyPatch, margin: int | None, expected_reserve: int
+) -> None:
     """Automatic profiling sizing reserves min(effective_margin, 1 GiB) before applying fraction."""
     total = 80 * GiB
     free = 25 * GiB
@@ -561,39 +538,28 @@ def test_configure_kv_cache_capacity_reserves_driver_margin(monkeypatch, margin,
     assert cfg.max_gpu_total_bytes == expected_budget
 
 
-def test_configure_kv_cache_capacity_v1_applies_byte_cap_before_max_tokens(monkeypatch):
-    """A binding max_gpu_total_bytes limit constrains V1 derived max_tokens."""
-    cap_bytes = 2 * GiB
-    cfg = _run_configure_kv_capacity(
-        monkeypatch,
-        margin=GiB,
-        max_gpu_total_bytes=cap_bytes,
-        use_v2=False,
-    )
-    assert cfg.max_gpu_total_bytes == cap_bytes
-    # 2 layers * 2 (K/V) * 2 heads * 128 head_dim * 2 bytes = 2048 B/token.
-    assert cfg.max_tokens == cap_bytes // 2048
-
-
-def test_configure_kv_cache_capacity_exhaustion_coordinated_across_ranks(monkeypatch):
+def test_configure_kv_cache_capacity_exhaustion_coordinated_across_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When one rank's KV budget exhausts after reserving the 1 GiB margin, all ranks fail together."""
+    import threading
+    from types import SimpleNamespace
+
     import torch
 
     from tensorrt_llm._errors import ResourceError
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
     rank_free = {0: 400 * MiB, 1: 10 * GiB}
-    rank_dists: dict[int, object] = {}
-    monkeypatch.setattr(Distributed, "get", staticmethod(lambda m: rank_dists[m.rank]))
+    rank_dists: dict[int, _RankDist] = {}
+    tls = threading.local()
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: rank_dists[mapping.rank]))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
-    monkeypatch.setattr(_util, "get_attention_workspace_fixed_bytes", lambda *a, **kw: 0)
-    monkeypatch.setattr(_util, "get_attention_workspace_bytes_per_token", lambda *a, **kw: 0)
-
-    import threading
-
-    tls = threading.local()
+    monkeypatch.setattr(_util, "get_attention_workspace_fixed_bytes", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(_util, "get_attention_workspace_bytes_per_token", lambda *args, **kwargs: 0)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (rank_free[tls.rank], 80 * GiB))
     monkeypatch.setattr(
         torch.cuda,
@@ -601,26 +567,240 @@ def test_configure_kv_cache_capacity_exhaustion_coordinated_across_ranks(monkeyp
         lambda: {"allocated_bytes.all.current": 70 * GiB, "allocated_bytes.all.peak": 70 * GiB},
     )
 
-    def _worker(rank: int, dist) -> None:
-        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-
-        tls.rank = rank
-        rank_dists[rank] = dist
-        mapping = Mapping(world_size=2, rank=rank, tp_size=2)
-        creator = _make_creator_for_sizing(
+    creators = [
+        _make_creator_for_sizing(
             kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.9),
             margin=None,
-            mapping=mapping,
+            mapping=Mapping(world_size=2, rank=rank, tp_size=2),
             skip_est=True,
         )
-        creator.configure_kv_cache_capacity(None)
+        for rank in range(2)
+    ]
+
+    def _worker(rank: int, dist: _RankDist) -> None:
+        tls.rank = rank
+        rank_dists[rank] = dist
+        creators[rank].configure_kv_cache_capacity(None)
 
     outcomes = _run_two_ranks(_worker)
     assert isinstance(outcomes[0][1], ResourceError)
     assert isinstance(outcomes[1][1], ResourceError)
+    assert "safety margin" in str(outcomes[0][1])
+    assert "another rank" not in str(outcomes[0][1])
+    assert "free_gpu_memory_fraction" not in str(outcomes[0][1])
+    assert "another rank" in str(outcomes[1][1])
+
+    # Asymmetric DeepSeek-V4 indexer workspace exhaustion after the reserve also coordinates.
+    rank_free.update({0: 2 * GiB, 1: 10 * GiB})
+    monkeypatch.setattr(
+        _util, "get_indexer_mqa_logits_workspace_bytes", lambda *args, **kwargs: 1500 * MiB
+    )
+    indexer_creators = [
+        _make_creator_for_sizing(
+            kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.9),
+            margin=None,
+            mapping=Mapping(world_size=2, rank=rank, tp_size=2),
+            skip_est=True,
+        )
+        for rank in range(2)
+    ]
+    for creator in indexer_creators:
+        creator._sparse_attention_config = SimpleNamespace(algorithm="deepseek_v4")
+
+    def _indexer_worker(rank: int, dist: _RankDist) -> None:
+        tls.rank = rank
+        rank_dists[rank] = dist
+        indexer_creators[rank].configure_kv_cache_capacity(None)
+
+    indexer_outcomes = _run_two_ranks(_indexer_worker)
+    assert isinstance(indexer_outcomes[0][1], ResourceError)
+    assert isinstance(indexer_outcomes[1][1], ResourceError)
+    assert "Indexer MQA-logits" in str(indexer_outcomes[0][1])
+    assert "another rank" not in str(indexer_outcomes[0][1])
+    assert "another rank" in str(indexer_outcomes[1][1])
 
 
-def test_helix_sizing_reserves_driver_margin_and_preserves_explicit_quota(monkeypatch):
+def test_v1_vswa_skips_driver_margin_reserve_and_avoids_collective_hang(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V1 VSWA skips the creator-side reserve so both ranks preserve windows and finish allgather."""
+    import threading
+    from types import SimpleNamespace
+
+    import torch
+
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor import resource_manager as rm_mod
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    rank_free = {0: GiB + 128 * 1024, 1: 2 * GiB}
+    rank_dists: dict[int, _RankDist] = {}
+    tls = threading.local()
+
+    monkeypatch.setenv("TRTLLM_WINDOW_SIZE_SHARES", "0.4,0.6")
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: rank_dists[mapping.rank]))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(_util, "get_attention_workspace_fixed_bytes", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(_util, "get_attention_workspace_bytes_per_token", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (rank_free[tls.rank], 80 * GiB))
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_stats",
+        lambda: {"allocated_bytes.all.current": 70 * GiB, "allocated_bytes.all.peak": 70 * GiB},
+    )
+    monkeypatch.setattr(
+        rm_mod,
+        "KVCacheManagerCpp",
+        lambda **kwargs: SimpleNamespace(
+            allocate_pools=lambda *args, **kw: None,
+            get_block_pool_pointers=lambda: torch.empty(0),
+            get_layer_to_pool_mapping=lambda: torch.empty(0),
+            get_block_scale_pool_pointers=lambda: torch.empty(0),
+            num_pools=len(kwargs["blocks_per_window"]),
+            max_blocks_per_seq=32,
+            **kwargs,
+        ),
+    )
+
+    mappings = [Mapping(world_size=2, rank=rank, tp_size=2) for rank in range(2)]
+    configs = [
+        KvCacheConfig(
+            free_gpu_memory_fraction=0.5,
+            max_attention_window=[128, 2048],
+            use_kv_cache_manager_v2=False,
+        )
+        for _ in range(2)
+    ]
+    creators = [
+        _make_creator_for_sizing(
+            kv_cache_config=configs[rank],
+            margin=None,
+            mapping=mappings[rank],
+            manager_cls=rm_mod.KVCacheManager,
+            max_seq_len=2048,
+            tokens_per_block=64,
+            skip_est=True,
+        )
+        for rank in range(2)
+    ]
+
+    def _worker(rank: int, dist: _RankDist) -> tuple[int, list[int]]:
+        tls.rank = rank
+        rank_dists[rank] = dist
+        creators[rank].configure_kv_cache_capacity(None)
+        manager = rm_mod.KVCacheManager(
+            kv_cache_config=configs[rank],
+            kv_cache_type=rm_mod.CacheTypeCpp.SELF,
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=128,
+            tokens_per_block=64,
+            max_seq_len=2048,
+            max_batch_size=8,
+            mapping=mappings[rank],
+            dtype=DataType.BF16,
+            execution_stream=SimpleNamespace(cuda_stream=0),
+        )
+        return (configs[rank].max_gpu_total_bytes, list(manager.max_attention_window_vec))
+
+    outcomes = _run_two_ranks(_worker)
+    assert outcomes[0][1] is None, f"Rank 0 failed: {outcomes[0][1]}"
+    assert outcomes[1][1] is None, f"Rank 1 failed: {outcomes[1][1]}"
+    assert outcomes[0][0] == (int(rank_free[0] * 0.5), [128, 2048])
+    assert outcomes[1][0] == (int(rank_free[1] * 0.5), [128, 2048])
+
+
+def test_profiled_separate_v1_vswa_draft_skips_driver_margin_reserve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Profiled sizing checks a separate V1 draft at serving length so its VSWA windows skip the reserve."""
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    total = 80 * GiB
+    free = 25 * GiB
+    torch_current = 50 * GiB
+    torch_peak = 55 * GiB
+    temp_kv = 2 * GiB
+    fraction = 0.5
+    draft_model_config = _make_simple_model_config(
+        num_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=4096,
+    )
+    # Simulate estimation temporarily shrinking _max_seq_len to the sliding window (4096)
+    # while serving length (_unification_max_seq_len) remains 16384 -> draft windows [4096, 16384].
+    cfg = _run_configure_kv_capacity(
+        monkeypatch,
+        margin=None,
+        total_bytes=total,
+        free_bytes=free,
+        torch_current=torch_current,
+        torch_peak=torch_peak,
+        temp_kv_bytes=temp_kv,
+        fraction=fraction,
+        use_v2=False,
+        max_seq_len=16384,
+        profiling_max_seq_len=4096,
+        draft_config=draft_model_config,
+        speculative_config=DSparkDecodingConfig(max_draft_len=4),
+    )
+    extra_cost = (total - free) - torch_current
+    expected_before = total - (torch_peak + extra_cost) + temp_kv
+    assert cfg.max_gpu_total_bytes == int(expected_before * fraction)
+
+
+def test_separate_v1_mla_draft_with_inherited_nvfp4_uses_neutralized_draft_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A standalone V1 MLA drafter carrying target NVFP4 KV quant sizes via its BF16 draft config."""
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    total = 80 * GiB
+    free = 25 * GiB
+    torch_current = 50 * GiB
+    torch_peak = 55 * GiB
+    temp_kv = 2 * GiB
+    fraction = 0.5
+    inherited_quant = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    draft_model_config = _make_simple_model_config(
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=128,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=4096,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        quant_config=inherited_quant,
+    )
+    cfg = _run_configure_kv_capacity(
+        monkeypatch,
+        margin=None,
+        total_bytes=total,
+        free_bytes=free,
+        torch_current=torch_current,
+        torch_peak=torch_peak,
+        temp_kv_bytes=temp_kv,
+        fraction=fraction,
+        use_v2=False,
+        max_seq_len=16384,
+        draft_config=draft_model_config,
+        speculative_config=DSparkDecodingConfig(max_draft_len=4),
+    )
+    extra_cost = (total - free) - torch_current
+    expected_before = total - (torch_peak + extra_cost) + temp_kv
+    assert cfg.max_gpu_total_bytes == int(expected_before * fraction)
+    assert draft_model_config.quant_config is inherited_quant
+    assert inherited_quant.quant_mode.has_fp4_kv_cache()
+
+
+def test_helix_sizing_reserves_driver_margin_and_preserves_explicit_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Helix unprofiled fraction sizing deducts the driver safety margin without altering explicit quotas."""
     import torch
 
@@ -645,7 +825,9 @@ def test_helix_sizing_reserves_driver_margin_and_preserves_explicit_quota(monkey
     assert explicit_cfg.max_gpu_total_bytes == 4 * GiB
 
 
-def test_helix_sizing_exhaustion_coordinated_across_ranks(monkeypatch):
+def test_helix_sizing_exhaustion_coordinated_across_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Asymmetric Helix exhaustion fails both ranks cleanly without hanging."""
     import threading
 
@@ -656,477 +838,30 @@ def test_helix_sizing_exhaustion_coordinated_across_ranks(monkeypatch):
     from tensorrt_llm.mapping import CpType, Mapping
 
     rank_free = {0: 512 * MiB, 1: 10 * GiB}
-    rank_dists: dict[int, object] = {}
+    rank_dists: dict[int, _RankDist] = {}
     tls = threading.local()
-    monkeypatch.setattr(Distributed, "get", staticmethod(lambda m: rank_dists[m.rank]))
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: rank_dists[mapping.rank]))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (rank_free[tls.rank], 80 * GiB))
 
-    def _worker(rank: int, dist) -> None:
-        tls.rank = rank
-        rank_dists[rank] = dist
-        mapping = Mapping(world_size=2, rank=rank, cp_size=2, cp_config={"cp_type": CpType.HELIX})
-        creator = _make_creator_for_sizing(
+    helix_creators = [
+        _make_creator_for_sizing(
             kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.9),
             margin=None,
-            mapping=mapping,
+            mapping=Mapping(
+                world_size=2, rank=rank, cp_size=2, cp_config={"cp_type": CpType.HELIX}
+            ),
             is_disagg=True,
         )
-        creator._configure_helix_kv_cache_capacity()
+        for rank in range(2)
+    ]
+
+    def _worker(rank: int, dist: _RankDist) -> None:
+        tls.rank = rank
+        rank_dists[rank] = dist
+        helix_creators[rank]._configure_helix_kv_cache_capacity()
 
     outcomes = _run_two_ranks(_worker)
     assert isinstance(outcomes[0][1], ValueError)
     assert isinstance(outcomes[1][1], ValueError)
-
-
-def test_v1_get_cache_size_per_token_replicates_kv_head_under_tp():
-    """V1 cost estimate uses ceiling KV-head replication matching KVCacheManager.__init__."""
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-    from tensorrt_llm.mapping import Mapping
-
-    model_cfg = _make_simple_model_config(num_layers=2, num_kv_heads=1, head_dim=128)
-    tp2 = Mapping(world_size=2, rank=0, tp_size=2)
-    # 2 layers * 2 (K/V) * ceil(1/2)=1 head * 128 dim * 2 bytes (BF16) = 1024 B/token.
-    assert KVCacheManager.get_cache_size_per_token(model_cfg, tp2) == 1024
-
-
-def test_v1_direct_sizing_reserves_driver_margin_and_honors_byte_share(monkeypatch):
-    """Direct V1 calculate_max_num_blocks deducts free_gpu_memory_reserve and enforces max_gpu_total_bytes."""
-    import torch
-
-    from tensorrt_llm._errors import ResourceError
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-    from tensorrt_llm.bindings import DataType
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
-
-    mgr = object.__new__(KVCacheManager)
-    mgr.kv_factor = 2
-    mgr.num_kv_heads_per_layer = [1, 1]
-    mgr.total_num_kv_heads_per_layer = [1, 1]
-    mgr.head_dim = 128
-    mgr.dtype = DataType.BF16
-    # 2 layers * 2 * 1 * 128 * 2 = 1024 B/token; 64 tokens/block = 64 KiB/block.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (5 * GiB, 80 * GiB))
-
-    blocks_reserved, _ = mgr.calculate_max_num_blocks(
-        KvCacheConfig(free_gpu_memory_fraction=0.5),
-        head_dim=128,
-        tokens_per_block=64,
-        mapping=Mapping(),
-        dtype=DataType.BF16,
-        synchronize_across_ranks=False,
-        free_gpu_memory_reserve=GiB,
-    )
-    # Usable = 4 GiB, fraction 0.5 -> 2 GiB -> 2 GiB / 64 KiB = 32768 blocks.
-    assert blocks_reserved == (2 * GiB) // (64 * 1024)
-
-    # Byte share enforced when smaller than live fraction limit.
-    blocks_capped, _ = mgr.calculate_max_num_blocks(
-        KvCacheConfig(free_gpu_memory_fraction=0.5, max_gpu_total_bytes=512 * MiB),
-        head_dim=128,
-        tokens_per_block=64,
-        mapping=Mapping(),
-        dtype=DataType.BF16,
-        synchronize_across_ranks=False,
-        free_gpu_memory_reserve=GiB,
-    )
-    assert blocks_capped == (512 * MiB) // (64 * 1024)
-
-    # Live free-memory limit still binds when smaller than max_gpu_total_bytes / max_tokens.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (4 * GiB, 80 * GiB))
-    blocks_live_clamped, _ = mgr.calculate_max_num_blocks(
-        KvCacheConfig(
-            free_gpu_memory_fraction=0.5,
-            max_gpu_total_bytes=8 * GiB,
-            max_tokens=(8 * GiB) // 1024,
-        ),
-        head_dim=128,
-        tokens_per_block=64,
-        mapping=Mapping(),
-        dtype=DataType.BF16,
-        synchronize_across_ranks=False,
-        free_gpu_memory_reserve=0,
-    )
-    assert blocks_live_clamped == (2 * GiB) // (64 * 1024)
-
-    # Purely explicit byte limit (fraction=None) skips fraction clamping.
-    explicit_byte_cfg = KvCacheConfig(max_gpu_total_bytes=8 * GiB)
-    explicit_byte_cfg.free_gpu_memory_fraction = None
-    blocks_explicit_only, _ = mgr.calculate_max_num_blocks(
-        explicit_byte_cfg,
-        head_dim=128,
-        tokens_per_block=64,
-        mapping=Mapping(),
-        dtype=DataType.BF16,
-        synchronize_across_ranks=False,
-        free_gpu_memory_reserve=GiB,
-    )
-    assert blocks_explicit_only == (8 * GiB) // (64 * 1024)
-
-    # Real two-window VSWA sizing (512 B/token/layer, 64 tokens/block = 32 KiB/block per window).
-    vswa_mgr = object.__new__(KVCacheManager)
-    vswa_mgr.kv_factor = 2
-    vswa_mgr.num_local_layers = 2
-    vswa_mgr.num_kv_heads_per_layer = [1, 1]
-    vswa_mgr.total_num_kv_heads_per_layer = [1, 1]
-    vswa_mgr.head_dim = 128
-    vswa_mgr.dtype = DataType.BF16
-    vswa_mgr.tokens_per_block = 64
-    vswa_mgr.is_linear_attention = False
-    vswa_mgr.is_vswa = True
-    vswa_mgr.pool_configurations = None
-    vswa_mgr.max_attention_window_vec = [128, 2048]
-
-    blocks_vswa_clamped = vswa_mgr.calculate_max_num_blocks_for_vswa(
-        KvCacheConfig(free_gpu_memory_fraction=0.5, max_gpu_total_bytes=8 * GiB),
-        free_gpu_memory_reserve=0,
-    )
-    assert blocks_vswa_clamped == {
-        128: (GiB // (32 * 1024), 0),
-        2048: (GiB // (32 * 1024), 0),
-    }
-
-    # Explicit fraction=0 must not fall back to 0.9; it enforces zero primary blocks.
-    vswa_mgr.max_attention_window_vec = [128, 2048]
-    blocks_vswa_zero = vswa_mgr.calculate_max_num_blocks_for_vswa(
-        KvCacheConfig(free_gpu_memory_fraction=0.0, max_gpu_total_bytes=8 * GiB),
-        free_gpu_memory_reserve=0,
-    )
-    assert all(primary == 0 for primary, _ in blocks_vswa_zero.values())
-
-    # Reserve applies before fraction in VSWA.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (5 * GiB, 80 * GiB))
-    vswa_mgr.max_attention_window_vec = [128, 2048]
-    blocks_vswa_reserved = vswa_mgr.calculate_max_num_blocks_for_vswa(
-        KvCacheConfig(free_gpu_memory_fraction=0.5),
-        free_gpu_memory_reserve=GiB,
-    )
-    assert blocks_vswa_reserved == {
-        128: (GiB // (32 * 1024), 0),
-        2048: (GiB // (32 * 1024), 0),
-    }
-
-    # Purely explicit byte cap (fraction=None) skips fraction clamping in VSWA.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (4 * GiB, 80 * GiB))
-    vswa_mgr.max_attention_window_vec = [128, 2048]
-    blocks_vswa_explicit = vswa_mgr.calculate_max_num_blocks_for_vswa(
-        explicit_byte_cfg,
-        free_gpu_memory_reserve=GiB,
-    )
-    assert blocks_vswa_explicit == {
-        128: ((4 * GiB) // (32 * 1024), 0),
-        2048: ((4 * GiB) // (32 * 1024), 0),
-    }
-
-    # Linear-attention sizing with zero computed primary pool (fraction=0 or tiny fraction rounding to 0)
-    # raises ResourceError before division rather than ZeroDivisionError.
-    vswa_mgr.is_linear_attention = True
-    for zero_frac in (0.0, 1e-15):
-        with pytest.raises(ResourceError, match="non-positive"):
-            vswa_mgr.calculate_max_num_blocks_for_vswa(
-                KvCacheConfig(free_gpu_memory_fraction=zero_frac, max_gpu_total_bytes=8 * GiB),
-                free_gpu_memory_reserve=GiB,
-            )
-    vswa_mgr.is_linear_attention = False
-
-    # Exhausted free memory raises ResourceError.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (512 * MiB, 80 * GiB))
-    with pytest.raises(ResourceError, match="safety margin"):
-        mgr.calculate_max_num_blocks(
-            KvCacheConfig(free_gpu_memory_fraction=0.5),
-            head_dim=128,
-            tokens_per_block=64,
-            mapping=Mapping(),
-            dtype=DataType.BF16,
-            synchronize_across_ranks=False,
-            free_gpu_memory_reserve=GiB,
-        )
-
-
-def test_v1_direct_separate_draft_shared_reserve_and_mixed_layout_and_caps(monkeypatch):
-    """Real V1 builders preserve reserve on direct separate-draft and configured live free-memory rechecks."""
-    from unittest.mock import MagicMock
-
-    import torch
-
-    from tensorrt_llm._torch.pyexecutor import resource_manager as rm_mod
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-    from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
-
-    class _MockStream:
-        cuda_stream = 0
-
-    def _make_mock_cpp(*args, **kwargs):
-        mock_impl = MagicMock()
-        mock_impl.get_block_pool_pointers.return_value = torch.empty(0)
-        mock_impl.get_block_scale_pool_pointers.return_value = torch.empty(0)
-        mock_impl.get_layer_to_pool_mapping.return_value = [0]
-        mock_impl.num_pools = 1
-        mock_impl.max_blocks_per_seq = 1
-        return mock_impl
-
-    monkeypatch.setattr(rm_mod, "KVCacheManagerCpp", _make_mock_cpp)
-    monkeypatch.setattr(torch.cuda, "Stream", _MockStream)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
-    monkeypatch.setattr(_util, "_register_kv_cache_monitor_providers", lambda *a, **kw: None)
-
-    # 1 target layer + 1 Eagle3 draft layer: equal 512 B/token (32 KiB/block) each.
-    target_cfg = _make_simple_model_config(
-        num_layers=1, num_kv_heads=1, head_dim=128, attn_backend="VANILLA"
-    )
-    draft_cfg = _make_simple_model_config(
-        num_layers=1, num_kv_heads=1, head_dim=128, attn_backend="VANILLA"
-    )
-    spec_cfg = Eagle3DecodingConfig(max_draft_len=1, speculative_model="draft-model")
-    block_bytes = 32 * 1024
-
-    def _run_real_build(
-        kv_cfg: KvCacheConfig,
-        free_readings: list[int],
-        *,
-        with_draft: bool = True,
-        capacity_configured: bool = False,
-    ) -> dict[str, int]:
-        readings = iter(free_readings)
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(readings), 80 * GiB))
-        creator = _make_creator_for_sizing(
-            kv_cache_config=kv_cfg,
-            margin=None,
-            mapping=Mapping(),
-            manager_cls=KVCacheManager,
-            target_model_config=target_cfg,
-            draft_config=draft_cfg if with_draft else None,
-            speculative_config=spec_cfg if with_draft else None,
-            max_seq_len=2048,
-        )
-        if capacity_configured:
-            creator._capacity_configured = True
-        resources: dict = {}
-        creator.build_managers(resources, estimating_kv_cache=False)
-        target_mgr = resources[ResourceManagerType.KV_CACHE_MANAGER]
-        draft_mgr = resources[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
-        out = {"target": target_mgr.blocks_in_primary_pool}
-        if draft_mgr is not None:
-            out["draft"] = draft_mgr.blocks_in_primary_pool
-            draft_mgr.shutdown()
-        target_mgr.shutdown()
-        return out
-
-    # Case 1: direct V1 separate target+draft with steady free memory (8 GiB at split and target,
-    # 4.85 GiB after target takes 3.15 GiB). Neither manager double-deducts the 1 GiB reserve.
-    expected_half_share = int(7 * GiB * 0.9) // 2
-    steady_cfg = KvCacheConfig(
-        free_gpu_memory_fraction=0.9, max_tokens=10_000_000, use_kv_cache_manager_v2=False
-    )
-    steady_blocks = _run_real_build(steady_cfg, [8 * GiB, 8 * GiB, 8 * GiB - expected_half_share])
-    assert steady_blocks["target"] == expected_half_share // block_bytes
-    assert steady_blocks["draft"] == expected_half_share // block_bytes
-    assert steady_cfg.max_gpu_total_bytes == 0
-
-    # Case 2: direct V1 separate target+draft when free memory falls to 2 GiB before construction.
-    # Both explicit 0.9 and unset (None -> 0.9) recheck live free memory WITH the 1 GiB reserve -> 0.90 GiB.
-    expected_dropped_blocks = int(0.9 * (2 * GiB - GiB)) // block_bytes
-    for unset_fraction in (False, True):
-        drop_cfg = KvCacheConfig(
-            free_gpu_memory_fraction=0.9,
-            max_tokens=None,
-            max_gpu_total_bytes=0,
-            use_kv_cache_manager_v2=False,
-        )
-        if unset_fraction:
-            drop_cfg.free_gpu_memory_fraction = None
-        dropped_blocks = _run_real_build(drop_cfg, [8 * GiB, 2 * GiB, 2 * GiB])
-        assert dropped_blocks["target"] == expected_dropped_blocks
-        assert dropped_blocks["draft"] == expected_dropped_blocks
-
-    # Case 3: binding max_tokens=1024 caps joint budget (1024 * 1024 B = 1 MiB -> 16 blocks each).
-    kv_cfg_bound = KvCacheConfig(
-        free_gpu_memory_fraction=0.875,
-        max_tokens=1024,
-        use_kv_cache_manager_v2=False,
-    )
-    bound_blocks = _run_real_build(kv_cfg_bound, [8 * GiB, 8 * GiB, 8 * GiB])
-    assert bound_blocks["target"] == 16
-    assert bound_blocks["draft"] == 16
-
-    # Case 4: configured V1 build (after configure_kv_cache_capacity) keeps the full configured
-    # 6.30 GiB budget when 8 GiB remains free, and clamps to 0.90 GiB (respecting the 1 GiB reserve)
-    # if free memory falls to 2 GiB before final pool construction.
-    configured_bytes = int(7 * GiB * 0.9)
-    cfg_steady = KvCacheConfig(
-        free_gpu_memory_fraction=0.9,
-        max_gpu_total_bytes=configured_bytes,
-        use_kv_cache_manager_v2=False,
-    )
-    assert (
-        _run_real_build(cfg_steady, [8 * GiB], with_draft=False, capacity_configured=True)["target"]
-        == configured_bytes // block_bytes
-    )
-    cfg_drop = KvCacheConfig(
-        free_gpu_memory_fraction=0.9,
-        max_gpu_total_bytes=configured_bytes,
-        use_kv_cache_manager_v2=False,
-    )
-    assert (
-        _run_real_build(cfg_drop, [2 * GiB], with_draft=False, capacity_configured=True)["target"]
-        == expected_dropped_blocks
-    )
-
-    # Case 5: variable per-layer target geometry selects KVCacheManagerV2 even with
-    # use_kv_cache_manager_v2=False, while the uniform dense draft independently selects V1
-    # KVCacheManager. The V2 target must not suppress the 1 GiB reserve for its V1 draft,
-    # and must not receive free_gpu_memory_reserve itself.
-    from tensorrt_llm._torch.model_config import KVCacheLayerSpec
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-
-    var_target_cfg = _make_simple_model_config(
-        num_layers=2, num_kv_heads=1, head_dim=128, attn_backend="VANILLA"
-    )
-    var_target_cfg.set_kv_cache_layer_specs(
-        (
-            KVCacheLayerSpec(head_dim=64, num_kv_heads=1, num_q_heads=2),
-            KVCacheLayerSpec(head_dim=128, num_kv_heads=1, num_q_heads=2),
-        )
-    )
-    v2_target_kwargs: list[dict[str, object]] = []
-
-    def _fake_v2_init(self, *args, **kwargs):
-        v2_target_kwargs.append(dict(kwargs))
-        self.max_seq_len = kwargs["max_seq_len"]
-
-    monkeypatch.setattr(KVCacheManagerV2, "__init__", _fake_v2_init)
-    monkeypatch.setattr(KVCacheManagerV2, "shutdown", lambda self: None)
-
-    def _run_v2_target_v1_draft(free_mem_bytes: int) -> int:
-        v2_target_kwargs.clear()
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free_mem_bytes, 80 * GiB))
-        # 5 GiB joint budget splits 3 GiB target (768 B/tok) / 2 GiB draft (512 B/tok).
-        mixed_cfg = KvCacheConfig(
-            free_gpu_memory_fraction=0.9,
-            max_gpu_total_bytes=5 * GiB,
-            enable_block_reuse=False,
-            use_kv_cache_manager_v2=False,
-        )
-        creator = _make_creator_for_sizing(
-            kv_cache_config=mixed_cfg,
-            margin=None,
-            mapping=Mapping(),
-            target_model_config=var_target_cfg,
-            draft_config=draft_cfg,
-            speculative_config=spec_cfg,
-            max_seq_len=2048,
-            max_batch_size=4096,
-            use_real_selector=True,
-        )
-        assert creator._kv_cache_manager_cls is KVCacheManagerV2
-        assert creator._is_kv_cache_manager_v2 is True
-        creator._capacity_configured = True
-        resources: dict = {}
-        creator.build_managers(resources, estimating_kv_cache=False)
-        target_mgr = resources[ResourceManagerType.KV_CACHE_MANAGER]
-        draft_mgr = resources[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
-        assert isinstance(target_mgr, KVCacheManagerV2)
-        assert type(draft_mgr) is KVCacheManager
-        assert len(v2_target_kwargs) == 1
-        assert "free_gpu_memory_reserve" not in v2_target_kwargs[0]
-        draft_blocks = draft_mgr.blocks_in_primary_pool
-        draft_mgr.shutdown()
-        target_mgr.shutdown()
-        return draft_blocks
-
-    assert _run_v2_target_v1_draft(2 * GiB) == expected_dropped_blocks
-    assert _run_v2_target_v1_draft(8 * GiB) == (2 * GiB) // block_bytes
-
-
-def test_v1_direct_separate_draft_zero_margin_asymmetric_exhaustion_coordinates(monkeypatch):
-    """Even with explicit margin=0, an exhausted rank coordinates with peers before raising."""
-    import threading
-
-    import torch
-
-    from tensorrt_llm._errors import ResourceError
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-    from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
-
-    rank_free = {0: 0, 1: 8 * GiB}
-    rank_dists: dict[int, object] = {}
-    tls = threading.local()
-    monkeypatch.setattr(Distributed, "get", staticmethod(lambda m: rank_dists[m.rank]))
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (rank_free[tls.rank], 80 * GiB))
-
-    target_cfg = _make_simple_model_config(
-        num_layers=2, num_kv_heads=2, head_dim=128, attn_backend="VANILLA"
-    )
-    draft_cfg = _make_simple_model_config(
-        num_layers=1, num_kv_heads=2, head_dim=128, attn_backend="VANILLA"
-    )
-    spec_cfg = Eagle3DecodingConfig(max_draft_len=1, speculative_model="draft-model")
-
-    def _worker(rank: int, dist) -> None:
-        tls.rank = rank
-        rank_dists[rank] = dist
-        creator = _make_creator_for_sizing(
-            kv_cache_config=KvCacheConfig(
-                free_gpu_memory_fraction=0.9, use_kv_cache_manager_v2=False
-            ),
-            margin=0,
-            mapping=Mapping(world_size=2, rank=rank, tp_size=2),
-            manager_cls=KVCacheManager,
-            target_model_config=target_cfg,
-            draft_config=draft_cfg,
-            speculative_config=spec_cfg,
-        )
-        creator.build_managers({}, estimating_kv_cache=False)
-
-    outcomes = _run_two_ranks(_worker)
-    assert isinstance(outcomes[0][1], ResourceError)
-    assert isinstance(outcomes[1][1], ResourceError)
-
-
-def test_mixed_mamba_hybrid_cache_manager_accepts_free_gpu_memory_reserve(monkeypatch):
-    """MixedMambaHybridCacheManager accepts and forwards free_gpu_memory_reserve to KVCacheManager."""
-    import torch
-
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
-        MambaCacheManager,
-        MixedMambaHybridCacheManager,
-    )
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-    from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
-
-    forwarded: dict[str, object] = {}
-    monkeypatch.setattr(MambaCacheManager, "__init__", lambda self, *a, **kw: None)
-
-    def _fake_kv_init(self, *args, **kwargs):
-        forwarded.update(kwargs)
-
-    monkeypatch.setattr(KVCacheManager, "__init__", _fake_kv_init)
-    MixedMambaHybridCacheManager(
-        mamba_d_state=16,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=16,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
-        layer_mask=[False, True],
-        num_kv_heads=2,
-        head_dim=64,
-        tokens_per_block=32,
-        max_seq_len=512,
-        max_batch_size=4,
-        mapping=Mapping(),
-        free_gpu_memory_reserve=GiB,
-    )
-    assert forwarded["free_gpu_memory_reserve"] == GiB
+    assert "safety margin" in str(outcomes[0][1]) and "another rank" not in str(outcomes[0][1])
+    assert "another rank" in str(outcomes[1][1])

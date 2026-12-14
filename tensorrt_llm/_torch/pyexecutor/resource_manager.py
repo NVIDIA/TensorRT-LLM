@@ -29,7 +29,6 @@ import torch
 
 import tensorrt_llm
 import tensorrt_llm.bindings
-from tensorrt_llm._errors import ResourceError
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
@@ -529,7 +528,6 @@ class KVCacheManager(BaseResourceManager):
         # head_dim=512).
         pool_configurations: Optional[List[PoolConfiguration]] = None,
         enable_chunked_prefill: bool = False,
-        free_gpu_memory_reserve: int = 0,
         **kwargs,
     ) -> None:
         logger.warning_once(
@@ -543,7 +541,6 @@ class KVCacheManager(BaseResourceManager):
         self.mapping = mapping
         self.dtype = dtype
         self.kv_cache_type = kv_cache_type
-        self._free_gpu_memory_reserve = max(int(free_gpu_memory_reserve), 0)
         # Consumed by the disaggregation page-table builder to expose the DSA
         # indexer K cache pool as a REPLICATED pool view.
         self.enable_indexer_k_cache = enable_indexer_k_cache
@@ -765,49 +762,29 @@ class KVCacheManager(BaseResourceManager):
                 f"[kv cache manager] Primary/secondary blocks for window sizes set to {blocks_per_window} for estimation dry run"
             )
         else:
-            sizing_error: Optional[Exception] = None
-            blocks_per_window: dict[int, tuple[int, int]] = {}
-            try:
-                if self.is_vswa or self.is_linear_attention:
-                    assert isinstance(
-                        kv_cache_config, KvCacheConfig
-                    ), "calculate_max_num_blocks_for_vswa only accepts KvCacheConfig"
-                    blocks_per_window = self.calculate_max_num_blocks_for_vswa(
-                        kv_cache_config=kv_cache_config,
-                        extra_cost_memory=0,
-                        free_gpu_memory_reserve=self._free_gpu_memory_reserve,
-                    )
-                else:
-                    # Standard case: use original Python implementation
-                    self.blocks_in_primary_pool, self.blocks_in_secondary_pool = self.calculate_max_num_blocks(
-                        kv_cache_config=kv_cache_config,
-                        head_dim=head_dim,
-                        tokens_per_block=tokens_per_block,
-                        mapping=mapping,
-                        dtype=dtype,
-                        kv_factor=self.kv_factor,
-                        synchronize_across_ranks=False,
-                        free_gpu_memory_reserve=self._free_gpu_memory_reserve,
-                    )
-                    blocks_per_window = {
-                        self.max_attention_window_vec[0]: (
-                            self.blocks_in_primary_pool,
-                            self.blocks_in_secondary_pool,
-                        )
-                    }
-            except (ResourceError, ValueError) as error:
-                sizing_error = error
-            if mapping.world_size > 1:
-                if bool(
-                        Distributed.get(mapping).allreduce(
-                            int(sizing_error is not None), op=ReduceOp.MAX)):
-                    if sizing_error is not None:
-                        raise sizing_error
-                    raise ResourceError(
-                        "KV cache sizing failed on another rank because available GPU "
-                        "memory was exhausted; see that rank's error.")
-            elif sizing_error is not None:
-                raise sizing_error
+            if self.is_vswa or self.is_linear_attention:
+                assert isinstance(
+                    kv_cache_config, KvCacheConfig
+                ), "calculate_max_num_blocks_for_vswa only accepts KvCacheConfig"
+                blocks_per_window = self.calculate_max_num_blocks_for_vswa(
+                    kv_cache_config=kv_cache_config,
+                    extra_cost_memory=0,
+                )
+            else:
+                # Standard case: use original Python implementation
+                self.blocks_in_primary_pool, self.blocks_in_secondary_pool = self.calculate_max_num_blocks(
+                    kv_cache_config=kv_cache_config,
+                    head_dim=head_dim,
+                    tokens_per_block=tokens_per_block,
+                    mapping=mapping,
+                    dtype=dtype,
+                    kv_factor=self.kv_factor,
+                    synchronize_across_ranks=False,
+                )
+                blocks_per_window = {
+                    self.max_attention_window_vec[0]:
+                    (self.blocks_in_primary_pool, self.blocks_in_secondary_pool)
+                }
             if mapping.world_size > 1:
                 # PP ranks can own different window sets or cache types.
                 # Gather once after either sizing path so every rank executes
@@ -1884,6 +1861,9 @@ class KVCacheManager(BaseResourceManager):
         # assert not is_hybrid_linear(config)
         num_key_value_heads = getattr(config, 'num_key_value_heads',
                                       config.num_attention_heads)
+        if isinstance(num_key_value_heads, Iterable):
+            num_key_value_heads = sum(num_key_value_heads) / len(
+                num_key_value_heads)
 
         # get head dim
         mla = hasattr(config,
@@ -1896,15 +1876,7 @@ class KVCacheManager(BaseResourceManager):
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-            if isinstance(num_key_value_heads, Iterable):
-                per_layer_heads = [(int(heads) + tp_size - 1) // tp_size
-                                   for heads in num_key_value_heads]
-                local_kv_heads = sum(per_layer_heads) / len(per_layer_heads)
-                head_dim = int(head_dim * local_kv_heads)
-            else:
-                local_kv_heads = (int(num_key_value_heads) + tp_size -
-                                  1) // tp_size
-                head_dim = head_dim * local_kv_heads
+            head_dim = head_dim * num_key_value_heads // tp_size
             kv_factor = 2
 
         num_attention_layers = KVCacheManager._resolve_num_attention_layers(
@@ -1960,52 +1932,26 @@ class KVCacheManager(BaseResourceManager):
             mapping: Mapping,
             dtype: DataType,
             kv_factor: int = 2,
-            synchronize_across_ranks: bool = True,
-            free_gpu_memory_reserve: int = 0) -> Tuple[int, int]:
+            synchronize_across_ranks: bool = True) -> Tuple[int, int]:
         free_mem_fraction = (kv_cache_config.free_gpu_memory_fraction
                              if kv_cache_config.free_gpu_memory_fraction
                              is not None else 0.9)
 
         cache_size_bytes_per_token = self.get_cache_bytes_per_token()
-        raw_gpu_bytes = kv_cache_config.max_gpu_total_bytes
-        explicit_gpu_bytes = (int(raw_gpu_bytes)
-                              if isinstance(raw_gpu_bytes, int)
-                              and raw_gpu_bytes > 0 else 0)
-        use_fraction = (kv_cache_config.free_gpu_memory_fraction is not None
-                        or (kv_cache_config.max_tokens is None
-                            and explicit_gpu_bytes == 0))
-        sizing_error: Optional[Exception] = None
-        max_tokens: Optional[float] = None
-        free_mem = 0
-        total_mem = 0
 
-        if use_fraction:
-            free_mem, total_mem = torch.cuda.mem_get_info()
+        free_mem, total_mem = torch.cuda.mem_get_info()
 
-            assert free_mem_fraction < 1.0, f"Invalid freeMemFraction, freeMemFraction {free_mem_fraction} must be smaller than 1.0"
-            reserve = max(int(free_gpu_memory_reserve), 0)
-            usable_free = free_mem - reserve
-            if usable_free <= 0:
-                sizing_error = ResourceError(
-                    f"Available GPU memory ({free_mem / (1 << 30):.2f} GiB) does not "
-                    f"exceed the PyTorch driver safety margin reserve "
-                    f"({reserve / (1 << 30):.2f} GiB); no memory remains for the KV cache."
-                )
-            else:
-                max_tokens = free_mem_fraction * usable_free / cache_size_bytes_per_token
+        assert free_mem_fraction < 1.0, f"Invalid freeMemFraction, freeMemFraction {free_mem_fraction} must be smaller than 1.0"
+        max_tokens = free_mem_fraction * free_mem / cache_size_bytes_per_token
 
-        if sizing_error is None and explicit_gpu_bytes > 0:
-            byte_max_tokens = explicit_gpu_bytes / cache_size_bytes_per_token
-            max_tokens = (min(max_tokens, byte_max_tokens)
-                          if max_tokens is not None else byte_max_tokens)
-
-        if sizing_error is None and kv_cache_config.max_tokens is not None:
-            if max_tokens is not None:
+        # If user specified a number of tokens
+        if kv_cache_config.max_tokens is not None:
+            # If user also specified a free gpu memory fraction, take the min
+            if kv_cache_config.free_gpu_memory_fraction is not None:
                 max_tokens = min(kv_cache_config.max_tokens, max_tokens)
-                if use_fraction:
-                    logger.warning(
-                        f'Both free_gpu_memory_fraction and max_tokens are set (to {free_mem_fraction} and {max_tokens} with free memory {free_mem / (1 << 30)}GiB of total memory {total_mem / (1<<30)}GiB, respectively). The smaller value will be used.'
-                    )
+                logger.warning(
+                    f'Both free_gpu_memory_fraction and max_tokens are set (to {free_mem_fraction} and {max_tokens} with free memory {free_mem / (1 << 30)}GiB of total memory {total_mem / (1<<30)}GiB, respectively). The smaller value will be used.'
+                )
             else:
                 max_tokens = kv_cache_config.max_tokens
                 logger.info(
@@ -2013,22 +1959,12 @@ class KVCacheManager(BaseResourceManager):
                 )
 
         if synchronize_across_ranks and mapping.world_size > 1:
-            dist = Distributed.get(mapping)
-            if bool(
-                    dist.allreduce(int(sizing_error is not None),
-                                   op=ReduceOp.MAX)):
-                if sizing_error is not None:
-                    raise sizing_error
-                raise ResourceError(
-                    "KV cache sizing failed on another rank because available GPU "
-                    "memory was exhausted; see that rank's error.")
             # make sure all ranks use same value for maxTokens
+            dist = Distributed.get(mapping)
             max_tokens = dist.allreduce(
                 max_tokens,
                 op=ReduceOp.MIN,
             )
-        elif sizing_error is not None:
-            raise sizing_error
 
         # get number of blocks
         blocks_in_primary_pool = int(max_tokens // tokens_per_block)
@@ -2695,8 +2631,7 @@ class KVCacheManager(BaseResourceManager):
             self,
             kv_cache_config: KvCacheConfig,
             model_config: Optional[ModelConfigCpp] = None,
-            extra_cost_memory: int = 0,
-            free_gpu_memory_reserve: int = 0) -> dict[int, tuple[int, int]]:
+            extra_cost_memory: int = 0) -> dict[int, tuple[int, int]]:
         """
         Currently, this function is added to support *ONLY* VSWA.
 
@@ -2726,29 +2661,9 @@ class KVCacheManager(BaseResourceManager):
 
         free_mem, total_mem = torch.cuda.mem_get_info()
         # Respect max_gpu_total_bytes if provided
-        free_gpu_memory_fraction = (kv_cache_config.free_gpu_memory_fraction
-                                    if kv_cache_config.free_gpu_memory_fraction
-                                    is not None else 0.9)
-        raw_gpu_bytes = kv_cache_config.max_gpu_total_bytes
-        explicit_gpu_bytes = (int(raw_gpu_bytes)
-                              if isinstance(raw_gpu_bytes, int)
-                              and raw_gpu_bytes > 0 else 0)
-        if (explicit_gpu_bytes > 0
-                and kv_cache_config.free_gpu_memory_fraction is None):
-            self._primary_pool_memory_bytes = explicit_gpu_bytes
-        else:
-            reserve = max(int(free_gpu_memory_reserve), 0)
-            usable_free = free_mem - reserve
-            if usable_free <= 0:
-                raise ResourceError(
-                    f"Available GPU memory ({free_mem / (1 << 30):.2f} GiB) does not "
-                    f"exceed the PyTorch driver safety margin reserve "
-                    f"({reserve / (1 << 30):.2f} GiB); no memory remains for the KV cache."
-                )
-            fraction_bytes = int(usable_free * free_gpu_memory_fraction)
-            self._primary_pool_memory_bytes = (min(
-                explicit_gpu_bytes, fraction_bytes) if explicit_gpu_bytes > 0
-                                               else fraction_bytes)
+        free_gpu_memory_fraction = kv_cache_config.free_gpu_memory_fraction if kv_cache_config.free_gpu_memory_fraction else 0.9
+        self._primary_pool_memory_bytes = kv_cache_config.max_gpu_total_bytes if kv_cache_config.max_gpu_total_bytes > 0 else int(
+            free_mem * free_gpu_memory_fraction)
         self._secondary_pool_memory_bytes = kv_cache_config.host_cache_size if kv_cache_config.host_cache_size else 0
         logger.debug(
             f"primary_pool_memory_bytes is set to {self._primary_pool_memory_bytes/1024**3}GB, \n"
@@ -2756,11 +2671,6 @@ class KVCacheManager(BaseResourceManager):
         )
 
         if self.is_linear_attention:
-            if self._primary_pool_memory_bytes <= 0:
-                raise ResourceError(
-                    f"Computed primary KV cache budget "
-                    f"({self._primary_pool_memory_bytes} bytes) is non-positive; "
-                    "no memory remains for linear-attention KV pools.")
             return self._calculate_max_num_blocks_for_linear_attention(
                 kv_cache_config=kv_cache_config,
                 extra_cost_memory=extra_cost_memory,

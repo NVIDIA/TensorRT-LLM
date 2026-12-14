@@ -512,11 +512,11 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
-    def size(skip_est: bool):
+    def size(skip_est: bool, margin: int = 0, scale: int = 1):
         model_engine = Mock()
         model_engine.model.model_config.attn_backend = "TRTLLM"
         model_engine.model.model_config.is_encoder_decoder = False
-        model_engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
+        model_engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=margin)
         model_engine.mm_encoder_output_budget_bytes = None
         model_engine.mm_encoder_cache = None
         with patch.object(
@@ -533,7 +533,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 max_seq_len=4096,
                 max_batch_size=8,
                 kv_cache_config=KvCacheConfig(
-                    free_gpu_memory_fraction=0.75, max_gpu_total_bytes=100
+                    free_gpu_memory_fraction=0.75, max_gpu_total_bytes=100 * scale
                 ),
                 llm_args=Mock(cache_transceiver_config=None, enable_chunked_prefill=False),
                 speculative_config=None,
@@ -549,28 +549,33 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         py_executor.dist.broadcast.side_effect = lambda value, root: value
         py_executor.await_responses.return_value = []
         kv_manager = Mock()
-        kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(allocated_bytes=sizing_pool)
+        kv_manager.get_kv_cache_stats.return_value = SimpleNamespace(
+            allocated_bytes=sizing_pool * scale
+        )
         py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
         util = "tensorrt_llm._torch.pyexecutor._util"
         with (
             # The MLA split is fractional; sizing deducts nine whole bytes.
             patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=17)),
-            patch.object(torch.cuda, "mem_get_info", return_value=(400, 1024)),
+            patch.object(torch.cuda, "mem_get_info", return_value=(400 * scale, 1024 * scale)),
             patch.object(
                 torch.cuda,
                 "memory_stats",
-                return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 500},
+                return_value={
+                    "allocated_bytes.all.current": 128 * scale,
+                    "allocated_bytes.all.peak": 500 * scale,
+                },
             ),
             patch.object(creator, "_encode_dummy_inputs", return_value=None),
-            patch.object(creator, "_get_multimodal_encoder_memory_reserve", return_value=7),
-            patch.object(creator, "_get_penalty_workspace_reserve", return_value=11),
-            patch.object(creator, "_get_context_kv_only_drafter_reserve", return_value=13),
+            patch.object(creator, "_get_multimodal_encoder_memory_reserve", return_value=7 * scale),
+            patch.object(creator, "_get_penalty_workspace_reserve", return_value=11 * scale),
+            patch.object(creator, "_get_context_kv_only_drafter_reserve", return_value=13 * scale),
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "reset_peak_memory_stats"),
-            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=17),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=17 * scale),
             # The DeepSeek-V4 indexer workspace is taken out of the KV budget.
-            patch(f"{util}.get_indexer_mqa_logits_workspace_bytes", return_value=indexer),
-            patch(f"{util}.get_indexer_mqa_logits_workspace_reserve", return_value=indexer),
+            patch(f"{util}.get_indexer_mqa_logits_workspace_bytes", return_value=indexer * scale),
+            patch(f"{util}.get_indexer_mqa_logits_workspace_reserve", return_value=indexer * scale),
             patch(f"{util}.is_decode_only", return_value=False),
             patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=1),
             patch(f"{util}.get_attention_workspace_is_chunked_prefill_bounded", return_value=True),
@@ -579,7 +584,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
             patch(f"{util}.get_attention_workspace_profiled_tokens", return_value=0),
         ):
             creator.configure_kv_cache_capacity(py_executor)
-        assert creator._kv_cache_config.max_gpu_total_bytes == 100
+        assert creator._kv_cache_config.max_gpu_total_bytes == 100 * scale
 
     sizing_pool, indexer = 300, 50
     startup.clear()
@@ -600,29 +605,23 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     report = "\n".join(startup.render_plan_lines(plan, device_used=624, kv_capacity=100))
     assert "KV sizing budget" in report and "(100 bytes)" in report
 
-    # Non-zero driver safety margin renders explicitly instead of falling into "other".
-    budget_with_margin = startup.KvSizingBudget(
-        device_total=80 * GIB,
-        torch_peak=40 * GIB,
-        outside_torch=5 * GIB,
-        temporary_kv=2 * GIB,
-        encoder=0,
-        attention=0,
-        penalty=0,
-        fraction=0.9,
-        before_fraction=36 * GIB,
-        fraction_budget=int(36 * GIB * 0.9),
-        before_limits=int(36 * GIB * 0.9),
-        drafter=0,
-        indexer=0,
-        context_mla=0,
-        final_budget=int(36 * GIB * 0.9),
-        driver_safety_margin=GIB,
+    # Profiled sizing with a 1 GiB margin records driver_safety_margin and renders the nonzero amount.
+    startup.clear()
+    margin_scale = 1 << 25
+    size(skip_est=False, margin=GIB, scale=margin_scale)
+    plan_with_margin = startup.memory_plan()
+    assert plan_with_margin is not None and plan_with_margin.budget is not None
+    assert plan_with_margin.budget.driver_safety_margin == GIB
+    assert plan_with_margin.budget.before_fraction == detail.before_fraction * margin_scale - GIB
+    margin_report = "\n".join(
+        startup.render_plan_lines(
+            plan_with_margin, device_used=624 * margin_scale, kv_capacity=100 * margin_scale
+        )
     )
-    margin_lines = "\n".join(budget_with_margin.render())
-    assert "driver safety margin 1.000" in margin_lines
-    assert "other" not in margin_lines
+    assert "driver safety margin 1.000" in margin_report
+    assert "other" not in margin_report
 
+    startup.clear()
     # Without a profiled forward pass the "peak" is only current usage: no plan.
     size(skip_est=True)
     assert startup.render_plan_lines(startup.memory_plan(), device_used=624, kv_capacity=100) == []

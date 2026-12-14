@@ -981,8 +981,7 @@ def get_mla_context_workspace_reserve(
 
 def _any_rank_failed(failed: bool, mapping: Mapping) -> bool:
     """Whether ``failed`` holds on any rank; every rank gets the same answer."""
-    world_size = getattr(mapping, "world_size", 1)
-    if isinstance(world_size, int) and world_size > 1:
+    if mapping.world_size > 1:
         return bool(
             Distributed.get(mapping).allreduce(int(failed), op=ReduceOp.MAX))
     return failed
@@ -1425,7 +1424,6 @@ class KvCacheCreator:
         self._disable_overlap_scheduler = llm_args.disable_overlap_scheduler
         self._draft_config = draft_config
         self._skip_est = skip_est
-        self._capacity_configured = False
         # Built once; the estimation build and the real build share it.
         self._cold_page_codec_provider = None
         self._cold_page_codec_provider_built = False
@@ -1811,14 +1809,9 @@ class KvCacheCreator:
             # from target (e.g. hybrid target + plain transformer draft).
             # The target model's RuntimeHooks.kv_cache_manager_cls does not
             # apply to it.
-            draft_kv_cache_manager_cls = get_kv_cache_manager_cls(
-                effective_draft_config,
-                draft_kv_cache_config,
-                is_disagg=self._is_disagg,
-                cache_transceiver_config=self._cache_transceiver_config)
-            draft_kv_cache_manager_cls = self._validate_or_fallback_kv_cache_manager_v2(
-                draft_kv_cache_manager_cls, effective_draft_config,
-                draft_kv_cache_config)
+            draft_kv_cache_manager_cls = (
+                self._get_one_model_draft_kv_cache_manager_cls(
+                    effective_draft_config, draft_kv_cache_config))
             if self._speculative_config.spec_dec_mode.is_external_drafter():
                 # External drafter: layers start from 0, normal PP distribution
                 if self._is_standalone_draft_pool():
@@ -2347,7 +2340,6 @@ class KvCacheCreator:
                 (self._kv_cache_config.max_tokens or 0) > 0:
             logger.info("Helix CP: skipping KV cache capacity profiling; using "
                         "the explicitly configured quota.")
-            self._capacity_configured = True
             return
         fraction = self._kv_cache_config.free_gpu_memory_fraction
         default_fraction = KvCacheConfig.model_fields[
@@ -2362,7 +2354,8 @@ class KvCacheCreator:
                 "max_gpu_total_bytes to override.")
         free_mem, _total = torch.cuda.mem_get_info()
         driver_safety_margin_reserve = (
-            KvCacheCreator._get_torch_mem_safety_margin_kv_reserve(self))
+            _model_engine_torch_mem_safety_margin_kv_reserve(
+                self._model_engine))
         usable_free = max(free_mem - driver_safety_margin_reserve, 0)
         budget_bytes = int(usable_free * fraction)
         exhausted = budget_bytes <= 0
@@ -2388,13 +2381,38 @@ class KvCacheCreator:
             "Set kv_cache_config.max_tokens or max_gpu_total_bytes to "
             "override.")
         self._kv_cache_config.max_gpu_total_bytes = budget_bytes
-        self._capacity_configured = True
 
-    def _get_torch_mem_safety_margin_kv_reserve(self) -> int:
-        model = getattr(getattr(self, "_model_engine", None), "model", None)
-        declared_margin = (runtime_hooks_of(model).torch_mem_safety_margin
-                           if model is not None else None)
-        return _torch_mem_safety_margin_kv_reserve(declared_margin)
+    def _get_one_model_draft_kv_cache_manager_cls(
+        self,
+        draft_model_config: ModelConfig,
+        draft_kv_config: KvCacheConfig,
+    ) -> type:
+        """Resolve the KV cache manager class for a separate one-model draft pool."""
+        draft_cls = get_kv_cache_manager_cls(
+            draft_model_config,
+            draft_kv_config,
+            is_disagg=self._is_disagg,
+            cache_transceiver_config=self._cache_transceiver_config)
+        return self._validate_or_fallback_kv_cache_manager_v2(
+            draft_cls, draft_model_config, draft_kv_config)
+
+    def _uses_v1_vswa_kv_cache(self) -> bool:
+        """Whether this creator builds a V1 VSWA KV cache manager."""
+        if (not self._is_kv_cache_manager_v2 and uses_vswa_kv_cache_layout(
+                self._kv_cache_config.max_attention_window)):
+            return True
+        if not self._should_create_separate_draft_kv_cache():
+            return False
+        draft_kv_config = self._get_one_model_draft_kv_cache_config(
+            self._kv_cache_config, self._unification_max_seq_len)
+        if not uses_vswa_kv_cache_layout(draft_kv_config.max_attention_window):
+            return False
+        draft_model_config = self._get_draft_kv_model_config()
+        if draft_model_config is None:
+            return False
+        draft_cls = self._get_one_model_draft_kv_cache_manager_cls(
+            draft_model_config, draft_kv_config)
+        return not issubclass(draft_cls, KVCacheManagerV2)
 
     def configure_kv_cache_capacity(
         self,
@@ -2577,7 +2595,9 @@ class KvCacheCreator:
                 "the first penalized request.")
 
         driver_safety_margin_reserve = (
-            self._get_torch_mem_safety_margin_kv_reserve())
+            0 if self._uses_v1_vswa_kv_cache() else
+            _model_engine_torch_mem_safety_margin_kv_reserve(
+                self._model_engine))
         peak_memory += driver_safety_margin_reserve
         if driver_safety_margin_reserve:
             logger.info(
@@ -2611,8 +2631,18 @@ class KvCacheCreator:
             workspace_memory = get_indexer_mqa_logits_workspace_bytes(
                 self._max_num_tokens, reserve_max_seq_len)
             budget_before = kv_cache_max_memory
-            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
-                budget_before, workspace_memory)
+            indexer_error: Optional[ResourceError] = None
+            try:
+                workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
+                    budget_before, workspace_memory)
+            except ResourceError as error:
+                indexer_error = error
+                workspace_reserve = 0
+            if _any_rank_failed(indexer_error is not None, self._mapping):
+                raise indexer_error or ResourceError(
+                    "The DeepSeek-V4 Indexer MQA-logits workspace exhausted "
+                    "the KV cache budget on another rank; see that rank's "
+                    "error.")
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 indexer_reserve = workspace_reserve
@@ -2763,13 +2793,18 @@ class KvCacheCreator:
         exhausted = kv_cache_max_memory <= 0
         if _any_rank_failed(exhausted, self._mapping):
             if exhausted:
+                advice = ("Lower max_batch_size or max_num_tokens."
+                          if before_fraction <= 0 else
+                          "Lower max_batch_size or max_num_tokens, or increase "
+                          "kv_cache_config.free_gpu_memory_fraction.")
+                reserve_note = (
+                    f" (including {driver_safety_margin_reserve / GB:.2f} GiB for the "
+                    "PyTorch driver safety margin)"
+                    if driver_safety_margin_reserve > 0 else "")
                 raise ResourceError(
                     f"Estimated KV cache GPU memory ({kv_cache_max_memory / GB:.2f} GiB) "
-                    "is exhausted after accounting for profiled peak memory and reserves "
-                    f"(including {driver_safety_margin_reserve / GB:.2f} GiB for the "
-                    "PyTorch driver safety margin). Lower max_batch_size or "
-                    "max_num_tokens, or increase "
-                    "kv_cache_config.free_gpu_memory_fraction.")
+                    f"is exhausted after accounting for profiled peak memory and reserves{reserve_note}. "
+                    f"{advice}")
             raise ResourceError(
                 "Estimated KV cache GPU memory is exhausted on another rank; "
                 "see that rank's error.")
@@ -2780,18 +2815,6 @@ class KvCacheCreator:
         #   • max_gpu_total_bytes
         # For KVCacheManagerV2, KvCacheCreator controls capacity using max_gpu_total_bytes only.
         # This leaves max_tokens as a user-defined constraint.
-
-        # ---------------------------handle max_gpu_total_bytes---------------------------------
-        # Apply explicit byte limit before deriving V1 max_tokens so single-window V1 pools
-        # honor binding max_gpu_total_bytes limits.
-        if (self._max_gpu_total_bytes_in is not None
-                and self._max_gpu_total_bytes_in > 0):
-            kv_cache_max_memory = min(kv_cache_max_memory,
-                                      self._max_gpu_total_bytes_in)
-            logger.info(
-                f"max_gpu_total_bytes={self._max_gpu_total_bytes_in / (GB):.2f} GiB is provided. New max memory is {kv_cache_max_memory / (GB):.2f} GiB"
-            )
-        # ---------------------------handle max_gpu_total_bytes---------------------------------
 
         # ---------------------------handle max_tokens---------------------------------
         if self._is_kv_cache_manager_v2:
@@ -2824,12 +2847,21 @@ class KvCacheCreator:
             ).tokens_for_budget(kv_cache_max_memory))
         # ---------------------------handle max_tokens---------------------------------
 
+        # ---------------------------handle max_gpu_total_bytes---------------------------------
+        # if user provided max_gpu_total_bytes, set max memory from max_gpu_total_bytes
+        if (self._max_gpu_total_bytes_in is not None
+                and self._max_gpu_total_bytes_in > 0):
+            kv_cache_max_memory = min(kv_cache_max_memory,
+                                      self._max_gpu_total_bytes_in)
+            logger.info(
+                f"max_gpu_total_bytes={self._max_gpu_total_bytes_in / (GB):.2f} GiB is provided. New max memory is {kv_cache_max_memory / (GB):.2f} GiB"
+            )
+
         logger.info(
             f"Estimated max memory in KV cache : {kv_cache_max_memory / (GB):.2f} GiB"
         )
         # set max_gpu_total_bytes
         self._kv_cache_config.max_gpu_total_bytes = kv_cache_max_memory
-        self._capacity_configured = True
         if profiled:
             budget = monitor_startup.KvSizingBudget(
                 device_total=total_gpu_memory,
@@ -2861,7 +2893,6 @@ class KvCacheCreator:
         kv_cache_config_override: Optional[KvCacheConfig] = None,
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
-        free_gpu_memory_reserve: int = 0,
     ) -> KVCacheManager:
         if getattr(self._llm_args, "enable_locality_domains",
                    False) and self._sparse_attention_config is not None:
@@ -2940,7 +2971,6 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
-            free_gpu_memory_reserve=free_gpu_memory_reserve,
             **self._unified_draft_cache_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
@@ -4034,7 +4064,6 @@ class KvCacheCreator:
         kv_cache_config_override: Optional[KvCacheConfig] = None,
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
-        free_gpu_memory_reserve: int = 0,
     ) -> Optional[KVCacheManager]:
         """
         Create a KV cache manager for draft model layers in one-model mode
@@ -4077,13 +4106,9 @@ class KvCacheCreator:
                 f"draft manager: {draft_kv_config.max_attention_window}")
         # Get the appropriate KV cache manager class for the draft model (the
         # target model's RuntimeHooks.kv_cache_manager_cls does not apply).
-        draft_kv_cache_manager_cls = get_kv_cache_manager_cls(
-            effective_draft_config,
-            draft_kv_config,
-            is_disagg=self._is_disagg,
-            cache_transceiver_config=self._cache_transceiver_config)
-        draft_kv_cache_manager_cls = self._validate_or_fallback_kv_cache_manager_v2(
-            draft_kv_cache_manager_cls, effective_draft_config, draft_kv_config)
+        draft_kv_cache_manager_cls = (
+            self._get_one_model_draft_kv_cache_manager_cls(
+                effective_draft_config, draft_kv_config))
 
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         # For MTP with models using sparse attention (e.g., DeepSeek V3 with DSA),
@@ -4132,7 +4157,6 @@ class KvCacheCreator:
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
             remote_donor=remote_donor,
-            free_gpu_memory_reserve=free_gpu_memory_reserve,
             **self._draft_kv_opt_ins,
         )
         _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
@@ -4733,7 +4757,6 @@ class KvCacheCreator:
         cross_kv_cache_config: KvCacheConfig,
         estimating_kv_cache: bool = False,
         fallback_max_seq_len: Optional[int] = None,
-        free_gpu_memory_reserve: int = 0,
     ) -> KVCacheManager:
         """Create a KV cache manager for the cross-attention pool.
 
@@ -4787,7 +4810,6 @@ class KvCacheCreator:
             disable_overlap_scheduler=self._disable_overlap_scheduler,
             kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
             CacheType.CROSS,
-            free_gpu_memory_reserve=free_gpu_memory_reserve,
         )
 
     def _needs_gpu_kv_cache_budget_split(
@@ -4796,7 +4818,17 @@ class KvCacheCreator:
         kv_cache_config: Optional[KvCacheConfig] = None,
     ) -> bool:
         """Whether max_gpu_total_bytes must be split per manager."""
-        return self._should_create_separate_draft_kv_cache()
+        if self._is_kv_cache_manager_v2:
+            return self._should_create_separate_draft_kv_cache()
+        kv_cache_config = (kv_cache_config if kv_cache_config is not None else
+                           self._kv_cache_config)
+        if uses_vswa_kv_cache_layout(kv_cache_config.max_attention_window):
+            return True
+        if not self._should_create_separate_draft_kv_cache():
+            return False
+        draft_windows = self._get_draft_max_attention_window(
+            max_seq_len, kv_cache_config)
+        return uses_vswa_kv_cache_layout(draft_windows)
 
     @classmethod
     def _drop_explicit_offload_tier_budgets(
@@ -4887,104 +4919,18 @@ class KvCacheCreator:
 
         # Split combined KV cache budgets before creating managers.
         draft_kv_cache_config = None
-        v1_free_gpu_memory_reserve = (
-            self._get_torch_mem_safety_margin_kv_reserve()
-            if not estimating_kv_cache else 0)
-        capacity_configured = getattr(self, "_capacity_configured", False)
-        if (not estimating_kv_cache and not capacity_configured
-                and not self._is_kv_cache_manager_v2):
-            driver_safety_margin_reserve = v1_free_gpu_memory_reserve
-            explicit_gpu_bytes = self_kv_cache_config.max_gpu_total_bytes
-            has_explicit_gpu_bytes = (isinstance(explicit_gpu_bytes, int)
-                                      and explicit_gpu_bytes > 0)
-            explicit_max_tokens = self_kv_cache_config.max_tokens
-            has_explicit_tokens = (isinstance(explicit_max_tokens, int)
-                                   and explicit_max_tokens > 0)
-            if has_separate_one_model_draft:
-                default_fraction = KvCacheConfig.model_fields[
-                    "free_gpu_memory_fraction"].default
-                if self_kv_cache_config.free_gpu_memory_fraction is not None:
-                    effective_fraction = (
-                        self_kv_cache_config.free_gpu_memory_fraction)
-                elif not has_explicit_gpu_bytes and not has_explicit_tokens:
-                    effective_fraction = default_fraction
-                else:
-                    effective_fraction = None
-                joint_budget: Optional[int] = None
-                if effective_fraction is not None:
-                    free_mem, _total = torch.cuda.mem_get_info()
-                    usable_free = max(free_mem - driver_safety_margin_reserve,
-                                      0)
-                    joint_budget = int(usable_free * effective_fraction)
-                    if has_explicit_gpu_bytes:
-                        joint_budget = min(joint_budget,
-                                           int(explicit_gpu_bytes))
-                elif has_explicit_gpu_bytes:
-                    joint_budget = int(explicit_gpu_bytes)
-                if joint_budget is not None:
-                    if has_explicit_tokens:
-                        token_budget = self._get_kv_size_per_token(
-                            self_kv_cache_config).bytes_for_tokens(
-                                explicit_max_tokens)
-                        if token_budget > 0:
-                            joint_budget = min(joint_budget, token_budget)
-                    exhausted = joint_budget <= 0
-                    if _any_rank_failed(exhausted, self._mapping):
-                        if exhausted:
-                            raise ResourceError(
-                                "Available GPU memory does not exceed the "
-                                f"PyTorch driver safety margin reserve "
-                                f"({driver_safety_margin_reserve / GB:.2f} GiB); "
-                                "no memory remains for target+draft KV caches.")
-                        raise ResourceError(
-                            "Target+draft KV cache GPU memory is exhausted on "
-                            "another rank; see that rank's error.")
-                    cfg_update: Dict[str, Any] = {
-                        "max_gpu_total_bytes": joint_budget,
-                    }
-                    if effective_fraction is not None:
-                        cfg_update[
-                            "free_gpu_memory_fraction"] = effective_fraction
-                    self_kv_cache_config = self_kv_cache_config.model_copy(
-                        update=cfg_update)
-
-        compression_manager = self._create_kv_cache_compression_manager(
-            self_kv_cache_config)
-        cold_page_codec_provider = (
-            compression_manager if compression_manager is not None
-            and compression_manager.provides_cold_page_codec else None)
-
         if has_separate_one_model_draft:
+            # The GPU split applies when each manager sizes its pools from
+            # max_gpu_total_bytes (V2 and V1 VSWA). V1 non-VSWA and estimation
+            # size GPU pools from a shared max_tokens instead.
             needs_gpu_split = (not estimating_kv_cache
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                joint_gpu_budget = int(self_kv_cache_config.max_gpu_total_bytes
-                                       or 0)
-                split_error: Optional[Exception] = None
-                try:
-                    self_kv_cache_config, draft_kv_cache_config = (
-                        self._split_kv_cache_budget_for_draft(
-                            "max_gpu_total_bytes", self_kv_cache_config,
-                            draft_kv_cache_config))
-                    if (not self._is_kv_cache_manager_v2 and capacity_configured
-                            and joint_gpu_budget > 0):
-                        user_max_tokens = getattr(self, "_max_kv_tokens_in",
-                                                  None)
-                        self_kv_cache_config = self_kv_cache_config.model_copy(
-                            update={"max_tokens": user_max_tokens})
-                        if draft_kv_cache_config is not None:
-                            draft_kv_cache_config = (
-                                draft_kv_cache_config.model_copy(
-                                    update={"max_tokens": user_max_tokens}))
-                except (ResourceError, ValueError) as error:
-                    split_error = error
-                if _any_rank_failed(split_error is not None, self._mapping):
-                    if split_error is not None:
-                        raise split_error
-                    raise ResourceError(
-                        "Splitting KV cache GPU budget between target and "
-                        "draft failed on another rank; see that rank's error.")
+                self_kv_cache_config, draft_kv_cache_config = (
+                    self._split_kv_cache_budget_for_draft(
+                        "max_gpu_total_bytes", self_kv_cache_config,
+                        draft_kv_cache_config))
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(
@@ -4997,6 +4943,12 @@ class KvCacheCreator:
         if not estimating_kv_cache:
             self._warn_if_admitted_concurrency_outruns_graph_capture()
 
+        compression_manager = self._create_kv_cache_compression_manager(
+            self_kv_cache_config)
+        cold_page_codec_provider = (
+            compression_manager if compression_manager is not None
+            and compression_manager.provides_cold_page_codec else None)
+
         # The early donation goes to the final target, which owns it; a separate draft only waits for it.
         early_donor = None if estimating_kv_cache else self._remote_donor
         kv_cache_manager = self._create_kv_cache_manager(
@@ -5004,7 +4956,6 @@ class KvCacheCreator:
             kv_cache_config_override=self_kv_cache_config,
             cold_page_codec_provider=cold_page_codec_provider,
             remote_donor=early_donor,
-            free_gpu_memory_reserve=v1_free_gpu_memory_reserve,
         )
         if not estimating_kv_cache:
             # The manager owns it now, or the donation it started itself when the estimation was skipped; kept only
@@ -5015,15 +4966,10 @@ class KvCacheCreator:
         try:
             draft_kv_cache_manager, cross_kv_cache_manager = (
                 self._build_secondary_managers(
-                    has_separate_one_model_draft,
-                    original_max_seq_len,
-                    estimating_kv_cache,
-                    self_kv_cache_config,
-                    draft_kv_cache_config,
-                    cross_kv_cache_config,
-                    cold_page_codec_provider,
-                    early_donor,
-                    free_gpu_memory_reserve=v1_free_gpu_memory_reserve))
+                    has_separate_one_model_draft, original_max_seq_len,
+                    estimating_kv_cache, self_kv_cache_config,
+                    draft_kv_cache_config, cross_kv_cache_config,
+                    cold_page_codec_provider, early_donor))
         except BaseException as error:
             # Nothing holds the target manager yet: withdraw its donation with the failure marker, then shut it down.
             if not estimating_kv_cache:
@@ -5060,17 +5006,12 @@ class KvCacheCreator:
                 compression_manager)
 
     def _build_secondary_managers(
-        self,
-        has_separate_one_model_draft: bool,
-        original_max_seq_len: int,
-        estimating_kv_cache: bool,
-        self_kv_cache_config: KvCacheConfig,
+        self, has_separate_one_model_draft: bool, original_max_seq_len: int,
+        estimating_kv_cache: bool, self_kv_cache_config: KvCacheConfig,
         draft_kv_cache_config: Optional[KvCacheConfig],
         cross_kv_cache_config: Optional[KvCacheConfig],
         cold_page_codec_provider: Optional[object],
-        early_donor: Optional["RemoteMemDonor"],
-        *,
-        free_gpu_memory_reserve: int = 0,
+        early_donor: Optional["RemoteMemDonor"]
     ) -> tuple[Optional["BaseResourceManager"],
                Optional["BaseResourceManager"]]:
         """The one-model draft and encoder-decoder cross managers built beside the target; the draft waits for
@@ -5087,8 +5028,7 @@ class KvCacheCreator:
                 estimating_kv_cache,
                 kv_cache_config_override=draft_build_kv_cache_config,
                 cold_page_codec_provider=cold_page_codec_provider,
-                remote_donor=early_donor,
-                free_gpu_memory_reserve=free_gpu_memory_reserve)
+                remote_donor=early_donor)
 
         # Encoder-decoder cross-attention pool
         cross_kv_cache_manager = None
@@ -5099,10 +5039,8 @@ class KvCacheCreator:
                 # memory, so measure with the donation placed.
                 early_donor.wait_started()
             cross_kv_cache_manager = self._create_cross_kv_cache_manager(
-                cross_kv_cache_config,
-                estimating_kv_cache,
-                original_max_seq_len,
-                free_gpu_memory_reserve=free_gpu_memory_reserve)
+                cross_kv_cache_config, estimating_kv_cache,
+                original_max_seq_len)
         return draft_kv_cache_manager, cross_kv_cache_manager
 
     def _start_remote_donation(self) -> None:
@@ -5382,7 +5320,6 @@ def _create_kv_cache_manager(
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
-        free_gpu_memory_reserve: int = 0,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5402,11 +5339,6 @@ def _create_kv_cache_manager(
     def construct_manager(*args: Any,
                           **kwargs: Any) -> KVCacheManager | KVCacheManagerV2:
         """Preserve auxiliary allocations only for the selected native V2 manager."""
-        if (free_gpu_memory_reserve > 0
-                and isinstance(kv_cache_manager_cls, type)
-                and issubclass(kv_cache_manager_cls, KVCacheManager)):
-            kwargs.setdefault("free_gpu_memory_reserve",
-                              free_gpu_memory_reserve)
         with (preserve_contents()
               if issubclass(kv_cache_manager_cls, KVCacheManagerV2) else
               contextlib.nullcontext()):
@@ -6895,6 +6827,10 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 
 
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
+# Cap automatic KV-sizing reserves at 1 GiB independently of the default PyTorch
+# margin so models declaring a larger driver margin (e.g. 4 GiB) do not give up
+# the entire excess from KV capacity.
+_MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE = 1024**3
 
 
 def _resolve_torch_mem_safety_margin(safety_margin: Optional[int]) -> int:
@@ -6909,14 +6845,25 @@ def _resolve_torch_mem_safety_margin(safety_margin: Optional[int]) -> int:
 
 
 def _torch_mem_safety_margin_kv_reserve(safety_margin: Optional[int]) -> int:
-    """Bytes automatic KV fraction sizing reserves for the PyTorch driver safety margin.
+    """Bytes creator-side automatic KV fraction sizing reserves for the PyTorch driver safety margin.
 
     ``None`` and an explicit 1 GiB reserve 1 GiB identically; smaller explicit margins
-    reserve their exact value; larger explicit margins keep the 1 GiB KV-sizing reserve
-    and take only the excess from PyTorch's allocator cap.
+    reserve their exact value; larger explicit margins cap the KV-sizing reserve at
+    ``_MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE`` (1 GiB), so only ``fraction * 1 GiB``
+    is shifted from KV capacity back to PyTorch and the remaining
+    ``margin - fraction * 1 GiB`` is still deducted from PyTorch's post-KV headroom.
     """
     return min(_resolve_torch_mem_safety_margin(safety_margin),
-               _DEFAULT_TORCH_MEM_SAFETY_MARGIN)
+               _MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE)
+
+
+def _model_engine_torch_mem_safety_margin_kv_reserve(
+    model_engine: Optional[ModelEngine], ) -> int:
+    """Resolve the creator-side KV driver safety margin reserve for ``model_engine``."""
+    declared_margin = (runtime_hooks_of(
+        model_engine.model).torch_mem_safety_margin if model_engine is not None
+                       and model_engine.model is not None else None)
+    return _torch_mem_safety_margin_kv_reserve(declared_margin)
 
 
 def _adjust_torch_mem_fraction(
