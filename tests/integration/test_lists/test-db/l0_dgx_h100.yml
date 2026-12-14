@@ -109,6 +109,7 @@ l0_dgx_h100:
   - accuracy/test_disaggregated_serving.py::TestQwen3_5_4B::test_ctx_pp_gen_tp_asymmetric
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[block_reuse]
+  - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[noadp-mtp0]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[adp-mtp2]
   - disaggregated/test_auto_scaling.py::test_service_discovery[etcd-round_robin]
   - disaggregated/test_auto_scaling.py::test_worker_restart[etcd-load_balancing]
