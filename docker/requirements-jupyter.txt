@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Security updates for Jupyter packages inherited from the container base image.
+# WAR against https://github.com/advisories/GHSA-6966-vjj6-99xv
+jupyterlab>=4.6.4
+# WAR against https://github.com/advisories/GHSA-c3mw-737p-c7g2
+jupyter_server>=2.21.0
+# WAR against https://github.com/advisories/GHSA-6966-vjj6-99xv
+notebook>=7.6.3
