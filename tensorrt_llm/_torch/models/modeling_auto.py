@@ -125,6 +125,7 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
                     make_multimodal_encoder_model_config
 
                 config = make_multimodal_encoder_model_config(config)
+            check_cp_ulysses_support(vision_encoder_cls, config.mapping)
             return vision_encoder_cls(config, vlm_base_model)
         cls = AutoModelForCausalLM._resolve_class(config)
         if cls is None:
