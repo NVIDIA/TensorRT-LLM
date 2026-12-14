@@ -15,5 +15,6 @@
 
 from .pipeline_cosmos3 import Cosmos3OmniMoTPipeline
 from .pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
+from .pipeline_cosmos3_sim_auto import Cosmos3SimAutoPipeline
 
-__all__ = ["Cosmos3MultiviewPipeline", "Cosmos3OmniMoTPipeline"]
+__all__ = ["Cosmos3MultiviewPipeline", "Cosmos3OmniMoTPipeline", "Cosmos3SimAutoPipeline"]

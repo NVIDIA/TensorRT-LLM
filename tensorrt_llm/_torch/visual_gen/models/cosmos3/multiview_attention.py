@@ -84,10 +84,17 @@ class Cosmos3MultiviewAttentionPlan:
     # Every target query of a frame with other-camera keys in its window is in exactly one
     # cross-view block; control queries are in none.
     cross_view_groups: Tuple[Cosmos3MultiviewAttentionGroup, ...]
+    # Keys of earlier chunks (causal rollout) that follow the captions in the key stream.
+    num_memory_tokens: int = 0
 
     @property
     def num_caption_tokens(self) -> int:
         return sum(self.caption_lens)
+
+    @property
+    def num_prefix_tokens(self) -> int:
+        """Keys before the generation tokens: the captions, then the memory."""
+        return self.num_caption_tokens + self.num_memory_tokens
 
     @property
     def num_gen_tokens(self) -> int:
@@ -279,6 +286,222 @@ def build_multiview_attention_plan(
     )
 
 
+@dataclass(frozen=True)
+class Cosmos3RollingSegment:
+    """Latent frames ``[start, start + num_frames)`` of every camera in a causal rollout.
+
+    A segment's tokens are ``[control item | target item]``, each camera-major (camera, then
+    frame, then the patches of a frame).
+    """
+
+    start: int
+    num_frames: int
+
+
+def build_rolling_attention_plan(
+    *,
+    num_views: int,
+    tokens_per_frame: int,
+    caption_lens: Sequence[int],
+    chunk: Cosmos3RollingSegment,
+    memory: Sequence[Cosmos3RollingSegment],
+    seconds_per_frame: float,
+    cross_view_window_bounds: Tuple[float, float],
+    cross_view: bool,
+    device: torch.device,
+    max_keys_per_call: Optional[int] = None,
+) -> Cosmos3MultiviewAttentionPlan:
+    """Build the gathers of one chunk of a causal rollout with a control item.
+
+    The key stream is ``[captions | memory segments | current chunk]`` and the generation
+    stream is the current chunk. Every query reads within its camera:
+
+    * a control query: the camera's caption, its control and target tokens of the memory and
+      its control tokens of the current chunk (never the current target);
+    * a target query: the same plus the camera's current target tokens (all frames of the
+      chunk);
+
+    and, with ``cross_view``, a target query of frame ``f`` also reads the target tokens of
+    every OTHER camera, memory and current chunk, whose frame capture time lies in the
+    cross-view window relative to ``f`` (frames after ``f`` never: the window ends at 0).
+
+    ``cross_view`` is off for the first chunk, whose conditioning frame reads only its own
+    camera.
+
+    Args:
+        caption_lens: key tokens of each camera's caption, in camera order.
+        chunk: the current chunk.
+        memory: the memory segments in key-stream order.
+        max_keys_per_call: cap on the key rows one stacked cross-view call gathers (a single
+            block is never split). ``None``: the number of key tokens.
+
+    Raises:
+        ValueError: on an empty or inconsistent layout, or a camera without a caption.
+    """
+    if num_views < 1 or tokens_per_frame < 1 or chunk.num_frames < 1:
+        raise ValueError(
+            "Cosmos3 rolling attention: views, tokens per frame and chunk frames must be "
+            f"positive, got {num_views}, {tokens_per_frame}, {chunk.num_frames}."
+        )
+    caption_lens = tuple(int(length) for length in caption_lens)
+    if len(caption_lens) != num_views or any(length < 1 for length in caption_lens):
+        raise ValueError(
+            f"Cosmos3 rolling attention: one non-empty caption per camera is required; got "
+            f"lengths {list(caption_lens)} for {num_views} cameras."
+        )
+    views, patches = num_views, tokens_per_frame
+    segments = list(memory) + [chunk]
+    frames_seen = [
+        frame
+        for segment in segments
+        for frame in range(segment.start, segment.start + segment.num_frames)
+    ]
+    if any(segment.num_frames < 1 for segment in segments) or len(set(frames_seen)) != len(
+        frames_seen
+    ):
+        raise ValueError(
+            "Cosmos3 rolling attention: memory and chunk segments must be non-empty and hold "
+            f"distinct frames, got {segments}."
+        )
+    if any(frame >= chunk.start for frame in frames_seen[: -chunk.num_frames]):
+        raise ValueError("Cosmos3 rolling attention: memory frames must precede the chunk.")
+
+    num_captions = sum(caption_lens)
+    caption_starts = [sum(caption_lens[:view]) for view in range(views)]
+    # Key-stream offset of every segment: the captions, then the segments in order.
+    offsets = []
+    offset = num_captions
+    for segment in segments:
+        offsets.append(offset)
+        offset += 2 * views * segment.num_frames * patches
+    num_keys = offset
+    num_memory = offsets[-1] - num_captions
+    current_offset = offsets[-1]
+    if max_keys_per_call is None:
+        max_keys_per_call = num_keys
+    if max_keys_per_call < 1:
+        raise ValueError(
+            f"Cosmos3 rolling attention: max_keys_per_call must be positive, got {max_keys_per_call}."
+        )
+
+    def span(
+        segment: Cosmos3RollingSegment,
+        item: int,
+        view: int,
+        first: int = 0,
+        last: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Positions of ``item`` (0 control, 1 target) frames ``[first, last)`` of ``view``,
+        relative to the segment."""
+        frames = segment.num_frames
+        last = frames if last is None else last
+        start = item * views * frames * patches + (view * frames + first) * patches
+        return torch.arange(start, start + (last - first) * patches, dtype=torch.long)
+
+    def upload(
+        groups: List[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> Tuple[Cosmos3MultiviewAttentionGroup, ...]:
+        return tuple(
+            Cosmos3MultiviewAttentionGroup(
+                query_index=queries.to(device), key_index=keys.to(device)
+            )
+            for queries, keys in groups
+        )
+
+    control, target = 0, 1
+    same_view: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    for view in range(views):
+        caption = torch.arange(
+            caption_starts[view], caption_starts[view] + caption_lens[view], dtype=torch.long
+        )
+        history = [
+            span(segment, item, view) + segment_offset
+            for segment, segment_offset in zip(memory, offsets)
+            for item in (control, target)
+        ]
+        current_control = span(chunk, control, view)
+        current_target = span(chunk, target, view)
+        control_keys = torch.cat([caption, *history, current_control + current_offset])
+        same_view.append((current_control[None], control_keys[None]))
+        target_keys = torch.cat([control_keys, current_target + current_offset])
+        same_view.append((current_target[None], target_keys[None]))
+
+    cross: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    if cross_view and views > 1:
+        start, end = cross_view_window_bounds
+        if start > end:
+            raise ValueError(
+                f"Cosmos3 rolling attention: window needs start <= end, got {cross_view_window_bounds}."
+            )
+        lower, upper = torch.tensor(
+            (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
+        ).unbind()
+        key_frames = (
+            torch.tensor(frames_seen, dtype=torch.float32) * seconds_per_frame
+        )  # [N_frames]
+        blocks: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+        for view in range(views):
+            for local in range(chunk.num_frames):
+                query_time = (
+                    torch.tensor(float(chunk.start + local), dtype=torch.float32)
+                    * seconds_per_frame
+                )
+                offsets_in_time = key_frames - query_time  # key time minus query time
+                in_window = ((offsets_in_time >= lower) & (offsets_in_time <= upper)).tolist()
+                spans = []
+                index = 0
+                for segment, segment_offset in zip(segments, offsets):
+                    for frame in range(segment.num_frames):
+                        if in_window[index]:
+                            spans.extend(
+                                span(segment, target, other, frame, frame + 1) + segment_offset
+                                for other in range(views)
+                                if other != view
+                            )
+                        index += 1
+                if not spans:
+                    continue
+                keys = torch.cat(spans)
+                query_list, key_list = blocks.setdefault(keys.numel(), ([], []))
+                query_list.append(span(chunk, target, view, local, local + 1))
+                key_list.append(keys)
+        for count, (query_list, key_list) in blocks.items():
+            per_call = max(1, max_keys_per_call // count)
+            for first in range(0, len(query_list), per_call):
+                cross.append(
+                    (
+                        torch.stack(query_list[first : first + per_call]),
+                        torch.stack(key_list[first : first + per_call]),
+                    )
+                )
+
+    num_gen = 2 * views * chunk.num_frames * patches
+    same_queries = torch.cat([queries.flatten() for queries, _ in same_view]).sort().values
+    if not torch.equal(same_queries, torch.arange(num_gen, dtype=torch.long)):
+        raise RuntimeError(
+            "Cosmos3 rolling attention: the same-view pass does not cover every query once."
+        )
+    if cross:
+        cross_queries = torch.cat([queries.flatten() for queries, _ in cross])
+        if cross_queries.unique().numel() != cross_queries.numel() or bool(
+            (cross_queries < views * chunk.num_frames * patches).any()
+        ):
+            raise RuntimeError(
+                "Cosmos3 rolling attention: the cross-view pass reads a query twice."
+            )
+
+    return Cosmos3MultiviewAttentionPlan(
+        num_views=views,
+        frames_per_view=chunk.num_frames,
+        tokens_per_frame=patches,
+        num_items=2,
+        caption_lens=caption_lens,
+        same_view_groups=upload(same_view),
+        cross_view_groups=upload(cross),
+        num_memory_tokens=num_memory,
+    )
+
+
 def flatten_per_view_captions(per_view: torch.Tensor, caption_lens: Sequence[int]) -> torch.Tensor:
     """``[V, S, ...]`` padded per-camera rows -> ``[1, sum(lens), ...]`` real tokens, camera order."""
     if per_view.shape[0] != len(caption_lens):
@@ -402,9 +625,10 @@ def multiview_attention(
     Args:
         q: ``[1, N_gen, H, D]`` generation queries (normed, rotated).
         k, v: ``[1, N_gen, H_kv, D]`` generation keys (normed, rotated) and values.
-        k_captions, v_captions: ``[1, N_captions, H_kv, D]`` caption keys and values, camera
-            order (:func:`flatten_per_view_captions`).
-        plan: :func:`build_multiview_attention_plan` of this sample.
+        k_captions, v_captions: ``[1, N_prefix, H_kv, D]`` caption keys and values, camera
+            order (:func:`flatten_per_view_captions`), then the plan's memory keys, if any.
+        plan: :func:`build_multiview_attention_plan` or :func:`build_rolling_attention_plan`
+            of this sample.
         attend: unmasked attention returning its log-sum-exp (:data:`AttentionWithLse`).
 
     Returns:
@@ -416,10 +640,10 @@ def multiview_attention(
             f"Cosmos3 multiview attention expects [1, {plan.num_gen_tokens}, H, D] queries, got "
             f"{tuple(q.shape)}."
         )
-    if k_captions.shape[1] != plan.num_caption_tokens:
+    if k_captions.shape[1] != plan.num_prefix_tokens:
         raise ValueError(
-            f"Cosmos3 multiview attention expects {plan.num_caption_tokens} caption keys, got "
-            f"{k_captions.shape[1]}."
+            f"Cosmos3 multiview attention expects {plan.num_prefix_tokens} caption and memory "
+            f"keys, got {k_captions.shape[1]}."
         )
     keys = torch.cat([k_captions, k], dim=1)[0]  # [N_captions + N_gen, H_kv, D]
     values = torch.cat([v_captions, v], dim=1)[0]

@@ -124,6 +124,7 @@ See `examples/visual_gen/configs/`:
 - [cosmos3-super-4gpu-hopper.yaml](../../configs/cosmos3-super-4gpu-hopper.yaml) — 4 Hopper GPUs (H200), tensor parallel + Ulysses + parallel VAE to reduce per-GPU memory use
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
 - `cosmos3-nano-transfer-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-transfer-auto-fa4-compile-1gpu.yaml` (1 GPU, experimental torch.compile), `cosmos3-nano-transfer-auto-4gpu.yaml` (4 GPU, CFG 2 x Ulysses 2) — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy) and [Measuring multiview performance](#measuring-multiview-performance).
+- `cosmos3-nano-sim-auto-1gpu.yaml` (1 GPU) — multiview causal generation (`nvidia/Cosmos3-Nano-Sim-Auto`); see [Multiview causal generation](#multiview-causal-generation-cosmos3-nano-sim-auto).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -451,3 +452,30 @@ Higher `ulysses_size` values are untested. Each new CUDA graph key (cameras, cap
 mode and shape) costs two eager forwards plus a capture on its first step, and a replay saves
 about 0.3-1.2% of a step, so graphs suit workloads that repeat the same key; at most four
 graphs are kept.
+
+## Multiview causal generation (Cosmos3-Nano-Sim-Auto)
+
+[`nvidia/Cosmos3-Nano-Sim-Auto`](https://huggingface.co/nvidia/Cosmos3-Nano-Sim-Auto) takes the
+same multiview requests as Cosmos3-Nano-Transfer-Auto, so `cosmos3_multiview.py` runs it unchanged.
+It is a causal, distilled model: it generates the latent frames chunk by chunk (the conditioning
+frame, then three latent frames per chunk) with a fixed 4-step sampler, and every chunk reads a
+rolling key/value memory of the first chunk and the previous chunk instead of the whole video.
+Requests are `image2video` with a control video per camera; the sampler fixes
+`num_inference_steps` to 4 and `guidance_scale` to 1, and a negative prompt or `flow_shift` is rejected. The
+pipeline defaults (`VisualGen.default_params`) already set these values:
+
+```bash
+SAMPLE=/path/to/Cosmos3-Nano-Transfer-Auto/assets/sample_data/daytime_scene
+CAMERAS="camera_cross_right_120fov camera_front_wide_120fov camera_cross_left_120fov"
+python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Sim-Auto \
+    --visual_gen_args ../../configs/cosmos3-nano-sim-auto-1gpu.yaml \
+    --cameras $CAMERAS \
+    --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
+    --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \
+    --vision_videos $(for c in $CAMERAS; do echo $SAMPLE/rgb/$c.mp4; done) \
+    --model_mode image2video --height 480 --width 832 --num_frames 93 --seed 0 \
+    --output_dir sim_auto_output
+```
+
+The Cosmos3-Nano-Sim-Auto pipeline runs on 1 GPU, eager: it rejects CFG and Ulysses parallelism,
+CUDA graphs and torch.compile (`pipeline_config` `enable_torch_compile`).
