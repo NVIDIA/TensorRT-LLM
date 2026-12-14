@@ -968,12 +968,28 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
 
             inp = torch.zeros((2, 16), dtype=torch.float32)
             seq_lens = torch.tensor([16, 16], dtype=torch.int32)
+            # Capture-time zero_() must not mark the storage initialized before an eager launch.
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
             runner_cls.forward(inp, seq_lens, top_k=4, next_n=1)
-            assert torch.all(seen_states[-1] == 0)
+            assert len(seen_states) == 1
+            assert torch.all(seen_states[0] == 0)
+            assert len(runner_cls._initialized_row_states_storages) == 0
+
+            # Eager call on the same unexecuted storage re-zeros it and marks it initialized.
+            for blk in runner_bufs.buffers[runner_cls._row_states_buffer_name]:
+                blk.buffer.fill_(0xFF)
+                blk.is_reserved = False
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+            runner_cls.forward(inp, seq_lens, top_k=4, next_n=1)
+            assert len(seen_states) == 2
+            assert torch.all(seen_states[1] == 0)
+            assert len(runner_cls._initialized_row_states_storages) == 1
+
             # Evict the unreserved row_states block; replacement storage arrives filled with -1.
             runner_bufs._evict_unreserved()
             runner_cls.forward(inp, seq_lens, top_k=4, next_n=1)
-            assert torch.all(seen_states[-1] == 0)
+            assert len(seen_states) == 3
+            assert torch.all(seen_states[2] == 0)
 
 
 def _generation_batch(*num_tokens: int) -> ScheduledRequests:
