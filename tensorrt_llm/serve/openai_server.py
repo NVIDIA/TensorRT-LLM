@@ -80,6 +80,7 @@ from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
 from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.serve import prompt_split
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
@@ -216,18 +217,6 @@ def _preprocess_in_conversation(
     """Run ``preprocess_fn`` with its prompt tagged as conversation ``routing_id``."""
     with tokenization_routing_key(routing_id):
         return preprocess_fn()
-
-
-def _preprocess_split_media(
-    processor: BaseMultimodalInputProcessor,
-    preprocess: Callable[[], PreprocessedInputs],
-) -> tuple[PreprocessedInputs, dict]:
-    """Capture portable positions in the same thread as media preprocessing."""
-    with processor.capture_decode_state() as capture:
-        inputs = preprocess()
-    if "state" not in capture:
-        raise ValueError("Model did not provide multimodal decode state")
-    return inputs, capture["state"]
 
 
 def _is_visual_gen_instance(obj) -> bool:
@@ -1392,35 +1381,6 @@ class OpenAIServer(_VideoRoutesMixin):
                 return int(vocab_size)
         return int(self.tokenizer.tokenizer.vocab_size)
 
-    def _apply_prefill_backoff(self, request: Union[ChatCompletionRequest,
-                                                    CompletionRequest],
-                               params: Optional[LlmDisaggregatedParams],
-                               prompt_length: int) -> None:
-        """Resolve a suffix length once, after template and media expansion."""
-        backoff = request.prefill_backoff
-        if backoff is None:
-            return
-        if (params is None or params.request_type != "context_only"
-                or params.remote_tail_start is not None):
-            raise ValueError("prefill_backoff requires a context-only request "
-                             "without a remote_tail_start")
-        if backoff == "auto":
-            from tensorrt_llm._torch.models.modeling_utils import \
-                resolve_model_class
-            model_cls = resolve_model_class(self.model_config)
-            policy = getattr(model_cls, "get_prefill_backoff", None)
-            if policy is None or not isinstance(self.generator, LLM):
-                raise ValueError(
-                    "Model does not support automatic prefill backoff")
-            backoff = policy(self.model_config,
-                             mtp_enabled=self.generator.args.speculative_config
-                             is not None)
-        if not 0 < backoff < prompt_length:
-            raise ValueError(
-                "prefill_backoff must leave a nonempty prompt prefix and suffix"
-            )
-        params.remote_tail_start = prompt_length - backoff
-
     def _validate_internal_disagg_request(
             self, request, raw_request: Optional[Request]) -> None:
         if (request_requires_internal_disagg_auth(request)
@@ -2515,8 +2475,9 @@ class OpenAIServer(_VideoRoutesMixin):
         if disaggregated_params is not None and disaggregated_params.request_type == "context_only":
             chat_response.prompt_token_ids = promise.prompt_token_ids
 
-        if disaggregated_params is not None and chat_response.choices[
-                0].disaggregated_params is None:
+        if disaggregated_params is not None and (
+                not chat_response.choices
+                or chat_response.choices[0].disaggregated_params is None):
             raise ValueError(
                 f"disaggregated_params is not set in the response for request"
                 f" {disaggregated_params.disagg_request_id}")
@@ -3003,6 +2964,8 @@ class OpenAIServer(_VideoRoutesMixin):
             self._validate_internal_disagg_request(request, raw_request)
             disaggregated_params = to_llm_disaggregated_params(
                 request.disaggregated_params)
+            backoff, split_mtp = prompt_split.resolve_prompt_split(
+                request, self.model_config, self.generator)
 
             # A generation-only worker already has prompt_token_ids with the
             # placeholders expanded and the KV behind them over the
@@ -3234,6 +3197,12 @@ class OpenAIServer(_VideoRoutesMixin):
             wire_params = request.disaggregated_params
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
+            if split_mtp is not None or (wire_params is not None and
+                                         wire_params.split_mtp_enabled is not None):
+                prompt_split.validate_split_media(
+                    request, self.model_config,
+                    can_preprocess=preprocess_fn is not None and not prompt_embeds_parts,
+                    has_media=bool(mm_data or mm_embeddings))
             # LLM.preprocess does not take prompt_embeds; generate_async
             # places their rows itself.
             if preprocess_fn is not None and not prompt_embeds_parts:
@@ -3265,30 +3234,26 @@ class OpenAIServer(_VideoRoutesMixin):
                     params.to_handle("multimodal_data")
                     generate_inputs = PreprocessedInputs(
                         prompt_token_ids=tokens, multimodal_params=params)
-                elif (wire_params is not None
-                      and (wire_params.remote_tail_start is not None
-                           or request.prefill_backoff is not None)
-                      and wire_params.request_type == "context_only"
-                      and (mm_data or mm_embeddings)):
+                elif split_mtp is not None and (mm_data or mm_embeddings):
                     if not isinstance(self.generator, LLM) or not isinstance(
                             self.generator.input_processor,
                             BaseMultimodalInputProcessor):
                         raise ValueError("Expected a multimodal LLM")
                     generate_inputs, decode_state = await self._run_input_processor(
-                        functools.partial(_preprocess_split_media,
+                        functools.partial(prompt_split.preprocess_split_media,
                                           self.generator.input_processor,
                                           preprocess))
                 else:
                     generate_inputs = await self._run_input_processor(preprocess
                                                                       )
 
-            if request.prefill_backoff is not None:
+            if backoff is not None:
                 if not isinstance(generate_inputs, PreprocessedInputs):
                     raise ValueError(
                         "prefill_backoff requires preprocessed prompt tokens")
-                self._apply_prefill_backoff(
-                    request, disaggregated_params,
-                    len(generate_inputs.prompt_token_ids))
+                prompt_split.apply_prefill_backoff(disaggregated_params,
+                                       len(generate_inputs.prompt_token_ids),
+                                       backoff)
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
                 sampling_params=sampling_params,
@@ -3329,9 +3294,10 @@ class OpenAIServer(_VideoRoutesMixin):
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, raw_request, disaggregated_params)
-                if decode_state is not None:
-                    response.choices[
-                        0].disaggregated_params.multimodal_decode_state = decode_state
+                if split_mtp is not None:
+                    prompt_split.attach_split_state(response,
+                                        mtp_enabled=split_mtp,
+                                        decode_state=decode_state)
                 # Context-only: optionally return prompt_token_ids as a base64
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
@@ -3974,6 +3940,8 @@ class OpenAIServer(_VideoRoutesMixin):
             self._validate_internal_disagg_request(request, raw_request)
             disaggregated_params = to_llm_disaggregated_params(
                 request.disaggregated_params)
+            backoff, split_mtp = prompt_split.resolve_prompt_split(
+                request, self.model_config, self.generator)
             resolve_request_conversation_id(
                 request, None if raw_request is None else raw_request.headers)
             conversation_params = to_llm_conversation_params(
@@ -4011,10 +3979,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     postproc_args.prompt_token_ids = list(
                         tokens_prompt["prompt_token_ids"])
 
-                if request.prefill_backoff is not None:
-                    self._apply_prefill_backoff(
-                        request, disaggregated_params,
-                        len(tokens_prompt["prompt_token_ids"]))
+                if backoff is not None:
+                    prompt_split.apply_prefill_backoff(
+                        disaggregated_params,
+                        len(tokens_prompt["prompt_token_ids"]), backoff)
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,
@@ -4060,6 +4028,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 ])
                 response = merge_completion_responses(rsps) if len(
                     rsps) > 1 else rsps[0]
+                if split_mtp is not None:
+                    prompt_split.attach_split_state(response,
+                                                    mtp_enabled=split_mtp)
                 http_response = JSONResponse(content=response.model_dump())
             return http_response
         except CppExecutorError:

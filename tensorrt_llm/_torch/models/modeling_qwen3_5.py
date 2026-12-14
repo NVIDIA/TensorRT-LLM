@@ -814,16 +814,6 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
-    @staticmethod
-    def get_prefill_backoff(config: PretrainedConfig, *, mtp_enabled: bool) -> int:
-        """Leave one GDN update and enough known tokens for MTP lookahead."""
-        # Qwen3Next reuses one MTP layer at every draft step. Older configs
-        # can omit the layer count. GDN and MTP both need the same last token.
-        text_config = getattr(config, "text_config", None) or config
-        if mtp_enabled and getattr(text_config, "mtp_num_hidden_layers", 1) != 1:
-            raise ValueError("Prompt split requires a single shared MTP layer")
-        return 1
-
     def validate_prompt_suffix(self, suffix: list[int]) -> None:
         """All visual inputs and their end markers must stay on context."""
         if None in self._disagg_prefix_token_ids:

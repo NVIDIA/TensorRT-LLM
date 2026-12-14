@@ -335,7 +335,17 @@ all text in a user message. Put fixed instructions in a system message when
 they must precede the video. Leave at least one text token for generation.
 The suffix must fit the generation worker's prefill token budget.
 
-Use Qwen3.5 VLM workers with KV cache manager V2, NIXL, block reuse disabled,
+Prompt splitting supports text and multimodal inputs on Qwen3.5 VLM workers
+(`Qwen3_5ForConditionalGeneration` and `Qwen3_5MoeForConditionalGeneration`).
+The text-only architectures `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`
+do not support this feature. When calling workers directly, set `stream: false`
+on the context request and relay the returned `disaggregated_params` to generation,
+including `split_mtp_enabled`. The generation worker rejects missing or mismatched
+MTP flags. For split requests, the native receiver also checks that the workers
+have the same KV layer count before publishing receive buffers.
+Clients can still stream generation through the proxy.
+
+Use KV cache manager V2, NIXL, block reuse disabled,
 beam width one, and no pipelined transfer, PP, CP or attention DP. Context logits
 and prompt embeddings are unsupported. Use matching architecture, tokenizer,
 KV dtype, scales, layout and MTP settings on both workers. The weights can
@@ -344,7 +354,8 @@ The context worker transfers attention KV, recurrent and convolution state,
 and, with one-model MTP, the draft layer KV. Its final MTP input uses the
 first known suffix token. Only the generation worker samples output tokens.
 
-For direct worker calls, send the **full** prompt to context. Set top-level
+Only the proxy accepts `context_token_count`. For direct worker calls, send
+the **full** prompt to context. Set top-level
 `prefill_backoff` to the suffix length or `"auto"`. Alternatively, set
 `disaggregated_params.remote_tail_start` to the prefix length.
 Omit `prefill_backoff` on generation. Relay the

@@ -77,6 +77,12 @@ def _declares_message_tools(message) -> bool:
     )
 
 
+def _has_prompt_split(request: UCompletionRequest) -> bool:
+    return isinstance(request, (ChatCompletionRequest, CompletionRequest)) and (
+        request.context_token_count is not None or request.prefill_backoff is not None
+    )
+
+
 def _ctx_handoff_slots(response: UCompletionResponse) -> list:
     """The parts of a context response that carry the KV-cache handoff.
 
@@ -529,6 +535,8 @@ class OpenAIDisaggregatedService(OpenAIService):
             "stream": False,
             "stream_options": None,
         }
+        if getattr(request, "context_token_count", None) is not None:
+            update["context_token_count"] = None
         # Isolate context affinity from the generation request's shallow copy.
         if request.conversation_params is not None:
             update["conversation_params"] = request.conversation_params.model_copy()
@@ -540,7 +548,9 @@ class OpenAIDisaggregatedService(OpenAIService):
         if self._subagent_affinity_scope == "both":
             return
         if gen_req.conversation_params is not None:
-            gen_req.conversation_params.subagent_affinity_id = None
+            gen_req.conversation_params = gen_req.conversation_params.model_copy(
+                update={"subagent_affinity_id": None}
+            )
 
     def _get_gen_request(
         self,
@@ -550,9 +560,16 @@ class OpenAIDisaggregatedService(OpenAIService):
         ctx_server_info: Optional[dict] = None,
     ) -> UCompletionRequest:
         if ctx_response:
-            request.disaggregated_params = _ctx_handoff_slots(ctx_response)[0].disaggregated_params
             count = getattr(request, "context_token_count", None)
             backoff = getattr(request, "prefill_backoff", None)
+            handoff = _ctx_handoff_slots(ctx_response)[0].disaggregated_params
+            if count is not None or backoff is not None:
+                # Keep the original request and the context response intact for retries.
+                request = request.model_copy(
+                    update={"prefill_backoff": None, "context_token_count": None}
+                )
+                handoff = handoff.model_copy()
+            request.disaggregated_params = handoff
             if backoff is not None:
                 boundary = request.disaggregated_params.remote_tail_start
                 usage = _ctx_usage_info(ctx_response)
@@ -565,8 +582,6 @@ class OpenAIDisaggregatedService(OpenAIService):
                     raise HTTPException(
                         status_code=502, detail="Context worker returned an invalid prefill backoff"
                     )
-                # Only the context worker chooses the boundary. Relay its actual cut.
-                request.prefill_backoff = None
             if count is not None and request.disaggregated_params.remote_tail_start != count:
                 raise HTTPException(
                     status_code=502, detail="Context worker returned a different prompt boundary"
@@ -629,10 +644,7 @@ class OpenAIDisaggregatedService(OpenAIService):
     async def _check_conditional_disagg(
         self, request: UCompletionRequest, req_id: int
     ) -> tuple[str | None, bool]:
-        if (
-            getattr(request, "context_token_count", None) is not None
-            or getattr(request, "prefill_backoff", None) is not None
-        ):
+        if _has_prompt_split(request):
             return None, True
         if self.conditional_disagg_config:
             local_gen_router = (
@@ -673,6 +685,10 @@ class OpenAIDisaggregatedService(OpenAIService):
 
     async def _check_gen_only_disagg(self, request: UCompletionRequest) -> bool:
         if os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1":
+            if _has_prompt_split(request):
+                raise HTTPException(
+                    status_code=400, detail="Prompt split requires a context worker"
+                )
             # Hard-code first token, ctx_request_id for testing
             request.disaggregated_params = DisaggregatedParams(
                 request_type="generation_only",
@@ -715,7 +731,10 @@ class OpenAIDisaggregatedService(OpenAIService):
 
     async def _verify_ctx_response(self, ctx_response: UCompletionResponse) -> None:
         if ctx_response:
-            for idx, choice in enumerate(_ctx_handoff_slots(ctx_response)):
+            slots = _ctx_handoff_slots(ctx_response)
+            if not slots:
+                raise ValueError("Context server returned no choices")
+            for idx, choice in enumerate(slots):
                 if choice.disaggregated_params is None:
                     raise ValueError(
                         f"Context server choice {idx} did not return disaggregated params."
@@ -746,10 +765,7 @@ class OpenAIDisaggregatedService(OpenAIService):
     ) -> UCompletionResponseOrGenerator:
         if hooks:
             hooks.on_req_begin(request)
-        if (
-            getattr(request, "context_token_count", None) is not None
-            or getattr(request, "prefill_backoff", None) is not None
-        ):
+        if _has_prompt_split(request):
             raise HTTPException(
                 status_code=400, detail="Prompt split requires context-first scheduling"
             )

@@ -10687,6 +10687,9 @@ class PyExecutor:
             params.remote_tail_start = max(0, request.prompt_len - window)
 
         if request_type == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY:
+            if params.remote_tail_start is not None:
+                raise ValueError(
+                    "CSA2 replay does not accept an explicit prompt split")
             mode = "source"
             remote_tail_start = max(0, request.prompt_len - window)
         elif (request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
@@ -14662,10 +14665,21 @@ class PyExecutor:
                       batch_outputs) -> SampleState | None:
         """Handle model outputs and submit asynchronous token sampling."""
         self._maybe_record_hang_diagnostic_phase("sampling", scheduled_batch)
+        contexts = scheduled_batch.context_requests if batch_outputs is not None else []
+        prefix_only = bool(contexts) and contexts[0].py_is_disagg_prefix_only
+        if prefix_only and (scheduled_batch.generation_requests
+                            or not all(req.py_is_disagg_prefix_only
+                                       for req in contexts)):
+            self._maybe_record_hang_diagnostic_phase("sampling_error",
+                                                     scheduled_batch)
+            self._handle_errors(
+                "Prefix-only sampling requires an isolated batch",
+                requests=scheduled_batch.all_requests(),
+                charge_budget=False)
+            return None
         try:
             if batch_outputs is not None:
-                contexts = scheduled_batch.context_requests
-                if contexts and contexts[0].py_is_disagg_prefix_only:
+                if prefix_only:
                     event = torch.cuda.Event()
                     event.record()
                     return _PrefixOnlyState(

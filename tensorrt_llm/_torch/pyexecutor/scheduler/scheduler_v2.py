@@ -33,6 +33,7 @@ from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    PromptSplit,
     get_draft_token_length,
     get_remote_tail_mode,
     rewind_context_after_cache_drop,
@@ -375,6 +376,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             and not enable_recompute_pause
             and not (isinstance(pp_size, int) and pp_size > 1)
         )
+        self._last_batch_prefix_only = False
         # Context request ids scheduled in the last two passes. The overlap
         # executor schedules a pass while the previous pass's batch may still run
         # on the GPU (a batch that cannot queue under attention DP does not run
@@ -940,6 +942,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         ) = self._schedule_loop(
             active_requests, inflight_request_ids, transfer_held_requests=held_requests
         )
+        split = getattr(scheduled_ctx[0], "py_prompt_split", None) if scheduled_ctx else None
+        self._last_batch_prefix_only = isinstance(split, PromptSplit) and split.mode == "source"
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
         if self._ctx_only_preempt:
@@ -1093,14 +1097,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         requests_list = self._filter_remote_tail_phase_requests(list(active_requests))
         if self._gen_paused_ids:
             requests_list = self._filter_paused_requests(requests_list)
+        prefer_regular = False
         exclusive_remote_mode = None
         if not defer_remote_tail_context and self.remote_tail_phase is not RemoteTailPhase.DECODE:
             # Only context requests can carry an exclusive mode, so test the state
             # first: during decode every request fails it, one cheap compare each.
             context_init_state_value = self._context_init_state_value
-            exclusive_remote_mode = next(
+            source = next(
                 (
-                    get_remote_tail_mode(req)
+                    req
                     for req in requests_list
                     if req.state_value == context_init_state_value
                     and get_remote_tail_mode(req) == "source"
@@ -1108,6 +1113,17 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ),
                 None,
             )
+
+            if source is not None:
+                # Alternate isolated prefix batches with regular work under sustained load.
+                # CSA2 and synchronized remote-tail phases retain their own ordering.
+                prefer_regular = (
+                    self.remote_tail_phase is None
+                    and self._last_batch_prefix_only
+                    and isinstance(getattr(source, "py_prompt_split", None), PromptSplit)
+                )
+                if not prefer_regular:
+                    exclusive_remote_mode = "source"
 
         # Opt-in: prioritize disagg-gen first-token requests (see __init__).
         # py_decoding_iter == 0 covers DISAGG_GENERATION_INIT /
@@ -1391,6 +1407,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if self._ctx_shortest_first and len(pending_ctx) > 1:
             pending_ctx = self._order_ctx_shortest_first(pending_ctx)
+        if prefer_regular and len(pending_ctx) > 1:
+            pending_ctx = sorted(pending_ctx, key=lambda r: get_remote_tail_mode(r) == "source")
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
@@ -1505,6 +1523,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     uncount(req)
                     continue
                 remote_mode = get_remote_tail_mode(req)
+                if scheduled_gen and remote_mode == "source":
+                    uncount(req)
+                    continue
                 if defer_remote_tail_context and remote_mode is not None:
                     continue
                 if exclusive_remote_mode is not None and remote_mode != exclusive_remote_mode:

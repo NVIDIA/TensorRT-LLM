@@ -330,6 +330,10 @@ class DisaggregatedParams(OpenAIBaseModel):
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None
     ctx_usage: Optional[UsageInfo] = None
+    split_mtp_enabled: Optional[bool] = Field(
+        default=None,
+        strict=True,
+        description="Whether a split context handoff includes shared MTP KV.")
     multimodal_decode_state: Optional[Dict[str, JsonValue]] = Field(
         default=None,
         description="Portable position metadata for split multimodal prompts.")
@@ -358,6 +362,10 @@ class DisaggregatedParams(OpenAIBaseModel):
 
     @model_validator(mode="after")
     def validate_multimodal_spans(self) -> "DisaggregatedParams":
+        if self.split_mtp_enabled is not None and (
+                self.remote_tail_start is None or self.request_type
+                not in ("context_only", "generation_only")):
+            raise ValueError("Unexpected split MTP metadata")
         if self.multimodal_decode_state is not None and (
                 not self.multimodal_decode_state
                 or self.remote_tail_start is None or self.request_type
@@ -1068,7 +1076,9 @@ class CompletionRequest(_PromptSplitRequest):
 
     @model_validator(mode="after")
     def check_split_prompt(self) -> "CompletionRequest":
-        if self.prefill_backoff is None and self.context_token_count is None:
+        if (self.prefill_backoff is None and self.context_token_count is None
+                and (self.disaggregated_params is None
+                     or self.disaggregated_params.remote_tail_start is None)):
             return self
         if self.prompt_embeds is not None:
             raise ValueError("Prompt split does not support prompt_embeds")

@@ -497,17 +497,32 @@ def test_remote_tail_generation_first_derives_destination_boundary(
     assert request.py_csa2_remote_tail_start == expected_start
 
 
-def test_qwen_prompt_backoff_uses_mtp_layers_not_draft_depth() -> None:
-    from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5VLModel
+def test_csa2_rejects_explicit_split_before_prefill() -> None:
+    executor, request = _make_remote_tail_executor_and_request()
+    request.py_disaggregated_params.remote_tail_start = 100
+    with pytest.raises(ValueError, match="CSA2 replay"):
+        PyExecutor._configure_csa2_remote_tail(executor, request)
+    assert request.py_csa2_remote_tail_mode is None
 
-    config = types.SimpleNamespace(text_config=types.SimpleNamespace(mtp_num_hidden_layers=1))
-    assert Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=False) == 1
-    assert Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=True) == 1
-    del config.text_config.mtp_num_hidden_layers
-    assert Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=True) == 1
-    config.text_config.mtp_num_hidden_layers = 2
-    with pytest.raises(ValueError, match="single shared MTP"):
-        Qwen3_5VLModel.get_prefill_backoff(config, mtp_enabled=True)
+
+@pytest.mark.parametrize("generation", [False, True])
+def test_prefix_only_sampling_rejects_mixed_batch(generation: bool) -> None:
+    prefix = types.SimpleNamespace(py_is_disagg_prefix_only=True)
+    other = types.SimpleNamespace(py_is_disagg_prefix_only=False)
+    batch = types.SimpleNamespace(
+        context_requests=[prefix] if generation else [prefix, other],
+        generation_requests=[other] if generation else [],
+    )
+    batch.all_requests = lambda: batch.context_requests + batch.generation_requests
+    executor = types.SimpleNamespace(
+        _maybe_record_hang_diagnostic_phase=lambda *_: None, _handle_errors=Mock()
+    )
+    assert PyExecutor._sample_async(executor, batch, {}) is None
+    executor._handle_errors.assert_called_once_with(
+        "Prefix-only sampling requires an isolated batch",
+        requests=[prefix, other],
+        charge_budget=False,
+    )
 
 
 def test_explicit_prompt_split_checks_boundary_and_transfers_all_layers() -> None:
