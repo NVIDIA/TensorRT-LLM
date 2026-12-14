@@ -41,7 +41,7 @@ from test_common.serve.fakes import ScriptedOutput
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import openai_server
-from tensorrt_llm.serve._base.errors import EngineFatalError, ServingError
+from tensorrt_llm.serve._base.errors import EngineFatalError, InvalidRequestError, error_body
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -310,11 +310,13 @@ def test_named_tool_choice_on_token_ids_raises_serving_error(serve_env, error_re
         message=NAMED_TOOL_ON_TOKEN_IDS_MESSAGE, err_type="BadRequestError"
     )
 
-    with pytest.raises(ServingError) as raised:
+    with pytest.raises(InvalidRequestError) as raised:
         _run_core(server, ChatCompletionRequest(**_named_tool_body()))
 
     assert raised.value.status == 400
-    assert raised.value.body.model_dump() == json.loads(expected.body)
+    error = raised.value
+    body = error_body(error.message, error.err_type, error.status, error.code)
+    assert body.model_dump() == json.loads(expected.body)
     assert error_records == [], "a rejected request is not an error of the server"
 
 
@@ -322,11 +324,11 @@ def test_value_error_is_a_serving_error_without_a_log(serve_env, error_records):
     server = _build(serve_env)
     server.generator.script(ScriptedOutput(raise_on_call=ValueError("bad")))
 
-    with pytest.raises(ServingError) as raised:
+    with pytest.raises(InvalidRequestError) as raised:
         _run_core(server, _request())
 
     assert raised.value.status == 400
-    assert raised.value.body.message == "bad"
+    assert raised.value.message == "bad"
     assert error_records == []
 
 
@@ -334,11 +336,11 @@ def test_unexpected_error_is_a_serving_error_with_one_traceback(serve_env, error
     server = _build(serve_env)
     server.generator.script(ScriptedOutput(raise_on_call=RuntimeError("boom")))
 
-    with pytest.raises(ServingError) as raised:
+    with pytest.raises(InvalidRequestError) as raised:
         _run_core(server, _request())
 
     assert raised.value.status == 400
-    assert raised.value.body.message == "boom"
+    assert raised.value.message == "boom"
     assert len(error_records) == 1, error_records
     assert "RuntimeError: boom" in error_records[0]
 

@@ -40,7 +40,8 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base.app_builder import build_http_app, serve_uvicorn
-from tensorrt_llm.serve._base.errors import EngineFatalError, ServingError
+from tensorrt_llm.serve._base.errors import (DialectNeutralError,
+                                             EngineFatalError, neutral_error)
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
 from tensorrt_llm.serve.api.anthropic.protocol import (
@@ -54,6 +55,9 @@ from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
 from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
+from tensorrt_llm.serve.exception_handling.register import (
+    ANTHROPIC, OPENAI, default_error_renderers, install_exception_handlers,
+    route_dialect)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
@@ -238,17 +242,6 @@ def _envelope_message(response: Response) -> str:
     return str(message)
 
 
-def _disagg_serving_error(status: int, message: str) -> ServingError:
-    """A disaggregated pipeline failure as a ServingError; the message is final."""
-    code: int | str = status
-    if is_context_length_exceeded_message(message):
-        code = CONTEXT_LENGTH_EXCEEDED_CODE
-    return ServingError(status, ErrorResponse(
-        message=message,
-        type="BadRequestError" if 400 <= status < 500 else "InternalServerError",
-        code=code))
-
-
 class _DisaggChatBackend:
     """ChatBackend over the prepare, run and finish steps (no serialize)."""
 
@@ -264,14 +257,14 @@ class _DisaggChatBackend:
                 self._server._service.openai_chat_completion, request,
                 ctx.http_request)
         except HTTPException as e:
-            raise _disagg_serving_error(e.status_code, str(e.detail)) from e
+            raise neutral_error(e.status_code, str(e.detail)) from e
         if outcome is None:
             # Engine failure: _handle_exception has sent SIGINT.
             raise EngineFatalError()
         if isinstance(outcome, Response):
             # The envelope _handle_exception returns for a worker error that
             # carries a machine-readable code (context_length_exceeded).
-            raise _disagg_serving_error(outcome.status_code,
+            raise neutral_error(outcome.status_code,
                                         _envelope_message(outcome))
         return outcome
 
@@ -279,8 +272,8 @@ class _DisaggChatBackend:
         # The client's name, as the disaggregated route always announced it.
         return request.model
 
-    def error_message(self, error: ServingError) -> str:
-        return error.body.message
+    def error_message(self, error: DialectNeutralError) -> str:
+        return error.message
 
 
 class OpenAIDisaggServer:
@@ -391,33 +384,36 @@ class OpenAIDisaggServer:
             middleware=self._install_middleware)
 
     def _install_error_handlers(self, app: FastAPI) -> None:
+        self._val_err_n = 0
+        install_exception_handlers(app, renderers=default_error_renderers(),
+                                   default_dialect=OPENAI,
+                                   on_validation_error=self._observe_validation_error)
+
+    def _observe_validation_error(self, request: Request,
+                                  exc: RequestValidationError,
+                                  dialect: str) -> None:
+        self._perf_metrics_collector.validation_exceptions.inc()
+        # Anthropic clients parse the error envelope; only the OpenAI-shaped
+        # rejections are logged.
+        if dialect == ANTHROPIC:
+            return
         # Log request-body validation failures so a client/server schema mismatch
         # shows up server-side. Throttled (first, then every 1000th) to avoid
         # flooding the event loop when every request fails identically.
-        self._val_err_n = 0
-        @app.exception_handler(RequestValidationError)
-        async def validation_exception_handler(request: Request, exc):
-            self._perf_metrics_collector.validation_exceptions.inc()
-            # Anthropic clients parse the error envelope, so every /v1/messages
-            # route must fail in that shape rather than the generic one below.
-            if request.url.path.startswith("/v1/messages"):
-                return anthropic_error_response(str(exc),
-                                                "invalid_request_error", 400)
-            self._val_err_n += 1
-            if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
-                try:
-                    errs = exc.errors()
-                    # Compact: [{loc, type, msg}] -- drops the (large) echoed input.
-                    brief = [{"loc": e.get("loc"), "type": e.get("type"),
-                              "msg": e.get("msg")} for e in errs][:8]
-                except Exception:  # noqa: BLE001
-                    brief = str(exc)[:500]
-                method = request.method.translate(_LOG_CONTROL_CHARACTERS)
-                path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
-                logger.warning(
-                    f"[validation] {method} {path} 400 "
-                    f"(n={self._val_err_n}): {brief}")
-            return JSONResponse(status_code=400, content={"error": str(exc)})
+        self._val_err_n += 1
+        if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
+            try:
+                errs = exc.errors()
+                # Compact: [{loc, type, msg}] -- drops the (large) echoed input.
+                brief = [{"loc": e.get("loc"), "type": e.get("type"),
+                          "msg": e.get("msg")} for e in errs][:8]
+            except Exception:  # noqa: BLE001
+                brief = str(exc)[:500]
+            method = request.method.translate(_LOG_CONTROL_CHARACTERS)
+            path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
+            logger.warning(
+                f"[validation] {method} {path} 400 "
+                f"(n={self._val_err_n}): {brief}")
 
     def _install_routes(self, app: FastAPI) -> None:
         self.app = app
@@ -728,6 +724,7 @@ class OpenAIDisaggServer:
                                      return_exceptions=True)
                 await stream.aclose()
 
+    @route_dialect(ANTHROPIC)
     async def anthropic_messages(self, request: AnthropicMessagesRequest,
                                  raw_request: Request) -> Response:
         """Serve Anthropic Messages through the disaggregated chat pipeline."""
@@ -754,6 +751,7 @@ class OpenAIDisaggServer:
                 code=status,
             ).model_dump())
 
+    @route_dialect(ANTHROPIC)
     async def anthropic_count_tokens(
             self, request: AnthropicCountTokensRequest) -> Response:
         """Count Anthropic input tokens on a context worker."""

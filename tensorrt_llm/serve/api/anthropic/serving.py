@@ -29,7 +29,8 @@ from pydantic import ValidationError
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base.chat_backend import ChatBackend
-from tensorrt_llm.serve._base.errors import EngineFatalError, ServingError
+from tensorrt_llm.serve._base.errors import (DialectNeutralError,
+                                             EngineFatalError)
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.api.anthropic.adapter import (
     AnthropicRequestError, AnthropicResponseError,
@@ -91,7 +92,7 @@ class AnthropicMessagesServing:
         except EngineFatalError:
             return anthropic_error_response("Internal server error",
                                             "api_error", 500)
-        except ServingError as e:
+        except DialectNeutralError as e:
             return anthropic_chat_error_response(self._backend.error_message(e),
                                                  e.status)
         request_id = getattr(ctx.state, "disagg_request_id", None)
@@ -149,7 +150,7 @@ class AnthropicMessagesServing:
                 "type": "api_error",
                 "message": "Internal server error"
             }
-        except ServingError as e:
+        except DialectNeutralError as e:
             return "errored", {
                 "type": _error_type(e.status),
                 "message": self._backend.error_message(e)

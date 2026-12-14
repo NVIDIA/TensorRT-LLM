@@ -37,7 +37,7 @@ from test_common.serve.routes import effective_routes
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
 from tensorrt_llm.serve._base import sse as sse_module
-from tensorrt_llm.serve._base.errors import serving_error
+from tensorrt_llm.serve._base.errors import InvalidRequestError
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCreateBatchRequest,
@@ -918,7 +918,9 @@ def test_prompt_too_long_carries_the_counts(server_kind, message, reply, tmp_pat
     with isolated_serve_env(tmp_path) as env:
         client, core = _route_client(env, server_kind, None)
         core.side_effect = (
-            serving_error(message) if server_kind == "standard" else _worker_rejection(message, 400)
+            InvalidRequestError(message)
+            if server_kind == "standard"
+            else _worker_rejection(message, 400)
         )
         response = client.post("/v1/messages", json=_request(stream=True))
 

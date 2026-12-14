@@ -22,7 +22,7 @@ import pytest
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from tensorrt_llm.logger import logger as trtllm_logger
-from tensorrt_llm.serve._base.errors import EngineFatalError, ServingError
+from tensorrt_llm.serve._base.errors import DialectNeutralError, EngineFatalError, neutral_error
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.api.anthropic import serving as serving_module
 from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
@@ -32,7 +32,6 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponseChoice,
     ChatCompletionStreamResponse,
     ChatMessage,
-    ErrorResponse,
     FunctionCall,
     ToolCall,
     UsageInfo,
@@ -116,8 +115,8 @@ async def _stream(frames: list):
         yield frame
 
 
-def _serving_error(status: int) -> ServingError:
-    return ServingError(status, ErrorResponse(message="body message", type="t", code=status))
+def _serving_error(status: int) -> DialectNeutralError:
+    return neutral_error(status, "body message")
 
 
 def _create(backend: _Backend, request: AnthropicMessagesRequest):

@@ -79,8 +79,11 @@ from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve._base.app_builder import build_http_app, serve_uvicorn
-from tensorrt_llm.serve._base.errors import (EngineFatalError, ServingError,
-                                             error_body, serving_error)
+from tensorrt_llm.serve._base.errors import (CHAT_LADDER, DialectNeutralError,
+                                             EngineFatalError,
+                                             InvalidRequestError, error_body,
+                                             neutral_error,
+                                             serving_error_boundary)
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve._base.routing import (RoleGroup, ServerCapabilities,
@@ -91,7 +94,6 @@ from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve._visual_gen_errors import \
     render_visual_gen_validation_error
-from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
 from tensorrt_llm.serve.api.anthropic.serving import (
     AnthropicBatchesServing, AnthropicCountTokensServing,
     AnthropicMessagesServing)
@@ -110,6 +112,8 @@ from tensorrt_llm.serve.disagg_auth import (
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
+from tensorrt_llm.serve.exception_handling.register import (
+    OPENAI, VISUAL_GEN, default_error_renderers, install_exception_handlers)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
@@ -706,10 +710,12 @@ class _AggregatedChatBackend:
         # The served name, as the aggregated route always announced it.
         return self._server.model
 
-    def error_message(self, error: ServingError) -> str:
+    def error_message(self, error: DialectNeutralError) -> str:
         # What the rejected chat route's body said: its message, else the
         # whole body.
-        return error.body.message or json.dumps(error.body.model_dump())
+        return error.message or json.dumps(
+            error_body(error.message, error.err_type, error.status,
+                       error.code).model_dump())
 
 
 class OpenAIServer(_VideoRoutesMixin):
@@ -1092,33 +1098,26 @@ class OpenAIServer(_VideoRoutesMixin):
             ],
             middleware=self._install_middleware)
 
-    def _install_error_handlers(self, app: FastAPI) -> None:
+        if self.server_role is ServerRole.VISUAL_GEN and not self.app.state.error_renderers.has(
+                VISUAL_GEN, RequestValidationError):
+            raise RuntimeError(
+                "VisualGen role started without its validation-error renderer")
 
-        @app.exception_handler(RequestValidationError)
-        async def validation_exception_handler(request, exc):
-            if request.url.path.startswith("/v1/messages"):
-                # Anthropic clients expect a 400 with the Anthropic error
-                # envelope, not FastAPI's 422 shape.
-                if self.metrics_collector:
-                    self.metrics_collector.log_request_error(http_code=400)
-                return anthropic_error_response(str(exc),
-                                                "invalid_request_error", 400)
-            if self.server_role is ServerRole.VISUAL_GEN:
-                return render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            # Non-visual-gen roles keep the shared 400 + ``{"error": ...}``
-            # response shape that integration tests (e.g.
-            # ``test_malformed_json_request``) and existing clients
-            # expect.
-            if self.metrics_collector:
-                self.metrics_collector.log_request_error(http_code=400)
-            # pydantic echoes each failing input verbatim, which can be
-            # megabytes of base64; the error locations are what matters.
-            detail = str(exc)
-            if len(detail) > 4096:
-                detail = detail[:4096] + " ... [truncated %d bytes]" % (
-                    len(detail) - 4096)
-            return JSONResponse(status_code=400, content={"error": detail})
+    def _observe_validation_error(self, request: Request,
+                                  exc: RequestValidationError,
+                                  dialect: str) -> None:
+        if dialect != VISUAL_GEN and self.metrics_collector:
+            self.metrics_collector.log_request_error(http_code=400)
+
+    def _install_error_handlers(self, app: FastAPI) -> None:
+        # OpenAI validation errors can echo megabytes of base64 input.
+        install_exception_handlers(
+            app,
+            renderers=default_error_renderers(
+                openai_validation_detail_limit=4096),
+            default_dialect=VISUAL_GEN
+            if self.server_role is ServerRole.VISUAL_GEN else OPENAI,
+            on_validation_error=self._observe_validation_error)
 
         @app.exception_handler(NotImplementedError)
         async def not_implemented_exception_handler(
@@ -1173,6 +1172,10 @@ class OpenAIServer(_VideoRoutesMixin):
         if self.server_role is ServerRole.VISUAL_GEN:
             assert self._is_visual_gen, \
                 "generator must be a VisualGen for VISUAL_GEN server"
+            app.state.error_renderers.register(
+                VISUAL_GEN, RequestValidationError,
+                lambda request, exc: render_visual_gen_validation_error(
+                    exc, self.create_error_response))
             self.register_visual_gen_routes()
         elif self.server_role is ServerRole.MM_ENCODER:
             assert isinstance(
@@ -1546,15 +1549,13 @@ class OpenAIServer(_VideoRoutesMixin):
             exc,
             default_err_type=default_err_type,
             default_status_code=default_status_code)
-        status = HTTPStatus(error.status)
-        body = error.body
-        if status == HTTPStatus.BAD_REQUEST and body.code == status:
-            return self.create_error_response(message=body.message,
-                                              err_type=body.type)
-        return self.create_error_response(body.message,
-                                          err_type=body.type,
-                                          status_code=status,
-                                          error_code=body.code)
+        if error.status == HTTPStatus.BAD_REQUEST and error.code is None:
+            return self.create_error_response(message=error.message,
+                                              err_type=error.err_type)
+        return self.create_error_response(error.message,
+                                          err_type=error.err_type,
+                                          status_code=HTTPStatus(error.status),
+                                          error_code=error.code)
 
     def _serving_error_for_exception(
         self,
@@ -1562,7 +1563,7 @@ class OpenAIServer(_VideoRoutesMixin):
         *,
         default_err_type: str = "BadRequestError",
         default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
-    ) -> ServingError:
+    ) -> DialectNeutralError:
         status_code = default_status_code
         err_type = default_err_type
         raw_status = getattr(exc, "http_status", None)
@@ -1586,10 +1587,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 # and raises plain RuntimeError("LLM is shutting down"); preserve 503.
                 status_code = HTTPStatus.SERVICE_UNAVAILABLE
                 err_type = "ServiceUnavailableError"
-        error_code: Optional[Union[int, str]] = None
+        error = neutral_error(status_code.value, str(exc))
+        error.err_type = err_type
         if getattr(exc, "code_name", None) == "ERROR_CODE_CONTEXT_TOO_LONG":
-            error_code = CONTEXT_LENGTH_EXCEEDED_CODE
-        return serving_error(str(exc), err_type, status_code, error_code)
+            error.code = CONTEXT_LENGTH_EXCEEDED_CODE
+        return error
 
     def _create_invalid_response_id_error(self, response_id: str) -> Response:
         return self.create_error_response(
@@ -2668,30 +2670,16 @@ class OpenAIServer(_VideoRoutesMixin):
         return await loop.run_in_executor(self._input_proc_executor,
                                           copy_context().run, run)
 
+    @serving_error_boundary(OPENAI,
+                            ladder=CHAT_LADDER,
+                            on_engine_fatal=lambda: None)
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
-        try:
-            result = await self.create_chat_completion(
-                request, RequestContext.from_http(raw_request))
-            if isinstance(result, ChatCompletionResponse):
-                return JSONResponse(content=result.model_dump())
-            return StreamingResponse(content=result,
-                                     media_type="text/event-stream")
-        except ServingError as e:
-            return JSONResponse(content=e.body.model_dump(),
-                                status_code=e.status)
-        except EngineFatalError:
-            # Answered as HTTP 200 with body null (FastAPI's rendering of
-            # None); the in-process callers map that to their own errors.
-            # Answering 5xx would be a behavior change of its own.
-            return None
-        except ValueError as e:
-            # JSONResponse encodes in its constructor (allow_nan=False), so a
-            # response that cannot be encoded fails here and keeps its 400.
-            return self.create_error_response(str(e))
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            return self._create_error_response_for_exception(e)
+        result = await self.create_chat_completion(
+            request, RequestContext.from_http(raw_request))
+        if isinstance(result, ChatCompletionResponse):
+            return JSONResponse(content=result.model_dump())
+        return StreamingResponse(content=result, media_type="text/event-stream")
 
     async def create_chat_completion(
         self, request: ChatCompletionRequest, ctx: RequestContext
@@ -2703,8 +2691,7 @@ class OpenAIServer(_VideoRoutesMixin):
         "data: [DONE]".
 
         Raises:
-            ServingError: The request is rejected; the HTTP status travels
-                apart from the body.
+            DialectNeutralError: The request was rejected.
             EngineFatalError: The engine failed; SIGINT has been sent.
         """
 
@@ -2826,11 +2813,9 @@ class OpenAIServer(_VideoRoutesMixin):
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
-                    raise serving_error(
+                    raise InvalidRequestError(
                         message=("tool_choice with a named function requires "
-                                 "`tools` to be set."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                                 "`tools` to be set."))
                 if (request.prompt_token_ids is not None
                         or request.prompt_token_ids_b64):
                     # Tokenizing and concatenating the ``begin_prefix`` onto a
@@ -2844,12 +2829,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     # testing ``prompt_token_ids`` alone lets a base64 request
                     # through to the pre-tokenized branch, where the begin
                     # prefix is never appended.
-                    raise serving_error(
+                    raise InvalidRequestError(
                         message=("tool_choice with a named function is not "
                                  "supported alongside `prompt_token_ids`; pass "
-                                 "`messages` instead."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                                 "`messages` instead."))
                 if sampling_params.guided_decoding is not None:
                     # A named tool_choice is mandatory by construction: the
                     # begin prefix plus a JSON-schema constraint force the
@@ -2859,12 +2842,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     # instead. Honouring only one of them silently would either
                     # ignore an explicit instruction or emit a tool call whose
                     # arguments are unconstrained text, so reject instead.
-                    raise serving_error(
+                    raise InvalidRequestError(
                         message=("tool_choice with a named function cannot be "
                                  "combined with `response_format` or other "
-                                 "guided-decoding settings."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                                 "guided-decoding settings."))
                 if (self.generator.args.guided_decoding_backend is None
                         and not _parser_extracts_forced_tool_calls(
                             self.tool_parser)):
@@ -2882,13 +2863,11 @@ class OpenAIServer(_VideoRoutesMixin):
                     # ends up reported as ``function.arguments``. Fail loudly
                     # instead of returning a tool call whose arguments are
                     # unconstrained text.
-                    raise serving_error(message=(
+                    raise InvalidRequestError(message=(
                         "tool_choice with a named function requires the "
                         "server to be started with a guided decoding "
                         "backend (set `guided_decoding_backend` to "
-                        "'xgrammar' or 'llguidance')."),
-                                        err_type="BadRequestError",
-                                        status_code=HTTPStatus.BAD_REQUEST)
+                        "'xgrammar' or 'llguidance')."))
                 forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
@@ -2927,10 +2906,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                     request.tools, self.tool_parser,
                                     forced_tool_name))
                         except ValueError as e:
-                            raise serving_error(
-                                message=str(e),
-                                err_type="BadRequestError",
-                                status_code=HTTPStatus.BAD_REQUEST)
+                            raise InvalidRequestError(message=str(e))
                         sampling_params.guided_decoding = forced_guided
                     else:
                         # Strict-tools path: structural tags with the existing
@@ -2942,11 +2918,9 @@ class OpenAIServer(_VideoRoutesMixin):
                             sampling_params.guided_decoding = strict_guided
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
-                raise serving_error(
+                raise InvalidRequestError(
                     message=("tool_choice with a named function requires the "
-                             "server to be started with --tool_parser."),
-                    err_type="BadRequestError",
-                    status_code=HTTPStatus.BAD_REQUEST)
+                             "server to be started with --tool_parser."))
             # At most one tool call per turn (also Anthropic's
             # disable_parallel_tool_use): generation ends after the first call
             # where the tool-call format allows it; elsewhere this is accepted
@@ -3284,7 +3258,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                    dtype=np.int32).tobytes()).decode("ascii")
                     response.prompt_token_ids = None
                 return response
-        except ServingError:
+        except DialectNeutralError:
             raise
         except CppExecutorError as e:
             logger.error(traceback.format_exc())
@@ -3293,7 +3267,7 @@ class OpenAIServer(_VideoRoutesMixin):
             signal.raise_signal(signal.SIGINT)
             raise EngineFatalError() from e
         except ValueError as e:
-            raise serving_error(str(e)) from e
+            raise InvalidRequestError(str(e)) from e
         except Exception as e:
             logger.error(traceback.format_exc())
             raise self._serving_error_for_exception(e) from e

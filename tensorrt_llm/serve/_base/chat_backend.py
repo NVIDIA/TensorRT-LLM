@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Protocol, Union
 
-from tensorrt_llm.serve._base.errors import ServingError
+from tensorrt_llm.serve._base.errors import DialectNeutralError
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ChatCompletionResponse
 
@@ -49,7 +49,7 @@ class ChatBackend(Protocol):
         stream never mixes the two.
 
         Raises:
-            ServingError: The request was rejected; the HTTP status travels
+            DialectNeutralError: The request was rejected; the HTTP status travels
                 apart from the body.
             EngineFatalError: The engine failed; SIGINT has been sent.
         """
@@ -59,7 +59,7 @@ class ChatBackend(Protocol):
         """The model a translated stream announces when no chunk names one."""
         ...
 
-    def error_message(self, error: ServingError) -> str:
+    def error_message(self, error: DialectNeutralError) -> str:
         """The client-facing message of an error.
 
         Each backend extracts it from the error body its own way.
