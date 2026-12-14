@@ -44,7 +44,10 @@ def test_copy_block_offsets_matches_native_copy_and_unscale(pools, width, num_se
     host = torch.randint(0, 1 << 16, (pools, src_rows, 2, width), generator=gen, dtype=torch.int32)
     host[torch.rand(host.shape, generator=gen) < 0.2] = -1  # BAD_PAGE_INDEX
     host = _pinned(host)
-    copy_index = _pinned(torch.randperm(src_rows, generator=gen)[:num_seqs].to(torch.int32))
+    copy_index = torch.randperm(src_rows, generator=gen)[:num_seqs].to(torch.int32)
+    if num_seqs > 1 and torch.equal(copy_index, torch.arange(num_seqs, dtype=torch.int32)):
+        copy_index = copy_index.flip(0)
+    copy_index = _pinned(copy_index)
     scales = _pinned(torch.randint(1, 9, (pools,), generator=gen, dtype=torch.int32))
     kv_offset = _pinned(torch.randint(-50, 50, (pools,), generator=gen, dtype=torch.int32))
     dst_rows = num_seqs + 2  # two canary rows past the batch
@@ -90,6 +93,43 @@ def test_copy_block_offsets_matches_native_copy_and_unscale(pools, width, num_se
     )
     torch.cuda.synchronize()
     assert torch.equal(plain, expected)
+
+    # Incremental slice: only changed_seqs and [col_start, live_width) are updated;
+    # all other K/V and QSA entries keep their canaries.
+    if num_seqs >= 5:
+        changed = [1, 4]
+        col_start = min(17, width // 4)
+        live_width = width - min(13, width // 4)
+        assert col_start > 0 and col_start < live_width < width
+        partial = torch.full((pools, dst_rows, 2, width), -7, dtype=torch.int32, device="cuda")
+        partial_table = torch.full((dst_rows, width), -9, dtype=torch.int32, device="cuda")
+        changed_seqs = _pinned(torch.tensor(changed, dtype=torch.int32))
+        triton_qsa_copy_block_offsets(
+            host_block_offsets=host,
+            block_offsets=partial,
+            copy_index=copy_index,
+            index_scales=scales,
+            kv_offset=kv_offset,
+            num_seqs=num_seqs,
+            qsa_table=partial_table,
+            qsa_pool=qsa_pool,
+            qsa_page_index_scale=scale,
+            qsa_role=role,
+            live_width=live_width,
+            col_start=col_start,
+            changed_seqs=changed_seqs,
+        )
+        torch.cuda.synchronize()
+        partial_expected = torch.full_like(expected, -7)
+        partial_expected[:, changed, :, col_start:live_width] = expected[
+            :, changed, :, col_start:live_width
+        ]
+        partial_table_expected = torch.full_like(expected_table, -9)
+        partial_table_expected[changed, col_start:live_width] = expected_table[
+            changed, col_start:live_width
+        ]
+        assert torch.equal(partial, partial_expected)
+        assert torch.equal(partial_table, partial_table_expected)
 
 
 @_CUDA
@@ -708,3 +748,114 @@ def test_copy_block_offsets_rejects_pageable_changed_seqs_and_stages_on_cuda(mon
     torch.cuda.synchronize()
     assert len(seen_chg) == 1 and seen_chg[0] is not None
     assert seen_chg[0].is_cuda and seen_chg[0].device == dst.device and seen_chg[0].tolist() == [0]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("steady_replay_gap", [False, True])
+def test_admission_with_same_block_table_key_invalidates_and_copies(monkeypatch, steady_replay_gap):
+    """On admission (`prompt_lens is not None`), a newly admitted request whose pages
+    `[17, 12, 13]` collide with the previous request's `batch_block_table_key` (`[11, 12, 13]`)
+    still invalidates cached keys and previous IDs and copies/unscales both managers."""
+    md = _metadata(
+        QsaRuntimePolicy(steady_decode=True, steady_replay_gap=steady_replay_gap),
+        draft=True,
+    )
+    md.beam_width = 1
+    md._seq_lens = torch.ones((1,), dtype=torch.int32)
+    md.request_ids = [101]
+    target_key = ((3, 12, 13),)
+    draft_key = ((3, 22, 23),)
+    # Previous request [11, 12, 13] had the exact same tail-based keys.
+    md._steady_block_table_keys = (target_key, draft_key)
+    md._qsa_prev_req_ids = [(101,), (101,)]
+
+    parent_copies = []
+    fused_copies = []
+    qsa_refreshes = []
+
+    def _mk_mgr(tag, key_val):
+        return SimpleNamespace(
+            name=tag,
+            batch_block_table_key=lambda req_ids: key_val,
+            copy_batch_block_offsets=lambda *a, **kw: parent_copies.append(tag),
+            host_kv_cache_block_offsets=torch.zeros((1, 1, 2, 16), dtype=torch.int32),
+            index_mapper=SimpleNamespace(
+                get_copy_index=lambda *a: torch.zeros((1,), dtype=torch.int32)
+            ),
+            index_scales=torch.ones((1,), dtype=torch.int32),
+            kv_offset=torch.zeros((1,), dtype=torch.int32),
+        )
+
+    md.kv_cache_manager = _mk_mgr("target", target_key)
+    md.draft_kv_cache_manager = _mk_mgr("draft", draft_key)
+    md.kv_cache_block_offsets = torch.zeros((1, 1, 2, 16), dtype=torch.int32)
+    md.draft_kv_cache_block_offsets = torch.zeros((1, 1, 2, 16), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((1, 16), dtype=torch.int32)
+    md.qsa_draft_block_table = torch.zeros((1, 16), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    md._qsa_draft_attention_pool_id = 0
+    md._qsa_draft_page_index_scale = 1
+
+    # Simulate parent's key comparison and copy loop directly.
+    def _parent_step(self, kv_lens, prompt_lens=None):
+        precomputed = getattr(self, "_precomputed_steady_block_table_keys", None)
+        self._precomputed_steady_block_table_keys = None
+        keys = []
+        for idx, (mgr, last_key) in enumerate(
+            zip(
+                (self.kv_cache_manager, self.draft_kv_cache_manager),
+                self._steady_block_table_keys,
+            )
+        ):
+            key = None
+            if mgr is not None:
+                if precomputed is not None and precomputed[idx] is not None:
+                    key = precomputed[idx]
+                else:
+                    key = mgr.batch_block_table_key(self.request_ids)
+                if key is None or key != last_key:
+                    mgr.copy_batch_block_offsets()
+            keys.append(key)
+        self._steady_block_table_keys = tuple(keys)
+
+    monkeypatch.setattr(TrtllmAttentionMetadata, "prepare_steady_decode_step", _parent_step)
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_INCR", True)
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_TRUNC", False)
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+    monkeypatch.setattr(
+        qsa_metadata,
+        "triton_qsa_copy_block_offsets",
+        lambda **kw: fused_copies.append(
+            (
+                kw["qsa_table"] is md.qsa_block_table,
+                kw["col_start"],
+                kw["live_width"],
+                kw["changed_seqs"],
+            )
+        ),
+    )
+    monkeypatch.setattr(md, "_refresh_qsa_speculative_snapshot_state", lambda: None, raising=False)
+    monkeypatch.setattr(
+        md, "_refresh_qsa_block_table", lambda: qsa_refreshes.append("target"), raising=False
+    )
+    monkeypatch.setattr(
+        md, "_refresh_qsa_draft_block_table", lambda: qsa_refreshes.append("draft"), raising=False
+    )
+    monkeypatch.setattr(md, "_refresh_qsa_token_mapping", lambda: None, raising=False)
+
+    md.prepare_steady_decode_step([96], prompt_lens=[95])
+
+    assert md._steady_block_table_keys == (target_key, draft_key)
+    if steady_replay_gap:
+        # Both managers perform full fused copies (no incremental slice); parent skips redundant copies.
+        assert fused_copies == [(True, 0, None, None), (False, 0, None, None)]
+        assert parent_copies == []
+        assert qsa_refreshes == []
+        assert md._qsa_prev_req_ids == [(101,), (101,)]
+    else:
+        # Both managers perform full parent copies and QSA unscales; prev_req_ids stays cleared.
+        assert fused_copies == []
+        assert parent_copies == ["target", "draft"]
+        assert qsa_refreshes == ["target", "draft"]
+        assert md._qsa_prev_req_ids == [None, None]

@@ -443,6 +443,8 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         before any reader (the overlap scheduler's KV-length correction and ``on_update_kv_lens``, or a
         decode prologue that writes it)."""
         if not self.qsa_policy.steady_decode:
+            if prompt_lens is not None:
+                self._steady_block_table_keys = (None, None)
             self._qsa_prev_req_ids = [None, None]
             super().prepare_steady_decode_step(kv_lens, prompt_lens)
             return
@@ -452,6 +454,12 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             and self.is_cuda_graph
             and self.num_contexts == 0
         )
+        # Admission replaces rows with different requests whose tail-based
+        # batch_block_table_key may still collide with the evicted rows, so
+        # force a full copy and unscale for both managers.
+        if prompt_lens is not None:
+            self._steady_block_table_keys = (None, None)
+            self._qsa_prev_req_ids = [None, None]
         last = tuple(self._steady_block_table_keys)
         if replay_gap:
             fused = self._copy_changed_block_offsets(last, kv_lens)

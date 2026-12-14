@@ -635,7 +635,7 @@ def commit_gdn_cached_replay_history_layers(
     n_writes: torch.Tensor,
     history_size: int,
     history_descriptors: Optional[torch.Tensor] = None,
-    persistent_waves: int = 2,
+    persistent_waves: Optional[int] = None,
     commit_block_v: Optional[int] = None,
     commit_num_warps: Optional[int] = None,
     commit_pipeline_stages: Optional[int] = None,
@@ -719,7 +719,8 @@ def commit_gdn_cached_replay_history_layers(
     )
     assert replay_work_items.dtype == torch.int32
     assert n_writes.dtype == torch.int32 and n_writes.numel() == 1
-    assert persistent_waves > 0
+    if persistent_waves is not None:
+        assert persistent_waves > 0
 
     N = replay_work_items.shape[0]
     if N == 0 or num_layers == 0:
@@ -738,8 +739,18 @@ def commit_gdn_cached_replay_history_layers(
     use_small_grid_mapping = (
         use_tuned_bf16_mapping and per_layer_head_tiles <= _SMALL_GRID_HEAD_TILES
     )
+    use_gdn_commit_tune = (
+        _GDN_COMMIT_TUNE
+        and K == 128
+        and V == 128
+        and ssm_states.dtype == torch.bfloat16
+        and history_size <= 16
+        and N <= 64
+    )
     if commit_block_v is None:
-        commit_block_v = 64 if use_small_grid_mapping else triton.next_power_of_2(V)
+        commit_block_v = (
+            64 if (use_gdn_commit_tune or use_small_grid_mapping) else triton.next_power_of_2(V)
+        )
     if commit_num_warps is None:
         commit_num_warps = (
             8
@@ -751,33 +762,29 @@ def commit_gdn_cached_replay_history_layers(
             else 4
         )
     use_large_workload_mapping = (
-        per_layer_head_tiles >= _L2_STREAMING_HEAD_TILES
-        if use_tuned_bf16_mapping
-        else N >= 128 and ssm_states.dtype == torch.bfloat16
+        True
+        if use_gdn_commit_tune
+        else (
+            per_layer_head_tiles >= _L2_STREAMING_HEAD_TILES
+            if use_tuned_bf16_mapping
+            else N >= 128 and ssm_states.dtype == torch.bfloat16
+        )
     )
     if commit_pipeline_stages is None:
         commit_pipeline_stages = (
-            5
+            3
+            if use_gdn_commit_tune
+            else 5
             if use_tuned_bf16_mapping and per_layer_head_tiles >= _PIPELINED_COMMIT_HEAD_TILES
             else 5
             if not use_tuned_bf16_mapping and use_large_workload_mapping
             else 1
         )
+    if persistent_waves is None:
+        persistent_waves = 4 if use_gdn_commit_tune else 2
+    assert persistent_waves > 0
     assert triton.next_power_of_2(commit_block_v) == commit_block_v
     assert commit_block_v <= V and commit_pipeline_stages > 0
-
-    if (
-        _GDN_COMMIT_TUNE
-        and K == 128
-        and V == 128
-        and ssm_states.dtype == torch.bfloat16
-        and history_size <= 16
-        and N <= 64
-    ):
-        commit_block_v = 64
-        commit_pipeline_stages = 3
-        persistent_waves = 4
-        use_large_workload_mapping = True
     commit_nv = triton.cdiv(V, commit_block_v)
     num_sms = torch.cuda.get_device_properties(ssm_states.device).multi_processor_count
     total_tiles = N * num_layers * HV * commit_nv
