@@ -552,7 +552,9 @@ class DecoderForwardTestCase(unittest.TestCase):
 
         expected = torch.tensor([[[13, 5]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(model_kwargs["position_ids"], expected, atol=0, rtol=0)
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0])
+        # The model has no delta cache, so seeding only marks the slot.
+        self.assertEqual(multimodal.py_mrope_delta_cache_slot, 0)
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # Read slots are dense w.r.t. the generation batch: the padded dummy
         # has no MRoPE metadata, so it resolves to the reserved zero slot
         # (max_num_tokens * pp_size) rather than being dropped, which would
@@ -586,8 +588,12 @@ class DecoderForwardTestCase(unittest.TestCase):
         self.assertEqual(
             model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens, 2]
         )
-        # Only the two multimodal requests seed the seq-slot delta cache.
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
+        # Only the two multimodal requests are seeded, which only marks their slots.
+        self.assertEqual(
+            [getattr(request, "py_mrope_delta_cache_slot", None) for request in requests],
+            [0, None, 2],
+        )
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # The position is num_tokens - 1, offset by the request's delta; the
         # text-only request keeps the plain scalar position on all 3 axes.
         expected = torch.tensor([[[13, 4, 25]]] * 3, dtype=torch.int32, device="cuda")

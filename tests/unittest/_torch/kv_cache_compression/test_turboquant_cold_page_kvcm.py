@@ -8,6 +8,7 @@ with a pressure request that needs every GPU slot, brings them back, and compare
 codec's own round trip of the same Pages, which they must match bit for bit.
 """
 
+import math
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -275,8 +276,9 @@ def _assert_restored(provider, restored, original, max_nmse, rope_dim=0, num_tok
     [
         (4, True, 0.02),
         (3, False, 0.05),
+        (3.5, False, 0.03),
     ],
-    ids=["mse4-skip-rope", "mse3"],
+    ids=["mse4-skip-rope", "mse3", "mse3.5"],
 )
 def test_host_tier_round_trip(bits, skip_rope, max_nmse):
     provider = _provider(bits, skip_rope)
@@ -347,18 +349,27 @@ def test_block_reuse_restores_cold_pages():
         manager.shutdown()
 
 
-@pytest.mark.parametrize("bits", [3, 4])
-def test_repeated_migration_keeps_the_error_of_one_round_trip(bits):
+@pytest.mark.parametrize(("bits", "max_nmse"), [(3, 0.06), (4, 0.02), (3.5, 0.03), (2.5, 0.12)])
+def test_repeated_migration_keeps_the_error_of_one_round_trip(bits, max_nmse):
     provider = _provider(bits)
     manager = _manager(provider)
     try:
         request, kv = _prefill(manager)
         errors = []
-        for trip in range(3):
+        for trip in range(4):
             assert _offload(manager, request, pressure_id=trip + 1) == [0, NUM_PAGES]
             _restore(manager, request)
             errors.append(_nmse(_read(manager, request), kv))
-        assert errors[1:] == pytest.approx(errors[:1] * 2, rel=1e-3)
+        assert all(math.isfinite(error) for error in errors), errors
+        assert errors[0] < max_nmse, errors
+        if bits % 1:
+            # Every offload codes a head with the split of its first one. A few codes next to a
+            # decision boundary of the smaller (high-bit) group can change once; then the error
+            # stays.
+            assert errors[1] <= errors[0] * 1.06, errors
+            assert errors[2:] == pytest.approx(errors[1:2] * 2, rel=1e-3)
+        else:
+            assert errors[1:] == pytest.approx(errors[:1] * 3, rel=1e-3)
     finally:
         manager.shutdown()
 

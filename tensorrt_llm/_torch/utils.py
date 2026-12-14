@@ -632,8 +632,8 @@ def get_device_uuid(device_idx: int) -> str:
     """Get the UUID of a CUDA device using torch cuda api"""
 
     property = torch.cuda.get_device_properties(device_idx)
-    uuid = "GPU-" + str(property.uuid)
-    return uuid
+    uuid = str(property.uuid)
+    return uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid
 
 
 def maybe_compile(func=None, **compile_kwargs):

@@ -31,6 +31,9 @@ from typing import TYPE_CHECKING, Any, Collection, Iterable, List, Optional, Seq
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    is_standalone_dspark,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
@@ -229,7 +232,10 @@ def draft_pool_group_conflicts(
 
 
 def _is_standalone_dflash(spec_config: Any) -> bool:
-    return spec_config is not None and spec_config.spec_dec_mode.is_dflash()
+    """Whether the drafter is a standalone block drafter: DFlash, or DSpark shipped as its own checkpoint."""
+    return spec_config is not None and (
+        spec_config.spec_dec_mode.is_dflash() or is_standalone_dspark(spec_config)
+    )
 
 
 def _carries_dflash_context(spec_config: Any, is_disagg: bool) -> bool:
@@ -244,16 +250,14 @@ def _carries_dflash_context(spec_config: Any, is_disagg: bool) -> bool:
 
 
 def _is_mla_dflash(spec_config: Any, draft_config: Any) -> bool:
-    """Whether this is DFlash with a standalone MLA drafter."""
-    if (
-        spec_config is None
-        or not spec_config.spec_dec_mode.is_dflash()
-        or spec_config._use_shared_kv_cache
-        or draft_config is None
-    ):
+    """Whether this is DFlash with a standalone MLA drafter, or a standalone DSpark drafter: the family's DSpark
+    drafter keeps one row per token and layer, as the MLA drafter keeps one latent."""
+    if spec_config is None or spec_config._use_shared_kv_cache or draft_config is None:
         return False
-    config = draft_config.pretrained_config
-    return (getattr(config, "dflash_config", None) or {}).get("attention_mode") == "mla"
+    if spec_config.spec_dec_mode.is_dflash():
+        config = draft_config.pretrained_config
+        return (getattr(config, "dflash_config", None) or {}).get("attention_mode") == "mla"
+    return is_standalone_dspark(spec_config)
 
 
 def _helix_sharded(mapping: Any) -> bool:
@@ -955,11 +959,11 @@ class UnifiedDraftCacheMixin:
                     if histories is not None
                     else self.get_draft_history(request_ids[row])
                 )
-                history_start = (
-                    history.position - history.valid_length
-                    if history is not None
-                    else max(0, cache.history_length - self.draft_window_size)
-                )
+                # The pool keeps the window behind the committed tokens; a published history can
+                # trail them (its readback still pending) and start in an already released page.
+                history_start = max(0, cache.history_length - self.draft_window_size)
+                if history is not None:
+                    history_start = max(history_start, history.position - history.valid_length)
                 # One table entry per ledger block (tokens_per_block x the helix CP size).
                 first_required_block = history_start // self._ledger_tokens_per_block
             if any(index == BAD_PAGE_INDEX for index in indices[first_required_block:]):

@@ -139,6 +139,31 @@ def test_backup_cleanup_starts_after_restore_synchronization(
     assert events == ["restore", "synchronize", "cleanup"]
 
 
+def test_sleep_on_drained_runs_after_sync_and_fails_closed(
+    allocation_backend: SimpleNamespace,
+) -> None:
+    manager = PipelineSleepManager("CPU", torch.device("cuda:0"))
+    with manager.loading():
+        pass
+    events: list[str] = []
+    allocation_backend.synchronize.side_effect = lambda *_args: events.append("synchronize")
+    allocation_backend.release.side_effect = lambda _tag: events.append("release") or 2
+    manager.sleep(on_drained=lambda: events.append("on_drained"))
+    assert events == ["synchronize", "on_drained", "release", "synchronize"]
+
+    failing = PipelineSleepManager("CPU", torch.device("cuda:0"))
+    with failing.loading():
+        pass
+    allocation_backend.release.reset_mock()
+    with pytest.raises(RuntimeError, match="drain cleanup failed"):
+        failing.sleep(
+            on_drained=lambda: (_ for _ in ()).throw(RuntimeError("drain cleanup failed"))
+        )
+    allocation_backend.release.assert_not_called()
+    with pytest.raises(RuntimeError, match="failed"):
+        failing.ensure_awake()
+
+
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
 def test_backup_cleanup_failure_disables_further_generation(
     allocation_backend: SimpleNamespace,
@@ -896,7 +921,12 @@ def test_h3_sleep_controls_require_single_rank(
     pipeline._sleep_manager = MagicMock()
     if world_size == 1:
         getattr(pipeline, operation)()
-        getattr(pipeline._sleep_manager, operation).assert_called_once_with()
+        if operation == "sleep":
+            pipeline._sleep_manager.sleep.assert_called_once_with(
+                on_drained=pipeline._release_attention_runtimes
+            )
+        else:
+            pipeline._sleep_manager.wake_up.assert_called_once_with()
     else:
         with pytest.raises(ValueError, match="requires world_size=1"):
             getattr(pipeline, operation)()

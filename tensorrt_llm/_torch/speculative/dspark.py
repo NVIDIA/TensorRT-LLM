@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -62,9 +62,50 @@ _GROUP_VERIFY_MAX_ROWS = 256
 # Widest draft the one-warp acceptance and next-token kernels serve: a lane per verified token.
 _ONE_WARP_MAX_DRAFT_LEN = 31
 
+
 # Unscored-slot fill: sigmoid saturates to 1.0, so an unwritten row schedules
 # as "verify the whole block" (fail-safe).
 _NEUTRAL_CONFIDENCE_LOGIT = NEUTRAL_CONFIDENCE_LOGIT
+
+# A target's replacement of the ancestral draft loop's per-position glue,
+# installed at load time: an object whose
+#   step_bias(prev_tokens, markov_w1, markov_w2)  -> bias or None
+#   biased_logits(gen_logits, step, bias)         -> logits or None
+#   store_probs(draft_probs, slots, step, probs)  -> bool
+# each give exactly the stock line's result (``dspark_markov_step_bias``;
+# ``gen_logits[:, step] + bias.to(gen_logits.dtype)``;
+# ``draft_probs[slots, step, :vocab] = probs``) or decline (None / False), and
+# the stock line then runs. It acts on the per-position loop only (not the
+# fused chain). None (the default) keeps the stock lines.
+_ANCESTRAL_GLUE_OVERRIDE = None
+
+
+# MV2-EXCEPTION(op): set_ancestral_glue_override / set_ancestral_block_override - the M3.1 targets install their
+# ancestral draft glue and block sampler ops for the DSpark worker's sampled draft loop; the worker is built by the
+# shared one-model speculative model and the loop has no protected method a model-owned worker could override. None
+# keeps the stock loop.
+def set_ancestral_glue_override(glue) -> None:
+    """Install (or, with None, remove) the ancestral glue override used by
+    ``DSparkWorker._sample_block_draft_tokens``."""
+    global _ANCESTRAL_GLUE_OVERRIDE
+    _ANCESTRAL_GLUE_OVERRIDE = glue
+
+
+# A target's replacement of the whole ancestral draft block, installed at load
+# time: a callable
+#   (worker, draft_model, gen_logits, inputs, spec_metadata, num_contexts, batch_size)
+#       -> (int32 tokens [num_gens, K], stored vocab width) or None
+# that draws each position ancestrally under the request's temperature (not the
+# built-in RNG stream) and stores each position's proposal, or declines (None)
+# and the built-in fused chain or loop then runs. None (the default) keeps them.
+_ANCESTRAL_BLOCK_OVERRIDE = None
+
+
+def set_ancestral_block_override(draw_block) -> None:
+    """Install (or, with None, remove) the ancestral block override used by
+    ``DSparkWorker._sample_block_draft_tokens``."""
+    global _ANCESTRAL_BLOCK_OVERRIDE
+    _ANCESTRAL_BLOCK_OVERRIDE = draw_block
 
 
 def load_sts_temperatures_from_path(path: str) -> list[float]:
@@ -1628,7 +1669,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         )
 
     def _can_backfill_main_kv(self, draft_model) -> bool:
-        return False
+        return is_blackwell_datacenter()
 
     def _fork_backfill_projection(
         self, spec_metadata: "DSparkSpecMetadata", num_tokens: int
@@ -1716,6 +1757,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         all_rank_num_tokens: Optional[List[int]] = None,
         return_tokens: bool = False,
         prepared: Optional[tuple] = None,
+        next_tokens: bool = False,
     ) -> Optional[torch.Tensor]:
         """CUDA-graph-safe batched gen draft (all gen requests in one forward).
 
@@ -1732,6 +1774,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         enabled, fixed-shape confidence scores are stored separately for
         verification scheduling; they never truncate the proposal.
         ``prepared`` is ``_advance_generation_state``'s result when the acceptance launch ran it.
+        ``next_tokens``: a fused Markov chain writes the next inputs too (``take_next_new_tokens``).
         """
         num_gens = batch_size - num_contexts
 
@@ -1775,37 +1818,84 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         fork = self._take_prep_fork(
             spec_metadata, gen_start, accepted_tokens.shape[1], num_gens, captured.shape[0]
         )
-        if fork is not None:
-            # Projected on the side stream: request g's interim rows are its first K rows.
-            main_x, kv = fork
-            draft_model.write_context_windows_batched(
-                None, interim_pos, slots, interim_valid, self._kv_windows, kv=kv
-            )
-            # index_select: a vectorized gather; advanced indexing runs the slow generic kernel.
-            bonus_x = main_x.flatten(0, 1).index_select(0, main_rows)
-        else:
-            row_index = torch.cat((interim_rows, main_rows.unsqueeze(1)), dim=1)
-            projected = draft_model.project_captured_rows(captured, row_index)  # [G, K + 1, hidden]
-            draft_model.write_context_windows_batched(
-                None, interim_pos, slots, interim_valid, self._kv_windows, main_x=projected[:, :K]
-            )
-            bonus_x = projected[:, K]
+        windows_ready = None
+        main_kv_written = False
+        window_write_stream = None
+        try:
+            if fork is not None:
+                # Projected on the side stream: request g's interim rows are its first K rows.
+                main_x, kv = fork
+                if kv.shape[1] > K:
+                    # The fork projected all rows: the bonus rows' frames are back-filled too.
+                    from .dspark_backfill_inputs import ring_main_kv_backfill_inputs
 
-        # Keep the full padded generation batch and all window updates in either
-        # path. Token reuse bypasses only corrected-logit collection and sampling.
-        draft_output = draft_model.forward_batched(
-            None,
-            bonus,
-            start_pos,
-            kv_windows=self._kv_windows,
-            slots=slots,
-            valid_len=valid_len,
-            temperature=0.0,
-            return_confidence=self.return_confidence,
-            return_logits=not return_tokens,
-            all_rank_num_tokens=all_rank_num_tokens,
-            main_x=bonus_x,
-        )
+                    main = torch.cuda.current_stream()
+                    side = private_stream(kv.device.index, "dspark_prep_fork")
+                    draft_model.dspark_model._dspark_freqs_table(start_pos.device)
+                    window_write_stream = side
+                    side.wait_stream(main)
+                    for tensor in (num_accepted_tokens, start_pos, slots, kv, main_x, main_rows):
+                        tensor.record_stream(side)
+                    with torch.cuda.stream(side):
+                        positions, valid, bonus_x = ring_main_kv_backfill_inputs(
+                            start_pos,
+                            num_accepted_tokens[num_contexts:batch_size],
+                            main_rows,
+                            main_x.flatten(0, 1),
+                            kv.shape[1],
+                        )
+                        draft_model.write_context_windows_batched(
+                            None, positions, slots, valid, self._kv_windows, kv=kv
+                        )
+                        windows_ready = torch.cuda.Event()
+                        windows_ready.record(side)
+                    bonus_x.record_stream(main)
+                    main_kv_written = True
+                else:
+                    draft_model.write_context_windows_batched(
+                        None, interim_pos, slots, interim_valid, self._kv_windows, kv=kv
+                    )
+                    # index_select: a vectorized gather; advanced indexing runs the generic kernel.
+                    bonus_x = main_x.flatten(0, 1).index_select(0, main_rows)
+            else:
+                row_index = torch.cat((interim_rows, main_rows.unsqueeze(1)), dim=1)
+                projected = draft_model.project_captured_rows(
+                    captured, row_index
+                )  # [G, K + 1, hidden]
+                draft_model.write_context_windows_batched(
+                    None,
+                    interim_pos,
+                    slots,
+                    interim_valid,
+                    self._kv_windows,
+                    main_x=projected[:, :K],
+                )
+                bonus_x = projected[:, K]
+
+            # Keep the full padded generation batch and all window updates in either
+            # path. Token reuse bypasses only corrected-logit collection and sampling.
+            draft_output = draft_model.forward_batched(
+                None,
+                bonus,
+                start_pos,
+                kv_windows=self._kv_windows,
+                slots=slots,
+                valid_len=valid_len,
+                temperature=0.0,
+                return_confidence=self.return_confidence,
+                return_logits=not return_tokens,
+                all_rank_num_tokens=all_rank_num_tokens,
+                main_x=bonus_x,
+                next_tokens=next_tokens and return_tokens,
+                windows_ready=windows_ready,
+                main_kv_written=main_kv_written,
+            )
+        except BaseException:
+            # A failed eager forward may leave the worker alive before stage zero
+            # has joined the window writer. Drain it before slots can be reused.
+            if window_write_stream is not None and not torch.cuda.is_current_stream_capturing():
+                window_write_stream.synchronize()
+            raise
         confidence = draft_output[1]
         if confidence is not None:
             self._store_confidence(slots, confidence)
@@ -1990,6 +2080,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 total_target_tokens,
                 position_ids,
                 all_rank_num_tokens=all_rank_draft_tokens,
+                # Draft length is rank-local. Use the same head eligibility as
+                # peers that draft, so the split head's exchange stays matched.
+                return_tokens=self._can_reuse_draft_tokens(draft_model, spec_metadata),
             )
         elif max(spec_metadata.all_rank_num_gens) > 0:
             draft_model.run_moe_lockstep_noop(all_rank_draft_tokens, logits.device)
@@ -2006,44 +2099,6 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             output_verify_lens=self._output_verify_lens,
         )
         return outputs
-
-    def _sample_draft_tokens_guided(
-        self,
-        gen_logits: torch.Tensor,
-        spec_metadata: "DSparkSpecMetadata",
-        accepted_tokens: torch.Tensor,
-        num_accepted_tokens: torch.Tensor,
-        num_contexts: int,
-        batch_size: int,
-        K: int,
-    ):
-        """
-        Grammar-constrained draft sampling for the guided-decoding path.
-        """
-        vocab = gen_logits.shape[-1]
-        # Lay the block out step-major ([K, batch, vocab]) so each step's slice is
-        # a contiguous [batch, vocab] tensor.
-        if num_contexts > 0:
-            full_logits = gen_logits.new_zeros((K, batch_size, vocab))
-            full_logits[:, num_contexts:, :] = gen_logits.transpose(0, 1)
-        else:
-            full_logits = gen_logits.transpose(0, 1).contiguous()
-
-        gidx = (num_accepted_tokens - 1).clamp(min=0).unsqueeze(1).long()
-        new_tokens = accepted_tokens.gather(1, gidx).squeeze(1).to(torch.int32)
-
-        gen_draft_tokens = []
-        for k in range(K):
-            self.guided_decoder.add_draft_batch(new_tokens, num_accepted_tokens, draft_step=k)
-            step_logits = full_logits[k]
-            self.guided_decoder.execute_draft_batch(step_logits, draft_step=k)
-            step_tokens = self.sample_draft_tokens(
-                step_logits, spec_metadata, batch_size, draft_step=k
-            )
-            gen_draft_tokens.append(step_tokens[num_contexts:])
-            new_tokens = step_tokens
-        gen_draft_tokens = torch.stack(gen_draft_tokens, dim=1)
-        return gen_draft_tokens
 
     def _forward_impl(
         self,
@@ -2161,6 +2216,13 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             max(all_rank_num_gens) > 0 if all_rank_num_gens is not None else num_gens > 0
         )
 
+        # Gen-only batches (arange batch indices) take [bonus, drafts] from the fused Markov chain.
+        markov_next = (
+            num_contexts == 0
+            and num_gens > 0
+            and is_blackwell_datacenter()
+            and hasattr(draft_model, "take_next_new_tokens")
+        )
         if num_gens > 0:
             reuse_draft_tokens = self._can_reuse_draft_tokens(draft_model, spec_metadata)
             draft_output = self._draft_gen_block_batched(
@@ -2176,27 +2238,18 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 all_rank_num_tokens=all_rank_draft_tokens,
                 return_tokens=reuse_draft_tokens,
                 prepared=prepared,
+                next_tokens=markov_next,
             )
             if reuse_draft_tokens:
                 gen_draft_tokens = draft_output
                 gen_vocab = None
             elif draft_output is not None:
                 gen_logits = draft_output
-                if self.guided_decoder is not None:
-                    gen_draft_tokens = self._sample_draft_tokens_guided(
-                        gen_logits,
-                        spec_metadata,
-                        accepted_tokens,
-                        num_accepted_tokens,
-                        num_contexts,
-                        batch_size,
-                        K,
-                    )
-                else:
-                    # SpecWorkerBase samples the draft tokens.
-                    gen_draft_tokens = self.sample_draft_tokens(
-                        gen_logits, spec_metadata, batch_size, num_contexts=num_contexts
-                    )
+                # SpecWorkerBase samples the draft tokens, unmasked: the target verification
+                # applies the grammar, and the matcher is rolled back after it.
+                gen_draft_tokens = self.sample_draft_tokens(
+                    gen_logits, spec_metadata, batch_size, num_contexts=num_contexts
+                )
                 # The context one-hot must match the width the gen scatter just
                 # published to draft_probs, NOT gen_logits.shape[-1]: under TP the
                 # draft logits are vocab-sharded and sample_draft_tokens gathers
@@ -2226,13 +2279,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             next_draft_tokens = gen_draft_tokens
 
-        next_new_tokens = self._prepare_next_new_tokens(
-            accepted_tokens,
-            next_draft_tokens,
-            spec_metadata.batch_indices_cuda,
+        self._rollback_guided_decoder_after_verify(num_accepted_tokens)
+
+        next_new_tokens = draft_model.take_next_new_tokens() if markov_next else None
+        if next_new_tokens is None or next_new_tokens.shape != (
             batch_size,
-            num_accepted_tokens,
-        )
+            next_draft_tokens.shape[1] + 1,
+        ):
+            next_new_tokens = self._prepare_next_new_tokens(
+                accepted_tokens,
+                next_draft_tokens,
+                spec_metadata.batch_indices_cuda,
+                batch_size,
+                num_accepted_tokens,
+            )
         # A forked projection this forward did not take (no graph may end with side-stream work).
         self._join_prep_fork()
 
@@ -2294,6 +2354,27 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     draft K/V here, a worker-owned rolling window in
     :class:`DSv4DSparkWorker`.
     """
+
+    # Whether this worker draws sampled drafts through an installed ancestral block or glue
+    # override (enable_ancestral_override); off unless the model opts in.
+    _ancestral_override_enabled = False
+
+    # MV2-EXCEPTION(modelcore): DSparkWorker.enable_ancestral_override - the engine calls it when a model sets
+    # RuntimeHooks.dspark_ancestral_override (see that field); off by default.
+    def enable_ancestral_override(self, enabled: bool = True) -> bool:
+        """Let this worker draw sampled Markov-head drafts through the installed ancestral block or
+        glue override, even when ``use_ancestral_draft_sampling`` is unset; returns whether it is on.
+
+        ``TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE=1`` or an explicit
+        ``use_ancestral_draft_sampling=False`` keeps it off.
+        """
+        explicit_off = (
+            "use_ancestral_draft_sampling" in getattr(self.spec_config, "model_fields_set", ())
+            and not self.spec_config.use_ancestral_draft_sampling
+        )
+        killed = env_switch("TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE") is True
+        self._ancestral_override_enabled = bool(enabled) and not explicit_off and not killed
+        return self._ancestral_override_enabled
 
     def __init__(
         self,
@@ -2469,6 +2550,12 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             num_gens, block_size, num_draft_tokens, draft_model.shift_label, device="cuda"
         )
 
+    def _draft_slots_are_identity(
+        self, draft_model, block_size: int, num_draft_tokens: int
+    ) -> bool:
+        """Under ``shift_label`` with ``block_size == K`` the slots are ``arange(num_gens * K)``."""
+        return block_size == num_draft_tokens and bool(draft_model.shift_label)
+
     def _vocab_parallel_draft_tokens(self, draft_model) -> Optional[VocabParallelDraftTokens]:
         """A drafter with a Markov head chains the greedy block through it."""
         draft_tokens = super()._vocab_parallel_draft_tokens(draft_model)
@@ -2483,6 +2570,26 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             local_block, inputs["first_prev_tokens"], draft_model.markov_w1, draft_model.markov_w2
         )
 
+    def _samples_block_ancestrally(self, draft_model, spec_metadata) -> bool:
+        """Whether this step's sampled drafts may be drawn ancestrally through the Markov head.
+
+        True for a drafter with a Markov head and no DFlash 2 candidate scorer
+        (LiLiCorr or the selector) under advanced draft sampling. A model's
+        worker may narrow it to keep its own route through
+        :meth:`_refine_block_logits`. :meth:`_sample_block_draft_tokens` then
+        draws ancestrally only for the fused chain, ``use_ancestral_draft_sampling``
+        or an installed ancestral override on a worker that opted in
+        (:meth:`enable_ancestral_override`).
+        """
+        has_candidate_scorer = getattr(draft_model, "lilicorr", None) is not None or getattr(
+            draft_model, "has_candidate_selector", False
+        )
+        return bool(
+            getattr(draft_model, "has_markov_head", False)
+            and spec_metadata.wants_advanced_draft_sampling
+            and not has_candidate_scorer
+        )
+
     def _sample_block_draft_tokens(
         self,
         draft_model: torch.nn.Module,
@@ -2492,6 +2599,7 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         spec_metadata: SpecMetadata,
         num_contexts: int,
         batch_size: int,
+        logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
         """Draw sampled drafts ancestrally through the Markov head.
 
@@ -2510,20 +2618,19 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         (greedy-chained :meth:`_refine_block_logits`, then the scorer and the
         block sampler) applies.
         """
-        has_candidate_scorer = getattr(draft_model, "lilicorr", None) is not None or getattr(
-            draft_model, "has_candidate_selector", False
-        )
         # Deploy-time unfiltered drafts take the fused chain, which costs no more
         # than the block sampler, so they are drawn ancestrally without the option.
         fused_chain = (
             gen_logits.is_cuda
             and spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
         )
+        overrides_on = self._ancestral_override_enabled
+        override_installed = overrides_on and (
+            _ANCESTRAL_BLOCK_OVERRIDE is not None or _ANCESTRAL_GLUE_OVERRIDE is not None
+        )
         if not (
-            (self.spec_config.use_ancestral_draft_sampling or fused_chain)
-            and getattr(draft_model, "has_markov_head", False)
-            and spec_metadata.wants_advanced_draft_sampling
-            and not has_candidate_scorer
+            (self.spec_config.use_ancestral_draft_sampling or fused_chain or override_installed)
+            and self._samples_block_ancestrally(draft_model, spec_metadata)
         ):
             return super()._sample_block_draft_tokens(
                 draft_model,
@@ -2533,9 +2640,16 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 spec_metadata,
                 num_contexts,
                 batch_size,
+                logits_refined=logits_refined,
             )
-        from ..models.modeling_speculative import markov_prev_embeddings
+        from ..models.modeling_speculative import dspark_markov_step_bias, markov_prev_embeddings
 
+        if overrides_on and _ANCESTRAL_BLOCK_OVERRIDE is not None:
+            drawn = _ANCESTRAL_BLOCK_OVERRIDE(
+                self, draft_model, gen_logits, inputs, spec_metadata, num_contexts, batch_size
+            )
+            if drawn is not None:
+                return drawn
         num_gens, num_drafts, _ = gen_logits.shape
         # The chain indexes the full Markov table, and verification reads
         # full-vocab proposals.
@@ -2591,17 +2705,30 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             if draft_probs is not None:
                 spec_metadata.draft_probs_last_dim = vocab
             return tokens, vocab
+        # A model's ancestral glue override (set_ancestral_glue_override) replaces the
+        # per-position bias, add and store below where it takes them.
+        glue = _ANCESTRAL_GLUE_OVERRIDE if overrides_on else None
+        prev_tokens = inputs["first_prev_tokens"]
         # Only the anchor can be out of vocab (-1 for a row with no accepted
         # token); every token drawn below is a valid row of the table.
-        emb = markov_prev_embeddings(inputs["first_prev_tokens"], markov_w1)
+        if glue is None:
+            emb = markov_prev_embeddings(inputs["first_prev_tokens"], markov_w1)
         drawn = []
         for step in range(num_drafts):
-            # The add promotes the Markov head's (bf16) bias to the float32
-            # logits itself; the trailing cast only acts on a head wider than
-            # the logits, so no separate cast kernel runs otherwise.
-            step_logits = (gen_logits[:, step] + torch.nn.functional.linear(emb, markov_w2)).to(
-                gen_logits.dtype
-            )
+            if glue is not None:
+                bias = glue.step_bias(prev_tokens, markov_w1, markov_w2)
+                if bias is None:
+                    bias = dspark_markov_step_bias(prev_tokens, markov_w1, markov_w2)
+                step_logits = glue.biased_logits(gen_logits, step, bias)
+                if step_logits is None:
+                    step_logits = gen_logits[:, step] + bias.to(gen_logits.dtype)
+            else:
+                # The add promotes the Markov head's (bf16) bias to the float32
+                # logits itself; the trailing cast only acts on a head wider than
+                # the logits, so no separate cast kernel runs otherwise.
+                step_logits = (gen_logits[:, step] + torch.nn.functional.linear(emb, markov_w2)).to(
+                    gen_logits.dtype
+                )
             tokens, probs = self._sample_from_logits_with_probs(
                 spec_metadata.advanced_sampling_mode,
                 step_logits,
@@ -2609,10 +2736,13 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 seed=seed,
                 offset=offsets[step],
             )
-            if slots is not None:
+            if slots is not None and (
+                glue is None or not glue.store_probs(draft_probs, slots, step, probs)
+            ):
                 draft_probs[slots, step, :vocab] = probs
             drawn.append(tokens)
-            if step + 1 < num_drafts:
+            prev_tokens = tokens
+            if glue is None and step + 1 < num_drafts:
                 emb = torch.nn.functional.embedding(tokens, markov_w1)
         if draft_probs is not None:
             spec_metadata.draft_probs_last_dim = vocab

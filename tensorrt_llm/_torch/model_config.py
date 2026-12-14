@@ -35,6 +35,7 @@ from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
                                                          is_nemotron_hybrid,
+                                                         is_nemotron_shortcut,
                                                          load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
@@ -354,8 +355,13 @@ class MoESelection:
             target_pinned: Whether ``moe_config.tactic`` pins the target.
             load_balancer: The EPLB config the draft's MoE layers register
                 into when they share the target's balancer, else None. An AUTO
-                selection resolves under it as the target's does
-                (``auto_moe_backend_for_load_balancer``).
+                selection resolves under it through
+                ``auto_moe_backend_for_load_balancer``: MegaMoE under per-layer
+                dynamic EPLB, AUTO otherwise, adaptive EPLB included. Under
+                adaptive EPLB a draft that inherits the target's literal
+                follows the target's promotion to MegaMoE, but an AUTO of the
+                draft's own does not; ``speculative_config.moe_tactic:
+                cutedsl.mega_moe`` places a compatible NVFP4 draft on MegaMoE.
         """
         moe_tactic = getattr(spec_config, "moe_tactic", None)
         if moe_tactic is not None:
@@ -2610,7 +2616,8 @@ class ModelConfig(Generic[TConfig]):
         # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
         # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
         # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config):
+        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
+                self.pretrained_config):
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None

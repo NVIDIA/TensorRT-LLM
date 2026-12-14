@@ -23,7 +23,14 @@ import pytest
 import yaml
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy, write_filtered_test_db
+from cbts.blocks import (
+    Block,
+    Stage,
+    YAMLIndex,
+    block_matches_stage,
+    parse_stages_from_groovy,
+    write_filtered_test_db,
+)
 from cbts.command.report_decision import _stage_group
 from cbts.coverage.selection.touch_db import stage_family
 from cbts.coverage.tier import write_coverage_test_db
@@ -60,6 +67,33 @@ def test_parse_generated_stages(tmp_path: Path, include_post_merge: bool, suffix
     assert [stage.split_id for stage in stages.values()] == (
         [1, 2, 3] if include_post_merge else []
     )
+
+
+def test_a_cpu_condition_matches_only_stages_of_that_architecture(tmp_path: Path) -> None:
+    """A `cpu: x86_64` block of a list both CPU stage families render matches only the x86 stage.
+
+    Matching it to the Arm stage would give that stage a narrowed list that renders no test.
+    """
+    groovy = tmp_path / "L0_Test.groovy"
+    groovy.write_text(
+        "x86TestConfigs = [\n"
+        '    "CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 1],\n'
+        "]\n"
+        "SBSATestConfigs = [\n"
+        '    "CPU-Generic-arm-1": ["cpu", "l0_cpu", 1, 1],\n'
+        "]\n"
+    )
+    stages = parse_stages_from_groovy(groovy)
+    condition = {
+        "ranges": {"system_gpu_count": {"gte": 0, "lte": 0}},
+        "terms": {"stage": "pre_merge"},
+    }
+    shared = Block("l0_cpu", 0, condition, ["unittest/a.py"])
+    x86_only = Block("l0_cpu", 1, {**condition, "wildcards": {"cpu": "x86_64"}}, ["unittest/b.py"])
+    assert [s.mako["cpu"] for s in stages.values()] == ["x86_64", "aarch64"]
+    assert all(block_matches_stage(shared, s) for s in stages.values())
+    assert block_matches_stage(x86_only, stages["CPU-Generic-x86-1"])
+    assert not block_matches_stage(x86_only, stages["CPU-Generic-arm-1"])
 
 
 @pytest.mark.parametrize("suffix", ["-1", "-2_of_8", "-3_of_8-cbts"])

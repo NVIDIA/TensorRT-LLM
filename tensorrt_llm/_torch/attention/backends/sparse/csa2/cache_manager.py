@@ -335,6 +335,7 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     requires_embedded_dspark_kv_match = True
+    describes_own_target_layers = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
