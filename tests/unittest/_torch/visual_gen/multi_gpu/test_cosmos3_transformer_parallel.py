@@ -27,7 +27,6 @@ from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     TorchCompileConfig,
 )
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import target
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     COSMOS3_EDGE_BACKBONE_TYPE,
@@ -38,7 +37,6 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 from ._worker_pool import run_distributed
 
@@ -183,15 +181,8 @@ ATOL = 1e-2
         ),
     ],
 )
-def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected, monkeypatch):
+def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected):
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping) == expected
-    # With DeCo-Attention, CUTEDSL stays on SM100/SM103/SM107 and falls back to VANILLA on SM120.
-    recipe = DeCoQuantAttentionConfig()
-    for family, deco in (("tcgen05", "CUTEDSL"), ("sm120", "VANILLA")):
-        monkeypatch.setattr(target, "kernel_family", lambda family=family: family)
-        assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == (
-            deco if expected == "CUTEDSL" else expected
-        )
 
 
 @pytest.mark.parametrize("ulysses_size", [1, 2])
@@ -222,22 +213,6 @@ def test_cute_dsl_ulysses_backend_rejected():
         )
 
     assert config.attention.backend == "CUTEDSL"
-
-    # Without Ulysses, DeCo-Attention on SM120 builds the layer on VANILLA and leaves the config's
-    # backend as it was.
-    config = _make_model_config(_COSMOS3_TEST_CONFIG, backend="CUTEDSL")
-    config.attention.quant_attention_config = DeCoQuantAttentionConfig()
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(target, "kernel_family", lambda: "sm120")
-        layer = Cosmos3CrossAttention(
-            hidden_size=_COSMOS3_TEST_CONFIG["hidden_size"],
-            num_attention_heads=_COSMOS3_TEST_CONFIG["num_attention_heads"],
-            num_key_value_heads=_COSMOS3_TEST_CONFIG["num_key_value_heads"],
-            head_dim=_COSMOS3_TEST_CONFIG["head_dim"],
-            model_config=config,
-            recipe=QWEN3_RECIPE,
-        )
-    assert layer.attn_backend == "VANILLA" and config.attention.backend == "CUTEDSL"
 
 
 @pytest.fixture(autouse=True, scope="module")

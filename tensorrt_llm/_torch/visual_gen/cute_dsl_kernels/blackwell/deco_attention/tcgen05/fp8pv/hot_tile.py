@@ -30,6 +30,7 @@ after the other full tiles and before a partial last tile.
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
+import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ...common.expmath import u2f
@@ -52,18 +53,41 @@ SWAP_SPLIT = HOT_KEYS // 4
 LOCAL_THREADS = 512
 SPAN_KEYS = 2048
 MAX_SPANS = 32
+SCORE_CTAS_PER_SM = 16
 _RADIX_BITS = 8
 _BINS = 1 << _RADIX_BITS
 _WARPS = SELECT_THREADS // 32
 _LOCAL_WARPS = LOCAL_THREADS // 32
 
 
-def select_spans(SK: int) -> tuple[int, int]:
-    """Return (spans, keys of a span) of the candidate launch of a head of SK keys (hot_local_kernel): spans of at
-    least SPAN_KEYS keys, a multiple of KEY_TILE, at most MAX_SPANS of them."""
+def hot_tile(SK: int) -> bool:
+    """Return whether a call of SK keys without valid lengths has a hot tile. It has one with at least two key tiles
+    of HOT_KEYS keys."""
+    return SK >= 2 * HOT_KEYS
+
+
+def hot_buffers(B: int, H: int, SK: int) -> dict:
+    """Return the scratch buffers of the hot tile as name -> (dtype, shape). They are sized by the Q head count H,
+    which is at least the head count of k."""
+    return {
+        "hot_q_sum": (torch.float32, (B, SCORE_PARTS, H, HEAD_DIM)),
+        "hot_score": (torch.float32, (B, H, SK)),
+        "hot_perm": (torch.int32, (B, H, -(-SK // 4) * 4)),
+        "hot_moved": (torch.int32, (B, H, -(-SK // KEY_TILE), KEY_TILE // 32)),
+        "hot_pairs": (torch.int32, (B, H, HOT_KEYS, 2)),
+        "hot_npairs": (torch.int32, (B, H)),
+        "hot_cands": (torch.int32, (B, H, MAX_SPANS, HOT_KEYS, 2)),
+    }
+
+
+def hot_sizes(B: int, HK: int, SK: int, nsm: int) -> tuple[int, int, int]:
+    """Return the launch sizes of the hot tile on nsm SMs: the score CTAs per head of k, the spans of the candidate
+    launch and the keys per span. The score launch has SCORE_CTAS_PER_SM CTAs per SM. A span holds at least SPAN_KEYS
+    keys, rounded up to a multiple of KEY_TILE, and a head has at most MAX_SPANS spans."""
+    chunks = max(1, min(-(-SK // KEY_TILE), (SCORE_CTAS_PER_SM * nsm + B * HK - 1) // (B * HK)))
     span = max(SPAN_KEYS, -(-SK // MAX_SPANS))
     span = -(-span // KEY_TILE) * KEY_TILE
-    return -(-SK // span), span
+    return chunks, -(-SK // span), span
 
 
 @cute.kernel

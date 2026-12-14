@@ -32,6 +32,7 @@ import torch
 from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
 from ...inputs import Compensation
 from ...runtime import Layout
+from ...tcgen05.fp8pv.hot_tile import hot_buffers, hot_tile
 from . import launch, prep
 
 
@@ -60,6 +61,7 @@ def layout(
         "v_flags": (torch.int32, (b, h, tiles)),
         **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
         **launch.scratch(b, s, sk, h, nsm),
+        **(hot_buffers(b, h, sk) if hot_tile(sk) else {}),
     }
 
 

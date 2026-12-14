@@ -189,14 +189,12 @@ def _assert_follows_the_scores(
     assert error < max(0.5 * uniform, 0.02), (error, uniform)
 
 
-def _has_hot_tile(k: torch.Tensor, valid_seq_lens: torch.Tensor | None) -> bool:
-    """Return whether the preparation moves the hot keys of k to the last full key tile: on SM100,
-    SM103 and SM107, in a call without valid lengths of at least two key tiles."""
-    return (
-        deco_attention.target.kernel_family() == "tcgen05"
-        and valid_seq_lens is None
-        and k.shape[1] >= 256
-    )
+def _has_hot_tile(
+    k: torch.Tensor, valid_seq_lens: torch.Tensor | None, v_dtype: str = "fp8"
+) -> bool:
+    """Return whether the preparation moves the hot keys of k to the last full key tile. It does with
+    FP8 PV, in a call without valid lengths of at least two key tiles."""
+    return v_dtype == "fp8" and valid_seq_lens is None and k.shape[1] >= 256
 
 
 def _assert_grouped_as_repeated(
@@ -779,7 +777,7 @@ def test_deco_forward_matches_sdpa(
                 q,
                 repeated["k"],
                 repeated["v"],
-                _has_hot_tile(k, None),
+                _has_hot_tile(k, None, v_dtype),
             )
 
 
@@ -838,7 +836,7 @@ def test_deco_whole_units_and_split_tail_follow_the_scores(
             q[:, tokens],
             k_repeated[:, keys],
             v_repeated[:, keys],
-            _has_hot_tile(k, lens),
+            _has_hot_tile(k, lens, v_dtype),
         )
 
 
@@ -1607,7 +1605,7 @@ def test_deco_prefix_mask_attends_the_prefix(
     # The token counts follow the content of the mask: a write into the tensor is seen.
     full = torch.ones_like(prefix_mask)
     full_out = attn.forward(q, k, v, key_padding_mask=full)
-    if _has_hot_tile(k, None):
+    if _has_hot_tile(k, None, v_dtype):
         _assert_follows_the_scores(full_out, q, k, v)
     else:
         assert torch.equal(full_out, attn.forward(q, k, v))
@@ -1720,8 +1718,8 @@ def test_deco_sm120_fp8_takes_at_least_one_key_tile(require_deco_kernels) -> Non
 def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: str) -> None:
     """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA.
 
-    On SM100, SM103 and SM107 a call without lengths moves the 128 highest-score keys of each K/V head
-    to the last full key tile. Each hot key outside that tile swaps places with a key of the tile that
+    With FP8 PV a call without lengths moves the 128 highest-score keys of each K/V head to the last
+    full key tile. Each hot key outside that tile swaps places with a key of the tile that
     is not hot, in index order. The test gives 128 keys per K/V head scores far above the others and
     checks the permutation. For each QK format it also checks that the output equals the output of a
     call on K and V in the permuted order with the same basis. That call passes lengths, which keep
@@ -1743,7 +1741,7 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
         changed |= not torch.equal(out, default)
     assert changed
 
-    if v_dtype != "fp8" or deco_attention.target.kernel_family() != "tcgen05":
+    if v_dtype != "fp8":
         return
     # 1000 keys: the last full key tile holds keys 768 to 895, a partial tile follows
     seq_len, num_heads, num_kv_heads, hot_keys = 1000, 4, 2, 128

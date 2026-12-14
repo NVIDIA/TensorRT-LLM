@@ -1315,20 +1315,50 @@ def row_addr(p, bb, row, hh, S, H, pitch):
     return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
 
 
+def hot_rows(hot, bb, hv, HV, tt, TK, SK):
+    """Return None when the call has no hot tile. Otherwise return a triple for V tile tt of batch element bb and head
+    hv of v. The first item is the address of the perm entry of the first key of the tile. The second is 1 when the
+    tile holds moved keys and 0 otherwise. The third is the position of the last key of the tile below SK.
+
+    hot holds the global addresses of perm, int32 [B, HV, SK rounded up to 4], and of the row masks of the moved keys,
+    int32 [B, HV, TK, 4] (tcgen05/fp8pv/hot_tile.py). HV is the head count of v."""
+    if hot is None:
+        return None
+    bg = Int64(bb) * Int64(HV) + Int64(hv)
+    w = ld_global_nc_b32_hint_pred(
+        hot[1] + (bg * Int64(TK) + Int64(tt)) * 16, Int32(1), "evict_last", 4
+    )
+    moved = Int32((w[0] | w[1] | w[2] | w[3]) != Uint32(0))
+    pitch = Int64((SK + Int32(3)) // Int32(4) * Int32(4))
+    return hot[0] + (bg * pitch + Int64(tt) * 128) * 4, moved, cutlass.min(SK - tt * 128, 128) - 1
+
+
+@cute.jit
+def v_row(rows, key, row):
+    """Return the row of v that position `key` of a V tile reads. In a tile with moved keys this is the perm entry of
+    the position, and otherwise `row`. A position past SK reads the entry of the last key below SK. rows comes from
+    hot_rows."""
+    if cutlass.const_expr(rows is not None):
+        if rows[1] != 0:
+            row = load_invariant(Int32, rows[0] + Int64(cutlass.min(key, rows[2])) * 4)
+    return row
+
+
 def bf16_f32(w, j):
     """BF16 half j (0: low, 1: high) of the word w as f32."""
     return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
 
 
-def group16(base, rstride, cnt):
+def group16(base, rstride, cnt, addr=None):
     """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base)."""
+    apart from base, or at addr(kk) for key kk of the group)."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
     for kk in range(16):
         ok = Int32(kk < cnt)
-        w = ld_global_nc_b32_hint_pred(base + rstride * kk, ok, "evict_last", 4)
+        a = base + rstride * kk if addr is None else addr(kk)
+        w = ld_global_nc_b32_hint_pred(a, ok, "evict_last", 4)
         for e in range(4):
             lo_ = bf16_f32(w[e], 0)
             hi_ = bf16_f32(w[e], 1)
@@ -1349,24 +1379,38 @@ def group16(base, rstride, cnt):
     return sums, vmx, vmn
 
 
-def stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p=None):
+def v_rows_at(v_p, bb, hv, SK, VP, cc, grp, k0, rows):
+    """Return None when the call has no hot tile. Otherwise return a function for group16 that maps key kk of 16-key
+    group grp of a V tile to the address of chunk cc of the V row that the key reads. k0 is the first key of the
+    group, and rows comes from hot_rows."""
+    if rows is None:
+        return None
+    return lambda kk: tok_addr(v_p, bb, v_row(rows, 16 * grp + kk, k0 + kk), hv, SK, VP) + Int64(
+        cc * 16
+    )
+
+
+def stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p=None, hot=None):
     """cp.async of the 128 x 256 B rows of V tile tl (flat over (batch, head, tile)) into the shared-memory buffer
     vin by the 256 threads of a V-pass half, thread tid_h eight of the 16-byte parts: row `key` at key * 256, its part p
     at (p ^ (key >> 4)) % 16. The keys past SK are zeros, and with lens_p (the global address of the valid prefix
     lengths) those from the length of the batch element on. VP: the bytes between consecutive tokens of V.
-    head_groups: the Q heads per head of V (chain.make_host): the tile of head h reads head h // head_groups of V."""
+    head_groups: the Q heads per head of V (chain.make_host): the tile of head h reads head h // head_groups of V.
+    hot: as in hot_rows; a tile with moved keys reads row perm[key] of V for its position key."""
     bh = tl // T
     tt = tl - bh * T
     bb = bh // H
     hh = bh - bb * H
     hv = hh // head_groups
     nk = valid_len(lens_p, bb, SK)
+    rows = hot_rows(hot, bb, hv, H // head_groups, tt, T, SK)
     for it in range(8):
         c = it * 256 + tid_h
         key = c >> 4
         part = c & 15
         kg = tt * 128 + key
-        src = tok_addr(v_p, bb, cutlass.min(kg, SK - 1), hv, SK, VP) + Int64(part * 16)
+        row = v_row(rows, key, cutlass.min(kg, SK - 1))
+        src = tok_addr(v_p, bb, row, hv, SK, VP) + Int64(part * 16)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
@@ -1375,11 +1419,13 @@ def stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p=None):
 
 
 @cute.jit
-def vscan_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p, lane_map, fold):
+def vscan_tiles(
+    v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p, lane_map, fold, hot=None
+):
     """Scan the 128-key tiles that the claim counter of the done buffer hands out (flat over (batch, head, tile)) for
     max|v - vbar|, four tiles at a time. lane_map(u): the (16-key group, 8-channel chunk) of thread u of a tile;
     fold(sums, vmx, vmn, cnt, mx): mx raised by the group of the lane (group16), by the mean of the PV format. The
-    CTA's maximum and its tile count go to the done buffer (publish_scan). VP, head_groups: as in stage_rows."""
+    CTA's maximum and its tile count go to the done buffer (publish_scan). VP, head_groups, hot: as in stage_rows."""
     grp, cc = lane_map(tid & 127)
     sub4 = tid >> 7
     rstride = Int64(VP)
@@ -1402,7 +1448,10 @@ def vscan_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p,
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
-            sums, vmx, vmn = group16(base, rstride, cnt)
+            rows = hot_rows(hot, bb, hv, H // head_groups, tt, T, SK)
+            sums, vmx, vmn = group16(
+                base, rstride, cnt, v_rows_at(v_p, bb, hv, SK, VP, cc, grp, k0, rows)
+            )
             mx = fold(sums, vmx, vmn, cnt, mx)
         scanned = scanned + cutlass.min(Int32(4), ntiles - t4)
         t4 = next_scan_tiles(sb, done_p, tid)
@@ -1410,13 +1459,13 @@ def vscan_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p,
 
 
 @cute.jit
-def vpass_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p, encode):
+def vpass_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p, encode, hot=None):
     """Run the tile loop of a V pass in the basis launch: a counter hands out the tiles in descending order to two
     256-thread halves per CTA; thread = (16-key group, 4-channel quad), the 8 groups of a quad in lanes 8 j .. 8 j + 7.
     A tile with a valid key goes through the buffer of its half (stage_rows; the next tile is staged while this one
     is encoded), then encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h) of the PV format works on the thread's 16 x 2
     words wv and their four sums sv; k0, cnt: the first key of its group and its keys below nk, the valid keys of the
-    batch element. VP, head_groups: as in stage_rows."""
+    batch element. VP, head_groups, hot: as in stage_rows."""
     half = tid >> 8
     tid_h = tid & 255
     grp = tid_h & 7
@@ -1428,7 +1477,7 @@ def vpass_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p,
     if tix < ntiles:
         tl = ntiles - 1 - tix
         if tile_live(tl, SK, H, T, lens_p):
-            stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p)
+            stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p, hot)
     cute.arch.cp_async_commit_group()
     cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
     nix = next_tile(word, ctr, tid_h, half)
@@ -1465,7 +1514,7 @@ def vpass_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p,
         if nix < ntiles:
             tl = ntiles - 1 - nix
             if tile_live(tl, SK, H, T, lens_p):
-                stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p)
+                stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p, hot)
         cute.arch.cp_async_commit_group()
         if live:
             encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h)

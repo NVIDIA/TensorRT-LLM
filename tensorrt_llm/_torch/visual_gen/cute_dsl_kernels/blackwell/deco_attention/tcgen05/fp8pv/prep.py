@@ -78,21 +78,21 @@ from ..prep.basis import (
 from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
 from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel, qk_smooth_kernel
 from .hot_tile import (
-    HOT_KEYS,
     LOCAL_THREADS,
     MAX_BATCH,
     MAX_GROUPS,
-    MAX_SPANS,
     SCORE_PARTS,
     SELECT_THREADS,
     SWAP_SPLIT,
+    hot_buffers,
     hot_final_kernel,
     hot_local_kernel,
+    hot_sizes,
+    hot_tile,
     k_score_kernel,
     k_swap_kernel,
     q_mean_kernel,
     q_sum_kernel,
-    select_spans,
 )
 from .softmax import MIN_SCORE_LOG2
 from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
@@ -387,7 +387,6 @@ _hosts = {}
 V_SMALL_PASS_BYTES = 6.76e6
 V_SMALL_PASS_MIN_SMS = 16
 ENCODE_CTAS_PER_SM = 4
-SCORE_CTAS_PER_SM = 16
 
 
 def _ffi_tensor(t: torch.Tensor) -> cute.Tensor:
@@ -434,21 +433,8 @@ def scratch(
     if qk_smoothing:
         out["transform"] = (torch.uint8, (B, H, TRANSFORM_BYTES))
     if hot_tile(SK):
-        # the hot tile (hot_tile.py), sized by the Q heads, at least the heads of k
-        out["hot_q_sum"] = (torch.float32, (B, SCORE_PARTS, H, HEAD_DIM))
-        out["hot_score"] = (torch.float32, (B, H, SK))
-        out["hot_perm"] = (torch.int32, (B, H, -(-SK // 4) * 4))
-        out["hot_moved"] = (torch.int32, (B, H, NBK, KEY_TILE // 32))
-        out["hot_pairs"] = (torch.int32, (B, H, HOT_KEYS, 2))
-        out["hot_npairs"] = (torch.int32, (B, H))
-        out["hot_cands"] = (torch.int32, (B, H, MAX_SPANS, HOT_KEYS, 2))
+        out.update(hot_buffers(B, H, SK))
     return out
-
-
-def hot_tile(SK: int) -> bool:
-    """Return whether a call of SK keys without valid lengths has a hot tile (hot_tile.py): with at least two key
-    tiles of HOT_KEYS keys."""
-    return SK >= 2 * HOT_KEYS
 
 
 def basis(buffers: dict[str, torch.Tensor], bases: str) -> Basis:
@@ -546,9 +532,7 @@ def run(
         )
         score_rows = sample_rows(SQ, dev, rank, qk=qk)
         nscore, score_rows_addr = score_rows.shape[0], score_rows.data_ptr()
-        HK = k.shape[2]
-        score_chunks = max(1, min(NBK, (SCORE_CTAS_PER_SM * nsm + B * HK - 1) // (B * HK)))
-        spans, span = select_spans(SK)
+        score_chunks, spans, span = hot_sizes(B, k.shape[2], SK, nsm)
     else:
         tensors += (gmax,) * 7
     sizes = (
