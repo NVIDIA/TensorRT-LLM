@@ -67,6 +67,7 @@ from ..executor.utils import (RequestRejectedError, create_mpi_comm_session,
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
                       create_input_processor, create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
+from ..inputs.mm_preprocessor_cache import MMPreprocessorCache
 from ..inputs.multimodal import (MultimodalParams, _conflicting_mm_field,
                                  _validate_multimodal_run_order)
 from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
@@ -439,6 +440,9 @@ class BaseLLM:
     _tokenizer_dir: Optional[Path] = None
     _unresolved_tokenizer: str | None = None
     input_processor: InputProcessor | BaseMultimodalInputProcessor
+    # Set by a backend that reads
+    # `multimodal_config.preprocessor_cache_max_bytes`.
+    _mm_preprocessor_cache: Optional[MMPreprocessorCache] = None
 
     def __init__(self,
                  model: Union[str, Path],
@@ -1184,7 +1188,10 @@ class BaseLLM:
             else:
                 (prompt_token_ids, prompt, multimodal_params,
                  encoder_input_token_ids) = self._preprocess(
-                     inputs, sampling_params, disaggregated_params)
+                     inputs,
+                     sampling_params,
+                     disaggregated_params,
+                     cache_salt=cache_salt)
 
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
@@ -1368,12 +1375,15 @@ class BaseLLM:
         inputs: Optional[Union[PromptInputs, PreprocessedInputs]],
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        cache_salt: Optional[str] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
                Optional[List[int]]]:
         """Preprocess raw prompts into token IDs and multimodal params.
 
         This is the CPU-heavy portion of generate_async (tokenization,
         multimodal processing, hash computation).
+
+        `cache_salt` scopes the preprocessed media items that the request can reuse.
 
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
@@ -1575,7 +1585,9 @@ class BaseLLM:
                             "(disable_mm_encoder=True). Send raw media to a "
                             "worker that encodes it.")
                 input_processor_with_hash = create_input_processor_with_hash(
-                    self.input_processor)
+                    self.input_processor,
+                    mm_preprocessor_cache=self._mm_preprocessor_cache,
+                    cache_salt=cache_salt)
                 with nvtx_range_debug(
                         "input_processor_with_hash"), _processor_option_errors(
                             inputs.get("mm_processor_kwargs")):
@@ -1716,6 +1728,7 @@ class BaseLLM:
         inputs: GenerationInputs,
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        cache_salt: Optional[str] = None,
     ) -> PreprocessedInputs:
         """Preprocess raw prompts into token IDs, multimodal params and placed prompt_embeds rows.
 
@@ -1724,6 +1737,7 @@ class BaseLLM:
             sampling_params (tensorrt_llm.sampling_params.SamplingParams, optional): The sampling params for the generation. Defaults to None.
                 A default one will be used if not provided.
             disaggregated_params (tensorrt_llm.disaggregated_params.DisaggregatedParams, optional): Disaggregated parameters. Defaults to None.
+            cache_salt (str, optional): The salt that `generate_async` gets for this request. The multimodal preprocessor cache (`multimodal_config.preprocessor_cache_max_bytes`) reuses preprocessed media items only between requests with the same salt. Defaults to None.
 
         Returns:
             tensorrt_llm.llmapi.llm.PreprocessedInputs: A preprocessed-inputs object that can be
@@ -1752,6 +1766,7 @@ class BaseLLM:
                  inputs,
                  sampling_params,
                  disaggregated_params,
+                 cache_salt=cache_salt,
              )
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
@@ -2478,6 +2493,10 @@ class BaseLLM:
                 if getattr(self, "_encoder_executor", None) is encoder_executor:
                     self._encoder_executor = None
 
+        # The cache holds host memory: release it here, not when the object
+        # is collected.
+        self._mm_preprocessor_cache = None
+
         if (getattr(self, "_executor", None) is None
                 and getattr(self, "_encoder_executor", None) is None
                 and getattr(self, "_owns_mpi_session", True)):
@@ -2971,6 +2990,14 @@ class _TorchLLM(BaseLLM):
         self._tokenizer = self.input_processor.tokenizer
         if self.args.enable_tokenization_cache_split_encode:
             enable_cache_split_encode(self.input_processor)
+        capacity = self.args.multimodal_config.preprocessor_cache_max_bytes
+        splits_items = getattr(type(self.input_processor),
+                               "split_mm_item_fields", None)
+        if capacity and splits_items not in (
+                None, BaseMultimodalInputProcessor.split_mm_item_fields):
+            # Only a processor that splits its items has a cache, which
+            # takes memory as items are stored.
+            self._mm_preprocessor_cache = MMPreprocessorCache(capacity)
 
         # Resolve encode_only mode (opt-in only)
         self._encode_only = (self.args.encode_only is True)

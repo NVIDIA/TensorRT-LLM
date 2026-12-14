@@ -385,7 +385,8 @@ def test_scripted_chat_non_streaming(serve_env):
     body = response.json()
     assert body["choices"][0]["message"]["content"] == "ok"  # the default scripted text
     generator = server.generator
-    assert len(generator.preprocess_calls) == 1
+    # Preprocessing gets the salt too: it scopes the multimodal preprocessor cache.
+    assert [call.cache_salt for call in generator.preprocess_calls] == ["salted"]
     call = generator.generate_calls[0]
     assert isinstance(call.sampling_params, SamplingParams)
     assert call.kwargs["streaming"] is False

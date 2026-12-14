@@ -330,6 +330,15 @@ commands:
         is_flag: false
         flags:
         - "--middleware"
+      mm_preprocessor_cache_max_bytes:
+        type: str
+        default: null
+        status: prototype
+        required: false
+        multiple: false
+        is_flag: false
+        flags:
+        - "--mm_preprocessor_cache_max_bytes"
       moe_cluster_parallel_size:
         type: int
         default: null

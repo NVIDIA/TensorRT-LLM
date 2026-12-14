@@ -814,7 +814,11 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                         partial(
                             prepare_with_decode_state,
                             partial(
-                                self._llm.preprocess, inputs, sampling_params, disaggregated_params
+                                self._llm.preprocess,
+                                inputs,
+                                sampling_params,
+                                disaggregated_params,
+                                cache_salt=cache_salt,
                             ),
                         ),
                     )

@@ -283,6 +283,7 @@ class PreprocessCall:
     inputs: Any
     sampling_params: Any
     disaggregated_params: Any
+    cache_salt: Optional[str] = None
 
 
 def _derive_prompt_fields(inputs: Any, tokenizer: TransformersTokenizer) -> tuple:
@@ -453,10 +454,13 @@ class _FakeGeneratorMixin:
         inputs: Any,
         sampling_params: Any = None,
         disaggregated_params: Any = None,
+        cache_salt: Optional[str] = None,
     ) -> PreprocessedInputs:
         # Replaces the inherited BaseLLM.preprocess, which needs
         # args.generation_config and a model.
-        self.preprocess_calls.append(PreprocessCall(inputs, sampling_params, disaggregated_params))
+        self.preprocess_calls.append(
+            PreprocessCall(inputs, sampling_params, disaggregated_params, cache_salt)
+        )
         token_ids, _ = _derive_prompt_fields(inputs, self._tokenizer)
         return PreprocessedInputs(prompt_token_ids=token_ids)
 

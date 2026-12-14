@@ -285,6 +285,7 @@ def get_llm_args(
         enable_chunked_prefill: bool = False,
         enable_attention_dp: bool = False,
         video_pruning_rate: Optional[float] = None,
+        mm_preprocessor_cache_max_bytes: Optional[str] = None,
         telemetry: bool = True,
         agent_percentage: float = 0.0,
         agent_types: Optional[str] = None,
@@ -309,6 +310,14 @@ def get_llm_args(
             raise ValueError(f"Invalid cp_type: {cp_config['cp_type']}. " \
                              f"Must be one of: {', '.join([t.name for t in CpType])}")
 
+    multimodal_options = {
+        name: value
+        for name, value in (
+            ("video_pruning_rate", video_pruning_rate),
+            ("mm_preprocessor_cache_max_bytes",
+             mm_preprocessor_cache_max_bytes),
+        ) if value is not None
+    }
     cli_maybe_overrides = {
         "model":
         model,
@@ -369,9 +378,8 @@ def get_llm_args(
         "otlp_traces_endpoint":
         otlp_traces_endpoint,
         "multimodal_config":
-        build_cli_config("multimodal_config",
-                         video_pruning_rate=video_pruning_rate)
-        if video_pruning_rate is not None else None,
+        build_cli_config("multimodal_config", **multimodal_options)
+        if multimodal_options else None,
         "telemetry_config":
         _telemetry_config.TelemetryConfig(
             disabled=not telemetry,
@@ -1708,6 +1716,18 @@ def _validate_parser_choice(value: str, choices: list[str],
                   "Applied by Efficient Video Sampling (EVS). "
                   "None disables EVS, values in [0, 1) enable pruning.",
                   status="prototype")
+@stability_option(
+    "--mm_preprocessor_cache_max_bytes",
+    type=str,
+    default=None,
+    help="Capacity of the multimodal preprocessor cache of each serving "
+    "frontend, in bytes or as a size such as '512MB' or '1GiB' (binary "
+    "units). The cache keeps the preprocessed form of images that are sent "
+    "again, for the models that support it. 0 disables it. Defaults to "
+    "multimodal_config.preprocessor_cache_max_bytes, which is 0 (off). Each "
+    "frontend has a cache of its own, so the server holds up to "
+    "--num_serve_frontends times this capacity.",
+    status="prototype")
 @stability_option("--chat_template",
                   type=str,
                   default=None,
@@ -1869,6 +1889,7 @@ def serve(
     agent_percentage: float,
     agent_types: Optional[str],
     video_pruning_rate: Optional[float],
+    mm_preprocessor_cache_max_bytes: Optional[str],
     telemetry: bool,
     custom_module_dirs: list[Path],
     chat_template: Optional[str],
@@ -1915,6 +1936,8 @@ def serve(
             "--enable_prompt_embeds": enable_prompt_embeds,
         }
         used = [name for name, value in conflicting.items() if value]
+        if mm_preprocessor_cache_max_bytes is not None:
+            used.append("--mm_preprocessor_cache_max_bytes")
         if used:
             raise click.UsageError(
                 f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
@@ -2082,6 +2105,15 @@ def serve(
     except ValueError as error:
         raise click.BadParameter(str(error),
                                  param_hint="--media_io_kwargs") from error
+    if mm_preprocessor_cache_max_bytes is not None:
+        try:
+            build_cli_config(
+                "multimodal_config",
+                mm_preprocessor_cache_max_bytes=mm_preprocessor_cache_max_bytes)
+        except ValueError as error:
+            raise click.BadParameter(
+                str(error),
+                param_hint="--mm_preprocessor_cache_max_bytes") from error
 
     def _serve_llm():
         # Remote frontends construct an LLM client but start no local
@@ -2141,6 +2173,7 @@ def serve(
             enable_attention_dp=enable_attention_dp,
             enable_locality_domains=enable_locality_domains,
             video_pruning_rate=video_pruning_rate,
+            mm_preprocessor_cache_max_bytes=mm_preprocessor_cache_max_bytes,
             telemetry=telemetry,
             agent_percentage=agent_percentage,
             agent_types=agent_types,

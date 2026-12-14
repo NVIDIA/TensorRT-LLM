@@ -3415,9 +3415,11 @@ class OpenAIServer:
             # loop; through preprocess() generate_async would copy and hash it
             # again on the loop, so prompt_embeds go to generate_async directly.
             if preprocess_fn is not None and not prompt_embeds_parts:
-                preprocess = functools.partial(preprocess_fn, prompt,
+                preprocess = functools.partial(preprocess_fn,
+                                               prompt,
                                                sampling_params,
-                                               disaggregated_params)
+                                               disaggregated_params,
+                                               cache_salt=request.cache_salt)
                 if self._tokenization_owners is not None:
                     # A disaggregated context worker gets the sub-agent's
                     # parent id only from the signed header.

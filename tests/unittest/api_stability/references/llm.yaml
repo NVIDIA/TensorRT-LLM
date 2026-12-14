@@ -550,6 +550,9 @@ methods:
       disaggregated_params:
         annotation: Optional[tensorrt_llm.disaggregated_params.DisaggregatedParams]
         default: null
+      cache_salt:
+        annotation: Optional[str]
+        default: null
     return_annotation: tensorrt_llm.llmapi.llm.PreprocessedInputs
     status: prototype
   get_kv_cache_events:

@@ -214,6 +214,29 @@ def test_serve_sleep_mode_reaches_launch_server(
     )
 
 
+def test_serve_mm_preprocessor_cache_flag_sets_the_multimodal_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli: SimpleNamespace
+) -> None:
+    config = tmp_path / "serve.yaml"
+    config.write_text(
+        "multimodal_config:\n  preprocessor_cache_max_bytes: 1GiB\n  encoder_cache_max_bytes: 64MiB\n"
+    )
+    flag = "--mm_preprocessor_cache_max_bytes"
+    # The YAML file sets it, an explicit flag wins over the file, and 0 turns the cache off.
+    for flags, expected in (([], 1 << 30), ([flag, "512MiB"], 512 << 20), ([flag, "0"], 0)):
+        recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
+        main(args=["serve", "org/model-x", "--config", str(config), *flags], standalone_mode=False)
+        multimodal_config = recorder.calls[0]["llm_args"]["multimodal_config"]
+        assert multimodal_config.preprocessor_cache_max_bytes == expected, flags
+        assert multimodal_config.encoder_cache_max_bytes == 64 << 20
+    # Without the flag and the file, the LLM default (0, the cache is off) applies.
+    recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
+    main(args=["serve", "org/model-x"], standalone_mode=False)
+    assert "multimodal_config" not in recorder.calls[0]["llm_args"]
+    with pytest.raises(click.BadParameter, match="Byte strings"):
+        main(args=["serve", "org/model-x", flag, "4 gigs"], standalone_mode=False)
+
+
 def test_default_subcommand_is_serve(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace) -> None:
     module = _lookup_module("serve")
     recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
