@@ -23,10 +23,11 @@ question into an assistant turn.
 import asyncio
 
 import pytest
+import torch
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
-from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+from tensorrt_llm.serve.openai_protocol import ResponsesRequest, ResponsesResponse
 from tensorrt_llm.serve.responses_utils import (
     _create_input_messages,
     _get_chat_completion_function_tools,
@@ -402,6 +403,42 @@ def test_meaningful_values_survive_the_null_scrub():
     )
     assert request.temperature == 0.25
     assert request.tool_choice == "none"
+
+
+# ---------------------------------------------------------------------------
+# parallel_tool_calls: true unless the request says otherwise
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({}, True),
+        ({"parallel_tool_calls": None}, True),
+        ({"parallel_tool_calls": True}, True),
+        ({"parallel_tool_calls": False}, False),
+    ],
+    ids=["omitted", "null", "true", "false"],
+)
+def test_parallel_tool_calls_defaults_to_true_as_in_openai(fields, expected):
+    request = ResponsesRequest(model="m", input="hi", **fields)
+    response = ResponsesResponse.from_request(
+        request=request,
+        sampling_params=request.to_sampling_params(),
+        model_name="m",
+        created_time=0,
+        output=[],
+        status="completed",
+    )
+
+    assert request.parallel_tool_calls is expected, (
+        "parallel_tool_calls must default to true, as in the OpenAI API; only an explicit "
+        "false turns it off"
+    )
+    assert response.model_dump(mode="json")["parallel_tool_calls"] is expected, (
+        "the response must echo the request's parallel_tool_calls, true when the request "
+        "does not set it"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -863,3 +900,69 @@ def test_image_request_reaches_the_chat_messages(image_part):
             ],
         }
     ]
+
+
+def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
+    import base64
+    import io
+
+    import torch
+
+    buffer = io.BytesIO()
+    torch.save(embedding, buffer)
+    video = {
+        "type": "video_embeds",
+        "video_embeds": {
+            "data": base64.b64encode(buffer.getvalue()).decode(),
+            "video_grid_thw": [1, 4, 4],
+            "fps": 2.0,
+        },
+    }
+    describe = {"type": "text", "text": "Describe it."}
+    return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
+
+
+async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm.serve import responses_utils
+    from tensorrt_llm.serve.render import chat as render_chat
+
+    async def render(**kwargs):
+        return "rendered prompt"
+
+    monkeypatch.setattr(render_chat, "async_apply_chat_template", render)
+    monkeypatch.setattr(responses_utils, "rendered_hf_chat_template_source", lambda **_: None)
+    return await responses_utils._create_input_tokens(
+        request=request,
+        prev_response=None,
+        prev_msgs=[],
+        conversation_store=None,
+        enable_store=False,
+        tokenizer=Mock(),
+        model_config=SimpleNamespace(model_type="qwen3_vl"),
+        processor=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_reach_the_model_inputs(monkeypatch):
+    import torch
+
+    embedding = torch.randn(4, 8)
+    inputs = await _responses_inputs(monkeypatch, _video_embeds_request(embedding))
+    (item,) = inputs["multi_modal_embeddings"]["video"]
+    assert torch.equal(item.pop("mm_embeddings"), embedding)
+    assert item == {"video_grid_thw": [1, 4, 4], "fps": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
+    import torch
+
+    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+
+    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
+    with pytest.raises(ValueError, match="exceed the"):
+        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))

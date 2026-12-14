@@ -224,8 +224,9 @@ struct VmmDescSplitter
     /// output desc stays within a single registered memory region. Merging requires region
     /// metadata: a piece whose address misses the region map on either side is never merged,
     /// because two unknown regions are indistinguishable and a merge could cross a chunk or
-    /// registration boundary. With no region metadata the result is split-only. Non-kVRAM descs
-    /// pass through unchanged (no region info is available to bound the merge).
+    /// registration boundary. With no region metadata the result is split-only. For kDRAM pairs,
+    /// coalescing engages when enableCoalesce is true and both region maps are non-empty; other
+    /// non-kVRAM descs (or kDRAM without region metadata) pass through unchanged.
     /// @param enableCoalesce When false, only split at chunk boundaries without merging pieces.
     [[nodiscard]] static std::pair<MemoryDescs, MemoryDescs> splitAndCoalesceTransferDescs(MemoryDescs const& srcDescs,
         MemoryDescs const& dstDescs, VramRegionMap const& localRegionMap, VramRegionMap const& remoteRegionMap,
@@ -261,10 +262,12 @@ public:
     {
     }
 
-    AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {})
+    AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {},
+        std::vector<VramRegionMeta> dramRegions = {})
         : mBackendAgentDesc{std::move(backendAgentDesc)}
         , mVramRegions{std::move(vramRegions)}
         , mBounceHandshake{std::move(bounceHandshake)}
+        , mDramRegions{std::move(dramRegions)}
     {
     }
 
@@ -278,6 +281,18 @@ public:
         return mVramRegions;
     }
 
+    /// Optional registered DRAM regions advertised by this agent for safe contiguous DRAM coalescing.
+    /// This table is a point-in-time snapshot captured at getLocalAgentDesc(): registered host DRAM
+    /// layouts must remain stable for the lifetime of an exchanged AgentDesc. If host memory is
+    /// re-registered (especially at the same address/length with a new registration key, where NIXL
+    /// rejects an in-place loadRemoteMD() with NIXL_ERR_NOT_ALLOWED), callers must drain in-flight
+    /// transfers to that peer, call invalidateRemoteAgent(), and then call loadRemoteAgent() with
+    /// the freshly exchanged AgentDesc.
+    [[nodiscard]] std::vector<VramRegionMeta> const& getDramRegions() const noexcept
+    {
+        return mDramRegions;
+    }
+
     /// Optional NIXL-bounce capability handshake advertised by this agent.
     /// An opaque blob encoded/decoded by bounce::encodeHandshake/decodeHandshake: wire version,
     /// control-channel kind + endpoint, and effective region-size limits. It is empty when bounce is
@@ -288,8 +303,8 @@ public:
         return mBounceHandshake;
     }
 
-    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake) into an
-    /// opaque string.
+    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake + optional DRAM regions)
+    /// into an opaque string.
     [[nodiscard]] std::string serialize() const;
 
     /// Deserialize an opaque string back into an AgentDesc.
@@ -299,6 +314,7 @@ private:
     std::string mBackendAgentDesc;
     std::vector<VramRegionMeta> mVramRegions;
     std::string mBounceHandshake;
+    std::vector<VramRegionMeta> mDramRegions;
 };
 
 // `TransferOp` is an enumeration that represents the types of transfer operations.
@@ -393,6 +409,12 @@ public:
     {
         return {};
     }
+
+    /// Confirm that a terminal write has no outstanding bounce scatter into the destination.
+    [[nodiscard]] virtual bool waitForBounceScatterDrain(int64_t /*timeoutMs*/) const
+    {
+        return true;
+    }
 };
 
 struct BaseAgentConfig
@@ -419,6 +441,26 @@ struct BaseAgentConfig
     /// Precedence: this map > environment variable > built-in default. Ignored when
     /// agentBufferSizeMb == 0.
     std::unordered_map<std::string, std::string> bounceParams;
+    /// Progress thread event-wait timeout in microseconds (NIXL nixlAgentConfig::pthrDelay).
+    /// 0 (default) keeps NIXL's zero-timeout polling (e.g. latency-sensitive remote-KV cache);
+    /// a positive value lets the UCX progress thread wait in poll() for ceil(delay_us / 1000) ms
+    /// on armed worker event fds (note: LIBFABRIC sleeps for this duration after each idle pass).
+    /// Must be <= INT_MAX because NIXL's UCX progress thread casts it to int before poll().
+    uint64_t progressThreadDelayUs{0};
+    /// Total number of UCX workers passed to the UCX plugin's init1["num_workers"] parameter
+    /// (NIXL's nixlAgentConfig ignores its num_workers field). 0 (default) defers to
+    /// backendParams["num_workers"] if set, otherwise leaves the backend default unchanged.
+    /// Ignored with a one-time warning on backends without a num_workers parameter (e.g. LIBFABRIC).
+    uint32_t numWorkers{0};
+    /// Pin NIXL agent/backend initialization (and therefore spawned progress, listener, and UCX
+    /// threads) to the host NUMA node local to the active CUDA device, intersected with the calling
+    /// thread's current CPU affinity mask. Defaults to false so direct C++ callers and
+    /// worker-managed affinity policies (TLLM_NUMA_AWARE_WORKER_AFFINITY) keep control of thread
+    /// placement unless explicitly opted in.
+    bool enableNumaAffinity{false};
+    /// Optional explicit host NUMA node override when enableNumaAffinity is true. When unset, the
+    /// agent auto-detects the host NUMA node closest to the active CUDA device.
+    std::optional<int> numaNode{std::nullopt};
 };
 
 class BaseTransferAgent
