@@ -31,6 +31,7 @@ else:
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -40,7 +41,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     SpeculativeAcceptancePhase,
     get_pp_layers,
 )
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_pinned
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
@@ -352,13 +353,10 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
 
 
 def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tensor:
-    """Copy host slot IDs without synchronizing queued GPU work.
-
-    Each copy uses fresh pinned storage so later host writes cannot race it.
-    """
-    return torch.tensor(
-        slots, dtype=torch.long, pin_memory=device.type == "cuda" and prefer_pinned()
-    ).to(device, non_blocking=True)
+    """Upload the slots needed immediately for reset, relocation or snapshot handling."""
+    return device_copy.upload(
+        device_copy.CopySite.RECURRENT_SLOT_IDS, slots, dtype=torch.long, device=device
+    )
 
 
 def _get_mamba_hybrid_pool_size(max_batch_size: int, mapping: Mapping) -> int:

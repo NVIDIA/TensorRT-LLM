@@ -39,6 +39,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     validate_kda_replay_sleep,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     unwrap_glm5_next_text_config,
@@ -545,17 +546,20 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         if not active_requests:
             return
         device = replay.prev_num_accepted_tokens.device
-        replay_indices = torch.tensor(
+        replay_indices = device_copy.upload(
+            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
             self.get_replay_state_indices([request.py_request_id for request in active_requests]),
             dtype=torch.int32,
             device=device,
         )
-        accepted_drafts = torch.tensor(
+        accepted_drafts = device_copy.upload(
+            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
             [request.py_num_accepted_draft_tokens for request in active_requests],
             dtype=torch.int32,
             device=device,
         )
-        is_dummy_request = torch.tensor(
+        is_dummy_request = device_copy.upload(
+            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
             [dummy_map.get(request.py_request_id, False) for request in active_requests],
             dtype=torch.bool,
             device=device,

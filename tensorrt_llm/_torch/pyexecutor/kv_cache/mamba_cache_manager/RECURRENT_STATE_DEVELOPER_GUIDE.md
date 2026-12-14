@@ -320,6 +320,32 @@ last pipeline rank whatever layers that rank holds and reads `mamba_metadata.sta
 calling `update_mamba_states`, and GLM5Next's kpool attention keeps its block tables on the
 metadata object.
 
+### Per-step uploads
+
+The V2 manager prepares state slots and dummy flags in scheduled order. A forward can reorder
+the requests or add padding. Its metadata looks up the slots in forward order and the manager
+refreshes the dummy mask when the effective flags change. Private replay slots can move even
+when the state slots stay fixed.
+
+The [copy plan](../../../../../docs/source/developer-guide/device-copy-plan.md) controls when
+each named upload lands. Keep the following readers in mind when opting a model into merging.
+
+| Shared copy sites | First possible reader |
+|---|---|
+| `RECURRENT_STATE_INDICES`, `RECURRENT_REGION_INDICES` | Context reset during resource preparation |
+| `RECURRENT_DUMMY_MASK` | The mixer or the acceptance step, in forward order |
+| `RECURRENT_SLOT_IDS`, `KDA_SLOT_SEEDS` | Slot reset, relocation or seed assignment in the caller |
+| `KDA_DRAFT_ACCEPTANCE` | Host-drafted replay bookkeeping |
+| `KDA_SNAPSHOT` | KDA prefill's snapshot writes |
+| `RECURRENT_METADATA_INDICES`, `RECURRENT_REPLAY_INDICES` | Decode alignment, slot pairing or replay work items inside metadata preparation |
+| `RECURRENT_HAS_INITIAL_STATES`, `GDN_INFORWARD_SPLIT`, `KDA_SCHEDULE` | Prefill kernels in the forward |
+
+The engine and the Kimi K3 and K3.1 targets use the same `KdaPrefillSchedule`. K3.1 targets
+that run their own verify read aligned indices instead of interleaved MTP slot pairs.
+
+Leave early reads on the eager path or ensure each merged write lands before its first reader.
+An unchanged upload can skip its barrier. Run with `TLLM_DEVICE_COPY_CHECK=1` to check the plan.
+
 ### Warmup and CUDA graphs
 
 Decoder warmup and the CUDA-graph runner read these declarations:

@@ -22,7 +22,8 @@ from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     build_replay_work_items,
     snapshot_gdn_mtp_replay_work_items,
 )
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 
 from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
@@ -122,6 +123,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         # cache manager's staging capacity).
         self.inforward_split: InforwardSnapshotSplit | None = None
         self._inforward_split_buf: torch.Tensor | None = None
+        self._inforward_split_host: torch.Tensor | None = None
         self._inforward_split_offsets: list[int] = []
 
         # Each request's replay slot (see ReplaySlotIndices) and the replay
@@ -159,6 +161,8 @@ class GDNMambaMetadata(Mamba2Metadata):
         )
         num_decodes = batch_size - num_contexts
         if num_contexts > 0 and num_decodes > 0:
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
             self.state_indices_decode[:num_decodes].copy_(
                 self.state_indices[num_contexts:batch_size], non_blocking=True
             )
@@ -213,6 +217,9 @@ class GDNMambaMetadata(Mamba2Metadata):
         # FlashInfer ring replay folds in-kernel and never reads work items.
         if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
             return
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            device_copy.expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
         if getattr(kv_cache_manager, "use_gdn_mtp_replay", False):
             snapshot_gdn_mtp_replay_work_items(
                 self.state_indices[num_contexts:batch_size],
@@ -321,17 +328,19 @@ class GDNMambaMetadata(Mamba2Metadata):
                 width * rows_cap,
             )
             self._inforward_split_offsets = [0, *itertools.accumulate(capacity)]
-            self._inforward_split_buf = torch.zeros(
-                self._inforward_split_offsets[-1], dtype=torch.long, device="cuda"
-            )
+            size = self._inforward_split_offsets[-1]
+            self._inforward_split_host = torch.zeros(size, dtype=torch.long, device="cpu")
+            self._inforward_split_buf = torch.zeros(size, dtype=torch.long, device="cuda")
         offsets = self._inforward_split_offsets
-        flat = [0] * offsets[-1]
+        flat = self._inforward_split_host.numpy()
+        flat.fill(0)
         for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets):
             flat[start : start + len(vals[name])] = vals[name]
-        # One upload through a fresh pinned tensor: no later host write can
-        # race the copy.
-        self._inforward_split_buf.copy_(
-            torch.tensor(flat, dtype=torch.long, pin_memory=prefer_pinned()), non_blocking=True
+        device_copy.copy(
+            CopySite.GDN_INFORWARD_SPLIT,
+            self._inforward_split_buf,
+            self._inforward_split_host,
+            snapshot=device_copy.snapshot_host,
         )
         views = {
             name: self._inforward_split_buf[start : start + len(vals[name])]

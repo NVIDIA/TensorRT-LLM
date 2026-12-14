@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -122,6 +123,19 @@ class CopySite(CopySiteEnum):
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
+    # Recurrent pool slots follow allocation order, metadata slots follow the forward's row order.
+    RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
+    RECURRENT_DUMMY_MASK = ("recurrent.dummy_mask", Direction.H2D)
+    RECURRENT_REGION_INDICES = ("recurrent.region_indices", Direction.H2D)
+    RECURRENT_METADATA_INDICES = ("recurrent.metadata_indices", Direction.H2D)
+    RECURRENT_REPLAY_INDICES = ("recurrent.replay_indices", Direction.H2D)
+    RECURRENT_HAS_INITIAL_STATES = ("recurrent.has_initial_states", Direction.H2D)
+    GDN_INFORWARD_SPLIT = ("recurrent.gdn_inforward_split", Direction.H2D)
+    KDA_SCHEDULE = ("recurrent.kda_schedule", Direction.H2D)
+    RECURRENT_SLOT_IDS = ("recurrent.slot_ids", Direction.H2D)
+    KDA_SNAPSHOT = ("recurrent.kda_snapshot", Direction.H2D)
+    KDA_DRAFT_ACCEPTANCE = ("recurrent.kda_draft_acceptance", Direction.H2D)
+    KDA_SLOT_SEEDS = ("recurrent.kda_slot_seeds", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
@@ -946,6 +960,25 @@ def current() -> Optional[DeviceCopier]:
     return _active.get()
 
 
+def upload(
+    site: CopySiteEnum, values: Sequence[int], *, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Upload a one-shot vector whose storage belongs to this batch."""
+    host = torch.tensor(
+        values, dtype=dtype, device="cpu", pin_memory=device.type == "cuda" and prefer_pinned()
+    )
+    if device.type == "cpu":
+        return host
+    dst = torch.empty_like(host, device=device)
+    copy(site, dst, host)
+    return dst
+
+
+def snapshot_host(src: torch.Tensor) -> torch.Tensor:
+    """Take an eager upload's private snapshot of a reusable CPU workspace."""
+    return torch.empty_like(src, device="cpu", pin_memory=prefer_pinned()).copy_(src)
+
+
 def copy(
     site: CopySiteEnum,
     dst: torch.Tensor,
@@ -1120,6 +1153,11 @@ class DeviceCopyBuffer:
         return self._site
 
     @property
+    def can_reuse(self) -> bool:
+        """Whether an owner that knows its inputs are unchanged may reuse the previous upload."""
+        return self._last_host_values is not None and not _capturing(self._tensor)
+
+    @property
     def host_values(self) -> Optional[torch.Tensor]:
         """Last recorded host values, reshaped to the submitted view; callers must not mutate them."""
         if self._last_host_values is None:
@@ -1142,19 +1180,19 @@ class DeviceCopyBuffer:
         and invalidate the record if the submission is discarded or another writer intervenes.
         """
         last = self._last_host_values
-        flat = host.reshape(-1)
+        flat = host if host.ndim == 1 else host.reshape(-1)
         return (
             last is not None
             and key == self._copy_key
             and last.dtype == host.dtype
             and (not exact or self._last_host_shape == host.shape)
             and last.numel() >= flat.numel()
-            and torch.equal(last[: flat.numel()], flat)
+            and torch.equal(last if last.numel() == flat.numel() else last[: flat.numel()], flat)
         )
 
     def record(self, host: torch.Tensor, *, key: object = None) -> None:
         """Remember the inputs of a copy issued by this buffer or a specialized copy path."""
-        flat = host.reshape(-1)
+        flat = host if host.ndim == 1 else host.reshape(-1)
         last = self._last_host_values
         if (
             last is None
@@ -1203,8 +1241,10 @@ class DeviceCopyBuffer:
         if site is None:
             raise ValueError("a record-only DeviceCopyBuffer (site=None) does not issue copies")
         if view is None:
-            src = host.reshape(-1)
-            dst = self._tensor.view(-1)[: src.numel()]
+            src = host if host.ndim == 1 else host.reshape(-1)
+            dst = self._tensor
+            if dst.ndim != 1 or dst.numel() != src.numel():
+                dst = dst.view(-1)[: src.numel()]
             key, exact = None, False
             if self._tail is not None and src.numel() > self._tail[1]:
                 self._tail = None

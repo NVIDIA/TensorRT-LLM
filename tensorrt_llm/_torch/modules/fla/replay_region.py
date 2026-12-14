@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
     _read_guard_page_setting,
@@ -140,6 +140,7 @@ class GDNReplayRegion:
         if self.group_id is not None:
             self._indices = DeviceCopyBuffer(
                 torch.zeros(batch_capacity, dtype=torch.int32, device=device),
+                site=CopySite.RECURRENT_REGION_INDICES,
                 pin_memory=prefer_pinned(),
             )
             self._host_indices = torch.zeros(
@@ -196,12 +197,17 @@ class GDNReplayRegion:
             raise RuntimeError("GDN replay request has no resident replay slot")
         key = (tuple(req.py_request_id for req in requests), tuple(slots))
         # Replay pages can move while the recurrent slots remain unchanged.
-        if skip_unchanged and key == self._last_index_key:
+        if (
+            skip_unchanged
+            and key == self._last_index_key
+            and (self._indices is None or self._indices.can_reuse)
+        ):
             return
-        self._last_index_key = key
+        self._last_index_key = None
         if self._indices is not None:
-            self._host_indices.zero_()
-            self._host_indices[: len(slots)] = torch.tensor(slots, dtype=torch.int32, device="cpu")
+            host = self._host_indices.numpy()
+            host[: len(slots)] = slots
+            host[len(slots) :] = 0
             self._indices.update(self._host_indices)
         for req, slot in zip(requests, slots):
             self._request_indices[req.py_request_id] = slot
@@ -215,6 +221,7 @@ class GDNReplayRegion:
         if fresh:
             self.state.reset_replay_slots(_host_slots_to_device(fresh, state_indices.device))
         self._initialized_requests.update(req.py_request_id for req in requests)
+        self._last_index_key = key
 
     def reset_context(
         self, num_contexts: int, state_indices: torch.Tensor, host_state_indices: torch.Tensor

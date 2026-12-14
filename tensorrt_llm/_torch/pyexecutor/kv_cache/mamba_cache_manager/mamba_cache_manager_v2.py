@@ -33,14 +33,14 @@ from typing import (
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
-
 if sys.version_info[:2] >= (3, 12):
     from typing import override
 else:
     from typing_extensions import override
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     BlockReusePolicy,
@@ -163,7 +163,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # Whether a decode step whose requests, SSM base blocks and dummy flags all
     # match the last upload keeps the uploaded state indices and dummy mask
     # without rebuilding them.
-    _skips_steady_state_index_upload = False
+    _skips_steady_state_index_upload = True
+    _steady_state_index_key: tuple[list[int], list[int], list[bool]] | None = None
     # Recurrent snapshots use their own commit/history endpoints without draft backoff.
     _supports_reuse_match_backoff = False
     # get_layer_masks() returns an all-False mamba mask for a draft pool, so
@@ -1186,15 +1187,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         }
         self._request_id_to_state_index = {}
         self._request_id_to_is_dummy = {}
-        # (request ids, SSM base blocks, dummy flags) of the last upload while
-        # it is known to be current.
-        self._steady_state_index_key: (
-            Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[bool, ...]] | None
-        ) = None
+        self._steady_state_index_key = None
 
         state_index_capacity = self.max_batch_size + self._num_reserved_dummy_slots
         self._state_indices_buffer = DeviceCopyBuffer(
             torch.zeros([state_index_capacity], dtype=torch.int32, device="cuda"),
+            site=CopySite.RECURRENT_STATE_INDICES,
             pin_memory=prefer_pinned(),
         )
         self._host_state_indices = torch.zeros(
@@ -1203,6 +1201,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         self._dummy_request_mask_buffer = DeviceCopyBuffer(
             torch.zeros(state_index_capacity, dtype=torch.bool, device="cuda"),
+            site=CopySite.RECURRENT_DUMMY_MASK,
             pin_memory=prefer_pinned(),
         )
         self._dummy_request_mask_host = torch.zeros(
@@ -1518,81 +1517,49 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     ) -> None:
         if self.local_num_mamba_layers == 0:
             return
-        generation_requests = requests[num_contexts:]
-        old_state_values = [
-            self._request_id_to_state_index.get(request.py_request_id, -1)
-            for request in generation_requests
-        ]
         n = len(requests)
         assert n <= self._host_state_indices.shape[0], (
             f"State-index batch size {n} exceeds max_batch_size {self._host_state_indices.shape[0]}"
         )
-        if self._skips_steady_state_index_upload:
-            if n > 0 and self._is_steady_state_index_batch(requests):
-                return
-        self._host_state_indices.zero_()
-        if n > 0:
-            for i, req in enumerate(requests):
-                kv_cache = self.kv_cache_map.get(req.py_request_id)
-                if kv_cache is None:
-                    raise RuntimeError(f"Missing V2 KV cache for request {req.py_request_id}")
-                base_index = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
-                if base_index < 0:
-                    raise RuntimeError(
-                        f"Invalid SSM state block index {base_index} for "
-                        f"request {req.py_request_id}"
-                    )
-                self._host_state_indices[i] = base_index
+        request_ids = [req.py_request_id for req in requests]
+        slots = []
+        for rid in request_ids:
+            kv_cache = self.kv_cache_map.get(rid)
+            if kv_cache is None:
+                raise RuntimeError(f"Missing V2 KV cache for request {rid}")
+            slot = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
+            if slot < 0:
+                raise RuntimeError(f"Invalid SSM state block index {slot} for request {rid}")
+            slots.append(slot)
 
         is_dummy = [req.is_dummy for req in requests]
+        key = (request_ids, slots, is_dummy)
+        if (
+            self._skips_steady_state_index_upload
+            and n
+            and key == self._steady_state_index_key
+            and self._state_indices_buffer.can_reuse
+            and self._dummy_request_mask_buffer.can_reuse
+        ):
+            return
+
+        old_slots = [
+            self._request_id_to_state_index.get(rid, -1) for rid in request_ids[num_contexts:]
+        ]
+        self._steady_state_index_key = None
+        host = self._host_state_indices.numpy()
+        host[:n] = slots
+        host[n:] = 0
         if not self._upload_state_indices_and_dummy_mask(is_dummy):
             self._state_indices_buffer.update(self._host_state_indices)
             self._refresh_dummy_request_mask(is_dummy)
-        state_values = self._host_state_indices[:n].tolist()
-        for req, value, dummy in zip(requests, state_values, is_dummy):
-            self._request_id_to_state_index[req.py_request_id] = value
-            self._request_id_to_is_dummy[req.py_request_id] = dummy
-
-        new_state_values = [
-            self._request_id_to_state_index[request.py_request_id]
-            for request in generation_requests
-        ]
-        self._on_state_slots_relocated(old_state_values, new_state_values)
+        self._request_id_to_state_index.update(zip(request_ids, slots))
+        self._request_id_to_is_dummy.update(zip(request_ids, is_dummy))
+        self._on_state_slots_relocated(old_slots, slots[num_contexts:])
+        self._steady_state_index_key = key
 
     def _on_state_slots_relocated(self, old_slots: list[int], new_slots: list[int]) -> None:
         """Allow model-owned scratch state to follow the updated slot mapping."""
-
-    def _is_steady_state_index_batch(self, requests: List[LlmRequest]) -> bool:
-        """Whether the last upload (same requests, SSM base blocks and dummy flags) still holds.
-
-        Records the batch as the new reference otherwise.
-        """
-        base_indices = []
-        for req in requests:
-            kv_cache = self.kv_cache_map.get(req.py_request_id)
-            if kv_cache is None:
-                self._steady_state_index_key = None
-                return False
-            base_indices.append(kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id))
-        if min(base_indices) < 0:
-            self._steady_state_index_key = None
-            return False
-        key = (
-            tuple(req.py_request_id for req in requests),
-            tuple(base_indices),
-            tuple(req.is_dummy for req in requests),
-        )
-        # Request ids recur (warmup and CUDA-graph dummies are freed and re-added
-        # under the same id), so the per-request maps, which free_resources()
-        # prunes, are checked as well.
-        if key == self._steady_state_index_key and all(
-            self._request_id_to_state_index.get(req.py_request_id) == base
-            and self._request_id_to_is_dummy.get(req.py_request_id) == req.is_dummy
-            for req, base in zip(requests, base_indices)
-        ):
-            return True
-        self._steady_state_index_key = key
-        return False
 
     def _reset_context_mamba_slots(self, num_contexts: int) -> None:
         if num_contexts and self._speculative_state is not None:
@@ -1602,6 +1569,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             )
 
     def _refresh_dummy_request_mask(self, is_dummy: list[bool]) -> None:
+        self._steady_state_index_key = None
         self._fill_dummy_request_mask_host(is_dummy)
         self._dummy_request_mask_buffer.update(self._dummy_request_mask_host)
 
@@ -1609,9 +1577,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         count = len(is_dummy)
         if count > self._dummy_request_mask_host.shape[0]:
             raise ValueError("Dummy-request batch exceeds state-index capacity")
-        self._dummy_request_mask_host.zero_()
-        if count:
-            self._dummy_request_mask_host[:count].copy_(torch.tensor(is_dummy, dtype=torch.bool))
+        host = self._dummy_request_mask_host.numpy()
+        host[:count] = is_dummy
+        host[count:] = False
 
     def _upload_state_indices_and_dummy_mask(self, is_dummy: list[bool]) -> bool:
         """Upload the state indices and the dummy-request mask another way.
@@ -1637,14 +1605,28 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             return self.cuda_state_indices
         if request_ids is not None:
             indices = [self._request_id_to_state_index[rid] for rid in request_ids]
+            assert is_padding is None or len(request_ids) == len(is_padding)
+            # The forward can reorder requests or add graph padding after scheduling.
+            key = self._steady_state_index_key
+            if (
+                key is not None
+                and isinstance(request_ids, list)
+                and request_ids == key[0]
+                and (is_padding is None or not any(is_padding))
+                and not device_copy.CHECK_MODE
+                and self._dummy_request_mask_buffer.can_reuse
+            ):
+                return indices
             if is_padding is None:
                 is_padding = [False] * len(request_ids)
-            assert len(request_ids) == len(is_padding)
             is_dummy = [
                 self._request_id_to_is_dummy.get(rid, False) or padding
                 for rid, padding in zip(request_ids, is_padding)
             ]
-            self._refresh_dummy_request_mask(is_dummy)
+            if key is not None and is_dummy == key[2]:
+                self._dummy_request_mask_buffer.update(self._dummy_request_mask_host)
+            else:
+                self._refresh_dummy_request_mask(is_dummy)
             return indices
         return self.cuda_state_indices
 
@@ -2137,6 +2119,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._recurrent_buffers.clear()
         self.all_ssm_states = []
         self.all_conv_states = []
+        self._steady_state_index_key = None
         self._dummy_request_mask_buffer = None
         self._dummy_request_mask_host = None
         self._generation_state_indices = None

@@ -19,6 +19,7 @@ if sys.version_info[:2] >= (3, 12):
 else:
     from typing_extensions import override
 
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
@@ -812,7 +813,8 @@ class KDAReplayState:
             for slot in host_slots
         ]
         slots = _host_slots_to_device(host_slots, self.rand_seed.device)
-        self.rand_seed[slots] = torch.tensor(
+        self.rand_seed[slots] = device_copy.upload(
+            device_copy.CopySite.KDA_SLOT_SEEDS,
             seeds,
             dtype=torch.int64,
             device=self.rand_seed.device,
@@ -2246,17 +2248,20 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         if not active_requests:
             return
         device = replay.prev_num_accepted_tokens.device
-        replay_indices = torch.tensor(
+        replay_indices = device_copy.upload(
+            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
             self.get_replay_state_indices([request.py_request_id for request in active_requests]),
             dtype=torch.int32,
             device=device,
         )
-        accepted_drafts = torch.tensor(
+        accepted_drafts = device_copy.upload(
+            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
             [request.py_num_accepted_draft_tokens for request in active_requests],
             dtype=torch.int32,
             device=device,
         )
-        is_dummy_request = torch.tensor(
+        is_dummy_request = device_copy.upload(
+            device_copy.CopySite.KDA_DRAFT_ACCEPTANCE,
             [dummy_map.get(request.py_request_id, False) for request in active_requests],
             dtype=torch.bool,
             device=device,
