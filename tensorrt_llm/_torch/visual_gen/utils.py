@@ -110,10 +110,17 @@ def synchronize_media_prepare_status(exc: Exception | None) -> None:
     the hybrid (``cpu:gloo``) process group carries it even when the failure
     was CUDA/NVDEC initialization. Converges *caught* failures only — a fatal
     process or context death is beyond its reach.
+
+    The re-raise clears this frame's reference to ``exc``, so the exception's
+    traceback does not keep this frame, and the exception with it, alive in a
+    reference cycle until the cyclic garbage collector runs.
     """
     if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
         if exc is not None:
-            raise exc
+            try:
+                raise exc
+            finally:
+                exc = None
         return
 
     healthy_sentinel = 2**31 - 1
@@ -130,7 +137,10 @@ def synchronize_media_prepare_status(exc: Exception | None) -> None:
     dist.broadcast_object_list(payload, src=failing_rank)
 
     if exc is not None:
-        raise exc
+        try:
+            raise exc
+        finally:
+            exc = None
     kind, message = payload[0]
     message = f"[rank {failing_rank}] {message}"
     if kind == "client":
