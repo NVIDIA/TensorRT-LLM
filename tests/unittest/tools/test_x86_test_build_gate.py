@@ -68,8 +68,13 @@ def test_tests_start_on_the_marker_or_when_the_build_ends() -> None:
     track = _x86_track(L0_PARENT)
     assert "globalVars + [(ANNOUNCE_TEST_BUILD): true]" in track
     # Without the marker, the tests start when the build job ends, as the sequential path does.
-    assert "buildState.done || x86TestBuildAnnounced()" in track
-    assert 'if (x86TestBuildAnnounced() || buildState.status == "SUCCESS") {' in track
+    assert "announced = x86TestBuildAnnounced()\n" in track
+    assert "return announced || buildState.done\n" in track
+    assert 'if (announced || buildState.status == "SUCCESS") {' in track
+    # The tests decide on what the wait saw: reading the description again could miss a
+    # marker that a rewrite dropped, and skip the tests while the build still runs.
+    tests_branch = track[track.index('"x86_64 tests": {') :]
+    assert tests_branch.count("x86TestBuildAnnounced()") == 1
     sequential = track[track.index("if (!testsOnTestBuild) {") :]
     assert sequential.index("runBuild()") < sequential.index(
         'runTests(buildState.status == "UNSTABLE")'

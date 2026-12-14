@@ -3116,12 +3116,17 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 parallel(
                     "x86_64 build": runBuild,
                     "x86_64 tests": {
+                        // Decide on what the wait saw. The description can be rewritten while
+                        // the build runs, so a second read could miss a marker already seen
+                        // and skip the tests.
+                        def announced = false
                         waitUntil(initialRecurrencePeriod: 15000) {
-                            buildState.done || x86TestBuildAnnounced()
+                            announced = x86TestBuildAnnounced()
+                            return announced || buildState.done
                         }
                         // A build that succeeded has uploaded the tarballs even when its
                         // announcement did not reach this description.
-                        if (x86TestBuildAnnounced() || buildState.status == "SUCCESS") {
+                        if (announced || buildState.status == "SUCCESS") {
                             runTests(false)
                         } else if (buildState.status == "UNSTABLE") {
                             runTests(true)
