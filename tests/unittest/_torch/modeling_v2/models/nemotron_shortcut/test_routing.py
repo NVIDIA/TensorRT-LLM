@@ -411,6 +411,19 @@ def test_rejects_unsupported_online_expert_placement(
         _route(quant, world, moe_tp, **kwargs)
 
 
+def test_rejects_online_layout_outside_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing
+
+    monkeypatch.setitem(
+        routing._ONLINE_EPLB_LAYOUTS,
+        ((10, 3), QuantAlgo.MIXED_PRECISION),
+        frozenset({(4, False, 1, 4)}),
+    )
+    lb = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="not validated"):
+        _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=lb, capability=(10, 3))
+
+
 def test_allreduce_strategy_and_disabled_mm_encoder() -> None:
     for strategy in ("UB", "LOWPRECISION"):
         with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
