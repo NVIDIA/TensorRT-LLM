@@ -1262,6 +1262,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Precomputed rows for some prompt positions; read-only and shared
         # with child requests.
         self.py_prompt_embeds: Optional[PromptEmbeds] = None
+        # Optional prefix block length P for two-block bidirectional full attention.
+        self.py_attention_block_prefix_len: Optional[int] = None
         # The V2 KV cache manager's per-row block keys, filled on first use:
         # (row positions, per-row keys or None).
         self.py_prompt_embeds_key_memo: Optional[tuple[
@@ -1702,6 +1704,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         child.py_conversation_params = deepcopy(self.py_conversation_params)
         child.py_kv_hints = self.py_kv_hints
         child.py_prompt_embeds = self.py_prompt_embeds
+        child.py_attention_block_prefix_len = self.py_attention_block_prefix_len
         child.py_uncached_prefill_tokens = self.py_uncached_prefill_tokens
         child.py_disable_speculative_decoding = self.py_disable_speculative_decoding
         child.is_attention_dp_dummy = self.is_attention_dp_dummy
@@ -2316,6 +2319,7 @@ def executor_request_to_llm_request(
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints
     llm_request.py_prompt_embeds = inputs.prompt_embeds
+    llm_request.py_attention_block_prefix_len = inputs.attention_block_prefix_len
     llm_request.py_prompt_token_bound = prompt_token_bound
     if child_req_ids:
         for child_id in child_req_ids:

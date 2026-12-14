@@ -427,6 +427,7 @@ class PreprocessedInputs:
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
     prompt_embeds: Optional[PromptEmbeds] = None
+    attention_block_prefix_len: Optional[int] = None
 
 
 def _read_config_eos_token_id(
@@ -1255,6 +1256,23 @@ class BaseLLM:
                     sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
+            attention_block_prefix_len = None
+            if isinstance(inputs, dict) and inputs.get(
+                    "attention_block_prefix_len") is not None:
+                attention_block_prefix_len = inputs[
+                    "attention_block_prefix_len"]
+                if (not isinstance(attention_block_prefix_len, int)
+                        or isinstance(attention_block_prefix_len, bool)
+                        or attention_block_prefix_len <= 0):
+                    raise ValueError(
+                        "attention_block_prefix_len must be a positive integer."
+                    )
+                inputs = {
+                    k: v
+                    for k, v in inputs.items()
+                    if k != "attention_block_prefix_len"
+                }
+
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
@@ -1265,6 +1283,14 @@ class BaseLLM:
             if isinstance(inputs, PreprocessedInputs):
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
+                if inputs.attention_block_prefix_len is not None:
+                    attention_block_prefix_len = inputs.attention_block_prefix_len
+                    if (not isinstance(attention_block_prefix_len, int)
+                            or isinstance(attention_block_prefix_len, bool)
+                            or attention_block_prefix_len <= 0):
+                        raise ValueError(
+                            "attention_block_prefix_len must be a positive integer."
+                        )
                 if inputs.prompt_embeds is not None:
                     _check_prompt_embeds_execution_mode(self)
                     prompt_embeds = _resnapshot_prompt_embeds(
@@ -1359,6 +1385,11 @@ class BaseLLM:
             if _postproc_params:
                 _postproc_params.postproc_args.num_prompt_tokens = len(
                     prompt_token_ids)
+            if (attention_block_prefix_len is not None
+                    and attention_block_prefix_len > len(prompt_token_ids)):
+                raise ValueError(
+                    f"attention_block_prefix_len ({attention_block_prefix_len}) "
+                    f"exceeds prompt length ({len(prompt_token_ids)}).")
         except BaseException:
             _release_unsubmitted_exports(multimodal_params,
                                          disaggregated_params)
@@ -1382,6 +1413,7 @@ class BaseLLM:
             priority=priority,
             kv_hints=kv_hints,
             prompt_embeds=prompt_embeds,
+            attention_block_prefix_len=attention_block_prefix_len,
         )
 
         if sampling_params.return_perf_metrics:
@@ -1726,6 +1758,22 @@ class BaseLLM:
         multimodal_params = None
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
+            attention_block_prefix_len = None
+            if isinstance(inputs, dict) and inputs.get(
+                    "attention_block_prefix_len") is not None:
+                attention_block_prefix_len = inputs[
+                    "attention_block_prefix_len"]
+                if (not isinstance(attention_block_prefix_len, int)
+                        or isinstance(attention_block_prefix_len, bool)
+                        or attention_block_prefix_len <= 0):
+                    raise ValueError(
+                        "attention_block_prefix_len must be a positive integer."
+                    )
+                inputs = {
+                    k: v
+                    for k, v in inputs.items()
+                    if k != "attention_block_prefix_len"
+                }
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
@@ -1743,6 +1791,11 @@ class BaseLLM:
                                                      submitted_ids,
                                                      prompt_token_ids,
                                                      multimodal_params)
+            if (attention_block_prefix_len is not None
+                    and attention_block_prefix_len > len(prompt_token_ids)):
+                raise ValueError(
+                    f"attention_block_prefix_len ({attention_block_prefix_len}) "
+                    f"exceeds prompt length ({len(prompt_token_ids)}).")
         except BaseException:
             _release_unsubmitted_exports(multimodal_params,
                                          disaggregated_params)
@@ -1753,6 +1806,7 @@ class BaseLLM:
             multimodal_params=multimodal_params,
             encoder_input_token_ids=encoder_input_token_ids,
             prompt_embeds=prompt_embeds,
+            attention_block_prefix_len=attention_block_prefix_len,
         )
 
     @set_api_status("prototype")

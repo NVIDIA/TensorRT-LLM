@@ -2001,6 +2001,21 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if self.enable_block_reuse and self._waiter_snapshot_points:
             for request in requests:
                 self._merge_waiter_snapshot_points(request)
+        if self.enable_block_reuse and not getattr(self, "is_draft", False):
+            for request in requests:
+                prefix_len = getattr(request, "py_attention_block_prefix_len", None)
+                orig_len = getattr(request, "orig_prompt_len", request.prompt_len)
+                if (
+                    isinstance(prefix_len, int)
+                    and not isinstance(prefix_len, bool)
+                    and 0 < prefix_len <= orig_len
+                ):
+                    # Under two-block bidirectional attention, Block 0 [0, P) is the exact
+                    # reusable prefix ceiling (including P == orig_len during recompute);
+                    # snapshot strictly at P so neither Block 1 nor causal replay tails are
+                    # published as reusable bidirectional state.
+                    request.expect_snapshot_points = [prefix_len]
+                    self._align_snapshot_points(request)
 
     @override
     def _can_share_inflight_prefix(self) -> bool:
@@ -2022,6 +2037,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         block = self._snapshot_alignment_block()
         if block is not None:
             num_tokens = num_tokens // block * block
+        prefix_len = getattr(owner, "py_attention_block_prefix_len", None)
+        if (
+            isinstance(prefix_len, int)
+            and not isinstance(prefix_len, bool)
+            and prefix_len > 0
+            and num_tokens > prefix_len
+        ):
+            return False
         return self._add_waiter_snapshot_point(owner, num_tokens)
 
     def _snapshot_alignment_block(self) -> Optional[int]:

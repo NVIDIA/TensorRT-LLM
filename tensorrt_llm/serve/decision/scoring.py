@@ -41,6 +41,13 @@ from tensorrt_llm.serve.render.decisions import (
     render_generation_decisions,
     resolve_template_source,
 )
+from tensorrt_llm.serve.render.mammoth_decision import (
+    MAMMOTH_MAX_SEQ_LEN,
+    MAMMOTH_SYSTEM_PROMPT,
+    load_mammoth_decision_config,
+    render_mammoth_decisions,
+    verify_mammoth_slots,
+)
 from tensorrt_llm.serve.render.pplx_decision import (
     _PPLX_SYSTEM,
     PPLX_DECIDER_ARCHITECTURE,
@@ -60,6 +67,7 @@ __all__ = [
     "DecisionReadout",
     "DecisionRequestError",
     "GenerationLogitsReadout",
+    "MammothReadout",
     "PplxHeadReadout",
     "ReadQuestion",
     "ReadResult",
@@ -177,7 +185,18 @@ async def _generate_read(
         add_special_tokens=False,
         ignore_eos=True,
     )
-    request = server.generator.generate_async(row.token_ids, params)
+    prompt_input: Any = (
+        {
+            "prompt_token_ids": row.token_ids,
+            "attention_block_prefix_len": row.attention_block_prefix_len,
+        }
+        if row.attention_block_prefix_len is not None
+        else row.token_ids
+    )
+    if row.cache_salt is not None:
+        request = server.generator.generate_async(prompt_input, params, cache_salt=row.cache_salt)
+    else:
+        request = server.generator.generate_async(prompt_input, params)
     try:
         result = await request
     except asyncio.CancelledError:
@@ -192,7 +211,7 @@ async def _generate_read(
     if row.label_groups is not None:
         probabilities = _grouped_distribution(logits, row.label_groups)
     else:
-        probabilities = _distribution(logits, row.label_ids, 1.0)
+        probabilities = _distribution(logits, row.label_ids, row.temperature)
     top_val, top_idx = torch.max(logits, dim=0)
     if not torch.isfinite(top_val):
         raise RuntimeError("the model returned a non-finite vocabulary distribution")
@@ -256,8 +275,10 @@ class GenerationLogitsReadout(DecisionReadout):
     max_choices: int = 255
 
     @classmethod
-    def unavailable_reason(cls, server: OpenAIServer, res: RenderResources) -> str | None:
-        """Return why ``server`` cannot serve generation-logit decision reads, or ``None``."""
+    def _capability_unavailable_reason(
+        cls, server: OpenAIServer, res: RenderResources
+    ) -> str | None:
+        """Return template-independent reasons ``server`` cannot serve generation-logit reads."""
         if getattr(server, "use_harmony", False) or getattr(server, "tokenizer", None) is None:
             return "Harmony or tokenizer-less server"
         unavailable = res.extension.decision_unavailable_reason()
@@ -284,6 +305,14 @@ class GenerationLogitsReadout(DecisionReadout):
             return (
                 f"decision reads run at beam width 1 and this server requires {args.max_beam_width}"
             )
+        return None
+
+    @classmethod
+    def unavailable_reason(cls, server: OpenAIServer, res: RenderResources) -> str | None:
+        """Return why ``server`` cannot serve generation-logit decision reads, or ``None``."""
+        reason = cls._capability_unavailable_reason(server, res)
+        if reason is not None:
+            return reason
         try:
             probe_decision_template(res)
         except (ValueError, TypeError, jinja2.TemplateError) as exc:
@@ -421,6 +450,123 @@ class PplxHeadReadout(DecisionReadout):
         return await _pplx_read(server, row, self.config)
 
 
+@dataclass(frozen=True)
+class MammothReadout(DecisionReadout):
+    """Read calibrated candidate probabilities from a Mammoth-1 block-bidirectional checkpoint."""
+
+    slot_ids: list[int]
+    temperatures: dict[str, float] = field(default_factory=dict)
+    max_context: int = MAMMOTH_MAX_SEQ_LEN
+    max_prompt_tokens: int = MAMMOTH_MAX_SEQ_LEN
+    control_pattern: re.Pattern[str] | None = field(default=None, compare=False, repr=False)
+    control_pattern_ready: bool = field(default=False, compare=False, repr=False)
+    control_markers: dict[int, str] | None = field(default=None, compare=False, repr=False)
+    large_encode_gate: LargePromptEncodeGate = field(
+        default_factory=LargePromptEncodeGate, compare=False, repr=False
+    )
+    max_choices: int = 255
+
+    @classmethod
+    def try_from_server(
+        cls, server: OpenAIServer, res: RenderResources
+    ) -> tuple[MammothReadout | None, str | None]:
+        """Attempt to build a Mammoth-1 readout for ``server``.
+
+        Returns ``(readout, None)`` when mounted, ``(None, reason)`` when a Mammoth checkpoint is
+        present but misconfigured, or ``(None, None)`` when ``server`` is not a Mammoth checkpoint.
+        """
+        generator = server.generator
+        model_dir = getattr(generator, "_hf_model_dir", None)
+        try:
+            config = load_mammoth_decision_config(Path(model_dir)) if model_dir else None
+        except ValueError as exc:
+            return None, str(exc)
+        if config is None:
+            return None, None
+        reason = GenerationLogitsReadout._capability_unavailable_reason(server, res)
+        if reason is not None:
+            return None, reason
+        try:
+            probe_decision_template(res, check_assistant_turn=False, system=MAMMOTH_SYSTEM_PROMPT)
+        except (ValueError, TypeError, jinja2.TemplateError) as exc:
+            return None, str(exc)
+        inner_tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
+        try:
+            slot_ids = verify_mammoth_slots(inner_tokenizer, int(config["n_slots"]))
+        except ValueError as exc:
+            return None, str(exc)
+        args: Any = generator.args
+        srv_max_context, srv_max_prompt = _prompt_bounds(args)
+        trained_limit = int(config["max_seq_len"])
+        max_context = (
+            min(trained_limit, srv_max_context) if srv_max_context is not None else trained_limit
+        )
+        max_prompt_tokens = (
+            min(trained_limit, srv_max_prompt) if srv_max_prompt is not None else trained_limit
+        )
+        template_source = resolve_template_source(res)
+        added_tokens = read_added_tokens(inner_tokenizer)
+        return (
+            cls(
+                slot_ids=slot_ids,
+                temperatures=dict(config["temperatures"]),
+                max_context=max_context,
+                max_prompt_tokens=max_prompt_tokens,
+                control_pattern=_control_pattern(
+                    inner_tokenizer,
+                    template_source=template_source,
+                    added_tokens=added_tokens,
+                ),
+                control_pattern_ready=True,
+                control_markers=control_marker_token_ids(
+                    inner_tokenizer,
+                    template_source=template_source,
+                    extra_eos_ids=_generator_eos_ids(generator),
+                    added_tokens=added_tokens,
+                ),
+                max_choices=min(255, len(slot_ids)),
+            ),
+            None,
+        )
+
+    def render(
+        self, res: RenderResources, state: Any, questions: list[ReadQuestion]
+    ) -> AsyncGenerator[RenderedDecision, None]:
+        return render_mammoth_decisions(
+            res,
+            state,
+            questions,
+            self.slot_ids,
+            temperatures=self.temperatures,
+            controls=self.control_pattern,
+            controls_ready=self.control_pattern_ready,
+            max_prompt_tokens=self.max_prompt_tokens,
+            max_context=self.max_context,
+            large_encode_gate=self.large_encode_gate,
+        )
+
+    async def read(
+        self,
+        server: OpenAIServer,
+        row: RenderedDecision,
+        *,
+        raw_request: Request | None = None,
+    ) -> ReadResult:
+        if len(row.token_ids) > self.max_prompt_tokens:
+            raise DecisionRequestError(
+                context_length_exceeded_message(self.max_context, len(row.token_ids)),
+                context_length=True,
+            )
+        try:
+            return await _generate_read(
+                server, row, raw_request=raw_request, control_markers=self.control_markers
+            )
+        except RequestError as exc:
+            if not _is_prompt_limit_error(str(exc)):
+                raise
+            raise DecisionRequestError(str(exc), context_length=True) from exc
+
+
 def decision_reader(server: OpenAIServer) -> DecisionReadout | None:
     """Return how this server reads candidate scores, or None when it cannot serve decisions."""
     if getattr(server, "use_harmony", False) or getattr(server, "tokenizer", None) is None:
@@ -431,6 +577,12 @@ def decision_reader(server: OpenAIServer) -> DecisionReadout | None:
         return pplx_readout
     if pplx_reason is not None:
         logger.warning(f"/v1/systemone and /v1/decisions are off: {pplx_reason}")
+        return None
+    mammoth_readout, mammoth_reason = MammothReadout.try_from_server(server, res)
+    if mammoth_readout is not None:
+        return mammoth_readout
+    if mammoth_reason is not None:
+        logger.warning(f"/v1/systemone and /v1/decisions are off: {mammoth_reason}")
         return None
     if getattr(server, "encode_batcher", None) is not None:
         return None

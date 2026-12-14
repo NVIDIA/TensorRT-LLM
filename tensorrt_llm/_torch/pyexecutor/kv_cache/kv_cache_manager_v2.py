@@ -8647,16 +8647,31 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
             return 0
+        bidir_prefix_len = getattr(req, "py_attention_block_prefix_len", None)
+        bidir_cap = (
+            bidir_prefix_len
+            if (
+                isinstance(bidir_prefix_len, int)
+                and not isinstance(bidir_prefix_len, bool)
+                and bidir_prefix_len > 0
+            )
+            else None
+        )
         if not self._spec_recompute_tail:
-            return None
+            return bidir_cap
         if req.is_context_only_request and not self._shared_draft_block_width:
-            return None
-        return _spec_recompute_claim_limit(
+            return bidir_cap
+        spec_cap = _spec_recompute_claim_limit(
             req,
             tail=self._spec_recompute_tail,
             tokens_per_block=self.tokens_per_block,
             is_draft=self.is_draft,
         )
+        if bidir_cap is None:
+            return spec_cap
+        if spec_cap is None:
+            return bidir_cap
+        return min(bidir_cap, spec_cap)
 
     def prepare_context(self, req: LlmRequest) -> bool:
         """Create/resume the cache and expose local or reserved reuse before budgeting."""

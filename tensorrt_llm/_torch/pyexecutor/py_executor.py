@@ -11129,6 +11129,39 @@ class PyExecutor:
         if validate is not None:
             validate(request)
 
+        # Reject oversized atomic bidirectional blocks at single-request admission
+        # rather than failing inside the scheduler loop. Generation-only disagg
+        # requests consume transferred KV and run no local prefill.
+        if (getattr(model, "is_block_bidirectional_attention", False)
+                and not request.is_generation_only_request):
+            max_step_tokens = getattr(self, "max_num_tokens", None)
+            if isinstance(max_step_tokens, int) and max_step_tokens > 0:
+                orig_len = int(
+                    getattr(request, "orig_prompt_len", request.prompt_len))
+                prefix_len = getattr(request, "py_attention_block_prefix_len",
+                                     None)
+                if (isinstance(prefix_len, int)
+                        and not isinstance(prefix_len, bool)
+                        and 0 < prefix_len < orig_len):
+                    if prefix_len > max_step_tokens:
+                        raise ValueError(
+                            f"bidirectional prefix block of {prefix_len} tokens "
+                            f"exceeds max_num_tokens={max_step_tokens}. "
+                            f"Increase max_num_tokens to at least {prefix_len}."
+                        )
+                    suffix_len = orig_len - prefix_len
+                    if suffix_len > max_step_tokens:
+                        raise ValueError(
+                            f"bidirectional suffix block of {suffix_len} tokens "
+                            f"exceeds max_num_tokens={max_step_tokens}. "
+                            f"Increase max_num_tokens to at least {suffix_len}."
+                        )
+                elif orig_len > max_step_tokens:
+                    raise ValueError(
+                        f"bidirectional prompt block of {orig_len} tokens "
+                        f"exceeds max_num_tokens={max_step_tokens}. "
+                        f"Increase max_num_tokens to at least {orig_len}.")
+
         # Check if request has enough budget
         self._validate_request_budget(request)
 

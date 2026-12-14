@@ -316,6 +316,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
         native_generation_admission: bool = False,
+        block_bidirectional_attention: bool = False,
     ) -> None:
         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
@@ -324,6 +325,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._remote_tail_context_ids: frozenset[int] = frozenset()
         self._remote_tail_generation_ids: frozenset[int] = frozenset()
         self.max_num_tokens = max_num_tokens
+        self.block_bidirectional_attention = block_bidirectional_attention
         self._stalled_schedules = 0
         self.max_num_requests = (
             scheduler_capacity if scheduler_capacity is not None else max_batch_size
@@ -2908,6 +2910,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = self._align_chunk_to_mm_block(
                 req, chunk_size, hard_budget, context_remaining, limit=limit
             )
+            if chunk_size > 0:
+                chunk_size = self._align_chunk_to_attention_block(
+                    req, chunk_size, remaining_budget, context_remaining
+                )
         # Alignment returns 0 when neither snap-up nor snap-down can preserve
         # bidirectional MM attention this iteration — defer the request rather
         # than schedule a chunk that would corrupt attention. Next iteration
@@ -2994,6 +3000,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             return None
         mm_data = getattr(req, "py_multimodal_data", None)
         if isinstance(mm_data, dict) and mm_data.get("mm_bidirectional_blocks", False):
+            return None
+        prefix_len = getattr(req, "py_attention_block_prefix_len", None)
+        if (
+            isinstance(prefix_len, int) and not isinstance(prefix_len, bool) and prefix_len > 0
+        ) or bool(getattr(self, "block_bidirectional_attention", False)):
             return None
         return point
 
@@ -3334,6 +3345,104 @@ class KVCacheV2Scheduler(RequestScheduler):
             return 0
 
         return down_block_start - lo
+
+    def _align_chunk_to_attention_block(
+        self,
+        req: LlmRequest,
+        chunk_size: int,
+        remaining_budget: Optional[int],
+        context_remaining: int,
+    ) -> int:
+        """Keep two-block bidirectional attention blocks intact across context chunks.
+
+        Within the original prompt ``[0, L0)``, Block 0 is ``[0, P)`` and Block 1 is
+        ``[P, L0)`` (or a single bidirectional block ``[0, L0)`` when ``P`` is omitted
+        on a block-bidirectional checkpoint). Replayed generated tokens ``[L0, prompt_len)``
+        after recompute are causal and may be chunked freely. A chunk boundary may land at
+        ``P`` or any position ``>= L0``, never strictly inside Block 0 or Block 1.
+        Returns the adjusted chunk size, or ``0`` to defer this iteration.
+        """
+        prefix_len = getattr(req, "py_attention_block_prefix_len", None)
+        has_prefix = (
+            isinstance(prefix_len, int) and not isinstance(prefix_len, bool) and prefix_len > 0
+        )
+        if not has_prefix and not getattr(self, "block_bidirectional_attention", False):
+            return chunk_size
+
+        lo = req.context_current_position
+        end_abs = lo + chunk_size
+        prompt_len = lo + context_remaining
+        raw_orig_len = getattr(req, "orig_prompt_len", None)
+        bidir_end = (
+            min(int(raw_orig_len), prompt_len)
+            if isinstance(raw_orig_len, int)
+            and not isinstance(raw_orig_len, bool)
+            and raw_orig_len > 0
+            else prompt_len
+        )
+        # Replayed generated tokens at [bidir_end, prompt_len) are causal and freely chunkable.
+        if lo >= bidir_end or end_abs >= bidir_end or end_abs <= 0:
+            return chunk_size
+
+        # Single bidirectional block [0, bidir_end) when P is omitted or covers the whole prompt.
+        if not has_prefix or prefix_len >= bidir_end:
+            up_chunk_size = bidir_end - lo
+            if self.max_context_length is not None and up_chunk_size > self.max_context_length:
+                raise ValueError(
+                    f"req {req.py_request_id}: bidirectional prompt block of {up_chunk_size} "
+                    f"tokens exceeds max_context_length={self.max_context_length}. "
+                    f"Increase max_num_tokens to at least {up_chunk_size}."
+                )
+            if (
+                (remaining_budget is None or up_chunk_size <= remaining_budget)
+                and (self.max_context_length is None or up_chunk_size <= self.max_context_length)
+                and up_chunk_size <= context_remaining
+            ):
+                return up_chunk_size
+            return 0
+
+        if end_abs == prefix_len:
+            return chunk_size
+
+        if end_abs < prefix_len:
+            # Would split Block 0 [0, prefix_len): must consume through prefix_len in one step.
+            up_chunk_size = prefix_len - lo
+            if self.max_context_length is not None and up_chunk_size > self.max_context_length:
+                raise ValueError(
+                    f"req {req.py_request_id}: bidirectional prefix block of {up_chunk_size} "
+                    f"tokens exceeds max_context_length={self.max_context_length}. "
+                    f"Increase max_num_tokens to at least {up_chunk_size}."
+                )
+            if (
+                (remaining_budget is None or up_chunk_size <= remaining_budget)
+                and (self.max_context_length is None or up_chunk_size <= self.max_context_length)
+                and up_chunk_size <= context_remaining
+            ):
+                return up_chunk_size
+            return 0
+
+        # prefix_len < end_abs < bidir_end: would split Block 1 [prefix_len, bidir_end).
+        block1_size = bidir_end - max(lo, prefix_len)
+        if self.max_context_length is not None and block1_size > self.max_context_length:
+            raise ValueError(
+                f"req {req.py_request_id}: bidirectional suffix block of {block1_size} "
+                f"tokens exceeds max_context_length={self.max_context_length}. "
+                f"Increase max_num_tokens to at least {block1_size}."
+            )
+        # Prefer snapping up through bidir_end so Block 1 completes in one step.
+        up_bidir = bidir_end - lo
+        if (remaining_budget is None or up_bidir <= remaining_budget) and (
+            self.max_context_length is None or up_bidir <= self.max_context_length
+        ):
+            return up_bidir
+        # Otherwise finish Block 0 cleanly at prefix_len when lo < prefix_len.
+        if lo < prefix_len:
+            down_chunk_size = prefix_len - lo
+            if (remaining_budget is None or down_chunk_size <= remaining_budget) and (
+                self.max_context_length is None or down_chunk_size <= self.max_context_length
+            ):
+                return down_chunk_size
+        return 0
 
     @staticmethod
     def _get_optional_encoder_output_len(req: LlmRequest) -> Optional[int]:

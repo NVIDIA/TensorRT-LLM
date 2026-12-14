@@ -204,6 +204,7 @@ class GenerationRequest:
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        attention_block_prefix_len: Optional[int] = None,
     ):
         if prompt_adapter_request is not None:
             warnings.warn(
@@ -255,6 +256,13 @@ class GenerationRequest:
         self.conversation_params = conversation_params
         self.kv_hints = snapshot_kv_hints(kv_hints)
         self.prompt_embeds = prompt_embeds
+        if attention_block_prefix_len is not None:
+            if (not isinstance(attention_block_prefix_len, int)
+                    or isinstance(attention_block_prefix_len, bool)
+                    or attention_block_prefix_len <= 0):
+                raise ValueError(
+                    "attention_block_prefix_len must be a positive integer.")
+        self.attention_block_prefix_len = attention_block_prefix_len
         self._checkpoint_validation_token: str | None = None
         if cache_salt is not None:
             if not isinstance(cache_salt, str):

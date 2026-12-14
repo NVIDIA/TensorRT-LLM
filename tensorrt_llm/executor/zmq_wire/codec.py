@@ -2154,6 +2154,8 @@ def uncarried_field_reason(req: object) -> Optional[str]:
     """Return why the request sets a field serve_engine.v1 cannot carry, if any."""
     if getattr(req, "prompt_adapter_request", None) is not None:
         return "its prompt_adapter_request is deprecated and unsupported by the PyTorch engine"
+    if getattr(req, "attention_block_prefix_len", None) is not None:
+        return "its attention_block_prefix_len has no serve_engine.v1 field"
     # Rows or identity-only (a generation-only disagg request): the frame would carry
     # only the placeholder ids.
     if getattr(req, "prompt_embeds", None) is not None:
