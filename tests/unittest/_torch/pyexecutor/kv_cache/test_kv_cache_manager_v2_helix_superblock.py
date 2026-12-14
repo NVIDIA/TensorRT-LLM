@@ -262,11 +262,15 @@ def test_helix_quota_fallback_sets_rank_local_bytes(monkeypatch: pytest.MonkeyPa
     import torch
 
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 
     def creator(max_gpu_total_bytes, max_tokens, *, is_disagg=False, fraction=0.5):
         return SimpleNamespace(
             _is_disagg=is_disagg,
-            _mapping=SimpleNamespace(cp_size=4),
+            _mapping=SimpleNamespace(cp_size=4, world_size=1),
+            _model_engine=SimpleNamespace(
+                model=SimpleNamespace(runtime_hooks=RuntimeHooks(torch_mem_safety_margin=0))
+            ),
             _kv_cache_config=SimpleNamespace(
                 max_gpu_total_bytes=max_gpu_total_bytes,
                 max_tokens=max_tokens,

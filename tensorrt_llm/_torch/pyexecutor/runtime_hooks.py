@@ -405,7 +405,9 @@ class RuntimeHooks:
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
     # setup (streams, events, copy launches of the KV cache manager and transfer agents, CUDA IPC mappings of
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
-    # engine's default margin (1 GiB). The KV cache budget does not change.
+    # engine's default margin (1 GiB). Automatic KV fraction sizing reserves min(effective_margin, 1 GiB) so
+    # the default 1 GiB driver margin does not eat into PyTorch's post-KV slack; margins above 1 GiB keep the
+    # 1 GiB KV-sizing reserve and take only the excess from PyTorch's cap.
     torch_mem_safety_margin: Optional[int] = None
     # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than

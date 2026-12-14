@@ -508,6 +508,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
 
     from tensorrt_llm._torch.pyexecutor._util import CacheCost, KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
@@ -515,6 +516,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         model_engine = Mock()
         model_engine.model.model_config.attn_backend = "TRTLLM"
         model_engine.model.model_config.is_encoder_decoder = False
+        model_engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
         model_engine.mm_encoder_output_budget_bytes = None
         model_engine.mm_encoder_cache = None
         with patch.object(
@@ -597,6 +599,29 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     startup.clear()
     report = "\n".join(startup.render_plan_lines(plan, device_used=624, kv_capacity=100))
     assert "KV sizing budget" in report and "(100 bytes)" in report
+
+    # Non-zero driver safety margin renders explicitly instead of falling into "other".
+    budget_with_margin = startup.KvSizingBudget(
+        device_total=80 * GIB,
+        torch_peak=40 * GIB,
+        outside_torch=5 * GIB,
+        temporary_kv=2 * GIB,
+        encoder=0,
+        attention=0,
+        penalty=0,
+        fraction=0.9,
+        before_fraction=36 * GIB,
+        fraction_budget=int(36 * GIB * 0.9),
+        before_limits=int(36 * GIB * 0.9),
+        drafter=0,
+        indexer=0,
+        context_mla=0,
+        final_budget=int(36 * GIB * 0.9),
+        driver_safety_margin=GIB,
+    )
+    margin_lines = "\n".join(budget_with_margin.render())
+    assert "driver safety margin 1.000" in margin_lines
+    assert "other" not in margin_lines
 
     # Without a profiled forward pass the "peak" is only current usage: no plan.
     size(skip_est=True)
