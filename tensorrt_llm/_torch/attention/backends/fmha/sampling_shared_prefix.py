@@ -742,6 +742,8 @@ class _SamplingState:
     """The KV-cache manager the plan describes. The draft layers of one-model
     speculative decoding run on this metadata with the draft manager swapped in;
     they must not use the target's plan."""
+    pool_generation: int = -1
+    """KV-cache manager ``pool_generation`` that ``num_pages`` was read against."""
     buffers: Optional[_StepBuffers] = None
     plan: Optional[_SamplingPlan] = None
     grouping: Optional[_Grouping] = None
@@ -916,8 +918,9 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
     tokens_per_block = int(metadata.tokens_per_block)
     host_offsets = metadata.host_kv_cache_block_offsets
     assert host_offsets is not None
+    kv_cache_manager = metadata.kv_cache_manager
+    generation = getattr(kv_cache_manager, "pool_generation", 0)
     if state is None:
-        kv_cache_manager = metadata.kv_cache_manager
         first_layer = min(kv_cache_manager.layer_offsets)
         pool_index, page_scale, page_div = page_layout(metadata, first_layer)
         # HND pool view: [pages, 2, kv_heads, tokens_per_block, head_dim].
@@ -931,8 +934,15 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
             shape=(num_kv_heads * int(metadata.max_num_heads_per_kv), num_kv_heads, head_dim),
             kv_dtype=pool.dtype,
             manager_ref=weakref.ref(kv_cache_manager),
+            pool_generation=generation,
         )
         metadata.fmha_plan_caches[SAMPLING_KEY] = state
+    elif state.pool_generation != generation:
+        first_layer = min(kv_cache_manager.layer_offsets)
+        pool = kv_cache_manager.get_buffers(first_layer, kv_layout="HND")
+        state.num_pages = int(pool.size(0))
+        state.pool_generation = generation
+        state.grouping = None
     if not fa4_supported(state.shape[2], state.kv_dtype, device):
         return
     eager = not metadata.is_cuda_graph

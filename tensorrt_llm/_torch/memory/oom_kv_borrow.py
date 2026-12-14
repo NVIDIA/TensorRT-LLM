@@ -12,30 +12,41 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Runtime OOM recovery by temporarily shrinking KVCacheManagerV2's GPU tier.
+"""Runtime OOM recovery by shrinking KVCacheManagerV2's GPU tier.
 
-When a GPU buffer allocation hits ``torch.OutOfMemoryError`` during serving,
-registered buffer sites call :func:`alloc_with_oom_kv_borrow` (or
-:func:`borrow_kv_cache_on_oom`). The borrower:
+When a registered GPU buffer allocation hits ``torch.OutOfMemoryError`` during
+serving, the site calls :func:`alloc_with_oom_kv_borrow` or
+:func:`resize_tensor_with_oom_kv_borrow` (or directly calls
+:func:`borrow_kv_cache_on_oom`). Inside a ``PyExecutor`` serving forward scope
+bound via :func:`use_kv_cache_borrower`, the borrower:
 
-1. Notifies the memory monitor via :func:`monitor_triggers.notify_recovered_oom`
-   so the OOM is logged and captured in the exact same format as a fatal OOM.
-2. Temporarily shrinks the active ``KVCacheManagerV2`` GPU tier using its
-   non-relocating ``resize(GPU_LEVEL, target_quota, best_efforts=True)``
-   primitive (reclaiming tail free slots and ``DROPPABLE`` committed pages
-   without moving any ``HELD``/``LOCKED`` page).
-3. Retries the allocation.
-4. At the end of the step (via :func:`restore_borrowed_kv_cache`), makes a
-   best-effort attempt to expand the GPU quota back toward the pre-borrow
-   baseline; if the GPU cannot give the memory back, it silently keeps the
-   smaller quota.
+1. Shrinks the active ``KVCacheManagerV2`` GPU tier using its non-relocating
+   ``resize(GPU_LEVEL, target_quota, best_efforts=True, min_batch_constraints=...)``
+   primitive, reclaiming tail free slots and ``DROPPABLE`` committed pages
+   without moving any ``HELD``/``LOCKED`` page and without dropping below one
+   ``max_seq_len`` request's slot floor.
+2. Raises the executor's PyTorch per-process CUDA memory fraction cap by the
+   bytes released from the KV tier so PyTorch's caching allocator can actually
+   use the newly freed device memory.
+3. Retries the allocation once (guarded by
+   :func:`monitor_triggers.oom_retry_guard` so a failed retry preserves the
+   first fault's memory-monitor record and snapshot).
+4. Keeps the reduced KV quota and raised PyTorch memory cap for subsequent
+   steps (logging a WARNING with the current quota against the pre-borrow
+   baseline), rather than taking the memory back at step end while grown
+   buffers and workspaces remain allocated.
+
+Set ``TLLM_ENABLE_OOM_KV_BORROW=0`` (or ``off``/``false``/``no``) to disable
+runtime OOM KV-cache borrowing and restore fail-fast OOM behavior.
 """
 
 from __future__ import annotations
 
 import contextlib
 import math
+import os
 import threading
+import time
 import weakref
 from typing import Callable, Iterator, Protocol, TypeVar
 
@@ -46,18 +57,20 @@ from tensorrt_llm.logger import logger
 from .monitor import triggers as monitor_triggers
 
 __all__ = [
+    "OOM_KV_BORROW_ENV_VAR",
     "OomKvCacheBorrower",
     "alloc_with_oom_kv_borrow",
     "borrow_kv_cache_on_oom",
     "get_active_kv_borrower",
-    "register_kv_cache_borrower",
+    "is_oom_kv_borrow_enabled",
     "resize_tensor_with_oom_kv_borrow",
-    "restore_borrowed_kv_cache",
-    "unregister_kv_cache_borrower",
     "use_kv_cache_borrower",
 ]
 
 T = TypeVar("T")
+
+OOM_KV_BORROW_ENV_VAR = "TLLM_ENABLE_OOM_KV_BORROW"
+_DISABLED_ENV_VALUES = frozenset({"0", "off", "false", "no"})
 
 # Headroom added on top of the requested allocation when shrinking the KV GPU
 # tier so PyTorch's caching allocator can satisfy the request in one chunk
@@ -65,32 +78,70 @@ T = TypeVar("T")
 _MIN_BORROW_BYTES = 64 << 20
 _BORROW_HEADROOM_NUMERATOR = 5
 _BORROW_HEADROOM_DENOMINATOR = 4
+_ZERO_BORROW_LOG_INTERVAL_S = 60.0
+
+
+def is_oom_kv_borrow_enabled() -> bool:
+    """Return whether runtime OOM KV-cache borrowing is enabled by environment configuration.
+
+    Enabled by default; set ``TLLM_ENABLE_OOM_KV_BORROW`` to ``0``, ``off``,
+    ``false``, or ``no`` (case-insensitive) to disable.
+    """
+    raw = os.environ.get(OOM_KV_BORROW_ENV_VAR)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _DISABLED_ENV_VALUES
+
+
+def _borrow_recoverable_exceptions() -> tuple[type[BaseException], ...]:
+    """Return the narrow allocation-error tuple caught during KV-cache borrow."""
+    recoverable: list[type[BaseException]] = [RuntimeError]
+    try:
+        from tensorrt_llm.runtime import kv_cache_manager_v2 as kvcm2
+    except ImportError:
+        return tuple(recoverable)
+    for attr in ("OutOfMemoryError", "OutOfPagesError", "RemoteMemError"):
+        exc_type = getattr(kvcm2, attr, None)
+        if isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+            recoverable.append(exc_type)
+    return tuple(recoverable)
 
 
 class _BorrowableKvManager(Protocol):
     def borrow_gpu_memory_for_oom(self, requested_bytes: int) -> int: ...
 
-    def has_borrowed_gpu_memory(self) -> bool: ...
-
-    def restore_borrowed_gpu_memory(self) -> int: ...
+    def get_oom_borrow_quota_status(self) -> tuple[int, int | None]: ...
 
 
 class OomKvCacheBorrower:
-    """Tracks the active KVCacheManagerV2 eligible for OOM GPU-memory borrowing."""
+    """Per-executor controller for runtime OOM GPU-memory borrowing from KVCacheManagerV2."""
 
     def __init__(
         self,
         kv_cache_manager: _BorrowableKvManager,
         *,
         device: int | None = None,
-        monitor_owner: object | None = None,
+        on_memory_freed: Callable[[int], None] | None = None,
     ) -> None:
+        """Initialize a borrower bound to one executor's KV cache manager.
+
+        Args:
+            kv_cache_manager: The executor's eligible ``KVCacheManagerV2``
+                instance (held via weak reference).
+            device: CUDA device index owned by this borrower, or ``None`` to
+                match any device.
+            on_memory_freed: Optional callback invoked with ``freed_bytes``
+                (> 0) right after the KV GPU tier releases memory (for example
+                to raise the executor's PyTorch per-process memory fraction cap
+                before the failed allocation is retried).
+        """
         self._kv_ref: weakref.ReferenceType[_BorrowableKvManager] = weakref.ref(kv_cache_manager)
         self._device = device
-        self._monitor_owner = monitor_owner
+        self._on_memory_freed = on_memory_freed
         self._lock = threading.Lock()
         self._borrow_events = 0
         self._total_borrowed_bytes = 0
+        self._last_zero_borrow_log_at: dict[str, float] = {}
 
     @property
     def kv_cache_manager(self) -> _BorrowableKvManager | None:
@@ -119,27 +170,38 @@ class OomKvCacheBorrower:
             return True
         return device.index == self._device
 
+    def _log_zero_borrow_rate_limited(self, *, site: str, required_bytes: int) -> None:
+        now = time.monotonic()
+        last = self._last_zero_borrow_log_at.get(site)
+        if last is not None and now - last < _ZERO_BORROW_LOG_INTERVAL_S:
+            return
+        self._last_zero_borrow_log_at[site] = now
+        logger.warning(
+            f"OOM KV-cache borrow at {site} freed 0 B "
+            f"(requested {required_bytes / (1 << 20):.1f} MiB): no reclaimable tail chunks "
+            "above live pages or single-request floor"
+        )
+
     def borrow(
         self,
         required_bytes: int,
         *,
-        error: BaseException,
         site: str,
         device: torch.device | int | None = None,
-        report_recovery: bool = True,
     ) -> int:
         """Shrink KV cache GPU backing to relieve a runtime OOM.
 
-        When ``report_recovery`` is True (the default for direct callers),
-        immediately emits a recovered-OOM monitor report if any bytes were
-        freed. Callers that retry the failed allocation (such as
-        :func:`alloc_with_oom_kv_borrow`) pass ``report_recovery=False`` and
-        call :meth:`report_recovery` only after the retry succeeds, so a failed
-        retry preserves the fatal OOM reporting slot.
+        Args:
+            required_bytes: Size in bytes of the allocation that hit OOM.
+            site: Greppable allocation site label for diagnostics.
+            device: CUDA device (or index) of the failing allocation, or
+                ``None`` to match any device.
 
-        Returns the number of bytes released by the KV cache manager (0 if
-        borrowing is unavailable, inapplicable, or unable to reclaim any chunk).
-        Never raises.
+        Returns:
+            Actual bytes released by the KV cache manager (0 if borrowing is
+            unavailable, inapplicable, or unable to reclaim any tail chunk).
+            Allocation-class errors are logged and treated as 0 freed bytes;
+            invariant/corruption errors propagate.
         """
         if not self._matches_device(device):
             return 0
@@ -160,6 +222,9 @@ class OomKvCacheBorrower:
         )
 
         freed_bytes = 0
+        current_quota: int | None = None
+        baseline_quota: int | None = None
+        recoverable = _borrow_recoverable_exceptions()
         with self._lock:
             try:
                 if torch.cuda.is_available():
@@ -168,81 +233,36 @@ class OomKvCacheBorrower:
                 if freed_bytes > 0:
                     self._borrow_events += 1
                     self._total_borrowed_bytes += freed_bytes
+                    if self._on_memory_freed is not None:
+                        self._on_memory_freed(freed_bytes)
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-            except Exception as exc:
+                    get_status = getattr(kv_manager, "get_oom_borrow_quota_status", None)
+                    if callable(get_status):
+                        current_quota, baseline_quota = get_status()
+            except recoverable as exc:
                 logger.warning(
                     f"OOM KV-cache borrow at {site!r} failed ({type(exc).__name__}: {exc})"
                 )
-                freed_bytes = 0
+                return 0
 
-        if freed_bytes > 0 and report_recovery:
-            self.report_recovery(
-                freed_bytes,
-                required_bytes=required_bytes,
-                error=error,
-                site=site,
+        if freed_bytes > 0:
+            quota_detail = ""
+            if current_quota is not None and baseline_quota is not None:
+                quota_detail = (
+                    f"; KV GPU quota is now {current_quota / (1 << 30):.2f} GiB "
+                    f"(pre-borrow baseline {baseline_quota / (1 << 30):.2f} GiB)"
+                )
+            logger.warning(
+                f"OOM KV-cache borrow at {site}: reduced KVCacheManagerV2 GPU tier by "
+                f"{freed_bytes / (1 << 20):.1f} MiB "
+                f"(requested {required_bytes / (1 << 20):.1f} MiB){quota_detail}"
             )
+        else:
+            self._log_zero_borrow_rate_limited(site=site, required_bytes=required_bytes)
         return freed_bytes
 
-    def report_recovery(
-        self,
-        freed_bytes: int,
-        *,
-        required_bytes: int,
-        error: BaseException,
-        site: str,
-    ) -> None:
-        """Emit the recovered-OOM monitor report after a retry succeeds. Never raises."""
-        if freed_bytes <= 0:
-            return
-        recovery = f"borrowed {freed_bytes / (1 << 20):.1f} MiB from KV cache v2"
-        monitor_triggers.notify_recovered_oom(
-            error,
-            site=site,
-            recovery=recovery,
-            owner=self._monitor_owner,
-            background=True,
-        )
-        logger.warning(
-            f"OOM recovery at {site}: temporarily shrank KVCacheManagerV2 GPU tier by "
-            f"{freed_bytes / (1 << 20):.1f} MiB (requested {required_bytes / (1 << 20):.1f} MiB)"
-        )
 
-    def restore(self) -> int:
-        """Best-effort restore of previously borrowed KV cache GPU quota.
-
-        Returns the number of bytes restored (0 if nothing was borrowed or the
-        device cannot expand back). Never raises.
-        """
-        kv_manager = self._kv_ref()
-        if kv_manager is None:
-            return 0
-        # Fast path on the per-step hot path: avoid acquiring the lock or calling
-        # torch.cuda.empty_cache() when no OOM borrow is pending restore.
-        if not kv_manager.has_borrowed_gpu_memory():
-            return 0
-        with self._lock:
-            if not kv_manager.has_borrowed_gpu_memory():
-                return 0
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                restored = int(kv_manager.restore_borrowed_gpu_memory())
-            except Exception as exc:
-                logger.debug(
-                    f"Best-effort KV-cache quota restore failed ({type(exc).__name__}: {exc})"
-                )
-                return 0
-        if restored > 0:
-            logger.info(
-                f"Restored {restored / (1 << 20):.1f} MiB back to KVCacheManagerV2 GPU tier"
-            )
-        return restored
-
-
-_registry_lock = threading.Lock()
-_registered_borrowers: list[OomKvCacheBorrower] = []
 _scoped_borrower = threading.local()
 _in_borrow = threading.local()
 
@@ -251,9 +271,9 @@ _in_borrow = threading.local()
 def use_kv_cache_borrower(borrower: OomKvCacheBorrower | None) -> Iterator[None]:
     """Bind ``borrower`` to the current thread's serving execution scope.
 
-    Scoped binding takes precedence over the process-wide fallback registry so
-    coexisting executors in the same process always borrow from and restore
-    their own ``KVCacheManagerV2`` without cross-executor interference.
+    Args:
+        borrower: The executor's :class:`OomKvCacheBorrower`, or ``None`` to
+            temporarily disable borrowing on the current thread.
     """
     prev = getattr(_scoped_borrower, "current", None)
     _scoped_borrower.current = borrower
@@ -263,53 +283,29 @@ def use_kv_cache_borrower(borrower: OomKvCacheBorrower | None) -> Iterator[None]
         _scoped_borrower.current = prev
 
 
-def register_kv_cache_borrower(
-    kv_cache_manager: _BorrowableKvManager,
-    *,
-    device: int | None = None,
-    monitor_owner: object | None = None,
-) -> OomKvCacheBorrower:
-    """Register ``kv_cache_manager`` in the fallback borrower stack."""
-    borrower = OomKvCacheBorrower(
-        kv_cache_manager,
-        device=device,
-        monitor_owner=monitor_owner,
-    )
-    with _registry_lock:
-        _registered_borrowers.append(borrower)
-    return borrower
-
-
-def unregister_kv_cache_borrower(borrower: OomKvCacheBorrower | None = None) -> None:
-    """Unregister ``borrower`` (or clear all fallback entries when ``borrower`` is None)."""
-    with _registry_lock:
-        if borrower is None:
-            _registered_borrowers.clear()
-            return
-        for idx in range(len(_registered_borrowers) - 1, -1, -1):
-            if _registered_borrowers[idx] is borrower:
-                _registered_borrowers.pop(idx)
-                break
-
-
 def get_active_kv_borrower() -> OomKvCacheBorrower | None:
-    """Return the thread-scoped borrower if bound, else the latest registered fallback."""
-    scoped = getattr(_scoped_borrower, "current", None)
-    if scoped is not None:
-        return scoped
-    with _registry_lock:
-        return _registered_borrowers[-1] if _registered_borrowers else None
+    """Return the thread-scoped borrower bound via :func:`use_kv_cache_borrower`, or ``None``."""
+    return getattr(_scoped_borrower, "current", None)
 
 
 def borrow_kv_cache_on_oom(
     required_bytes: int,
     *,
-    error: BaseException,
     site: str,
     device: torch.device | int | None = None,
-    report_recovery: bool = True,
 ) -> int:
-    """Attempt to reclaim GPU memory from the active KVCacheManagerV2 after an OOM."""
+    """Attempt to reclaim GPU memory from the active thread-scoped KVCacheManagerV2.
+
+    Args:
+        required_bytes: Size in bytes of the allocation that hit OOM.
+        site: Greppable allocation site label for diagnostics.
+        device: CUDA device (or index) of the failing allocation, or ``None``
+            to match any device.
+
+    Returns:
+        Bytes released from the KV GPU tier (0 if no borrower is active or no
+        tail chunk could be reclaimed).
+    """
     if getattr(_in_borrow, "active", False):
         return 0
     borrower = get_active_kv_borrower()
@@ -319,21 +315,11 @@ def borrow_kv_cache_on_oom(
     try:
         return borrower.borrow(
             required_bytes,
-            error=error,
             site=site,
             device=device,
-            report_recovery=report_recovery,
         )
     finally:
         _in_borrow.active = False
-
-
-def restore_borrowed_kv_cache() -> int:
-    """Attempt best-effort restore on the active borrower (no-op if none)."""
-    borrower = get_active_kv_borrower()
-    if borrower is None:
-        return 0
-    return borrower.restore()
 
 
 def alloc_with_oom_kv_borrow(
@@ -343,29 +329,39 @@ def alloc_with_oom_kv_borrow(
     site: str,
     device: torch.device | int | None = None,
 ) -> T:
-    """Run ``alloc_fn``; on ``torch.OutOfMemoryError``, borrow from KV cache v2 and retry once."""
+    """Run ``alloc_fn``; on ``torch.OutOfMemoryError``, borrow from KV cache v2 and retry once.
+
+    Args:
+        alloc_fn: Zero-argument allocation callable to invoke (and retry once
+            if borrowing frees GPU memory).
+        required_bytes: Expected allocation size in bytes used to size the KV
+            shrink target.
+        site: Greppable allocation site label for diagnostics.
+        device: CUDA device (or index) of the allocation, or ``None`` to match
+            any device.
+
+    Returns:
+        The value returned by ``alloc_fn``.
+    """
     try:
         return alloc_fn()
-    except torch.OutOfMemoryError as oom_err:
-        borrower = get_active_kv_borrower()
+    except torch.OutOfMemoryError:
         freed = borrow_kv_cache_on_oom(
             required_bytes,
-            error=oom_err,
             site=site,
             device=device,
-            report_recovery=False,
         )
         if freed <= 0:
             raise
-        result = alloc_fn()
-        if borrower is not None:
-            borrower.report_recovery(
-                freed,
-                required_bytes=required_bytes,
-                error=oom_err,
-                site=site,
+        try:
+            with monitor_triggers.oom_retry_guard():
+                return alloc_fn()
+        except torch.OutOfMemoryError:
+            logger.warning(
+                f"OOM retry at {site} still failed after borrowing "
+                f"{freed / (1 << 20):.1f} MiB from KVCacheManagerV2 GPU tier"
             )
-        return result
+            raise
 
 
 def resize_tensor_with_oom_kv_borrow(
@@ -380,6 +376,14 @@ def resize_tensor_with_oom_kv_borrow(
     pre-attempt shape/stride metadata if ``resize_`` still raises OOM) so a
     PyTorch CUDA ``resize_`` OOM cannot leave the tensor's logical shape updated
     on undersized storage and cause the retry to short-circuit as a no-op.
+
+    Args:
+        tensor: Target CUDA tensor to resize in place.
+        shape: New tensor shape (an ``int`` for 1-D or a tuple of ints).
+        site: Greppable allocation site label for diagnostics.
+
+    Returns:
+        ``tensor`` after resizing to ``shape``.
     """
     target_shape = (shape,) if isinstance(shape, int) else shape
     required_bytes = (tensor.storage_offset() + math.prod(target_shape)) * tensor.element_size()

@@ -17,12 +17,7 @@ from .gpu_memory_backend import GMSBackend, GPUMemoryBackend
 from .oom_kv_borrow import (
     OomKvCacheBorrower,
     alloc_with_oom_kv_borrow,
-    borrow_kv_cache_on_oom,
-    get_active_kv_borrower,
-    register_kv_cache_borrower,
     resize_tensor_with_oom_kv_borrow,
-    restore_borrowed_kv_cache,
-    unregister_kv_cache_borrower,
     use_kv_cache_borrower,
 )
 
@@ -31,11 +26,6 @@ __all__ = [
     "GMSBackend",
     "OomKvCacheBorrower",
     "alloc_with_oom_kv_borrow",
-    "borrow_kv_cache_on_oom",
-    "get_active_kv_borrower",
-    "register_kv_cache_borrower",
     "resize_tensor_with_oom_kv_borrow",
-    "restore_borrowed_kv_cache",
-    "unregister_kv_cache_borrower",
     "use_kv_cache_borrower",
 ]

@@ -2115,10 +2115,13 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
-    torch_mem_fraction = _adjust_torch_mem_fraction(
-        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
-    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
-        py_executor.register_torch_mem_fraction(torch_mem_fraction)
+    from .py_executor import _TORCH_MEM_FRACTION_LOCK
+    with _TORCH_MEM_FRACTION_LOCK:
+        torch_mem_fraction = _adjust_torch_mem_fraction(
+            runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+        if torch_mem_fraction is not None and isinstance(
+                py_executor, PyExecutor):
+            py_executor.register_torch_mem_fraction(torch_mem_fraction)
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
@@ -2402,11 +2405,12 @@ def create_py_executor(
     if (isinstance(py_executor, PyExecutor)
             and isinstance(kv_mgr, KVCacheManagerV2)
             and kv_mgr.can_borrow_gpu_memory_for_oom()):
+        py_executor._last_kv_pool_generation = kv_mgr.pool_generation
         py_executor._oom_kv_borrower = OomKvCacheBorrower(
             kv_mgr,
             device=torch.cuda.current_device()
             if torch.cuda.is_available() else None,
-            monitor_owner=monitor_token,
+            on_memory_freed=py_executor.raise_torch_mem_fraction_by_bytes,
         )
     # Classify the pools startup created now, in every mode, rather than
     # inside the first report: that may be an OOM report on the executor

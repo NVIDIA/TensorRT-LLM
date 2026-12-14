@@ -3747,7 +3747,7 @@ def _resize_locality_domain_workspaces_from_domain0(metadata) -> None:
             resize_tensor_with_oom_kv_borrow(
                 workspace,
                 target_numel,
-                site="TrtllmAttention.locality_domain_workspace",
+                site="_resize_locality_domain_workspaces_from_domain0",
             )
 
 
