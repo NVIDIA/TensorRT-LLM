@@ -8967,9 +8967,20 @@ class KVCacheManagerV2(BaseResourceManager):
             or request_id in self._retained_generation_allocations
         ):
             return False
-        if not cache.resize(cache.capacity + extra_tokens):
-            return False
-        self._fill_fresh_kv_pages(request_id)
+        capacity = cache.capacity
+        try:
+            if not cache.resize(capacity + extra_tokens):
+                return False
+            self._fill_fresh_kv_pages(request_id)
+        except RuntimeError:
+            try:
+                if cache.capacity != capacity and not cache.resize(capacity):
+                    raise RuntimeError("The cache rejected its previous capacity")
+            except RuntimeError as error:
+                raise AssertionError(
+                    f"Could not restore DSpark KV capacity after reservation for request {request_id}"
+                ) from error
+            raise
         return True
 
     def release_generation_graph(self, req: LlmRequest, unused_tokens: int) -> None:

@@ -449,6 +449,7 @@ class CUDAGraphRunner:
         self._multistep_chain = None
         self._multistep_chain_signature: tuple | None = None
         self._multistep_chain_key: KeyType | None = None
+        self._multistep_capture_failure: tuple[tuple, int] | None = None
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
         self._step_input_prologue_keys: Dict[KeyType, Any] = {}
         # Graphs captured with a copier's in-graph final flush prologue, and that copier
@@ -1819,15 +1820,21 @@ class CUDAGraphRunner:
             return None
         signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
         if signature != self._multistep_chain_signature:
+            failure = self._multistep_capture_failure
+            attempts = failure[
+                1] if failure is not None and failure[0] == signature else 0
+            if attempts >= 2:
+                return None
             self._close_multistep_chain()
-            self._multistep_chain_signature = signature
-            self._multistep_chain_key = key
             try:
                 self._multistep_chain = DSparkDecodeGraph(
                     self.graphs[key], inputs, outputs, followups)
-            except (AttributeError, RuntimeError, ValueError) as error:
-                logger.warning(
-                    f"DSpark multi-step CUDA graph unavailable: {error}")
+            except (AttributeError, RuntimeError, ValueError):
+                self._multistep_capture_failure = (signature, attempts + 1)
+                raise
+            self._multistep_chain_signature = signature
+            self._multistep_chain_key = key
+            self._multistep_capture_failure = None
         return self._multistep_chain
 
     def _close_multistep_chain(self) -> None:
@@ -2477,6 +2484,9 @@ class CUDAGraphRunner:
         if self._multistep_chain_key is not None and matches(
                 self._multistep_chain_key):
             self._close_multistep_chain()
+        if (self._multistep_capture_failure is not None
+                and matches(self._multistep_capture_failure[0][0])):
+            self._multistep_capture_failure = None
         if self.last_multistep_replay_key is not None and matches(
                 self.last_multistep_replay_key):
             self.last_multistep_replay_key = None
@@ -2515,6 +2525,7 @@ class CUDAGraphRunner:
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
         self._close_multistep_chain()
+        self._multistep_capture_failure = None
         self.last_multistep_replay_key = None
         graph_pool = self.memory_pool
         # PrimTS scratch was allocated before capture and can still be in use

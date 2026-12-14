@@ -2471,6 +2471,8 @@ class DSv4DSparkDraftModel(nn.Module):
     confidence_uses_normalized_hidden = True
     # Set by _prepare_tp_attention once every stage can run dspark_attention_forward_tp.
     _tp_attention_ready = False
+    _stage0_prologue_enabled = False
+    _draft_head_store_residual = True
     # Set from the target's generation capture plan when the draft is built.
     captures_batch_one_graph = False
     # Native FP8 copies for the captured-row projections (set by _cache_fp8_prep_weights).
@@ -2496,6 +2498,15 @@ class DSv4DSparkDraftModel(nn.Module):
         config = model_config.pretrained_config
         self.model_config = model_config
         self.config = config
+        # Opt in at model load to replace the SM103 block preparation and table gather.
+        self._stage0_prologue_enabled = (
+            os.environ.get("TRTLLM_DSPARK_STAGE0_PROLOGUE", "0") == "1" and get_sm_version() == 103
+        )
+        # Keep the residual write by default. The fused SM103 draft head can omit it.
+        self._draft_head_store_residual = not (
+            os.environ.get("TRTLLM_DSPARK_DRAFT_HEAD_NO_RESIDUAL", "0") == "1"
+            and get_sm_version() == 103
+        )
         # The DSpark stage count is NOT the HF ``num_nextn_predict_layers`` (=1).
         # It is ``n_mtp_layers`` (3 for V4-Pro), which lives in the draft
         # sub-checkpoint config (inference/config.json) and is reflected by the
@@ -4090,12 +4101,7 @@ class DSv4DSparkDraftModel(nn.Module):
             and _get_dspark_arch_str() is not None
             and self.embed_tokens.tp_size == 1
         ):
-            if (
-                use_tp_attention
-                and self.uses_lagged_pre
-                and get_sm_version() == 103
-                and os.environ.get("TRTLLM_DSPARK_STAGE0_PROLOGUE", "0") == "1"
-            ):
+            if use_tp_attention and self.uses_lagged_pre and self._stage0_prologue_enabled:
                 table = self._stage0_table_for(bonus_token_ids.shape[0], rows)
                 if table is not None:
                     from .dspark_stage0_table import stage0_block_inputs
@@ -4330,10 +4336,6 @@ class DSv4DSparkDraftModel(nn.Module):
                 torch.cuda.current_stream().wait_event(deferred.coeff_event)
             *lead, hc, hidden = block_hidden.shape
             rows = deferred.x.shape[0]
-            store_residual = not (
-                get_sm_version() == 103
-                and os.environ.get("TRTLLM_DSPARK_DRAFT_HEAD_NO_RESIDUAL", "0") == "1"
-            )
             _, normalized = mhc_allreduce_post_collapse_norm(
                 deferred.x,
                 block_hidden.reshape(rows, hc, hidden),
@@ -4343,7 +4345,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 last.norm.weight,
                 last.norm.variance_epsilon,
                 deferred.allreduce,
-                store_residual=store_residual,
+                store_residual=self._draft_head_store_residual,
             )
             h = normalized = normalized.view(*lead, hidden)
         elif self.uses_lagged_pre:
