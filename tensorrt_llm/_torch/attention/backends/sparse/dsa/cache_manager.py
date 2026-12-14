@@ -69,7 +69,7 @@ def get_requested_nvfp4_mla_kv_cache_layout() -> str:
     residual E2M1 codes for the RoPE part when ``TRTLLM_NVFP4_MLA_RESIDUAL_QUANTIZATION`` is on,
     in the data pool and their E4M3 block scales in the scale pool, all under one global scale.
     ``auto`` (default) takes ``fp8rope`` for a cache that can hold records where PrimTS reads
-    them in place, and ``residual`` for any other;
+    them in place, unless the model target prefers the residual layout.
     :func:`resolve_nvfp4_mla_kv_cache_layout` settles it for one cache.
     """
     layout = os.environ.get(NVFP4_MLA_KV_CACHE_LAYOUT_ENV, NVFP4_MLA_AUTO_LAYOUT)
@@ -81,8 +81,19 @@ def get_requested_nvfp4_mla_kv_cache_layout() -> str:
     return layout
 
 
+def _prefers_nvfp4_mla_residual_layout(target: Optional[type], cache_kwargs: dict) -> bool:
+    return (
+        getattr(target, "prefers_nvfp4_mla_residual_layout", False)
+        and not cache_kwargs.get("is_draft")
+        and not cache_kwargs.get("is_disagg")
+    )
+
+
 def resolve_nvfp4_mla_kv_cache_layout(
-    record_unsupported_reason: Optional[str], mapping: Optional[Mapping] = None
+    record_unsupported_reason: Optional[str],
+    mapping: Optional[Mapping] = None,
+    *,
+    prefer_residual: bool = False,
 ) -> str:
     """Return the layout of one NVFP4 DSA latent cache: ``residual`` or ``fp8rope``.
 
@@ -95,12 +106,15 @@ def resolve_nvfp4_mla_kv_cache_layout(
         record_unsupported_reason: Why the cache cannot hold ``fp8rope`` records, worded as the
             predicate of a sentence about that layout; None if it can.
         mapping: The mapping the cache serves; Helix rules out the in-place read.
+        prefer_residual: Use the residual layout for ``auto`` on a model target tuned for gathering.
 
     Raises:
         ValueError: ``fp8rope`` is requested for a cache that cannot hold records.
     """
     requested = get_requested_nvfp4_mla_kv_cache_layout()
-    if requested == NVFP4_MLA_RESIDUAL_LAYOUT:
+    if requested == NVFP4_MLA_RESIDUAL_LAYOUT or (
+        requested == NVFP4_MLA_AUTO_LAYOUT and prefer_residual
+    ):
         return NVFP4_MLA_RESIDUAL_LAYOUT
     if record_unsupported_reason is not None:
         if requested == NVFP4_MLA_RECORD_LAYOUT:
@@ -568,6 +582,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         max_beam_width: int = 1,
         sparse_attention_config: Optional["SparseAttentionConfig"] = None,
         pretrained_config=None,
+        modeling_v2_target: Optional[type] = None,
         **kwargs,
     ) -> None:
         if sparse_attention_config is None:
@@ -597,6 +612,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     head_dim, rope_head_dim, kv_cache_config, sparse_params.enable_kv_cache_offload
                 ),
                 mapping,
+                prefer_residual=_prefers_nvfp4_mla_residual_layout(modeling_v2_target, kwargs),
             )
             if dtype == DataType.NVFP4
             else None
@@ -675,10 +691,13 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 )
         primary_converters = [
             self.impl.get_page_index_converter(local_layer_idx, Role.KEY)
+            if self.has_buffer(local_layer_idx, Role.KEY)
+            else None
             for local_layer_idx in range(self.num_local_layers)
         ]
         self._primary_pool_page_index_params = [
-            (int(converter.scale), int(converter.layer_offset)) for converter in primary_converters
+            (int(converter.scale), int(converter.layer_offset)) if converter is not None else None
+            for converter in primary_converters
         ]
         local_indexer_mask = self.indexer_k_cache_local_layer_mask
         full_indexer_local_layers = [
@@ -720,8 +739,11 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         # The base wrapper may remove empty layers while building the cache.
         return [self._indexer_k_cache_layer_mask[layer_idx] for layer_idx in self.pp_layers]
 
-    def get_primary_pool_page_index_params(self, local_layer_idx: int) -> Tuple[int, int]:
-        """Return the formal V2 page scale and layer offset for sparse MLA."""
+    def get_primary_pool_page_index_params(self, local_layer_idx: int) -> Optional[Tuple[int, int]]:
+        """Return the formal V2 page scale and layer offset for sparse MLA.
+
+        None for a layer that owns no latent KEY buffer.
+        """
         return self._primary_pool_page_index_params[local_layer_idx]
 
     def _get_buffer_roles_for_layer(self, local_layer_idx: int) -> List[DataRole]:
@@ -1166,6 +1188,9 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     head_dim, rope_head_dim, kwargs.get("kv_cache_config"), False
                 ),
                 mapping,
+                prefer_residual=_prefers_nvfp4_mla_residual_layout(
+                    getattr(model_config, "modeling_v2_target", None), kwargs
+                ),
             )
             residual_dim = get_nvfp4_mla_kv_cache_storage_extra_dim(rope_head_dim, layout)
             num_attention_layers = KVCacheManager._resolve_num_attention_layers(
@@ -1187,5 +1212,10 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
 
 
 def is_dsa_cache_manager(cache_manager: object) -> bool:
-    """Return whether a manager uses native DSA indexer page mapping."""
-    return isinstance(cache_manager, (DSACacheManager, DSACacheManagerV2))
+    """Return whether a manager uses native DSA indexer page mapping; a hybrid V2 manager
+    opts in with ``provides_dsa_indexer_k_cache = True``."""
+    return isinstance(cache_manager, (DSACacheManager, DSACacheManagerV2)) or (
+        isinstance(cache_manager, KVCacheManagerV2)
+        and hasattr(cache_manager, "provides_dsa_indexer_k_cache")
+        and cache_manager.provides_dsa_indexer_k_cache is True
+    )

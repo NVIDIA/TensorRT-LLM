@@ -27,8 +27,8 @@ neither the NVFP4-to-FP8 gather nor its scratch rows.
 ``DSATrtllmAttention.sparse_attn_predict`` skips that gather when
 :func:`prims_ts_reads_nvfp4_mla_records` holds for the layer and passes the layer's global top-k
 rows, which address the records relative to the primary pool base. DSA metadata asks the same
-function before it leaves out the gather's FP8 rows. Where it does not hold (Helix, beam search, a
-layer whose FMHA list lacks this library, e.g. with skip-correction), the layer gathers and
+function before it leaves out the gather's FP8 rows. Where it does not hold (Helix, beam search,
+or a layer where native MLA takes precedence or PrimTS is unavailable), the layer gathers and
 TRTLLM-Gen serves generation. The query is the E4M3 ``quant_q_buffer`` written by the MLA RoPE
 kernel with a unit scale; the records carry real-valued block scales, so the kernel needs no
 descale. The context phase keeps the gather and the TRTLLM-Gen kernels.
@@ -53,7 +53,14 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
-from .prims_ts_sparse_mla import PrimsTSSparseMlaFmha, get_prims_ts_toolchain_unsupported_reason
+from .native import NativeFmha
+from .prims_ts_sparse_mla import (
+    _max_warmup_rows,
+    _plan_kernel_variants,
+    _workspace_size,
+    get_prims_ts_toolchain_unsupported_reason,
+)
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
@@ -71,8 +78,8 @@ _QK_DIM = _LATENT_DIM + _ROPE_DIM
 _RECORD_BYTES = 352
 _KV_CACHE_FORMAT = "nvfp4.fp8rope"
 # Process-level state shared by every library instance and metadata object: the static profiles
-# whose kernel variants were warmed and the index contracts validated with one eager launch.
-_WARMED_PROFILES: set = set()
+# whose eager warmup has been attempted and the index contracts validated with one launch.
+_ATTEMPTED_WARM_PROFILES: set = set()
 _VALIDATED_CONTRACTS: set = set()
 
 
@@ -151,15 +158,22 @@ def get_nvfp4_mla_record_reader_unsupported_reason(mapping=None) -> Optional[str
     return get_prims_ts_toolchain_unsupported_reason()
 
 
-def _layer_lists_library(attn: "TrtllmAttention") -> bool:
-    """Whether the layer's FMHA list holds :class:`PrimsTSDsaSparseMlaFmha` (cached per list)."""
+def _layer_prefers_record_reader(attn: "TrtllmAttention") -> bool:
+    """Whether PrimTS precedes native MLA generation in this layer's dispatch order."""
     manager = getattr(attn, "_fmha_manager", None)
+    if manager is None:
+        return False
     cached = getattr(attn, "_prims_ts_record_reader", None)
     if cached is None or cached[0] is not manager:
-        listed = manager is not None and any(
-            isinstance(fmha, PrimsTSDsaSparseMlaFmha) for fmha in manager.fmha_libs
-        )
-        cached = (manager, listed)
+        reads_records = False
+        for fmha in manager.fmha_libs:
+            if isinstance(fmha, PrimsTSDsaSparseMlaFmha):
+                reads_records = True
+                break
+            if isinstance(fmha, NativeFmha) and fmha.serves(is_mla=True, is_gen=True):
+                # Even probing native MLA generation requires the gathered FP8 rows.
+                break
+        cached = (manager, reads_records)
         attn._prims_ts_record_reader = cached
     return cached[1]
 
@@ -170,21 +184,21 @@ def prims_ts_reads_nvfp4_mla_records(metadata, attn: Optional["TrtllmAttention"]
     The one decision behind both gather skips, so they agree with each other and with what the
     library serves. ``DSATrtllmAttention.sparse_attn_predict`` passes its layer and skips the
     gather when this holds. DSA metadata asks without a layer, before the layers are known to
-    it, and then leaves out the gather's FP8 rows; a layer that gathers nevertheless (its FMHA
-    list lacks the library: skip-correction, an unsupported head count) has them allocated by
+    it, and then leaves out the gather's FP8 rows. Layers that gather allocate those rows with
     ``DSAtrtllmAttentionMetadata.ensure_nvfp4_mla_generation_buffers``.
 
     Without a layer: the cache holds records, the metadata rules out neither beam search nor
     Helix, the library is enabled, and the GPU and the CuTe DSL toolchain can run it. With a
-    layer: the same metadata conditions, and the layer's FMHA list holds the library.
+    layer: the same metadata conditions, and the layer prefers PrimTS for MLA generation.
     """
     if _metadata_unsupported_reason(metadata) is not None:
         return False
     if attn is not None:
-        return _layer_lists_library(attn)
+        return _layer_prefers_record_reader(attn)
     return get_nvfp4_mla_record_reader_unsupported_reason() is None
 
 
+@fmha_lib("prims_ts_dsa_sparse_mla")
 class PrimsTSDsaSparseMlaFmha(Fmha):
     """DSA generation-phase sparse MLA on PrimTS, reading NVFP4 KV records in place."""
 
@@ -410,9 +424,7 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
         plan_kwargs = self._plan_kwargs(topk)
         # One workspace per metadata object, shared by every plan and grown to the largest one:
         # plans run serially, and a plan's scratch is only live during its own launch.
-        required_bytes = int(
-            mla_decode._resolve_sparse_mla_plan(device, rows, heads, **plan_kwargs)[4]
-        )
+        required_bytes = _workspace_size(device, rows, heads, **plan_kwargs)
         shared = metadata.fmha_plan_caches.setdefault(self.WORKSPACE_CACHE_KEY, {})
         workspace = shared.get("buffer")
         if workspace is None or workspace.numel() < required_bytes:
@@ -432,50 +444,49 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
     def _warm_kernel_variants(
         self, *, metadata: "TrtllmAttentionMetadata", device: torch.device, topk: int
     ) -> None:
-        """Compile every kernel variant a step's row count can select, once per process.
+        """Try to compile the representative row counts once per process.
 
-        Runs on eager metadata only, never under capture; CUDA graph metadata objects replay
-        one row count each. Keeps one representative per compile signature and plans them
-        largest first so the shared workspace is allocated once at its final size.
+        DSA learns topk from the runtime index tensor in the first eager forward.
+        Each CUDA graph replays a fixed row count. Eager warmup plans the largest workspace
+        per compile signature first so the shared workspace grows only once.
         """
         if torch.cuda.is_current_stream_capturing() or getattr(metadata, "is_cuda_graph", False):
             return
         heads = int(self.attn.num_heads)
         profile_key = (str(device), heads, topk)
-        if profile_key in _WARMED_PROFILES:
+        if profile_key in _ATTEMPTED_WARM_PROFILES:
             return
-        _WARMED_PROFILES.add(profile_key)
-        from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode
+        from cutlass.base_dsl.common import DSLBaseError
 
         from . import prims_ts_precompile
 
         plan_kwargs = self._plan_kwargs(topk)
-        requests = int(metadata.max_num_requests or 0)
-        draft = int(metadata.max_total_draft_tokens or 0)
-        tokens = int(metadata.max_num_tokens or 0)
-        max_rows = requests * (1 + draft)
-        if tokens:
-            max_rows = min(max_rows, tokens) if max_rows else tokens
+        max_rows = _max_warmup_rows(metadata)
         candidates = list(range(1, min(max_rows, self.WARM_ROW_SCAN) + 1))
         candidates += [r for r in self.WARM_ROW_TAIL if self.WARM_ROW_SCAN < r <= max_rows]
+        if not candidates:
+            return
         t_warm = time.perf_counter()
-        representative: dict = {}
-        for rows in candidates:
-            spec = mla_decode._resolve_sparse_mla_plan(device, rows, heads, **plan_kwargs)[2]
-            signature = mla_decode._mla_kernel_compile_signature(spec.kernel)
-            representative[signature] = rows
-        rows_list = sorted(representative.values(), reverse=True)
-        PrimsTSSparseMlaFmha._precompile_variants(
-            device,
-            heads,
-            plan_kwargs,
-            rows_list,
-            local_ranks=prims_ts_precompile.local_rank_count(metadata.mapping),
-        )
-        for rows in rows_list:
-            self._get_plan(metadata=metadata, device=device, rows=rows, topk=topk)
+        local_ranks = prims_ts_precompile.local_rank_count(metadata.mapping)
+        try:
+            variants, payloads = _plan_kernel_variants(
+                device, heads, plan_kwargs, candidates, local_ranks=local_ranks
+            )
+            prims_ts_precompile.precompile_payloads(payloads, local_ranks=local_ranks)
+            for rows in variants:
+                self._get_plan(metadata=metadata, device=device, rows=rows, topk=topk)
+        except (DSLBaseError, OSError, RuntimeError, ValueError) as error:
+            if prims_ts_precompile.strict():
+                raise
+            logger.warning(
+                f"PrimTS DSA precompile for {profile_key} was incomplete ({error}). "
+                "Remaining row counts will be planned on demand."
+            )
+            _ATTEMPTED_WARM_PROFILES.add(profile_key)
+            return
+        _ATTEMPTED_WARM_PROFILES.add(profile_key)
         logger.debug(
-            f"PrimTS DSA sparse MLA warmed {len(representative)} kernel variants "
+            f"PrimTS DSA sparse MLA warmed {len(variants)} kernel variants "
             f"(rows scanned up to {max_rows}): {(time.perf_counter() - t_warm) * 1e3:.0f} ms"
         )
 

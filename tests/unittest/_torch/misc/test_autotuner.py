@@ -15,6 +15,7 @@
 import contextlib
 import enum
 import errno
+import gc
 import itertools
 import json
 import math
@@ -27,8 +28,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 from types import SimpleNamespace
-from typing import Any, List
+from typing import Any, List, Optional
 
 import cloudpickle
 import pytest
@@ -44,6 +46,7 @@ from tensorrt_llm._torch.autotuner import (AutoTuner, DistributedTuningStrategy,
                                            OptimizationProfile, StaticDim,
                                            TunableRunner, TuningConfig,
                                            autotune)
+from tensorrt_llm._torch.build_pool import BuildStrategy
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.utils import (deep_gemm_jit_warmup_buckets,
                                        get_power_of_2_num_tokens_buckets,
@@ -62,6 +65,16 @@ MPI.pickle.__init__(
 
 # needed since we reuse the mpi executor pool, first test running will leak a thread
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+@pytest.fixture(autouse=True)
+def _build_pool_off(monkeypatch):
+    """The tests here build and time in this process, as with TLLM_KERNEL_BUILDER=0; the
+    tests that take ``tune_mode_workers`` build on worker processes."""
+    from tensorrt_llm._torch import build_pool
+
+    monkeypatch.setattr(build_pool.BuildPool, "_instance",
+                        build_pool.BuildPool(enabled=False))
 
 
 def test_multi_dynamic_dims():
@@ -2170,6 +2183,202 @@ def test_trtllm_gen_moe_dummy_topk_is_redrawn_at_every_bucket():
     assert larger
 
 
+@pytest.mark.parametrize("use_dp", [False, True])
+def test_trtllm_gen_moe_dummy_topk_is_deterministic_per_bucket(
+        use_dp: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-bucket dummy routing is seeded by bucket row count, so it is
+    independent of global CUDA RNG state, tuned call size, and supplied logits,
+    and does not advance the global CUDA RNG."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "random")
+    top_k, hidden, num_experts = 4, 128, 128
+    weights_stack = [torch.zeros(1, device="cuda")] * 4
+    tuner = AutoTuner.get()
+
+    def collect_buckets(
+            num_tokens: int, seed: int,
+            with_logits: bool) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+        hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
+        topk_ids = torch.zeros(num_tokens,
+                               top_k,
+                               dtype=torch.int32,
+                               device="cuda")
+        topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+        scale = torch.ones(hidden // 128, num_tokens, device="cuda")
+        routing_logits = None
+        if with_logits:
+            routing_logits = torch.full((num_tokens, num_experts),
+                                        -80.0,
+                                        device="cuda")
+            routing_logits[:, 0] = 80.0
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
+            with autotune():
+                logits, weights, ids, config = prepare_dummy_topk_and_hook(
+                    topk_weights,
+                    topk_ids,
+                    hidden_states,
+                    routing_logits,
+                    RoutingMethodType.Llama4,
+                    FP8BlockScaleMoERunner.get_tuning_config(1),
+                    top_k,
+                    num_experts,
+                    num_experts,
+                    None,
+                    None,
+                    None,
+                    use_dp=use_dp)
+            assert logits is None
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
+            inputs = [
+                logits, None, hidden_states, scale, *weights_stack, weights, ids
+            ]
+            out = {}
+            for profile in tuner._optimization_profiles(config, inputs):
+                tensors = tuner._prepare_input_tensors(profile, inputs)
+                rng_before = torch.cuda.get_rng_state()
+                tensors = config.inputs_pre_hook(tensors)
+                assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+                rows = tensors[2].shape[0]
+                if rows == num_tokens:
+                    assert tensors[-2] is weights
+                    assert tensors[-1] is ids
+                out[rows] = (tensors[-2].clone(), tensors[-1].clone())
+        return out
+
+    ref = collect_buckets(32, seed=111, with_logits=False)
+    diff_seed_and_logits = collect_buckets(32, seed=999, with_logits=True)
+    diff_call_size = collect_buckets(16, seed=777, with_logits=False)
+
+    assert {16, 32, 64} <= ref.keys()
+    for rows in (16, 32, 64):
+        for other in (diff_seed_and_logits, diff_call_size):
+            torch.testing.assert_close(other[rows][0],
+                                       ref[rows][0],
+                                       rtol=0,
+                                       atol=0)
+            torch.testing.assert_close(other[rows][1],
+                                       ref[rows][1],
+                                       rtol=0,
+                                       atol=0)
+    assert not torch.equal(ref[16][1], ref[32][1][:16])
+    assert len({tuple(row) for row in ref[64][1].tolist()}) > 32
+
+
+def test_trtllm_gen_moe_dummy_routing_logits_is_deterministic_per_bucket(
+) -> None:
+    """With need_dummy_topk=False, generated routing_logits are seeded per
+    token count and do not advance the global CUDA RNG."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        prepare_dummy_topk_and_hook
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    top_k, hidden, num_experts = 4, 128, 128
+
+    def run_once(num_tokens: int,
+                 seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
+            with autotune():
+                logits, weights, ids, config = prepare_dummy_topk_and_hook(
+                    None, None, hidden_states, None, RoutingMethodType.Llama4,
+                    TuningConfig(), top_k, num_experts, num_experts, None, None,
+                    None)
+            assert weights is None and ids is None
+            assert logits is not None
+            assert logits.shape == (num_tokens, num_experts)
+            assert logits.dtype == torch.bfloat16
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
+
+            resized_hidden = torch.zeros(64, hidden, device="cuda")
+            rng_before = torch.cuda.get_rng_state()
+            out_none = config.inputs_pre_hook([None, None, resized_hidden])[0]
+            assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+
+            rng_before = torch.cuda.get_rng_state()
+            out_mismatch = config.inputs_pre_hook(
+                [logits, None, resized_hidden])[0]
+            assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+        return logits.clone(), out_none.clone(), out_mismatch.clone()
+
+    init_a, hook_none_a, hook_mismatch_a = run_once(32, seed=111)
+    init_b, hook_none_b, hook_mismatch_b = run_once(32, seed=999)
+    init_64, _, _ = run_once(64, seed=777)
+
+    torch.testing.assert_close(init_a, init_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_none_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_mismatch_a, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_mismatch_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, init_64, rtol=0, atol=0)
+    assert not torch.equal(init_a, init_64[:32])
+
+
+@pytest.mark.parametrize(
+    "routing_case",
+    [
+        ("deepseek_ungrouped", 384, 6, 1, 1, 1.5),
+        ("deepseek_grouped", 256, 8, 8, 4, 2.5),
+        ("minimax2", 256, 8, None, None, None),
+    ],
+    ids=lambda case: case[0],
+)
+def test_trtllm_gen_moe_dummy_topk_bias_does_not_collapse_experts(
+    routing_case: tuple[str, int, int, Optional[int], Optional[int],
+                        Optional[float]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DeepSeekV3 and MiniMax2 dummy routing must use zero correction bias so
+    sigmoid(logits) + bias spreads tokens across experts instead of collapsing
+    onto ~top_k random-bias winners."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        prepare_dummy_topk_and_hook
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "random")
+    name, num_experts, top_k, n_group, topk_group, scale = routing_case
+    routing_type = (RoutingMethodType.MiniMax2
+                    if name == "minimax2" else RoutingMethodType.DeepSeekV3)
+    num_tokens = 256
+    hidden_states = torch.zeros(num_tokens, 128, device="cuda")
+    topk_ids = torch.zeros(num_tokens, top_k, dtype=torch.int32, device="cuda")
+    topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+
+    with autotune():
+        _, _, ids, _ = prepare_dummy_topk_and_hook(topk_weights,
+                                                   topk_ids,
+                                                   hidden_states,
+                                                   None,
+                                                   routing_type,
+                                                   TuningConfig(),
+                                                   top_k,
+                                                   num_experts,
+                                                   num_experts,
+                                                   n_group,
+                                                   topk_group,
+                                                   scale,
+                                                   use_dp=False)
+
+    counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+    active = int((counts > 0).sum().item())
+    max_load = int(counts.max().item())
+    # Expected active experts > 95% of num_experts and max load << num_tokens;
+    # a unit-normal bias collapses active experts to ~15-30 with max_load ~256.
+    assert active > int(0.8 * num_experts), (
+        f"{name}: only {active}/{num_experts} active experts (max={max_load})")
+    assert max_load < num_tokens // 4, (
+        f"{name}: collapsed expert load max={max_load} for {num_tokens} tokens")
+
+
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
     """With precomputed top-k (attention DP), the tuner gets the local-shard dummy top-k and the
     kernel the runtime top-k: restoring the runtime tensors must not reach the tuner's inputs."""
@@ -2309,7 +2518,8 @@ def test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart(
         tuner.reset_statistics()
 
 
-def test_post_tune_merge_tactics_min_time_and_subset_kept():
+@pytest.mark.parametrize("custom_op_prefix", [None, "gemm"])
+def test_post_tune_merge_tactics_min_time_and_subset_kept(custom_op_prefix):
     tuner = autotuner.AutoTuner()
     tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
 
@@ -2319,22 +2529,36 @@ def test_post_tune_merge_tactics_min_time_and_subset_kept():
     }
     r1 = {
         ("gemm", "X"): (0, ("cublaslt", 0), 0.5),
+        ("gemm:helper", "Y"): (0, ("cutlass", 5), 1.0),
         ("vae", "B"): (0, ("cutlass", 2), 1.0)
     }
 
     class _FakeDist:
 
         def tp_cp_allgather(self, obj):
-            return [r0, r1]
+            if custom_op_prefix is None:
+                assert obj == r0
+                return [r0, r1]
+            assert obj == {("gemm", "X"): r0[("gemm", "X")]}
+            return [
+                obj, {
+                    key: val
+                    for key, val in r1.items() if key[0].startswith("gemm")
+                }
+            ]
 
     tuner._dist = _FakeDist()
     tuner.profiling_cache.cache = dict(r0)
-    tuner.post_tune_merge_tactics()
+    tuner.post_tune_merge_tactics(custom_op_prefix=custom_op_prefix)
 
     cache = tuner.profiling_cache.cache
     assert cache[("gemm", "X")] == (0, ("cublaslt", 0), 0.5)
+    assert cache[("gemm:helper", "Y")] == r1[("gemm:helper", "Y")]
     assert cache[("q", "A")] == r0[("q", "A")]
-    assert cache[("vae", "B")] == r1[("vae", "B")]
+    if custom_op_prefix is None:
+        assert cache[("vae", "B")] == r1[("vae", "B")]
+    else:
+        assert ("vae", "B") not in cache
 
 
 def test_post_tune_merge_tactics_single_rank_noop():
@@ -2345,6 +2569,25 @@ def test_post_tune_merge_tactics_single_rank_noop():
     tuner.profiling_cache.cache = dict(original)
     tuner.post_tune_merge_tactics()
     assert tuner.profiling_cache.cache == original
+
+
+def test_post_tune_merge_tactics_counts_a_changed_runner():
+    """A merge that hands this rank another runner's tactic of the same id changes its choice;
+    one that only takes a peer's faster time for the same choice does not."""
+    tuner = autotuner.AutoTuner()
+    tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    r0 = {("gemm", "X"): (0, 3, 1.0), ("q", "A"): (0, -1, 2.0)}
+    r1 = {("gemm", "X"): (1, 3, 0.5), ("q", "A"): (0, -1, 1.0)}
+
+    class _FakeDist:
+
+        def tp_cp_allgather(self, obj):
+            return [obj, r1]
+
+    tuner._dist = _FakeDist()
+    tuner.profiling_cache.cache = dict(r0)
+    assert tuner.post_tune_merge_tactics() == 1
+    assert tuner.profiling_cache.cache == r1
 
 
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 4), (2, 2)])
@@ -2804,6 +3047,94 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     assert warnings == [], warnings
 
 
+def _parallel_rank1_timings(
+        monkeypatch: pytest.MonkeyPatch, op: str, config: TuningConfig,
+        rows: int,
+        peer_rows: int) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+    """What rank 1 of a PARALLEL group of two times in a tune-mode ``choose_one`` of ``rows``
+    rows while rank 0 tunes a call of ``peer_rows`` rows and has nothing cached: the tactics
+    it times for each profile (by row count), and the share of them a deal of that profile
+    gives it."""
+
+    class FourTacticRunner(TunableRunner):
+
+        def get_valid_tactics(self, inputs, profile, **kwargs) -> List[int]:
+            return [0, 1, 2, 3]
+
+        def forward(self, /, inputs, *, tactic: int = -1, **kwargs):
+            return inputs[0]
+
+    timed: dict[int, list[int]] = {}
+
+    def record_pair(self, runner: TunableRunner, inputs: List[torch.Tensor],
+                    tactic: int, **kwargs) -> float:
+        timed.setdefault(inputs[0].shape[0], []).append(tactic)
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record_pair)
+    tuner = autotuner.AutoTuner()
+
+    class PeerDist:
+
+        def tp_cp_allgather(self, obj: Any) -> list:
+            # A tuple: the profiles each rank tunes and their cache hits.
+            if isinstance(obj, tuple):
+                keys = [
+                    p.get_opt_shapes() for p in tuner._optimization_profiles(
+                        config, [torch.zeros(peer_rows, 64)])
+                ]
+                return [(keys, [False] * len(keys)), obj]
+            return [obj, obj]
+
+    tuner.setup_distributed_state(Mapping(world_size=2, rank=1, tp_size=2),
+                                  dist=PeerDist())
+    tuner.is_tuning_mode = True
+    inputs = [torch.zeros(rows, 64)]
+    tuner.choose_one(op, [FourTacticRunner()], config, inputs)
+    shares = {
+        p.get_opt_shapes()[0][0]:
+        tuner._maybe_parallelize_tactics(
+            [0, 1, 2, 3],
+            DistributedTuningStrategy.PARALLEL,
+            offset=tuner._parallel_deal_start(
+                op, p, DistributedTuningStrategy.PARALLEL))
+        for p in tuner._optimization_profiles(config, inputs)
+    }
+    return timed, shares
+
+
+@pytest.mark.parametrize("rows,peer_rows", [(8, 8), (16, 24)])
+def test_parallel_deals_only_profiles_every_rank_profiles(
+        monkeypatch: pytest.MonkeyPatch, rows: int, peer_rows: int) -> None:
+    """Under PARALLEL a rank times its share of a profile's (runner, tactic) pairs only when
+    every rank of the group profiles it. With attention DP the ranks profile their own row
+    counts: a profile another rank does not profile is timed in full here."""
+    config = TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+    timed, shares = _parallel_rank1_timings(
+        monkeypatch, "autotuner_test::parallel_deal_shared_profiles", config,
+        rows, peer_rows)
+    assert len(shares[rows]) == 2, shares
+    expected = shares[rows] if rows == peer_rows else [0, 1, 2, 3]
+    assert timed == {rows: expected}, timed
+
+
+def test_parallel_deals_each_bucket_profile_on_its_own(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call with dynamic buckets tunes one profile per bucket, and each is dealt or timed in
+    full on its own: the buckets both ranks tune are dealt, and the row count only this rank
+    has (attention DP) is timed in full."""
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (8, 16)), ),
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+    timed, shares = _parallel_rank1_timings(
+        monkeypatch, "autotuner_test::parallel_deal_bucket_profiles", config,
+        24, 40)
+    assert sorted(shares) == [8, 16, 24], shares
+    assert len(shares[8]) == len(shares[16]) == 2, shares
+    assert timed == {8: shares[8], 16: shares[16], 24: [0, 1, 2, 3]}, timed
+
+
 def test_parallel_search_cache_picks_fastest_runner():
     """After a PARALLEL merge a shape can hold one entry per runner.
 
@@ -2854,7 +3185,7 @@ def test_parallel_deal_start_is_stable_and_spread():
     assert set(starts) == set(range(group_size)), sorted(set(starts))
 
 
-def test_share_jit_builds_sets_aside_profiles_built_elsewhere(
+def test_shared_builds_set_aside_profiles_built_elsewhere(
         monkeypatch, tmp_path):
     """With DeepGEMM's builds shared across ranks, a rank runs the profiles it
     claims first. One whose kernel another rank is building is set aside rather
@@ -2891,10 +3222,10 @@ def test_share_jit_builds_sets_aside_profiles_built_elsewhere(
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
     tuner = AutoTuner.get()
     tuner.clear_cache()
-    op = "autotuner_test::share_jit_builds"
+    op = "autotuner_test::shared_builds"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4, 8)), ),
-                          share_jit_builds=True)
+                          build_strategy=BuildStrategy.SHARED)
     real_claim = jit_share.SharedSweep.claim
     # Another rank holds the claim on the last profile (M = 8) and has run it.
     monkeypatch.setattr(jit_share.SharedSweep, "claim",
@@ -2911,7 +3242,7 @@ def test_share_jit_builds_sets_aside_profiles_built_elsewhere(
     assert jit_share._DEADLINE_ENV not in os.environ
 
 
-def test_share_jit_builds_sets_aside_a_timed_profile_whose_kernel_is_busy(
+def test_shared_builds_set_aside_a_timed_profile_whose_kernel_is_busy(
         monkeypatch, tmp_path):
     """The ranks split a sweep by profile when its first profile has one tactic.
     A later profile with several tactics is timed, and a tactic whose kernel
@@ -2950,10 +3281,10 @@ def test_share_jit_builds_sets_aside_a_timed_profile_whose_kernel_is_busy(
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
     tuner = AutoTuner.get()
     tuner.clear_cache()
-    op = "autotuner_test::share_jit_builds_timed_busy"
+    op = "autotuner_test::shared_builds_timed_busy"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4)), ),
-                          share_jit_builds=True)
+                          build_strategy=BuildStrategy.SHARED)
     runners = [MixedTacticsRunner()]
     with autotune():
         tuner.choose_one(op, runners, config,
@@ -3218,6 +3549,7 @@ def test_shared_kernel_cache_exports_and_loads(monkeypatch, tmp_path):
                 f.write(name)
 
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setenv(jit_share._WAIT_ENV, "0.1")
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     monkeypatch.setattr(jit_share, "_export_kernel", export)
@@ -3258,6 +3590,7 @@ def test_shared_kernel_cache_marks_a_raised_compile_failed(
         return wait(obj, failed)
 
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setenv(jit_share._WAIT_ENV, "600")
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     monkeypatch.setattr(jit_share, "_wait", record_wait)
@@ -3276,6 +3609,7 @@ def test_jit_share_waits_end_at_the_deadline(monkeypatch, tmp_path):
     of an enclosing wait_until, however long the wait setting, so that a
     claimant that hangs delays the others by one wait at most."""
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setenv(jit_share._WAIT_ENV, "600")
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     sweep = jit_share.SharedSweep("sweep")
@@ -3300,6 +3634,7 @@ def test_jit_share_builds_here_when_the_directory_fails(monkeypatch, tmp_path):
     for name in ("slots", "sweeps", "cute"):
         (tmp_path / name).write_text("not a directory")
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setattr(jit_share, "_slot", None)
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     assert jit_share.start_fraction() == 0.0
@@ -3314,11 +3649,37 @@ def test_jit_share_builds_here_when_the_directory_fails(monkeypatch, tmp_path):
         assert (1, "tile") in cache and cache[(1, "tile")] == "kernel"
 
 
-def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path):
+def test_tuning_in_a_build_pass_shares_through_the_pool_store_not_a_refused_dir(
+        monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """With a TLLM_JIT_SHARE_DIR that install() refused, tuning inside a build pass still shares
+    the runners' CuTe DSL kernels through the store of the rank's workers, which build them
+    there, so the rank loads them; the refused directory is never a store."""
+    from tensorrt_llm._torch.build_pool import BuildPool
+
+    monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path / "refused"))
+    monkeypatch.setattr(jit_share, "_installed", False)
+    monkeypatch.setattr(jit_share, "_pool_store", None)
+    monkeypatch.setattr(BuildPool, "accepting", lambda self: True)
+    with autotune():
+        # No store until a worker takes a build.
+        assert jit_share._cute_store() is None
+        assert not jit_share._kernel_sharing_active()
+        monkeypatch.setattr(jit_share, "_pool_store", str(tmp_path / "store"))
+        assert jit_share._kernel_sharing_active()
+        assert jit_share._cute_store() == str(tmp_path / "store")
+    assert not (tmp_path / "refused").exists()
+
+
+@pytest.mark.parametrize("workers_on", [False, True])
+def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path,
+                                                    tune_mode_workers,
+                                                    workers_on):
     """With several tactics under INDEPENDENT tuning, a build pass runs each
     (profile, runner, tactic) this process claims once, before profiling, and
     leaves the items other processes claimed to them; profiling then times
-    every pair."""
+    every pair. A runner that cannot go to the worker processes (a local class)
+    takes the same pass with them on."""
+    tune_mode_workers.enabled = workers_on
     ran: List[tuple] = []
     timed: List[tuple] = []
 
@@ -3357,8 +3718,9 @@ def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path):
     tuner.clear_cache()
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(0, 0,
                                                                   (2, 4)), ),
-                          share_jit_builds=True)
-    with autotune():
+                          build_strategy=BuildStrategy.SHARED,
+                          use_build_pool_in_warmup=workers_on)
+    with tune_mode_workers.pass_scope(), autotune():
         tuner.choose_one("autotuner_test::build_across_ranks",
                          [TwoTacticRunner()], config,
                          [torch.zeros(4, 64, device="cuda")])
@@ -3480,18 +3842,43 @@ def test_parallel_jit_warmup_runs_pending_profiles_on_a_thread_pool(
     tuner.clear_cache()
 
 
-def test_parallel_jit_warmup_worker_failure_is_left_to_profiling(monkeypatch):
+@pytest.mark.parametrize("unprintable_later", [False, True])
+def test_parallel_jit_warmup_worker_failure_is_left_to_profiling(
+        monkeypatch, unprintable_later):
     """A profile that fails on the warmup pool does not fail choose_one: the
-    profiling loop still runs every profile on the calling thread."""
+    profiling loop still runs every profile on the calling thread, after the
+    failed probes' tensors have been released without cyclic GC, even when
+    a later failure's message cannot be formatted."""
     monkeypatch.delenv("TLLM_AUTOTUNER_PARALLEL_JIT_WARMUP", raising=False)
     caller = threading.get_ident()
+    warmup_tensors: list[weakref.ReferenceType[torch.Tensor]] = []
+    retained_while_profiling: list[bool] = []
+    messages: list[str] = []
+    warmup_thread_calls = threading.local()
+    unprintable_failure_raised = threading.Event()
+    monkeypatch.setattr(autotuner.logger, "info", messages.append)
+
+    class UnprintableWarmupError(RuntimeError):
+
+        def __str__(self):
+            raise ReferenceError("failure message is unavailable")
 
     class WorkerFailingRunner(ThreadRecordingRunner):
         calls: list[tuple[int, int]] = []
 
         def forward(self, /, inputs, *, tactic=-1, **kwargs):
             if threading.get_ident() != caller:
+                workspace = torch.empty_like(inputs[0])
+                warmup_tensors.extend(
+                    (weakref.ref(inputs[0]), weakref.ref(workspace)))
+                if unprintable_later:
+                    if getattr(warmup_thread_calls, "has_failed", False):
+                        unprintable_failure_raised.set()
+                        raise UnprintableWarmupError()
+                    warmup_thread_calls.has_failed = True
                 raise RuntimeError("fails on warmup threads only")
+            retained_while_profiling.append(
+                any(reference() is not None for reference in warmup_tensors))
             return super().forward(inputs, tactic=tactic, **kwargs)
 
     tuner = AutoTuner.get()
@@ -3499,18 +3886,34 @@ def test_parallel_jit_warmup_worker_failure_is_left_to_profiling(monkeypatch):
     buckets = (4, 8, 16, 32, 64, 128)
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, buckets), ),
-                          parallel_jit_warmup=4)
+                          parallel_jit_warmup=2 if unprintable_later else 4)
     x = torch.randn(128, 64, device="cuda")
     w = torch.randn(64, 128, device="cuda")
-    with autotune():
-        tuner.choose_one("autotuner_test::parallel_jit_warmup_worker_failure",
-                         [WorkerFailingRunner()], config, [x, w])
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with autotune():
+            tuner.choose_one(
+                "autotuner_test::parallel_jit_warmup_worker_failure",
+                [WorkerFailingRunner()], config, [x, w])
 
-    assert {m for m, _ in WorkerFailingRunner.calls} == set(buckets)
-    assert all(t == caller for _, t in WorkerFailingRunner.calls)
-    assert not tuner.stats.failed_profiling_count.get(
-        "autotuner_test::parallel_jit_warmup_worker_failure")
-    tuner.clear_cache()
+        assert len(warmup_tensors) == 2 * len(buckets)
+        if unprintable_later:
+            assert unprintable_failure_raised.is_set()
+        assert retained_while_profiling and not any(retained_while_profiling)
+        assert all(reference() is None for reference in warmup_tensors)
+        assert {m for m, _ in WorkerFailingRunner.calls} == set(buckets)
+        assert all(t == caller for _, t in WorkerFailingRunner.calls)
+        assert not tuner.stats.failed_profiling_count.get(
+            "autotuner_test::parallel_jit_warmup_worker_failure")
+        assert any(f"{len(buckets)} failed and are left to profiling "
+                   "(RuntimeError: fails on warmup threads only)" in message
+                   for message in messages)
+    finally:
+        tuner.clear_cache()
+        if gc_enabled:
+            gc.enable()
+        gc.collect()
 
 
 @pytest.mark.parametrize(
@@ -3546,16 +3949,22 @@ def test_default_parallel_jit_warmup_threads(monkeypatch, host_cpus, affinity,
 
 
 @pytest.mark.parametrize("sharing", [False, True])
-def test_shared_jit_builds_replace_the_warmup_pool(monkeypatch, tmp_path,
-                                                   sharing):
-    """An op with both parallel_jit_warmup and share_jit_builds runs its sweep on
-    the warmup pool only when the processes do not share their JIT builds. When
-    they do, the claims split the builds and every profile runs on the calling
-    thread."""
+def test_the_warmup_pool_runs_the_profiles_this_process_claims(
+        monkeypatch, tmp_path, sharing):
+    """An op with both parallel_jit_warmup and the SHARED build strategy runs
+    its sweep on the warmup pool. When the processes share their JIT builds,
+    the pool runs only the profiles this process claims; the profiling then
+    runs every profile on the calling thread, a profile another process claimed
+    once that process ran it or the wait ran out."""
     monkeypatch.delenv("TLLM_AUTOTUNER_PARALLEL_JIT_WARMUP", raising=False)
     monkeypatch.setattr(jit_share, "enabled", lambda: sharing)
     monkeypatch.setattr(jit_share, "start_fraction", lambda: 0.0)
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    # Another process holds the odd profiles, and never runs them.
+    monkeypatch.setenv("TLLM_JIT_SHARE_WAIT_S", "0.2")
+    real_claim = jit_share.SharedSweep.claim
+    monkeypatch.setattr(jit_share.SharedSweep, "claim",
+                        lambda self, i: i % 2 == 0 and real_claim(self, i))
     tuner = AutoTuner.get()
     tuner.clear_cache()
     ThreadRecordingRunner.calls.clear()
@@ -3563,16 +3972,209 @@ def test_shared_jit_builds_replace_the_warmup_pool(monkeypatch, tmp_path,
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, buckets), ),
                           parallel_jit_warmup=4,
-                          share_jit_builds=True)
+                          build_strategy=BuildStrategy.SHARED)
     x = torch.randn(128, 64, device="cuda")
     w = torch.randn(64, 128, device="cuda")
     caller = threading.get_ident()
     with autotune():
-        tuner.choose_one(f"autotuner_test::shared_builds_or_pool_{sharing}",
+        tuner.choose_one(f"autotuner_test::shared_builds_on_pool_{sharing}",
                          [ThreadRecordingRunner()], config, [x, w])
 
     on_caller = {m for m, t in ThreadRecordingRunner.calls if t == caller}
     on_pool = sorted(m for m, t in ThreadRecordingRunner.calls if t != caller)
     assert on_caller == set(buckets)
-    assert on_pool == ([] if sharing else sorted(buckets))
+    assert on_pool == sorted(buckets[0::2] if sharing else buckets)
     tuner.clear_cache()
+
+
+@pytest.fixture
+def tune_mode_workers(monkeypatch):
+    """A BuildPool whose worker processes import autotuner_worker_targets."""
+    from tensorrt_llm._torch import build_pool
+
+    original = build_pool._worker_env
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def worker_env():
+        env = original()
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (here,
+                                                        env.get("PYTHONPATH"))
+                                            if p)
+        return env
+
+    monkeypatch.setattr(build_pool, "_worker_env", worker_env)
+    rank = build_pool.BuildPool(workers=2, enabled=True)
+    monkeypatch.setattr(build_pool.BuildPool, "_instance", rank)
+    yield rank
+    rank.stop()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("workers_on, in_build_pass", [(True, True),
+                                                       (False, True),
+                                                       (True, False)],
+                         ids=["workers", "workers_off", "no_build_pass"])
+def test_tune_mode_builds_every_tactic_in_worker_processes_before_profiling(
+        tune_mode_workers, tmp_path, monkeypatch, workers_on, in_build_pass):
+    """In tune mode inside a build pass, an op that sets ``use_build_pool_in_warmup`` has the rank's
+    worker processes build every (profile, tactic) its profiling times, before it profiles;
+    with the workers off (``TLLM_KERNEL_BUILDER=0``), or outside a build pass, none builds
+    there."""
+    import autotuner_worker_targets as targets
+
+    tune_mode_workers.enabled = workers_on
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.RecordingRunner(str(tmp_path))
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_warmup=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    # The builds there are when the first tactic is timed.
+    built_at_profiling = []
+    profile = AutoTuner._profile_single_kernel
+
+    def profile_after_builds(self, *args, **kwargs):
+        if not built_at_profiling:
+            built_at_profiling.append(sorted(os.listdir(tmp_path)))
+        return profile(self, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel",
+                        profile_after_builds)
+    build_pass = (tune_mode_workers.pass_scope()
+                  if in_build_pass else contextlib.nullcontext())
+    with build_pass, autotune():
+        best_runner, _ = tuner.choose_one("test::tune_mode_builds", [runner],
+                                          config, [x])
+    assert best_runner is runner
+    built = sorted(os.listdir(tmp_path))
+    if workers_on and in_build_pass:
+        assert built == sorted(f"m{m}-t{t}" for m in (1, 2, 4) for t in (0, 1))
+        assert built_at_profiling == [built]
+        assert all(
+            int((tmp_path / name).read_text()) != os.getpid() for name in built)
+        # The build pass stopped the workers.
+        assert tune_mode_workers._pool is None
+    else:
+        assert built == []
+    tuner.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_worker_frees_the_gpu_memory_of_a_build_once_it_ends(
+        tune_mode_workers, tmp_path):
+    """A build that runs a kernel to compile it allocates on the rank's GPU in the worker: the
+    worker frees that memory once the build ends, and the pool learns the most a build of the
+    kind allocated, to start the kind's builds only while the GPU has room for them."""
+    import autotuner_worker_targets as targets
+
+    from tensorrt_llm._torch.build_pool import Build
+
+    tune_mode_workers.max_workers = 1  # Both builds run in the same worker.
+    nbytes = 512 << 20
+    with tune_mode_workers.pass_scope():
+        [allocated] = tune_mode_workers.build(
+            [Build(f"{targets.__name__}:allocate", (nbytes, ), "allocate")])
+        [recorded] = tune_mode_workers.build([
+            Build(f"{targets.__name__}:record_reserved",
+                  (str(tmp_path / "reserved"), ), "record")
+        ])
+    assert (allocated.status, recorded.status) == ("built", "built")
+    assert allocated.peak_bytes >= nbytes
+    assert tune_mode_workers.peak_bytes("allocate") >= nbytes
+    assert int((tmp_path / "reserved").read_text()) < nbytes
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_small_inputs_of_any_dtype_reach_a_worker_with_their_values(
+        tune_mode_workers, tmp_path):
+    """A worker's small inputs keep their values whatever their dtype, as a prequantized FP8
+    GEMM's activation at a small profile: a pickled CPU tensor of a float8 or float4 dtype does
+    not load in another process."""
+    import autotuner_worker_targets as targets
+
+    from tensorrt_llm._torch.build_pool import Build
+
+    tensors = [
+        torch.arange(32 * dtype.itemsize, dtype=torch.uint8,
+                     device="cuda").view(dtype).reshape(4, 8)
+        for dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu,
+                      torch.float4_e2m1fn_x2, torch.bfloat16)
+    ]
+    path = tmp_path / "made"
+    with tune_mode_workers.pass_scope():
+        [result] = tune_mode_workers.build([
+            Build(f"{targets.__name__}:record_made",
+                  (str(path), [autotuner._TensorSpec.of(t) for t in tensors]),
+                  "made")
+        ])
+    assert result.status == "built", result.error
+    assert path.read_bytes() == b"".join(
+        t.view(torch.uint8).cpu().numpy().tobytes() for t in tensors)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_runner_that_builds_from_shapes_builds_on_meta_inputs_in_the_workers(
+        tune_mode_workers, tmp_path):
+    """A runner that ``builds_from_shapes`` builds every (profile, tactic) in the worker
+    processes on meta tensors of the profile's inputs."""
+    import autotuner_worker_targets as targets
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.FromShapesRunner(str(tmp_path))
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_warmup=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    with tune_mode_workers.pass_scope(), autotune():
+        tuner.choose_one("test::builds_from_shapes", [runner], config, [x])
+    records = {
+        name: (tmp_path / name).read_text().split()
+        for name in os.listdir(tmp_path)
+    }
+    assert sorted(records) == sorted(f"m{m}-t{t}" for m in (1, 2, 4)
+                                     for t in (0, 1))
+    assert all(record[0] != str(os.getpid()) and record[1:] == ["meta", "8"]
+               for record in records.values())
+    tuner.clear_cache()
+
+
+def test_tensor_spec_remakes_the_storage_a_view_reads(monkeypatch):
+    """A worker's input has the tensor's storage, padding included, and its view of it, as a
+    TMA-aligned scale is a column-major view of a padded buffer, and a small tensor's values; a
+    small view of a large buffer keeps its own extent only."""
+    padded = torch.arange(8 * 16, dtype=torch.int32).reshape(8, 16)
+    scale = padded.t()[:12, :5]
+    remade = autotuner._TensorSpec.make(autotuner._TensorSpec.of(scale))
+    assert remade.shape == scale.shape and remade.stride() == scale.stride()
+    assert remade.storage_offset() == scale.storage_offset()
+    assert remade.untyped_storage().nbytes() == padded.untyped_storage().nbytes(
+    )
+    assert torch.equal(remade, scale)
+    # Without values, for a build from shapes: a meta tensor of the same view.
+    spec = autotuner._TensorSpec.of(scale, keep_values=False)
+    meta = autotuner._TensorSpec.make_meta(spec)
+    assert spec.values is None and meta.is_meta
+    assert (meta.shape, meta.stride(), meta.storage_offset(),
+            meta.dtype) == (scale.shape, scale.stride(), scale.storage_offset(),
+                            scale.dtype)
+    fp4 = torch.zeros(4, 8, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    assert autotuner._TensorSpec.make_meta(
+        autotuner._TensorSpec.of(
+            fp4, keep_values=False)).dtype == torch.float4_e2m1fn_x2
+
+    # A block scale keeps its values (powers of two, which a kernel decodes).
+    sf = torch.tensor([[0.5, 2.0], [4.0, 1.0]])
+    assert torch.equal(autotuner._TensorSpec.make(autotuner._TensorSpec.of(sf)),
+                       sf)
+
+    monkeypatch.setattr(autotuner, "_SPEC_STORAGE_SLACK_BYTES", 0)
+    buffer = torch.arange(100, dtype=torch.float16)
+    view = buffer[40:50]
+    remade = autotuner._TensorSpec.make(autotuner._TensorSpec.of(view))
+    assert torch.equal(remade, view)
+    assert remade.untyped_storage().nbytes(
+    ) == view.numel() * view.element_size()

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 _DOCS_URL = "https://nvidia.github.io/TensorRT-LLM"
 _JSON_TYPES = {"string", "number", "integer", "boolean", "null", "array", "object"}
+_DYNAMIC_EPLB_PREFILL_SCHEMA = "DynamicEplbPrefill"
 SERVE_SCHEMA = "trtllm-serve-config.schema.json"
 DISAGG_SCHEMA = "trtllm-serve-disagg-config.schema.json"
 VISUAL_GEN_SCHEMA = "trtllm-serve-visual-gen-config.schema.json"
@@ -198,14 +199,57 @@ def _is_set_to(name: str, schema: dict) -> dict:
     return {"properties": {name: schema}, "required": [name]}
 
 
-def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP and ``validate_defer_generation_only_release()``.
+def _encoder_parallel_launch_rules() -> list[dict]:
+    """``if``/``then`` rules mirroring ``TorchLlmArgs._validate_encoder_data_parallel()``.
 
-    ``_dwdp_launch_rules()``, plus ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop
-    without pipeline parallelism). As there, values the YAML does not set are left to runtime validation.
+    Only its rules that compare a value with a constant are mirrored. The size must also divide
+    ``tensor_parallel_size``, and attention DP with a smaller size has more rules; those compare two
+    sizes and, like values the YAML does not set, are left to runtime validation.
+    """
+
+    def size_is(schema: dict) -> dict:
+        return _is_set_to(
+            "multimodal_config",
+            {"type": "object", **_is_set_to("encoder_data_parallel_size", schema)},
+        )
+
+    return [
+        {
+            "if": size_is({"type": "integer"}),
+            "then": {
+                "properties": {
+                    "pipeline_parallel_size": {"const": 1},
+                    "context_parallel_size": {"const": 1},
+                }
+            },
+        },
+        {
+            "if": {
+                "allOf": [
+                    _is_set_to("enable_attention_dp", {"const": False}),
+                    size_is({"type": "integer", "minimum": 2}),
+                ]
+            },
+            "then": {
+                "properties": {
+                    "mm_encoder_only": {"not": {"const": True}},
+                }
+            },
+        },
+    ]
+
+
+def _launch_rules() -> list[dict]:
+    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+
+    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
+    ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
+    parallelism). As there, values the YAML does not set are left to runtime validation.
     """
     defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
-    return _dwdp_launch_rules() + [
+    return [
+        *_dwdp_launch_rules(),
+        *_encoder_parallel_launch_rules(),
         {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
@@ -214,7 +258,7 @@ def _launch_rules() -> list[dict]:
                     "pipeline_parallel_size": {"maximum": 1},
                 }
             },
-        }
+        },
     ]
 
 
@@ -275,6 +319,51 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    donor = definitions["StoreHostDonorConfig"]
+    donor.setdefault("allOf", []).extend(
+        [
+            when(
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                _is_set_to("late_auto", {"type": "object"}),
+            ),
+            when(
+                _is_set_to("late_auto", {"type": "object"}),
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+            ),
+        ]
+    )
+    for branch in donor["properties"]["numa_nodes"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # Integer sizes, from the _check_size() validators of both donor models;
+    # string sizes are parsed at runtime.
+    size_minima = {
+        "StoreHostDonorConfig": {
+            "startup_size_per_node": 0,
+            "late_size_per_node": 0,
+            "local_buffer_size": 1,
+        },
+        "StoreHostDonorLateAutoConfig": {
+            "host_budget_per_gpu": 1,
+            "store_per_gpu": 0,
+            "process_peak_per_gpu": 0,
+            "head_process_peak_per_gpu": 0,
+            "margin_per_gpu": 0,
+            "granularity": 1,
+            "job_memory_limit": 1,
+        },
+    }
+    for model, fields in size_minima.items():
+        for name, minimum in fields.items():
+            for branch in definitions[model]["properties"][name]["anyOf"]:
+                if branch.get("type") == "integer":
+                    branch["minimum"] = minimum
+    # StoreHostDonorLateAutoConfig._check_head_hosts().
+    late_auto = definitions["StoreHostDonorLateAutoConfig"]
+    for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(
@@ -331,6 +420,67 @@ def _moe_tactic_schema() -> dict:
     }
 
 
+def _required_property(name: str, schema: dict) -> dict:
+    return {"type": "object", **_is_set_to(name, schema)}
+
+
+def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
+    """Describe the constraints on the inline per-layer dynamic EPLB form."""
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+        PER_LAYER_DYNAMIC_PLANNERS,
+    )
+    from tensorrt_llm.llmapi.llm_args import (
+        _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS,
+        PrefillCudaGraphBackend,
+    )
+
+    # Neither field is required: the CLI, or the enclosing mapping of a disaggregated server
+    # block, can supply it, and the merged runtime configuration rejects a missing one.
+    capture_fields = {
+        "prefill_capture_num_tokens": {"const": [_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS]},
+        "enable_attention_dp": {"const": True},
+    }
+    # Mirror TorchLlmArgs.validate_per_layer_dynamic_eplb_cuda_graph(): only a planner whose
+    # layers join the parent MoE graph needs them; the runner captures the others' layer calls.
+    own_capture = _required_property(
+        "moe_config",
+        _required_property(
+            "load_balancer",
+            _required_property(
+                "planner",
+                {
+                    "enum": [
+                        name
+                        for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+                        if not spec.uses_parent_moe_graph
+                    ]
+                },
+            ),
+        ),
+    )
+
+    return {
+        "if": _required_property("moe_config", _required_property("load_balancer", inline_dynamic)),
+        "then": {
+            "properties": {
+                "prefill_cuda_graph_backend": {
+                    "enum": [PrefillCudaGraphBackend.DISABLED, PrefillCudaGraphBackend.BREAKABLE],
+                },
+                "torch_compile_config": {
+                    "not": _required_property("enable_piecewise_cuda_graph", {"const": True}),
+                },
+            },
+            "if": {
+                **_required_property(
+                    "prefill_cuda_graph_backend", {"const": PrefillCudaGraphBackend.BREAKABLE}
+                ),
+                "not": own_capture,
+            },
+            "then": {"properties": capture_fields},
+        },
+    }
+
+
 def generate_serve_schema() -> dict:
     """Describe the YAML fragment merged with ordinary serving CLI arguments."""
     schema = _serve_schema()
@@ -342,7 +492,14 @@ def _serve_schema() -> dict:
     """The serve schema without ``_cross_field_rules``, so that later merges see unmodified definitions."""
     from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, InternalRequestAuthKey
     from tensorrt_llm.llmapi.llm_args import (
+        _HALO_Q_MAX_AUXILIARY_SMS,
+        _HALO_R_DEFAULT_AUXILIARY_SMS,
+        _HALO_R_DEFAULT_HELPER_SLOT_MODE,
+        _HALO_R_MIN_AUXILIARY_SMS,
+        _NVFP4_COLD_PAGE_OPTIONS,
+        _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
+        MoeAdaptiveLoadBalancerConfig,
         MoeLoadBalancerConfig,
         MoePerLayerDynamicLoadBalancerConfig,
         TorchLlmArgs,
@@ -364,16 +521,48 @@ def _serve_schema() -> dict:
     # Serving treats null as unset before constructing the non-optional telemetry model.
     properties["telemetry_config"] = _nullable(properties["telemetry_config"])
     # Keep accepted forms aligned with TorchLlmArgs.validate_load_balancer(): a mapping
-    # without mode is standard EPLB, so only the per-layer dynamic form requires it.
-    standard, per_layer_dynamic = (
+    # without mode is standard EPLB, so only the other forms require it.
+    standard, per_layer_dynamic, adaptive = (
         {"$ref": f"#/$defs/{model.__name__}"}
-        for model in (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)
+        for model in (
+            MoeLoadBalancerConfig,
+            MoePerLayerDynamicLoadBalancerConfig,
+            MoeAdaptiveLoadBalancerConfig,
+        )
     )
+    inline_dynamic = {**per_layer_dynamic, "required": ["mode"]}
     schema["$defs"]["MoeConfig"]["properties"]["load_balancer"]["anyOf"] = [
         standard,
-        {**per_layer_dynamic, "required": ["mode"]},
+        inline_dynamic,
+        {**adaptive, "required": ["mode"]},
         {"type": ["string", "null"]},
     ]
+    # Mirror MoeConfig._check_adaptive_backend(): an inline adaptive balancer needs the backend that
+    # supports it, or AUTO (which selects it); a tactic is left to the runtime.
+    inline_adaptive = _required_property("mode", {"const": "adaptive"})
+    schema["$defs"]["MoeConfig"].update(
+        {
+            "if": _required_property("load_balancer", inline_adaptive),
+            "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
+        }
+    )
+    # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
+    # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
+    schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
+        {
+            "if": {"properties": {"planner": {"const": "halo_r"}}, "required": ["planner"]},
+            "then": {
+                "properties": {
+                    "auxiliary_sms": {
+                        "default": _HALO_R_DEFAULT_AUXILIARY_SMS,
+                        "minimum": _HALO_R_MIN_AUXILIARY_SMS,
+                    },
+                    "helper_slot_mode": {"default": _HALO_R_DEFAULT_HELPER_SLOT_MODE},
+                }
+            },
+            "else": {"properties": {"auxiliary_sms": {"maximum": _HALO_Q_MAX_AUXILIARY_SMS}}},
+        }
+    )
     # The model validator allows at most one non-null preemption bound.
     schema["$defs"]["GenPreemptionConfig"]["anyOf"] = [
         {"properties": {name: {"type": "null"}}} for name in ("tpot_budget", "target_output_tps")
@@ -431,6 +620,48 @@ def _serve_schema() -> dict:
         {"properties": {name: {"const": 0} for name in pair}},
         {"properties": {name: {"minimum": 1} for name in pair}, "required": list(pair)},
     ]
+    # Mirror the M3 offload validator, including defaults when fields are omitted.
+    m3 = schema["$defs"]["MiniMaxM3SparseAttentionConfig"]
+    sizing = schema["$defs"]["SparseKvCacheOffloadConfig"]["properties"]
+    m3["allOf"] = [
+        {
+            "if": {
+                "properties": {"enable_kv_cache_offload": {"const": True}},
+                "required": ["enable_kv_cache_offload"],
+            },
+            "then": {
+                "properties": {
+                    "implementation": {"const": "msa"},
+                    "sparse_disable_index_value": {"const": True},
+                    "sparse_block_size": {"const": 128},
+                    "sparse_topk_blocks": {"const": 16},
+                },
+                "required": ["implementation"],
+            },
+        }
+    ]
+    # Offload sizing requires enablement on every backend that exposes the pair.
+    for config in schema["$defs"].values():
+        config_properties = config.get("properties", {})
+        if {"enable_kv_cache_offload", "kv_cache_offload_config"} <= config_properties.keys():
+            config.setdefault("allOf", []).append(
+                {
+                    "if": {
+                        "properties": {"enable_kv_cache_offload": {"const": True}},
+                        "required": ["enable_kv_cache_offload"],
+                    },
+                    "else": {
+                        "properties": {
+                            "kv_cache_offload_config": {
+                                "properties": {
+                                    name: {"const": field["default"]}
+                                    for name, field in sizing.items()
+                                },
+                            },
+                        },
+                    },
+                }
+            )
     # Mirror the MoE tactic validators of MoeConfig and of every decoding
     # config as far as a schema can, and that a tactic excludes any backend
     # but AUTO (or unset, where that is allowed).
@@ -465,6 +696,20 @@ def _serve_schema() -> dict:
         "".join(f"[{char}{char.lower()}]" for char in name) for name in encoder_backend.pop("enum")
     ]
     encoder_backend["pattern"] = "^(?:" + "|".join(alternatives) + r")$(?![\s\S])"
+    schema["$defs"][_DYNAMIC_EPLB_PREFILL_SCHEMA] = _dynamic_eplb_prefill_schema(inline_dynamic)
+
+    # Mirror ColdPageQuantizationCompressionConfig._validate_format_options(): the options of the
+    # format not selected stay unset (quant defaults to nvfp4).
+    def unset(names: frozenset[str]) -> dict:
+        return {"not": {"anyOf": [{"required": [name]} for name in sorted(names)]}}
+
+    schema["$defs"]["ColdPageQuantizationCompressionConfig"].update(
+        {
+            "if": {"properties": {"quant": {"const": "turboquant"}}, "required": ["quant"]},
+            "then": unset(_NVFP4_COLD_PAGE_OPTIONS),
+            "else": unset(_TURBOQUANT_COLD_PAGE_OPTIONS),
+        }
+    )
     # These object/Any annotations are Python API hooks, not arbitrary YAML mappings.
     # Update these restrictions when hooks are added or gain YAML construction support.
     for name in ("batched_logits_processor", "checkpoint_loader", "_mpi_session"):
@@ -472,7 +717,7 @@ def _serve_schema() -> dict:
             "type": "null",
             "description": "Live objects require the Python LLM API.",
         }
-    schema["allOf"] = _launch_rules()
+    schema["allOf"] = [*_launch_rules(), {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"}]
     schema["$defs"]["RayPlacementConfig"]["properties"]["placement_groups"] = {"type": "null"}
     user_draft = schema["$defs"]["UserProvidedDecodingConfig"]["properties"]
     user_draft["drafter"] = {"not": {}, "description": "A Drafter requires the Python LLM API."}
@@ -531,8 +776,8 @@ def _router_schema(router_type: dict) -> dict:
 
 def generate_disagg_schema() -> dict:
     """Describe orchestrator options and the inherited per-role worker options."""
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
     from tensorrt_llm.llmapi.disagg_utils import (
-        DISAGG_NODE_ID_BITS,
         ConditionalDisaggConfig,
         OtlpConfig,
         RouterConfig,
@@ -558,7 +803,7 @@ def generate_disagg_schema() -> dict:
         _schema_for(RouterConfig, schema)["properties"]["type"]
     )
     worker["additionalProperties"] = False
-    worker["allOf"] = _launch_rules()
+    worker["allOf"] = [*_launch_rules(), {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"}]
     schema["$defs"]["DisaggServerBlock"] = worker
 
     orchestrator = _schema_for(extract_disagg_cfg, schema)["properties"]
@@ -602,9 +847,105 @@ def generate_disagg_schema() -> dict:
 
 def generate_visual_gen_schema() -> dict:
     """Describe the separate VisualGen engine-args YAML file."""
-    from tensorrt_llm.visual_gen.args import VisualGenArgs
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VisualGenArgs
 
-    return _schema_for(VisualGenArgs)
+    schema = _schema_for(VisualGenArgs)
+    # Validation reads `algorithm` before choosing a branch of quant_attention_config: a mapping
+    # that names it is the config of that algorithm, one without it a QuantAttentionConfig.
+    # Require it on the other branches; the definitions keep their Python defaults.
+    quant_attention = schema["$defs"]["AttentionConfig"]["properties"]["quant_attention_config"]
+    for branch in quant_attention["anyOf"][0]["oneOf"]:
+        if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
+            branch["required"] = ["algorithm"]
+    # ModelOpt dictionaries remain extensible, but their diffusion step selector
+    # has the same constraint as the typed LinearQuantConfig branch.
+    quant_config = schema["properties"]["quant_config"]
+    for branch in quant_config.get("anyOf", []):
+        if branch.get("type") == "object" and branch.get("additionalProperties") is True:
+            branch.setdefault("properties", {})["ignore_steps"] = {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 0},
+            }
+    nonempty_steps = {
+        "type": "object",
+        "required": ["ignore_steps"],
+        "properties": {"ignore_steps": {"type": "array", "minItems": 1}},
+    }
+    linear_steps = {
+        "required": ["quant_config"],
+        "properties": {"quant_config": nonempty_steps},
+    }
+    attention_steps = {
+        "required": ["attention_config"],
+        "properties": {
+            "attention_config": {
+                "required": ["quant_attention_config"],
+                "properties": {"quant_attention_config": nonempty_steps},
+            }
+        },
+    }
+    # Keep cross-field constraints aligned with the runtime model validator.
+    schema.setdefault("allOf", []).append(
+        {
+            "if": {"anyOf": [linear_steps, attention_steps]},
+            "then": {
+                "properties": {
+                    "cache_config": {"type": "null"},
+                    "quant_config": {
+                        "properties": {
+                            "ignore": {"type": ["array", "null"], "maxItems": 0},
+                            "exclude_modules": {"type": ["array", "null"], "maxItems": 0},
+                        },
+                    },
+                    "attention_config": {
+                        "properties": {
+                            "quant_attention_config": {
+                                "properties": {"ignore": {"type": "array", "maxItems": 0}}
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    )
+    schema["allOf"].append(
+        {
+            "if": linear_steps,
+            "then": {
+                "properties": {
+                    "runtime_lora_config": {"type": "null"},
+                    "quant_config": {
+                        "required": ["quant_algo"],
+                        "properties": {"quant_algo": {"type": "string", "minLength": 1}},
+                        "allOf": [
+                            {
+                                "if": {"properties": {"config_groups": {"maxProperties": 0}}},
+                                "then": {"properties": {"dynamic": {"const": True}}},
+                                "else": {
+                                    "properties": {
+                                        "config_groups": {
+                                            "additionalProperties": {
+                                                "type": "object",
+                                                "required": ["weights"],
+                                                "properties": {
+                                                    "weights": {
+                                                        "type": "object",
+                                                        "required": ["dynamic"],
+                                                        "properties": {"dynamic": {"const": True}},
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                }
+            },
+        }
+    )
+    return schema
 
 
 def _source_version() -> str:

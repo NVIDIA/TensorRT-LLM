@@ -119,6 +119,8 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
 
     draft_engine.release_executor_resources = Mock(side_effect=release_draft_resources)
     ex.draft_model_engine = draft_engine
+    ex.guided_decoder = SimpleNamespace(close=lambda: events.append("guided_close"))
+    ex.capturable_guided_decoder = SimpleNamespace(close=lambda: events.append("capturable_close"))
     ex.sampler = Mock(spec=AsyncWorkerMixin)
     ex.sampler.async_worker_enabled.return_value = True
     ex.sampler.async_worker_stop.side_effect = lambda: events.append("sampler_stop")
@@ -146,6 +148,8 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
         "graphs",
         "draft_graphs",
         "synchronize",
+        "guided_close",
+        "capturable_close",
         "drain",
         "slots",
         "cache",
@@ -376,8 +380,16 @@ def test_rebind_resets_phase_state_and_profile_windows(executor, monkeypatch):
         setattr(ex, name, object())
     ex._disagg_coordinator = object()
     ex.start_worker = Mock()
+    ex._pending_scheduler_failures = {7}
+    ex._scheduler_failure_sync_tick = 63
+    ex._scheduler_progress_since_vote = True
+    ex._scheduler_stall_rounds = 2
     try:
         ex.rebind_resources(resources)
+        assert ex._pending_scheduler_failures == set()
+        assert ex._scheduler_failure_sync_tick == 0
+        assert not ex._scheduler_progress_since_vote
+        assert ex._scheduler_stall_rounds == 0
         assert ex.iter_counter == 0
         assert ex._profile_controller.profile_start_iters == {2}
         assert ex._profile_controller.profile_stop_iters == {4}

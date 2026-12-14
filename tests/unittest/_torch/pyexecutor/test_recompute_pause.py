@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 from _torch.pyexecutor.multimodal_utils import make_mm_request
 
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import NoopDisaggCoordinator
@@ -24,17 +25,24 @@ class _StubRequest:
         self.py_request_id = request_id
         self.is_dummy_request = False
         self.is_finished = False
+        self.py_request_termination_requested = False
+        self.py_request_terminated = False
+        self.py_request_resources_released = False
+        self.py_request_pp_termination_agreed = False
         self.reset_for_recompute = Mock()
 
 
 def _make_executor(handler: Mock | None) -> PyExecutor:
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.enable_attention_dp = False
     executor.sampler = Mock()
     executor.model_engine = None
     executor.draft_model_engine = None
     executor._disagg_pp_termination_handler = handler
     executor._pending_recompute_pause_ids = set()
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     executor.inflight_req_ids = ReqIdsSet()
     executor.resource_manager = Mock()
     executor._prefetched_request_ids = set()
@@ -75,8 +83,6 @@ def test_recompute_pause_keeps_multimodal_inputs_for_replay() -> None:
     """A recompute-paused request replays its prefill, so pausing must leave its
     multimodal payload and its encoder-cache references in place."""
     cache = TensorLRUCache(16)
-    executor = _make_executor(None)
-    executor.model_engine = types.SimpleNamespace(mm_encoder_cache=cache)
     request = make_mm_request(7, [4, 4], interleaved=True)
     state = request.py_mm_encoder_state
     cache_key = ("mm_transient", request.request_id, 1)
@@ -85,7 +91,10 @@ def test_recompute_pause_keeps_multimodal_inputs_for_replay() -> None:
     state.set_item_cache_key(1, cache_key, ready=True)
     # Paused after a first chunk that covered item 0.
     request.context_current_position = 2
-    executor.active_requests = [request]
+    executor = make_partial_executor(
+        model_engine=types.SimpleNamespace(mm_encoder_cache=cache),
+        active_requests=[request],
+    )
     scheduled_batch = ScheduledRequests()
     scheduled_batch.recompute_paused_requests = [request]
 

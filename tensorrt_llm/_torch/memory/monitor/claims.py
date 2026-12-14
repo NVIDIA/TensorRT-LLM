@@ -64,11 +64,7 @@ def claim_module_memory(module: torch.nn.Module, label: str) -> bool:
 
 
 def claimed_modules() -> list[torch.nn.Module]:
-    """Claimed modules that are still alive.
-
-    Lets a provider whose objects hang off the model -- with no registry of
-    their own -- walk it without holding it.
-    """
+    """Claimed modules that are still alive."""
     return [module for module in (ref() for ref, _ in list(_claimed_modules)) if module is not None]
 
 

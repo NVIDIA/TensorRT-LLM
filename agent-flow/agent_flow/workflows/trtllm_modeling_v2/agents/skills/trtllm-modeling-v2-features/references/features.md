@@ -6,7 +6,9 @@ How to read this, and what to do when a path below has moved, is in `SKILL.md`.
 Integration node ids are relative to the integration tests' `defs/` directory
 and need the checkpoints its conftest's `llm_models_root` resolves. Every flag named here
 exists in `examples/llm-api/quickstart_advanced.py`, `trtllm-serve`,
-`trtllm-eval` or `trtllm-modeling-v2 gate`.
+`trtllm-eval` or `trtllm-modeling-v2 gate`. The flow's own checks are tests of
+the run (`spec/verification.py`): `e2e` and `boot` run the target's generated
+`accuracy/modeling_v2/<family>/<target>/test_e2e.py` (`checks/e2e.py`).
 
 ## 0. Common machinery
 
@@ -15,10 +17,10 @@ exists in `examples/llm-api/quickstart_advanced.py`, `trtllm-serve`,
   feature units in `features`; configuration `variants` overlay `runtime`,
   `llm_api_options` or `env` on a unit. `task.example.yaml` documents each key,
   `spec/INTAKE.md` says which variant each request needs.
-- **Running one check.** `trtllm-modeling-v2 gate <boot|accuracy|acceptance|serve|disagg>
-  --task task.yaml --unit <unit or variant> --member <m>`; `--mode off` (boot
-  only) runs the stock path; `--tree <dir>` measures a worktree as it is;
-  `--json` prints the verdict.
+- **Running one check.** `trtllm-modeling-v2 gate <test> --task task.yaml --unit <unit or
+  variant> --member <m>` (`e2e`, `boot`, `serve`, `serve_one_rank`, `disagg` or a test of the
+  spec's own); `--reference <dataset>=<score>` judges a benchmark against a score;
+  `--tree <dir>` measures a worktree as it is; `--json` prints the verdict.
 - **What a gate knows of the configuration.** A gate sends the unit's options
   to the engine and does not read back what the engine resolved.
   `modeling_v2="require"` makes the engine raise rather than fall back to its
@@ -94,13 +96,12 @@ and logs "Disabling KV cache block reuse for the hybrid Mamba model".
   `TRTLLM_KV_GUARD_PAGE=nan` (diagnostic only) make a read of a page the
   request does not own visible instead of returning another request's KV.
 
-**Flow proof.** A boot and an acceptance load run the reuse probe
-(`checks/harness/reuse_probe.py`: one prompt sent twice on the same cache,
-pinned to attention-DP rank 0). With reuse on, the gate fails when the second
-response reports zero `cached_tokens`; boot, accuracy and acceptance fail when
-the engine logs that it turned reuse off. A probe that cannot run fails
-nothing. A `reuse` variant with `gates: [accuracy]` runs no probe: report it
-as configured, not verified.
+**Flow proof.** With block reuse enabled, the `generate` dataset calls
+`run_reuse_probe` in `tests/integration/defs/accuracy/modeling_v2/_e2e.py`.
+It sends the same prompt twice with a fresh cache salt, pinning both requests
+to rank 0 under attention DP. Zero `cached_tokens` on the second response
+fails the dataset. A skipped probe or a dataset without `generate` provides
+no evidence of a cache hit.
 
 **Blind spots.** The probe shows that blocks matched, not that the forward
 over the cached prefix is right; that rests on the benchmark, whose few-shot
@@ -227,19 +228,34 @@ two nodes in `accuracy/test_disaggregated_multinode.py`) runs it. A target's
 disaggregation work is the state the transceiver moves. To start one by hand
 while debugging, `examples/disaggregated/README.md`.
 
-**Flow proof.** The `disagg` unit owes only its disaggregated-serving test
-(`checks/disagg.py`; `gate disagg --unit disagg --member <m>`): a test the run
-writes beside the tree's own in `accuracy/test_disaggregated_serving.py`
-(`launch_disaggregated_llm` starts both workers and `trtllm-serve
-disaggregated`), named by `accuracy.disagg.test`. The gate runs it from its
-pytest root as CI does, once, at the member the request validates fully, on one
-node: `launch_disaggregated_llm` starts every worker on one host. It gets two
-engines' devices at the member's width, at most a node's (`dep4` on a 4-GPU
-node: write the test for two engines of two; `accuracy.disagg.devices`
-overrides, never past a node), and passes only when every test the node id
-selects passed: a skip (too few devices, no `LLM_MODELS_ROOT`) fails it.
+**Flow proof.** The `disagg` unit owes only its disaggregated test(s) under
+`verification.disagg` (`checks/disagg.py`; `gate <test> --unit disagg --member <m>`), and the run's
+`task.yaml` says which of two forms each uses. Read `verification.disagg` before writing
+anything.
 
-**Blind spots.** Boot and accuracy never cross the hop; only the test does, and
+*It states `deployment: {config, context, generation}`:* the three files the tree's
+own disaggregated examples use, and the flow serves that deployment itself. You
+write no test, launcher or server. Each side is one `trtllm-serve` per instance
+with `--server_role` and its side's file as `--config`, as it is but for the
+gate's `modeling_v2: require` (`gates/disagg/disagg.<unit>.<member>/options.<ctx|gen>.yaml`
+is what it ran; nothing of the unit's options is in it), behind
+`trtllm-serve disaggregated -c` with the stated `config`. The gate passes when
+every server and the proxy came up and the test's benchmark through the proxy meets
+`accuracy_core`'s threshold. Its verdict names the server that did not come up and
+its log, in the same directory. `gate e2e --unit disagg` submits the job, across nodes too.
+
+*It states `pytest`:* the file, class and method must exist before launch. For examples, see
+`accuracy/test_disaggregated_serving.py`
+(`launch_disaggregated_llm` starts both workers and `trtllm-serve
+disaggregated`), named by `verification.disagg.<test>.pytest`. The gate runs it from its
+pytest root as CI does. A bare pytest runs one process per allocated node and launches its own
+engines. The gate uses the gates session's GPU capacity to size the job and reserves at least
+two devices across the job by default. Set `devices` and `nodes` to specify the allocation.
+Multi-node tests receive `MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`.
+The gate passes only when every test the node id selects passed on every node:
+a skip (too few devices, no `LLM_MODELS_ROOT`) fails it.
+
+**Blind spots.** Boot and accuracy never cross the hop; only the `disagg` check does, and
 it judges a benchmark score, not token identity with an aggregated engine. A
 hop that loses part of the state can still score within the floor on short
 answers. The transceiver backend and runtime the workers actually ran are not
@@ -460,9 +476,10 @@ statistics (`numAcceptedTokens`).
   (`--draft_model_dir` for a separate drafter); greedy output with drafting off
   should agree up to near-ties, and acceptance is in the iteration statistics.
 
-**Flow proof.** Features `mtp`, `eagle3`, `dflash` and `dspark` owe the
-acceptance gate (`checks/acceptance.py`; `gate acceptance --unit <feature>
---member <m>`): accepted tokens per iteration, iteration-weighted over the
+**Flow proof.** Features `mtp`, `eagle3`, `dflash` and `dspark` measure
+acceptance in their `e2e` test (the `acceptance` dataset, `checks/acceptance.py`
+for its workload; `gate e2e --unit <feature> --member <m>`): accepted tokens per
+iteration, iteration-weighted over the
 workload (32 prompts and 32 draft iterations by default), in one load. It
 fails at or below 1.0 and under the floor of the unit's `accuracy.acceptance`
 entry (`min_absolute`, or `measured_reference`, with its `floor_source`). A
@@ -499,5 +516,117 @@ a number the run declares: without one, a drafter that accepts little passes.
 - **Flow proof.** Each member's benchmark, or its boot where no benchmark runs
   at it; no gate reads back the widths the engine ran.
 - **Blind spots.** The reuse probe covers attention-DP rank 0 only. With
-  `benchmark_members: <member>` the benchmark runs at that member alone; the
-  other members rest on their boots (`task.example.yaml`).
+  `verification.<feature>.e2e.members: [<member>]` the benchmark runs at that member alone
+  (`task.example.yaml`).
+
+## 9. Expert-parallel load balancing (EPLB)
+
+**What.** A MoE layer's experts sit in slots split evenly over the EP ranks,
+with spare slots holding more copies of hot experts, so each rank's load
+follows its share of the slots (`examples/wide_ep/ep_load_balancer/README.md`).
+`moe_config.load_balancer` sets `num_slots`, and either a fixed placement
+(static EPLB, `layer_updates_per_iter: 0`, `initial_global_assignments`) or
+one that the engine updates while serving (online EPLB).
+
+**Engine owns.** Creating the load balancer around the model when the
+deployment runs EPLB (`maybe_create_moe_load_balancer`,
+`moe_load_balancer_mode`), registering weight slots and finalizing it after
+loading (`_torch/pyexecutor/model_loader.py`), a balancer iteration around
+every forward with statistics and updates off in warmup (`model_engine.py`,
+`MoeLoadBalancerIterContext`), and shutdown. The resolver builds a target for
+an EPLB deployment only if its innermost step target(s) declare the mode
+with `@MoeLoadBalancer.supported(when=...)`.
+
+**Target must honour.**
+- Implement the modes its step targets declare, through
+  `catalog/moe/eplb.py`: `eplb_slots` for each routed layer's slots,
+  one `EplbLayers` whose `register` takes each routed layer at construction
+  in run order (a one-model draft layer with `repeat_count=max_draft_len`),
+  expert weights
+  and per-expert scales sized and loaded by slot, and each expert call run
+  inside `eplb_call(eplb, topk_ids)`, which yields the slot ids (and the
+  call's plan, None for static and online) after the router's top-k. The
+  expert kernel then takes `num_slots` as its expert count and this rank's
+  slot window.
+- `route` admits EPLB only at the layouts it was measured at
+  (`moe_eplb_mode`). EPLB needs attention DP over ranks that hold whole
+  experts (moe_tp 1), as the built-in MoE does.
+- A target that gathers tokens before routing routes on every rank and must
+  get the same slots on every rank: `eplb_call` does by default
+  (`offset_by_ep_rank=False`). A target whose ranks route their own tokens
+  passes `offset_by_ep_rank=True` to spread them over an expert's replicas.
+- Online EPLB adds three duties, through `EplbLayer` and `EplbLayers`:
+  - While loading, `share_experts` hands the balancer host copies of this
+    rank's share of every routed layer's experts (`host_experts`), each slot
+    weight in the slot layout.
+  - After loading, `bind_slots` moves the slot weights to memory the balancer
+    writes, before any view of them is taken. Every per-slot scalar the
+    expert kernel reads is a bound slot weight, not a value recomputed in the
+    forward.
+  - Per forward, the whole engine step runs inside
+    `EplbLayers.forward_scope()` (scopes nest: one in the core's forward, one
+    around the draft steps), which hands every layer back in order by the time
+    it ends, also when the step raised. Each layer calls `prepare()` before
+    its router, `eplb_call(eplb, ids, rows=..., last=...)` around each expert
+    call, which records the router's expert ids without the padding rows, and
+    `release()` after its last expert kernel. A draft layer goes back when
+    the outer scope ends, also when the worker drafts nothing.
+
+**Grep.** `MoeLoadBalancer.supported`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
+`EplbLayers`, `forward_scope`, `eplb_call`, `eplb_route`, `share_experts`, `bind_slots`,
+`moe_load_balancer_mode`, `maybe_create_moe_load_balancer`,
+`MoeLoadBalancerConfig`, `initial_global_assignments`, `num_slots`,
+`layer_updates_per_iter`.
+
+**Tests to imitate.**
+- `tests/unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py`: the slots,
+  registration and each expert call's routing (`eplb_call`) on the CPU; the online protocol a layer follows with the
+  balancer, the order a forward scope keeps over the layers, an exception
+  included, its host copies and its binding, on the CPU; the route op's
+  cells, where every EP rank must route the same ids to the same slots; a
+  slot-routed layer whose windows sum to the layer without EPLB; and a real
+  online balancer moving experts into bound slots.
+- `tests/unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_modeling_v2_deepseek_eplb_shards.py`
+  (`test_eplb_*`, `test_online_eplb_*`): slots and `load` under a placement
+  drawn per layer, with copies of an expert across ranks and twice on one
+  rank, and the host copies online EPLB hands over, against the world-size-1
+  table without EPLB.
+- `tests/unittest/_torch/modeling_v2/test_modeling_v2_routing.py`
+  (`test_eplb_*`, `test_r1_*eplb*`): the resolver's decisions per mode and
+  layout.
+- `accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_static_eplb`
+  and `::test_gsm8k_online_eplb`.
+
+**Fast check.** quickstart or `trtllm-serve` at a dep layout with
+`moe_config.load_balancer` set and `modeling_v2: require`: the engine must
+build the target (a mode it does not implement fails with the reason), and the
+load log shows the balancer created before the model and finalized after the
+weights load.
+
+**Flow proof.** The flow has no `eplb` feature yet. Prove it as a variant that
+sets `llm_api_options.moe_config.load_balancer` at a `dep` member, with
+`modeling_v2: require`, and read its e2e test. The engine read-back does
+not report the registered layers, so the target's own tests carry that.
+
+**Blind spots.**
+- A slot loaded with the wrong expert, or an id routed to a slot that holds
+  another expert, still produces fluent text. Use a placement that differs
+  from the default in every layer, with an expert held twice on one rank.
+- Attention-DP dummy requests count in the statistic like real tokens.
+  Under online EPLB, `eplb_call(..., rows=...)` names the rows that are tokens;
+  the statistic leaves the other rows out, and they are still routed and
+  computed. Passing the padding ranges instead counts only the padding.
+- A layer that is registered but never runs, for example after the loader
+  builds the model twice, changes nothing under static EPLB. Under online
+  EPLB the balancer waits for it, and so does every later forward: a step
+  run outside `forward_scope` that leaves a layer open hangs the engine
+  rather than failing it.
+- Under online EPLB, an expert call after `release` in the same forward
+  races the balancer's rewrite of the slots; `eplb_call` refuses it.
+- Under online EPLB, a view of a slot weight taken before `bind_slots`, or a
+  per-slot scalar recomputed in the forward, reads stale values after the
+  first move -- the score drops only once the balancer has moved experts, so
+  the run has to be long enough for that.
+- Online EPLB needs host-accessible device memory: Grace's, or GDRCopy on x86
+  with a library that matches the node's `gdrdrv` driver. Without it the
+  balancer fails at creation.

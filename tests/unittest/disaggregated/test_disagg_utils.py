@@ -9,11 +9,15 @@ from typing import Optional
 import pytest
 import yaml
 
+from tensorrt_llm.disaggregated_params import (MIN_GLOBAL_ID,
+                                               get_global_disagg_request_id,
+                                               get_local_request_id)
+from tensorrt_llm.llmapi import disagg_utils
+
 # isort: off
 from tensorrt_llm.llmapi.disagg_utils import (
-    MIN_GLOBAL_ID, CtxGenServerConfig, DisaggServerConfig,
-    disagg_process_id_space, extract_ctx_gen_cfgs, extract_router_config,
-    extract_disagg_cfg, get_global_disagg_request_id, get_local_request_id,
+    CtxGenServerConfig, DisaggServerConfig, disagg_process_id_space,
+    extract_ctx_gen_cfgs, extract_router_config, extract_disagg_cfg,
     get_server_configs_dict, parse_disagg_config_file, worker_local_process_id)
 # isort: on
 
@@ -363,6 +367,56 @@ def test_extract_router_config_propagates_kv_model_path() -> None:
     assert router_config.args["model_path"] == "/models/gpt-oss-checkpoint"
 
 
+@pytest.mark.parametrize("router_type", ["kv_cache_aware", "KV_CACHE_AWARE"])
+@pytest.mark.parametrize("revision_key", ["revision", "hf_revision"])
+def test_extract_router_config_propagates_kv_checkpoint(router_type,
+                                                        revision_key) -> None:
+    """A cache-aware router, however its type is spelled, reads the servers' checkpoint."""
+    cfg = {
+        "model": "mistralai/Mistral-Native",
+        revision_key: "0123abcd",
+        "checkpoint_format": "mistral",
+        "router": {
+            "type": router_type
+        },
+    }
+    router_config = extract_router_config(cfg)
+    assert router_config.type == "kv_cache_aware"
+    assert router_config.args == {
+        "model_path": "mistralai/Mistral-Native",
+        "revision": "0123abcd",
+        "checkpoint_format": "mistral",
+    }
+
+    # An explicit router value wins; other router types do not tokenize.
+    cfg["router"] = {"type": router_type, "checkpoint_format": "HF"}
+    assert extract_router_config(cfg).args["checkpoint_format"] == "HF"
+    cfg["router"] = {"type": "load_balancing"}
+    assert extract_router_config(cfg).args == {}
+    assert extract_router_config({"router": {"type": router_type}}).args == {}
+
+
+def test_extract_disagg_cfg_gives_the_top_level_checkpoint_format_to_kv_routers(
+) -> None:
+    config = extract_disagg_cfg(
+        checkpoint_format="mistral_large_3",
+        context_servers={
+            "num_instances": 1,
+            "urls": ["localhost:8001"],
+            "router": {
+                "type": "kv_cache_aware"
+            },
+        },
+        generation_servers={
+            "num_instances": 1,
+            "urls": ["localhost:8002"],
+        },
+    )
+    assert config.ctx_router_config.args[
+        "checkpoint_format"] == "mistral_large_3"
+    assert "checkpoint_format" not in config.gen_router_config.args
+
+
 def test_get_server_configs_dict():
     server_configs = [
         CtxGenServerConfig(type="ctx",
@@ -379,6 +433,11 @@ def test_get_server_configs_dict():
     assert len(server_dict) == 2
     assert ("host1", 8001) in server_dict
     assert ("host2", 8002) in server_dict
+
+
+def test_request_id_helpers_are_reexported() -> None:
+    assert disagg_utils.get_global_disagg_request_id is get_global_disagg_request_id
+    assert disagg_utils.get_local_request_id is get_local_request_id
 
 
 # test get_global_disagg_request_id
