@@ -824,6 +824,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             BufferConfig(role=MambaRole.CONV_STATE, size=self.conv_bytes),
         ]
 
+    @override
+    def is_local_recurrent_layer(self, local_layer_idx: int) -> bool:
+        return self._is_local_mamba_layer(local_layer_idx)
+
     def _is_local_mamba_layer(self, local_layer_idx: int) -> bool:
         if local_layer_idx >= len(self.pp_layers):
             # Virtual layers past the model's own (those of an attention layout
@@ -858,6 +862,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if self._is_local_mamba_layer(int(layer_id)):
             return int(self.impl.get_buffer_group_id(LayerId(layer_id), self._state_anchor_role))
         return super()._get_layer_execution_group(layer_id)
+
+    @property
+    @override
+    def recurrent_sequence_capacity(self) -> int:
+        return self._max_resident_sequences()
 
     def _max_resident_sequences(self) -> int:
         # Plus the requests paused in place by GEN slot preemption.

@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -436,6 +437,31 @@ def test_zero_fill_row_spans_without_spans_is_noop() -> None:
     buffer = torch.arange(4, dtype=torch.int32)
     _zero_fill_row_spans(buffer, [])
     assert buffer.tolist() == [0, 1, 2, 3]
+
+
+def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() -> None:
+    config = decoder_config(attention_backend=VanillaAttention, max_batch_size=1, max_num_tokens=64)
+    model = DummyModel(config.dtype)
+    model.config.chunk_size = 64
+    manager = object.__new__(MambaHybridCacheManagerV2)
+    manager.local_num_mamba_layers = 0
+    decoder = DecoderMetadata(
+        config=config,
+        mapping=Mapping(world_size=2, tp_size=1, pp_size=2, rank=1),
+        model=model,
+        buffers=DecoderInputBuffers.for_config(config, False),
+        attention_runtime_features=AttentionRuntimeFeatures(),
+    )
+
+    metadata = decoder.setup_attention(manager)
+    graph = metadata.create_cuda_graph_metadata(max_batch_size=1)
+    assert graph.is_cuda_graph and graph is not metadata
+    graph._prepare_mamba_metadata()
+    metadata.seq_lens = torch.ones(1, dtype=torch.int)
+    metadata._prepare_mamba_metadata()
+
+    assert graph.mamba_metadata.chunk_size == metadata.mamba_metadata.chunk_size == 64
+    assert decoder.setup_attention(manager) is metadata
 
 
 class DecoderInputPreparerTestCase(unittest.TestCase):
