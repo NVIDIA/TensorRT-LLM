@@ -39,16 +39,21 @@ from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tupl
 import torch
 
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
+from tensorrt_llm.runtime.kv_cache_manager_v2 import SsmLayerConfig
+
+from .page_codec import KvCachePageCodec
 
 if TYPE_CHECKING:
     from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 __all__ = [
+    "KvCachePageCodec",
     "KvCacheBufferRef",
     "KvCacheLayerGroupLayout",
     "KvCacheLayout",
     "KvCacheRegion",
     "build_kv_cache_layout_v2",
+    "has_state_layers",
     "valid_page_slots",
 ]
 
@@ -180,6 +185,11 @@ class KvCacheLayout:
     groups: Tuple[KvCacheLayerGroupLayout, ...]
     #: Element type of the KV data, for typed views over a region.
     dtype: torch.dtype = torch.uint8
+    #: The cache manager's cold-page codec, when a `kv_cache_compression_config`
+    #: method gives it one. A connector that stores pages outside the cache can
+    #: keep them in that encoding. None when the cache keeps cold pages as-is,
+    #: or when a host, disk or remote tier of the cache runs the codec itself.
+    page_codec: Optional[KvCachePageCodec] = None
 
     def group(self, layer_group_id: int) -> KvCacheLayerGroupLayout:
         for group in self.groups:
@@ -252,6 +262,14 @@ def _window_size(init_config, local_layer_id: int) -> Optional[int]:
         raise ValueError(f"no layer config for internal layer {local_layer_id}")
     window = getattr(layers[local_layer_id], "window_size", None)
     return None if window is None else int(window)
+
+
+def has_state_layers(manager: "KVCacheManagerV2") -> bool:
+    """Whether any layer keeps per-request state instead of per-token blocks.
+
+    Such a layer has no blocks for a connector to load or save.
+    """
+    return any(isinstance(layer, SsmLayerConfig) for layer in manager.impl.init_config.layers)
 
 
 def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
@@ -328,8 +346,22 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
     except (AssertionError, KeyError, TypeError):
         dtype = torch.uint8
 
+    # The codec is the cache's own instance and need not be reentrant, so it is
+    # offered only while no cache level below the hot level runs it for migrations.
+    runs_own_cold_tier = len(init_config.cache_tiers) > 1
+    page_codec = None
+    if not runs_own_cold_tier:
+        page_codec = KvCachePageCodec.from_manager(
+            manager,
+            {group.layer_group_id: group.bytes_per_page for group in groups},
+            num_slots={
+                group.layer_group_id: slots_by_group[group.layer_group_id] for group in groups
+            },
+        )
+
     return KvCacheLayout(
         tokens_per_block=int(manager.tokens_per_block),
         groups=tuple(groups),
         dtype=dtype,
+        page_codec=page_codec,
     )

@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +38,26 @@ DB_DIR = os.path.join(REPO_ROOT, 'tests', 'integration', 'test_lists',
 # Sampling configuration
 MAX_SAMPLES = 10  # Small number for efficient testing
 MIN_PATTERN_LENGTH = 3  # Minimum length for search patterns
+
+
+@pytest.mark.parametrize('suffix', ['', '-{split}_of_8'])
+def test_generated_stage_mapping(tmp_path: Path, suffix: str) -> None:
+    """The mapping follows the actual split count rather than the eight-build cadence."""
+    groovy = tmp_path / 'L0_Test.groovy'
+    groovy.write_text(
+        'SBSASlurmTestConfigs += buildStageConfigs(\n'
+        f'    "GB300-PerfSanity-Post-Merge{suffix}", "auto:gb300-x4", "perf_context",\n'
+        '    3, 4, 1, true, false\n'
+        ')\n'
+        '// SBSASlurmTestConfigs += buildStageConfigs("Disabled", "x", "disabled", 1, 4, 1)\n'
+    )
+    stages, contexts = StageQuery._parse_stage_mapping(groovy)
+    expected = [
+        f'GB300-PerfSanity-Post-Merge-{k}' + ('_of_8' if suffix else '')
+        for k in range(1, 4)
+    ]
+    assert stages == dict.fromkeys(expected, 'perf_context.yml')
+    assert contexts == {'perf_context.yml': expected}
 
 
 def _stage_backed_tests(stage_query: StageQuery) -> list[str]:
@@ -161,10 +182,10 @@ def test_documented_stage_examples_are_live(stage_query):
 
 def test_unknown_stage_reports_a_diagnostic(stage_query):
     """An unresolvable stage name must not be silently swallowed."""
-    bogus = 'A100X-Triton-Post-Merge-1'
+    bogus = 'DGX_A100-Triton-Post-Merge-1'
     assert bogus not in stage_query.stage_to_yaml
-    assert 'A100X-PyTorch-Post-Merge-1' in stage_query.suggest_stages(bogus), \
-        f"Expected the live A100X stage to be suggested for '{bogus}'"
+    assert 'DGX_A100-PyTorch-Post-Merge-1' in stage_query.suggest_stages(bogus), \
+        f"Expected the live DGX_A100 stage to be suggested for '{bogus}'"
 
     script = os.path.join(SCRIPTS_DIR, 'test_to_stage_mapping.py')
     proc = subprocess.run([sys.executable, script, '--stages', bogus],

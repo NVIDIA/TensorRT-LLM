@@ -58,16 +58,15 @@ def prefetcher(monkeypatch):
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     p = SessionPrefetcher()
     # Record build/warm triggers instead of spawning MPI pools/reading weights.
-    built, warmed, overlays = [], [], []
+    built, warmed = [], []
 
-    def _fake_build(self, spec, gen, env_overlay=None):
+    def _fake_build(self, spec, gen):
         built.append(spec)
-        overlays.append(env_overlay)
 
     monkeypatch.setattr(SessionPrefetcher, "_build", _fake_build)
     monkeypatch.setattr(SessionPrefetcher, "_warm", lambda self, d: warmed.append(d))
     monkeypatch.setattr(session_prefetcher, "_prefetched_workers_alive", lambda session: True)
-    p.built, p.warmed, p.overlays = built, warmed, overlays
+    p.built, p.warmed = built, warmed
     return p
 
 
@@ -158,23 +157,13 @@ def test_factory_single_worker_also_prefetches(prefetcher):
     assert prefetcher.built == [1]  # shadow armed for the next 1-GPU test
 
 
-def test_schedule_shadow_passes_env_overlay_to_build(prefetcher):
-    # session_reuse restocks shadows with its worker-side weight-cache env;
-    # the overlay must reach the build (frozen into workers via the library's
-    # env_overrides channel — the parent env is never touched).
-    prefetcher.schedule_shadow(2, env_overlay={"TRTLLM_HF_WEIGHT_CACHE": "1"})
-    prefetcher._thread.join(timeout=10)
-    assert prefetcher.built == [2]
-    assert prefetcher.overlays == [{"TRTLLM_HF_WEIGHT_CACHE": "1"}]
-
-
 def test_take_wrong_size_in_flight_waits_before_miss(prefetcher, monkeypatch):
     # A wrong-size shadow is a miss, but the caller must not start its sync
     # pool until that in-flight bootstrap finishes. Otherwise a group-size
     # transition can make two MPI pools compete on the same allocation.
     release = threading.Event()
 
-    def _slow_build(self, spec, gen, env_overlay=None):
+    def _slow_build(self, spec, gen):
         release.wait()
         self._publish(spec, _FakePool(spec), session_prefetcher._spawn_snapshot(), gen)
 
@@ -192,7 +181,7 @@ def test_take_wrong_size_in_flight_waits_before_miss(prefetcher, monkeypatch):
 
 def test_shadow_wait_budget_tracks_identity_timeout(monkeypatch):
     fake_mpi_session = types.SimpleNamespace(_identity_barrier_timeout=lambda: 125.0)
-    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.mpi_session", fake_mpi_session)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.mpi_session", fake_mpi_session)
     assert (
         session_prefetcher._shadow_build_wait_timeout()
         == 125 + session_prefetcher._SHADOW_BUILD_FINISH_GRACE
@@ -200,7 +189,7 @@ def test_shadow_wait_budget_tracks_identity_timeout(monkeypatch):
 
 
 def test_shadow_wait_budget_handles_partially_loaded_mpi_module(monkeypatch):
-    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.mpi_session", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.mpi_session", types.SimpleNamespace())
     monkeypatch.setenv("TRTLLM_MPI_IDENTITY_TIMEOUT", "625")
     assert (
         session_prefetcher._shadow_build_wait_timeout()
@@ -331,7 +320,7 @@ def test_factory_dead_shadow_builds_fresh_pool(prefetcher, monkeypatch) -> None:
 def test_prefetched_worker_identity_check_rejects_dead_or_recycled_pid(monkeypatch) -> None:
     starts = {101: b"start-a", 102: b"start-b"}
     fake_mpi_session = types.SimpleNamespace(_process_start_time=starts.get)
-    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.mpi_session", fake_mpi_session)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.mpi_session", fake_mpi_session)
     pool = types.SimpleNamespace(
         n_workers=2,
         _worker_identities=((101, b"start-a"), (102, b"start-b")),
@@ -632,7 +621,7 @@ def test_install_wraps_seam_in_isinstance_transparent_shim(prefetcher, monkeypat
     # The patched seam must stay a real TYPE: proxy.py's killed-worker
     # detection runs isinstance(x, MpiPoolSession) against this attribute,
     # and a bare function there raises TypeError (the #16338 breakage class).
-    mpi_mod = pytest.importorskip("tensorrt_llm.llmapi.mpi_session")
+    mpi_mod = pytest.importorskip("tensorrt_llm.executor.mpi_session")
     fake = types.ModuleType("fake_seam_mod")
     fake.MpiPoolSession = mpi_mod.MpiPoolSession
     monkeypatch.setitem(sys.modules, "fake_seam_mod", fake)
@@ -655,7 +644,7 @@ def test_patch_targets_cover_all_library_construction_sites():
     root = Path(tensorrt_llm.__file__).parent
     # mpi_session.py defines the class (and the MGMN server path, which
     # legitimately builds its own pool outside the bare-LLM() seams).
-    exempt = {"tensorrt_llm.llmapi.mpi_session"}
+    exempt = {"tensorrt_llm.executor.mpi_session"}
     offenders = []
     for py in root.rglob("*.py"):
         if re.search(r"(?<![\w.])MpiPoolSession\(", py.read_text(errors="ignore")):

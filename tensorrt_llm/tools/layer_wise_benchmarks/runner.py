@@ -9,7 +9,7 @@ import os
 import weakref
 from dataclasses import replace
 from enum import IntEnum
-from typing import Literal, Optional
+from typing import Any, Dict, Literal, Optional, Union
 
 import torch
 
@@ -21,11 +21,18 @@ from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import GroupedGemmInputs
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import PostInitCaller, remove_weights, skip_forward
-from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
+from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
+    BaseMoeLoadBalancer,
+    MoeLoadBalancerIterContext,
+)
+from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_bf16 import TrtllmTrtllmGenBf16Impl
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
-from tensorrt_llm._torch.pyexecutor._util import _mamba_conv_layout_kwargs, get_kv_cache_manager_cls
+from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
+    MambaKVCacheParams,
     extract_mamba_kv_cache_params,
     get_kimi_linear_layer_masks,
     get_qwen3_hybrid_layer_masks,
@@ -37,19 +44,28 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     load_pretrained_config,
     unwrap_kimi_text_config,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MixedMambaHybridCacheManager
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
+    resolve_mamba_metadata_cls,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+    MambaHybridCacheManagerV2,
+    MixedMambaHybridCacheManager,
+)
 from tensorrt_llm._torch.pyexecutor.model_loader import (
     ModelLoader,
-    _construct_checkpoint_loader,
+    construct_checkpoint_loader,
     validate_and_set_kv_cache_quant,
     validate_and_set_mamba_ssm_cache_dtype,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.utils import get_model_extra_attrs, model_extra_attrs
 from tensorrt_llm._utils import local_mpi_size, mpi_rank, mpi_world_size, torch_dtype_to_binding
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, KvCacheConfig, MoeConfig, TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+from . import layer_truncation
 
 
 class BalanceMethod(IntEnum):
@@ -392,6 +408,23 @@ def make_forward_impl_check(moe_module, forward_impl_orig):
     return forward_impl
 
 
+def _check_load_balancer_support(load_balancer_config, use_cuda_graph: bool) -> None:
+    """Reject load balancers that cannot run on a layer slice driven by this harness."""
+    load_balancer_mode = getattr(load_balancer_config, "mode", None)
+    if load_balancer_mode == "per_layer_dynamic" and use_cuda_graph:
+        raise ValueError(
+            "Per-layer dynamic EPLB does not support CUDA graphs: it binds one submission"
+            " stream and keeps host-side plan state that a graph replay cannot advance."
+            " Rerun with --no-use-cuda-graph."
+        )
+    if load_balancer_mode == "standard" and load_balancer_config.layer_updates_per_iter > 0:
+        raise ValueError(
+            "Layer-wise benchmarks support per_layer_dynamic EPLB and static standard EPLB"
+            " (layer_updates_per_iter 0) only: online standard EPLB synchronizes every MoE"
+            " layer of the model, but only a slice of the layers runs here."
+        )
+
+
 class Runner:
     def __init__(
         self,
@@ -411,10 +444,11 @@ class Runner:
         use_cuda_graph: bool,
         spec_config: Optional[DecodingBaseConfig] = None,
         vision_config: Optional[str] = None,
+        moe_load_balancer: Optional[Union[str, Dict[str, Any]]] = None,
     ) -> None:
         super().__init__()
 
-        checkpoint_loader = _construct_checkpoint_loader(None, "HF")
+        checkpoint_loader = construct_checkpoint_loader(None, CheckpointFormat.HF)
         # Please refer to `tensorrt_llm/_torch/pyexecutor/model_loader.py` for effective args
         llm_args = TorchLlmArgs(
             model=pretrained_model_name_or_path,
@@ -438,12 +472,15 @@ class Runner:
                 max_num_tokens=moe_max_num_tokens,
                 disable_finalize_fusion=False,
                 use_low_precision_moe_combine=use_low_precision_moe_combine,
+                load_balancer=moe_load_balancer,
             ),
             attn_backend="TRTLLM",
             kv_cache_config=KvCacheConfig(
                 dtype=kv_cache_dtype, mamba_ssm_cache_dtype=mamba_ssm_cache_dtype
             ),
         )
+        # The validator above has resolved a YAML path to its config.
+        _check_load_balancer_support(llm_args.moe_config.load_balancer, use_cuda_graph)
         with (
             self.scaled_from_ctx(scaled_from, mapping),
             self.vision_config_ctx(vision_config),
@@ -464,7 +501,7 @@ class Runner:
                 max_num_tokens=max_num_tokens,
                 max_seq_len=max_seq_len,
             )
-            model, _ = model_loader.load(
+            model, load_balancer = model_loader.load(
                 checkpoint_dir=pretrained_model_name_or_path, checkpoint_loader=checkpoint_loader
             )
 
@@ -488,6 +525,10 @@ class Runner:
                     )
                 else:
                     hidden_states = layer(position_ids, hidden_states, attn_metadata, **kwargs)
+            # As the model's own forward: its hook after the last decoder layer (e.g. joining a side stream).
+            after_decoder_layers = getattr(model.model, "after_decoder_layers", None)
+            if after_decoder_layers is not None:
+                after_decoder_layers()
             return hidden_states, residual
 
         def forward_block_residual(
@@ -505,8 +546,14 @@ class Runner:
             block_residual = residual
             for layer_idx in layer_indices:
                 layer = model.model.layers[layer_idx]
+                # As in KimiLinearModel.forward: a MoE layer may leave its residual update to the
+                # next layer's attention-residual mix; the last one returns it applied.
                 hidden_states, num_snapshots = layer(
-                    hidden_states, block_residual, num_snapshots, attn_metadata
+                    hidden_states,
+                    block_residual,
+                    num_snapshots,
+                    attn_metadata,
+                    defer_moe_residual=layer_idx != layer_indices[-1],
                 )
             return hidden_states, block_residual
 
@@ -520,6 +567,11 @@ class Runner:
 
         self.model_config = model.model_config
         self.model = model
+        # The executor drives the load balancer's iterations and teardown; this
+        # harness does it in `create_run_pack` and `shutdown_moe_load_balancer`.
+        self.moe_load_balancer = (
+            load_balancer if isinstance(load_balancer, BaseMoeLoadBalancer) else None
+        )
         self.layer_indices = layer_indices
 
     @staticmethod
@@ -596,6 +648,120 @@ class Runner:
 
     @staticmethod
     @contextlib.contextmanager
+    def truncate_layers_ctx(
+        checkpoint_dir: str, num_layers: Optional[int], reads_checkpoint: bool = True
+    ):
+        """Build the model at ``checkpoint_dir`` with only its first ``num_layers`` decoder layers.
+
+        Inside the context its config, per-layer quantization config and checkpoint weights hide
+        layers ``num_layers..`` (see ``layer_truncation``); other checkpoints (a drafter) are
+        untouched. A modeling_v2 route that pins the checkpoint's shape and refuses the truncated
+        config routes again on the original one. With ``reads_checkpoint`` (any load format but
+        DUMMY), raises on exit if no checkpoint key was hidden, so a renamed loader hook cannot
+        silently build the full model.
+        """
+        if num_layers is None:
+            yield
+            return
+        from tensorrt_llm._torch import model_config as model_config_module
+        from tensorrt_llm._torch.modeling_v2 import _router_index
+        from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_module
+
+        target = os.path.realpath(checkpoint_dir)
+        total = layer_truncation.checkpoint_num_layers(checkpoint_dir)
+        if total is None or total <= num_layers:
+            raise ValueError(
+                f"{checkpoint_dir}: cannot truncate to {num_layers} layers; its config.json "
+                f"states {total}"
+            )
+        hidden = [0]
+
+        def is_target(path) -> bool:
+            return path is not None and os.path.realpath(str(path)) == target
+
+        load_pretrained_config_orig = model_config_module.load_pretrained_config
+        from_pretrained_orig = ModelConfig.__dict__["from_pretrained"]
+        load_checkpoint_orig = model_loader_module._load_checkpoint_into_model
+        copy_weights_orig = model_loader_module._copy_weights_into_model
+        routes_orig = dict(_router_index.registered_routes())
+
+        def load_pretrained_config(model_name_or_path, *args, **kwargs):
+            config = load_pretrained_config_orig(model_name_or_path, *args, **kwargs)
+            if is_target(model_name_or_path):
+                cut = layer_truncation.truncate_config(config, num_layers)
+                logger.info(f"Layer-wise benchmarks: cut to {num_layers} layers: {', '.join(cut)}")
+            return config
+
+        def from_pretrained(cls, checkpoint_dir, *args, **kwargs):
+            model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
+            if not is_target(checkpoint_dir):
+                return model_config
+            if model_config.quant_config_dict:
+                layer_truncation.filter_layer_keys(
+                    model_config.quant_config_dict, num_layers, total
+                )
+            quant_config = model_config.quant_config
+            if quant_config is not None and quant_config.exclude_modules:
+                quant_config.exclude_modules = layer_truncation.renumber_layer_patterns(
+                    quant_config.exclude_modules, num_layers, total
+                )
+            return model_config
+
+        def copy_weights(model_load_weights, weights, *args, **kwargs):
+            dropped, moved = layer_truncation.filter_layer_keys(weights, num_layers, total)
+            hidden[0] += dropped
+            logger.info(
+                f"Layer-wise benchmarks: hid {dropped} checkpoint tensors of layers "
+                f"{num_layers}..{total - 1}, renumbered {moved} past {total - 1}"
+            )
+            return copy_weights_orig(model_load_weights, weights, *args, **kwargs)
+
+        def load_checkpoint(checkpoint_loader, checkpoint_dir, *, is_draft_model, **kwargs):
+            if is_draft_model or not is_target(checkpoint_dir):
+                return load_checkpoint_orig(
+                    checkpoint_loader, checkpoint_dir, is_draft_model=is_draft_model, **kwargs
+                )
+            model_loader_module._copy_weights_into_model = copy_weights
+            try:
+                return load_checkpoint_orig(
+                    checkpoint_loader, checkpoint_dir, is_draft_model=False, **kwargs
+                )
+            finally:
+                model_loader_module._copy_weights_into_model = copy_weights_orig
+
+        def route_on_original(route):
+            def wrapped(config, *args, **kwargs):
+                try:
+                    return route(config, *args, **kwargs)
+                except _router_index.NoTarget as why:
+                    logger.info(
+                        f"Layer-wise benchmarks: the route refused the {num_layers}-layer config "
+                        f"({why}); routing on the checkpoint's config, building {num_layers} layers"
+                    )
+                    with layer_truncation.untruncated(config.pretrained_config):
+                        return route(config, *args, **kwargs)
+
+            return wrapped
+
+        model_config_module.load_pretrained_config = load_pretrained_config
+        ModelConfig.from_pretrained = classmethod(from_pretrained)
+        model_loader_module._load_checkpoint_into_model = load_checkpoint
+        _router_index._ROUTES.update({a: route_on_original(r) for a, r in routes_orig.items()})
+        try:
+            yield
+        finally:
+            model_config_module.load_pretrained_config = load_pretrained_config_orig
+            ModelConfig.from_pretrained = from_pretrained_orig
+            model_loader_module._load_checkpoint_into_model = load_checkpoint_orig
+            _router_index._ROUTES.update(routes_orig)
+        if reads_checkpoint and not hidden[0]:
+            raise RuntimeError(
+                f"Layer-wise benchmarks: truncating to {num_layers} layers hid no checkpoint "
+                "tensor; the loader no longer copies weights through _copy_weights_into_model"
+            )
+
+    @staticmethod
+    @contextlib.contextmanager
     def skip_unused_layers_ctx(layer_indices):
         call_orig = PostInitCaller.__call__
 
@@ -668,6 +834,8 @@ class Runner:
             if sparse_attention_config is not None
             else None
         )
+        # Resolved as the engine does: the model's class, then the cache manager's.
+        mamba_metadata_cls = resolve_mamba_metadata_cls(self.model, kv_cache_manager)
         attn_metadata = metadata_cls(
             seq_lens=torch.tensor([seq_len_q] * batch_size, dtype=torch.int),
             request_ids=list(range(request_id_begin, request_id_begin + batch_size)),
@@ -692,6 +860,7 @@ class Runner:
             workspace=attn_workspace,
             mapping=self.model_config.mapping,
             sparse_metadata_params=sparse_metadata_params,
+            mamba_metadata_cls=mamba_metadata_cls,
         )
         # One entry per attention-DP rank, not per world rank: the non-DP MoE path
         # asserts len(all_rank_num_tokens) == 1.
@@ -774,6 +943,11 @@ class Runner:
         hc_mult = getattr(pretrained_config, "hc_mult", None)
         if hc_mult is not None:
             hidden_states = hidden_states.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()
+            # Only layer 0 takes the plain residual. A slice starting mid-model
+            # enters with the resolved state that the previous layer returns.
+            first_layer = self.model.model.layers[self.layer_indices[0]]
+            if not getattr(first_layer, "is_first_layer", True):
+                hidden_states = HCState.resolved(hidden_states)
             kwargs["input_ids"] = torch.randint(
                 0,
                 pretrained_config.vocab_size,
@@ -783,7 +957,7 @@ class Runner:
             )
 
         if is_nemotron_hybrid(pretrained_config) or is_qwen3_hybrid(pretrained_config):
-            mamba_metadata = Mamba2Metadata(
+            mamba_metadata = mamba_metadata_cls(
                 attn_metadata.max_num_requests,
                 chunk_size=128
                 if is_qwen3_hybrid(pretrained_config)
@@ -801,7 +975,7 @@ class Runner:
                 discard_nccl_window_tensor_outputs((position_ids, hidden_states, residual)),
             ):
                 get_model_extra_attrs()["attention_metadata"] = weakref.ref(attn_metadata)
-                with torch.inference_mode():
+                with torch.inference_mode(), MoeLoadBalancerIterContext(self.moe_load_balancer):
                     hidden_states_out, residual_out = self.model(
                         position_ids, hidden_states, attn_metadata, residual, **kwargs
                     )
@@ -815,6 +989,12 @@ class Runner:
             return hidden_states_out, residual_out
 
         return run_pack
+
+    def shutdown_moe_load_balancer(self) -> None:
+        """Release the MoE load balancer's resources; collective over the EP ranks."""
+        if self.moe_load_balancer is not None:
+            self.moe_load_balancer.shutdown(local_safe=True)
+            self.moe_load_balancer = None
 
     @contextlib.contextmanager
     def replace_routing_method_ctx(self, balance_method: BalanceMethod, balance_ratio: float):
@@ -865,6 +1045,11 @@ class Runner:
                 dp_rank,
                 self.model_config.mapping.moe_ep_size,
             )
+            # A backend that routes through `routing_method.apply_with_sort` (the kernels
+            # that write the moe_sort tables) would bypass the replacement above: make it
+            # decline, so the scheduler falls back to the replaced `apply`.
+            apply_with_sort_orig = moe_module.routing_method.apply_with_sort
+            moe_module.routing_method.apply_with_sort = lambda *args, **kwargs: None
 
             # Replace `run_moe` for TRTLLMGenFusedMoE TEP because it does not call `routing_method.apply`
             if isinstance(moe_module, TRTLLMGenFusedMoE):
@@ -883,21 +1068,50 @@ class Runner:
             else:
                 run_moe_orig = None
 
+            # The TRTLLM-Gen BF16 leaf routes inside its op from the router logits and never calls
+            # `routing_method.apply`: route on the host while the replacement is in place (the leaf
+            # asks `_requires_separated_routing` per forward).
+            backend = getattr(moe_module, "backend", None)
+            host_routed_backend = backend if isinstance(backend, TrtllmTrtllmGenBf16Impl) else None
+            if host_routed_backend is not None:
+                host_routed_backend._requires_separated_routing = lambda: True
+
+            # A fused route+quant backend would bypass the replaced `routing_method.apply`.
+            if isinstance(moe_module, ConfigurableMoE):
+                moe_module.backend.fused_route_quant_enabled = False
+
             # Replace `forward_impl` to ensure that routing results are replaced
             forward_impl_orig = moe_module.forward_impl
             moe_module.forward_impl = make_forward_impl_check(moe_module, forward_impl_orig)
 
-            original_methods.append((apply_method_orig, run_moe_orig, forward_impl_orig))
+            original_methods.append(
+                (
+                    apply_method_orig,
+                    apply_with_sort_orig,
+                    run_moe_orig,
+                    forward_impl_orig,
+                    host_routed_backend,
+                )
+            )
         try:
             yield
         finally:
-            for moe_module, (apply_method_orig, run_moe_orig, forward_impl_orig) in zip(
-                moe_modules, original_methods
-            ):
+            for moe_module, (
+                apply_method_orig,
+                apply_with_sort_orig,
+                run_moe_orig,
+                forward_impl_orig,
+                host_routed_backend,
+            ) in zip(moe_modules, original_methods):
                 moe_module.routing_method.apply = apply_method_orig
+                moe_module.routing_method.apply_with_sort = apply_with_sort_orig
                 if isinstance(moe_module, TRTLLMGenFusedMoE):
                     moe_module.run_moe = run_moe_orig
+                if isinstance(moe_module, ConfigurableMoE):
+                    del moe_module.backend.fused_route_quant_enabled
                 moe_module.forward_impl = forward_impl_orig
+                if host_routed_backend is not None:
+                    del host_routed_backend._requires_separated_routing
 
     @staticmethod
     def create_kv_cache_manager(
@@ -988,47 +1202,67 @@ class Runner:
                 full_mamba_layer_mask[i] and i in layer_indices
                 for i in range(text_config.num_hidden_layers)
             ]
-            kimi_extra_kwargs = {}
-            if spec_config is not None and issubclass(
-                kv_cache_manager_cls, MixedMambaHybridCacheManager
-            ):
-                # Multi-token verify reads per-slot replay caches when the fused
-                # kernel is available, else the legacy per-step buffers.
-                from tensorrt_llm._torch.modules.kimi_kda._kda_kernels import (
-                    kda_mtp_replay_num_spec,
+            if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
+                kv_cache_manager = kv_cache_manager_cls(
+                    mamba_params=mamba_params,
+                    mamba_layer_mask=mamba_layer_mask,
+                    kv_cache_config=kv_cache_config,
+                    kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
+                    layer_mask=layer_mask,
+                    num_kv_heads=1,
+                    head_dim=text_config.kv_lora_rank + text_config.qk_rope_head_dim,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    max_batch_size=max_batch_size,
+                    mapping=mapping,
+                    dtype=kv_cache_dtype,
+                    spec_config=spec_config,
+                    conv_state_layout="q_k_v",
                 )
+            else:
+                kimi_extra_kwargs = {}
+                if spec_config is not None and issubclass(
+                    kv_cache_manager_cls, MixedMambaHybridCacheManager
+                ):
+                    # Multi-token verify reads per-slot replay caches when the fused
+                    # kernel is available, else the legacy per-step buffers.
+                    from tensorrt_llm._torch.modules.kimi_kda._kda_kernels import (
+                        kda_mtp_replay_num_spec,
+                    )
 
-                kda_replay_num_spec = kda_mtp_replay_num_spec(spec_config.tokens_per_gen_step - 1)
-                if kda_replay_num_spec is not None:
-                    kimi_extra_kwargs["kda_replay_num_spec"] = kda_replay_num_spec
-            kv_cache_manager = kv_cache_manager_cls(
-                # mamba (KDA) cache parameters
-                mamba_params.state_size,
-                mamba_params.conv_kernel,
-                mamba_params.num_heads,
-                mamba_params.n_groups,
-                mamba_params.head_dim,
-                sum(mamba_layer_mask),
-                mamba_layer_mask,
-                mamba_params.dtype,
-                mamba_params.mamba_ssm_cache_dtype,
-                # kv cache parameters (MLA latent cache)
-                kv_cache_config,
-                tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
-                num_layers=sum(layer_mask),
-                layer_mask=layer_mask,
-                num_kv_heads=1,
-                head_dim=text_config.kv_lora_rank + text_config.qk_rope_head_dim,
-                tokens_per_block=tokens_per_block,
-                max_seq_len=max_seq_len,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=kv_cache_dtype,
-                spec_config=spec_config,
-                # KDA conv state is [Q | K | V]: the qwen3_next section layout.
-                **_mamba_conv_layout_kwargs(kv_cache_manager_cls, "qwen3_next"),
-                **kimi_extra_kwargs,
-            )
+                    kda_replay_num_spec = kda_mtp_replay_num_spec(
+                        spec_config.tokens_per_gen_step - 1
+                    )
+                    if kda_replay_num_spec is not None:
+                        kimi_extra_kwargs["kda_replay_num_spec"] = kda_replay_num_spec
+                kv_cache_manager = kv_cache_manager_cls(
+                    # mamba (KDA) cache parameters
+                    mamba_params.state_size,
+                    mamba_params.conv_kernel,
+                    mamba_params.num_heads,
+                    mamba_params.n_groups,
+                    mamba_params.head_dim,
+                    sum(mamba_layer_mask),
+                    mamba_layer_mask,
+                    mamba_params.dtype,
+                    mamba_params.mamba_ssm_cache_dtype,
+                    # kv cache parameters (MLA latent cache)
+                    kv_cache_config,
+                    tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
+                    num_layers=sum(layer_mask),
+                    layer_mask=layer_mask,
+                    num_kv_heads=1,
+                    head_dim=text_config.kv_lora_rank + text_config.qk_rope_head_dim,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    max_batch_size=max_batch_size,
+                    mapping=mapping,
+                    dtype=kv_cache_dtype,
+                    spec_config=spec_config,
+                    # KDA conv state is [Q | K | V]: the qwen3_next section layout.
+                    model_type="qwen3_next",
+                    **kimi_extra_kwargs,
+                )
         elif is_nemotron_hybrid(config):
             mamba_layer_mask = [
                 i in layer_indices and char == "M"
@@ -1040,31 +1274,60 @@ class Runner:
             ]
             num_mamba_layers = sum(mamba_layer_mask)
             num_layers = sum(layer_mask)
-            kv_cache_manager = kv_cache_manager_cls(
-                # mamba cache parameters
-                config.ssm_state_size,
-                config.conv_kernel,
-                config.mamba_num_heads,
-                config.n_groups,
-                config.mamba_head_dim,
-                num_mamba_layers,
-                mamba_layer_mask,
-                config.torch_dtype,
-                model_config.quant_config.mamba_ssm_cache_dtype,
-                # kv cache parameters
-                kv_cache_config,
-                tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-                num_layers=num_layers,
-                layer_mask=layer_mask,
-                num_kv_heads=config.num_key_value_heads,
-                head_dim=config.head_dim,
-                tokens_per_block=tokens_per_block,
-                max_seq_len=max_seq_len,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=kv_cache_dtype,
-                spec_config=None,
-            )
+            if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
+                mamba_params = MambaKVCacheParams(
+                    state_size=config.ssm_state_size,
+                    conv_kernel=config.conv_kernel,
+                    num_heads=config.mamba_num_heads,
+                    n_groups=config.n_groups,
+                    head_dim=config.mamba_head_dim,
+                    mamba_layer_mask=mamba_layer_mask,
+                    target_full_attention_layer_mask=layer_mask,
+                    num_mamba_layers=num_mamba_layers,
+                    num_draft_layers=0,
+                    dtype=config.torch_dtype,
+                    mamba_ssm_cache_dtype=model_config.quant_config.mamba_ssm_cache_dtype,
+                )
+                kv_cache_manager = kv_cache_manager_cls(
+                    mamba_params=mamba_params,
+                    kv_cache_config=kv_cache_config,
+                    kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+                    layer_mask=layer_mask,
+                    num_kv_heads=config.num_key_value_heads,
+                    head_dim=config.head_dim,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    max_batch_size=max_batch_size,
+                    mapping=mapping,
+                    dtype=kv_cache_dtype,
+                    spec_config=None,
+                )
+            else:
+                kv_cache_manager = kv_cache_manager_cls(
+                    # mamba cache parameters
+                    config.ssm_state_size,
+                    config.conv_kernel,
+                    config.mamba_num_heads,
+                    config.n_groups,
+                    config.mamba_head_dim,
+                    num_mamba_layers,
+                    mamba_layer_mask,
+                    config.torch_dtype,
+                    model_config.quant_config.mamba_ssm_cache_dtype,
+                    # kv cache parameters
+                    kv_cache_config,
+                    tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+                    num_layers=num_layers,
+                    layer_mask=layer_mask,
+                    num_kv_heads=config.num_key_value_heads,
+                    head_dim=config.head_dim,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    max_batch_size=max_batch_size,
+                    mapping=mapping,
+                    dtype=kv_cache_dtype,
+                    spec_config=None,
+                )
         elif is_qwen3_hybrid(config):
             full_layer_mask, full_mamba_layer_mask = get_qwen3_hybrid_layer_masks(config)
             layer_mask = [
@@ -1076,31 +1339,60 @@ class Runner:
             ]
             num_mamba_layers = sum(mamba_layer_mask)
             num_layers = sum(layer_mask)
-            kv_cache_manager = kv_cache_manager_cls(
-                # mamba cache parameters
-                config.linear_key_head_dim,
-                config.linear_conv_kernel_dim,
-                config.linear_num_value_heads,
-                config.linear_num_key_heads,
-                config.linear_value_head_dim,
-                num_mamba_layers,
-                mamba_layer_mask,
-                config.torch_dtype,
-                model_config.quant_config.mamba_ssm_cache_dtype,
-                # kv cache parameters
-                kv_cache_config,
-                tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-                num_layers=num_layers,
-                layer_mask=layer_mask,
-                num_kv_heads=config.num_key_value_heads,
-                head_dim=config.head_dim,
-                tokens_per_block=tokens_per_block,
-                max_seq_len=max_seq_len,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=kv_cache_dtype,
-                spec_config=None,
-            )
+            if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
+                mamba_params = MambaKVCacheParams(
+                    state_size=config.linear_key_head_dim,
+                    conv_kernel=config.linear_conv_kernel_dim,
+                    num_heads=config.linear_num_value_heads,
+                    n_groups=config.linear_num_key_heads,
+                    head_dim=config.linear_value_head_dim,
+                    mamba_layer_mask=mamba_layer_mask,
+                    target_full_attention_layer_mask=layer_mask,
+                    num_mamba_layers=num_mamba_layers,
+                    num_draft_layers=0,
+                    dtype=config.torch_dtype,
+                    mamba_ssm_cache_dtype=model_config.quant_config.mamba_ssm_cache_dtype,
+                )
+                kv_cache_manager = kv_cache_manager_cls(
+                    mamba_params=mamba_params,
+                    kv_cache_config=kv_cache_config,
+                    kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+                    layer_mask=layer_mask,
+                    num_kv_heads=config.num_key_value_heads,
+                    head_dim=config.head_dim,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    max_batch_size=max_batch_size,
+                    mapping=mapping,
+                    dtype=kv_cache_dtype,
+                    spec_config=None,
+                )
+            else:
+                kv_cache_manager = kv_cache_manager_cls(
+                    # mamba cache parameters
+                    config.linear_key_head_dim,
+                    config.linear_conv_kernel_dim,
+                    config.linear_num_value_heads,
+                    config.linear_num_key_heads,
+                    config.linear_value_head_dim,
+                    num_mamba_layers,
+                    mamba_layer_mask,
+                    config.torch_dtype,
+                    model_config.quant_config.mamba_ssm_cache_dtype,
+                    # kv cache parameters
+                    kv_cache_config,
+                    tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+                    num_layers=num_layers,
+                    layer_mask=layer_mask,
+                    num_kv_heads=config.num_key_value_heads,
+                    head_dim=config.head_dim,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    max_batch_size=max_batch_size,
+                    mapping=mapping,
+                    dtype=kv_cache_dtype,
+                    spec_config=None,
+                )
         else:
             raise NotImplementedError("Unsupported config")
         # is_gen regardless of --run-type: these dummies only reserve blocks. The
