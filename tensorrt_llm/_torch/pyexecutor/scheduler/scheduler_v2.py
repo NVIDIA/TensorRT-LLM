@@ -2963,8 +2963,9 @@ class KVCacheV2Scheduler(RequestScheduler):
              no earlier MM run precedes this block); otherwise, when an earlier
              MM run precedes it or neither snap-up fits ``max_context_length``,
              cut at a ``tokens_per_block``-aligned gap position or the exact
-             block start. When aligned snap-up misses only the current pass's
-             ``remaining_budget``, defer rather than take an unaligned cut.
+             block start. When aligned snap-up does not cross another run and
+             fits ``max_context_length`` (missing only the current pass's
+             ``remaining_budget``), defer rather than take an unaligned cut.
 
         Last-resort defer (return 0): defer when no legal cut fits the current
         pass. We never let a bidirectional MM block straddle a chunk boundary.
