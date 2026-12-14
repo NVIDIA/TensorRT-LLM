@@ -199,7 +199,7 @@ def test_correctness_across_batch_sizes(
         backend="pytorch",
         attn_backend="TRTLLM",
         disable_overlap_scheduler=True,
-        cuda_graph_config=None,
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 4, 8]),
         max_batch_size=max_batch_size,
         kv_cache_config=kv_cache_config,
         max_num_tokens=1024,

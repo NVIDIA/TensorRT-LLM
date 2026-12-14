@@ -21,6 +21,7 @@ import torch
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, DraftTargetDecodingConfig, KvCacheConfig
 
 
@@ -69,6 +70,8 @@ def test_qwen3_draft_target():
         patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
         try:
+            assert isinstance(llm_spec._executor, BaseWorker)
+            assert llm_spec._executor.engine is not None
             graphs = llm_spec._executor.engine.model_engine._runner._graphs
             results_spec_graph = llm_spec.generate(prompts, sampling_params)
             with graphs.no_cuda_graph():
@@ -82,6 +85,8 @@ def test_qwen3_draft_target():
 
         llm_ref = LLM(**llm_common_config)
         try:
+            assert isinstance(llm_ref._executor, BaseWorker)
+            assert llm_ref._executor.engine is not None
             graphs = llm_ref._executor.engine.model_engine._runner._graphs
             results_ref_graph = llm_ref.generate(prompts, sampling_params)
             with graphs.no_cuda_graph():
