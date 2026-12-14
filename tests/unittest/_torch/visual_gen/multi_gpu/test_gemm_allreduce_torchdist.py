@@ -365,6 +365,9 @@ def _run_visual_gen_linear(rank: int, world_size: int) -> None:
 def _run_linear_fallbacks(rank: int, world_size: int) -> None:
     from unittest.mock import PropertyMock, patch
 
+    # Initialize the VisualGen mesh before the generic Mapping fallback probe.
+    mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
+
     # Exercise the missing-group guard even when Mapping returns DeviceMeshTopology.
     plain = Linear(
         128, 64, dtype=torch.float16, mapping=Mapping(), enable_gemm_allreduce_fusion=False
@@ -388,7 +391,6 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
         )
         missing_group.assert_called()
         assert not plain_tp.use_fused_gemm_allreduce
-    mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
     linear = Linear(
         in_features=128 * world_size + 1,
         out_features=64,
