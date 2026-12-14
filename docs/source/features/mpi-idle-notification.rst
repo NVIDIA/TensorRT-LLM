@@ -310,13 +310,17 @@ drop and then each power of two, and keeps waiting: a frame that fails the
 check does not end the follower's wait.
 
 An address may be local only inside a VRF, as on hosts that put each rail's
-RoCE virtual functions in a per-plane VRF: a plain bind of it fails and the
-main routing table has no route to the peers. NIQL then binds a follower's
-TCP channel inside the VRF of the interface that carries its address, and the
-leader connects to it from its own card on that rail, inside that card's VRF.
-No map entry is needed for either. An address that binds plainly is used as
-before, and the leader then connects from the source address the main routing
-table picks, which the rules above judge.
+RoCE virtual functions in a per-plane VRF: the main routing table has no route
+to the peers. NIQL binds a socket whose address only VRF ports hold inside that
+VRF before it binds the address, even where ``net.ipv4.ip_nonlocal_bind=1``
+would let a plain bind succeed. A follower's TCP channel therefore listens
+inside the VRF of the interface that carries its address, and the leader
+connects to it from its own card on that rail, inside that card's VRF. No map
+entry is needed for either. Where NIQL cannot read that VRF, it binds plainly
+only if ``ip_nonlocal_bind`` reads 0, and otherwise fails closed. An address
+that a port outside every VRF holds binds plainly, as before, and the leader
+then connects from the source address the main routing table picks, which the
+rules above judge.
 
 A TCP follower's endpoint listens on its socket address, on an available port,
 only during setup. Its endpoint blob, which carries a random admission token,
