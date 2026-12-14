@@ -1,7 +1,7 @@
 # Adapted from https://github.com/sgl-project/sglang/blob/083629c23564e1a64deaa052f1df5c5d914358d8/python/sglang/srt/function_call/qwen25_detector.py
 import json
 import re
-from typing import List
+from typing import Any, List
 
 from tensorrt_llm.logger import logger
 
@@ -52,6 +52,35 @@ class Qwen3ToolParser(BaseToolParser):
         self._bare_json_buffer = ""
         self._stream_mode = self._STREAM_MODE_UNDECIDED
 
+    def _parse_bare_json_calls(self, parsed: Any,
+                               tools: List[Tool]) -> List[ToolCallItem]:
+        """Read a decoded bare JSON value as tool calls, or return no calls.
+
+        Without the `<tool_call>` wrapper nothing marks the value as a call,
+        and an ordinary JSON answer (for example a record with a `name`
+        field) has the same shape. The value counts as calls only if it is an
+        object, or a non-empty list of objects, where every object names a
+        declared tool. Otherwise it is content and no calls are returned.
+        """
+        actions = parsed if isinstance(parsed, list) else [parsed]
+        if not actions:
+            return []
+        tool_indices = self._get_tool_indices(tools)
+        resolved_names = []
+        for action in actions:
+            if not isinstance(action, dict):
+                return []
+            name = action.get("name")
+            resolved = self.resolve_tool_name(name, tool_indices) if isinstance(
+                name, str) else None
+            if resolved is None:
+                return []
+            resolved_names.append(resolved)
+        return self.parse_base_json([
+            dict(action, name=resolved)
+            for action, resolved in zip(actions, resolved_names)
+        ], tools)
+
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a Qwen 3 format tool call.
 
@@ -90,7 +119,7 @@ class Qwen3ToolParser(BaseToolParser):
             except json.JSONDecodeError:
                 return StreamingParseResult(normal_text=normal_text, calls=[])
             if isinstance(parsed, (dict, list)):
-                calls = self.parse_base_json(parsed, tools)
+                calls = self._parse_bare_json_calls(parsed, tools)
                 if calls:
                     # Match the wrapped-form convention: text outside the tool
                     # call is not surfaced as normal_text.
@@ -180,7 +209,7 @@ class Qwen3ToolParser(BaseToolParser):
             return StreamingParseResult()
 
         if isinstance(parsed, (dict, list)):
-            calls = self.parse_base_json(parsed, tools)
+            calls = self._parse_bare_json_calls(parsed, tools)
             if calls:
                 streaming_calls: List[ToolCallItem] = []
                 for i, call_item in enumerate(calls):
