@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.models.checkpoints.hf.qwen3_5_weight_mapper import Qwen3_5MoeHfWeightMapper
+from tensorrt_llm._torch.models.modeling_qwen3_5 import _normalize_qwen35_quant_config_dict
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -36,7 +37,7 @@ pytestmark = pytest.mark.cpu_only
 #     FP8 quantized, including in_proj_b and in_proj_a.
 #
 # Both use per-channel [out, 1] weight scales (FP8_PER_CHANNEL_PER_TOKEN).
-# FP8_BLOCK_SCALES (ModelOpt) and MIXED_PRECISION/NVFP4 are covered by e2e tests.
+# FP8_BLOCK_SCALES (ModelOpt) is covered by e2e tests.
 
 # Small model dimensions matching Qwen3.5 linear-attention config.
 _HIDDEN = 8
@@ -385,6 +386,46 @@ def test_int4_partial_loading_and_mtp_names() -> None:
     assert out.keys() == reference.keys()
     for name in reference:
         torch.testing.assert_close(out[name], reference[name])
+
+
+def test_modelopt_nvfp4_linear_attention() -> None:
+    # Give each row distinct packed bytes and two 16-element scale blocks.
+    mapper = _make_mapper(QuantAlgo.MIXED_PRECISION)
+    packed = torch.arange(_PACKED_QKVZ_ROWS, dtype=torch.uint8)[:, None].repeat(1, 16)
+    scales = (
+        torch.arange(1, _PACKED_QKVZ_ROWS * 2 + 1, dtype=torch.uint8)
+        .view(torch.float8_e4m3fn)
+        .view(-1, 2)
+    )
+    qkv_rows = 2 * _Q_ROWS + _V_ROWS
+    weights = {}
+    mapper._config.quant_config_dict = {}
+    for proj, rows in (("qkv", slice(None, qkv_rows)), ("z", slice(qkv_rows, None))):
+        name = f"model.language_model.layers.0.linear_attn.in_proj_{proj}"
+        mapper._config.quant_config_dict[name] = QuantConfig(
+            quant_algo=QuantAlgo.NVFP4, group_size=16
+        )
+        weights[f"{name}.weight"] = packed[rows]
+        weights[f"{name}.weight_scale"] = scales[rows]
+        weights[f"{name}.weight_scale_2"] = torch.tensor(0.125)
+        weights[f"{name}.input_scale"] = torch.tensor(0.25)
+
+    _normalize_qwen35_quant_config_dict(mapper.config)
+    out = mapper.preprocess_weights(weights)
+
+    fused = f"{_ATTN_PREFIX}.in_proj_qkvz"
+    assert mapper.config.quant_config_dict[fused].quant_algo == QuantAlgo.NVFP4
+    torch.testing.assert_close(
+        out,
+        {
+            f"{fused}.weight": packed,
+            f"{fused}.weight_scale": scales,
+            f"{fused}.weight_scale_2": torch.tensor(0.125),
+            f"{fused}.input_scale": torch.tensor(0.25),
+        },
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_modelopt_fp8_per_tensor_linear_attention() -> None:

@@ -615,10 +615,18 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         expected_q = config.linear_key_head_dim * config.linear_num_key_heads
         expected_v = config.linear_value_head_dim * config.linear_num_value_heads
         expected_ba = config.linear_num_value_heads
+        qcd = getattr(self.config, "quant_config_dict", None) or {}
 
         for (prefix, suffix), tensors in grouped_weights.items():
-            if dense_layout and suffix == "pre_quant_scale":
-                # Input scales are shared by fused projections, not concatenated by output row.
+            # NVFP4 block scales follow weight rows, but the fused Linear has
+            # only one input scale and one global weight scale.
+            fused_cfg = qcd.get(f"{prefix}.in_proj_qkvz")
+            nvfp4_scalar = (
+                suffix in ("input_scale", "weight_scale_2")
+                and fused_cfg is not None
+                and fused_cfg.quant_algo == QuantAlgo.NVFP4
+            )
+            if nvfp4_scalar or (dense_layout and suffix == "pre_quant_scale"):
                 for projection, keys in (
                     ("qkvz", ("qkv", "z") if "qkv" in tensors else ("q", "k", "v", "z")),
                     ("ba", ("b", "a")),
@@ -627,7 +635,7 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
                         continue
                     if missing := set(keys) - tensors.keys():
                         raise ValueError(
-                            f"Cannot fuse {prefix}.in_proj_{projection}.pre_quant_scale: "
+                            f"Cannot fuse {prefix}.in_proj_{projection}.{suffix}: "
                             f"missing scales for {sorted(missing)}"
                         )
                     scales = [
@@ -636,14 +644,20 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
                         else tensors[key][...]
                         for key in keys
                     ]
-                    if any(scale.shape != (config.hidden_size,) for scale in scales):
+                    if nvfp4_scalar:
+                        if projection != "qkvz" or any(scale.numel() != 1 for scale in scales):
+                            raise ValueError(
+                                f"Invalid NVFP4 {suffix} for {prefix}.in_proj_{projection}"
+                            )
+                        scales = [scale.reshape(()) for scale in scales]
+                    elif any(scale.shape != (config.hidden_size,) for scale in scales):
                         raise ValueError(
                             f"Expected pre_quant_scale shape ({config.hidden_size},) for {prefix}"
                         )
                     if not all(torch.equal(scales[0], scale) for scale in scales[1:]):
                         raise ValueError(
-                            f"Cannot fuse {prefix}.in_proj_{projection}: pre_quant_scale vectors "
-                            "must be identical; export with shared input scales"
+                            f"Cannot fuse {prefix}.in_proj_{projection}: {suffix} values "
+                            "must be identical; export with shared scales"
                         )
                     packed_name = f"{prefix}.in_proj_{projection}.{suffix}"
                     if packed_name in packed_weights:
