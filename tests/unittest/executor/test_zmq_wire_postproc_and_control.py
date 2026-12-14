@@ -1364,6 +1364,128 @@ def test_proxy_control_and_admin(
         proxy.shutdown()
 
 
+def test_zmq_admin_retains_late_stop_profile_export_failure(
+    live_control: tuple[_Worker, str, bytes, ZmqControlClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late trace-export failure from a timed-out ZMQ Admin stop_profile is reported on retry."""
+    import time
+
+    from tensorrt_llm.executor.request import PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT
+    from tensorrt_llm.executor.zmq_wire.control import _PROFILE_EXPORT_FAILED_PREFIX
+
+    assert _PROFILE_EXPORT_FAILED_PREFIX == PROFILE_EXPORT_FAILED
+    worker, _addr, _key, client = live_control
+    stop_req = control_pb2.AdminRequest(stop_profile=control_pb2.StopProfileCommand())
+    start_req = control_pb2.AdminRequest(start_profile=control_pb2.StartProfileCommand())
+
+    # 1. Timed-out stop_profile whose late reply reports PROFILE_EXPORT_FAILED is retained
+    #    even if another RPC drains the stale reply first, and surfaces on the next stop_profile.
+    release_first_stop = threading.Event()
+    first_stop_entered = threading.Event()
+    first_stop_finished = threading.Event()
+    call_count = 0
+
+    def slow_export_fail_stop() -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_stop_entered.set()
+            release_first_stop.wait(timeout=5.0)
+            try:
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: disk full")
+            finally:
+                first_stop_finished.set()
+
+    monkeypatch.setattr(worker, "stop_profile", slow_export_fail_stop)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert first_stop_entered.wait(timeout=2.0)
+    # Wait for the client socket thread to record the timed-out call ID before releasing
+    # the worker so the late error frame is definitely drained by the subsequent HEALTH RPC.
+    timeout_deadline = time.monotonic() + 2.0
+    while not client._timed_out_stop_profile_ids and time.monotonic() < timeout_deadline:
+        time.sleep(0.01)
+    assert client._timed_out_stop_profile_ids
+    release_first_stop.set()
+    assert first_stop_finished.wait(timeout=2.0)
+
+    # An intervening non-profile RPC drains the stale error frame without dropping it.
+    deadline = time.monotonic() + 2.0
+    health_calls = 0
+    while client._late_stop_profile_error is None and time.monotonic() < deadline:
+        health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+        assert health.state == control_pb2.HEALTH_STATE_SERVING
+        health_calls += 1
+        if client._late_stop_profile_error is None:
+            time.sleep(0.01)
+    assert health_calls >= 1
+    assert client._late_stop_profile_error == f"{PROFILE_EXPORT_FAILED}: disk full"
+
+    # A cancelled async submit() retry must not consume the retained export failure.
+    cancel_entered = threading.Event()
+    cancel_release = threading.Event()
+
+    def slow_retry_stop() -> None:
+        cancel_entered.set()
+        cancel_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "stop_profile", slow_retry_stop)
+    cancelled_retry = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    assert cancel_entered.wait(timeout=2.0)
+    assert cancelled_retry.cancel()
+    cancel_release.set()
+
+    monkeypatch.setattr(worker, "stop_profile", lambda: None)
+    with pytest.raises(RequestError, match=f"{PROFILE_EXPORT_FAILED}: disk full"):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    # Consumed once reported: subsequent stop succeeds cleanly.
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # 2. A subsequent successful start_profile supersedes any retained export failure.
+    release_second_stop = threading.Event()
+    second_stop_entered = threading.Event()
+    second_count = 0
+
+    def slow_fail_then_clear() -> None:
+        nonlocal second_count
+        second_count += 1
+        if second_count == 1:
+            second_stop_entered.set()
+            release_second_stop.wait(timeout=5.0)
+            raise RequestError(f"{PROFILE_EXPORT_FAILED}: stale failure")
+
+    monkeypatch.setattr(worker, "stop_profile", slow_fail_then_clear)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert second_stop_entered.wait(timeout=2.0)
+    release_second_stop.set()
+
+    client.call(ControlMethod.ADMIN, start_req, timeout=2.0)
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # 3. A late PROFILE_STOP_TIMEOUT (not an export failure) does not poison the retry stop.
+    release_third_stop = threading.Event()
+    third_stop_entered = threading.Event()
+    third_count = 0
+
+    def slow_timeout_then_ok() -> None:
+        nonlocal third_count
+        third_count += 1
+        if third_count == 1:
+            third_stop_entered.set()
+            release_third_stop.wait(timeout=5.0)
+            raise RequestError(PROFILE_STOP_TIMEOUT)
+
+    monkeypatch.setattr(worker, "stop_profile", slow_timeout_then_ok)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert third_stop_entered.wait(timeout=2.0)
+    release_third_stop.set()
+
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+
 def worker_event(event_id: int) -> list[dict]:
     return [{"event_id": event_id, "window_size": 0, "data": {"type": "all_cleared"}}]
 
