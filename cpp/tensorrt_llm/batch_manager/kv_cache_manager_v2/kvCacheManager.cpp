@@ -484,15 +484,28 @@ void KvCacheManager::shutdown()
     //
     // The latch is read under the lock because it is normally set by a thread holding it: a read
     // taken before blocking would only say the cache was intact before this call started waiting.
+    //
+    // Every shutdown, poisoned included, takes the host-drop hook out: its Python callable may refer back
+    // to the manager's owner. Declared before the lock, so it is destroyed after the lock is released.
+    HostDropHook hostDropHook;
     auto const apiLock = lockExclusive();
+    auto const takeHostDropHook = [&]()
+    {
+        if (mStorage)
+        {
+            hostDropHook = mStorage->setHostDropHook({});
+        }
+    };
     if (Poison::poisoned() || mShutDown)
     {
+        takeHostDropHook();
         // Recorded on the poisoned path too: nothing will be released later either way, and the
         // destructor should not then report a missing shutdown() to a caller who made it.
         mShutDown = true;
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
+    takeHostDropHook();
     clearReusableBlocks();
     TLLM_CHECK_DEBUG(mStorage);
 
@@ -891,7 +904,7 @@ std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, To
         _unlinkPagesOfFailedRemoteLevels();
         reuseMatch = mRadixTree->match(reuseScope, inputTokens,
             textOnly.value_or(this->textOnly()) || inputKnownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff,
-            /*collectOptionalMatches=*/true);
+            /*collectOptionalMatches=*/true, mConfig.reuseMatchAlignment);
     }
 
     return std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
@@ -992,7 +1005,8 @@ BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(
     ReuseScope const& reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
 {
     KVCM2_REJECT_IF_POISONED();
-    return mRadixTree->match(reuseScope, inputTokens, knownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff);
+    return mRadixTree->match(reuseScope, inputTokens, knownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff,
+        /*collectOptionalMatches=*/false, mConfig.reuseMatchAlignment);
 }
 
 int KvCacheManager::probeReuse(ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest)
@@ -1286,6 +1300,13 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> KvCacheManager::poolGroupDescs() const
     // Shared: PoolGroupDesc carries numSlots, which _adjustLevel changes on a pool resize.
     auto const apiLock = lockShared();
     return mStorage->poolGroupDescs();
+}
+
+// ---- Cold-page codec for external storage ----------------------------------
+
+IKvCacheColdPageCodec& KvCacheManager::coldPageCodec() noexcept
+{
+    return *mStorage->mColdPageCodec;
 }
 
 // ---- Query / info ---------------------------------------------------------

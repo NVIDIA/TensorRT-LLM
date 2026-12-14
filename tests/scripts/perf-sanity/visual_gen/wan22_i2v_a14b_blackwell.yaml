@@ -20,11 +20,11 @@ server_configs:
       attention_config:
         backend: TRTLLM
         quant_attention_config:
+          algorithm: sage_attention
           qk_dtype: int8
           v_dtype: fp8
           q_block_size: 1
           k_block_size: 16
-          v_block_size: 1
       parallel_config:
         cfg_size: 2
         ulysses_size: 4

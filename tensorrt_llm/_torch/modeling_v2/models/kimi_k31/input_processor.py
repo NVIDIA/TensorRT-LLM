@@ -24,13 +24,15 @@ from __future__ import annotations
 import functools
 import math
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
+from tensorrt_llm._torch.models.kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
+from tensorrt_llm._torch.models.kimi_k3_processor_utils import as_pil_image as _as_pil_image
 from tensorrt_llm.inputs import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
@@ -48,19 +50,9 @@ MEDIA_PLACEHOLDER_TOKEN_ID = 163605
 #: The text vocabulary size when the text config names none.
 _VOCAB_SIZE = 163840
 
-
 # Processor limits used when the HF image processor has no ``media_proc_cfg``.
 _DEFAULT_IN_PATCH_LIMIT = 16384
 _DEFAULT_PATCH_LIMIT_ON_ONE_SIDE = 512
-
-
-def _as_pil_image(image: Union[Image.Image, torch.Tensor]) -> Image.Image:
-    """Return the PIL image the HF processor accepts; the serving media loader yields tensors."""
-    if isinstance(image, torch.Tensor):
-        from torchvision.transforms.functional import to_pil_image
-
-        return to_pil_image(image)
-    return image
 
 
 # ---------------------------------------------------------------------------
@@ -186,13 +178,17 @@ def moonvit_max_image_grid(
 # ---------------------------------------------------------------------------
 
 
-class K31InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
+class K31InputProcessor(
+    KimiK3TokenIdExpansionMixin, BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder
+):
     """The Kimi K3 / K3.1 image input processor.
 
     The checkpoint's ``AutoProcessor`` (``KimiK3Processor``, loaded via ``trust_remote_code``) tiles each image and
     returns ``grid_thws`` / ``pixel_values``. The framework injects the ``<|kimi_image_placeholder|>`` marker (see
     :data:`KIMI_K31_PLACEHOLDER_METADATA`), which ``KimiK3Processor.update_raw_text`` expands into a ``<|media_pad|>``
     (id 163605); ``call_with_text_prompt`` repeats it to ``(h // merge_kh) * (w // merge_kw)`` tokens per image.
+    Pre-tokenized prompts may use either canonical single-token ``<|media_pad|>`` placeholders or tokenized
+    ``<|kimi_image_placeholder|>`` sequences via ``call_with_token_ids``.
 
     Args:
         model_path: Path to the HF model directory.
@@ -200,6 +196,8 @@ class K31InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsB
         tokenizer: Tokenizer instance.
         trust_remote_code: Whether to allow custom code from the model repo.
     """
+
+    _kimi_model_name: ClassVar[str] = "Kimi K3.1"
 
     def __init__(
         self,

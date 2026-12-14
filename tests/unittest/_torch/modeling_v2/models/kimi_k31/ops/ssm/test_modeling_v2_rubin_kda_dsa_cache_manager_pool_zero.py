@@ -139,23 +139,27 @@ def test_the_zero_covers_every_pool_region(cpu_pools) -> None:
 def _manager(page: int) -> RubinKdaDsaHybridCacheManager:
     """A KDA layer, a DSA MLA layer (576-wide FP8 latent, FP8 index keys) and an FP8 unified draft
     layer, as the specialized targets bind them."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
     return RubinKdaDsaHybridCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=4,
-        mamba_head_dim=8,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=4,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=16 * MAX_SEQ_LEN, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELFKONLY,
-        num_layers=1,
         num_kv_heads=1,
         head_dim=LATENT,
         tokens_per_block=page,

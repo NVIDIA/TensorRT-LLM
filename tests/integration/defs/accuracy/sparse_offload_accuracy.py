@@ -4,6 +4,7 @@
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # One complete short-split document per LongBench v2 domain. Selection uses prompt
@@ -136,14 +137,51 @@ class DecodeBatchGate:
         )
 
 
+def expected_gated_schedule(output_lengths: list[int]) -> list[int]:
+    """Compute decode batch sizes after prefill samples each request's first token."""
+    decode_steps = sorted(length - 1 for length in output_lengths)
+    batch_sizes = []
+    previous_step = 0
+    for completed, step in enumerate(decode_steps):
+        batch_sizes.extend([len(decode_steps) - completed] * (step - previous_step))
+        previous_step = step
+    return batch_sizes
+
+
+def wait_for_generation_stats(
+    read_stats: Callable[[], list[dict]], *, expected_requests: int
+) -> list[dict]:
+    """Collect a whole wave's stats, polling until every request is counted.
+
+    Final responses can arrive before their iteration stats. Each read keeps its own
+    timeout, since a read drains the worker's buffer; the 10 s budget only bounds how
+    long to keep polling for a late record.
+    """
+    deadline = time.monotonic() + 10
+    stats = []
+    completed = 0
+    while True:
+        batch = read_stats()
+        stats.extend(batch)
+        completed += sum(stat.get("numCompletedRequests", 0) for stat in batch)
+        if completed >= expected_requests or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert completed == expected_requests, (
+        f"Generation stats cover {completed}/{expected_requests} requests"
+    )
+    return stats
+
+
 def assert_concurrent_decode(
     stats: list[dict],
     *,
     min_batched_steps: int,
     require_retirement: bool = False,
     expected_initial_batch_size: int | None = None,
+    expected_batch_sizes: list[int] | None = None,
 ) -> list[int]:
-    """Require sustained overlap and, optionally, decode after a request retires."""
+    """Check sustained overlap and any expected decode schedule."""
     active_counts = [
         stat.get("inflightBatchingStats", {}).get("numGenRequests", 0) for stat in stats
     ]
@@ -158,6 +196,10 @@ def assert_concurrent_decode(
     if expected_initial_batch_size is not None:
         assert trace[0] == expected_initial_batch_size, (
             f"Parity wave started with {trace[0]} of {expected_initial_batch_size} requests"
+        )
+    if expected_batch_sizes is not None:
+        assert trace == expected_batch_sizes, (
+            f"Expected decode batch sizes {expected_batch_sizes}; observed {trace}"
         )
     print(
         f"Concurrent decode evidence: {len(batched)} batched steps, retirement={require_retirement}"

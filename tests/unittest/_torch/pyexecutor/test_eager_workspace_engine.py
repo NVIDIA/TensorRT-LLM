@@ -5,7 +5,7 @@ import os
 import unittest
 import weakref
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,6 +30,7 @@ class _ScratchMetadata:
     is_cuda_graph: bool = False
     workspace_reclaimable: bool = True
     cuda_graph_workspace: torch.Tensor | None = None
+    context_plan: object | None = None
 
 
 class TestWorkspaceShrinkPolicy(unittest.TestCase):
@@ -98,21 +99,112 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
         self.current_stream.assert_called_once_with(0)
         previous = weakref.ref(self.metadata.workspace)
         pointer = self.metadata.workspace.data_ptr()
-        for remaining in (2, 1, 3):
-            with self.reclaimer.forward(self.metadata):
-                self.assertEqual(self.metadata.workspace.numel(), 0)
-                for required in (8192, 4096):
-                    self.size_layer(required)
-                self.assertEqual(self.metadata.workspace.numel(), 8192)
-                self.assertEqual(self.metadata.workspace.data_ptr(), pointer)
-                self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 16384)
-            self.assertEqual(self.reclaimer.policy.remaining, remaining)
+        real_empty = torch.empty
+        alloc_observations: list[tuple[bool, bool]] = []
+
+        def checked_empty(*args: object, **kwargs: object) -> torch.Tensor:
+            alloc_observations.append((self.metadata.context_plan is None, previous() is None))
+            return real_empty(*args, **kwargs)
+
+        with patch("torch.empty", side_effect=checked_empty):
+            for remaining in (2, 1, 3):
+                with self.reclaimer.forward(self.metadata):
+                    self.assertEqual(self.metadata.workspace.numel(), 0)
+                    for required in (8192, 4096):
+                        self.size_layer(required)
+                    self.assertEqual(self.metadata.workspace.numel(), 8192)
+                    self.assertEqual(self.metadata.workspace.data_ptr(), pointer)
+                    self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 16384)
+                    # Simulate a cached per-forward context plan referencing the eager workspace.
+                    self.metadata.context_plan = SimpleNamespace(workspace=self.metadata.workspace)
+                self.assertEqual(self.reclaimer.policy.remaining, remaining)
+                if remaining != 3:
+                    self.assertIsNotNone(self.metadata.context_plan)
+        self.assertIn("context_plan", {f.name for f in fields(TrtllmAttentionMetadata)})
+        self.assertEqual(alloc_observations, [(True, True)])
+        self.assertIsNone(self.metadata.context_plan)
         self.assertIsNone(previous())
         self.assertEqual(self.metadata.workspace.dtype, torch.int8)
         self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 8192)
         for _ in range(3):
             self.report_forward(2048)
         self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 4096)
+
+    def test_cuda_graph_metadata_does_not_retain_eager_workspace(self) -> None:
+        """Graph metadata shallow-copied from eager metadata must drop eager workspace refs."""
+        orig_empty = torch.empty
+
+        def _cpu_empty(*args, **kwargs):
+            kwargs["device"] = "cpu"
+            return orig_empty(*args, **kwargs)
+
+        with (
+            patch.object(
+                TrtllmAttentionMetadata,
+                "get_empty",
+                side_effect=lambda _b, shape, **kw: orig_empty(
+                    shape, dtype=kw.get("dtype", torch.int32)
+                ),
+            ),
+            patch.object(
+                TrtllmAttentionMetadata,
+                "get_empty_like",
+                side_effect=lambda _b, t, **kw: torch.empty_like(t),
+            ),
+            patch("torch.empty", side_effect=_cpu_empty),
+            patch.object(torch.Tensor, "cuda", lambda tensor, **_kw: tensor),
+            patch(
+                "tensorrt_llm._torch.attention.backends.trtllm.prefer_pinned", return_value=False
+            ),
+            patch(
+                "tensorrt_llm._torch.attention.backends.interface.maybe_pin_memory",
+                side_effect=lambda tensor: tensor,
+            ),
+        ):
+            eager_md = TrtllmAttentionMetadata(
+                seq_lens=None,
+                num_contexts=0,
+                seq_lens_kv=None,
+                max_num_requests=4,
+                max_num_tokens=64,
+                workspace=orig_empty(16384, dtype=torch.int8),
+                cuda_graph_workspace=orig_empty(4096, dtype=torch.int8),
+                locality_domain_enabled=True,
+                locality_domain_workspaces=[
+                    orig_empty(8192, dtype=torch.int8),
+                    orig_empty(8192, dtype=torch.int8),
+                ],
+                locality_domain_cuda_graph_workspaces=[
+                    orig_empty(4096, dtype=torch.int8),
+                    orig_empty(4096, dtype=torch.int8),
+                ],
+            )
+            eager_md.context_plan = SimpleNamespace(workspace=eager_md.workspace)
+
+            graph_ws = eager_md.cuda_graph_workspace
+            graph_ld_ws = eager_md.locality_domain_cuda_graph_workspaces
+            reclaimer = EagerWorkspaceReclaimer(eager_md)
+            eager_md.workspace.resize_(32768)
+
+            graph_md = eager_md.create_cuda_graph_metadata(max_batch_size=2)
+
+        self.assertIsNone(graph_md.workspace)
+        self.assertIsNone(graph_md.locality_domain_workspaces)
+        self.assertIsNone(graph_md.context_plan)
+        self.assertIs(graph_md.cuda_graph_workspace, graph_ws)
+        self.assertIs(graph_md.effective_workspace, graph_ws)
+        self.assertIs(graph_md.locality_domain_cuda_graph_workspaces, graph_ld_ws)
+
+        old_eager_ws = weakref.ref(eager_md.workspace)
+        old_eager_ld_ws = [weakref.ref(t) for t in eager_md.locality_domain_workspaces]
+        eager_md.context_plan = None
+        eager_md.locality_domain_workspaces = None
+        for _ in range(3):
+            with reclaimer.forward(eager_md):
+                eager_md.workspace.resize_(8192)
+        self.assertIsNone(old_eager_ws())
+        self.assertTrue(all(ref() is None for ref in old_eager_ld_ws))
+        self.assertIs(graph_md.cuda_graph_workspace, graph_ws)
 
     def test_failed_and_overlapping_forwards(self) -> None:
         self.metadata.workspace.resize_(16384)
@@ -186,6 +278,7 @@ class TestEagerWorkspaceEngine(unittest.TestCase):
         )
         self.engine._eager_workspace_reclaimer = None
         self.engine._moe_workspace_reclaimer = None
+        self.engine._inputs = SimpleNamespace(moe_graph_padding=None)
         self.engine._config = SimpleNamespace(is_spec_decode=False, torch_compile_enabled=False)
         self.engine._mapping = SimpleNamespace(cp_size=1)
         self.engine._graphs = self.warmup._graphs

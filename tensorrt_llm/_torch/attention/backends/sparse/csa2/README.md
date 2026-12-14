@@ -238,6 +238,20 @@ and multi-query verification invalidate unsafe hints. Emission state resets
 before replay when row ownership changes and on target/draft transitions. Candidate-restricted Reindex does not consume temporal hints from
 an incompatible selection domain.
 
+On SM103 (GB300), bitwise-exact native CUDA and CuTe DSL fast paths accelerate
+decode while retaining the upstream CuTe DSL / DeepGEMM paths as fallbacks:
+block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
+single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
+1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above
+one 8-CTA CuTe DSL wave, `num_sms // 8 < rows <= 48`, while `1..num_sms // 8`
+stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
+(`csa2_pre_mqa_metadata_sm103`), fused FP8 staging compaction/dedup and
+dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
+`csa2_stage_dequant_sm103`), and work-balanced multi-request paged MQA full
+logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512). Setting
+`TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables all six SM103 fast paths at
+runtime and restores the upstream CuTe DSL / DeepGEMM implementations.
+
 ## Cache lifecycle and speculation
 
 `CSA2CacheManager` specializes `KVCacheManagerV2` and reuses allocation,
@@ -370,10 +384,10 @@ Successful replay exit restores both the output row layout and metadata before
 logits selection or drafting. Forward failures propagate without model-side
 metadata rollback; a failed engine execution is not retryable.
 Outputs use the ordinary scatter and logits selection contract. Embedded DSpark also supports Encoder
-recovery and OPTIONAL Encoder pages. Its rolling draft window consumes only the
+recovery and OPTIONAL Encoder pages. Its managed draft pages receive only the
 actual Decoder suffix of each context chunk, including replayed historical rows.
 The target publishes per-context valid capture lengths after replay exit.
-DSpark skips unwritten captures and advances its rolling window's valid length
+DSpark skips unwritten captures and advances its draft window's valid length
 only by captured rows; absolute prompt positions still advance normally.
 All generation verification rows retain their original batch offsets.
 A wider embedded draft window widens the default range for both Decoder replay

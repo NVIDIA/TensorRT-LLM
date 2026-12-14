@@ -244,25 +244,29 @@ def _make_kvcm_replay_manager(num_heads):
     Its batch size leaves room for more living caches than the recurrent-state pool has slots, so newer caches can push
     the suspended requests' recurrent states to the host tier."""
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     return KimiK3HybridCacheManager(
-        mamba_d_state=K,
-        mamba_d_conv=W,
-        mamba_num_heads=num_heads,
-        mamba_n_groups=num_heads,
-        mamba_head_dim=K,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=K,
+            conv_kernel=W,
+            num_heads=num_heads,
+            n_groups=num_heads,
+            head_dim=K,
+            mamba_layer_mask=[True, True],
+            target_full_attention_layer_mask=[False, False],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=128, host_cache_size=64 << 20, enable_block_reuse=False
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=0,
         num_kv_heads=0,
         head_dim=K,
         tokens_per_block=32,
@@ -644,14 +648,16 @@ def test_fused_verify_mxfp8_output_gating(allow, with_output):
 def test_fused_verify_mxfp8_output_matches_bf16_projection():
     """SM107: epilogue-quantized o_proj input matches the BF16 core path."""
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
-    from tensorrt_llm._torch.models.modeling_kimi_linear import _Fp8BlockScaleWeightReadLinear
+    from tensorrt_llm._torch.modules.fp8_block_scale_weight_read_linear import (
+        Fp8BlockScaleWeightReadLinear,
+    )
 
     if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
         pytest.skip("needs the Rubin CuTe DSL")
     batch = 4
     runtime = _make_runtime(seed=11)
     runtime.finalize_decode_weights()
-    runtime.o_proj = _Fp8BlockScaleWeightReadLinear.from_linear(runtime.o_proj)
+    runtime.o_proj = Fp8BlockScaleWeightReadLinear.from_linear(runtime.o_proj)
     assert runtime.o_proj.supports_prequantized_input
     calls = _capture_mtp_verify(runtime)
     x = (torch.randn(batch * (M + 1), HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)

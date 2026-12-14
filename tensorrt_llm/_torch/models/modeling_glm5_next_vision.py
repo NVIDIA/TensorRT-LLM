@@ -1108,9 +1108,8 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     def get_preferred_transceiver_runtime(cls, pretrained_config=None) -> str:
         return Glm5NextForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
@@ -1119,6 +1118,15 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         return Glm5NextForCausalLM.get_recurrent_state_spec(
             pretrained_config, quant_config=quant_config
         )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text decoder's cache manager class."""
+        return Glm5NextForCausalLM.get_recurrent_kv_cache_manager_cls(pretrained_config)
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
 
     @property
     def mamba_metadata_cls(self):

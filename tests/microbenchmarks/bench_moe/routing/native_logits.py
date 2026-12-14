@@ -28,9 +28,11 @@ from __future__ import annotations
 import contextlib
 from dataclasses import replace
 from typing import Dict, Optional, Tuple
+from unittest.mock import patch
 
 import torch
 
+from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
 from tensorrt_llm.tools.layer_wise_benchmarks.runner import make_forward_impl_check
@@ -48,6 +50,7 @@ _NATIVE_PROJECTION_CAPABILITIES: Dict[str, str] = {
     "MiniMaxM3MoeRoutingMethod": "exact_ids",
     "MuseSparkOpenRoutingMethod": "exact_ids",
     "DeepSeekV3MoeRoutingMethod": "projected_or_exact",
+    "ErgoRoutingMethod": "projected_or_exact",
     "DeepSeekV4MoeRoutingMethod": "exact_ids",
     "SparseMixerMoeRoutingMethod": "unsupported",
 }
@@ -323,7 +326,14 @@ def _maybe_install_routing_control_patch(
             )
 
         routing_target.forward_impl = make_forward_impl_check(routing_target, forward_impl_orig)
-        yield
+        # Fused routing bypasses the supplied expert IDs before dispatch.
+        route_quant_override = (
+            patch.object(inner_backend, "fused_route_quant_enabled", False)
+            if isinstance(routing_target, ConfigurableMoE)
+            else contextlib.nullcontext()
+        )
+        with route_quant_override:
+            yield
     finally:
         routing_target.routing_method.apply = apply_method_orig
         if run_moe_orig is not None:

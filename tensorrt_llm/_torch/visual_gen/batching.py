@@ -33,6 +33,8 @@ def has_unsupported_batch_quantization(
     module: torch.nn.Module, attention_config: AttentionConfig
 ) -> bool:
     """Detect activation quantization that requires independent requests."""
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+
     from ..modules.linear import FP8QDQLinearMethod
 
     attention_quant = attention_config.quant_attention_config
@@ -40,11 +42,9 @@ def has_unsupported_batch_quantization(
         (attention_config.backend == "CUDNN" and attention_quant.qk_dtype == "fp8")
         or attention_config.backend in ("FLASHINFER", "CUTEDSL")
         or (
+            # The TRTLLM recipes of this class are the per-tensor PrimTS ones.
             attention_config.backend == "TRTLLM"
-            and (
-                (attention_quant.qk_dtype == "fp8" and attention_quant.q_block_size == 0)
-                or (attention_quant.v_dtype == "fp8" and attention_quant.v_block_size == 0)
-            )
+            and isinstance(attention_quant, QuantAttentionConfig)
         )
     ):
         # These attention recipes derive global scales from the merged Q/K/V.

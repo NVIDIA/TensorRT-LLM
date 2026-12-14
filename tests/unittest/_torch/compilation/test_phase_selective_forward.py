@@ -170,6 +170,7 @@ def test_decoder_runner_validates_compiled_body_at_initialization(
 ) -> None:
     model = object.__new__(DecoderModelForCausalLM)
     torch.nn.Module.__init__(model)
+    model.extra_attrs = {}
     wrapper, _, _ = _create_prefill_compiled_model()
     model.model = wrapper if has_wrapper else torch.nn.Identity()
     config = SimpleNamespace(
@@ -240,6 +241,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
         reset_padding_dummies=Mock(),
     )
     graphs.preallocate_padding_dummies = Mock()
+    graphs._config = SimpleNamespace(enable_autotuner=False)
+    graphs._lora = SimpleNamespace(cuda_graph_manager=None)
+    graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
     warmup.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
@@ -274,8 +278,10 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
     for method in (
         "_prewarm_engram_kernels",
         "_prewarm_csa2_sparse_indexer",
+        "_prewarm_minimax_m3_msa_indexer",
         "_prewarm_cute_dsl_indexer_q",
         "_prewarm_model_decode_kernels",
+        "_prewarm_fp8_low_m_gemms",
         "_ensure_dsa_attn_metadata_for_warmup",
         "_warmup_dg_paged_mqa_logits_metadata",
         "_warmup_cute_dsl_radix_topk",
@@ -317,7 +323,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
             return_value=True,
         ),
     ):
-        warmup._warmup_scheduled(Mock(), SimpleNamespace(context_swa_layer_limit=None))
+        warmup._warmup_scheduled(
+            Mock(), SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=False)
+        )
 
     assert observed == [
         ("_prewarm_fmha_libraries", None),

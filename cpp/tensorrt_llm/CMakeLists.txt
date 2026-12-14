@@ -40,6 +40,8 @@ set(TRTLLM_FMHA_PARAMS_USAGE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionFeature.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionVariant.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionOp.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/nanobind/thop/bindings.cpp")
 set(TRTLLM_FMHA_PARAMS_SCHEMA_ARGS "")
 foreach(_schema ${TRTLLM_FMHA_PARAMS_SCHEMAS})
@@ -240,8 +242,10 @@ set(TRTLLM_LINK_LIBS
     compressorKernels_src
     csa2_sparse_context_src
     csa2_sparse_decode_src
+    csa2_indexer_sm103_src
     fusedSamplingKernels_src
     mhcKernels_src
+    mhcSm103Kernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
@@ -296,6 +300,8 @@ set_target_properties(
 
 include(tllm_cutlass_runtime)
 tllm_localize_cutlass_runtime_helpers(${SHARED_TARGET})
+include(tllm_cubin_archive)
+tllm_configure_cubin_lrodata_layout(${SHARED_TARGET})
 
 # Keep statically linked NVRTC symbols local so they cannot be interposed by a
 # dynamic NVRTC loaded elsewhere in the process.
@@ -422,6 +428,28 @@ if(NOT WIN32)
   # $PREFIX/lib/python3.12/site-packages/tensorrt_llm/libs
   set_target_properties(${SHARED_TARGET}
                         PROPERTIES BUILD_RPATH "$ORIGIN;$ORIGIN/../../../..")
+endif()
+
+set(TRTLLM_X86_64_PC32_WINDOW_MAX_PCT
+    "85"
+    CACHE
+      STRING
+      "Maximum allowed percentage of the 2 GiB x86_64 R_X86_64_PC32 window for libtensorrt_llm.so (0 disables)."
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   AND CMAKE_READELF
+   AND TRTLLM_X86_64_PC32_WINDOW_MAX_PCT GREATER 0)
+  add_custom_command(
+    TARGET ${SHARED_TARGET}
+    POST_BUILD
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${TRTLLM_REPO_ROOT_DIR}/scripts/check_elf_section_layout.py"
+      "$<TARGET_FILE:${SHARED_TARGET}>" --readelf "${CMAKE_READELF}"
+      --max-window-pct "${TRTLLM_X86_64_PC32_WINDOW_MAX_PCT}"
+    COMMENT "Checking x86_64 PC32 section window of libtensorrt_llm.so"
+    VERBATIM)
 endif()
 
 if(BUILD_PYT)

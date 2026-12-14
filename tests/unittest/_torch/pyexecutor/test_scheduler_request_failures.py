@@ -116,6 +116,11 @@ def test_admission_failure_delivers_one_error_and_cleans_up_once():
         py_request_id=7,
         request_id=7,
         py_client_id=17,
+        is_finished=False,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
         context_current_position=0,
         context_remaining_length=100,
     )
@@ -131,6 +136,7 @@ def test_admission_failure_delivers_one_error_and_cleans_up_once():
     executor._prefetched_request_ids = {7, 8}
     executor._release_multimodal_resources = Mock()
     executor.sampler, executor.resource_manager = Mock(), Mock()
+    executor.kv_cache_manager = Mock(is_preemption_pending=Mock(return_value=False))
     executor.model_engine = executor.draft_model_engine = None
     result_queue = Mock()
     executor._response_channel = ResponseChannel()

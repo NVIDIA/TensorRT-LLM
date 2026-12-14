@@ -31,8 +31,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
-from tensorrt_llm.executor import CppExecutorError
-from tensorrt_llm.executor.executor import CppExecutorError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs.chat_template_guard import \
@@ -40,6 +38,7 @@ from tensorrt_llm.inputs.chat_template_guard import \
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
+from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
@@ -72,6 +71,8 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
+from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
+                                              raw_body_has_prompt_embeds)
 from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
@@ -473,6 +474,7 @@ class OpenAIDisaggServer:
             hooks: Optional[RawRequestResponseHooks] = None
             try:
                 hooks = self._prepare_request(req, raw_req)
+                await self._refuse_prompt_embeds_parts(req, raw_req)
                 response_or_generator = await self._run_entry_point(
                     entry_point, req, hooks, raw_req,
                     hold_headers_until_first_chunk)
@@ -512,6 +514,20 @@ class OpenAIDisaggServer:
         return self.response_hooks_cls(
             raw_req, self._perf_metrics_collector.queue_latency_seconds,
             self._collect_perf_metrics)
+
+    async def _refuse_prompt_embeds_parts(self, req: UCompletionRequest,
+                                          raw_req: Request) -> None:
+        """Refuse chat prompt_embeds parts with an HTTPException 400.
+
+        The raw body is checked too: a part in a tool message is hidden from
+        the validated request and would be dropped from the forwarded copy.
+        """
+        if isinstance(req, ChatCompletionRequest) and (
+                has_prompt_embeds_parts(req.messages)
+                or await raw_body_has_prompt_embeds(raw_req)):
+            raise HTTPException(
+                status_code=400,
+                detail="Disaggregated server does not support prompt_embeds")
 
     async def _run_entry_point(
             self, entry_point: Callable, req: UCompletionRequest,

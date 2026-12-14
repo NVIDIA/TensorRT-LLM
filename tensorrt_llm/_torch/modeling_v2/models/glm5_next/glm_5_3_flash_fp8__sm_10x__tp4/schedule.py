@@ -57,7 +57,9 @@ class LayerSchedule:
         schedule = cls(attention, mlp)
         linear = dict(getattr(text, "linear_attn_config", None) or {})
         kda = tuple(i for i, t in enumerate(attention) if t == LINEAR_ATTENTION)
-        if linear.get("kda_layers") is not None and tuple(linear["kda_layers"]) != kda:
+        # kda_layers indexes the checkpoint's layers; only the built ones are compared.
+        listed = linear.get("kda_layers")
+        if listed is not None and tuple(i for i in listed if i < num_layers) != kda:
             raise ValueError("linear_attn_config.kda_layers disagrees with layer_types")
         first_dense = getattr(text, "first_k_dense_replace", None)
         dense = tuple(i for i, t in enumerate(mlp) if t == DENSE_MLP)

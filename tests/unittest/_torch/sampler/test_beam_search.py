@@ -31,7 +31,7 @@ import torch
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
-from utils.util import assert_no_cuda_sync, force_ampere
+from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
@@ -53,9 +53,10 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import \
     LlmRequest as CppLlmRequest
 from tensorrt_llm.executor import RequestError
-from tensorrt_llm.executor.result import CompletionOutput, GenerationResult
 from tensorrt_llm.llmapi import (CacheTransceiverConfig, CudaGraphConfig,
                                  KvCacheConfig)
+from tensorrt_llm.llmapi.engine_client.result import (CompletionOutput,
+                                                      GenerationResult)
 from tensorrt_llm.sampling_params import LogitsProcessor
 
 
@@ -2373,7 +2374,6 @@ def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
     return sampler
 
 
-@force_ampere
 def test_beam_groups_split_context_and_generation_rows() -> None:
     """A context and a generation request with the same beam widths are sampled
     in separate steps.

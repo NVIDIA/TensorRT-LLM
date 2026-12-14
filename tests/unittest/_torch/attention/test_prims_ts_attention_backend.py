@@ -39,6 +39,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _trtllm_backend_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    # PrimTS serves the TRTLLM backend. test_attention_backends.py compares
+    # FlashInfer; comparing it here only adds cold FlashInfer JIT builds.
+    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
+
+
 _QWEN2_7B = {
     "num_heads": 28,
     "num_kv_heads": 4,
@@ -107,8 +114,6 @@ def test_prims_ts_qwen2_gqa(
     dtype: str,
 ) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
-    if kv_dtype == "fp8":
-        monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     case = BackendCase(
         **{**_QWEN2_7B, "dtype": dtype},
         seq_lens=seq_lens,
@@ -322,7 +327,6 @@ def test_prims_ts_context_receives_zeroed_v_tail(
             **kwargs,
         )
 
-    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     monkeypatch.setattr(PrimsTSFmha, "run_context", run_context_with_selected_preprocessing)
     monkeypatch.setattr(backend_case, "generate_inputs", generate_inputs)
     monkeypatch.setattr(backend_case, "fill_kv_cache_logical", fill_cache_and_poison_tail)
@@ -376,7 +380,6 @@ def test_prims_ts_decode_with_computed_rope(
 
     monkeypatch.setattr(PrimsTSFmha, "run_generation", run_generation_without_rope_table)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
-    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     run_case(
         BackendCase(
             **{**_QWEN2_7B, "dtype": dtype},
@@ -395,8 +398,6 @@ def test_prims_ts_fp16_dense_context_with_alternate_shape(
     kv_dtype: str | None,
 ) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
-    if kv_dtype == "fp8":
-        monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     case = BackendCase(
         num_heads=8,
         num_kv_heads=2,
@@ -539,7 +540,7 @@ def test_prims_ts_uses_compact_preprocessing_and_separate_decode_workspace(
         assert decode_workspace.data_ptr() == root_ptr + byte_offset
         assert decode_workspace.numel() * decode_workspace.element_size() == required_bytes
         wrapper = adapter._decode_wrappers[case.num_seqs]
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         assert plan_state is not None
         assert plan_state.workspace_buffer.data_ptr() == decode_workspace.data_ptr()
         records_by_adapter.setdefault(adapter, []).append((root_ptr, decode_workspace.data_ptr()))
@@ -551,7 +552,7 @@ def test_prims_ts_uses_compact_preprocessing_and_separate_decode_workspace(
 
     captured_adapter, _, _, captured_workspace = workspace_records[-1]
     captured_wrapper = captured_adapter._decode_wrappers[case.num_seqs]
-    captured_plan_state = captured_wrapper._plan_state
+    captured_plan_state = captured_wrapper.plan_state
     assert captured_plan_state is not None
     assert torch.count_nonzero(captured_plan_state.workspace.split_kv_counter) == 0
 
@@ -1160,7 +1161,7 @@ def test_prims_ts_fp8_mla_scales_and_graph_replay(
     if max_seq_len < 128:
         # Auto policy must fall back when the 1CTA profile cannot cover this capacity.
         wrapper = fmha._mla_decode_wrappers[(batch_size, 1)]
-        assert dict(wrapper._plan_state.policy)["kernel"] == "throughput_2cta"
+        assert dict(wrapper.plan_state.policy)["kernel"] == "throughput_2cta"
     check_output()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -1250,7 +1251,7 @@ def test_prims_ts_context_wrapper_cuda_graph_replay_with_updated_metadata(
     # tests while retaining each compiled module through the full A/E/F
     # sequence. The former ragged V tensor map aborted on SM100 only after a
     # CLC D128 -> nonpersistent D256 -> distinct CLC D128 compile/run order.
-    uncached_compile = inspect.unwrap(context_module._get_compiled_paged_context)
+    uncached_compile = inspect.unwrap(context_module.get_compiled_paged_context)
     compile_records = []
 
     @functools.cache
@@ -1260,7 +1261,7 @@ def test_prims_ts_context_wrapper_cuda_graph_replay_with_updated_metadata(
         compile_records.append((args, dict(policy), compiled))
         return result
 
-    monkeypatch.setattr(context_module, "_get_compiled_paged_context", compile_with_record)
+    monkeypatch.setattr(context_module, "get_compiled_paged_context", compile_with_record)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
 
     a_results = run_case(
@@ -1336,7 +1337,7 @@ def test_prims_ts_context_wrapper_cuda_graph_replay_with_updated_metadata(
         page_size=page_size,
         mask_type="causal",
     )
-    plan_state = wrapper._plan_state
+    plan_state = wrapper.plan_state
     assert plan_state is not None
     compiled = plan_state.compiled
 
@@ -1394,8 +1395,8 @@ def test_prims_ts_context_wrapper_cuda_graph_replay_with_updated_metadata(
     torch.cuda.synchronize()
 
     assert graph_output.data_ptr() == output.data_ptr()
-    assert wrapper._plan_state is plan_state
-    assert wrapper._plan_state.compiled is compiled
+    assert wrapper.plan_state is plan_state
+    assert wrapper.plan_state.compiled is compiled
     torch.testing.assert_close(graph_output, reference, atol=3e-2, rtol=3e-3)
 
 
@@ -1475,7 +1476,7 @@ def test_prims_ts_decode_live_wrapper_cuda_graph_replay() -> None:
         mask_type="causal",
         workspace_buffer=external_workspace,
     )
-    plan_state = wrapper._plan_state
+    plan_state = wrapper.plan_state
     assert plan_state is not None
     compiled_main = plan_state.compiled_main
 
@@ -1519,7 +1520,7 @@ def test_prims_ts_decode_live_wrapper_cuda_graph_replay() -> None:
     torch.cuda.synchronize()
 
     assert graph_output.data_ptr() == output.data_ptr()
-    assert wrapper._plan_state is plan_state
+    assert wrapper.plan_state is plan_state
     assert plan_state.workspace_buffer is external_workspace
     assert plan_state.compiled_main is compiled_main
     assert plan_state.kv_prefix_mode == "dynamic"
@@ -1611,7 +1612,7 @@ def test_prims_ts_mla_live_wrapper_cuda_graph_replay(max_seq_len: int) -> None:
         mask_type="causal",
         workspace_buffer=external_workspace,
     )
-    plan_state = wrapper._plan_state
+    plan_state = wrapper.plan_state
     assert plan_state is not None
     compiled = plan_state.compiled
     if max_seq_len == 64:
@@ -1661,7 +1662,7 @@ def test_prims_ts_mla_live_wrapper_cuda_graph_replay(max_seq_len: int) -> None:
     torch.cuda.synchronize()
 
     assert graph_output.data_ptr() == output.data_ptr()
-    assert wrapper._plan_state is plan_state
+    assert wrapper.plan_state is plan_state
     assert plan_state.workspace_buffer is external_workspace
     assert plan_state.compiled is compiled
     torch.testing.assert_close(graph_output, reference, atol=3e-2, rtol=3e-3)
@@ -1749,7 +1750,7 @@ def test_prims_ts_decode_graph_profiles_reset_shared_workspace_a_b_a() -> None:
         seq_lens: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.cuda.CUDAGraph:
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         assert plan_state is not None
         control_offset = plan_state.workspace_layout.split_kv_counter.byte_offset
         control_end = plan_state.workspace_layout.total_bytes
@@ -1775,14 +1776,14 @@ def test_prims_ts_decode_graph_profiles_reset_shared_workspace_a_b_a() -> None:
         return graph
 
     plan(1, max_seq_len_a)
-    plan_state_a = wrapper._plan_state
+    plan_state_a = wrapper.plan_state
     assert plan_state_a is not None
     compiled_a = plan_state_a.compiled_main
     layout_a = plan_state_a.workspace_layout
     control_span_a = slice(layout_a.split_kv_counter.byte_offset, layout_a.total_bytes)
     graph_a = capture(query_a, block_tables_a, seq_lens_a, output_a)
     plan(2, max_seq_len_b)
-    plan_state_b = wrapper._plan_state
+    plan_state_b = wrapper.plan_state
     assert plan_state_b is not None
     layout_b = plan_state_b.workspace_layout
     assert layout_a.split_kv_counter.byte_offset != layout_b.split_kv_counter.byte_offset
@@ -1834,7 +1835,7 @@ def test_prims_ts_decode_graph_profiles_reset_shared_workspace_a_b_a() -> None:
     assert torch.count_nonzero(shared_workspace[control_span_a]) == 0
     actual_a.append(output_a.clone())
 
-    final_plan_state = wrapper._plan_state
+    final_plan_state = wrapper.plan_state
     assert final_plan_state is not None
     assert final_plan_state.workspace_buffer is shared_workspace
     assert final_plan_state.compiled_main is compiled_a
@@ -1920,7 +1921,7 @@ def test_prims_ts_decode_wrappers_share_workspace_across_serialized_layers() -> 
             dtype=dtype,
         )
         output = torch.empty_like(query)
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         assert plan_state is not None
         control_offset = plan_state.workspace_layout.split_kv_counter.byte_offset
         shared_workspace[control_offset : plan_state.workspace_layout.total_bytes].zero_()
@@ -1966,9 +1967,9 @@ def _forward_with_recipe(monkeypatch: pytest.MonkeyPatch, recipe, vc_operands=No
         "AttentionForwardArgs",
         functools.partial(
             AttentionForwardArgs,
-            qk_fp8_per_tensor=not recipe.vc_attention and recipe.qk_dtype == "fp8",
-            v_fp8_per_tensor=not recipe.vc_attention and recipe.v_dtype == "fp8",
-            vc_attention=recipe.vc_attention,
+            qk_fp8_per_tensor=vc_operands is None and recipe.qk_dtype == "fp8",
+            v_fp8_per_tensor=vc_operands is None and recipe.v_dtype == "fp8",
+            vc_attention=vc_operands is not None,
             vc_operands=vc_operands,
         ),
     )
@@ -1989,8 +1990,8 @@ def _vc_operands(case: BackendCase, inputs: dict, recipe, denoise_step: tuple[in
         bshd(inputs["new_k"]),
         bshd(inputs["new_v"]),
         qk_fp8=recipe.qk_dtype == "fp8",
-        repair_budget=recipe.vc_repair_budget,
-        preprocessor=None if recipe.vc_repair_budget else VCAttentionPreprocessor(),
+        repair_budget=recipe.repair_budget,
+        preprocessor=None if recipe.repair_budget else VCAttentionPreprocessor(),
         denoise_step=denoise_step,
     )
 
@@ -2080,13 +2081,12 @@ def test_prims_ts_cache_free_fp8_recipes(
     covering both float/tensor and tensor/tensor global-scale combinations.
     """
     from tensorrt_llm._torch.attention.backends.prims_ts.context import BatchPrefillTSWrapper
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VCQuantAttentionConfig
 
-    recipe = QuantAttentionConfig(
-        qk_dtype=qk_dtype,
-        v_dtype=v_dtype,
-        vc_attention=vc_attention,
-        vc_repair_budget=vc_repair_budget,
+    recipe = (
+        VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype, repair_budget=vc_repair_budget)
+        if vc_attention
+        else QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype)
     )
     plans: list[dict] = []
     runs: list[dict] = []
@@ -2256,11 +2256,12 @@ def test_prims_ts_rejects_vc_attention_with_kv_cache() -> None:
 
 
 def test_prims_ts_unsupported_context_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+    from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
+    from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
 
     calls = {"fallback": 0, "prims_context": 0}
-    fallback_forward = FallbackFmha.forward
+    fallback_forward = PhasedFmha.forward
     prims_context = PrimsTSFmha.run_context
 
     def counted_fallback(self, *args, **kwargs):
@@ -2271,7 +2272,8 @@ def test_prims_ts_unsupported_context_falls_back(monkeypatch: pytest.MonkeyPatch
         calls["prims_context"] += 1
         return prims_context(self, *args, **kwargs)
 
-    monkeypatch.setattr(FallbackFmha, "forward", counted_fallback)
+    for native_cls in NATIVE_FMHA_LIBS:
+        monkeypatch.setattr(native_cls, "forward", counted_fallback)
     monkeypatch.setattr(PrimsTSFmha, "run_context", counted_prims_context)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts,fallback")
     case = BackendCase(
@@ -2299,7 +2301,10 @@ def test_prims_ts_fp8_decode_bf16_device_scales(
     import cutlass
 
     from tensorrt_llm._torch.attention.backends.prims_ts import decode
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode import (
+        launch as decode_launch,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.selection import (
         make_decode_config,
     )
 
@@ -2341,7 +2346,7 @@ def test_prims_ts_fp8_decode_bf16_device_scales(
         auto_tuner=False,
     )
 
-    spec = decode._decode_launch_spec_from_config(
+    spec = decode_launch.decode_launch_spec_from_config(
         cfg,
         batch_size=batch_size,
         num_qo_heads=qo_heads,
@@ -2350,7 +2355,7 @@ def test_prims_ts_fp8_decode_bf16_device_scales(
         seq_len_q=1,
         max_active_clusters=torch.cuda.get_device_properties(0).multi_processor_count,
     )
-    monkeypatch.setattr(decode, "_resolve_decode_launch_spec", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(decode, "resolve_decode_launch_spec", lambda *args, **kwargs: spec)
     wrapper = decode.BatchDecodePagedTSWrapper()
     wrapper.plan(
         q.device,

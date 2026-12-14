@@ -1502,11 +1502,16 @@ def test_request_cleanup_continues_when_diagnostic_emission_fails(
         is_context_only_request=True,
         py_request_id=51,
         request_id=51,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
         py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
         prompt_len=128,
         state=SimpleNamespace(name="DISAGG_CONTEXT_COMPLETE"),
     )
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.sampler = SimpleNamespace(release_request=Mock())
     executor.enable_attention_dp = False
     executor.resource_manager = SimpleNamespace(free_resources=Mock())
@@ -1622,6 +1627,7 @@ def test_native_writer_result_precedes_local_destination_completion(
         request_id=31,
         params=DisaggregatedParams(disagg_request_id=request_id),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
     report_token = b"report-token-123"
@@ -1714,6 +1720,7 @@ def test_native_deadline_diagnostics_preserve_fixed_nonterminal_timeout(
         sender=sender,
         timeout_s=0.1,
         overall_timeout_s=1.0,
+        prompt_embeds_digest=None,
     )
     session.send(_extent(7).local)
     session.send(_extent(7).local)

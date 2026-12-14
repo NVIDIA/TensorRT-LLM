@@ -63,33 +63,32 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
     # this manager's indexer K-cache and primary-pool page mapping.
     provides_dsa_indexer_k_cache = True
 
-    @classmethod
-    def extra_init_kwargs(cls, model_config) -> dict:
-        """Constructor arguments the engine adds for this manager: the DSA config and the text
-        config (``_create_kv_cache_manager``)."""
-        pretrained_config = model_config.pretrained_config
-        return {
-            "sparse_attention_config": model_config.sparse_attention_config,
-            "pretrained_config": getattr(pretrained_config, "text_config", None)
-            or pretrained_config,
-        }
-
     @override
     def __init__(
         self,
-        *args,
-        sparse_attention_config: "SparseAttentionConfig",
+        *,
+        sparse_attention_config: Optional["SparseAttentionConfig"] = None,
         pretrained_config=None,
-        **kwargs,
+        model_config=None,
+        **pool_args,
     ) -> None:
         """Build the hybrid manager with an indexer buffer per DSA layer.
 
         Args:
-            sparse_attention_config: DSA sparse-attention config of the model.
+            sparse_attention_config: DSA sparse-attention config of the model;
+                resolved from ``model_config`` when ``None``.
             pretrained_config: Text config; resolves indexer sharing per layer.
-            **kwargs: ``K31HybridCacheManager`` arguments; ``layer_mask``
+                Resolved from ``model_config`` when ``None``.
+            model_config: Engine model config from ``_create_kv_cache_manager``.
+            **pool_args: ``K31HybridCacheManager`` arguments; ``layer_mask``
                 marks the MLA layers.
         """
+        if model_config is not None:
+            if sparse_attention_config is None:
+                sparse_attention_config = model_config.sparse_attention_config
+            if pretrained_config is None:
+                raw_config = model_config.pretrained_config
+                pretrained_config = getattr(raw_config, "text_config", None) or raw_config
         if sparse_attention_config is None:
             raise ValueError("sparse_attention_config is required for the Kimi DSA cache")
         sparse_params = k31_dsa_params(
@@ -103,7 +102,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
                 "The Kimi K3.1 DSA cache stores FP8 indexer keys; got "
                 f"indexer_k_dtype={sparse_params.indexer_k_dtype!r}"
             )
-        layer_mask = kwargs.get("layer_mask")
+        layer_mask = pool_args.get("layer_mask")
         if layer_mask is None:
             raise ValueError("The Kimi DSA cache needs layer_mask to place the indexer buffers")
 
@@ -124,7 +123,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         )
         self._unique_primary_pool: Optional[torch.Tensor] = None
 
-        super().__init__(*args, **kwargs)
+        super().__init__(model_config=model_config, **pool_args)
 
         # The MLA layers: every local layer that is neither a KDA layer nor a standalone draft layer
         # (the DFlash2 drafter's transferred context, a pool group of its own).

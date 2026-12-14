@@ -6,7 +6,7 @@
 import gc
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -24,9 +24,25 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pi
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 
 
+@pytest.fixture
+def _full_cuda_memory_budget() -> Iterator[None]:
+    if not torch.cuda.is_available():
+        yield
+        return
+    device = torch.cuda.current_device()
+    previous_fraction = torch.cuda.get_per_process_memory_fraction(device)
+    torch.cuda.set_per_process_memory_fraction(1.0, device)
+    try:
+        yield
+    finally:
+        torch.cuda.set_per_process_memory_fraction(previous_fraction, device)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("release_host_backup", [False, True])
-def test_minimax_h3_sleep_preserves_video_and_audio(release_host_backup: bool) -> None:
+def test_minimax_h3_sleep_preserves_video_and_audio(
+    release_host_backup: bool, _full_cuda_memory_budget: None
+) -> None:
     if torch.cuda.get_device_properties(0).total_memory < 140 * 1024**3:
         pytest.skip("H3 FP8 sleep test requires a GPU with at least 140 GiB")
     checkpoint = os.environ.get("MINIMAX_H3_CHECKPOINT") or get_checkpoint("MiniMax-H3")

@@ -16,10 +16,9 @@
 
 A runtime helper of the family's Rubin targets: their runtime hooks (``rubin_runtime_hooks``)
 declare it in place of the KDA hybrid manager the engine resolves for DSA on a Kimi linear model, and
-the engine builds it with what ``extra_init_kwargs`` returns. A target binds its construction
-arguments (``bind_kv_cache_args``): the GPU pools zeroed at construction and the KV cache, index-K and
-KDA state dtypes it was written for. The static estimate and ``extra_init_kwargs`` refuse a config
-without them.
+its constructor reads the arguments the target bound on ``model_config`` (``bind_kv_cache_args``):
+the GPU pools zeroed at construction and the KV cache, index-K and KDA state dtypes it was written
+for. The static estimate and ``__init__`` refuse a ``model_config`` without them.
 
 The manager derives from the family's KDA hybrid cache manager (``kda_cache_manager.py``, over
 the shared ``tensorrt_llm/_torch/modules/kimi_kda/cache_manager.py``), so the shared KDA cache
@@ -85,8 +84,8 @@ def bind_kv_cache_args(
 ) -> None:
     """Record a target's construction arguments of the manager on its model config.
 
-    The engine builds the manager itself, after the model, with the arguments ``extra_init_kwargs``
-    returns for the model's config; a target calls this when it is constructed.
+    The engine builds the manager itself, after the model, passing ``model_config`` so ``__init__``
+    reads the arguments bound here; a target calls this when it is constructed.
 
     Args:
         model_config: The target's model config (the engine's, not a copy).
@@ -195,48 +194,52 @@ class RubinKdaDsaHybridCacheManager(K31HybridCacheManager):
     # this manager's indexer K-cache and primary-pool page mapping.
     provides_dsa_indexer_k_cache = True
 
-    @classmethod
-    def extra_init_kwargs(cls, model_config) -> dict:
-        """Constructor arguments the engine adds for this manager (``_create_kv_cache_manager``):
-        the DSA config, the text config and what the target bound (``bind_kv_cache_args``,
-        required).
-
-        Raises:
-            ValueError: the target bound no arguments.
-        """
-        pretrained_config = model_config.pretrained_config
-        return {
-            "sparse_attention_config": model_config.sparse_attention_config,
-            "pretrained_config": getattr(pretrained_config, "text_config", None)
-            or pretrained_config,
-            **_bound_kv_cache_args(model_config),
-        }
-
     @override
     def __init__(
         self,
-        *args,
-        sparse_attention_config: "SparseAttentionConfig",
+        *,
+        sparse_attention_config: Optional["SparseAttentionConfig"] = None,
         pretrained_config=None,
-        zero_gpu_pools: bool = False,
+        model_config=None,
+        zero_gpu_pools: Optional[bool] = None,
         kv_dtype: Optional[str] = None,
         indexer_k_dtype: Optional[str] = None,
         state_dtype: Optional[torch.dtype] = None,
-        **kwargs,
+        **pool_args,
     ) -> None:
         """Build the hybrid manager with an indexer buffer per DSA layer.
 
         Args:
-            sparse_attention_config: DSA sparse-attention config of the model.
+            sparse_attention_config: DSA sparse-attention config of the model;
+                resolved from ``model_config`` when ``None``.
             pretrained_config: Text config; resolves indexer sharing per layer.
+                Resolved from ``model_config`` when ``None``.
+            model_config: Engine model config from ``_create_kv_cache_manager``.
+                When provided, the target must have called ``bind_kv_cache_args``
+                on it.
             zero_gpu_pools: Zero every GPU pool byte once, before the guard page.
             kv_dtype: The KV cache dtype the target was written for (``bind_kv_cache_args``);
                 None checks nothing.
             indexer_k_dtype: The index-K dtype the target was written for; None checks nothing.
             state_dtype: The KDA state dtype the target was written for; None checks nothing.
-            **kwargs: ``K31HybridCacheManager`` arguments; ``layer_mask``
+            **pool_args: ``K31HybridCacheManager`` arguments; ``layer_mask``
                 marks the MLA layers.
         """
+        if model_config is not None:
+            bound = _bound_kv_cache_args(model_config)
+            if sparse_attention_config is None:
+                sparse_attention_config = model_config.sparse_attention_config
+            if pretrained_config is None:
+                raw_config = model_config.pretrained_config
+                pretrained_config = getattr(raw_config, "text_config", None) or raw_config
+            if zero_gpu_pools is None:
+                zero_gpu_pools = bound["zero_gpu_pools"]
+            if kv_dtype is None:
+                kv_dtype = bound["kv_dtype"]
+            if indexer_k_dtype is None:
+                indexer_k_dtype = bound["indexer_k_dtype"]
+            if state_dtype is None:
+                state_dtype = bound["state_dtype"]
         if sparse_attention_config is None:
             raise ValueError("sparse_attention_config is required for the Kimi DSA cache")
         sparse_params = sparse_attention_config.to_sparse_params(
@@ -244,13 +247,13 @@ class RubinKdaDsaHybridCacheManager(K31HybridCacheManager):
         )
         if not isinstance(sparse_params, DSAParams):
             raise ValueError("The Kimi DSA cache requires DSA sparse parameters")
-        layer_mask = kwargs.get("layer_mask")
+        layer_mask = pool_args.get("layer_mask")
         if layer_mask is None:
             raise ValueError("The Kimi DSA cache needs layer_mask to place the indexer buffers")
-        if kv_dtype is not None and kwargs.get("dtype") != _KV_DTYPES.get(kv_dtype):
+        if kv_dtype is not None and pool_args.get("dtype") != _KV_DTYPES.get(kv_dtype):
             raise ValueError(
                 f"The target's Kimi DSA cache stores {kv_dtype} latent KV; the engine asks for "
-                f"{kwargs.get('dtype')} (kv_cache_config.dtype)."
+                f"{pool_args.get('dtype')} (kv_cache_config.dtype)."
             )
         if indexer_k_dtype is not None and sparse_params.indexer_k_dtype != indexer_k_dtype:
             raise ValueError(
@@ -280,7 +283,7 @@ class RubinKdaDsaHybridCacheManager(K31HybridCacheManager):
             if is_attention and has_indexer
         )
 
-        super().__init__(*args, **kwargs)
+        super().__init__(model_config=model_config, **pool_args)
         # Under forced acceptance (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS): per scheduled request, whether
         # its next generation step is its first after a context step or a handoff, and the requests whose
         # generation row in the step being prepared is such a step (placeholder_draft_requests). None / empty

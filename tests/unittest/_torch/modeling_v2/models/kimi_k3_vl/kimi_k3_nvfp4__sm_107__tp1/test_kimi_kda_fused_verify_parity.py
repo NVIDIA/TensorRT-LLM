@@ -317,25 +317,29 @@ def _make_kvcm_replay_manager(num_heads):
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.cache.k3_sm107_cache_manager import (  # noqa: E501
         KimiK3Sm107MidchunkCacheManager,
     )
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     return KimiK3Sm107MidchunkCacheManager(
-        mamba_d_state=K,
-        mamba_d_conv=W,
-        mamba_num_heads=num_heads,
-        mamba_n_groups=num_heads,
-        mamba_head_dim=K,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=K,
+            conv_kernel=W,
+            num_heads=num_heads,
+            n_groups=num_heads,
+            head_dim=K,
+            mamba_layer_mask=[True, True],
+            target_full_attention_layer_mask=[False, False],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=128, host_cache_size=64 << 20, enable_block_reuse=False
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=0,
         num_kv_heads=0,
         head_dim=K,
         tokens_per_block=32,

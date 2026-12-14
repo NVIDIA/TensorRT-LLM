@@ -157,6 +157,8 @@ def verify_openengine_distribution() -> None:
             )
 
     proto_names = (
+        "encoded_media",
+        "encoding",
         "error",
         "generation",
         "kv",
@@ -173,7 +175,11 @@ def verify_openengine_distribution() -> None:
         *(f"tensorrt_llm/grpc/openengine/_generated/{name}_pb2.pyi"
           for name in proto_names),
         "tensorrt_llm/grpc/openengine/_generated/openengine_pb2_grpc.py",
+        "tensorrt_llm/grpc/openengine/_generated/encoder_transfer_pb2.py",
+        "tensorrt_llm/grpc/openengine/_generated/encoder_transfer_pb2.pyi",
+        "tensorrt_llm/grpc/openengine/_generated/encoder_transfer_pb2_grpc.py",
         "tensorrt_llm/grpc/openengine/proto/manifest.json",
+        "tensorrt_llm/grpc/openengine/proto/trtllm/openengine/v1/encoder_transfer.proto",
         *(f"tensorrt_llm/grpc/openengine/proto/openengine/v1/{name}.proto"
           for name in proto_names),
     }
@@ -189,7 +195,7 @@ def verify_openengine_distribution() -> None:
 def get_cpython_version():
     python_version = sys.version_info[:]
     assert python_version[0] == 3
-    assert python_version[1] in [10, 12]
+    assert python_version[1] in [12, 14]
     return "cp{}{}".format(python_version[0], python_version[1])
 
 
@@ -377,7 +383,8 @@ def install_system_libs():
         subprocess.check_call("apt-get -y install libopenmpi-dev", shell=True)
 
     subprocess.check_call("apt-get -y install libzmq3-dev", shell=True)
-    subprocess.check_call("apt-get -y install python3-pip", shell=True)
+    subprocess.check_call("apt-get -y install python3-pip python3-dev",
+                          shell=True)
     subprocess.check_call("pip3 install --ignore-installed pip || true",
                           shell=True)
     subprocess.check_call("pip3 install --ignore-installed setuptools || true",

@@ -27,7 +27,7 @@ SPLIT_KV = 256
 #: The kernel's key tile; the page size is separate (``kv_cache.shape[1]``).
 _COMPUTE_BLOCK_KV = 128
 #: The widest MMA N tile (``atom * num_heads``) the kernel builds.
-_MAX_N_TILE = 256
+MAX_N_TILE = 256
 
 
 def logits_row_stride(max_context_len: int) -> int:
@@ -65,7 +65,9 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
     num_next_n_atoms`` atom rows, each with its own causal key count. With ``num_next_n_atoms > 1`` the
     kernel splits each request's ``n`` rows into that many atoms (``atom`` = the tile width of an uneven
     split). ``out`` is an fp32 [B * n, max_context_len] view with unit column stride; the kernel
-    writes it and returns it. Columns past a row's causal end hold unspecified values; nothing past
+    writes it and returns it. Columns past a row's causal end hold unspecified values, except under a
+    native tile (``num_next_n_atoms == 1``): it scores a request's keys once for all its rows, so
+    every row of request ``b`` holds its logits over all ``context_lens[b]`` keys. Nothing past
     column max_context_len is written.
     """
 
@@ -189,7 +191,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         runner = _dsl_ops.CuteDSLPagedMQALogitsRunner
         batch, next_n, num_heads, head_dim = q.shape
         atom = validate_atom_split(
-            next_n, num_heads, num_next_n_atoms, atom, legal_atoms(num_heads, _MAX_N_TILE, 8)
+            next_n, num_heads, num_next_n_atoms, atom, legal_atoms(num_heads, MAX_N_TILE, 8)
         )
         atom_rows = batch * num_next_n_atoms
         if is_uneven_split(next_n, num_next_n_atoms, atom):
@@ -248,7 +250,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         for b in range(batch):
             ctx = int(context_lens[b])
             pages = block_table[b, : -(-ctx // page)].long()
-            raw = kv_cache[pages].reshape(pages.shape[0], -1)
+            raw = kv_cache[pages].flatten(1)
             keys = raw[:, : page * head_dim].contiguous().view(torch.float8_e4m3fn)
             scales = raw[:, page * head_dim : page * (head_dim + 4)].contiguous()
             scales = scales.view(torch.float32)
@@ -442,7 +444,7 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
         out: torch.Tensor,
     ) -> None:
         assert num_next_n_atoms == 1 and atom is None, "native tiles only"
-        assert q.shape[1] * q.shape[2] <= _MAX_N_TILE, "the N tile is at most 256"
+        assert q.shape[1] * q.shape[2] <= MAX_N_TILE, "the N tile is at most 256"
         super().is_valid(
             q,
             kv_cache,

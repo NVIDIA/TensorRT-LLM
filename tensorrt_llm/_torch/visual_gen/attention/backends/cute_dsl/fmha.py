@@ -791,7 +791,7 @@ class CuTeDSLAttention(AttentionBackend):
             device=q.device,
         )
 
-        # V is tensor-scaled by default. MXFP8/NVFP4 with v_block_size=1 use an (H, D) scale.
+        # V is tensor-scaled by default. MXFP8/NVFP4 with v_scale_granularity per_channel use an (H, D) scale.
         v_dequant_scale = 1.0
         sm_scale = self.scale
         qac = self.quant_attention_config
@@ -830,7 +830,7 @@ class CuTeDSLAttention(AttentionBackend):
                 v, v_dequant_scale, scale_v_channels = _quantize_fp8(
                     v,
                     dequant_scale=static_v_scale,
-                    per_head_channel=qk_sf_vec != 0 and qac.v_block_size == 1,
+                    per_head_channel=qk_sf_vec != 0 and qac.v_scale_granularity == "per_channel",
                 )
 
         # Skip softmax.

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import json
 import struct
 import types
@@ -11,7 +12,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.model_config import (
-    _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT,
+    _DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE,
     ModelConfig,
     MoESelection,
 )
@@ -346,23 +347,26 @@ def test_validate_and_set_kv_cache_quant_sm107_downgrade_propagates_to_quant_con
         assert layer_quant_config.kv_cache_quant_algo == expected
 
 
-def _write_safetensors_header(checkpoint_dir, tensor_dtype, tensor_shape):
-    shard_name = "model-00001-of-00001.safetensors"
-    header = {
-        _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT: {
-            "dtype": tensor_dtype,
-            "shape": tensor_shape,
-            "data_offsets": [0, 0],
-        }
-    }
-    encoded_header = json.dumps(header).encode("utf-8")
-
-    with open(checkpoint_dir / shard_name, "wb") as f:
-        f.write(struct.pack("<Q", len(encoded_header)))
-        f.write(encoded_header)
-
+def _write_routed_expert_blocks(
+    checkpoint_dir: Path, block_dtypes: dict[str, str], shape: list[int] | None = None
+) -> None:
+    """Write one shard per block holding its first routed expert weight, plus the index."""
+    weight_map = {}
+    for shard_idx, (block, dtype) in enumerate(block_dtypes.items()):
+        shard_name = f"model-{shard_idx + 1:05d}-of-{len(block_dtypes):05d}.safetensors"
+        tensor_name = _DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE.format(block=block)
+        entry = {"dtype": dtype, "shape": shape or [3072, 3584], "data_offsets": [0, 0]}
+        header = json.dumps({tensor_name: entry}).encode("utf-8")
+        with open(checkpoint_dir / shard_name, "wb") as f:
+            f.write(struct.pack("<Q", len(header)))
+            f.write(header)
+        weight_map[tensor_name] = shard_name
     with open(checkpoint_dir / "model.safetensors.index.json", "w") as f:
-        json.dump({"weight_map": {_DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT: shard_name}}, f)
+        json.dump({"weight_map": weight_map}, f)
+
+
+def _write_safetensors_header(checkpoint_dir, tensor_dtype, tensor_shape):
+    _write_routed_expert_blocks(checkpoint_dir, {"layers.0": tensor_dtype}, tensor_shape)
 
 
 @pytest.mark.parametrize(
@@ -430,6 +434,68 @@ def test_deepseek_v4_mxfp4_experts_take_the_nvfp4_plus_override(
         experts = layer_quant_config[f"model.layers.{layer_idx}.mlp.experts"]
         assert experts.quant_algo == QuantAlgo.NVFP4_PLUS
         assert experts.group_size == 32
+
+
+def _mtp_one_model_spec_config(
+    num_nextn_predict_layers: int, **moe_selection: str
+) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        spec_dec_mode=types.SimpleNamespace(is_mtp_one_model=lambda: True),
+        num_nextn_predict_layers=num_nextn_predict_layers,
+        **moe_selection,
+    )
+
+
+_NVFP4_LAYOUT, _MXFP4_LAYOUT = (QuantAlgo.NVFP4, 16), (QuantAlgo.W4A8_MXFP4_MXFP8, 32)
+
+
+@pytest.mark.parametrize(
+    "num_hidden_layers, mtp_blocks, num_nextn_predict_layers, expected_mtp",
+    [
+        # An NVFP4 checkpoint whose MTP block stores MXFP4 experts: the MTP layers (as many as
+        # the speculative config runs) take the block's format, the others NVFP4.
+        (3, {"mtp.0": "I8"}, 3, [_MXFP4_LAYOUT] * 3),
+        # Two blocks of different formats: MTP layer j is configured from block mtp.{j}.
+        (3, {"mtp.0": "I8", "mtp.1": "U8"}, 2, [_MXFP4_LAYOUT, _NVFP4_LAYOUT]),
+        # No MTP block in the checkpoint: the MTP layer takes the layers.0 format.
+        (2, {}, 1, [_NVFP4_LAYOUT]),
+    ],
+    ids=["one_block_three_layers", "two_blocks", "no_block"],
+)
+def test_deepseek_v4_mtp_layers_take_the_routed_moe_layout_of_their_mtp_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    num_hidden_layers: int,
+    mtp_blocks: dict[str, str],
+    num_nextn_predict_layers: int,
+    expected_mtp: list[tuple[QuantAlgo, int]],
+) -> None:
+    """Regression: the MXFP4 MTP block of an NVFP4 DeepSeek-V4 export was loaded as NVFP4."""
+    from tensorrt_llm._torch import model_config as model_config_module
+
+    monkeypatch.setattr(model_config_module, "get_sm_version", lambda: 100)
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    _write_routed_expert_blocks(
+        tmp_path, {**{f"layers.{i}": "U8" for i in range(num_hidden_layers)}, **mtp_blocks}
+    )
+
+    layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
+        types.SimpleNamespace(
+            num_hidden_layers=num_hidden_layers, num_nextn_predict_layers=max(len(mtp_blocks), 1)
+        ),
+        str(tmp_path),
+        MoESelection(backend="MEGAMOE_CUTEDSL").request(),
+        None,
+        _mtp_one_model_spec_config(num_nextn_predict_layers),
+    )
+
+    expected = [_NVFP4_LAYOUT] * num_hidden_layers + expected_mtp
+    assert sorted(layer_quant_config) == sorted(
+        f"model.layers.{i}.mlp.experts" for i in range(len(expected))
+    )
+    for layer_idx, layout in enumerate(expected):
+        experts = layer_quant_config[f"model.layers.{layer_idx}.mlp.experts"]
+        assert (experts.quant_algo, experts.group_size) == layout, layer_idx
 
 
 @pytest.mark.parametrize("sidecar", [True, False], ids=["modelopt-file", "modelopt-inline"])
@@ -588,6 +654,135 @@ def test_a_tactic_spanning_families_for_the_checkpoint_fails_at_load(tmp_path, m
     """Model code is built for one family, so a tactic still naming several is refused."""
     with pytest.raises(ValueError, match="several backend families"):
         _load_with_tactic(tmp_path, monkeypatch, "fp8_block_scales", "FP8_BLOCK_SCALES")
+
+
+def _load_deepseek_v41_with_an_mxfp4_mtp_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kwargs
+) -> tuple[ModelConfig, QuantConfig]:
+    """Load, on SM100, an NVFP4 DeepSeek-V4.1 checkpoint whose MTP block stores MXFP4 experts, with
+    one MTP layer; return the config and the quant config of the MTP layer's experts."""
+    from tensorrt_llm._torch import model_config as model_config_module
+    from tensorrt_llm._torch.configs.deepseek_v41 import DeepseekV41Config
+
+    monkeypatch.setattr(model_config_module, "get_sm_version", lambda: 100)
+    inline = {
+        "producer": {"name": "modelopt"},
+        "quant_algo": "MIXED_PRECISION",
+        "group_size": 16,
+        "exclude_modules": ["*.attn.*", "*.ffn.shared_experts.*", "head", "mtp.*"],
+        "quantized_layers": {"layers.0.ffn.experts": {"quant_algo": "NVFP4", "group_size": 16}},
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    pretrained = DeepseekV41Config(
+        architectures=["DeepseekV41ForCausalLM"], quantization_config=deepcopy(inline)
+    )
+    monkeypatch.setattr(
+        model_config_module, "load_pretrained_config", lambda *args, **kwargs: pretrained
+    )
+    _write_routed_expert_blocks(tmp_path, {"layers.0": "U8", "mtp.0": "I8"}, [2304, 2560])
+
+    kwargs.setdefault("spec_config", _mtp_one_model_spec_config(1))
+    model_config = ModelConfig.from_pretrained(str(tmp_path), **kwargs)
+    experts = model_config.quant_config_dict
+    assert experts["model.layers.0.mlp.experts"].quant_algo == QuantAlgo.NVFP4
+    return model_config, experts[f"model.layers.{pretrained.num_hidden_layers}.mlp.experts"]
+
+
+@pytest.mark.parametrize("tactic", ["mega_moe", "trtllm.mega_moe"])
+def test_a_tactic_settles_the_target_backend_without_its_mtp_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tactic: str
+) -> None:
+    """Regression: a target's moe_config.tactic reached the MTP block's experts, so loading raised.
+
+    ``trtllm.mega_moe`` names no MXFP4 format for the MTP block; ``mega_moe`` spans two backend
+    families once the MTP layers count. The MTP layers select their own implementations (AUTO).
+    """
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import backend_family_of, mxfp4_quant_algo
+
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    model_config, mtp = _load_deepseek_v41_with_an_mxfp4_mtp_block(
+        tmp_path, monkeypatch, moe_tactic=tactic
+    )
+
+    assert model_config.moe_backend == backend_family_of(TrtllmCutedslMegaMoeNvfp4Impl)
+    assert (mtp.quant_algo, mtp.group_size) == (mxfp4_quant_algo(None, 100), 32)
+
+
+def test_the_mtp_block_takes_the_format_of_a_speculative_tactic_next_to_a_target_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: with a target selecting by moe_config.backend, the MTP block's MXFP4 format
+    followed that backend while its layers run ``speculative_config.moe_tactic``."""
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    model_config, mtp = _load_deepseek_v41_with_an_mxfp4_mtp_block(
+        tmp_path,
+        monkeypatch,
+        moe_backend="CUTLASS",
+        spec_config=_mtp_one_model_spec_config(1, moe_tactic="cutlass.w4a8_mxfp4_fp8"),
+    )
+
+    assert model_config.moe_backend == "CUTLASS"
+    assert (mtp.quant_algo, mtp.group_size) == (QuantAlgo.W4A8_MXFP4_FP8, 32)
+
+
+@pytest.mark.parametrize(
+    "target, spec_selection, per_layer_dynamic, error",
+    [
+        # AUTO MTP layers next to a pinned target run MEGAMOE_CUTEDSL under per-layer dynamic
+        # EPLB, and plain AUTO without it. The error names the setting that chose the backend.
+        (
+            {"moe_tactic": "trtllm.mega_moe"},
+            {},
+            True,
+            "but speculative_config.moe_backend is AUTO, which moe_config.load_balancer "
+            "(per-layer dynamic EPLB) resolves to MEGAMOE_CUTEDSL.",
+        ),
+        ({"moe_tactic": "trtllm.mega_moe"}, {}, False, None),
+        # MTP layers pinned next to a target selecting by backend run their own tactic.
+        (
+            {"moe_backend": "CUTEDSL"},
+            {"moe_tactic": "cutlass.w4a8_mxfp4_fp8"},
+            False,
+            "but the speculative_config.moe_tactic *.cutlass.*.w4a8_mxfp4_fp8 names no NVFP4_PLUS",
+        ),
+    ],
+    ids=["auto_under_per_layer_dynamic", "auto", "speculative_tactic"],
+)
+def test_the_mtp_block_checks_nvfp4_plus_against_the_mtp_layers_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: dict[str, str],
+    spec_selection: dict[str, str],
+    per_layer_dynamic: bool,
+    error: str | None,
+) -> None:
+    """Regression: the MTP block's MXFP4 format was checked against a selection other than the one
+    its layers are built with, so OVERRIDE_QUANT_ALGO=NVFP4_PLUS failed only once they were built."""
+    from tensorrt_llm.llmapi.llm_args import MoePerLayerDynamicLoadBalancerConfig
+
+    monkeypatch.setenv("OVERRIDE_QUANT_ALGO", "NVFP4_PLUS")
+    load = functools.partial(
+        _load_deepseek_v41_with_an_mxfp4_mtp_block,
+        tmp_path,
+        monkeypatch,
+        spec_config=_mtp_one_model_spec_config(1, **spec_selection),
+        moe_load_balancer=(
+            MoePerLayerDynamicLoadBalancerConfig(num_slots=72) if per_layer_dynamic else None
+        ),
+        **target,
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match="OVERRIDE_QUANT_ALGO=NVFP4_PLUS") as raised:
+            load()
+        assert error in str(raised.value)
+        return
+    _, mtp = load()
+    assert (mtp.quant_algo, mtp.group_size) == (QuantAlgo.NVFP4_PLUS, 32)
 
 
 _FP8_BLOCK = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)
@@ -907,3 +1102,701 @@ def test_deepcopy_with_shared_extra_attrs_keeps_only_the_layer_registry_shared()
     assert copied.extra_attrs is config.extra_attrs
     assert config.pretrained_config.architectures == ["Outer"]
     assert copied._frozen
+
+
+_MISTRAL_LARGE4_NUM_LAYERS = 72
+
+
+def _mistral_large4_expected_config(**overrides) -> dict:
+    """The language-model config adapted from the Mistral-Large-4-1T-A52B NVFP4 params.json."""
+    num_layers = _MISTRAL_LARGE4_NUM_LAYERS
+    nope_layer_flags = [layer % 4 == 3 for layer in range(num_layers)]
+    config = {
+        "_name_or_path": "",
+        "architectures": ["MistralLarge4ForCausalLM"],
+        "chunk_size_feed_forward": 0,
+        "dtype": "bfloat16",
+        "first_k_dense_replace": 1,
+        "fp8_kv_cache": True,
+        "head_dim": 128,
+        "hidden_act": "silu",
+        "hidden_size": 6144,
+        "id2label": {"0": "LABEL_0", "1": "LABEL_1"},
+        "index_head_dim": 128,
+        "index_n_heads": 32,
+        # Layers 0-16 run their own indexer; from layer 17 on, two layers reuse
+        # the previous full layer's top-k, then two run their own.
+        "index_sharing": [
+            "full" if layer < 17 or (layer - 17) % 4 >= 2 else "shared"
+            for layer in range(num_layers)
+        ],
+        "index_topk": 2048,
+        "indexer_nope_layer_flags": list(nope_layer_flags),
+        "indexer_norm_eps": 1e-06,
+        "indexer_ssmax_scaling": True,
+        "intermediate_size": 24576,
+        "is_encoder_decoder": False,
+        "kv_lora_rank": 512,
+        # Every NoPE layer after layer 35 reads layer 35's latent KV.
+        "kv_source_layers": [
+            35 if layer > 35 and layer % 4 == 3 else layer for layer in range(num_layers)
+        ],
+        "label2id": {"LABEL_0": 0, "LABEL_1": 1},
+        "lerope": True,
+        "max_position_embeddings": 1048576,
+        "max_seq_len": 1048576,
+        "model_type": "mistral_large_4",
+        "moe": {"expert_model_parallel": 1, "expert_parallel": 1},
+        "moe_intermediate_size": 6144,
+        "moe_layer_freq": 1,
+        "n_group": 1,
+        "n_routed_experts": 128,
+        "n_shared_experts": 1,
+        "nope_layer_flags": list(nope_layer_flags),
+        "norm_topk_prob": True,
+        "num_attention_heads": 64,
+        "num_experts_per_tok": 4,
+        "num_hidden_layers": num_layers,
+        "num_key_value_heads": 64,
+        "output_attentions": False,
+        "output_hidden_states": False,
+        "problem_type": None,
+        "q_lora_rank": None,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        # dsa.fp8_kv_cache is stated as the ModelOpt KV-cache algorithm.
+        "quantization_config": {
+            **_mistral_large4_modelopt_quantization_config(),
+            "kv_cache_quant_algo": "FP8",
+        },
+        "return_dict": True,
+        "rms_norm_eps": 1e-05,
+        "rope_parameters": {
+            "attention_factor": 1.0,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "factor": 2048.0,
+            "mscale_all_dim": 1,
+            "original_max_position_embeddings": 512,
+            "rope_theta": 10000.0,
+            "rope_type": "yarn",
+        },
+        "rope_theta": 10000.0,
+        "routed_scaling_factor": 1.0,
+        "scoring_func": "softmax",
+        "softmax_tanh_gating": 30.0,
+        "ssmax_scaling": True,
+        "tie_word_embeddings": False,
+        "topk_group": 1,
+        "topk_method": None,
+        "v_head_dim": 128,
+        "vocab_size": 204800,
+        "yarn": {},
+    }
+    config.update(overrides)
+    return config
+
+
+def _mistral_large4_model_config(checkpoint_dir: Path, fp8_kv_cache: bool = True) -> ModelConfig:
+    params = _mistral_large4_native_params()
+    params["dsa"]["fp8_kv_cache"] = fp8_kv_cache
+    (checkpoint_dir / "params.json").write_text(json.dumps(params))
+    # TEP4 with the serving limits passed the way the model loader passes them.
+    # moe_backend is explicit so that no GPU is needed to resolve AUTO.
+    return ModelConfig.from_pretrained(
+        str(checkpoint_dir),
+        checkpoint_format="mistral",
+        mapping=Mapping(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1),
+        max_seq_len=9216,
+        max_num_tokens=9216,
+        moe_backend="CUTLASS",
+    )
+
+
+def test_mistral_large4_native_pretrained_config(tmp_path):
+    from tensorrt_llm._torch.configs import MistralLarge4Config
+    from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
+
+    expected = _mistral_large4_expected_config()
+    model_config = _mistral_large4_model_config(tmp_path)
+    pretrained_config = model_config.pretrained_config
+
+    assert isinstance(pretrained_config, MistralLarge4Config)
+    # Every key holds its expected value. transformers turns the dtype string
+    # into a torch.dtype and the id2label keys into ints, and the loader
+    # records the checkpoint directory as _name_or_path.
+    normalized = {"_name_or_path", "dtype", "id2label"}
+    for key, value in expected.items():
+        if key not in normalized:
+            assert getattr(pretrained_config, key) == value, key
+    assert pretrained_config.dtype == torch.bfloat16
+    assert pretrained_config.id2label == {0: "LABEL_0", 1: "LABEL_1"}
+    assert pretrained_config._name_or_path == str(tmp_path)
+    # Nothing else appears beside them (vision_config is covered by
+    # test_mistral_large4_native_checkpoint): no DeepSeek-V3 default (an MTP
+    # layer count, special-token ids), and the serving limits stay on
+    # ModelConfig.
+    public = {key for key in vars(pretrained_config) if not key.startswith("_")}
+    assert public - expected.keys() <= {"transformers_version", "vision_config"}
+    assert not hasattr(pretrained_config, "num_nextn_predict_layers")
+    assert pretrained_config.head_dim == 128
+    assert pretrained_config.max_seq_len == 1048576
+    assert model_config.max_seq_len == 9216
+    assert is_mla(pretrained_config)
+
+
+def test_mistral_large4_derives_dsa_with_shared_indexers(tmp_path):
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
+        DSACacheManagerV2,
+        derive_indexer_k_cache_layer_mask,
+    )
+    from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
+    from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
+
+    model_config = _mistral_large4_model_config(tmp_path)
+    pretrained_config = model_config.pretrained_config
+    sparse_config = model_config.sparse_attention_config
+
+    assert type(sparse_config) is DeepSeekSparseAttentionConfig
+    assert sparse_config.index_n_heads == 32
+    assert sparse_config.index_head_dim == 128
+    assert sparse_config.index_topk == 2048
+    assert sparse_config.indexer_k_dtype == "fp8"
+    assert sparse_config.indexer_rope_interleave is True
+
+    # Exactly the 'full' layers own an indexer-K cache; the 'shared' ones reuse
+    # the previous full layer's top-k.
+    index_sharing = pretrained_config.index_sharing
+    indexer_layers = derive_indexer_k_cache_layer_mask(
+        sparse_config, pretrained_config, _MISTRAL_LARGE4_NUM_LAYERS
+    )
+    assert indexer_layers == [role == "full" for role in index_sharing]
+    assert sum(indexer_layers) == 44
+
+    # The engine resolves the DSA V2 manager; the modeling_v2 targets build their own
+    # subclass of it in its place.
+    assert get_kv_cache_manager_cls(model_config, KvCacheConfig()) is DSACacheManagerV2
+
+
+def test_mistral_large4_quantization(tmp_path):
+    quant_config = _mistral_large4_model_config(tmp_path).quant_config
+
+    assert quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert quant_config.group_size == 16
+    assert quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+
+
+@pytest.mark.parametrize(
+    ("fp8_kv_cache", "kv_cache_dtype", "expected"),
+    [
+        pytest.param(True, "auto", QuantAlgo.FP8, id="checkpoint_fp8_auto"),
+        pytest.param(True, "nvfp4", QuantAlgo.NVFP4, id="checkpoint_fp8_explicit_nvfp4"),
+        pytest.param(False, "auto", None, id="checkpoint_bf16_auto"),
+        pytest.param(False, "fp8", QuantAlgo.FP8, id="checkpoint_bf16_explicit_fp8"),
+    ],
+)
+def test_mistral_large4_fp8_kv_cache_resolves_kv_cache_quant(
+    tmp_path, fp8_kv_cache, kv_cache_dtype, expected
+):
+    # `fp8_kv_cache` is the checkpoint's KV policy, as an hf_quant_config
+    # kv_cache_quant_algo would be: 'auto' keeps it, an explicit dtype wins.
+    model_config = _mistral_large4_model_config(tmp_path, fp8_kv_cache=fp8_kv_cache)
+    validate_and_set_kv_cache_quant(model_config, kv_cache_dtype)
+    assert model_config.quant_config.kv_cache_quant_algo == expected
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "expected"),
+    [
+        pytest.param("auto", QuantAlgo.FP8, id="auto"),
+        pytest.param("nvfp4", QuantAlgo.NVFP4, id="explicit_nvfp4"),
+    ],
+)
+def test_mistral_large4_fp8_kv_cache_reaches_llm_args(tmp_path, kv_cache_dtype, expected):
+    # llm.args.quant_config reports the same KV policy the engine runs with.
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+    (tmp_path / "params.json").write_text(json.dumps(_mistral_large4_native_params()))
+    llm_args = TorchLlmArgs(
+        model=str(tmp_path),
+        checkpoint_format="mistral",
+        kv_cache_config=KvCacheConfig(dtype=kv_cache_dtype),
+    )
+
+    assert ModelLoader(llm_args)._update_from_hf_quant_config() is True
+    assert llm_args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert llm_args.quant_config.kv_cache_quant_algo == expected
+
+
+def _mistral_large4_modelopt_quantization_config() -> dict:
+    """The inline ModelOpt config of the Mistral-Large-4-1T-A52B NVFP4 export, keyed by Mistral
+    module names: NVFP4 routed experts, FP8_PB_WO (block-128 FP8) linears, nothing else."""
+    fp8 = {"quant_algo": "FP8_PB_WO"}
+    layers = {
+        f"layers.{layer}.experts": {"quant_algo": "NVFP4", "group_size": 16}
+        for layer in range(1, _MISTRAL_LARGE4_NUM_LAYERS)
+    }
+    for layer in range(_MISTRAL_LARGE4_NUM_LAYERS):
+        layers[f"layers.{layer}.attention.wq"] = fp8
+        layers[f"layers.{layer}.attention.wo"] = fp8
+        if layer < 17 or layer % 4 in (0, 3):
+            layers[f"layers.{layer}.attention.indexer.wq_b"] = fp8
+        mlp = "feed_forward" if layer == 0 else "shared_experts"
+        for w in ("w1", "w2", "w3"):
+            layers[f"layers.{layer}.{mlp}.{w}"] = fp8
+    return {
+        "group_size": 16,
+        "ignore": [],
+        "quant_algo": "MIXED_PRECISION",
+        "quant_method": "modelopt",
+        "quantized_layers": layers,
+    }
+
+
+def test_mistral_large4_modelopt_mixed_precision_keeps_quantized_layers(tmp_path):
+    # The engine and the LLM API each normalise their own copy of the ModelOpt config; the
+    # config the modeling_v2 router reads keeps the map exactly as params.json states it.
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+    quantization_config = _mistral_large4_modelopt_quantization_config()
+    (tmp_path / "params.json").write_text(json.dumps(_mistral_large4_native_params()))
+    model_config = ModelConfig.from_pretrained(
+        str(tmp_path),
+        checkpoint_format="mistral",
+        mapping=Mapping(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1),
+        max_seq_len=32768,
+        max_num_tokens=32768,
+        moe_backend="CUTLASS",
+    )
+    validate_and_set_kv_cache_quant(model_config, "fp8")
+
+    quant_config = model_config.quant_config
+    assert quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    assert quant_config.group_size == 16
+    layers = model_config.quant_config_dict
+    assert set(layers) == set(quantization_config["quantized_layers"])
+    algos = [(q.quant_algo, q.group_size) for q in layers.values()]
+    assert algos.count((QuantAlgo.NVFP4, 16)) == 71
+    assert algos.count((QuantAlgo.FP8_BLOCK_SCALES, None)) == 404
+    # The adapter adds only the KV-cache algorithm that dsa.fp8_kv_cache states.
+    assert model_config.pretrained_config.quantization_config == {
+        **quantization_config,
+        "kv_cache_quant_algo": "FP8",
+    }
+
+    llm_args = TorchLlmArgs(
+        model=str(tmp_path),
+        checkpoint_format="mistral",
+        kv_cache_config=KvCacheConfig(dtype="fp8"),
+    )
+    assert ModelLoader(llm_args)._update_from_hf_quant_config() is True
+    assert llm_args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert llm_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    assert llm_args.quant_config.group_size == 16
+
+
+def _mistral_large4_native_params() -> dict:
+    layers = _MISTRAL_LARGE4_NUM_LAYERS
+    params = {
+        "dim": 6144,
+        "n_layers": layers,
+        "n_heads": 64,
+        "n_kv_heads": 64,
+        "head_dim": 128,
+        "hidden_dim": 24576,
+        "norm_eps": 1e-5,
+        "vocab_size": 204800,
+        "tied_embeddings": False,
+        "max_position_embeddings": 1048576,
+        "q_lora_rank": None,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "nope": "rope,rope,rope,nope",
+        "ssmax_scaling": True,
+        "lerope": True,
+        "softmax_tanh_gating": 30.0,
+        "rope_theta": 10000.0,
+        "yarn": {
+            "original_max_position_embeddings": 512,
+            "factor": 2048,
+            "apply_scale": False,
+            "beta": 32,
+            "alpha": 1,
+        },
+        "moe": {
+            "expert_parallel": 1,
+            "expert_model_parallel": 1,
+            "route_every_n": 1,
+            "first_k_dense_replace": 1,
+            "num_experts": 128,
+            "num_experts_per_tok": 4,
+            "num_expert_groups": 1,
+            "num_expert_groups_per_tok": 1,
+            "routed_scale": 1.0,
+            "expert_hidden_dim": 6144,
+            "num_shared_experts": 1,
+        },
+        "dsa": {
+            "topk": 2048,
+            "n_heads": 32,
+            "head_dim": 128,
+            "match_nope": True,
+            "ssmax_scaling": True,
+            "norm_eps": 1e-6,
+            "sharing": ",".join(
+                "full" if i < 17 or i % 4 in (0, 3) else "shared" for i in range(layers)
+            ),
+            "fp8_kv_cache": True,
+        },
+        "kv_sharing": {
+            "source_layers_str": ",".join(
+                str(35 if i > 35 and i % 4 == 3 else i) for i in range(layers)
+            )
+        },
+        "vision_encoder": {"hidden_size": 2048},
+        "quantization_config": _mistral_large4_modelopt_quantization_config(),
+    }
+    return params
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_mistral_large4_native_checkpoint(tmp_path, kv_cache_dtype):
+    from tensorrt_llm._torch.configs import MistralLarge4Config
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import (
+        MistralConfigLoader,
+        adapt_config_dict,
+    )
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+    params = _mistral_large4_native_params()
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    original = deepcopy(params)
+    config = adapt_config_dict(params)
+    assert params == original
+    expected = _mistral_large4_expected_config()
+    for field in (
+        "hidden_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "intermediate_size",
+        "moe_intermediate_size",
+        "n_routed_experts",
+        "n_shared_experts",
+        "num_experts_per_tok",
+        "first_k_dense_replace",
+        "moe_layer_freq",
+        "scoring_func",
+        "nope_layer_flags",
+        "kv_source_layers",
+        "index_sharing",
+        "indexer_nope_layer_flags",
+        "indexer_norm_eps",
+        "indexer_ssmax_scaling",
+        "fp8_kv_cache",
+        "quantization_config",
+    ):
+        assert getattr(config, field) == expected[field], field
+    assert config.rope_parameters == expected["rope_parameters"]
+    assert config.index_topk_pattern.count("F") == 44
+    assert not hasattr(config, "vision_encoder")
+    assert config.vision_config.hidden_size == 2048
+    assert type(config).from_dict(config.to_dict()).vision_config.hidden_size == 2048
+    assert not hasattr(config, "num_nextn_predict_layers")
+    # Native parsing is selected explicitly in both the client and engine paths.
+    assert isinstance(
+        load_pretrained_config(str(tmp_path), checkpoint_format="mistral"),
+        MistralLarge4Config,
+    )
+    assert isinstance(
+        ModelLoader.load_hf_model_config(str(tmp_path), checkpoint_format="mistral"),
+        MistralLarge4Config,
+    )
+    from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
+
+    # The checkpoint is read through the `mistral` format, as every Mistral-native one is;
+    # its modeling_v2 targets load the weights from the checkpoint's files themselves.
+    checkpoint_loader = construct_checkpoint_loader(None, "mistral")
+    assert checkpoint_loader.checkpoint_format == "mistral"
+    assert isinstance(checkpoint_loader.config_loader, MistralConfigLoader)
+    model_config = checkpoint_loader.load_config(
+        str(tmp_path),
+        mapping=Mapping(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1),
+        max_seq_len=32768,
+        max_num_tokens=32768,
+        moe_backend="CUTLASS",
+    )
+    assert model_config.pretrained_config.max_seq_len == 1048576
+    assert model_config.max_seq_len == 32768
+    assert model_config.sparse_attention_config.index_n_heads == 32
+    assert model_config.sparse_attention_config.index_topk == 2048
+    assert model_config.sparse_attention_config.indexer_rope_interleave is True
+    assert model_config.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    assert model_config.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert len(model_config.quant_config_dict) == len(
+        expected["quantization_config"]["quantized_layers"]
+    )
+    llm_args = TorchLlmArgs(
+        model=str(tmp_path),
+        checkpoint_format="mistral",
+        kv_cache_config=KvCacheConfig(dtype=kv_cache_dtype),
+    )
+    assert ModelLoader(llm_args)._update_from_hf_quant_config() is True
+    assert llm_args.quant_config.quant_algo == model_config.quant_config.quant_algo
+    assert llm_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    assert json.loads((tmp_path / "params.json").read_text()) == original
+    assert not (tmp_path / "config.json").exists()
+
+
+@pytest.mark.parametrize("field", ["nope", "yarn"])
+def test_mistral_large4_invalid_native_patterns(field):
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import adapt_config_dict
+
+    params = _mistral_large4_native_params()
+    if field == "nope":
+        params["nope"] = "rope,unknown"
+    else:
+        params["yarn"]["apply_scale"] = True
+    with pytest.raises(ValueError):
+        adapt_config_dict(params)
+
+
+def test_deepseek_v32_dsa_derivation_ignores_mistral_large4_keys(tmp_path):
+    # The DeepSeek-V3.2 derivation is unchanged: every layer runs its own
+    # indexer, the indexer rope is NeoX, and only a quant config states a KV
+    # policy.
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DeepseekV32ForCausalLM"],
+                "model_type": "deepseek_v32",
+                "num_hidden_layers": 4,
+                "index_n_heads": 64,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "fp8_kv_cache": True,
+                "index_sharing": ["full", "shared", "shared", "shared"],
+                "quantization_config": {
+                    "activation_scheme": "dynamic",
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+            }
+        )
+    )
+    model_config = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    sparse_config = model_config.sparse_attention_config
+
+    assert sparse_config.algorithm == "dsa"
+    assert sparse_config.indexer_rope_interleave is False
+    assert all(
+        sparse_config.to_sparse_params(
+            pretrained_config=model_config.pretrained_config, layer_idx=layer
+        ).is_full_indexer_layer
+        for layer in range(4)
+    )
+    assert model_config.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+    assert model_config.quant_config.kv_cache_quant_algo is None
+
+
+@pytest.fixture
+def isolated_hf_remote_code_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Populate a temporary HF remote-code cache and simulate a stale negative import-cache entry."""
+    import sys
+
+    import transformers.dynamic_module_utils as dyn_utils
+    import transformers.utils as tf_utils
+
+    from tensorrt_llm._torch import model_config as model_config_mod
+
+    model_dir = tmp_path / "dummy_remote_model"
+    model_dir.mkdir()
+    (model_dir / "helper_mod.py").write_text("HELPER_VALUE = 42\n", encoding="utf-8")
+    (model_dir / "entry_mod.py").write_text(
+        "from .helper_mod import HELPER_VALUE\nclass DummyRemoteClass:\n    value = HELPER_VALUE\n",
+        encoding="utf-8",
+    )
+
+    cache_dir = tmp_path / "hf_modules_cache"
+    cache_str = str(cache_dir)
+    orig_hf_cache = str(tf_utils.HF_MODULES_CACHE)
+    isolated_path = [
+        cache_str,
+        *[entry for entry in sys.path if entry not in (cache_str, orig_hf_cache)],
+    ]
+
+    monkeypatch.setattr(model_config_mod, "HF_MODULES_CACHE", cache_str)
+    monkeypatch.setattr(tf_utils, "HF_MODULES_CACHE", cache_str)
+    monkeypatch.setattr(dyn_utils, "HF_MODULES_CACHE", cache_str)
+    monkeypatch.setattr(sys, "path", isolated_path)
+    monkeypatch.setattr(sys, "path_importer_cache", {})
+
+    saved_modules = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "transformers_modules" or name.startswith("transformers_modules.")
+    }
+
+    def _clear_transformers_modules() -> None:
+        for name in list(sys.modules):
+            if name == "transformers_modules" or name.startswith("transformers_modules."):
+                sys.modules.pop(name, None)
+
+    try:
+        # Pre-populate the cache as if another rank already copied the files, then
+        # clear sys.modules and poison sys.path_importer_cache for cache_str.
+        dyn_utils.get_class_from_dynamic_module("entry_mod.DummyRemoteClass", str(model_dir))
+        _clear_transformers_modules()
+        sys.path_importer_cache[cache_str] = None
+        yield cache_dir, model_dir
+    finally:
+        _clear_transformers_modules()
+        sys.modules.update(saved_modules)
+
+
+@pytest.mark.parametrize(
+    "lock_path",
+    ["contended_waiter", "free_lock_filled_cache", "no_usable_lock"],
+)
+def test_hf_remote_code_lock_invalidates_import_caches(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_hf_remote_code_cache: tuple[Path, Path],
+    lock_path: str,
+):
+    """Every hf_remote_code_lock path refreshes stale import caches for remote modules."""
+    import errno
+
+    import filelock
+    import transformers.dynamic_module_utils as dyn_utils
+
+    from tensorrt_llm._torch import model_config as model_config_mod
+
+    cache_dir, model_dir = isolated_hf_remote_code_cache
+
+    if lock_path == "contended_waiter":
+        external_lock = filelock.FileLock(str(cache_dir / "hf_remote_code.lock"))
+        external_lock.acquire(timeout=5)
+        saw_contention = False
+        entered_blocking_wait = False
+        orig_try_take = model_config_mod._try_take_lock
+        orig_acquire = filelock.BaseFileLock.acquire
+
+        def _spy_try_take(lock_obj):
+            nonlocal saw_contention
+            acquired = orig_try_take(lock_obj)
+            if not acquired:
+                saw_contention = True
+            return acquired
+
+        def _release_on_blocking_wait(self, timeout=-1, *args, **kwargs):
+            nonlocal entered_blocking_wait
+            if self is not external_lock and timeout != 0 and saw_contention:
+                entered_blocking_wait = True
+                if external_lock.is_locked:
+                    external_lock.release()
+            return orig_acquire(self, timeout=timeout, *args, **kwargs)
+
+        monkeypatch.setattr(model_config_mod, "_try_take_lock", _spy_try_take)
+        monkeypatch.setattr(filelock.BaseFileLock, "acquire", _release_on_blocking_wait)
+
+        try:
+            with model_config_mod.hf_remote_code_lock(timeout=5):
+                cls = dyn_utils.get_class_from_dynamic_module(
+                    "entry_mod.DummyRemoteClass", str(model_dir)
+                )
+                assert cls.value == 42
+        finally:
+            if external_lock.is_locked:
+                external_lock.release()
+
+        assert saw_contention
+        assert entered_blocking_wait
+        return
+
+    if lock_path == "no_usable_lock":
+
+        def _deny_all_locks(self, *args, **kwargs):
+            raise PermissionError(errno.EACCES, f"lock denied: {self.lock_file}")
+
+        monkeypatch.setattr(filelock.BaseFileLock, "acquire", _deny_all_locks)
+
+    with model_config_mod.hf_remote_code_lock(timeout=5):
+        cls = dyn_utils.get_class_from_dynamic_module("entry_mod.DummyRemoteClass", str(model_dir))
+        assert cls.value == 42
+
+
+def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """A populated cache remains importable when cache marker and lock writes raise EACCES."""
+    import errno
+    import importlib
+    import sys
+    import tempfile
+
+    import filelock
+    import transformers.dynamic_module_utils as dyn_utils
+    import transformers.utils as tf_utils
+
+    from tensorrt_llm._torch import model_config as model_config_mod
+    from tensorrt_llm.executor import base_worker
+
+    cache_dir = tmp_path / "eacces_hf_modules_cache"
+    pkg_dir = cache_dir / "eacces_cached_pkg"
+    pkg_dir.mkdir(parents=True)
+    # Intentionally omit cache_dir / "__init__.py" to match a populated cache
+    # directory without a root marker where writes are denied with EACCES.
+    (pkg_dir / "__init__.py").touch()
+    (pkg_dir / "helper_mod.py").write_text("CACHED_VALUE = 7\n", encoding="utf-8")
+    (pkg_dir / "entry_mod.py").write_text(
+        "from .helper_mod import CACHED_VALUE\nVALUE = CACHED_VALUE\n",
+        encoding="utf-8",
+    )
+
+    fallback_tmp = tmp_path / "fallback_tmp"
+    fallback_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fallback_tmp))
+
+    cache_str = str(cache_dir)
+    monkeypatch.setattr(model_config_mod, "HF_MODULES_CACHE", cache_str)
+    monkeypatch.setattr(tf_utils, "HF_MODULES_CACHE", cache_str)
+    monkeypatch.setattr(dyn_utils, "HF_MODULES_CACHE", cache_str)
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry != cache_str])
+    monkeypatch.setattr(sys, "path_importer_cache", {})
+
+    orig_touch = Path.touch
+    orig_acquire = filelock.BaseFileLock.acquire
+
+    def _deny_cache_touch(self, *args, **kwargs):
+        if str(self).startswith(cache_str):
+            raise PermissionError(errno.EACCES, f"cache write denied: {self}")
+        return orig_touch(self, *args, **kwargs)
+
+    def _deny_cache_lock(self, *args, **kwargs):
+        if str(self.lock_file).startswith(cache_str):
+            raise PermissionError(errno.EACCES, f"cache lock denied: {self.lock_file}")
+        return orig_acquire(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", _deny_cache_touch)
+    monkeypatch.setattr(filelock.BaseFileLock, "acquire", _deny_cache_lock)
+
+    try:
+        base_worker._init_hf_modules()
+        assert cache_str in sys.path
+        assert not (cache_dir / "__init__.py").exists()
+
+        with model_config_mod.hf_remote_code_lock(timeout=5):
+            assert (fallback_tmp / "hf_remote_code.lock").exists()
+            mod = importlib.import_module("eacces_cached_pkg.entry_mod")
+            assert mod.VALUE == 7
+    finally:
+        for name in list(sys.modules):
+            if name == "eacces_cached_pkg" or name.startswith("eacces_cached_pkg."):
+                sys.modules.pop(name, None)

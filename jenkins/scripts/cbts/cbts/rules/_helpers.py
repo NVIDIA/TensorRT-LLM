@@ -18,13 +18,7 @@ from __future__ import annotations
 import re
 from typing import Iterable, Iterator
 
-from cbts.blocks import (
-    Stage,
-    YAMLIndex,
-    _entry_target,
-    _target_in_filter_subtree,
-    block_matches_stage,
-)
+from cbts.blocks import Stage, YAMLIndex, _entry_matches_filter, _entry_target, block_matches_stage
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _FULL_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -279,8 +273,10 @@ def iter_diff_pre_image(diff: str) -> Iterator[tuple[str, str]]:
 def lookup_ids_into_block_filters(
     yaml_index: YAMLIndex,
     test_ids: Iterable[str],
+    *,
+    per_context: bool = False,
 ) -> tuple[dict[tuple[str, int], dict[str, set[str]]], list[str]]:
-    """Resolve test ids via `find_match_for_waive`; return (block_filters, misses).
+    """Resolve test ids via `find_matches_for_waive`; return (block_filters, misses).
 
     Each id is added to its matched level's identifier set per affected
     block, so `write_filtered_test_db`'s `-k` keyword guard re-checks
@@ -289,12 +285,10 @@ def lookup_ids_into_block_filters(
     block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
     misses: list[str] = []
     for tid in test_ids:
-        match = yaml_index.find_match_for_waive(tid)
-        if match is None:
+        matches = yaml_index.find_matches_for_waive(tid, per_context=per_context)
+        if not matches:
             misses.append(tid)
-            continue
-        level, blocks = match
-        for block in blocks:
+        for block, level in matches:
             key = (block.yaml_stem, block.block_index)
             block_filters.setdefault(key, {}).setdefault(level, set()).add(tid)
     return block_filters, misses
@@ -323,7 +317,7 @@ def lookup_paths_into_block_filters(
             key = (block.yaml_stem, block.block_index)
             ids = block_filters.setdefault(key, {}).setdefault(prefix, set())
             for raw in block.tests:
-                if _target_in_filter_subtree(_entry_target(raw), prefix):
+                if _entry_matches_filter(raw, prefix):
                     ids.add(raw)
     return block_filters, unmatched
 

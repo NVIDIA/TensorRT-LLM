@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused attention core with fully explicit state: paged KV-cache append + masked FMHA.
 
-Wraps ``FallbackFmha.attention``, which dispatches to the native
-``AttentionOp`` context and generation methods. Every piece of batch state
+Wraps ``FallbackFmha.attention``, which runs each phase on the first native
+FMHA library that serves it. Every piece of batch state
 and layer config arrives as an explicit argument; native runners are cached
 by static configuration, device, and thread.
 """
@@ -349,10 +349,10 @@ class ThopAttention(OpWrapper):
     (24/2/256 runs a VarSeqQ16 variant, 24/4/256 VarSeqQ8), so a geometry that
     differs from a cell only in `num_kv_heads` is not covered by it.
 
-    Generation kernels JIT through NVRTC and find their headers with `pip show
-    tensorrt_llm`: a `pip` on PATH that cannot see the install fails every
-    generation call, and the first failure poisons the process ("Jitify fatal
-    error: Uninitialized").
+    Generation kernels JIT through NVRTC and locate their headers from the
+    loaded TensorRT-LLM shared library (with `pip show tensorrt_llm` only as a
+    fallback): if the headers cannot be located, an explicit error naming the
+    missing candidate paths is raised before Jitify initialization.
     """
 
     def __call__(

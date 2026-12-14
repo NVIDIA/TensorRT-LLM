@@ -882,6 +882,10 @@ def test_fp4_mla_chunked_prefill_attends_cached_partitions_then_current_chunk(
         num_context_heads=heads,
         v_head_dim=v_dim,
         _project_context_kv=lambda x: torch.zeros(x.shape[0], heads * (nope + v_dim)),
+        _use_kvbproj_strided_out=lambda: False,
+    )
+    module._expand_context_kv = lambda compressed, k_pe: MLA._expand_context_kv(
+        module, compressed, k_pe
     )
     metadata = SimpleNamespace(
         num_ctx_tokens=tokens,
@@ -3950,6 +3954,10 @@ class _MlaContextStub:
     """The MLA module state that the FP4 MLA cached-context path reads."""
 
     forward_context_with_chunked_prefill_fp4 = MLA.forward_context_with_chunked_prefill_fp4
+    _expand_context_kv = MLA._expand_context_kv
+    _use_kvbproj_strided_out = MLA._use_kvbproj_strided_out
+    _get_kvbproj_head_weights = MLA._get_kvbproj_head_weights
+    _project_context_kv_strided = MLA._project_context_kv_strided
 
     def __init__(self, mha, kv_b_weight: torch.Tensor) -> None:
         self.mha = mha
@@ -3962,6 +3970,7 @@ class _MlaContextStub:
         self.v_head_dim = _CACHED_CONTEXT_V_HEAD_DIM
         self.out_scale = None
         self.kv_b_weight = kv_b_weight
+        self.kv_b_proj = SimpleNamespace(weight=kv_b_weight, bias=None)
 
     def _project_context_kv(self, compressed_kv: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.linear(compressed_kv, self.kv_b_weight)

@@ -24,9 +24,9 @@ from tensorrt_llm.executor import (DetokenizedGenerationResultBase,
                                    GenerationRequest, GenerationResult,
                                    GenerationResultBase, PostprocWorker)
 from tensorrt_llm.executor.ipc import FusedIpcQueue, ZeroMqQueue
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.llmapi.utils import AsyncQueue
 from tensorrt_llm.metrics import MetricNames
@@ -124,8 +124,9 @@ def test_result_stream_sequence_alignment(pytorch: bool, beam_search: bool,
                                           postproc: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
                                                             LlmResult, PyResult)
-    from tensorrt_llm.executor.result import (Logprob, LogProbsResult,
-                                              ResponseWrapper)
+    from tensorrt_llm.llmapi.engine_client.result import (Logprob,
+                                                          LogProbsResult,
+                                                          ResponseWrapper)
 
     result = GenerationResultBase(id=0,
                                   sampling_params=SamplingParams(

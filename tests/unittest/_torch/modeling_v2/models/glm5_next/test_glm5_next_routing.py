@@ -803,3 +803,17 @@ def test_flash_on_other_sms_does_not_match(sm, monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: sm)
     config = _model_config(_flash_config(), **_TP4)
     assert modeling_v2_resolve(config, _llm_args("auto", **_tp4_engine())) is None
+
+
+def test_the_fp8_constructor_check_admits_a_layer_prefix():
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.routing import fp8_model_refused
+
+    config = _fp8_config(text_overrides=dict(num_hidden_layers=4))
+
+    def shape_refused(**kwargs):
+        return [r for r in fp8_model_refused(config, (10, 3), **kwargs) if "text_config shape" in r]
+
+    # The route keeps the checkpoint's shape, layer count included; the constructor builds the
+    # layers the config lists (a layer-wise benchmark's prefix).
+    assert shape_refused() and "(4, 4096, 288, 1536, 64)" in shape_refused()[0]
+    assert not shape_refused(pin_num_layers=False)

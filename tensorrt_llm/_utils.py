@@ -508,6 +508,28 @@ def torch_comm():
     return _torch_comm
 
 
+_ENV_SWITCH_ON = ("1", "true", "on", "yes")
+_ENV_SWITCH_OFF = ("0", "false", "off", "no")
+
+
+def env_switch(name: str) -> Optional[bool]:
+    """An on/off environment variable: None when unset or empty, else True or False.
+
+    Accepts 1 / true / on / yes and 0 / false / off / no in any case, and raises
+    ValueError naming the variable for any other value.
+    """
+    word = os.environ.get(name, "").strip().lower()
+    if not word:
+        return None
+    if word in _ENV_SWITCH_ON:
+        return True
+    if word in _ENV_SWITCH_OFF:
+        return False
+    raise ValueError(
+        f"{name}={os.environ[name]!r}: expected 1 / true / on / yes (set) or "
+        "0 / false / off / no / empty (unset)")
+
+
 def mpi_disabled() -> bool:
     """True if TLLM_DISABLE_MPI is set to "1", False otherwise."""
     return os.environ.get("TLLM_DISABLE_MPI") == "1"
@@ -1727,3 +1749,18 @@ class EnergyMonitor:
     @property
     def total_energy(self):
         return self._total_energy
+
+
+def normalize_disagg_role(role: Optional[str]) -> Optional[str]:
+    """`"context"` or `"generation"` for a `TRTLLM_DISAGG_ROLE` value.
+
+    Matched as the usage telemetry matches it: case-insensitive, with the
+    compatible legacy values that start with `ctx` or `gen` (`ctx0`,
+    `gen0`). None for any other value.
+    """
+    normalized = (role or "").lower()
+    if normalized == "context" or normalized.startswith("ctx"):
+        return "context"
+    if normalized.startswith("gen"):
+        return "generation"
+    return None
