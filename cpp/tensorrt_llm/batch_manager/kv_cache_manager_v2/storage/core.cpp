@@ -70,7 +70,9 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
 void SlotIdMap::append(size_t chunk)
 {
     TLLM_CHECK_DEBUG(mChunkIndices.count(chunk) == 0);
-    mChunkIndices[chunk] = mChunks.size();
+    // Reserve vector space before mutating mChunkIndices so append is strongly exception-safe.
+    mChunks.reserve(mChunks.size() + 1);
+    mChunkIndices.emplace(chunk, mChunks.size());
     mChunks.push_back(chunk);
 }
 
@@ -1092,19 +1094,41 @@ void GpuPoolGroup::resizeSlotMap(SlotCount numSlots, LocalityDomainId localityDo
     {
         throw OutOfPagesError("GpuPoolGroup: slot ranges exceed the virtual memory reservation");
     }
+    size_t const oldNumChunks = slotMap.chunks().size();
     while (slotMap.chunks().size() < numChunks)
     {
-        size_t chunk;
-        if (!mFreeChunks.empty())
+        bool const fromFreeList = !mFreeChunks.empty();
+        size_t const chunk = fromFreeList ? mFreeChunks.top() : mNumChunks;
+        try
         {
-            chunk = mFreeChunks.top();
+            slotMap.append(chunk);
+        }
+        catch (...)
+        {
+            // Roll back any chunks already acquired in this call without losing chunk IDs.
+            while (slotMap.chunks().size() > oldNumChunks)
+            {
+                size_t const added = slotMap.pop();
+                mChunkOwner[added] = -1;
+                if (added + 1 == mNumChunks)
+                {
+                    --mNumChunks;
+                }
+                else
+                {
+                    mFreeChunks.push(added);
+                }
+            }
+            throw;
+        }
+        if (fromFreeList)
+        {
             mFreeChunks.pop();
         }
         else
         {
-            chunk = mNumChunks++;
+            ++mNumChunks;
         }
-        slotMap.append(chunk);
         mChunkOwner[chunk] = static_cast<int8_t>(localityDomainId.value());
     }
     while (slotMap.chunks().size() > numChunks)
@@ -1133,12 +1157,12 @@ void GpuPoolGroup::resizePools(std::optional<SlotCount> newNumSlots, LocalityDom
         oldCounts.push_back(count);
         oldNumSlots = std::max(oldNumSlots, count);
     }
-    if (target > oldNumSlots)
-    {
-        resizeSlotMap(target, localityDomainId);
-    }
     try
     {
+        if (target > oldNumSlots)
+        {
+            resizeSlotMap(target, localityDomainId);
+        }
         for (auto& pool : mPools)
         {
             static_cast<GpuSlotPool&>(*pool).resize(target, localityDomainId);
