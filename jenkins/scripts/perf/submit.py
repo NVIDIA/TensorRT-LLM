@@ -860,6 +860,58 @@ def remove_whitespace_lines(lines):
 
 
 # --------------------------------------------------------------------------- #
+# Idle-GPU reaper exemption
+# --------------------------------------------------------------------------- #
+# On clusters with an idle-GPU reaper, Jenkins gives every job the same
+# exemption in its "#SBATCH --comment" line, and the reaper cancels a job whose
+# GPUs stay idle longer than that. A case whose servers use only part of a node
+# (a 2-GPU server on a 4-GPU node) keeps the other GPUs idle for its whole run,
+# so its exemption must cover the case's TIMEOUT plus the setup before pytest
+# starts and the teardown after it ends.
+IDLE_GPU_REAPER_KEY = "OccupiedIdleGPUsJobReaper"
+IDLE_GPU_EXEMPTION_MARGIN_MINUTES = 30
+_SBATCH_COMMENT_RE = re.compile(r"(#SBATCH\s+--comment=)'(\{.*\})'")
+
+
+def _test_timeout_minutes(test_line):
+    """Return the ``TIMEOUT (N)`` minutes of a test-list entry, or ``None``."""
+    match = re.search(r"\sTIMEOUT\s*\(\s*(\d+)\s*\)", test_line.partition("#")[0])
+    return int(match.group(1)) if match else None
+
+
+def extend_idle_gpu_exemption(script_prefix_lines, test_line):
+    """Extend the reaper exemption in the prefix to cover the selected case.
+
+    Args:
+        script_prefix_lines: Launch-script prefix lines; the ``#SBATCH --comment``
+            line is replaced in place when its exemption is too short.
+        test_line: The selected test-list entry, with its markers.
+    """
+    timeout = _test_timeout_minutes(test_line)
+    if timeout is None:
+        return
+    needed = timeout + IDLE_GPU_EXEMPTION_MARGIN_MINUTES
+    for index, line in enumerate(script_prefix_lines):
+        match = _SBATCH_COMMENT_RE.fullmatch(line.strip())
+        if not match:
+            continue
+        try:
+            payload = json.loads(match.group(2))
+            reaper = payload[IDLE_GPU_REAPER_KEY]
+            granted = int(reaper["exemptIdleTimeMins"])
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"WARNING: idle-GPU exemption comment left unchanged: {e!r}")
+            continue
+        if granted >= needed:
+            continue
+        reaper["exemptIdleTimeMins"] = str(needed)
+        script_prefix_lines[index] = (
+            f"{match.group(1)}'{json.dumps(payload, separators=(',', ':'))}'"
+        )
+        print(f"Idle-GPU reaper exemption: {granted} -> {needed} min (TIMEOUT {timeout} min)")
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main():
@@ -914,6 +966,7 @@ def main():
         script_prefix_lines,
         args.split_group,
     )
+    extend_idle_gpu_exemption(script_prefix_lines, selected_test_line)
     pytest_tokens = _pytest_command_tokens(script_prefix_lines)
     selected_test_skipped = selected_test_is_skip_waived(
         selected_test_line,
