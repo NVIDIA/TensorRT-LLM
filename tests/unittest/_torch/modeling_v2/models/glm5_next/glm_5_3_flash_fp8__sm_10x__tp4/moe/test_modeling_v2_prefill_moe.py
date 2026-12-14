@@ -9,6 +9,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.moe.prefill_moe import (  # noqa: E501
     PrefillMoeWorkspace,
+    _expert_layout,
     route,
     route_reference,
 )
@@ -120,6 +121,22 @@ def test_clamp_is_applied() -> None:
     args = _build(dict(t=2048, **_GLM), seed=7)
     args[5] = 0.05
     _check(args)
+
+
+def test_expert_layout_with_empty_segments_and_partial_histogram():
+    """Two count blocks, a partial last tile, empty experts and a power-of-two expert count."""
+    counts = [0, 1, 127, 128, 129, 0, 0, 256, 0, 512, 0, 0, 1000, 0, 0, 7]
+    ids = torch.tensor(
+        [i for i, n in enumerate(counts) for _ in range(n)], dtype=torch.int32, device="cuda"
+    )
+    starts, tiles = [], []
+    for expert, n in enumerate(counts):
+        starts.append(128 * len(tiles))
+        tiles.extend([expert] * ((n + 127) // 128))
+    tiles.extend([-1, -1])
+    cursor, tile_expert = _expert_layout(ids, len(counts), len(tiles) * 128)
+    assert cursor.tolist() == starts
+    assert tile_expert.tolist() == tiles
 
 
 def test_skewed_routing() -> None:

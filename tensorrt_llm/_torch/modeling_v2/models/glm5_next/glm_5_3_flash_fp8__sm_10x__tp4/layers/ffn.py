@@ -19,7 +19,7 @@ The MoE takes one of three paths by row count:
 * at most ``decode_moe.MAX_ROWS`` (4) rows: ``decode_moe``, routing, the routed experts and
   the shared expert (as a ninth slot) in one persistent launch;
 * more rows in a generation step: the router GEMM, the TRTLLM-gen runner (routing in the
-  kernel) and the shared expert's two GEMMs, summed;
+  kernel) and the shared expert's two GEMMs, summed after the two branches join;
 * sequence-parallel prefill: ``prefill_moe`` on rows the caller quantized and gathered, with
   the shared expert's output as its addend.
 
@@ -45,6 +45,11 @@ from ..ops.moe.decode_moe import decode_moe
 from ..ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
 from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
+from .streams import AuxStream
+
+# Above this many rows the routed experts leave too little capacity to overlap
+# the shared expert. Verification counts every row of the draft window.
+_OVERLAP_MAX_ROWS = 256
 
 
 @dataclass
@@ -177,7 +182,8 @@ class DenseMlp:
 
 
 class MoeLayer:
-    def __init__(self, w: MoeWeights, dims: Dims, layer_idx: int) -> None:
+    def __init__(self, w: MoeWeights, dims: Dims, layer_idx: int, aux: AuxStream) -> None:
+        self.aux = aux
         self.w = w
         self.hidden = dims.hidden
         self.limit = dims.swiglu_limit
@@ -212,8 +218,14 @@ class MoeLayer:
             )
             return out.view_as(x)
         x_fp8, x_scale = fp8_quantize_1x128(flat)
-        routed = self._runner(logits, x_fp8, x_scale)
-        shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
+        if flat.shape[0] <= _OVERLAP_MAX_ROWS:
+            routed, shared = self.aux.fork_join(
+                lambda: self._runner(logits, x_fp8, x_scale),
+                lambda: _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit),
+            )
+        else:
+            routed = self._runner(logits, x_fp8, x_scale)
+            shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
         return (routed + shared).view_as(x)
 
     def _runner(

@@ -220,6 +220,53 @@ def test_certified_cells(cell, certifying, stack):  # noqa: F811 — pytest reso
 # ── what a cell cannot carry ──────────────────────────────────────────────
 
 
+def test_decode_graph_joins_shared_expert_before_adding(stack):
+    """Replaying different rows through both branches must reproduce eager execution."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers import (
+        ffn,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers.streams import (
+        AuxStream,
+    )
+
+    hidden, inter, experts = GLM["hidden"], GLM["inter"], GLM["num_experts"]
+    w1, s1, w2, s2 = stack(hidden, inter, experts)
+    gen = torch.Generator(device=DEV).manual_seed(413)
+    router = torch.randn(experts, hidden, device=DEV, dtype=torch.bfloat16, generator=gen) * 0.01
+    weights = ffn.MoeWeights(
+        router,
+        torch.zeros(experts, device=DEV),
+        w1,
+        s1,
+        w2,
+        s2,
+        ffn.GatedWeights(w1[0], s1[0], w2[0], s2[0]),
+        (w1[0], s1[0], w2[0], s2[0]),
+    )
+    dims = SimpleNamespace(
+        hidden=hidden,
+        swiglu_limit=GLM["gemm1_clamp_limit"],
+        routed_scaling=GLM["routed_scaling_factor"],
+        num_experts=experts,
+        top_k=GLM["top_k"],
+        moe_intermediate_local=inter,
+        max_num_tokens=8192,
+    )
+    layer = ffn.MoeLayer(weights, dims, 3, AuxStream())
+    x = torch.randn(8, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+    layer.partial(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = layer.partial(x)
+    for _ in range(2):
+        x.normal_(generator=gen)
+        expected = layer.partial(x)
+        graph.replay()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+
+
 def test_cell_data_see_the_bias_the_clamp_and_the_weights(stack):
     """The cells certify the bias-steered selection, the clamp and the unbiased weights only
     if their data can tell them apart: each wrong reading fails the gate on a certified cell.

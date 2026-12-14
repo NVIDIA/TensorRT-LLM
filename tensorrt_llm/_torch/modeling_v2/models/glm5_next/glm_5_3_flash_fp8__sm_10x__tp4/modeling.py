@@ -506,7 +506,11 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
                 attention = KdaLayer(w.attention, dims, i, aux)
             else:
                 attention = MlaLayer(w.attention, dims, i, aux, scratch)
-            mlp = DenseMlp(w.mlp, dims, i) if w.mlp_kind == DENSE_MLP else MoeLayer(w.mlp, dims, i)
+            mlp = (
+                DenseMlp(w.mlp, dims, i)
+                if w.mlp_kind == DENSE_MLP
+                else MoeLayer(w.mlp, dims, i, aux)
+            )
             self.layers.append(
                 _Layer(
                     i,
@@ -525,7 +529,7 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
             self.mtp = _Mtp(
                 m,
                 MlaLayer(m.attention, dims, layer, aux, scratch),
-                MoeLayer(m.mlp, dims, layer),
+                MoeLayer(m.mlp, dims, layer, aux),
             )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
