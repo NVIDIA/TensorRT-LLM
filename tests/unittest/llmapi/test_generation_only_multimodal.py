@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections import OrderedDict
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -88,7 +87,7 @@ class Executor:
         pass
 
     def generate_async(self, prompt_token_ids, **kwargs):
-        self.requests.append(kwargs)
+        self.requests.append({"prompt_token_ids": prompt_token_ids, **kwargs})
         raise Submitted
 
 
@@ -448,116 +447,103 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
 
 
 @pytest.mark.parametrize("style", ["context_first", "generation_first"])
-@pytest.mark.parametrize(
-    "case", ["text-ids", "literal-text", "image-ids", "image-ids-plain-rope", "changed-ids"]
-)
-def test_token_ids_without_media_items_are_text_if_kept_and_without_placeholder(
-    llm, monkeypatch, case, style
-):
+def test_token_ids_without_media_items_are_bare_token_ids(llm, style):
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-    from tensorrt_llm.inputs.multimodal import MultimodalParams
 
-    mrope = case != "image-ids-plain-rope"
+    class MergingProcessor(NoItemsProcessor):
+        """Decodes and encodes token IDs again: the text pieces 64, 65 come back as 70.
 
-    class RoundTripProcessor(NoItemsProcessor):
-        """Decodes and encodes token IDs again, as a processor without a token-ID path does.
-
-        That drops 99, an older encoding of an image slot, and turns the
-        text pieces 5, 6 into the placeholder 91. With mRoPE any prompt gets
-        position state.
+        With mRoPE any prompt gets position state.
         """
 
-        uses_mrope = mrope
+        uses_mrope = True
+        calls = 0
 
         def __call__(self, inputs, sampling_params):
-            ids = []
-            for token in inputs.get("prompt_token_ids", [1, 91, 2]):
-                if token == 6 and ids[-1:] == [5]:
-                    ids[-1] = 91
-                elif token != 99:
-                    ids.append(token)
-            data = {}
-            if (inputs.get("multi_modal_data") or {}).get("image"):
-                data["image"] = {"pixel_values": torch.zeros(1)}
-            if mrope:
-                data["mrope_config"] = {
-                    "mrope_position_ids": torch.arange(len(ids)).expand(3, 1, len(ids)),
-                    "mrope_position_deltas": torch.zeros(1, 1, dtype=torch.int32),
-                }
-            return ids, {"multimodal_data": data}
+            type(self).calls += 1
+            ids = [70] if inputs["prompt_token_ids"] == [64, 65] else inputs["prompt_token_ids"]
+            state = {
+                "mrope_position_ids": torch.arange(len(ids)).expand(3, 1, len(ids)),
+                "mrope_position_deltas": torch.zeros(1, 1, dtype=torch.int32),
+            }
+            return list(ids), {"multimodal_data": {"mrope_config": state}}
 
-    BaseMultimodalInputProcessor.register(RoundTripProcessor)
-    monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: None)
-    llm.input_processor = RoundTripProcessor()
+    # A context worker marks text only for a multimodal input processor.
+    BaseMultimodalInputProcessor.register(MergingProcessor)
+    llm.input_processor = MergingProcessor()
     llm.args.multimodal_config = None
     llm._configure_bart_decoder_prefix = lambda params: None
     gen = DisaggregatedParams(
         request_type="generation_only", schedule_style=DisaggScheduleStyle[style.upper()]
     )
 
-    def relayed(request, prompt_len):
-        """The context worker's reply, with the mRoPE handles it exports for mRoPE state."""
-        submit(llm, request, replace(gen, request_type="context_only"))
-        handles = params(prompt_len) if mrope else gen
-        return replace(
-            llm._executor.requests[-1]["disaggregated_params"],
-            request_type="generation_only",
-            first_gen_tokens=[3],
-            ctx_request_id=1,
-            mrope_position_ids_handle=handles.mrope_position_ids_handle,
-            mrope_position_deltas_handle=handles.mrope_position_deltas_handle,
-        )
+    def served(inputs, disagg, ids):
+        """The executor gets the caller's IDs: no mRoPE state, no identity, no private salt."""
+        assert submit(llm, inputs, disagg) is None
+        sent = llm._executor.requests[-1]
+        assert sent["prompt_token_ids"] == ids and sent["cache_salt"] is None
+        return sent["disaggregated_params"]
 
-    def serves(inputs, disagg):
-        submit(llm, inputs, disagg)
-        assert llm._executor.requests[-1]["cache_salt"] is None
+    # A dict without items next to token IDs is no multi_modal_data: the IDs
+    # are used as given, directly, prepared and through a context worker.
+    for ids in ([64, 65], [1, 2, 3]):
+        for empty in ({"image": None}, {}):
+            request = {"prompt_token_ids": ids, "multi_modal_data": empty}
+            served(request, gen, ids)
+            served(llm.preprocess(request, None, gen), gen, ids)
+            reply = served(request, replace(gen, request_type="context_only"), ids)
+            assert reply.multimodal_positions == [] == reply.multimodal_lengths
+            reply = replace(
+                reply, request_type="generation_only", first_gen_tokens=[3], ctx_request_id=1
+            )
+            for inputs in (ids, request, llm.preprocess(request, None, reply)):
+                served(inputs, reply, ids)
+    assert MergingProcessor.calls == 0
 
-    for empty in ({"image": None}, {}):
-        if case == "text-ids":
-            # Preprocessing keeps these IDs and none is a placeholder, so the
-            # mapping decides: direct, prepared and through a context worker.
-            request = {"prompt_token_ids": [1, 2, 3], "multi_modal_data": empty}
-            for inputs in (request, llm.preprocess(request, None, gen)):
-                serves(inputs, gen)
-            reply = relayed(request, 3)
-            assert reply.multimodal_positions == []
-            # An older context worker sends no empty span list.
-            unmarked = replace(reply, multimodal_positions=None, multimodal_lengths=None)
-            serves([1, 2, 3], reply)
-            for disagg in (reply, unmarked):
-                prepared = (llm.preprocess(request, None, disagg), llm.preprocess(request))
-                for inputs in (request, *prepared):
-                    serves(inputs, disagg)
-            # Only a list of IDs next to a dict is read: any other container
-            # keeps the answer for token IDs, which need an identity here.
-            for form in ({"prompt_token_ids": (1, 2, 3)}, {"multi_modal_data": OrderedDict(empty)}):
-                with pytest.raises(ValueError, match="KV reuse requires cache identity"):
-                    submit(llm, {**request, **form}, gen)
-        elif case == "literal-text":
-            # A text prompt is the caller's own: its placeholder stays text,
-            # also next to the handles of a reply without the span list.
-            request = {"prompt": "text", "multi_modal_data": empty}
-            reply = replace(relayed(request, 3), multimodal_positions=None, multimodal_lengths=None)
-            for inputs in (request, llm.preprocess(request, None, reply), llm.preprocess(request)):
-                serves(inputs, reply)
-        else:
-            # Token IDs can be a context worker's image prompt. A mapping
-            # without items changes nothing for them when they hold a
-            # placeholder, or when preprocessing changes them.
-            image = {"image": [torch.zeros(1)]}
-            reply = relayed({"prompt_token_ids": [1, 91, 91, 2], "multi_modal_data": image}, 4)
-            assert reply.multimodal_positions is None
-            prompts = [[1, 91, 91, 2]] if case != "changed-ids" else [[1, 99, 99, 2], [1, 5, 6, 2]]
-            for ids in prompts:
-                request = {"prompt_token_ids": ids, "multi_modal_data": empty}
-                for inputs in (request, llm.preprocess(request)):
-                    if mrope or style == "context_first":
-                        with pytest.raises(ValueError, match="KV reuse requires cache identity"):
-                            submit(llm, inputs, reply)
-                    else:
-                        # generation_first takes IDs that come without context
-                        # state as text, with or without a mapping.
-                        serves(inputs, reply)
+
+def test_media_handoff_with_an_empty_mapping_restores_the_context_state(llm):
+    from dataclasses import asdict
+
+    from tensorrt_llm.inputs.multimodal import MultimodalInput
+
+    class EmptyDictProcessor(Processor):
+        """Returns no multimodal state for a mapping without items, as Qwen-VL does."""
+
+        def __call__(self, inputs, sampling_params):
+            return list(inputs["prompt_token_ids"]), None
+
+    # A context worker's result for an image prompt: the expanded IDs, the
+    # media identity, and mRoPE positions with a delta of -1.
+    ids = [1, 91, 2, 91]
+    identity = MultimodalInput.from_components(
+        [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
+    )
+    reply = replace(table_params([0, 1, 1, 2], -1), multimodal_input=asdict(identity))
+    state = {
+        "mrope_position_ids": reply.mrope_position_ids_handle,
+        "mrope_position_deltas": reply.mrope_position_deltas_handle,
+    }
+    llm.input_processor = EmptyDictProcessor()
+    llm.args.multimodal_config = None
+    forms = ({"prompt_token_ids": ids}, {"prompt_token_ids": ids, "multi_modal_data": {}})
+    # Both forms enqueue the same state, without the image, with KV reuse on and off.
+    for reuse in (True, False):
+        llm.args.kv_cache_config.enable_block_reuse = reuse
+        for request in forms:
+            for inputs in (request, llm.preprocess(request, None, reply)):
+                mm = submit(llm, inputs, reply)
+                assert llm._executor.requests[-1]["prompt_token_ids"] == ids
+                assert mm.multimodal_input == identity
+                assert mm.multimodal_data == {"mrope_config": state}
+    # Without the identity both are refused: a mapping without items does not say "text".
+    llm.args.kv_cache_config.enable_block_reuse = True
+    unkeyed = replace(reply, multimodal_input=None)
+    for request in forms:
+        for inputs in (request, llm.preprocess(request, None, unkeyed)):
+            with pytest.raises(
+                ValueError, match="KV reuse requires cache identity from the context"
+            ):
+                submit(llm, inputs, unkeyed)
 
 
 def test_media_without_cache_identity_gets_private_salt(llm):
