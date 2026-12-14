@@ -568,14 +568,10 @@ class EncoderCache:
             claimed.unlink(missing_ok=True)
 
 
-def encoder_role(llm: Any, cache: object | None) -> str:
-    """Only cache presence matters, so callers can check a role before allocating it."""
-    if cache is None:
+def encoder_role(llm: Any, cache: EncoderCache | None) -> str:
+    if cache is None or not getattr(llm.input_processor, "support_mm_disagg", False):
         return ""
-    processor = getattr(llm, "input_processor", None)
-    if processor is None or not getattr(processor, "support_mm_disagg", False):
-        return ""
-    if resolve_top_level_model_type(processor.config) != "qwen3_vl":
+    if resolve_top_level_model_type(llm.input_processor.config) != "qwen3_vl":
         return ""
     if any(
         getattr(llm.args, name, 1) != 1

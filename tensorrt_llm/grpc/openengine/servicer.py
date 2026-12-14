@@ -11,7 +11,7 @@ from concurrent.futures import Executor
 from contextlib import aclosing
 from contextvars import copy_context
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import grpc
 
@@ -213,10 +213,17 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             raise ValueError("unsupported encoder transfer backend")
         if remote_engine_capabilities(llm) is not None:
             # Check the configured role before a native probe or a filesystem write.
+            # encoder_role only inspects `cache is None`, so pass a non-None sentinel
+            # when a directory cache is configured and an input processor is attached.
+            has_directory_role = bool(
+                cache_directory
+                and getattr(llm, "input_processor", None) is not None
+                and encoder_role(llm, cast(EncoderCache, object()))
+            )
             if (
                 encoder_transport == "nixl"
                 or getattr(llm.args, "mm_encoder_only", False)
-                or (cache_directory and encoder_role(llm, cache_directory))
+                or has_directory_role
             ):
                 raise ValueError("Remote OpenEngine does not support multimodal encoder roles")
         elif encoder_transport == "nixl":
