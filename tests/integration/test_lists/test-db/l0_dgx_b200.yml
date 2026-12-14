@@ -205,7 +205,6 @@ l0_dgx_b200:
   # checkpoints are staged under llm_models_root()).
   # - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_nvfp4_4gpus_static_eplb[moe_tactic=trtllm_gen] TIMEOUT (120)
   # - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4FlashBase::test_fp8_4gpus_static_eplb[moe_tactic=deepgemm.grouped_gemm] TIMEOUT (120)
-  - accuracy/test_disaggregated_serving.py::TestQwen3NextInstruct::test_auto_dtype[use_py_transceiver=True] TIMEOUT (60)
   # ------------- MoE communication unit tests (multi-GPU) ---------------
   - unittest/_torch/moe/multi_gpu/test_nvlink_one_sided.py TIMEOUT (30)
   # ------------- VisualGen multi-GPU tests ---------------
@@ -345,3 +344,4 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py
+  - accuracy/test_disaggregated_serving.py::TestQwen3NextInstruct::test_auto_dtype[use_py_transceiver=True] TIMEOUT (60)
