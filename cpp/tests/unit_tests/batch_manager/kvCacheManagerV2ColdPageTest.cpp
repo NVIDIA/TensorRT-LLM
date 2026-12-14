@@ -1758,13 +1758,17 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
     // Strict resize must still reject ACTIVE caches.
     EXPECT_THROW(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/false), std::exception);
 
-    // Commit DROPPABLE blocks into higher slots so tail shrink must drop them without relocating `active`.
+    // Commit DROPPABLE blocks into ascending slots (growing one block at a time, as in decode)
+    // so tail shrink drops the tail suffix while preserving the committed prefix below the cutoff.
+    std::vector<TokenIdExt> seedTokens;
     {
         auto seed = manager->createKvCache({}, {}, 2);
         ASSERT_TRUE(seed->resume(stream));
         constexpr int kSeedBlocks = 32;
-        ASSERT_TRUE(seed->resize(config.tokensPerBlock * kSeedBlocks));
-        std::vector<TokenIdExt> seedTokens;
+        for (int b = 1; b <= kSeedBlocks; ++b)
+        {
+            ASSERT_TRUE(seed->resize(config.tokensPerBlock * b));
+        }
         seedTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kSeedBlocks));
         for (int i = 0; i < config.tokensPerBlock * kSeedBlocks; ++i)
         {
@@ -1814,18 +1818,80 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
     highPin->close();
 
     // Multi-group / partial-shrink & chunk-boundary free-run check:
-    // Hold a slot halfway through the pool and commit DROPPABLE blocks after it; shrink toward a
-    // target below the held slot must stop at the chunk boundary covering the held slot (not
-    // dropping DROPPABLE pages inside the same pinned chunk, and dropping DROPPABLE pages in higher chunks).
+    // Hold 19 slots total (`active` 2 + `midHold` 17 -> slots 0..18) so slot 19 sits free inside
+    // the pinned 2 MiB VMM chunk [18, 20). Commit DROPPABLE blocks in ascending slot order
+    // spanning slot 19 (pinned chunk) and slots >= 20 (higher chunks); shrinking below the held
+    // slot must stop at the exact chunk boundary covering the held slot, preserving the committed
+    // page in the pinned chunk and evicting committed pages in higher chunks.
     auto midHold = manager->createKvCache({}, {}, 4);
     ASSERT_TRUE(midHold->resume(stream));
-    ASSERT_TRUE(midHold->resize(config.tokensPerBlock * 20));
+    ASSERT_TRUE(midHold->resize(config.tokensPerBlock * 17));
     auto const midHoldPages = copyPages(midHold->getBasePageIndices(lg));
+
+    SlotCount maxHeldSlot = 0;
+    for (int idx : activePagesBefore)
+    {
+        maxHeldSlot = std::max(maxHeldSlot, SlotCount{idx});
+    }
+    for (int idx : midHoldPages)
+    {
+        maxHeldSlot = std::max(maxHeldSlot, SlotCount{idx});
+    }
+    size_t const gpuGran = tierAllocationGranularity(CacheTier::GPU_MEM, kInitialQuota);
+    auto const poolSizes = storage.slotSize(kHotLevel, pgIdx);
+    SlotCount expectedPinnedSlots = storage.getStatistics(kHotLevel, pgIdx).total;
+    size_t expectedPartialQuota = 0;
+    for (size_t sz : poolSizes)
+    {
+        size_t const chunkBytes = roundUp(slotCountToSizeT(maxHeldSlot + 1) * sz, gpuGran);
+        expectedPinnedSlots = std::min(expectedPinnedSlots, slotCountValueFromSize(chunkBytes / sz));
+        expectedPartialQuota += chunkBytes;
+    }
+
+    // Commit a chain of DROPPABLE pages in ascending slot order that starts inside the pinned
+    // chunk and extends into higher chunks.
+    std::vector<TokenIdExt> tailTokens;
+    int expectedPreservedBlocks = 0;
+    {
+        auto tailSeed = manager->createKvCache({}, {}, 5);
+        ASSERT_TRUE(tailSeed->resume(stream));
+        constexpr int kTailBlocks = 12;
+        for (int b = 1; b <= kTailBlocks; ++b)
+        {
+            ASSERT_TRUE(tailSeed->resize(config.tokensPerBlock * b));
+        }
+        auto const tailPages = copyPages(tailSeed->getBasePageIndices(lg));
+        for (int idx : tailPages)
+        {
+            if (SlotCount{idx} < expectedPinnedSlots)
+            {
+                ++expectedPreservedBlocks;
+            }
+            else
+            {
+                break;
+            }
+        }
+        ASSERT_GT(expectedPreservedBlocks, 0);
+        ASSERT_LT(expectedPreservedBlocks, kTailBlocks);
+        tailTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kTailBlocks));
+        for (int i = 0; i < config.tokensPerBlock * kTailBlocks; ++i)
+        {
+            tailTokens.emplace_back(TokenId{5000 + i});
+        }
+        tailSeed->commit(TokenSpan{tailTokens.data(), static_cast<int>(tailTokens.size())});
+        tailSeed->close();
+    }
+
     size_t const midQuotaTarget = size_t{8} << 20;
+    ASSERT_GT(expectedPartialQuota, midQuotaTarget);
+    ASSERT_LT(expectedPartialQuota, initialQuota);
     EXPECT_TRUE(manager->resize(kHotLevel, midQuotaTarget, /*bestEfforts=*/true));
     auto const partialQuota = manager->getQuota(kHotLevel);
-    EXPECT_LT(partialQuota, initialQuota);
-    EXPECT_GT(partialQuota, midQuotaTarget);
+    EXPECT_EQ(partialQuota, expectedPartialQuota);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx).total, expectedPinnedSlots);
+    EXPECT_EQ(manager->probeReuse({}, TokenSpan{tailTokens.data(), static_cast<int>(tailTokens.size())}),
+        expectedPreservedBlocks * config.tokensPerBlock);
     EXPECT_EQ(copyPages(midHold->getBasePageIndices(lg)), midHoldPages);
     EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
 
@@ -1833,7 +1899,38 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
     EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
 
+    // Subtree-pruning safety: a DROPPABLE parent page in the tail whose committed child lies below
+    // the shrink cutoff must be treated as immovable so shrinking never frees pages below the
+    // cutoff. Hold a 1-block cache temporarily while freeing `midHold`? Simpler: `midHold` still
+    // holds slots 2..18, and `tailSeed`'s preserved page holds slot 19. Shrink `midHold` is not
+    // needed; just close `midHold` so slots 2..18 become free below `expectedPinnedSlots`, then
+    // allocate `inverted` in one multi-block resize so its parent gets a tail slot (>= cutoff) and
+    // its child gets a slot below the cutoff.
     midHold->close();
+    {
+        auto inverted = manager->createKvCache({}, {}, 6);
+        ASSERT_TRUE(inverted->resume(stream));
+        constexpr int kInvertedBlocks = 24;
+        ASSERT_TRUE(inverted->resize(config.tokensPerBlock * kInvertedBlocks));
+        auto const invPages = copyPages(inverted->getBasePageIndices(lg));
+        ASSERT_GT(invPages.front(), invPages.back());
+        std::vector<TokenIdExt> invTokens;
+        invTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kInvertedBlocks));
+        for (int i = 0; i < config.tokensPerBlock * kInvertedBlocks; ++i)
+        {
+            invTokens.emplace_back(TokenId{9000 + i});
+        }
+        inverted->commit(TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())});
+        inverted->close();
+
+        // Target 8 MiB (8 slots): invPages.back() sits below slot 8 while invPages.front() sits
+        // above it, so the parent and its ancestors cannot be dropped without pruning the child.
+        EXPECT_TRUE(manager->resize(kHotLevel, midQuotaTarget, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->probeReuse({}, TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())}),
+            kInvertedBlocks * config.tokensPerBlock);
+        EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    }
+
     active->close();
 }
 
@@ -1845,22 +1942,54 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
     constexpr size_t kQuota = size_t{64} << 20;
     constexpr size_t kMaxQuota = size_t{128} << 20;
 
-    auto config = makeSplitColdGroupingConfig();
-    config.cacheTiers[1] = HostCacheTierConfig{kQuota, kMaxQuota};
-    auto manager = std::make_shared<KvCacheManager>(std::move(config));
-    CacheLevel const coldLevel{1};
+    // Starting at 64 MiB registers [0, 32 MiB) and [32 MiB, 64 MiB). Expanding to 128 MiB adds two
+    // 32 MiB registrations; shrinking toward 1 byte releases the aligned tail while keeping the
+    // live [0, 32 MiB) registration intact without splitting/re-registering it.
+    {
+        auto config = makeSplitColdGroupingConfig();
+        config.cacheTiers[1] = HostCacheTierConfig{kQuota, kMaxQuota};
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const& storage = manager->storage();
+        CacheLevel const coldLevel{1};
+        size_t const expectedMinQuota
+            = static_cast<size_t>(storage.numPoolGroups(coldLevel).value()) * HostMem::sizeGranularity();
+        ASSERT_GE(expectedMinQuota, HostMem::sizeGranularity());
 
-    EXPECT_TRUE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
-    EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
-    EXPECT_FALSE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
-    EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+        EXPECT_TRUE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+        EXPECT_FALSE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
 
-    // Best-effort shrink below min_slots floor clamps to minQuota without failing.
-    EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
-    auto const minAchieved = manager->getQuota(coldLevel);
-    EXPECT_LT(minAchieved, kMaxQuota);
-    EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
-    EXPECT_EQ(manager->getQuota(coldLevel), minAchieved);
+        EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        auto const minAchieved = manager->getQuota(coldLevel);
+        EXPECT_GE(minAchieved, expectedMinQuota);
+        EXPECT_EQ(minAchieved, HostMemBacking::commitChunkSize());
+        EXPECT_LT(minAchieved, kMaxQuota);
+        EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), minAchieved);
+    }
+
+    // Starting at one allocation unit creates a single prefix registration covering the min_slots
+    // floor, so growing to kMaxQuota and shrinking to 1 byte clamps cleanly to exact minQuota.
+    {
+        auto config = makeSplitColdGroupingConfig();
+        size_t const oneUnit = HostMem::sizeGranularity();
+        config.cacheTiers[1] = HostCacheTierConfig{oneUnit, kMaxQuota};
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const& storage = manager->storage();
+        CacheLevel const coldLevel{1};
+        size_t const expectedMinQuota
+            = static_cast<size_t>(storage.numPoolGroups(coldLevel).value()) * HostMem::sizeGranularity();
+        ASSERT_EQ(expectedMinQuota, oneUnit);
+
+        EXPECT_TRUE(manager->resize(coldLevel, kMaxQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+
+        EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), expectedMinQuota);
+        EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), expectedMinQuota);
+    }
 }
 
 } // namespace

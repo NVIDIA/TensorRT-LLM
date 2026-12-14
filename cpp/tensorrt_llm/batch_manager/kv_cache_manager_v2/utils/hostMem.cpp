@@ -446,6 +446,34 @@ void HostMem::destroy()
     mVmSize = 0;
 }
 
+size_t HostMem::safeShrinkSize(size_t minSize)
+{
+    joinFill();
+    if (mUsable.load(std::memory_order_acquire) == kFillFailed)
+    {
+        std::rethrow_exception(mFillFailure);
+    }
+    size_t const gran = mBacking.commitGranularity();
+    size_t const regUnit = mBacking.registerUnit();
+    size_t candidate = std::min(mSize, roundUp(minSize, gran));
+    while (candidate < mSize)
+    {
+        size_t const targetRegEnd = candidate / regUnit * regUnit;
+        size_t const boundary = mBacking.nextRegistrationBoundary(targetRegEnd);
+        if (boundary <= targetRegEnd)
+        {
+            return candidate;
+        }
+        size_t const nextCandidate = std::min(mSize, roundUp(boundary, gran));
+        if (nextCandidate <= candidate)
+        {
+            return mSize;
+        }
+        candidate = nextCandidate;
+    }
+    return mSize;
+}
+
 void HostMem::resize(size_t newSize)
 {
     TLLM_CHECK_WITH_INFO(mVmSize != 0, "HostMem::resize called on a destroyed or empty allocation");

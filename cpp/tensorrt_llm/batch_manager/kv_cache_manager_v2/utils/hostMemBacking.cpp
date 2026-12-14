@@ -511,6 +511,36 @@ void HostMemBacking::unregisterAt(size_t offset) noexcept
     }
 }
 
+size_t HostMemBacking::nextRegistrationBoundary(size_t target) const noexcept
+{
+    if (target >= mRegisteredEnd)
+    {
+        return target;
+    }
+    // Walk registrations downward from mRegisteredEnd using the exact same boundary rules as
+    // unregisterFrom() without mutating state.
+    size_t regEnd = mRegisteredEnd;
+    auto unaligned = mUnalignedRegStarts;
+    while (regEnd > target)
+    {
+        size_t const onChunkBoundary = (regEnd - 1) / mRegChunk * mRegChunk;
+        size_t const start = unaligned.empty() ? onChunkBoundary : std::max(unaligned.top(), onChunkBoundary);
+        if (!unaligned.empty() && unaligned.top() == start)
+        {
+            unaligned.pop();
+        }
+        if (start < target)
+        {
+            // This registration spans `target`: shrinking to `target` would have to unregister
+            // [start, regEnd) and re-register [start, target). Retaining up to `regEnd` drops
+            // only whole registrations above it and keeps [start, regEnd) intact.
+            return regEnd;
+        }
+        regEnd = start;
+    }
+    return target;
+}
+
 void HostMemBacking::unregisterFrom(size_t end) noexcept
 {
     size_t const target = end / mRegUnit * mRegUnit;

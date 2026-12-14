@@ -212,6 +212,13 @@ public:
         return mRegUnit;
     }
 
+    //! Largest prefix (<= `target`, rounded down to a multiple of mRegUnit) whose shrink
+    //! drops only whole registrations without splitting any surviving registration.
+    //! Returns the smallest registration boundary >= `target` (bounded by mRegisteredEnd)
+    //! when `target` lands strictly inside a live registration, or `target` itself when
+    //! no registration spans it.
+    [[nodiscard]] size_t nextRegistrationBoundary(size_t target) const noexcept;
+
 private:
     //! Populate up to `end`, which must be at or above mCommitted.
     void commitUpTo(size_t end, bool populated = false);
