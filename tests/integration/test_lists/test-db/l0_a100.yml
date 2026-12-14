@@ -100,6 +100,23 @@ l0_a100:
     - unittest/_torch/pyexecutor/connectors/test_kv_cache_layout.py
     - unittest/_torch/pyexecutor/kv_cache/test_kv_connector_v2_prefix_real_manager.py
     - unittest/_torch/speculative/test_dspark_recompute_tail_claim.py
+    - unittest/_torch/speculative/test_capture_buffer_cuda.py
+    - unittest/_torch/speculative/test_capture_sampling_params.py
+    - unittest/_torch/speculative/test_draft_row_pick.py
+    - unittest/_torch/speculative/test_dspark_slot_reset_no_sync.py
+    - unittest/_torch/speculative/test_dynamic_tree_rejection_op.py
+    - unittest/_torch/speculative/test_fused_accept.py
+    - unittest/_torch/speculative/test_greedy_argmax.py
+    - unittest/_torch/speculative/test_rejection_buffers_guard.py
+    - unittest/_torch/speculative/test_rng_upload_pack.py
+    - unittest/_torch/speculative/test_sa_hybrid_state_promotion.py
+    - unittest/_torch/speculative/test_spec_sampler_step_fold.py
+    - unittest/_torch/speculative/test_spec_sampling_param_cache.py
+    - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
+    - unittest/_torch/speculative/test_spec_tail_kernels.py
+    - unittest/_torch/speculative/test_suffix_automaton.py
+    - unittest/_torch/speculative/test_verify_logits_dtype.py
+    - unittest/_torch/speculative/test_vocab_parallel.py
     - unittest/_torch/pyexecutor/test_resource_manager.py
     - unittest/_torch/pyexecutor/test_profile_endpoints.py
     # NOTE: this is a CPU-only test, but we do not have a dedicated job for this (and therefore no
@@ -157,6 +174,7 @@ l0_a100:
     - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer_missing_blocks[False-Qwen3-0.6B]
+    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_logprobs[Qwen3-8B-eagle3-Qwen3-8B]
     - test_e2e.py::test_openai_chat_multimodal_example ISOLATION
     - test_e2e.py::test_openai_mmencoder_example
     - test_e2e.py::test_openai_perf_metrics

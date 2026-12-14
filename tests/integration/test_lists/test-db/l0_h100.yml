@@ -86,18 +86,13 @@ l0_h100:
   # Qwen3.5 watermarking (Qwen3.5-35B-A3B is ~70 GB in BF16, exceeding a 24 GB A10) runs on Hopper.
   # test_beam_search.py and HW-agnostic sampler unit tests run on A10 (l0_a10) and CPU (l0_cpu).
   - unittest/_torch/sampler/test_watermark_qwen35.py
-  - unittest/_torch/speculative/test_eagle3_qwen2.py
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_fused_sampling_op.py
   - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
-  - unittest/_torch/speculative/test_dynamic_tree_rejection_op.py
   - unittest/_torch/speculative/test_dynamic_tree_sampling_dispatch.py
-  - unittest/_torch/speculative/test_rejection_buffers_guard.py
-  - unittest/_torch/speculative/test_sa_hybrid_state_promotion.py
-  - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
+  # Includes trtllm::lm_head_argmax checks that require SM 90+.
+  - unittest/_torch/speculative/test_vocab_parallel_argmax.py
   - unittest/_torch/speculative/hw_agnostic
-  - unittest/_torch/speculative/test_capture_buffer_cuda.py
-  - unittest/_torch/speculative/test_capture_sampling_params.py
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py TIMEOUT (90)
   - unittest/_torch/visual_gen/test_session_result.py
@@ -171,7 +166,6 @@ l0_h100:
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[True-True-Qwen3-8B-FP8]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_llama_context_capacity[False-False-DeepSeek-V3-Lite-fp8/fp8]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_batch_slot_limit[False-Qwen3-8B-eagle3-Qwen3-8B]
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_logprobs[Qwen3-8B-eagle3-Qwen3-8B]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_gen_preemption_greedy_parity[False]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_gen_preemption_greedy_parity[True]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_cancel_gen_requests[Qwen3-0.6B]
@@ -199,7 +193,6 @@ l0_h100:
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[within-limits]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[token-limit-batch-waiting]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[request-limit-batch-waiting]
-  - test_e2e.py::test_openai_spec_dec_logprobs
   - test_e2e.py::test_openai_chat_harmony
   - test_e2e.py::test_openai_chat_harmony_perf_metrics
   - test_e2e.py::test_openai_responses
