@@ -40,14 +40,16 @@ import uvicorn
 from aiohttp import web
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
-from starlette.routing import Match
+from starlette.routing import Match, Route
 from test_common.serve import app_factory
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, ServerRole
 from tensorrt_llm.serve import _frontend_processes, openai_server
+from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._frontend_processes import _watch_attached_frontends
+from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import (
     FORWARDED_ROUTES,
     AttachedFrontendWatchdog,
@@ -133,7 +135,11 @@ def _attached_server(forwarder: LauncherForwarder) -> OpenAIServer:
     server._enable_runtime_control_endpoints = False
     server.resource_governor = None
     server._launcher_forwarder = forwarder
-    # The order OpenAIServer.__init__ registers them in.
+    # The order OpenAIServer.__init__ registers them in: the system router
+    # (/health, /version, /v1/models) first, then the launcher forwarding
+    # routes, then the local table.
+    server.app.state.ops_serving_system = SystemServing(model="m", health_probe=lambda: True)
+    attach_routers(server.app, ServerCapabilities.for_role(None))
     server._register_launcher_forwarding_routes()
     server.register_routes()
     return server
@@ -149,6 +155,7 @@ def test_attached_server_forwards_launcher_owned_routes(tmp_path) -> None:
         path = template.replace("{rest:path}", "b1/cancel")
         scope = {"type": "http", "method": method, "path": path, "path_params": {}}
         first = next(r for r in server.app.routes if r.matches(scope)[0] == Match.FULL)
+        assert isinstance(first, Route)
         assert first.endpoint == forwarder.forward, f"{method} {path} is answered locally"
 
     body = msgspec.msgpack.encode({"requests": []})

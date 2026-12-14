@@ -28,7 +28,7 @@ import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Callable, Iterator, Mapping, NamedTuple
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
 import torch
 from safetensors import safe_open
@@ -121,6 +121,9 @@ class Dims(NamedTuple):
     # The static expert placement (``moe_config.load_balancer``): MoE layer -> the checkpoint expert
     # of each global slot, for the layers it places off the identity.
     expert_placement: Mapping[int, tuple[int, ...]] = MappingProxyType({})
+    # Weight slots per rank under an adaptive EPLB balancer: the local experts, then the replica slots
+    # (``adaptive_eplb.local_slots``); 0: the local experts alone.
+    local_slots: int = 0
 
 
 @dataclass(frozen=True)
@@ -322,22 +325,35 @@ def dims(core: Any) -> Dims:
         helix_cp_rank=0,
         moe=m,
     )
+    from .adaptive_eplb import local_slots
+
+    slots = local_slots(core.role, d.local_experts, d.num_experts)
     return d._replace(
         draft_context_kv_only=_draft_context_kv_only(mc, core.role),
         draft_q_a_kv_a_fused=bool(getattr(levers, "draft_q_a_kv_a_fused", False)),
         vision=_vision(core),
         expert_placement=expert_placement(getattr(mc, "moe_load_balancer", None), d),
+        local_slots=slots if slots != d.local_experts else 0,
     )
 
 
 def expert_placement(config: Any, d: Dims) -> Mapping[int, tuple[int, ...]]:
     """Each MoE layer's slot -> expert table from ``config``, for layers placed off the identity.
 
-    Raises ``ValueError`` for a non-static placement or a non-permutation, ``KeyError`` for a
-    missing layer."""
+    A generation server's ``adaptive`` balancer is no placement (empty table: ``adaptive_eplb`` owns its
+    slots); on any other server ``adaptive`` raises. Raises ``ValueError`` for any other non-static placement or
+    a non-permutation, ``KeyError`` for a missing layer."""
     if config is None:
         return MappingProxyType({})
     mode = getattr(config, "mode", "standard")
+    if mode == "adaptive":
+        if d.role != "generation":
+            raise ValueError(
+                "moe_config.load_balancer mode 'adaptive': adaptive EPLB applies to generation servers only, "
+                f"this is a {d.role} server (a dep16 server otherwise takes a static expert placement only)"
+            )
+        # An adaptive balancer, which ``adaptive_eplb`` serves: no static placement.
+        return MappingProxyType({})
     if mode != "standard" or getattr(config, "warmup_placement", None) is not None:
         what = f"mode {mode!r}" if mode != "standard" else "warmup_placement"
         raise ValueError(
@@ -459,10 +475,18 @@ def read(
     return src[0]
 
 
-def _check_slots(name: str, param: torch.Tensor, sources: list) -> None:
+# A routed-expert layer's slot planes (``l{layer}_moe_{plane}``), whose leading axis is the local slot: the
+# planes an adaptive EPLB balancer moves and installs replicas into (``adaptive_eplb.SLOT_PLANES``).
+_SLOT_PLANES = ("fc1_w", "fc1_s", "fc2_w", "fc2_s", "fc31_alpha", "fc2_alpha", "fc1_norm_const")
+
+
+def _check_slots(
+    name: str, param: torch.Tensor, sources: list, filled: Optional[int] = None
+) -> None:
     """Check an indexed parameter's slots.
 
-    Every source indexes it, no slot is filled twice, and first-axis slots cover it whole.
+    Every source indexes it, no slot is filled twice, and first-axis slots cover it whole, or its
+    ``filled`` leading slots (the home experts of a plane whose replica slots trail them).
     """
     indices = [index for _, index, _, _ in sources]
     if all(index is None for index in indices):
@@ -470,9 +494,14 @@ def _check_slots(name: str, param: torch.Tensor, sources: list) -> None:
         return
     assert None not in indices, f"{name}: indexed and whole sources mixed"
     assert len(set(indices)) == len(indices), f"{name}: a slot is filled twice"
+    want = param.shape[0] if filled is None else filled
+    if len(indices) == 1 and len(indices[0]) == 1 and isinstance(indices[0][0], slice):
+        cut = indices[0][0]
+        assert (cut.start, cut.stop, cut.step) == (0, want, None), f"{name}: slots {cut} of {want}"
+        return
     if all(len(ix) == 1 and isinstance(ix[0], int) for ix in indices):
         got = sorted(ix[0] for ix in indices)
-        assert got == list(range(param.shape[0])), f"{name}: slots {got[:4]}... of {param.shape[0]}"
+        assert got == list(range(want)), f"{name}: slots {got[:4]}... of {want}"
 
 
 def _declared(core: Any, rows: tuple[W, ...]) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
@@ -501,13 +530,22 @@ def fill_table(
     )
     declared = _declared(core, rows)
     consumed: set[str] = set()
+    d = core.dims
+    replicas = bool(d.local_slots) and d.local_slots > d.local_experts
     for name, sources in mf.items():
         param = params[name].data
         shape, dtype = declared[name]
         assert tuple(param.shape) == shape and param.dtype == dtype, (
             f"{name}: held as {tuple(param.shape)} {param.dtype}, declared {shape} {dtype}"
         )
-        _check_slots(name, param, sources)
+        # A routed-expert slot plane under adaptive EPLB: the checkpoint fills the home experts; the replica
+        # slots are zeroed, and no route reaches them before an install copies a whole replica over all seven planes.
+        slot_plane = (
+            replicas and name.rpartition("_moe_")[2] in _SLOT_PLANES and shape[0] == d.local_slots
+        )
+        _check_slots(name, param, sources, d.local_experts if slot_plane else None)
+        if slot_plane and not getattr(param, "is_meta", False):
+            param[d.local_experts :].zero_()
         for ckpt_key, index, cut, transform in sources:
             dst = param if index is None else param[index]
             src = read(weights, ckpt_key, cut, transform, core, dst.device)
@@ -1499,8 +1537,14 @@ def _expert_scalars(*parts: tuple[str, str], every_expert: bool) -> Callable[[Di
     """
 
     def build(d: Dims, i: int) -> list:
-        experts = range(d.num_experts) if every_expert else _window_experts(d, i)
-        return [(tuple(_expert_key(i, e, w, kind) for w, kind in parts for e in experts), None)]
+        index = None
+        if every_expert:
+            experts = range(d.num_experts)
+        else:
+            experts = _window_experts(d, i)
+            if d.local_slots and d.local_slots > d.local_experts:
+                index = (slice(0, d.local_experts),)  # the home slots; the replica slots trail them
+        return [(tuple(_expert_key(i, e, w, kind) for w, kind in parts for e in experts), index)]
 
     return build
 
@@ -1586,7 +1630,7 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         # Routed experts, NVFP4: this rank's EP window at its MoE TP slice.
         _routed_expert_row(
             "moe_fc1_w",
-            lambda d: (d.local_experts, 2 * d.moe_inter, d.latent // 2),
+            lambda d: (d.local_slots or d.local_experts, 2 * d.moe_inter, d.latent // 2),
             torch.uint8,
             _expert_window(("w1", "weight"), ("w3", "weight")),
             _expert_fc1_rows,
@@ -1594,7 +1638,11 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc1_s",
-            lambda d: (d.local_experts, 2 * d.moe_inter, d.latent // _EXPERT_NVFP4_BLOCK),
+            lambda d: (
+                d.local_slots or d.local_experts,
+                2 * d.moe_inter,
+                d.latent // _EXPERT_NVFP4_BLOCK,
+            ),
             torch.uint8,
             _expert_window(("w1", "weight_scale"), ("w3", "weight_scale")),
             _expert_fc1_rows,
@@ -1602,14 +1650,18 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc2_w",
-            lambda d: (d.local_experts, d.latent, d.moe_inter // 2),
+            lambda d: (d.local_slots or d.local_experts, d.latent, d.moe_inter // 2),
             torch.uint8,
             _expert_window(("w2", "weight")),
             _expert_fc2_cols(2),
         ),
         _routed_expert_row(
             "moe_fc2_s",
-            lambda d: (d.local_experts, d.latent, d.moe_inter // _EXPERT_NVFP4_BLOCK),
+            lambda d: (
+                d.local_slots or d.local_experts,
+                d.latent,
+                d.moe_inter // _EXPERT_NVFP4_BLOCK,
+            ),
             torch.uint8,
             _expert_window(("w2", "weight_scale")),
             _expert_fc2_cols(_EXPERT_NVFP4_BLOCK),
@@ -1631,7 +1683,7 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc31_alpha",
-            lambda d: (d.local_experts,),
+            lambda d: (d.local_slots or d.local_experts,),
             torch.float32,
             _expert_scalars(
                 ("w1", "input_scale"),
@@ -1644,14 +1696,14 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
         ),
         _routed_expert_row(
             "moe_fc2_alpha",
-            lambda d: (d.local_experts,),
+            lambda d: (d.local_slots or d.local_experts,),
             torch.float32,
             _expert_scalars(("w2", "input_scale"), ("w2", "weight_scale_2"), every_expert=False),
             transform=_expert_fc2_alpha,
         ),
         _routed_expert_row(
             "moe_fc1_norm_const",
-            lambda d: (d.local_experts,),
+            lambda d: (d.local_slots or d.local_experts,),
             torch.float32,
             _expert_scalars(("w2", "input_scale"), every_expert=False),
             transform=_expert_fc1_norm_const,

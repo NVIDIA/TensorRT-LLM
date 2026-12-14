@@ -3469,6 +3469,19 @@ def _varlen_launcher(
     elif plan_free["kernel"] == "clus":
         rt_f = plan_free["rt"]
         clus_options = dict(dtype_options)
+        # On a two-CTA cluster the rolling prefetch pays off after two tiles per rank.
+        # The route already carries the row-length bound and the tile geometry.
+        blk, unroll, _, _, cluster_ctas = plan_free["tpl"]
+        if (
+            sm_version == 100
+            and dtype is torch.float32
+            and not det
+            and cluster_ctas == 2
+            and n_kernel // 4 > 2 * cluster_ctas * blk * unroll
+        ):
+            clus_options["long_stream"] = True
+        elif sm_version == 100 and dtype is torch.float32 and not det and cluster_ctas in (2, 4):
+            clus_options["envf"] = True
         if (
             dtype is torch.bfloat16
             and int(plan_free["tpl"][4]) == 4
@@ -3634,6 +3647,17 @@ def _varlen_launcher(
             ):
                 kpt = 1 if k <= 1024 else (2 if k <= 2048 else (4 if k <= 4096 else 8))
                 tpl = (1024, tpl[1], 1, tpl[3], kpt, tpl[5], tpl[6])
+            # Just beyond eight float4s per lane, four-vector tiles keep the last
+            # partial tile from extending the live register batch on the SM100 slab.
+            if (
+                sm_version == 100
+                and not det
+                and k == 2048
+                and tpl[0] == 1024
+                and not tpl[5]
+                and 32 * tpl[0] < n_kernel <= 36 * tpl[0]
+            ):
+                tpl = (tpl[0], min(tpl[1], 4), *tpl[2:])
             main_options.update(
                 det=det,
                 fused_k=k,

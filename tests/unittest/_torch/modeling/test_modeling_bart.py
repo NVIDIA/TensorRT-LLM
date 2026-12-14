@@ -31,6 +31,21 @@ from tensorrt_llm._torch.models.modeling_bart import (
 from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _disable_tf32_for_reference_parity():
+    """Keep FP32 parity comparisons exact under NGC TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1."""
+    old_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    old_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    old_matmul_precision = torch.get_float32_matmul_precision()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = old_matmul_tf32
+    torch.backends.cudnn.allow_tf32 = old_cudnn_tf32
+    torch.set_float32_matmul_precision(old_matmul_precision)
+
+
 def _context_metadata(length: int) -> VanillaAttentionMetadata:
     metadata = VanillaAttentionMetadata(
         max_num_requests=1,

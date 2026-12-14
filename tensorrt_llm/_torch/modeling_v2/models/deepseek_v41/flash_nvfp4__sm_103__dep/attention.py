@@ -15,22 +15,14 @@ device tables (rewritten before each replay).
 
 import collections
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention import (
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
     csa2_gen_fmha as _gen_fmha,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_gen_fmha import (
-    csa2_gen_fmha_decode,
-    csa2_gen_fmha_supported,
-    csa2_gen_fmha_tile,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
-    csa2_rms_norm_mxfp8,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16_lowm_proj import (
     csa2_bf16_lowm_proj,
@@ -45,6 +37,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_comp
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_consumer_schedule import (
     csa2_consumer_schedule,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_gen_fmha import (
+    csa2_gen_fmha_decode,
+    csa2_gen_fmha_supported,
+    csa2_gen_fmha_tile,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_decode import (
     csa2_indexer_topk_decode,
@@ -69,6 +66,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_quer
     csa2_query_gemm_rope,
     csa2_query_gemm_rope_prewarm,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
+    csa2_rms_norm_mxfp8,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows_io import (
     csa2_scatter_rows,
 )
@@ -78,7 +78,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_shared_stage,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
+    csa2_sparse_context,
     csa2_sparse_context_o_a_input,
+    csa2_sparse_context_supported,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
@@ -204,6 +206,7 @@ class StepCtx:
         None  # a generation step of mixed lengths (eager): each request's rows, host side
     )
     nctx: int = -1  # context rows of a step with context rows (they come first; the rest are generation rows); -1: all
+    mixed: bool = False  # one tile of a mixed step (`_mixed_tiles`): its context rows, or its generation rows (`paged`)
     cache: dict = field(default_factory=dict)  # pool / table lookups made this step
     swa: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
         None  # generation: (reads, writes, visible) of every layer
@@ -240,7 +243,7 @@ def _swa_plan(ctx: StepCtx, ratios) -> Tuple[torch.Tensor, torch.Tensor, torch.T
     (`reads [layers, n, 128]` rows each query attends, `writes [layers, n]` its own row, `visible [layers, n]`)."""
     if ctx.swa is None:
         tables = ctx.kvm.swa_tables
-        desc, ratio_t, floors = swa_table_static(tables, ratios)
+        desc, ratio_t, floors = swa_table_static(tables, ratios, ctx.cache if ctx.mixed else None)
         ctx.swa = csa2_swa_slots(
             ctx.pos, ctx.rid, tables, desc, ratio_t, floors[: ctx.nreq], _WINDOW_ROWS, _WINDOW_ROWS
         )
@@ -251,7 +254,7 @@ def _swa_write_rows(ctx: StepCtx, layer: int, ratios) -> torch.Tensor:
     """Context chunks: the flat SWA pool row of every query row's own position in `layer` (-1 = unmapped), from the same
     kernel as the generation plan but for one layer (a whole-model plan of a 32k-row chunk would be 1.4 GB)."""
     tables = ctx.kvm.swa_tables
-    desc, ratio_t, floors = swa_table_static(tables, ratios)
+    desc, ratio_t, floors = swa_table_static(tables, ratios, ctx.cache if ctx.mixed else None)
     sl = slice(layer, layer + 1)
     return csa2_swa_slots(
         ctx.pos,
@@ -315,7 +318,8 @@ def _owner_plan(ctx: StepCtx, sources, ratios) -> dict:
         tuple((t.data_ptr(), t.stride(0), t.shape[1]) for t in tables),
     )
     uniform_plans, mixed_plans = _owner_plans(ctx)
-    plans = uniform_plans if rows is None else mixed_plans
+    use_mixed = rows is not None or getattr(ctx, "mixed", False)
+    plans = mixed_plans if use_mixed else uniform_plans
     plan = plans.get(key)
     if plan is None:  # first use is an eager step (the engine warms up before capturing graphs)
         assert not torch.cuda.is_current_stream_capturing(), (
@@ -350,17 +354,16 @@ def _owner_plan(ctx: StepCtx, sources, ratios) -> dict:
             desc=owner_slot_descriptors(lengths, base, list(owners.values())),
             max_outputs=-(-next_n // 2),
         )
+    if use_mixed:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "a mixed-step or mixed-length generation tile runs eagerly"
+        )
+        mixed_plans.move_to_end(key)
+        while len(mixed_plans) > _MIXED_PLANS:
+            mixed_plans.popitem(last=False)
     if (
         rows is not None
     ):  # an eager step of mixed lengths: this step's rows per request (the engine's per-request lengths)
-        assert not torch.cuda.is_current_stream_capturing(), (
-            "a generation step of mixed lengths runs eagerly"
-        )
-        mixed_plans.move_to_end(key)
-        while (
-            len(mixed_plans) > _MIXED_PLANS
-        ):  # (an evicted plan's last use is on this stream, before this step)
-            mixed_plans.popitem(last=False)
         host = maybe_pin_memory(torch.tensor([0, *rows], dtype=torch.int32))
         host[1:] = host[1:].cumsum(0)
         plan["cu_seq"].copy_(host, non_blocking=True)
@@ -539,6 +542,93 @@ def _pool(ctx: StepCtx, layer: int, role: str) -> torch.Tensor:
     if key not in ctx.cache:
         ctx.cache[key] = ctx.kvm.pool(layer, role)
     return ctx.cache[key]
+
+
+class _KvRows:
+    """The step's KV for the request rows `[r0, r1)` (a mixed step's context or generation requests): the same pools,
+    those requests' rows of the step tables (the engine's tables, rows in request order)."""
+
+    def __init__(self, kvm, r0: int, r1: int):
+        self.inner, self.r0, self.r1 = kvm, r0, r1
+        self.kvm = kvm.kvm
+        self.swa_tables = kvm.swa_tables[:, r0:r1]
+
+    def pool(self, layer: int, role: str) -> torch.Tensor:
+        return self.inner.pool(layer, role)
+
+    def step_table(self, layer: int, role: str, nreq: int) -> torch.Tensor:
+        return self.inner.step_table(layer, role, self.r1)[self.r0 : self.r0 + nreq]
+
+
+def _mixed_tiles(ctx: StepCtx) -> Tuple[StepCtx, StepCtx]:
+    """A mixed step (context rows first, then generation rows), split as the engine's CSA2 module splits it: the
+    context requests' rows as a context chunk of their own, the generation requests' rows as a generation step of their
+    own (device-side lengths, the paged indexer, the fused decode), each on its requests' table rows."""
+    key = ("mixed", id(ctx.pos), id(ctx.floor), ctx.published, ctx.nctx)
+    hit = ctx.cache.get(key)
+    if hit is None:
+        nc, n = ctx.nctx, ctx.pos.shape[0]
+        segs_c = [s for s in ctx.segs if s[1] <= nc]
+        gen = ctx.segs[len(segs_c) :]
+        r0 = gen[0][2] if gen else ctx.nreq
+        assert all(t0 >= nc for t0, _, _, _ in gen) and all(r < r0 for _, _, r, _ in segs_c), (
+            "a mixed step's context requests come first, in table order"
+        )
+        assert [r for _, _, r, _ in gen] == list(range(r0, ctx.nreq)), (
+            "the generation requests fill the table's last rows"
+        )
+        rows = [t1 - t0 for t0, t1, _, _ in gen]
+        assert sum(rows) == n - nc, "every generation row belongs to a generation request"
+        uniform = len(set(rows)) == 1
+        tile = dict(topk=None, cands=None, swa=None, nctx=-1, mixed=True)
+        fl = ctx.floor
+        c = replace(
+            ctx,
+            pos=ctx.pos[:nc],
+            rid=ctx.rid[:nc],
+            cs=ctx.cs[:nc],
+            ce=ctx.ce[:nc],
+            segs=segs_c,
+            kvm=_KvRows(ctx.kvm, 0, r0),
+            nreq=r0,
+            paged=False,
+            uniform=False,
+            rows=None,
+            cache={},
+            floor=None if fl is None else fl[:nc],
+            hist_end=None if ctx.hist_end is None else ctx.hist_end[:r0],
+            **tile,
+        )
+        g = replace(
+            ctx,
+            pos=ctx.pos[nc:].contiguous(),
+            rid=(ctx.rid[nc:] - r0).contiguous(),
+            cs=ctx.cs[nc:].contiguous(),
+            ce=ctx.ce[nc:].contiguous(),
+            segs=[],
+            kvm=_KvRows(ctx.kvm, r0, ctx.nreq),
+            nreq=ctx.nreq - r0,
+            paged=True,
+            uniform=uniform,
+            rows=None if uniform else tuple(rows),
+            cache={},
+            floor=None if fl is None else fl[nc:].contiguous(),
+            hist_end=None,
+            **tile,
+        )
+        hit = ctx.cache[key] = (c, g)
+    return hit
+
+
+def _compressor_source(layer, x):
+    """Owner layers: the compressor's bf16 projection of `x` (`wkv_gate` at ratio 2)."""
+    if layer.ratio == 2:
+        # MV2-EXCEPTION(modelcore): the bf16 value | gate weight is built at the layer's first forward (an eager
+        # step), as `_prep_projections`: the layer has no load hook of its own; built once, never rebuilt.
+        if layer.c_wkvg_bf16 is None:
+            layer.c_wkvg_bf16 = torch.cat([layer.c_wkv, layer.c_wgate], 0).to(torch.bfloat16)
+        return csa2_bf16_lowm_proj(x, layer.c_wkvg_bf16)
+    return csa2_bf16_lowm_proj(x, layer.c_wkv)
 
 
 class _Attention(nn.Module):
@@ -825,24 +915,172 @@ class _Attention(nn.Module):
     def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
         """`x_mxfp8`: `x` already quantized by its producer (the mHC boundary), for the quantized q_a | kv GEMM. The
         engine's kernels only (all 64 heads on every rank under attention DP)."""
+        n = x.shape[0]
+        if not ctx.paged and 0 < ctx.nctx < n:
+            return self._forward_mixed(x, ctx, x_mxfp8)
         return self._forward_fused(x, ctx, x_mxfp8)
 
-    def _compress(self, ctx, x, pos):
+    def _forward_mixed(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+        """A mixed step (context rows first, then generation rows) as the engine's CSA2 module runs it: project every
+        row once, split only the store + indexer + attention by phase (`_mixed_tiles`), then project O once."""
+        c, g = _mixed_tiles(ctx)
+        pos, n, nc, dev = ctx.pos, x.shape[0], ctx.nctx, x.device
+        rope_q = csa2_stock_rope_table(ctx.rope[1 if self.ratio else 0])
+        if self.w_qkv is None:
+            self._prep_projections(dev)
+        qr_raw, kv_raw = csa2_mxfp8_linear(
+            x, self.w_qkv, self.w_qkv_s, self.sw["qkv"], self.alpha, self.q_rank, x_mxfp8=x_mxfp8
+        )
+        qn = None
+        if (
+            n >= _QUERY_ROPE_GEMM_MIN_ROWS
+            and nc >= _QUERY_ROPE_GEMM_MIN_ROWS
+            and self.hd == 512
+            and self.rd == 64
+        ):
+            q, qn = csa2_query_gemm_rope(
+                qr_raw, (self.q_norm, self.eps), self.wq_b, self.sw["q_b"], self.alpha, pos, rope_q
+            )
+        else:
+            q = csa2_mxfp8_linear(
+                qr_raw,
+                self.wq_b,
+                self.wq_b_s,
+                self.sw["q_b"],
+                self.alpha,
+                0,
+                (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
+                (self.q_norm, self.eps),
+            )
+        q = q.view(n, self.hl, self.hd)
+        index_q = w = src = None
+        if self.ratio and self.is_index_source:
+            rope_c = csa2_stock_rope_table(ctx.rope[1])
+            index_q = csa2_mxfp8_linear(
+                qr_raw,
+                self.i_wq_b,
+                self.i_wq_b_s,
+                self.sw["i_q_b"],
+                self.alpha,
+                0,
+                (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
+                None if qn is not None else (self.q_norm, self.eps),
+                qn,
+            ).view(n, self.index_heads, self.index_hd)
+            w = self._index_weights(x)
+        if self.ratio and self.is_owner and not ctx.published:
+            src = _compressor_source(self, x)
+        rows = (slice(0, nc), slice(nc, n))
+        att = [
+            self._mixed_tile(
+                t,
+                x[r],
+                q[r],
+                kv_raw[r],
+                None if index_q is None else index_q[r],
+                None if w is None else w[r],
+                None if src is None else src[r],
+                rope_q,
+            )
+            for t, r in zip((c, g), rows)
+        ]
+        att = torch.cat(att)
+        return csa2_o_projection(
+            att.view(n, -1),
+            pos,
+            rope_q,
+            self.o_a_w,
+            self.o_a_sf,
+            self.o_a_mx,
+            self.wo_b,
+            self.sw["o_b"],
+            self.alpha,
+        )
+
+    def _mixed_tile(self, t: StepCtx, x, q, kv_raw, index_q, w, src, rope_q) -> torch.Tensor:
+        """One phase of a mixed step (`t`: its context or generation tile) on the step's projections of its rows."""
+        L, pos, n, dev = self.layer, t.pos, x.shape[0], x.device
+        rope_c = csa2_stock_rope_table(t.rope[1]) if self.ratio else None
+        swa_pool = _pool(t, L, SWA).view(-1, 528)
+        shared = (
+            not t.paged
+            and self.hl == 64
+            and self.window == 128
+            and csa2_sparse_context_supported(dev)
+            and _shared_bank_fits(t, self.window, self.ratio, self.index_topk, n)
+        )
+        plan = stage = None
+        if t.paged:
+            reads, writes, visible = _swa_plan(t, self.ratios)
+            swa_slots, swa_target = writes[L], swa_pool
+        elif shared:
+            plan = _shared_plan(t, self.window, self.ratio)
+            swa_slots, swa_target = plan.local_slot, _shared_local(t, plan.local_rows)
+        else:
+            swa_addr = _swa_write_rows(t, L, self.ratios)
+            keep = torch.ones(n, dtype=torch.bool, device=dev)
+            stage = torch.empty(n, 528, dtype=torch.uint8, device=dev)
+            swa_slots, swa_target = torch.arange(n, device=dev), stage
+        swa = (swa_target, swa_slots, kv_raw, (self.kv_norm, self.eps), (pos, rope_q, self.rd))
+        main = index = None
+        if src is not None:
+            lat, k_raw, addr, first = self._compress(t, x, pos, src)
+            main = (_pool(t, L, GLOBAL).view(-1, 288), addr, lat, None, (first, rope_c, self.rd))
+            index = (
+                _pool(t, L, INDEX),
+                addr,
+                k_raw,
+                (self.i_knorm, self.eps),
+                (first, rope_c, self.rd),
+            )
+        packed_q = csa2_store_rows(swa, main, index, index_q)
+        if stage is not None:
+            csa2_scatter_rows(_pool(t, L, SWA), swa_addr, stage, keep)
+        if plan is not None:
+            csa2_local_window(swa_target, _pool(t, L, SWA), _table(t, L, SWA), plan.hist, plan.keep)
+        main_pool = main_table = topk = None
+        if self.ratio:
+            if self.is_index_source:
+                self._index_topk(t, x, packed_q, pos, w)
+            o = self.owner
+            main_pool, main_table, topk = _pool(t, o, GLOBAL), _table(t, o, GLOBAL), t.topk
+        if plan is not None:
+            _note(self, t, "shared_context", "fused-rows")
+            return self._shared_context(t, q, plan, swa_target, main_pool, main_table, topk, rope_q)
+        _note(self, t, "sparse_decode", "fused-rows")
+        slots = (reads[L], visible[L]) if t.paged else (None, None)
+        return csa2_sparse_decode(
+            _sparse_workspace(dev),
+            q,
+            self.attn_sink,
+            pos,
+            t.rid,
+            _pool(t, L, SWA),
+            _table(t, L, SWA),
+            self.window,
+            self.scale,
+            main_pool,
+            main_table,
+            topk,
+            self.ratio,
+            stage,
+            None if t.paged else t.cs,
+            *slots,
+            floor=t.floor,
+            req_cs=None if t.paged or t.floor is None else _req_cs(t),
+        )
+
+    def _compress(self, ctx, x, pos, src=None):
         """Owner layers: this step's pooled latent rows (normalised, not rotated), their index-key projection, the flat
         GLOBAL pool row each is published at and the first position of its pair: the engine's compressor
-        (`CSA2Compressor.project`: `csa2_compressor_project` over the bf16 projection) on the step's compressed groups
-        (`_owner_plan`), for generation steps and context chunks alike."""
+        (`CSA2Compressor.project`: `csa2_compressor_project` over the bf16 projection, `src` when already made) on the
+        step's compressed groups (`_owner_plan`), for generation steps and context chunks alike."""
         L = self.layer
         plan = _owner_plan(ctx, self.sources, self.ratios)
         _, slots, first, _, _, starts, ends, cu_comp = plan["owners"][L]
+        if src is None:
+            src = _compressor_source(self, x)
         if self.ratio == 2:
-            # MV2-EXCEPTION(modelcore): the bf16 value | gate weight is built at the layer's first forward (an eager
-            # step), as `_prep_projections`: the layer has no load hook of its own; built once, never rebuilt.
-            if self.c_wkvg_bf16 is None:  # (first use is an eager step; no fp32 concat is kept)
-                self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
-            src = csa2_bf16_lowm_proj(
-                x, self.c_wkvg_bf16
-            )  # the engine's `bf16_projection` of `wkv_gate`
             state = (
                 _pool(ctx, L, COMP_KV),
                 _pool(ctx, L, COMP_SCORE),
@@ -850,7 +1088,6 @@ class _Attention(nn.Module):
                 _table(ctx, L, COMP_SCORE),
             )
         else:
-            src = csa2_bf16_lowm_proj(x, self.c_wkv)
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
         lat, k_raw = csa2_compressor_project(
             src,
@@ -1318,6 +1555,8 @@ class _Attention(nn.Module):
         q_scale = (
             None if q.dtype == torch.float8_e4m3fn else q_scale
         )  # an E4M3 query is already at unit scale
+        if ctx.mixed:
+            return csa2_sparse_context(q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink)
         data, scale = csa2_sparse_context_o_a_input(
             q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
         )

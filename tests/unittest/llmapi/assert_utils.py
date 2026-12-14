@@ -14,7 +14,8 @@ class DelayedAssert:
         self.store_stack = store_stack
 
     def add(self, result: bool, msg: str) -> None:
-        self.assertions.append((bool(result), str(msg), traceback.format_stack()))
+        stack = traceback.format_stack() if self.store_stack else []
+        self.assertions.append((bool(result), str(msg), stack))
 
     def get_msg(self) -> str:
         ret = ["Some assertions failed:"]

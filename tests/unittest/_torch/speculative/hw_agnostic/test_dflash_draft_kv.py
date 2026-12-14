@@ -141,6 +141,7 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     worker._ctx_base_host = [0, 0, 0]
     worker._ctx_len = torch.zeros(3, dtype=torch.long)
     worker._ctx_base_pages = torch.zeros(3, dtype=torch.long)
+    worker._ctx_paged = False
     warnings = []
     monkeypatch.setattr(dflash.logger, "warning", warnings.append)
 
@@ -510,7 +511,7 @@ def test_prepare_reseeds_the_slots_of_a_cuda_graph_warmup_batch(
 
     metadata = object.__new__(DFlashSpecMetadata)
     metadata._batch_indices_buffer = _Buffer()
-    metadata._dflash_worker = worker
+    setattr(metadata, "_dflash_worker", worker)
     metadata.request_ids = [7, 8]
     metadata.num_generations = 2
     metadata.seq_lens = [2, 2]
