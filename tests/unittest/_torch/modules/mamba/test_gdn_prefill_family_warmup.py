@@ -14,7 +14,7 @@
 # limitations under the License.
 """Triton specialization-family tripwire for the GDN prefill elementwise kernels.
 
-The GDN-prefill family warmup in ``model_engine._run_mamba_hybrid_warmup``
+The GDN-prefill family warmup in ``GDNMambaMetadata.extra_warmup_shapes``
 relies on Triton's int-arg
 specialization policy: kernels re-JIT once per family (``==1`` / ``%16==0`` /
 other) of the packed prefill token count (and the strides equal to it), plus
@@ -22,7 +22,7 @@ the ``HAS_DECODE`` constexpr fork of ``_fused_gdn_post_conv_kernel`` — NOT per
 exact token count. This test warms one representative per family combo and
 asserts that other token counts in the same families are then compile-free.
 If a Triton upgrade changes the specialization policy, this fails and the
-warmup shape list in ``_run_mamba_hybrid_warmup`` must be revisited.
+warmup shape list in ``GDNMambaMetadata.extra_warmup_shapes`` must be revisited.
 
 NB: the tripwire is strongest when this file runs in a fresh process (Triton's
 in-process kernel cache is shared with any earlier test that compiled these
