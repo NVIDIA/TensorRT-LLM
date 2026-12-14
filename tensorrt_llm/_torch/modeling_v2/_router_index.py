@@ -153,17 +153,21 @@ def recurrent_state_specs(*architectures: str):
     return register
 
 
-def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
-    """The recurrent state a family declares for a checkpoint without a built-in model.
-
-    Returns ``None`` when no family declares one for ``architectures[0]``.
-    """
+def _get_recurrent_state_spec_provider(pretrained_config):
     architectures = getattr(pretrained_config, "architectures", None)
     if not architectures:
         return None
     from . import models  # noqa: F401
 
-    declare = _RECURRENT_STATE_SPECS.get(architectures[0])
+    return _RECURRENT_STATE_SPECS.get(architectures[0])
+
+
+def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
+    """The recurrent state a family declares for a checkpoint without a built-in model.
+
+    Returns ``None`` when no family declares one for ``architectures[0]``.
+    """
+    declare = _get_recurrent_state_spec_provider(pretrained_config)
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)

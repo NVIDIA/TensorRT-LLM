@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     MultimodalEncoderRequestError,
     MultimodalEncoderRequestState,
+    executor_request_to_llm_request,
     get_mm_items_for_chunk,
     get_multimodal_encoder_token_lengths,
     initialize_multimodal_encoder_request,
@@ -40,6 +41,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     is_multimodal_encoder_ready,
     release_consumed_mm_items,
 )
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     MultimodalEagerEncoderScheduler,
@@ -52,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Sched
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import ContextPhaseParams, FinishReason, Request, RequestType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalEncoderProgress,
@@ -1149,7 +1151,7 @@ def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tok
     return make_partial_executor(
         _mm_encoder_item_scheduling_enabled=True,
         max_num_active_requests=8,
-        scheduler=SimpleNamespace(context_chunk_unit_size=None, prepares_future_items=False),
+        scheduler=_scheduler(max_batch_size=max_batch_size, max_num_tokens=max_num_tokens),
         model_engine=SimpleNamespace(
             encoder_batch_size=max_batch_size,
             encoder_max_num_tokens=max_num_tokens,
@@ -1158,20 +1160,94 @@ def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tok
     )
 
 
-def _waiting_item(request_id, costs=None):
+def _waiting_item(
+    request_id: int,
+    costs: list[int] | None = None,
+    *,
+    request_type: RequestType = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+) -> RequestQueueItem:
     multimodal_data = None
     if costs is not None:
         multimodal_data = {
+            "image": {"pixel_values": torch.empty(len(costs), 1)},
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 item_refs=[("image", item_idx) for item_idx in range(len(costs))],
                 encoder_token_lengths=costs,
                 output_embedding_lengths=[1] * len(costs),
             ),
         }
-    return RequestQueueItem(
-        request_id,
-        make_llm_request(request_id, multimodal_data=multimodal_data),
+    request = Request(
+        input_token_ids=[1, 2, 3],
+        max_tokens=2,
+        type=request_type,
+        context_phase_params=(
+            ContextPhaseParams([4], request_id, None, None, None, None)
+            if request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
+            else None
+        ),
     )
+    return RequestQueueItem(
+        request_id, ExecutorRequest(request, PythonRequestInputs(multimodal_data=multimodal_data))
+    )
+
+
+def test_mm_admission_generation_only_leaves_capacity_in_fcfs_order() -> None:
+    gen_only = RequestType.REQUEST_TYPE_GENERATION_ONLY
+    waiting = FCFSWaitingQueue(
+        [
+            _waiting_item(1, [4], request_type=gen_only),
+            _waiting_item(2, [4]),
+            _waiting_item(3, [1]),
+            _waiting_item(4, [1], request_type=gen_only),
+        ]
+    )
+    executor = _executor_for_mm_admission([], max_batch_size=1, max_num_tokens=4)
+
+    admitted, _ = executor._pop_from_waiting_queue(waiting, 0)
+
+    assert [item.id for item in admitted] == [1, 2]
+    assert [item.id for item in waiting] == [3, 4]
+
+
+@pytest.mark.parametrize(
+    ("state", "chunk_unit"),
+    [
+        (LlmRequestState.DISAGG_GENERATION_INIT, None),
+        (LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS, None),
+        (LlmRequestState.GENERATION_IN_PROGRESS, 4),
+        (LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, None),
+        (LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, 4),
+    ],
+)
+def test_mm_admission_charges_active_request_only_during_local_prefill(
+    state: LlmRequestState, chunk_unit: int | None
+) -> None:
+    parked_context = state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+    request_type = (
+        RequestType.REQUEST_TYPE_CONTEXT_ONLY
+        if parked_context
+        else RequestType.REQUEST_TYPE_GENERATION_ONLY
+    )
+    item = _waiting_item(1, [4], request_type=request_type)
+    assert item.request is not None
+    active = executor_request_to_llm_request(item.id, item.request, [], False)
+    initialize_multimodal_encoder_request(active, max_num_tokens=4)
+    active.state = state
+    if state == LlmRequestState.GENERATION_IN_PROGRESS:
+        active.context_current_position = active.prompt_len
+    executor = _executor_for_mm_admission([active], max_batch_size=1, max_num_tokens=4)
+    executor.scheduler.context_chunk_unit_size = chunk_unit
+    waiting = FCFSWaitingQueue([_waiting_item(2, [4])])
+
+    admitted, _ = executor._pop_from_waiting_queue(waiting, 1)
+    assert [entry.id for entry in admitted] == [2]
+
+    if parked_context:
+        active.state = LlmRequestState.CONTEXT_INIT
+        waiting = FCFSWaitingQueue([_waiting_item(3, [4])])
+        admitted, _ = executor._pop_from_waiting_queue(waiting, 1)
+        assert not admitted
+        assert [entry.id for entry in waiting] == [3]
 
 
 def test_mm_admission_does_not_charge_ready_active_request():
@@ -1634,6 +1710,32 @@ def _make_v2_request(request_id, prompt_len, item_rows=()):
         embedding_lengths=item_rows,
         prompt_len=prompt_len,
     )
+
+
+def test_eager_scheduler_skips_request_loading_a_kv_prefix() -> None:
+    scheduler, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=10,
+        max_num_tokens=10,
+        encoder_max_num_tokens=4,
+        encoder_batch_size=1,
+        scheduler_cls=MultimodalEagerEncoderScheduler,
+        context_chunk_unit_size=10,
+    )
+    active = make_mm_request(1, [4])
+    active.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+
+    output = scheduler.schedule_request([active], set())
+
+    assert output.context_requests == []
+    assert output.scheduled_mm_encoder_items is None
+    assert active.py_mm_encoder_state is not None
+    assert active.py_mm_encoder_state.item_cache_keys == [None]
+
+    executor = _executor_for_mm_admission([active], max_batch_size=1, max_num_tokens=4)
+    executor.scheduler = scheduler
+    waiting = FCFSWaitingQueue([_waiting_item(2, [4])])
+    admitted, _ = executor._pop_from_waiting_queue(waiting, 1)
+    assert [entry.id for entry in admitted] == [2]
 
 
 def test_default_wrapper_accepts_retiring_receive_probe_with_v1_scheduler() -> None:

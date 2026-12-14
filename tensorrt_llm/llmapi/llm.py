@@ -83,6 +83,55 @@ from .utils import (append_docstring, exception_handler, logger_debug,
                     set_api_status)
 
 
+def _handoff_exports(
+        handoff: Optional[DisaggregatedParams]) -> list[dict[str, Any]]:
+    """Return the non-null IPC handle dicts carried by a handoff."""
+    if handoff is None:
+        return []
+    return [
+        handle for handle in (*(handoff.multimodal_embedding_handles or ()),
+                              handoff.mrope_position_ids_handle,
+                              handoff.mrope_position_deltas_handle)
+        if handle is not None
+    ]
+
+
+def _release_unsubmitted_exports(
+        multimodal_params: Optional[MultimodalParams],
+        handoff: Optional[DisaggregatedParams]) -> None:
+    """Release exports when frontend setup fails before ``_executor.generate_async``.
+
+    Detaches exports owned by ``multimodal_params`` first so subsequent cleanup
+    is idempotent, then matches them one-for-one against ``handoff`` so
+    duplicate independent exports (e.g. two CPU handles for the same view) each
+    receive their own release while an export shared across both views is
+    released once.
+    """
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    detached: list[dict[str, Any]] = []
+    if multimodal_params is not None:
+        try:
+            detached = multimodal_params._detach_handles()
+        except Exception as error:
+            logger.error(
+                f"Failed to detach unsubmitted request exports: {error}")
+    unmatched = list(detached)
+    handles = list(detached)
+    for handle in _handoff_exports(handoff):
+        for idx, owned in enumerate(unmatched):
+            if handle is owned or handle == owned:
+                unmatched.pop(idx)
+                break
+        else:
+            handles.append(handle)
+    for handle in handles:
+        try:
+            SharedTensorContainer.release_dict(handle)
+        except Exception as error:
+            logger.error(
+                f"Failed to release an unsubmitted request export: {error}")
+
+
 class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
     """The output data of a completion request to the LLM.
 
@@ -962,6 +1011,21 @@ class BaseLLM:
                 raise ValueError(
                     f"priority must be a float in [0.0, 1.0], got {priority}")
 
+        if (len(request_inputs_list) > 1
+                and isinstance(disaggregated_params, DisaggregatedParams)
+                and _handoff_exports(disaggregated_params)):
+            raise ValueError(
+                "Batched generate() requires one DisaggregatedParams per "
+                "prompt when carrying multimodal IPC handles.")
+        if (isinstance(disaggregated_params, Sequence)
+                and not isinstance(disaggregated_params, (str, bytes))):
+            disaggregated_params = list(disaggregated_params)
+            if len(disaggregated_params) != len(request_inputs_list):
+                raise ValueError(
+                    f"disaggregated_params length ({len(disaggregated_params)}) "
+                    f"does not match number of prompts ({len(request_inputs_list)})"
+                )
+
         futures = []
         for i, request_input in enumerate(request_inputs_list):
             future = self.generate_async(
@@ -1031,108 +1095,142 @@ class BaseLLM:
 
         Returns:
             tensorrt_llm.llmapi.llm.RequestOutput: The output data of the completion request to the LLM.
+
+        Note:
+            If this call raises during frontend setup before submitting to the executor,
+            the multimodal exports carried by ``disaggregated_params`` (or
+            ``inputs.multimodal_params``) are released; do not resubmit or release them.
         """
-        if self._encode_only:
-            raise RuntimeError(
-                "generate_async() is not available when encode_only=True. "
-                "Use llm.encode() for encoder-only models.")
+        multimodal_params = (inputs.multimodal_params if isinstance(
+            inputs, PreprocessedInputs) else None)
+        try:
+            if self._encode_only:
+                raise RuntimeError(
+                    "generate_async() is not available when encode_only=True. "
+                    "Use llm.encode() for encoder-only models.")
 
-        # Check if the worker is shutting down
-        if self._executor is None or self._executor.is_shutdown():
-            raise RuntimeError("LLM is shutting down")
+            # Check if the worker is shutting down
+            if self._executor is None or self._executor.is_shutdown():
+                raise RuntimeError("LLM is shutting down")
 
-        sampling_params = self._prepare_sampling_params(sampling_params)
+            sampling_params = self._prepare_sampling_params(sampling_params)
 
-        # With pytorch backend, py_executor has logic to handle max_tokens of 1,
-        # so set to 1 to avoid allocating unnecessary KV cache blocks for single request
-        is_ctx_only = disaggregated_params is not None and disaggregated_params.request_type == "context_only"
-        is_gen_only = disaggregated_params is not None and disaggregated_params.request_type == "generation_only"
+            # With pytorch backend, py_executor has logic to handle max_tokens of 1,
+            # so set to 1 to avoid allocating unnecessary KV cache blocks for single request
+            is_ctx_only = disaggregated_params is not None and disaggregated_params.request_type == "context_only"
+            is_gen_only = disaggregated_params is not None and disaggregated_params.request_type == "generation_only"
 
-        if is_ctx_only:
-            sampling_params.max_tokens = 1
-            self._configure_bart_decoder_prefix(sampling_params)
+            if is_ctx_only:
+                sampling_params.max_tokens = 1
+                self._configure_bart_decoder_prefix(sampling_params)
 
-        prompt_embeds = None
-        if isinstance(inputs,
-                      dict) and (inputs.get("prompt_embeds") is not None or
-                                 inputs.get("prompt_embeds_mask") is not None):
-            inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+            prompt_embeds = None
+            if isinstance(
+                    inputs,
+                    dict) and (inputs.get("prompt_embeds") is not None
+                               or inputs.get("prompt_embeds_mask") is not None):
+                inputs, prompt_embeds = self._split_prompt_embeds(inputs)
 
-        if isinstance(inputs, PreprocessedInputs):
-            prompt_token_ids = inputs.prompt_token_ids
-            prompt = None
-            multimodal_params = inputs.multimodal_params
-            if multimodal_params is not None:
-                self._validate_prepared_media(multimodal_params)
-            preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
-            if preprocessed_encoder_input_token_ids is not None:
-                preprocessed_encoder_input_token_ids = self._normalize_token_ids(
-                    preprocessed_encoder_input_token_ids,
-                    "inputs.encoder_input_token_ids")
-            encoder_input_token_ids = preprocessed_encoder_input_token_ids
-            if (encoder_input_token_ids is not None
-                    and self._is_encoder_decoder_model()):
-                prompt_token_ids = self._get_decoder_prompt_token_ids(
-                    sampling_params)
-        else:
-            (prompt_token_ids, prompt, multimodal_params,
-             encoder_input_token_ids) = self._preprocess(
-                 inputs,
-                 sampling_params,
-                 disaggregated_params,
-             )
+            if isinstance(inputs, PreprocessedInputs):
+                prompt_token_ids = inputs.prompt_token_ids
+                prompt = None
+                if multimodal_params is not None:
+                    self._validate_prepared_media(multimodal_params)
+                preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
+                if preprocessed_encoder_input_token_ids is not None:
+                    preprocessed_encoder_input_token_ids = self._normalize_token_ids(
+                        preprocessed_encoder_input_token_ids,
+                        "inputs.encoder_input_token_ids")
+                encoder_input_token_ids = preprocessed_encoder_input_token_ids
+                if (encoder_input_token_ids is not None
+                        and self._is_encoder_decoder_model()):
+                    prompt_token_ids = self._get_decoder_prompt_token_ids(
+                        sampling_params)
+            else:
+                (prompt_token_ids, prompt, multimodal_params,
+                 encoder_input_token_ids) = self._preprocess(
+                     inputs,
+                     sampling_params,
+                     disaggregated_params,
+                 )
 
-        if prompt_embeds is not None:
-            if multimodal_params is not None:
-                multimodal_input = multimodal_params.multimodal_input
-                spans = ((multimodal_item_spans(multimodal_input),
-                          multimodal_run_spans(multimodal_input))
-                         if multimodal_input is not None else ([], []))
-                prompt_embeds = remap_prompt_embeds(prompt_embeds,
-                                                    inputs["prompt_token_ids"],
-                                                    prompt_token_ids, *spans)
-        if is_gen_only and disaggregated_params.prompt_embeds is not None:
-            # The context result carries the identity; resent rows must match
-            # it, and the worker gets only the identity.
-            identity = disaggregated_params.prompt_embeds
-            if (prompt_embeds is not None
-                    and prompt_embeds.digest != identity.digest):
+            if prompt_embeds is not None:
+                if multimodal_params is not None:
+                    multimodal_input = multimodal_params.multimodal_input
+                    spans = ((multimodal_item_spans(multimodal_input),
+                              multimodal_run_spans(multimodal_input))
+                             if multimodal_input is not None else ([], []))
+                    prompt_embeds = remap_prompt_embeds(
+                        prompt_embeds, inputs["prompt_token_ids"],
+                        prompt_token_ids, *spans)
+            if is_gen_only and disaggregated_params.prompt_embeds is not None:
+                # The context result carries the identity; resent rows must match
+                # it, and the worker gets only the identity.
+                identity = disaggregated_params.prompt_embeds
+                if (prompt_embeds is not None
+                        and prompt_embeds.digest != identity.digest):
+                    raise ValueError(
+                        "prompt_embeds of a generation-only request must match "
+                        "the context request's.")
+                prompt_embeds = identity
+            elif (is_gen_only and prompt_embeds is not None
+                  and disaggregated_params.first_gen_tokens is not None):
+                # The context result came from a plain-token prompt.
                 raise ValueError(
                     "prompt_embeds of a generation-only request must match "
                     "the context request's.")
-            prompt_embeds = identity
-        elif (is_gen_only and prompt_embeds is not None
-              and disaggregated_params.first_gen_tokens is not None):
-            # The context result came from a plain-token prompt.
-            raise ValueError(
-                "prompt_embeds of a generation-only request must match "
-                "the context request's.")
 
-        if (not self.args.mm_encoder_only and disaggregated_params is not None
-                and disaggregated_params.multimodal_input_layout is not None):
-            disaggregated_params = replace(disaggregated_params,
-                                           multimodal_input_layout=None)
+            if (disaggregated_params is not None
+                    and disaggregated_params.mrope_position_ids_handle is None
+                    and disaggregated_params.mrope_position_deltas_handle
+                    is None and multimodal_params is not None
+                    and multimodal_params.multimodal_data is not None):
+                mrope_config = multimodal_params.multimodal_data.get(
+                    "mrope_config")
+                if isinstance(mrope_config, dict):
+                    mrope_position_ids = mrope_config.get("mrope_position_ids")
+                    mrope_position_deltas = mrope_config.get(
+                        "mrope_position_deltas")
+                    if (mrope_position_ids is not None
+                            and mrope_position_deltas is not None):
+                        # Copy before attaching mRoPE handles so P -> D propagation
+                        # never mutates a caller-owned DisaggregatedParams.
+                        disaggregated_params = replace(
+                            disaggregated_params,
+                            mrope_position_ids_handle=mrope_position_ids,
+                            mrope_position_deltas_handle=mrope_position_deltas,
+                        )
 
-        if (self.args.mm_encoder_only
-                and multimodal_params is not None and isinstance(
-                    self.input_processor, BaseMultimodalInputProcessor)):
-            encoder_layout = self.input_processor.get_disagg_prefill_inputs(
-                prompt_token_ids, multimodal_params)
-            if encoder_layout is not None:
-                disaggregated_params = replace(
-                    disaggregated_params or
-                    DisaggregatedParams(request_type="context_and_generation"),
-                    multimodal_input_layout=encoder_layout)
+            if (not self.args.mm_encoder_only
+                    and disaggregated_params is not None and
+                    disaggregated_params.multimodal_input_layout is not None):
+                disaggregated_params = replace(disaggregated_params,
+                                               multimodal_input_layout=None)
 
-        arrival_time = steady_clock_now(
-        ) if self.args.return_perf_metrics else None
+            if (self.args.mm_encoder_only
+                    and multimodal_params is not None and isinstance(
+                        self.input_processor, BaseMultimodalInputProcessor)):
+                encoder_layout = self.input_processor.get_disagg_prefill_inputs(
+                    prompt_token_ids, multimodal_params)
+                if encoder_layout is not None:
+                    disaggregated_params = replace(
+                        disaggregated_params or DisaggregatedParams(
+                            request_type="context_and_generation"),
+                        multimodal_input_layout=encoder_layout)
 
-        self._check_arguments(len(prompt_token_ids),
-                              sampling_params,
-                              is_gen_only=is_gen_only)
-        if _postproc_params:
-            _postproc_params.postproc_args.num_prompt_tokens = len(
-                prompt_token_ids)
+            arrival_time = steady_clock_now(
+            ) if self.args.return_perf_metrics else None
+
+            self._check_arguments(len(prompt_token_ids),
+                                  sampling_params,
+                                  is_gen_only=is_gen_only)
+            if _postproc_params:
+                _postproc_params.postproc_args.num_prompt_tokens = len(
+                    prompt_token_ids)
+        except BaseException:
+            _release_unsubmitted_exports(multimodal_params,
+                                         disaggregated_params)
+            raise
         result = self._executor.generate_async(
             prompt_token_ids,
             sampling_params=sampling_params,
@@ -1297,6 +1395,9 @@ class BaseLLM:
 
         multimodal_params = None
         prompt = None
+        # Only exports created here are released here; borrowed handoff
+        # exports stay with the caller's cleanup.
+        owns_exports = False
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
@@ -1423,23 +1524,7 @@ class BaseLLM:
                 else:
                     # Convert to shared tensor handle to reduce IPC overhead
                     multimodal_params.to_handle("multimodal_data")
-                    if (disaggregated_params is not None) and (
-                            "mrope_config"
-                            in multimodal_params.multimodal_data):
-                        # Propagate mRoPE handles during context-only P -> D so decode-only
-                        # can rebuild mrope_config without raw multimodal inputs.
-                        mrope_config = multimodal_params.multimodal_data[
-                            "mrope_config"]
-                        mrope_position_ids = mrope_config.get(
-                            "mrope_position_ids")
-                        mrope_position_deltas = mrope_config.get(
-                            "mrope_position_deltas")
-                        if (mrope_position_ids is not None
-                                and mrope_position_deltas is not None):
-                            disaggregated_params.mrope_position_ids_handle = (
-                                mrope_position_ids)
-                            disaggregated_params.mrope_position_deltas_handle = (
-                                mrope_position_deltas)
+                    owns_exports = True
         else:
             raise TypeError(
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
@@ -1457,6 +1542,8 @@ class BaseLLM:
                 # Feature-driven encoder but no features: reject now, before the
                 # request reaches the encoder step where feeding tokens as
                 # encoder input would fail the whole co-scheduled batch.
+                if owns_exports:
+                    multimodal_params.release_handles()
                 raise ValueError(
                     "This encoder-decoder model takes its encoder input from "
                     "multi_modal_data (e.g. audio), not from prompt tokens; "
@@ -1466,8 +1553,13 @@ class BaseLLM:
                 # feeds the encoder; the decoder starts from its start token
                 # plus any forced decoder prefix (e.g. BART forced BOS).
                 normalized_encoder_input_token_ids = prompt_token_ids
-                prompt_token_ids = self._get_decoder_prompt_token_ids(
-                    sampling_params)
+                try:
+                    prompt_token_ids = self._get_decoder_prompt_token_ids(
+                        sampling_params)
+                except BaseException:
+                    if owns_exports:
+                        multimodal_params.release_handles()
+                    raise
 
         return (prompt_token_ids, prompt, multimodal_params,
                 normalized_encoder_input_token_ids)
@@ -1490,14 +1582,22 @@ class BaseLLM:
         Returns:
             tensorrt_llm.llmapi.llm.PreprocessedInputs: A preprocessed-inputs object that can be
                 passed directly to :meth:`generate_async` as `inputs`.
+
+        Note:
+            If this call raises, the multimodal exports carried by
+            ``disaggregated_params`` are released; do not resubmit or release them.
         """
-        sampling_params = self._prepare_sampling_params(sampling_params)
-        (prompt_token_ids, _prompt, multimodal_params,
-         encoder_input_token_ids) = self._preprocess(
-             inputs,
-             sampling_params,
-             disaggregated_params,
-         )
+        try:
+            sampling_params = self._prepare_sampling_params(sampling_params)
+            (prompt_token_ids, _prompt, multimodal_params,
+             encoder_input_token_ids) = self._preprocess(
+                 inputs,
+                 sampling_params,
+                 disaggregated_params,
+             )
+        except BaseException:
+            _release_unsubmitted_exports(None, disaggregated_params)
+            raise
 
         return PreprocessedInputs(
             prompt_token_ids=prompt_token_ids,
