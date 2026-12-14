@@ -24,6 +24,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -809,6 +810,45 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_format", "dtype", "valid"),
+    [("HF", "fp8", False), ("beam_nvfp4", "auto", False), ("beam_nvfp4", "fp8", True)],
+)
+def test_beam_scale_file_launch_rules(
+    schemas: dict[str, dict], checkpoint_format: str, dtype: str, valid: bool
+) -> None:
+    config = {
+        "modeling_v2": "require",
+        "beam_kv_cache_scale_file": "scales.json",
+        "checkpoint_format": checkpoint_format,
+        "kv_cache_config": {"dtype": dtype},
+    }
+    assert Draft202012Validator(schemas[generator.SERVE_SCHEMA]).is_valid(config) == valid
+    disagg = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert disagg.is_valid(config) == valid
+    for section in ("context_servers", "generation_servers"):
+        assert disagg.is_valid({section: config}) == valid, section
+
+
+def test_beam_scale_file_inherits_worker_settings(schemas: dict[str, dict]) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    config: dict[str, Any] = {
+        "modeling_v2": "require",
+        "checkpoint_format": "beam_nvfp4",
+        "kv_cache_config": {"dtype": "fp8"},
+        "context_servers": {"beam_kv_cache_scale_file": "scales.json"},
+        "generation_servers": {"beam_kv_cache_scale_file": "scales.json"},
+    }
+    Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).validate(config)
+    workers = extract_disagg_cfg(**config).server_configs
+    assert len(workers) == 2
+    for worker in workers:
+        assert worker.other_args["checkpoint_format"] == "beam_nvfp4"
+        assert worker.other_args["kv_cache_config"]["dtype"] == "fp8"
+        assert worker.other_args["beam_kv_cache_scale_file"] == "scales.json"
 
 
 _DECO_FIELD_CASES = [

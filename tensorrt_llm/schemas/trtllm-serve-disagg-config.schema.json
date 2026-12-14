@@ -2519,6 +2519,32 @@
         {
           "if": {
             "properties": {
+              "beam_kv_cache_scale_file": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "beam_kv_cache_scale_file"
+            ]
+          },
+          "then": {
+            "properties": {
+              "checkpoint_format": {
+                "const": "beam_nvfp4"
+              },
+              "kv_cache_config": {
+                "properties": {
+                  "dtype": {
+                    "const": "fp8"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "kv_cache_config": {
                 "properties": {
                   "defer_generation_only_release": {
@@ -11790,6 +11816,32 @@
           "mm_encoder_only": {
             "not": {
               "const": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "beam_kv_cache_scale_file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "beam_kv_cache_scale_file"
+        ]
+      },
+      "then": {
+        "properties": {
+          "checkpoint_format": {
+            "const": "beam_nvfp4"
+          },
+          "kv_cache_config": {
+            "properties": {
+              "dtype": {
+                "const": "fp8"
+              }
             }
           }
         }
