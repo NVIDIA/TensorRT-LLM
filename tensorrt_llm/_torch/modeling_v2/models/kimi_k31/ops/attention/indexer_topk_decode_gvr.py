@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -177,6 +179,18 @@ def _split_launch(logits: torch.Tensor, top_k: int, max_seq_len: int) -> bool:
     return _gvr_host.varlen_launch_is_split(rows, npad, top_k, n_env, sms, sm_version)
 
 
+@functools.cache
+def _bounded_register_pool_supported(device_index: int | None) -> bool:
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    props = torch.cuda.get_device_properties(device_index)
+    return (props.major, props.minor, props.multi_processor_count) == (
+        10,
+        3,
+        152,
+    ) and get_env_enable_pdl()
+
+
 class IndexerTopkDecodeGvrPaged(OpWrapper):
     """The decode top-k rows as KV-pool rows, ready for the sparse MLA: row ``r``'s
     ``indexer_topk_decode_gvr`` selection in ascending column order, ``-1`` slots last, each column
@@ -224,6 +238,57 @@ class IndexerTopkDecodeGvrPaged(OpWrapper):
         stride_factor: int,
         layer_id: int,
     ) -> None:
+        if (
+            max_seq_len in (65_536, 98_304, 131_072)
+            and logits.is_cuda
+            and logits.device == indices.device == kv_lens.device == block_table.device
+            and block_size == 64
+            and next_n == 8
+            and tuple(indices.shape) == (8, 2048)
+            and logits.dtype == torch.float32
+            and logits.ndim == 2
+            and logits.shape[0] == 8
+            and (logits.data_ptr() | indices.data_ptr()) % 16 == 0
+            and logits.stride(1) == 1
+            and block_table.ndim == 2
+            and block_table.shape[0] >= 1
+            and tuple(kv_lens.shape) == (1,)
+            and kv_lens.dtype == indices.dtype == block_table.dtype == torch.int32
+            and indices.is_contiguous()
+            and block_table.is_contiguous()
+            and kv_lens.is_contiguous()
+            and _bounded_register_pool_supported(logits.device.index)
+        ):
+            row_stride = logits.stride(0)
+            if (
+                row_stride >= max_seq_len
+                and row_stride % 4 == 0
+                and logits.shape[1] >= max_seq_len
+                and logits.storage_offset() + 8 * row_stride
+                <= logits.untyped_storage().nbytes() // logits.element_size()
+            ):
+                from ...kernels.attention.gvr_topk_decode_regclus import get_compiled__regclus
+
+                vectors = max_seq_len // (8 * 1024 * 4)
+                select = get_compiled__regclus(
+                    (1024, vectors, 8, 2048),
+                    varlen=True,
+                    next_n=8,
+                    hint_free=True,
+                    adaptive_local=vectors == 4,
+                    use_pdl=True,
+                    pool_rows=True,
+                )
+                select(
+                    logits.as_strided((8, row_stride), (row_stride, 1)),
+                    block_table,
+                    kv_lens,
+                    indices,
+                    max_seq_len,
+                    stride_factor,
+                    layer_id * block_size,
+                )
+                return
         remap = (block_table, block_size, stride_factor, layer_id)
         if max_seq_len <= indices.shape[1] and _k31_short_row_topk(
             kv_lens, indices, next_n, max_seq_len, remap=remap

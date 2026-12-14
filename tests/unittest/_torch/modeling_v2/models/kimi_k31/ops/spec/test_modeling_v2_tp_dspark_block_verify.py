@@ -587,3 +587,106 @@ def test_certified_cells(cell) -> None:
     for r in range(tp_size):
         assert torch.equal(num_per_rank[r], ref_num), f"rank {r} num_accepted mismatch"
         assert torch.equal(acc_per_rank[r], ref_acc), f"rank {r} accepted_tokens mismatch"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("state", "peer_ready", "expected_vote", "use_context"),
+    [
+        ("stale_graph", True, False, False),
+        ("stale_window", True, False, False),
+        ("missing_metadata", True, False, False),
+        ("ready", True, True, True),
+        ("ready", False, True, False),
+        ("abandoned", True, False, False),
+        ("replaced", True, False, False),
+        ("strided", True, False, False),
+    ],
+)
+def test_nvfp4_drafter_agrees_before_reusing_verified_context(
+    monkeypatch, state, peer_ready, expected_vote, use_context
+):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep import (
+        modeling as nv,
+    )
+
+    worker = nv.K31DSparkWorker.__new__(nv.K31DSparkWorker)
+    worker.mapping = SimpleNamespace(tp_size=16, world_size=16, enable_attention_dp=False)
+    worker._ctx_unified_cache = False
+    worker._ctx_block_tables = None
+    worker._ctx_page_table = torch.empty((1, 2), dtype=torch.int32)
+    worker.spec_config = SimpleNamespace(max_draft_len=7)
+    monkeypatch.setattr(worker, "_can_use_fused_gqa_ctx_scatter", lambda *args: True)
+    monkeypatch.setattr(worker, "_has_unified_draft_cache", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    votes = []
+
+    def agree(ready):
+        votes.append(ready)
+        return ready and peer_ready
+
+    monkeypatch.setattr(worker, "_k31_common_head_context_path", agree)
+    feature = torch.empty(())
+    spec = SimpleNamespace(
+        runtime_draft_len=7, is_cuda_graph=True, get_hidden_states=lambda rows: feature
+    )
+    metadata = SimpleNamespace(num_seqs=1, num_contexts=0)
+    context = torch.zeros(1)
+    worker._k31_pending_head_context = (
+        None if state == "abandoned" else (object() if state == "replaced" else spec, context)
+    )
+    tokens = torch.zeros((1, 16), dtype=torch.int32)
+    tokens = tokens[:, ::2] if state == "strided" else tokens[:, :8]
+    if state == "stale_graph":
+        spec.is_cuda_graph = False
+    if state == "stale_window":
+        spec.runtime_draft_len = 6
+    if state == "missing_metadata":
+        spec = None
+    result = worker._k31_take_verified_context(metadata, spec, None, tokens, 8)
+    assert votes == [expected_vote]
+    assert worker._k31_pending_head_context is None
+    assert (result is context) == use_context
+
+
+@pytest.mark.cpu_only
+def test_hooked_decoder_forwards_local_feature_projection(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep import (
+        modeling,
+    )
+
+    captured = []
+    monkeypatch.setattr(modeling, "_run_tep_layer", lambda *args: captured.append(args))
+    receiver = object()
+    layer = SimpleNamespace()
+    modeling.K31Nvfp4DecoderLayer.forward(layer, None, None, 8, None, local_fc=receiver)
+    assert len(captured) == 1
+    assert captured[0][-1] is receiver
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for the local BF16 projection"
+)
+def test_local_drafter_fc_on_aligned_checkpoint_shard():
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Requires SM103")
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm import (
+        bf16_ar_push_gemm as push,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(210)
+    features = torch.randn((8, 4480), dtype=torch.bfloat16, device="cuda", generator=gen)[:, 2240:]
+    weight = torch.randn((7168, 2240), dtype=torch.bfloat16, device="cuda", generator=gen)
+    output = torch.empty((8, 7168), dtype=torch.bfloat16, device="cuda")
+    highest = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        expected = (features.float() @ weight.float().T).bfloat16().float()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = highest
+    push.run_bf16_gemm_local(features, weight, output)
+    relative_l2 = (output.float() - expected).norm() / expected.norm()
+    assert relative_l2.item() < 1e-3
+    misaligned = output.new_empty(output.numel() + 1)[1:].view_as(output)
+    with pytest.raises(ValueError, match="contiguous local destination"):
+        push.run_bf16_gemm_local(features, weight, misaligned)

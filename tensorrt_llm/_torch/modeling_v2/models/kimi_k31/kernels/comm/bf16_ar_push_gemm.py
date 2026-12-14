@@ -311,10 +311,12 @@ class Bf16ArPushGemmKernel:
         hidden_dim: int,
         world: int,
         one_shot: bool,
+        local_output: bool = False,
     ) -> None:
         self.hidden_dim = hidden_dim
         self.world = world
         self.one_shot = one_shot
+        self.local_output = local_output
         smem_bytes = min(
             _align_up(_smem_bytes(tactic, tactic.ab_stages), 1024) + 1024, _SMEM_CAPACITY_BYTES
         )
@@ -841,25 +843,33 @@ class Bf16ArPushGemmKernel:
         if split_rank == OWNER_RANK:
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
-            cur, _d, nbytes, _s = _lam.ld_volatile_v4(flags)
+            cur, nbytes = Int32(0), Int32(0)
+            if cutlass.const_expr(not self.local_output):
+                cur, _d, nbytes, _s = _lam.ld_volatile_v4(flags)
             for i in cutlass.range_constexpr(n_push_iters):
                 chunk = epi_tid + Int32(i * self.epilog_threads)
                 token = chunk // Int32(chunks_per_token)
                 column = (chunk - token * Int32(chunks_per_token)) * Int32(8)
                 tok = n_idx * Int32(self.cta_n) + token
                 if chunk < Int32(total_chunks) and tok < rows:
-                    dst_addrs[i] = _lam.push_slot(
-                        peer_ptrs,
-                        mc_base,
-                        cur,
-                        nbytes,
-                        tok,
-                        rank,
-                        m_idx * Int32(self.cta_m) + column,
-                        self.world,
-                        self.hidden_dim,
-                        self.one_shot,
-                    )
+                    if cutlass.const_expr(self.local_output):
+                        dst_addrs[i] = (
+                            gD_tile.iterator.toint()
+                            + cutlass.Int64(token * self.hidden_dim + column) * 2
+                        )
+                    else:
+                        dst_addrs[i] = _lam.push_slot(
+                            peer_ptrs,
+                            mc_base,
+                            cur,
+                            nbytes,
+                            tok,
+                            rank,
+                            m_idx * Int32(self.cta_m) + column,
+                            self.world,
+                            self.hidden_dim,
+                            self.one_shot,
+                        )
 
         _mbarrier_test_wait_cta(bar_mma_epilog, 0)
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
@@ -933,6 +943,11 @@ class Bf16ArPushGemmKernel:
                     )
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
+
+
+Bf16ArPushGemmKernel.kernel.set_name_prefix(
+    Bf16ArPushGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 #: TP32 (K = 384) tactics above 48 rows. cuBLAS runs these shapes as one whole-K kernel at every row count (no K
@@ -1170,10 +1185,16 @@ def _compiled(
     one_shot: bool,
     use_pdl: bool,
     device_index: int,
+    local_output: bool = False,
 ):
     device = torch.device("cuda", device_index)
     kernel = Bf16ArPushGemmKernel(
-        tactic=tactic, use_pdl=use_pdl, hidden_dim=n, world=world, one_shot=one_shot
+        tactic=tactic,
+        use_pdl=use_pdl,
+        hidden_dim=n,
+        world=world,
+        one_shot=one_shot,
+        local_output=local_output,
     )
     weight = torch.empty((n, k), dtype=torch.bfloat16, device=device)
     if tokens_row_stride == k:
@@ -1242,12 +1263,32 @@ def run_bf16_gemm_ar_push(
     """Push ``x @ weight^T`` (BF16 ``[M, N]``) into the Lamport slots of the next all-reduce on
     ``workspace`` (two-shot or ``one_shot`` transport); ``out`` (``[M, N]`` BF16, not written) is the
     all-reduce's output tensor, whose shape the kernel tiles. Check :func:`can_push` first."""
+    _run_bf16_projection(x, weight, out, workspace, one_shot, use_pdl, fused_attn_res)
+
+
+def run_bf16_gemm_local(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
+    """Write the same split-K BF16 partial as the row-parallel producer into rank-local memory."""
+    if (
+        not can_push(x, weight)
+        or weight.device != x.device
+        or out.device != x.device
+        or out.dtype != x.dtype
+        or out.shape != (x.shape[0], weight.shape[0])
+        or not out.is_contiguous()
+        or (x.data_ptr() | weight.data_ptr() | out.data_ptr()) % 32 != 0
+    ):
+        raise ValueError("Expected a supported BF16 projection and a contiguous local destination")
+    _run_bf16_projection(x, weight, out, None, False, False, False)
+
+
+def _run_bf16_projection(x, weight, out, workspace, one_shot, use_pdl, fused_attn_res):
     m, k = x.shape
     n = weight.shape[0]
     tactic = tactic_for(m, n, k, fused_attn_res=fused_attn_res and use_pdl and x.is_contiguous())
     if tactic is None or not 1 <= m <= MAX_M:
         raise ValueError(f"no tactic for M={m} N={n} K={k}")
-    _lam._check(workspace, m, n, one_shot)
+    if workspace is not None:
+        _lam._check(workspace, m, n, one_shot)
     if x.is_contiguous() and x.stride(0) != k:
         # PyTorch treats (1, K) slices with outer stride > K (e.g. hidden_states[:, slice]
         # on a 1-token prefill) as contiguous, but DLPack / CuTe mark_compact_shape_dynamic
@@ -1259,10 +1300,11 @@ def run_bf16_gemm_ar_push(
         n,
         k,
         tokens_row_stride,
-        workspace.world,
+        1 if workspace is None else workspace.world,
         bool(one_shot),
         bool(use_pdl),
         x.device.index,
+        local_output=workspace is None,
     )
     tokens_arg = (
         from_dlpack(x, assumed_align=32).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
@@ -1274,12 +1316,12 @@ def run_bf16_gemm_ar_push(
         tokens_arg,
         from_dlpack(out, assumed_align=32).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1)),
         Int32(m),
-        cutlass.Int64(workspace.peer_ptrs.data_ptr()),
-        cutlass.Int64(workspace.mc_base),
-        cutlass.Int64(workspace.flags.data_ptr()),
-        Int32(workspace.rank),
+        cutlass.Int64(0 if workspace is None else workspace.peer_ptrs.data_ptr()),
+        cutlass.Int64(0 if workspace is None else workspace.mc_base),
+        cutlass.Int64(0 if workspace is None else workspace.flags.data_ptr()),
+        Int32(0 if workspace is None else workspace.rank),
         _cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
     )
 
 
-__all__ = ["MAX_M", "can_push", "run_bf16_gemm_ar_push", "tactic_for"]
+__all__ = ["MAX_M", "can_push", "run_bf16_gemm_ar_push", "run_bf16_gemm_local", "tactic_for"]

@@ -43,7 +43,10 @@ def test_refit_and_length_binding(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @torch.no_grad()
-def test_fp4_weight_hints_preserve_bf16_projection_across_graph_replays(monkeypatch):
+@pytest.mark.parametrize("long_kda_capture", [False, True])
+def test_fp4_weight_hints_preserve_bf16_projection_across_graph_replays(
+    monkeypatch, long_kda_capture
+):
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("the eight-row weight prefetch serves SM103")
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.splitk_chunked import (
@@ -59,20 +62,28 @@ def test_fp4_weight_hints_preserve_bf16_projection_across_graph_replays(monkeypa
         run_chunked_splitk(x, weight.T, result, True, (128, 8, 4, 6))
 
     project()
-    expected = result.clone()
+    expected = torch.empty_like(result)
+    run_chunked_splitk(x, weight.T, expected, False, (128, 8, 4, 6))
+    assert torch.equal(result, expected)
     # Only these four expert IDs can be selected in this fixture.
     up = torch.zeros((4, 768, 1792), dtype=torch.uint8, device="cuda")
     record = hints.ExpertWeightHistory(weight, up, up)
     monkeypatch.setitem(hints._proj_histories, weight.data_ptr(), record)
+    record.long_kda_capture = long_kda_capture
     record.kv_lengths = torch.tensor([26374], device="cuda", dtype=torch.int32)
     record.entries[:4].copy_(
-        torch.tensor([9215, 8190, 7165, 6140], device="cuda", dtype=torch.int32)
+        torch.tensor([9215, 5118, 4093, 2044], device="cuda", dtype=torch.int32)
     )
     project()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         project()
     for length in (524288, 524289, 206085, 600000):
+        # The plain kernel uses the same FP32 partition, with no PDL
+        # or weight hints. Vary the live activations on every graph replay.
+        x.normal_(generator=generator)
+        run_chunked_splitk(x, weight.T, expected, False, (128, 8, 4, 6))
+        result.fill_(float("nan"))
         record.kv_lengths.fill_(length)
         graph.replay()
         assert torch.equal(result, expected)
@@ -103,7 +114,7 @@ def test_single_vector_graph_leaves_full_verify_headroom(monkeypatch):
         separate_full_index_band=True,
     )
     assert ctr is not None and base is not None
-    assert ctr.values(1, 7) == (0, 1, 2, 3, 4)
+    assert ctr.values(1, 7) == (0, 1, 5, 3, 4)
     assert base.values(1, 7) == (0, 1, 2, 3)
     assert ctr.values(2, 7) == base.values(2, 7)
     assert [ctr.of_step(1, 7, [n]) for n in (262136, 262137, 500000, 524280, 524281, 600000)] == [

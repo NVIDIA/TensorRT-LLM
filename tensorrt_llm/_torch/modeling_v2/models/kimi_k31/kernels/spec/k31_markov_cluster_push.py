@@ -435,6 +435,69 @@ def _mbar_wait_cluster_phase0(addr, *, loc=None, ip=None):
 
 
 @cute.jit
+def _tile_noise(
+    seed_ptr: Int64,
+    offset_ptr: Int64,
+    offset_delta: Int64,
+    req: Int32,
+    col_base: Int32,
+    v_c0: Int32,
+    is_greedy: Int32,
+) -> tuple[Float32, Float32, Float32, Float32]:
+    n0, n1, n2, n3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+    if is_greedy == Int32(0):
+        seed_lo, seed_hi = _split_i64_u32(_ld_i64(seed_ptr + Int64(req) * Int64(8)))
+        off_lo, off_hi = _split_i64_u32(_ld_i64(offset_ptr + Int64(req) * Int64(8)) + offset_delta)
+        pair_base = (col_base + v_c0) >> Int32(1)
+        n0, n1 = _philox4x32_gumbel_pair(seed_lo, seed_hi, pair_base, off_lo, off_hi)
+        n2, n3 = _philox4x32_gumbel_pair(seed_lo, seed_hi, pair_base + Int32(1), off_lo, off_hi)
+
+    return n0, n1, n2, n3
+
+
+@dsl_user_op
+def _warp_winner(value: Float32, token: Int32, *, loc=None, ip=None):
+    """NaNs rank first, ties use the lower token. Broadcast the original FP32 bits."""
+    # Float-flip is a total order on the nonzero, non-NaN values. Use a common
+    # key for both zeros and another above +inf for every NaN payload.
+    result = _asm(
+        llvm.StructType.get_literal([T.f32(), T.i32()]),
+        [_fv(value, loc=loc, ip=ip), _iv(token, loc=loc, ip=ip)],
+        """{
+        .reg .b32 raw, mag, flip, key, best, candidate, winner, votes, src;
+        .reg .pred p, selected;
+        mov.b32 raw, $2;
+        and.b32 mag, raw, 0x7fffffff;
+        shr.s32 flip, raw, 31;
+        or.b32 flip, flip, 0x80000000;
+        xor.b32 key, raw, flip;
+        setp.eq.u32 p, mag, 0;
+        selp.b32 key, 0x80000000, key, p;
+        setp.gt.u32 p, mag, 0x7f800000;
+        selp.b32 key, 0xffffffff, key, p;
+        redux.sync.max.u32 best, key, 0xffffffff;
+        setp.eq.b32 p, best, key;
+        selp.b32 candidate, $3, 0x7fffffff, p;
+        redux.sync.min.s32 winner, candidate, 0xffffffff;
+        setp.eq.and.b32 selected, winner, $3, p;
+        vote.sync.ballot.b32 votes, selected, 0xffffffff;
+        brev.b32 votes, votes;
+        clz.b32 src, votes;
+        shfl.sync.idx.b32 $0, raw, src, 31, 0xffffffff;
+        mov.b32 $1, winner;
+        }""",
+        "=&f,=&r,f,r",
+        se=True,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
 def _score_warp(
     b0,
     b1,
@@ -453,10 +516,14 @@ def _score_warp(
     inv_t,
     logits_bf16: cutlass.Constexpr,
     store_scaled: cutlass.Constexpr,
+    prepared_noise=None,
+    prepared_logits=None,
 ):
     """Score four adjacent tokens per lane and reduce one 128-token vocabulary tile."""
     x0, x1, x2, x3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-    if is_pad == Int32(0):
+    if cutlass.const_expr(prepared_logits is not None):
+        x0, x1, x2, x3 = prepared_logits
+    elif is_pad == Int32(0):
         if cutlass.const_expr(logits_bf16):
             lw0, lw1 = _ld_v2_b32(base_row_ptr + Int64(v_c0) * Int64(2))
             x0, x1 = _unpack_bf16x2_f32(lw0)
@@ -487,13 +554,12 @@ def _score_warp(
         for off in cutlass.range_constexpr(5):
             cta_max = _lmr._max_f32(cta_max, _lmr._shfl_xor_f32(cta_max, 16 >> off))
 
-    n0, n1, n2, n3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-    if is_greedy == Int32(0):
-        seed_lo, seed_hi = _split_i64_u32(_ld_i64(seed_ptr + Int64(req) * Int64(8)))
-        off_lo, off_hi = _split_i64_u32(_ld_i64(offset_ptr + Int64(req) * Int64(8)) + offset_delta)
-        pair_base = (col_base + v_c0) >> Int32(1)
-        n0, n1 = _philox4x32_gumbel_pair(seed_lo, seed_hi, pair_base, off_lo, off_hi)
-        n2, n3 = _philox4x32_gumbel_pair(seed_lo, seed_hi, pair_base + Int32(1), off_lo, off_hi)
+    if cutlass.const_expr(prepared_noise is None):
+        n0, n1, n2, n3 = _tile_noise(
+            seed_ptr, offset_ptr, offset_delta, req, col_base, v_c0, is_greedy
+        )
+    else:
+        n0, n1, n2, n3 = prepared_noise
 
     bv, bi, rs = _lmr._neg_inf_f32(), Int32(_INT32_MAX), Float32(0.0)
     for e_i, (sv, nv) in enumerate(((s0, n0), (s1, n1), (s2, n2), (s3, n3))):
@@ -505,18 +571,21 @@ def _score_warp(
             rs = _lmr._add_f32(rs, _lmr._selp_f32(vs, _lmr._ex2_scaled_f32(shf), Float32(0.0)))
         bv, bi = _lmr._argmax_combine_pair(bv, bi, cv, col_base + v_c0 + Int32(e_i))
 
+    if cutlass.const_expr(prepared_logits is not None):
+        bv, bi = _warp_winner(bv, bi)
     for off in cutlass.range_constexpr(5):
         sh = 16 >> off
-        ov = _lmr._shfl_xor_f32(bv, sh)
-        oi = _lmr._shfl_xor_i32(bi, sh)
-        bv, bi = _lmr._argmax_combine_pair(bv, bi, ov, oi)
+        if cutlass.const_expr(prepared_logits is None):
+            ov = _lmr._shfl_xor_f32(bv, sh)
+            oi = _lmr._shfl_xor_i32(bi, sh)
+            bv, bi = _lmr._argmax_combine_pair(bv, bi, ov, oi)
         rs = _lmr._add_f32(rs, _lmr._shfl_xor_f32(rs, sh))
 
     return bv, bi, cta_max, rs
 
 
 @cute.jit
-def _merge_eight(pv, pi, pmax, psum):
+def _merge_eight(pv, pi, pmax, psum, single: cutlass.Constexpr = False):
     """Merge eight vocabulary tiles in the cluster's FP32 reduction order."""
     grm = pmax
     grm = _lmr._max_f32(grm, _lmr._shfl_xor_f32(grm, 4))
@@ -529,11 +598,14 @@ def _merge_eight(pv, pi, pmax, psum):
     gterm = _lmr._mul_f32(psum, gsc)
 
     gbv, gbi, grs = gadj, pi, gterm
+    if cutlass.const_expr(single):
+        gbv, gbi = _warp_winner(gbv, gbi)
     for sh_i in cutlass.range_constexpr(3):
         sh = 4 >> sh_i
-        ov = _lmr._shfl_xor_f32(gbv, sh)
-        oi = _lmr._shfl_xor_i32(gbi, sh)
-        gbv, gbi = _lmr._argmax_combine_pair(gbv, gbi, ov, oi)
+        if cutlass.const_expr(not single):
+            ov = _lmr._shfl_xor_f32(gbv, sh)
+            oi = _lmr._shfl_xor_i32(gbi, sh)
+            gbv, gbi = _lmr._argmax_combine_pair(gbv, gbi, ov, oi)
         grs = _lmr._add_f32(grs, _lmr._shfl_xor_f32(grs, sh))
 
     return gbv, gbi, grm, grs

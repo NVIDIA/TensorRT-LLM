@@ -200,6 +200,7 @@ class K31MLAAttention:
             raise ValueError(
                 "the Kimi K3.1 MLA latent KV cache is the paged FP8 one, not fp8_ds_mla"
             )
+        self._verify_tensor_mla = None
         self._k31_perf = self._k31_perf or perf
         self.paged_generation_topk = self.paged_generation_topk or perf
         self.layer_idx = layer_idx
@@ -456,6 +457,25 @@ class K31MLAAttention:
         rope = self.rope_params
         if metadata.is_cuda_graph:
             metadata.workspace_reclaimable = False
+        if (
+            is_generation
+            and metadata.num_seqs == 1
+            and metadata.num_contexts == 0
+            and getattr(metadata.kv_cache_manager, "_k31_layer_latents", False)
+        ):
+            from ...kernels.attention.sparse_tensor_verify import SparseTensorVerify
+
+            if self._verify_tensor_mla is None:
+                self._verify_tensor_mla = SparseTensorVerify()
+            if self._verify_tensor_mla.try_run(
+                quant_q_buffer,
+                metadata.kv_cache_manager.k31_layer_latent(local_layer_idx),
+                sparse_attn_indices,
+                output,
+                mla_bmm1_scale,
+                mla_bmm2_scale,
+            ):
+                return output
         thop_attention(
             q=q,
             k=None,

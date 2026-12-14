@@ -877,6 +877,7 @@ class AttnResFastKernel:
         helper_clear: bool = False,
         mx_out: bool = False,
         wide_output: bool = False,
+        projection_is_prefix: bool = False,
     ):
         if not MIN_CANDIDATES <= num_candidates <= MAX_CANDIDATES:
             raise ValueError(f"num_candidates={num_candidates} not in [2, 12]")
@@ -884,6 +885,9 @@ class AttnResFastKernel:
             raise ValueError("two_shot_bits applies to the one-shot finish")
         # One-shot finish with the two-shot transport's addend: the owner's broadcast word, whose
         # -0 halves are +0 (lamport_ar.finish_two_shot_v4).
+        if projection_is_prefix and not (lamport and finish_world > 0 and add_mode == ADD_PREFIX):
+            raise ValueError("a new residual block starts with the finished attention projection")
+        self.projection_is_prefix = projection_is_prefix
         self.two_shot_bits = two_shot_bits
         if mailbox and (add_mode != ADD_PREFIX or lamport or not add_rn):
             raise ValueError("the mailbox addend is an ADD_PREFIX variant with add_rn, no Lamport")
@@ -1267,7 +1271,7 @@ class AttnResFastKernel:
         plane = Int64(m) * (HIDDEN_SIZE * 2)
         snaps = [load(block_addr + plane * n + row + col, True) for n in range(k)]
         prefix = []
-        if cutlass.const_expr(self.add_mode != ADD_NONE):
+        if cutlass.const_expr(self.add_mode != ADD_NONE and not self.projection_is_prefix):
             prefix = load(layer_addr + row + col, True)
         q = [_mul_ftz(res_w[e], rms_w[e]) for e in range(8)]
 
@@ -1528,11 +1532,14 @@ class AttnResFastKernel:
                 addend = unpack([_selp_b32(valid, w, Int32(0)) for w in polled])
             else:
                 addend = unpack(load(add_addr + row + col, False))
-            pre = unpack(prefix)
-            if cutlass.const_expr(self.add_rn):
-                x = [_round_bf16(_add(pre[e], addend[e])) for e in range(8)]
+            if cutlass.const_expr(self.projection_is_prefix):
+                x = addend
             else:
-                x = [_round_bf16(_add_ftz(pre[e], addend[e])) for e in range(8)]
+                pre = unpack(prefix)
+                if cutlass.const_expr(self.add_rn):
+                    x = [_round_bf16(_add(pre[e], addend[e])) for e in range(8)]
+                else:
+                    x = [_round_bf16(_add_ftz(pre[e], addend[e])) for e in range(8)]
         elif cutlass.const_expr(self.add_mode == ADD_MOE):
             routed = unpack(load(add_addr + row + col, False))
             shared = unpack(load(add2_addr + row + col, False))
@@ -1790,6 +1797,7 @@ def _compiled(
     helper_clear: bool = False,
     mx_out: bool = False,
     wide_output: bool = False,
+    projection_is_prefix: bool = False,
 ):
     kernel = AttnResFastKernel(
         num_candidates,
@@ -1810,6 +1818,7 @@ def _compiled(
         helper_clear,
         mx_out,
         wide_output,
+        projection_is_prefix,
     )
     addr = Int64(1 << 20)
     return cute.compile(
@@ -1860,6 +1869,7 @@ def run_attn_res(
     pre_norm_out: torch.Tensor | None = None,
     wide_out: torch.Tensor | None = None,
     mx_out: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    projection_is_prefix: bool = False,
 ) -> None:
     """Launch on the current stream (inputs are not validated).
 
@@ -2014,6 +2024,7 @@ def run_attn_res(
         helper_clear,
         mx_out is not None,
         wide_out is not None,
+        projection_is_prefix,
     )
     if lamport:
         add_addr, add2_addr = lamport_addend
@@ -2206,7 +2217,7 @@ def k31_attn_res_mailbox_add_rmsnorm(
 
 
 def k31_attn_res_lamport_add_rmsnorm(
-    prefix: torch.Tensor,
+    prefix: torch.Tensor | None,
     uc_local: int,
     flags: int,
     block: torch.Tensor,
@@ -2228,6 +2239,8 @@ def k31_attn_res_lamport_add_rmsnorm(
     workspace ``(uc_local, flags)`` (``lamport_ar.LamportWorkspace``: local buffer address and
     rotation-state address).
 
+    A missing prefix starts a residual block with the finished projection itself.
+
     ``finish_world == 0``: the addend is the result of the two-shot all-reduce that completed last
     on the workspace, finished without its gather (``lamport_ar.run_lamport_finish_in_place``).
     Otherwise the addend is the all-reduce whose input every rank of ``finish_world`` pushed for
@@ -2240,10 +2253,11 @@ def k31_attn_res_lamport_add_rmsnorm(
     ops' flush-to-zero add; ``two_shot_bits`` (with a one-shot finish): the addend has the
     two-shot transport's bits. See :func:`run_attn_res` for the producer
     ordering rules."""
-    output = torch.empty_like(prefix)
-    updated = torch.empty_like(prefix)
+    shape = block[0] if prefix is None else prefix
+    output = torch.empty_like(shape)
+    updated = torch.empty_like(shape)
     run_attn_res(
-        prefix,
+        shape,
         (),
         block,
         res_weight,
@@ -2259,6 +2273,7 @@ def k31_attn_res_lamport_add_rmsnorm(
         ),
         add_rn=add_rn,
         two_shot_bits=two_shot_bits and bool(finish_world),
+        projection_is_prefix=prefix is None,
     )
     return updated, output
 

@@ -18,7 +18,8 @@
 # the other ranks write their fp32 partials of those rows into slot [rank] of the owner's round mailbox by st.async,
 # which completes the mailbox barrier by bytes; the owner, which expected the bytes at setup, spins on test_wait (a
 # warp suspended in try_wait is woken late by remote completions) and adds the 8 partials in rank order. Then, by
-# tile kind:
+# tile kind. In the eight-row NVFP4 TP16 specialization, ranks w and w + 4 each own four tokens for that
+# same slice. Both owners sum eight partials in rank order, with one four-word vector per source and lane:
 #   head latent rows -> bf16 pairs (cvt.rn.bf16x2.f32, -0.0 halves -> +0.0), 16-byte vectors pushed into slot
 #       [buffer][token][rank] of every rank's head buffer (the head all-gather's packing: route_quant);
 #   head router rows skip the owner: every rank of the cluster pushes its own fp32 partial (-0.0 -> +0.0) into
@@ -576,6 +577,29 @@ def _rank32_vec4_ilp4(s_cand_hi, s_cand_lo, s_meta, lane):
 
 
 @cute.jit
+def _rank64_pairs(s_cand_hi, s_cand_lo, s_meta, warp, lane):
+    """Rank 64 padded (key, inverted expert id) pairs, two lanes per candidate."""
+    item = warp * cutlass.Int32(16) + lane // cutlass.Int32(2)
+    section = lane % cutlass.Int32(2)
+    my_h = cutlass.Int32(s_cand_hi.load(idx=item))
+    my_l = cutlass.Int32(s_cand_lo.load(idx=item))
+    ranks = [cutlass.Int32(0) for _ in range(4)]
+    for i in cutlass.range_constexpr(8):
+        pos = section * cutlass.Int32(32) + cutlass.Int32(4 * i)
+        hi = s_cand_hi.load(idx=pos, vector_size=4, alignment=16)
+        lo = s_cand_lo.load(idx=pos, vector_size=4, alignment=16)
+        for j in cutlass.range_constexpr(4):
+            ranks[j] = ranks[j] + _gt_u64_i32(
+                cutlass.Int32(hi[j]), cutlass.Int32(lo[j]), my_h, my_l
+            )
+    rank = (ranks[0] + ranks[1]) + (ranks[2] + ranks[3])
+    rank = rank + cute.arch.shuffle_sync_bfly(rank, offset=1)
+    if (section == cutlass.Int32(0)) & (rank < cutlass.Int32(TOP_K)):
+        if (my_h != cutlass.Int32(0)) | (my_l != cutlass.Int32(0)):
+            s_meta.store(_unpack_id(my_l), idx=cutlass.Int32(32) + rank)
+
+
+@cute.jit
 def _rank_count_dyn(s_cand_hi, s_cand_lo, s_meta, my_idx, n_items):
     """Dynamic parallel rank-count sort for 33..64 survivors; writes top-16 ids to s_meta[32..47]."""
     my_h = cutlass.Int32(s_cand_hi.load(idx=my_idx))
@@ -590,23 +614,46 @@ def _rank_count_dyn(s_cand_hi, s_cand_lo, s_meta, my_idx, n_items):
 
 
 @cute.jit
-def _top16_thresh_7w(k0, k1, k2, k3, e0, s_key, s_cand_hi, s_cand_lo, s_meta, s_eq_ids, warp, lane):
+def _top16_thresh_7w(
+    k0,
+    k1,
+    k2,
+    k3,
+    e0,
+    s_key,
+    s_cand_hi,
+    s_cand_lo,
+    s_meta,
+    s_eq_ids,
+    warp,
+    lane,
+    paired: cutlass.Constexpr[bool] = False,
+):
     """7-warp (224-thread) register-direct exact Top-16 over 896 keys (score DESC, expert_id ASC).
 
     Each thread owns 4 contiguous experts ``e0 .. e0 + 3`` in registers. Phase 1 finds the 4th
     largest lane-max per warp and takes their median ``t_lo`` (at least 4 x 4 = 16 experts satisfy
     ``key >= t_lo``). Phase 2 compacts ``key > t_lo`` via ballot/popc into ``s_cand``. Phase 3
     sorts ``<= 32`` survivors with 4-way ILP rank-count, handles ties (``n_gt < 16``) by pulling
-    the lowest expert ids with ``key == t_lo``, handles ``33..64`` with 2 warps, and falls back to
+    the lowest expert ids with ``key == t_lo``, ranks ``33..64`` in parallel, and falls back to
     ``_rq._rounds_exact`` for ``> 64`` while preserving ``s_key == 0``. Writes the sorted top-16
     expert ids to ``s_meta[32..47]`` and returns them in warp 0 lanes 0..15.
     """
     rem = cutlass.Int32(_rq.REMOVED_KEY)
-    if warp == cutlass.Int32(0):
-        s_cand_hi.store(cutlass.Int32(0), idx=lane)
-        s_cand_lo.store(cutlass.Int32(0), idx=lane)
-        if lane == cutlass.Int32(0):
-            s_meta.store(cutlass.Int32(0), idx=cutlass.Int32(0))
+    if cutlass.const_expr(paired):
+        # A zero u64 sorts below every packed key, even the minimum with a real id.
+        if warp < cutlass.Int32(2):
+            item = warp * cutlass.Int32(32) + lane
+            s_cand_hi.store(cutlass.Int32(0), idx=item)
+            s_cand_lo.store(cutlass.Int32(0), idx=item)
+            if item == cutlass.Int32(0):
+                s_meta.store(cutlass.Int32(0), idx=cutlass.Int32(0))
+    else:
+        if warp == cutlass.Int32(0):
+            s_cand_hi.store(cutlass.Int32(0), idx=lane)
+            s_cand_lo.store(cutlass.Int32(0), idx=lane)
+            if lane == cutlass.Int32(0):
+                s_meta.store(cutlass.Int32(0), idx=cutlass.Int32(0))
     _, m01 = _min_max_s32(k0, k1)
     _, m23 = _min_max_s32(k2, k3)
     _, a_key = _min_max_s32(m01, m23)
@@ -707,13 +754,20 @@ def _top16_thresh_7w(k0, k1, k2, k3, e0, s_key, s_cand_hi, s_cand_lo, s_meta, s_
             if lane < cutlass.Int32(TOP_K):
                 expert = cutlass.Int32(s_meta.load(idx=cutlass.Int32(32) + lane))
     elif n_gt <= cutlass.Int32(64):
-        if warp < cutlass.Int32(2):
-            idx = warp * cutlass.Int32(32) + lane
-            if idx < n_gt:
-                _rank_count_dyn(s_cand_hi, s_cand_lo, s_meta, idx, n_gt)
-            prims.barrier_cta_sync(4, thread_count=64)
-            if warp == cutlass.Int32(0) and lane < cutlass.Int32(TOP_K):
-                expert = cutlass.Int32(s_meta.load(idx=cutlass.Int32(32) + lane))
+        if cutlass.const_expr(paired):
+            if warp < cutlass.Int32(4):
+                _rank64_pairs(s_cand_hi, s_cand_lo, s_meta, warp, lane)
+                prims.barrier_cta_sync(4, thread_count=128)
+                if warp == cutlass.Int32(0) and lane < cutlass.Int32(TOP_K):
+                    expert = cutlass.Int32(s_meta.load(idx=cutlass.Int32(32) + lane))
+        else:
+            if warp < cutlass.Int32(2):
+                idx = warp * cutlass.Int32(32) + lane
+                if idx < n_gt:
+                    _rank_count_dyn(s_cand_hi, s_cand_lo, s_meta, idx, n_gt)
+                prims.barrier_cta_sync(4, thread_count=64)
+                if warp == cutlass.Int32(0) and lane < cutlass.Int32(TOP_K):
+                    expert = cutlass.Int32(s_meta.load(idx=cutlass.Int32(32) + lane))
     else:
         s_key.store((k0, k1, k2, k3), idx=e0, alignment=16)
         prims.barrier_cta_sync(3, thread_count=224)
@@ -778,6 +832,130 @@ def _bf16_rn(v):
     return u.bitcast(cutlass.Float32)
 
 
+@cute.jit
+def _exchange_token_halves(
+    acc,
+    mailbox,
+    mail_full,
+    buf_mc,
+    shared_bits,
+    tile,
+    crank,
+    w,
+    lane,
+    b,
+    tp_rank,
+    gate_cap: cutlass.Constexpr[float],
+    linear_cap: cutlass.Constexpr[float],
+):
+    """Post both packets before either owner waits. Each owner reads its own lane's local store."""
+    # Rank w owns tokens 0..3, rank w+4 owns 4..7. Each receives
+    # seven remote vectors per row and writes its own slot locally.
+    slot = (crank * cutlass.Int32(32) + lane) * cutlass.Int32(4)
+    for half_idx in cutlass.range_constexpr(2):
+        owner = w + cutlass.Int32(4 * half_idx)
+        packet = (
+            cutlass.Float32(acc[4 * half_idx]),
+            cutlass.Float32(acc[4 * half_idx + 1]),
+            cutlass.Float32(acc[4 * half_idx + 2]),
+            cutlass.Float32(acc[4 * half_idx + 3]),
+        )
+        if crank != owner:
+            _st_async_v4_f32(
+                _mapa_u32(mailbox.subview(slot).data_ptr(), owner),
+                packet[0],
+                packet[1],
+                packet[2],
+                packet[3],
+                _mapa_u32(mail_full.subview(0).data_ptr(), owner),
+            )
+        else:
+            mailbox.store(packet, idx=slot, alignment=16)
+    if (crank & cutlass.Int32(3)) == w:
+        _publish_four_tokens(
+            mailbox,
+            mail_full,
+            buf_mc,
+            shared_bits,
+            tile,
+            crank,
+            w,
+            lane,
+            b,
+            tp_rank,
+            gate_cap,
+            linear_cap,
+        )
+
+
+@cute.jit
+def _publish_four_tokens(
+    mailbox,
+    mail_full,
+    multicast,
+    shared,
+    tile,
+    crank,
+    warp,
+    lane,
+    bank,
+    tp_rank,
+    gate_cap: cutlass.Constexpr[float],
+    linear_cap: cutlass.Constexpr[float],
+):
+    """Reduce 32 rows of four tokens, then publish directly from registers."""
+    while mbarrier_test_wait_acquire_cluster(mail_full.subview(0).data_ptr().toint(), 0) == 0:
+        pass
+    sums = [cutlass.Float32(0.0)] * 4
+    for peer in cutlass.range_constexpr(SPLIT):
+        v = mailbox.load(
+            idx=lane * cutlass.Int32(4) + cutlass.Int32(peer * 128),
+            vector_size=4,
+            alignment=16,
+        )
+        for j in cutlass.range_constexpr(4):
+            sums[j] = sums[j] + cutlass.Float32(v[j])
+    token0 = crank & cutlass.Int32(4)
+    if tile < cutlass.Int32(5):
+        # Wire order is [bank, token, TP rank, 112 latent words | 56 logits].
+        slot = _ag.slot_words(16)
+        base = (bank * cutlass.Int32(M_WS * 16) + token0 * cutlass.Int32(16) + tp_rank) * slot
+        row = tile * cutlass.Int32(64) + warp * cutlass.Int32(32)
+        if row >= cutlass.Int32(224):
+            expert = row + lane - cutlass.Int32(224)
+            if expert < cutlass.Int32(56):
+                for j in cutlass.range_constexpr(4):
+                    word = _ag._sanitize_f32(sums[j].bitcast(cutlass.Int32))
+                    multicast.store(word, idx=base + cutlass.Int32(j * 16 * slot + 112) + expert)
+        else:
+            # A pair of lanes exchanges its even/odd rows for two tokens each.
+            odd = (lane & cutlass.Int32(1)) != cutlass.Int32(0)
+            word0 = base + ((row + lane) >> cutlass.Int32(1))
+            for j in cutlass.range_constexpr(2):
+                send = cutlass.Float32(cutlass.select_(odd, sums[j], sums[j + 2]))
+                other = cute.arch.shuffle_sync_bfly(send, offset=1)
+                lo = cutlass.Float32(cutlass.select_(odd, other, sums[j]))
+                hi = cutlass.Float32(cutlass.select_(odd, sums[j + 2], other))
+                word = _ag._sanitize_bf16x2(_ag._pack_bf16x2(hi, lo))
+                tok = cutlass.select_(odd, cutlass.Int32(j + 2), cutlass.Int32(j))
+                multicast.store(word, idx=word0 + tok * cutlass.Int32(16 * slot))
+    else:
+        # Gate/up are the same 16-lane pairs for both four-token owners.
+        high = lane >= cutlass.Int32(16)
+        col = (tile - cutlass.Int32(5)) * cutlass.Int32(64)
+        col = col + warp * cutlass.Int32(16) + (lane & cutlass.Int32(15))
+        for j in cutlass.range_constexpr(2):
+            send = cutlass.Float32(cutlass.select_(high, sums[j], sums[j + 2]))
+            other = cute.arch.shuffle_sync_bfly(send, offset=16)
+            gate = cutlass.Float32(cutlass.select_(high, other, sums[j]))
+            up = cutlass.Float32(cutlass.select_(high, sums[j + 2], other))
+            out = _bf16_rn(_situ(_bf16_rn(gate), _bf16_rn(up), gate_cap, linear_cap))
+            tok = token0 + cutlass.select_(high, cutlass.Int32(j + 2), cutlass.Int32(j))
+            shared.store(
+                cutlass.Int16(out.bitcast(cutlass.Int32) >> 16), idx=tok * cutlass.Int32(384) + col
+            )
+
+
 @cute.kernel
 def moe_front_kernel(
     tma_desc_w: cutlass.GridConstant[cuda.TensorMap],  # W [N, K] bf16, 5-D, one call per k-tile
@@ -824,6 +1002,7 @@ def moe_front_kernel(
     mma_n: cutlass.Constexpr[int],
     halves: cutlass.Constexpr[int],
     nvfp4: cutlass.Constexpr[bool],
+    half_mail: cutlass.Constexpr[bool],
 ):
     WL = HIDDEN_SIZE // world
     # The first router row: WL unless WL is not a multiple of 32 rows (32 ranks: 112 -> 128).
@@ -893,9 +1072,10 @@ def moe_front_kernel(
     )
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
     # [round][source rank][row of the owned slice][token] fp32 partials.
+    mail_n = 4 if half_mail else mma_n
     mailbox = cutlass.Array(
         cutlass.Float32,
-        rounds_max * SPLIT * ROWS_PER_WARP * mma_n,
+        rounds_max * SPLIT * ROWS_PER_WARP * mail_n,
         space=cutlass.AddressSpace.smem,
         alignment=16,
     )
@@ -930,6 +1110,7 @@ def moe_front_kernel(
     # of the sort in this launch, the route CTAs st.async their top-16 into token 0's route CTA's s_sort_ids, which
     # waits on sort_bar for the bytes instead of polling a global count and reloading the top-16.
     cluster_sort = do_sort and mma_n * halves == SPLIT
+    paired = cluster_sort and nvfp4 and world == 16 and mma_n == 8 and halves == 1
     s_sort_ids = cutlass.Array(
         cutlass.Int32, M_MAX * TOP_K, space=cutlass.AddressSpace.smem, alignment=16
     )
@@ -964,11 +1145,11 @@ def moe_front_kernel(
                 prims.mbarrier_init(flags_ready, 1)
                 for r in cutlass.range_constexpr(MAX_ROUNDS):
                     prims.mbarrier_init(acc_done.subview(r), 1)
-                    # Owner ranks (< 4): the other 7 ranks' partials of the owned 32 rows x mma_n tokens arrive by
+                    # The seven remote ranks' partials of the owned 32 rows x mail_n tokens arrive by
                     # st.async; the phase completes on their bytes (expected here, before the cluster forms).
                     prims.mbarrier_init(mail_full.subview(r), 1)
                     prims.mbarrier_arrive_expect_tx(
-                        mail_full.subview(r), (SPLIT - 1) * ROWS_PER_WARP * mma_n * 4
+                        mail_full.subview(r), (SPLIT - 1) * ROWS_PER_WARP * mail_n * 4
                     )
         if warp_id == 2:
             prims.tcgen05_alloc(tmem_ptr_i32, tmem_cols)
@@ -1222,7 +1403,23 @@ def moe_front_kernel(
                     )
                     row0 = cutlass.Int32(tile_row) + w * cutlass.Int32(ROWS_PER_WARP)
                     srow0 = w * cutlass.Int32(ROWS_PER_WARP)
-                    if cutlass.const_expr(not rcr) and (tile < cutlass.Int32(n_head_tiles)) & (
+                    if cutlass.const_expr(half_mail):
+                        _exchange_token_halves(
+                            acc,
+                            mailbox,
+                            mail_full,
+                            buf_mc,
+                            shared_bits,
+                            tile,
+                            crank,
+                            w,
+                            lane,
+                            b,
+                            tp_rank,
+                            gate_cap,
+                            linear_cap,
+                        )
+                    elif cutlass.const_expr(not rcr) and (tile < cutlass.Int32(n_head_tiles)) & (
                         row0 >= cutlass.Int32(RB)
                     ):
                         # 16-slot router rows: every rank of the cluster pushes its own split-K partial
@@ -1575,7 +1772,7 @@ def moe_front_kernel(
 
                         expert = _top16_thresh_7w(
                             k0, k1, k2, k3, e0, s_key, s_cand_hi, s_cand_lo, s_meta, s_eq_ids,
-                            warp_id, lane,
+                            warp_id, lane, paired,
                         )  # fmt: skip
                         if warp_id == cutlass.Int32(0):
                             if real:
@@ -1646,13 +1843,38 @@ def moe_front_kernel(
                     if cutlass.const_expr(do_sort):
                         if role == cutlass.Int32(0):
                             if tx < cutlass.Int32(sort_threads):
-                                _runner_sort(
-                                    tx, flags, sort_ids, s_key, s_tiles, s_active, s_sort,
-                                    sort_e2p, sort_p2t, sort_total, sort_tile_expert,
-                                    sort_tile_limit, sort_num_tiles, num_tokens, sort_tokens,
-                                    local_offset, local_num, tile_log2, sort_in_smem, s_sort_ids,
-                                    sort_bar, sort_poll, b, cluster_sort, single_tile_only,
-                                )  # fmt: skip
+                                direct = False
+                                if cutlass.const_expr(paired):
+                                    direct = sort_in_smem & (local_num == cutlass.Int32(448))
+                                    direct = (
+                                        direct
+                                        & (tile_log2 == cutlass.Int32(3))
+                                        & (num_tokens == cutlass.Int32(8))
+                                    )
+                                if direct:
+                                    _sort_eight_tokens(
+                                        tx,
+                                        flags,
+                                        s_key,
+                                        s_active,
+                                        sort_e2p,
+                                        sort_p2t,
+                                        sort_total,
+                                        sort_tile_expert,
+                                        sort_tile_limit,
+                                        sort_num_tiles,
+                                        local_offset,
+                                        s_sort_ids,
+                                        sort_bar,
+                                    )
+                                else:
+                                    _runner_sort(
+                                        tx, flags, sort_ids, s_key, s_tiles, s_active, s_sort,
+                                        sort_e2p, sort_p2t, sort_total, sort_tile_expert,
+                                        sort_tile_limit, sort_num_tiles, num_tokens, sort_tokens,
+                                        local_offset, local_num, tile_log2, sort_in_smem, s_sort_ids,
+                                        sort_bar, sort_poll, b, cluster_sort, single_tile_only,
+                                    )  # fmt: skip
                 else:
                     # Warps 7..13: sync on griddepcontrol and s_flags, then re-arm router slots once
                     # warps 0..6 finish polling; on token 0, warp 7 computes routing weights in parallel
@@ -1810,6 +2032,61 @@ def _popc(value, *, loc=None, ip=None):
             has_side_effects=False, is_align_stack=False, asm_dialect=_llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
         )
     )  # fmt: skip
+
+
+@cute.jit
+def _sort_eight_tokens(
+    tx,
+    flags,
+    s_masks,
+    s_active,
+    e2p,
+    p2t,
+    total,
+    tile_expert,
+    tile_limit,
+    num_tiles_out,
+    local_offset,
+    s_ids,
+    ids_bar,
+):
+    """Each of 128 lanes owns one token-expert pair, at most one tile per expert."""
+    while mbarrier_test_wait_acquire_cluster(ids_bar.data_ptr().toint(), 0) == 0:
+        pass
+    v = cutlass.Int32(s_ids.load(idx=tx)) - local_offset
+    tok = tx >> cutlass.Int32(4)
+    local = (v >= cutlass.Int32(0)) & (v < cutlass.Int32(448))
+    word = _rq._select_i32(local, v >> cutlass.Int32(5), cutlass.Int32(0))
+    bit = cutlass.Int32(1) << (v & cutlass.Int32(31))
+    tok_bit = cutlass.Int32(1) << tok
+    if local:
+        _red_or_shared(s_masks.subview(v).data_ptr(), tok_bit)
+        _red_or_shared(s_active.subview(word).data_ptr(), bit)
+    prims.barrier_cta_sync(3, thread_count=128)
+    # The first 14 words cover the 448 local experts. Each warp carries
+    # its own prefix, so the tile offset needs only an indexed shuffle.
+    lane = tx & cutlass.Int32(31)
+    bits = cutlass.Int32(s_active.load(idx=lane))
+    count = _popc(bits)
+    mask = cutlass.Int32(s_masks.load(idx=_rq._select_i32(local, v, cutlass.Int32(0))))
+    before = _shfl_idx_i32(bits, word) & (bit - cutlass.Int32(1))
+    inclusive = _ag.warp_inclusive_sum(count)
+    offset = _shfl_idx_i32(inclusive - count, word)
+    if tx == cutlass.Int32(13):
+        total.store(inclusive << cutlass.Int32(3), idx=0)
+        num_tiles_out.store(inclusive, idx=0)
+        flags.store(cutlass.Int32(0), idx=1)
+    perm = cutlass.Int32(-1)
+    if local:
+        tile = offset + _popc(before)
+        pos = _popc(mask & (tok_bit - cutlass.Int32(1)))
+        base = tile << cutlass.Int32(3)
+        perm = base + pos
+        p2t.store(tok, idx=perm)
+        if pos == cutlass.Int32(0):
+            tile_expert.store(v, idx=tile)
+            tile_limit.store(base + _popc(mask), idx=tile)
+    e2p.store(perm, idx=tx)
 
 
 @cute.jit
@@ -2141,7 +2418,23 @@ def moe_front_jit(
     halves: cutlass.Constexpr[int],
     nvfp4: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
+    full_verify: cutlass.Constexpr[bool] = False,
 ) -> None:
+    half_mail = (
+        full_verify,
+        head_half,
+        do_sort,
+        nvfp4,
+        world,
+        shared_cols,
+        k_in,
+        n_head_tiles,
+        n_tiles,
+        gemv_clusters,
+        ring,
+        mma_n,
+        halves,
+    ) == (True, True, True, True, 16, 384, 7168, 5, 11, 11, 5, 8, 1)
     rows = _weight_rows(world, n_head_tiles, n_tiles, head_half)
     tma_desc_w = _weight_tensor_map(w, rows, k_in)
     # Clamp the head-half TMA OOB boundary to exact head_rows(world) to skip zero-padded rows.
@@ -2153,7 +2446,7 @@ def moe_front_jit(
         sort_tile_expert, sort_tile_limit, sort_num_tiles, num_tokens, tp_rank, routed_scaling_factor,
         local_offset, local_num, tile_log2, sort_tokens, sort_poll, world,
         shared_cols, n_head_tiles, n_tiles, gemv_clusters, k_in, ring, gate_cap, linear_cap, head_half,
-        do_sort, mma_n, halves, nvfp4,
+        do_sort, mma_n, halves, nvfp4, half_mail,
     ).launch(
         grid=((gemv_clusters * halves + role_clusters_of(mma_n * halves)) * SPLIT, 1, 1),
         block=(THREADS, 1, 1),
@@ -2339,6 +2632,10 @@ def _chunks(num_tokens: int, rows: int = M_CHUNK):
     return [(r0, min(num_tokens, r0 + rows)) for r0 in range(0, num_tokens, rows)]
 
 
+def _full_verify(m: int, world: int, cols: int, sort: bool, nvfp4: bool) -> bool:
+    return m == 8 and world == 16 and cols == 384 and sort and bool(nvfp4)
+
+
 def is_compiled(num_tokens: int, k_in: int, world: int, shared_cols: int, device: torch.device,
                 gate_cap: float = 1.0, linear_cap: float = 1.0, ring: int = DEFAULT_RING,
                 do_sort: bool = False, nvfp4: bool = False) -> bool:  # fmt: skip
@@ -2353,6 +2650,7 @@ def is_compiled(num_tokens: int, k_in: int, world: int, shared_cols: int, device
             float(linear_cap),
             d,
             bool(nvfp4),
+            n == num_tokens and _full_verify(n, world, shared_cols, d, nvfp4),
         )
         in _compiled
         for n, d in need
@@ -2526,7 +2824,10 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
     _, _, ht, n_tiles, clusters, _, eff_ring, use_pdl, head_half, mma_n, halves = cfg
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     do_sort = sort is not None
-    key = (cfg, float(gate_cap), float(linear_cap), do_sort, nvfp4)
+    full_verify = num_tokens == sort_tokens and _full_verify(
+        num_tokens, world, shared_cols, do_sort, nvfp4
+    )
+    key = (cfg, float(gate_cap), float(linear_cap), do_sort, nvfp4, full_verify)
     fn = _compiled.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -2540,6 +2841,7 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
                     moe_front_jit, *args, num_tokens, rank, float(routed_scaling_factor), local_offset,
                     local_num, tile_log2, sort_tokens, poll, world, shared_cols, ht, n_tiles, clusters, k_in, eff_ring,
                     float(gate_cap), float(linear_cap), use_pdl, head_half, do_sort, mma_n, halves, nvfp4, stream,
+                    full_verify,
                 )  # fmt: skip
     fn(
         *args, num_tokens, rank, float(routed_scaling_factor), local_offset, local_num, tile_log2, sort_tokens,

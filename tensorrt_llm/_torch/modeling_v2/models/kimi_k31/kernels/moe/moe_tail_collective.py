@@ -35,6 +35,7 @@ from .moe_tail_primitives import (
     VEC_BF16,
     UnfinalizedRoutedOutput,
     bf16x8_to_packed_u32x4,
+    finalize_prerouted_top16_bf16,
     finalize_top16_bf16,
     fragment_is_dirty,
     load_global_u32x4,
@@ -51,6 +52,7 @@ from .moe_tail_primitives import (
     to_cute_dynamic_m,
     warp_sum_specialized,
 )
+from .moe_tail_routed_output import PreroutedFC2Output
 
 _SEVEN_CTA_MAX_M = 4
 #: Opt-out environment toggle for releasing dependent grids immediately after ``griddepcontrol.wait``
@@ -263,6 +265,53 @@ def validate_shape(*, tp_size: int, latent_dim: int, hidden_dim: int) -> None:
 _BOTH_ROLES = 0
 _ROUTED_ONLY = 1
 _SHARED_ONLY = 2
+_PREROUTED_VERIFY = 3
+
+
+def _supports_prerouted_verify(tp_size: int, hidden_dim: int, plan: MnnvlNormPlan | None) -> bool:
+    return (
+        tp_size == 16
+        and hidden_dim == 7168
+        and plan is not None
+        and plan.dim == 3584
+        and plan.oneshot_max_rows >= 8
+        and plan.oneshot_rank_chunk == 8
+        and len(plan.geometries) == 1
+        and plan.geometries[0][0] >= 8
+        and plan.geometries[0][1:] == (112, 4)
+        and moe_tail_early_pdl_enabled()
+    )
+
+
+def _use_prerouted_verify(
+    source: UnfinalizedRoutedOutput | torch.Tensor,
+    shared_rows: int,
+    tp_size: int,
+    hidden_dim: int,
+    plan: MnnvlNormPlan | None,
+) -> bool:
+    """Only the eight-row TP16 caller with pre-FC1 routing may overlap the metadata loads."""
+    return (
+        isinstance(source, PreroutedFC2Output)
+        and shared_rows == 8
+        and source.expanded_idx_to_permuted_idx.shape == (8, 16)
+        and source.expert_weights.shape == (8, 16)
+        and _supports_prerouted_verify(tp_size, hidden_dim, plan)
+    )
+
+
+@cute.jit
+def _load_top16_routes(indices: cute.Tensor, weights: cute.Tensor, token: Int32):
+    idx = Int64((indices.iterator + Int64(token) * 16).toint())
+    wt = Int64((weights.iterator + Int64(token) * 16).toint())
+    return (
+        _ld_v4_u32_ssa(idx),
+        _ld_v4_u32_ssa(idx + Int64(16)),
+        _ld_v4_u32_ssa(idx + Int64(32)),
+        _ld_v4_u32_ssa(idx + Int64(48)),
+        _ld_v4_u32_ssa(wt),
+        _ld_v4_u32_ssa(wt + Int64(16)),
+    )
 
 
 class AllReduceRMSNormWithReduceScatterEarlyExit:
@@ -321,6 +370,7 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
             self.tp_size + self.shared_destination_stride - 1
         ) // self.shared_destination_stride
         self.role_mode = role_mode
+        self.prerouted_verify = role_mode == _PREROUTED_VERIFY
         self.roles = (
             1 + self.shared_roles
             if role_mode == _BOTH_ROLES
@@ -433,6 +483,8 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
 
         if cutlass.const_expr(self.role_mode == _SHARED_ONLY):
             role = role + Int32(1)
+        elif cutlass.const_expr(self.prerouted_verify):
+            role = Int32(0)
         if role == 0:
             self._routed_role(
                 latent_source,
@@ -512,6 +564,29 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
         return local_packed
 
     @cute.jit
+    def _publish_routed(
+        self,
+        local_packed,
+        owned_words,
+        latent_multicast_ptr,
+        current_index,
+        bytes_per_buffer,
+        token,
+        packed_idx,
+    ):
+        for word in cutlass.range_constexpr(4):
+            owned_words[word] = local_packed[word]
+        multicast_offset = (
+            Int64(current_index) * Int64(bytes_per_buffer)
+            + (
+                (Int64(token) * self.tp_size + self.rank) * self.latent_dim
+                + Int64(packed_idx) * VEC_BF16
+            )
+            * 2
+        )
+        stmc_bf16x8(latent_multicast_ptr + multicast_offset, local_packed)
+
+    @cute.jit
     def _routed_role(
         self,
         latent_source: cute.Tensor,
@@ -582,50 +657,75 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
                 cute.make_layout((2 * self.cluster_ctas * self.warps,)),
                 byte_alignment=16,
             )
-        # The reduce loop stores into every cluster peer's shared memory, which is only valid once
-        # each peer CTA is running: arrive here, wait before the first remote store.
-        cute.arch.cluster_arrive_relaxed()
-        # Preload read-only RMSNorm weight before waiting on the producer grid.
+        if cutlass.const_expr(not self.prerouted_verify):
+            # DSM stores require all peer CTAs to be resident.
+            cute.arch.cluster_arrive_relaxed()
         gamma_addr = Int64((gamma.iterator + Int64(packed_idx) * VEC_BF16).toint())
         gamma_values = packed_u32x4_to_bf16x8(_ld_v4_u32_ssa(gamma_addr))
-        cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(self.early_pdl):
-            # Dependent grids (up-projection GEMM) load only static read-only weights before their
-            # own griddepcontrol.wait, so releasing right after wait overlaps weight TMA with publish.
-            cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.prerouted_verify):
+            # FC1 waits for the front before releasing FC2. The concurrent shared
+            # reduction has its own flags. Only the permuted FC2 rows depend on FC2.
+            m = Int32(8)
+            routes = _load_top16_routes(expanded_idx_to_permuted_idx, expert_weights, token_cta)
+        else:
+            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.early_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
 
         f0 = _ld_v4_u32_addr(Int64(latent_flags.iterator.toint()))
         current_index, dirty_index, bytes_per_buffer, dirty_num_stages = f0[0], f0[1], f0[2], f0[3]
-        bytes_to_clear = cute.arch.load((latent_flags.iterator + 4).llvm_ptr, Uint32)
+        if cutlass.const_expr(self.prerouted_verify):
+            bytes_to_clear = _ld_v4_u32_addr(Int64((latent_flags.iterator + 4).toint()))[0]
+        else:
+            bytes_to_clear = cute.arch.load((latent_flags.iterator + 4).llvm_ptr, Uint32)
         current_elements = Int64(current_index) * (Int64(bytes_per_buffer) // Int64(2))
         dirty_elements = Int64(dirty_index) * (Int64(bytes_per_buffer) // Int64(2))
 
-        # ---- publish: multicast this rank's fragment of every owned token ----
         owned_words = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
-        for token in cutlass.range(token_cta, m, self.token_ctas, unroll=1):
-            local_packed = self._routed_fragment(
-                latent_source, token, packed_idx, expert_weights, expanded_idx_to_permuted_idx
-            )
-            for word in cutlass.range_constexpr(4):
-                owned_words[word] = local_packed[word]
-            multicast_offset = (
-                Int64(current_index) * Int64(bytes_per_buffer)
-                + (
-                    (Int64(token) * self.tp_size + self.rank) * self.latent_dim
-                    + Int64(packed_idx) * VEC_BF16
-                )
-                * 2
-            )
-            stmc_bf16x8(latent_multicast_ptr + multicast_offset, local_packed)
-        if cutlass.const_expr(not self.early_pdl):
+        if cutlass.const_expr(self.prerouted_verify):
+            # Release all flag reads to this token's cluster leader before the buffer rotates.
+            cute.arch.cluster_arrive()
+            cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+            base = Int64((latent_source.iterator + Int64(packed_idx) * VEC_BF16).toint())
+            local_packed = sanitize_negative_zero(finalize_prerouted_top16_bf16(base, routes))
+            self._publish_routed(
+                local_packed,
+                owned_words,
+                latent_multicast_ptr,
+                current_index,
+                bytes_per_buffer,
+                token_cta,
+                packed_idx,
+            )
+        else:
+            for token in cutlass.range(token_cta, m, self.token_ctas, unroll=1):
+                local_packed = self._routed_fragment(
+                    latent_source, token, packed_idx, expert_weights, expanded_idx_to_permuted_idx
+                )
+                self._publish_routed(
+                    local_packed,
+                    owned_words,
+                    latent_multicast_ptr,
+                    current_index,
+                    bytes_per_buffer,
+                    token,
+                    packed_idx,
+                )
+            if cutlass.const_expr(not self.early_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+
         if cutlass.const_expr(not self.single_token_geometry):
-            # Every warp has read the flags before thread 0 counts the CTA; the last arriving CTA
-            # publishes the next call's buffer index directly without spinning.
-            cute.arch.barrier()
-            if token_cta < m and tidx == 0:
-                access_counter = latent_flags.iterator + 8
+            if cutlass.const_expr(self.prerouted_verify):
+                cute.arch.cluster_wait()
+                leader = (cluster_rank == 0) & (tidx == 0)
+                target = m
+            else:
+                cute.arch.barrier()
+                leader = (token_cta < m) & (tidx == 0)
                 target = cutlass.min(m, Int32(self.token_ctas)) * Int32(self.cluster_ctas)
+            if leader:
+                access_counter = latent_flags.iterator + 8
                 old_arr = _atom_add_acq_rel_gpu_u32(Int64(access_counter.toint()), Uint32(1))
                 if old_arr + Uint32(1) == Uint32(target):
                     next_index = (current_index + Uint32(1)) % Uint32(NUM_LAMPORT_BUFFERS)
@@ -640,13 +740,18 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
         lane = cute.arch.lane_idx()
         warp_idx = cute.arch.warp_idx()
 
-        cute.arch.cluster_wait()
+        if cutlass.const_expr(not self.prerouted_verify):
+            cute.arch.cluster_wait()
 
         # ---- reduce: wait for every rank's fragment, sum, RMSNorm ----
         token = token_cta
         parity = Int32(0)
         mbar_phase = Int32(0)
-        while token < m:
+        # The verify grid has exactly one cluster for each of the eight tokens.
+        has_token = (
+            cutlass.Boolean(True) if cutlass.const_expr(self.prerouted_verify) else token < m
+        )
+        while has_token:
             element_offset = Int64(token) * self.latent_dim + Int64(packed_idx) * VEC_BF16
             global_tid = (Int64(token) * self.cluster_ctas + Int64(cta_y)) * self.threads + Int64(
                 tidx
@@ -861,8 +966,11 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
                 volatile=False,
             )
             token = token + self.token_ctas
+            has_token = (
+                cutlass.Boolean(False) if cutlass.const_expr(self.prerouted_verify) else token < m
+            )
             if cutlass.const_expr(self.norm_matches_cluster):
-                if token < m:
+                if has_token:
                     next_parity = parity ^ Int32(1)
                     if next_parity == Int32(0):
                         mbar_phase = mbar_phase ^ Int32(1)
@@ -1454,6 +1562,13 @@ class CollectiveKernel:
             if not top_k:
                 self._compile(split_max_m, role_mode=_SHARED_ONLY)
             self._compile(split_max_m, role_mode=_ROUTED_ONLY)
+        # The FC2 marker is emitted only during capture. Compile its consumer in advance.
+        if (
+            top_k == 16
+            and max_m >= 8
+            and _supports_prerouted_verify(tp_size, hidden_dim, norm_plan)
+        ):
+            self._compile(max_m, role_mode=_PREROUTED_VERIFY)
 
     @staticmethod
     def routed_bytes_per_buffer(*, max_m: int, tp_size: int, latent_dim: int) -> int:
@@ -1519,7 +1634,12 @@ class CollectiveKernel:
         self, routed_source, shared_source: torch.Tensor, gamma: torch.Tensor
     ) -> torch.Tensor:
         """Reduce and normalize only the routed rows after the streams have joined."""
-        latent, _ = self(routed_source, shared_source, gamma, role_mode=_ROUTED_ONLY)
+        mode = _ROUTED_ONLY
+        if _use_prerouted_verify(
+            routed_source, shared_source.shape[0], self.tp_size, self.hidden_dim, self.norm_plan
+        ):
+            mode = _PREROUTED_VERIFY
+        latent, _ = self(routed_source, shared_source, gamma, role_mode=mode)
         return latent
 
     def __call__(

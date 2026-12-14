@@ -361,6 +361,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as Cac
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.activation.situ_and_mul_mxfp8 import prepare_bf16_situ_table, situ_and_mul_mxfp8
 from ..kernels.gemm.splitk_chunked import run_chunked_splitk_gate_up
+from ..ops.attention.decode_page_copies import DECODE_COPIES
 from ..ops.attention.index_front import (
     index_front_available,
     is_sm103_device,
@@ -469,7 +470,9 @@ from .ops.spec.dspark_worker import (  # noqa: F401
     _k31_planned_lm_head_local,
     _k31_row_parallel_linear_can_fuse,
     _k31_row_parallel_linear_can_fuse_meta,
+    _K31LocalFeatureFC,
     _K31ShardedDraftLogitsProcessor,
+    _K31SideStream,
     _K31VocabShardedLogits,
 )
 from .weights import PROJECTOR_PREFIX, VISION_TOWER_PREFIX
@@ -4103,7 +4106,7 @@ def _apply_attn_res_and_rmsnorm(
 
 
 def _apply_attn_res_add_and_rmsnorm(
-    prefix_sum: torch.Tensor,
+    prefix_sum: Optional[torch.Tensor],
     addend: torch.Tensor,
     block_residual: torch.Tensor,
     proj: nn.Linear,
@@ -4114,6 +4117,8 @@ def _apply_attn_res_add_and_rmsnorm(
 
     Generation rows take the family's PDL mix, larger batches and prefill the persistent mix.
     """
+    if prefix_sum is None:
+        return addend, _apply_attn_res_and_rmsnorm(addend, block_residual, proj, norm, output_norm)
     operands = _k31_mix_operands(prefix_sum, block_residual, proj, norm, output_norm)
     if operands is not None and addend.dtype is torch.bfloat16 and addend.is_contiguous():
         m, n = prefix_sum.shape[0], int(block_residual.shape[0]) + 1
@@ -5019,6 +5024,20 @@ class K31Nvfp4MoE(nn.Module):
         if cap > 0:
             nbytes = min(cap, total_nbytes) & ~15
             if nbytes > 0:
+                # Warm the final output tiles of the next KDA QKVG projection.
+                # Its leading tiles can overlap the preceding residual.
+                weight = getattr(self, "_next_attn_weight", None)
+                if (
+                    num_rows == 8
+                    and self._front_tp == 16
+                    and inter_lean == _K31_NVFP4_PREFETCH_TP8_VALID_INTER
+                    and getattr(self, "_single_request_history", False)
+                    and self.routed_experts.ep_size == 2
+                    and weight is not None
+                    and weight.dtype == torch.bfloat16
+                    and weight.shape == (3072, 7168)
+                ):
+                    ptr += total_nbytes - nbytes
                 return ptr, nbytes
         return 0, 0
 
@@ -5748,6 +5767,8 @@ class K31Nvfp4DecoderLayer(nn.Module):
         attn_metadata: AttentionMetadata,
         capture=None,
         sp=None,
+        finish_model_mailbox: bool = False,
+        local_fc: Optional["_K31LocalFeatureFC"] = None,
     ):
         """Delegate to the flattened target layer body ``_run_tep_layer`` (or ``forward_seq_parallel``)."""
         if sp is not None:
@@ -5755,7 +5776,14 @@ class K31Nvfp4DecoderLayer(nn.Module):
                 hidden_states, block_residual, num_snapshots, attn_metadata, sp, capture=capture
             )
         return _run_tep_layer(
-            self, hidden_states, block_residual, num_snapshots, attn_metadata, capture
+            self,
+            hidden_states,
+            block_residual,
+            num_snapshots,
+            attn_metadata,
+            capture,
+            finish_model_mailbox,
+            local_fc,
         )
 
     @property
@@ -6475,15 +6503,6 @@ def _conv_add_rmsnorm(conv, x, coefficients, block_size, residual, norm):
     return flashinfer_fused_add_rmsnorm(
         conv.finish(x, coefficients, block_size), residual, norm.weight, norm.variance_epsilon
     )
-
-
-class _K31SideStream:
-    """A worker side stream and its fork / join events."""
-
-    def __init__(self):
-        self.stream = torch.cuda.Stream()
-        self.fork = torch.cuda.Event()
-        self.join = torch.cuda.Event()
 
 
 def _k31_plain_embedding(embed_tokens: nn.Module) -> bool:
@@ -9427,6 +9446,8 @@ class K31TepHybridCacheManager(KimiK3DSAHybridCacheManager):
     slice of an evicted MLA latent or index-key page in the host and disk tiers.
     """
 
+    _k31_device_page_metadata = True
+
     def __init__(
         self,
         *,
@@ -9592,6 +9613,8 @@ def _run_tep_layer(
     num_snapshots: int,
     attn_metadata: AttentionMetadata,
     capture: Optional[Tuple[Any, int]],
+    finish_model_mailbox: bool = False,
+    local_fc: Optional[_K31LocalFeatureFC] = None,
 ) -> Tuple[torch.Tensor | _K31PendingMoE | _K31PendingDenseMlp, int]:
     """Run one SM103 NVFP4 TEP decoder layer in execution order (pre-attention mailbox/mix + norm,
     KDA or MLA attention with deferred o_proj push, post-attention mix + norm, NVFP4 MoE or dense MLP).
@@ -9600,10 +9623,12 @@ def _run_tep_layer(
         history = getattr(layer.block_sparse_moe, "_route_history", None)
         if history is not None:
             lengths = getattr(attn_metadata, "kv_lens_cuda", None)
+            full_shard_graph = getattr(attn_metadata, "_k31_key_shard_variant", None) == 1
+            history.long_kda_capture = full_shard_graph and history.projection.shape[0] == 3072
             history.kv_lengths = (
                 lengths
                 if (
-                    getattr(attn_metadata, "_k31_key_shard_variant", None) != 1
+                    (not full_shard_graph or history.long_kda_capture)
                     and not attn_metadata.num_contexts
                     and attn_metadata.num_seqs == 1
                     and isinstance(lengths, torch.Tensor)
@@ -9677,6 +9702,9 @@ def _run_tep_layer(
             hidden_states, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon
         )
 
+    if local_fc is not None and capture is not None and capture[1] == local_fc.tap:
+        local_fc.publish()
+
     if is_block_boundary:
         if boundary_dst is None or prefix_sum is not boundary_dst:
             block_residual[num_snapshots].copy_(prefix_sum)
@@ -9684,15 +9712,30 @@ def _run_tep_layer(
         valid_block_residual = block_residual[:num_snapshots]
         prefix_sum = None
 
+    projection_shape = prefix_sum
+    if (
+        prefix_sum is None
+        and layer.tp_size == 16
+        and hidden_states.is_cuda
+        and hidden_states.shape == (8, 7168)
+        and attn_metadata.num_contexts == 0
+        and attn_metadata.num_seqs == 1
+        and 1 <= num_snapshots <= 8
+        and get_env_enable_pdl()
+        and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+    ):
+        projection_shape = valid_block_residual[-1]
     if layer.is_kda:
-        layer.linear_attn._k31_defer_oproj = _k31_defer_kda_oproj(prefix_sum, layer.tp_size)
+        layer.linear_attn._k31_defer_oproj = _k31_defer_kda_oproj(projection_shape, layer.tp_size)
         try:
             hidden_states = layer.linear_attn(hidden_states, attn_metadata)
         finally:
             layer.linear_attn._k31_defer_oproj = False
     else:
         mixer = layer.self_attn
-        mixer._k31_defer_oproj = prefix_sum is not None and _k31_mailbox_rows(prefix_sum)
+        mixer._k31_defer_oproj = projection_shape is not None and _k31_mailbox_rows(
+            projection_shape
+        )
         try:
             hidden_states = layer.self_attn(hidden_states, attn_metadata)
         finally:
@@ -9701,7 +9744,7 @@ def _run_tep_layer(
     if isinstance(hidden_states, _K31PendingOproj):
         pending = hidden_states
         operands = _k31_mix_operands(
-            prefix_sum,
+            projection_shape,
             valid_block_residual,
             layer.mlp_res_proj,
             layer.mlp_res_norm,
@@ -9766,7 +9809,7 @@ def _run_tep_layer(
         )
 
     if layer.is_moe:
-        if layer._k31_pending_out:
+        if layer._k31_pending_out or finish_model_mailbox:
             pending = layer.block_sparse_moe.forward_pending(hidden_states, prefix_sum)
             if pending is not None:
                 return pending, num_snapshots
@@ -9805,6 +9848,7 @@ def _run_tep_backbone(
     attn_metadata: AttentionMetadata,
     hidden_states: torch.Tensor,
     spec_metadata: Any,
+    local_fc: Optional[_K31LocalFeatureFC] = None,
 ) -> torch.Tensor:
     """Run all 93 layers of ``text_model`` in execution order and settle the final attn_res + norm."""
     layers = text_model.layers
@@ -9830,13 +9874,42 @@ def _run_tep_backbone(
             )
             else None
         )
+        finish_model_mailbox = (
+            layer is layers[-1]
+            and layer.tp_size == 16
+            and layer.is_moe
+            and not attn_metadata.num_contexts
+            and attn_metadata.num_seqs == 1
+            and block_residual.shape[1] == 8
+            and spec_metadata is not None
+            and getattr(spec_metadata, "runtime_draft_len", None) == 7
+        )
         if _needs_module_call(layer):
+            layer_args = {"finish_model_mailbox": True} if finish_model_mailbox else {}
+            if local_fc is not None and capture is not None and capture[1] == local_fc.tap:
+                forward = layer.forward
+                while getattr(forward, "__wrapped__", None) is not None:
+                    forward = forward.__wrapped__
+                if getattr(forward, "__func__", forward) is K31Nvfp4DecoderLayer.forward:
+                    layer_args["local_fc"] = local_fc
             hidden_states, num_snapshots = layer(
-                hidden_states, block_residual, num_snapshots, attn_metadata, capture=capture
+                hidden_states,
+                block_residual,
+                num_snapshots,
+                attn_metadata,
+                capture=capture,
+                **layer_args,
             )
         else:
             hidden_states, num_snapshots = _run_tep_layer(
-                layer, hidden_states, block_residual, num_snapshots, attn_metadata, capture
+                layer,
+                hidden_states,
+                block_residual,
+                num_snapshots,
+                attn_metadata,
+                capture,
+                finish_model_mailbox,
+                local_fc,
             )
         prev_layer_idx = layer.layer_idx
     last_capture = (
@@ -9928,6 +10001,7 @@ def _run_tep_head_and_spec(
     spec_metadata: Any,
     resource_manager: Any,
     orig_input_ids: Optional[torch.IntTensor],
+    projected_shard: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Apply LM head / logits processor, and under DSpark/DFlash run verification and drafting."""
     if spec_metadata is not None and spec_metadata.is_layer_capture(llm.layer_idx):
@@ -9948,6 +10022,7 @@ def _run_tep_head_and_spec(
         attn_metadata,
         spec_metadata,
         llm.draft_model,
+        **({"projected_shard": projected_shard} if projected_shard is not None else {}),
     )
     spec_input_ids = input_ids if input_ids is not None else orig_input_ids
     spec_position_ids = position_ids
@@ -10065,7 +10140,20 @@ class DecodeTarget:
             else inputs_embeds
         )
         spec_metadata = kwargs.get("spec_metadata")
-        hidden_states = _run_tep_backbone(self._text, attn_metadata, hidden_states, spec_metadata)
+        worker = self._llm.spec_worker
+        local_fc = (
+            worker._k31_local_feature_projection(
+                hidden_states, attn_metadata, spec_metadata, self._llm.draft_model
+            )
+            if isinstance(worker, K31DSparkWorker)
+            else None
+        )
+        try:
+            hidden_states = _run_tep_backbone(
+                self._text, attn_metadata, hidden_states, spec_metadata, local_fc
+            )
+        finally:
+            projected_shard = local_fc.join() if local_fc is not None else None
         return _run_tep_head_and_spec(
             self._llm,
             hidden_states,
@@ -10076,6 +10164,7 @@ class DecodeTarget:
             spec_metadata,
             kwargs.get("resource_manager"),
             kwargs.get("orig_input_ids", input_ids),
+            projected_shard,
         )
 
 
@@ -10087,8 +10176,13 @@ class ModelingV2KimiK31ProNvfp4Sm103Tep(PreTrainedModel):
 
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
+    copy_plan = DECODE_COPIES
+
     runtime_hooks = replace(
         K31_RUNTIME_HOOKS,
+        spec_small_h2d=True,
+        sampler_d2h_side_stream=True,
+        loop_on_execution_stream=True,
         kv_cache_manager_cls=K31TepHybridCacheManager,
         attention_backend_cls=K31PerfDSABackend,
     )
@@ -10152,6 +10246,32 @@ class ModelingV2KimiK31ProNvfp4Sm103Tep(PreTrainedModel):
         text_model_config._frozen = True
 
         self.llm = K31ForCausalLM(text_model_config)
+        from ..ops.spec.dspark_step_fold import K31DrafterStepFold
+
+        if isinstance(self.llm.spec_worker, K31DSparkWorker) and K31DrafterStepFold.supports(
+            model_config
+        ):
+            from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+
+            from ..kernels.attention.decode_offsets import correct_decode_offsets
+
+            step_fold = K31DrafterStepFold()
+            self.runtime_hooks = replace(
+                self.runtime_hooks, spec_step_fold=step_fold, spec_offsets_op=correct_decode_offsets
+            )
+            self.llm.spec_worker._k31_drafter_step_fold = step_fold
+
+            if model_config.mapping.cp_size == 1:
+                # Fixed-width DSpark reads these device tensors first in the replayed graph.
+                self.copy_plan = replace(
+                    self.copy_plan,
+                    merge=self.copy_plan.merge
+                    | {
+                        CopySite.INPUT_POSITION_IDS,
+                        CopySite.ATTN_PROMPT_LENS,
+                        CopySite.ATTN_KV_LENS,
+                    },
+                )
 
         self._media_placeholder_token_id = getattr(
             config, "media_placeholder_token_id", MEDIA_PLACEHOLDER_TOKEN_ID

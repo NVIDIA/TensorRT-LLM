@@ -216,9 +216,12 @@ def _gvr_decode_max_seq_len(
     Preserves the engine-static ``indexer_max_seq_len`` during CUDA graph capture and whenever
     ``host_max_gen_kv_len > top_k`` so paged GVR stays on its fused SPLIT-remap kernel.
     """
-    from .dsa_key_shard import _FP8_TP16_LOCAL_TOPK_LIMIT
+    from .dsa_key_shard import _FP8_TP16_LOCAL_THREE_VECTOR_LIMIT, _FP8_TP16_LOCAL_TOPK_LIMIT
 
-    if getattr(metadata, "_k31_key_shard_variant", None) == 2:
+    variant = getattr(metadata, "_k31_key_shard_variant", None)
+    if variant == 5:
+        return min(indexer_max_seq_len, _FP8_TP16_LOCAL_THREE_VECTOR_LIMIT)
+    if variant == 2:
         return min(indexer_max_seq_len, _FP8_TP16_LOCAL_TOPK_LIMIT)
     if (
         getattr(metadata, "is_cuda_graph", False)

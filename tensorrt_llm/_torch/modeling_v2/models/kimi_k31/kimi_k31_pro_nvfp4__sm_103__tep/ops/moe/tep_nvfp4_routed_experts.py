@@ -35,7 +35,7 @@ from tensorrt_llm.quantization.utils.fp4_utils import (
     get_shuffle_matrix_sf_a_row_indices,
 )
 
-from ....kernels.moe.moe_tail_routed_output import UnfinalizedRoutedOutput
+from ....kernels.moe.moe_tail_routed_output import PreroutedFC2Output, UnfinalizedRoutedOutput
 from ....ops.moe.moe_prologue import separated_routing
 from ....ops.moe.mxfp4_expert_pack import k31_block_scale_interleave, k31_shuffle_matrix
 from ....ops.moe.routed_experts import TOP_K, K31RoutedExperts
@@ -652,6 +652,8 @@ class K31TepNvfp4RoutedExperts(K31RoutedExperts):
             prefetch_ptr=prefetch_ptr,
             prefetch_bytes=prefetch_bytes,
         )
+        if isinstance(res, PreroutedFC2Output):
+            return res
         if len(res) == 1:
             return res[0]
         rows, _, slots = res
@@ -702,7 +704,7 @@ class K31TepNvfp4RoutedExperts(K31RoutedExperts):
         allow_fused_finalize: bool = False,
         prefetch_ptr: int = 0,
         prefetch_bytes: int = 0,
-    ) -> List[torch.Tensor]:
+    ) -> Union[List[torch.Tensor], PreroutedFC2Output]:
         x_fp4_c = x_fp4.contiguous()
         x_sf_c = x_sf.contiguous()
         scales = x_sf_c.view(torch.float8_e4m3fn).flatten()
@@ -819,6 +821,20 @@ class K31TepNvfp4RoutedExperts(K31RoutedExperts):
                 if do_cute_finalize:
                     return [cute_res]
                 y_rows, out_weights, e2p = cute_res
+                if (
+                    capturing
+                    and allow_fused_finalize
+                    and isinstance(cute_prerouted, torch.Tensor)
+                    and rows == cute_tile == 8
+                    and self.tp_size == 8
+                    and self.ep_size == 2
+                    and self.intermediate_size_lean == 384
+                    and weights_c is weights
+                    and weights.data_ptr() % 16 == e2p.data_ptr() % 16 == 0
+                ):
+                    # The front publishes both arrays before FC1 releases the FC2 grid.
+                    # FC2 consumes the same routing table without modifying it.
+                    return PreroutedFC2Output(y_rows, out_weights, e2p.view_as(ids_c))
                 return [y_rows, out_weights, e2p.view_as(ids_c)]
         pinned = self._resolve_pinned_tactic(rows, is_cuda=x_fp4_c.is_cuda)
         tables = tactic = None

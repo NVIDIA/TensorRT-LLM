@@ -64,3 +64,47 @@ def test_tp8_verify_cluster_keeps_norm_and_replay_bits(monkeypatch) -> None:
             assert torch.equal(
                 lhs.contiguous().view(torch.uint8), rhs.contiguous().view(torch.uint8)
             )
+
+
+@torch.no_grad()
+@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="requires SM103")
+@pytest.mark.parametrize("rotate_slots", [False, True])
+def test_tp16_replay_warps_match_four_cta_verify(monkeypatch, rotate_slots: bool) -> None:
+    """Vary the accepted count in one graph and check every state and cache bit."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_verify_rec import (
+        kda_verify_rec,
+    )
+
+    monkeypatch.setenv("TRTLLM_K31_KDA_VERIFY_WIDE_SPLIT", "4")
+    monkeypatch.setenv("TRTLLM_K31_KDA_VERIFY_8W", "1")
+    regular, split = (RecLayer(6, 1, 7, 4, seed=113) for _ in range(2))
+    slot = torch.tensor([2], device="cuda", dtype=torch.int32)
+    accepted = torch.zeros(4, device="cuda", dtype=torch.int32)
+    for layer in (regular, split):
+        layer.new_tokens(seed=19)
+    args = split.args(slot, accepted)
+    kda_verify_rec(**regular.args(slot, accepted), cluster=4)
+    op(**args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op(**args)
+    # Leave slot 0 untouched. Reuse each live slot after other requests
+    # have advanced, with a different number of previous drafts to replay.
+    # Consecutive fully accepted prefixes exercise the decay handoff
+    # with a busy replay warp before switching back to a short prefix.
+    for step, count in enumerate((7, 0, 1, 6, 2, 5, 3, 4, 7, 7, 7, 0, 7, 1)):
+        active = 1 + step % 3 if rotate_slots else 2
+        slot.fill_(active)
+        accepted[active] = count
+        regular.new_tokens(seed=77 + step)
+        split.qkvg.copy_(regular.qkvg)
+        split.bfa.copy_(regular.bfa)
+        split.g.copy_(regular.g)
+        kda_verify_rec(**regular.args(slot, accepted), cluster=4)
+        graph.replay()
+        for lhs, rhs in zip(
+            (regular.out, *regular.pools()), (split.out, *split.pools()), strict=True
+        ):
+            assert torch.equal(
+                lhs.contiguous().view(torch.uint8), rhs.contiguous().view(torch.uint8)
+            )

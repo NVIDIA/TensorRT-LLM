@@ -625,3 +625,72 @@ def test_generation_request_indices_in_pool_view(num_contexts):
         assert md._cached_req_idx_gen.data_ptr() == requests.data_ptr()
     else:
         assert md._cached_req_idx_gen.data_ptr() != requests.data_ptr()
+
+
+@pytest.mark.parametrize("capacity,crossover", [(1_048_576, 163_840), (1_048_832, 196_608)])
+def test_bounded_fp8_verify_preserves_padded_cache_order(capacity, crossover):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
+        resolve_key_shard_graph_variant,
+    )
+
+    manager = SimpleNamespace(
+        use_fp4=False, tokens_per_block=64, max_seq_len=capacity, max_blocks_per_seq=16388
+    )
+    mapping = SimpleNamespace(tp_size=16, tp_rank=0, cp_size=1, enable_attention_dp=False)
+    policy = resolve_key_shard_graph_variant(
+        kv_cache_manager=manager,
+        mapping=mapping,
+        sm_count_fn=lambda: 152,
+        separate_full_index_band=True,
+    )
+    assert policy.values(1, 7) == (0, 1, 5, 3, 4)
+    assert policy.replayable(5, [0, 1, 2]) == 2
+    assert policy.replayable(5, [0, 1]) == 0
+    assert policy.replayable(5, [1]) == 1
+    assert (98_304, 5) in policy.capture_passes([capacity], policy.values(1, 7))
+    for cached in (
+        2048,
+        2049,
+        26_374,
+        *range(65_529, 65_547),
+        *range(98_292, 98_317),
+        *range(131_052, 131_090),
+        *range(163_816, 163_848),
+        *range(196_584, 196_616),
+        *range(262_126, 262_152),
+    ):
+        arm = policy.of_step(1, 7, [cached])
+        if cached <= 2048:
+            assert arm == 0
+        elif cached <= 98_296:
+            assert arm == 5
+            assert cached + 8 <= 98_304
+        elif cached < crossover - 16 or crossover <= cached <= 262_136:
+            assert arm == 3
+        elif crossover - 16 <= cached < crossover:
+            assert arm == 0
+        assert arm in policy.values(1, 7)
+        if arm == 3:
+            for offset in range(-8, 9):
+                length = cached + offset
+                assert length <= 262_144
+                assert (length < crossover - 8) == (cached < crossover)
+
+
+@pytest.mark.parametrize("sms", [120, 148])
+def test_middle_fp8_verify_requires_ordered_producer_geometry(sms):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
+        resolve_key_shard_graph_variant,
+    )
+
+    manager = SimpleNamespace(
+        use_fp4=False, tokens_per_block=64, max_seq_len=1_048_832, max_blocks_per_seq=16388
+    )
+    mapping = SimpleNamespace(tp_size=16, tp_rank=0, cp_size=1, enable_attention_dp=False)
+    graphs = resolve_key_shard_graph_variant(
+        kv_cache_manager=manager,
+        mapping=mapping,
+        sm_count_fn=lambda: sms,
+        separate_full_index_band=True,
+    )
+    assert graphs.of_step(1, 7, [98_304]) != 3

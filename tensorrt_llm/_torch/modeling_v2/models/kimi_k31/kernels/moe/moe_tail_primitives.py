@@ -125,7 +125,7 @@ def load_global_u32x4(
     return cute.TensorSSA(packed, 4, Uint32)
 
 
-def _make_top16_bf16_finalize_asm() -> str:
+def _make_top16_bf16_finalize_asm(*, preloaded: bool = False) -> str:
     lines = [
         "{",
         ".reg .pred _valid<16>;",
@@ -136,15 +136,23 @@ def _make_top16_bf16_finalize_asm() -> str:
         ".reg .b16 _lo, _hi;",
         ".reg .f32 _acc<8>;",
         ".reg .u64 _address<16>;",
-        "ld.global.v4.u32 {_index0, _index1, _index2, _index3}, [$5];",
-        "ld.global.v4.u32 {_index4, _index5, _index6, _index7}, [$5+16];",
-        "ld.global.v4.u32 {_index8, _index9, _index10, _index11}, [$5+32];",
-        "ld.global.v4.u32 {_index12, _index13, _index14, _index15}, [$5+48];",
-        "ld.global.v4.u32 {_weight_words0, _weight_words1, _weight_words2, _weight_words3}, [$6];",
-        "ld.global.v4.u32 "
-        "{_weight_words4, _weight_words5, _weight_words6, "
-        "_weight_words7}, [$6+16];",
     ]
+    if preloaded:
+        lines.extend(f"mov.b32 _index{i}, ${5 + i};" for i in range(16))
+        lines.extend(f"mov.b32 _weight_words{i}, ${21 + i};" for i in range(8))
+    else:
+        lines.extend(
+            [
+                "ld.global.v4.u32 {_index0, _index1, _index2, _index3}, [$5];",
+                "ld.global.v4.u32 {_index4, _index5, _index6, _index7}, [$5+16];",
+                "ld.global.v4.u32 {_index8, _index9, _index10, _index11}, [$5+32];",
+                "ld.global.v4.u32 {_index12, _index13, _index14, _index15}, [$5+48];",
+                "ld.global.v4.u32 {_weight_words0, _weight_words1, _weight_words2, _weight_words3}, [$6];",
+                "ld.global.v4.u32 "
+                "{_weight_words4, _weight_words5, _weight_words6, "
+                "_weight_words7}, [$6+16];",
+            ]
+        )
     for pair in range(8):
         lines.append(
             f"mov.b32 {{_weights{2 * pair}, _weights{2 * pair + 1}}}, _weight_words{pair};"
@@ -182,6 +190,7 @@ def _make_top16_bf16_finalize_asm() -> str:
 
 
 _TOP16_BF16_FINALIZE_ASM = _make_top16_bf16_finalize_asm()
+_TOP16_BF16_PRELOADED_ASM = _make_top16_bf16_finalize_asm(preloaded=True)
 
 
 @dsl_user_op
@@ -198,12 +207,25 @@ def finalize_top16_bf16(
         pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
         for pointer in (gemm2_vector, route_indices, route_weights)
     ]
+    return _finalize_top16(addresses, preloaded=False, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def finalize_prerouted_top16_bf16(data: Int64, routes, *, loc=None, ip=None):
+    """Load the FC2 rows after the PDL wait, using four index and two weight vectors."""
+    args = [data.ir_value(loc=loc, ip=ip)]
+    for group in routes:
+        args.extend(group[i].ir_value(loc=loc, ip=ip) for i in range(4))
+    return _finalize_top16(args, preloaded=True, loc=loc, ip=ip)
+
+
+def _finalize_top16(args, *, preloaded: bool, loc=None, ip=None):
     out = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
-        addresses,
-        _TOP16_BF16_FINALIZE_ASM,
-        "=r,=r,=r,=r,l,l,l",
-        has_side_effects=False,
+        args,
+        _TOP16_BF16_PRELOADED_ASM if preloaded else _TOP16_BF16_FINALIZE_ASM,
+        "=r,=r,=r,=r,l" + (",r" * 24 if preloaded else ",l,l"),
+        has_side_effects=preloaded,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,

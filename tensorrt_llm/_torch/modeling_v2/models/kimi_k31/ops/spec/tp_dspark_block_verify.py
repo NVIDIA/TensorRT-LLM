@@ -267,10 +267,10 @@ def _verify_exchange(all_reduce, mapping, logits, resolved_tp_size: int, resolve
             handle = dist_ops._make_mnnvl_mcast_buffer(
                 comm, 65536, mapping, dist_ops.use_mnnvl_fabric_handle(mapping)
             )
-            local = handle.get_uc_buffer(mapping.tp_rank, (16384,), torch.uint8, 0)
-            multicast = handle.get_mc_buffer((16384,), torch.uint8, 0)
+            local = handle.get_uc_buffer(mapping.tp_rank, (32768,), torch.uint8, 0)
+            multicast = handle.get_mc_buffer((32768,), torch.uint8, 0)
             local.zero_()
-            epochs = torch.zeros(16, device=logits.device, dtype=torch.int32)
+            epochs = torch.zeros(24, device=logits.device, dtype=torch.int32)
             torch.cuda.synchronize(logits.device)
             candidate = (handle, multicast, local, epochs, comm)
             local_ok = True

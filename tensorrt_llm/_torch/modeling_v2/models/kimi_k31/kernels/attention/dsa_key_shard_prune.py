@@ -61,7 +61,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
-from cutlass import Int32, Int64
+from cutlass import Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -765,10 +765,11 @@ def _prefix_bitmap_emit(
     t,
     lane,
     warp,
+    words_per_thread: cutlass.Constexpr[int] = 10,
 ):
-    # The 512 threads of a CTA partition 5,120 32-token words. Preserve the original
-    # rank inside each word before replacing bitmap storage with the word offsets.
-    for j in cutlass.range_constexpr(10):
+    # Each worker scans pairs of 32-token words. Preserve intra-word ranks before
+    # replacing the bitmap with the offsets of the sorted tokens.
+    for j in cutlass.range_constexpr(words_per_thread):
         _sts32(keys + (t + j * 512) * 4, Int32(0))
     cute.arch.barrier()
     chosen = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
@@ -776,7 +777,7 @@ def _prefix_bitmap_emit(
     pool = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
     for j in cutlass.range_constexpr(4):
         tok = _lds32(win_toks + (t + j * 512) * 4)
-        in_range = (tok >= 0) & (tok < 163840)
+        in_range = (tok >= 0) & (tok < 512 * 32 * words_per_thread)
         safe_token = cutlass.select_(in_range, tok, Int32(0))
         chosen[j] = safe_token
         if in_range:
@@ -788,10 +789,10 @@ def _prefix_bitmap_emit(
     for j in cutlass.range_constexpr(4):
         tok = chosen[j]
         low[j] = _popc(_lds32(keys + (tok >> 5) * 4) & ((Int32(1) << (tok & 31)) - 1))
-    pref = cute.make_rmem_tensor(cute.make_layout((10,)), Int32)
+    pref = cute.make_rmem_tensor(cute.make_layout((words_per_thread,)), Int32)
     total = Int32(0)
-    for j in cutlass.range_constexpr(5):
-        one, two = _lds_v2(keys + (t * 10 + 2 * j) * 4)
+    for j in cutlass.range_constexpr(words_per_thread // 2):
+        one, two = _lds_v2(keys + (t * words_per_thread + 2 * j) * 4)
         pref[2 * j] = total
         total += _popc(one)
         pref[2 * j + 1] = total
@@ -807,8 +808,8 @@ def _prefix_bitmap_emit(
     complete = Int32(_shfl_idx32(word_scan, 15) == TOPK)
     if complete != 0:
         preceding = _shfl_idx32(word_scan - words, warp) + incl - total
-        for j in cutlass.range_constexpr(10):
-            _sts32(keys + (t * 10 + j) * 4, preceding + pref[j])
+        for j in cutlass.range_constexpr(words_per_thread):
+            _sts32(keys + (t * words_per_thread + j) * 4, preceding + pref[j])
         cute.arch.barrier()
         for j in cutlass.range_constexpr(4):
             position = _lds32(keys + (chosen[j] >> 5) * 4) + low[j]
@@ -1410,6 +1411,40 @@ def _sub_u32(a, b, *, loc=None, ip=None):
             ip=ip,
         )
     )
+
+
+@cute.jit
+def _score_prefix_bin(ordered):
+    """Split the three positive FP32 ranges spanning [0.5, 32) into finer power-of-two bins."""
+    key = Uint32(ordered)
+    high = Int32(key >> Uint32(24))
+    first = high + 255 * Int32(high > 0xBF) + 511 * Int32(high > 0xC0) + 1023 * Int32(high > 0xC1)
+    shift = Int32(24)
+    if high == 0xBF:
+        shift = Int32(16)
+    elif high == 0xC0:
+        shift = Int32(15)
+    elif high == 0xC1:
+        shift = Int32(14)
+    return first + Int32((key & Uint32(0xFFFFFF)) >> Uint32(shift))
+
+
+@cute.jit
+def _score_prefix_range(bucket):
+    """Return the inclusive low key and the number of unresolved bits of a nonempty bin."""
+    high = bucket
+    first = bucket
+    shift = Int32(24)
+    if bucket >= 1983:
+        high = bucket - Int32(1789)
+    elif bucket >= 959:
+        high, first, shift = Int32(0xC1), Int32(959), Int32(14)
+    elif bucket >= 447:
+        high, first, shift = Int32(0xC0), Int32(447), Int32(15)
+    elif bucket >= 191:
+        high, first, shift = Int32(0xBF), Int32(191), Int32(16)
+    low = (Uint32(high) << Uint32(24)) | (Uint32(bucket - first) << Uint32(shift))
+    return low.bitcast(Int32), shift
 
 
 @dsl_user_op
@@ -2273,6 +2308,134 @@ class KeyShardPushKernel:
                 _send_v4(self.mcast, W, ws_mc, peers, off, total + 1, complete, bound_hi, Int32(1))
 
 
+@cute.jit
+def _append_bounded_rescue_key(
+    key: Int64, eligible: Int32, lane, count, keys, capacity: cutlass.Constexpr
+):
+    """Compact a warp to shared memory. The count also records keys beyond its capacity."""
+    mask = _ballot(eligible)
+    if mask != 0:
+        first = _low_bit(mask)
+        at = Int32(0)
+        if lane == first:
+            at = _atom_shared_add(count, _popc(mask))
+        at = _shfl_idx32(at, first)
+        if eligible != 0:
+            index = at + _popc(mask & _lanemask_lt())
+            if index < capacity:
+                _sts64(keys + index * 8, key)
+
+
+@cute.jit
+def _gather_missing_shard_scores(
+    n_row,
+    row,
+    fail_mask,
+    minimum,
+    peers,
+    scores_off,
+    score_stride,
+    keys,
+    ctr,
+    t,
+    lane,
+    world: cutlass.Constexpr,
+    threads: cutlass.Constexpr,
+    capacity: cutlass.Constexpr,
+    paired_reads: cutlass.Constexpr,
+):
+    """Every omitted winner is on an uncertified shard and is at least the received K-th score."""
+    for source in cutlass.range(0, world, 1, unroll=1):
+        if (_ushr32(fail_mask, source) & Int32(1)) != 0:
+            n = _local_count(n_row, source, world)
+            srow = (
+                _lam.ld_nc_u64(peers + Int64(source) * 8)
+                + scores_off
+                + Int64(row) * Int64(score_stride) * 4
+            )
+            n4 = n >> Int32(2)
+            if cutlass.const_expr(paired_reads):
+                for base in cutlass.range(0, n4, 2 * threads, unroll=1):
+                    # Once the reservoir overflows, the full-row selector supplies the result.
+                    observed = Int32(0)
+                    if lane == 0:
+                        observed = _atom_shared_add(ctr, Int32(0))
+                    if _shfl_idx32(observed, Int32(0)) <= capacity:
+                        packets = []
+                        for group in cutlass.range_constexpr(2):
+                            vi = base + group * threads + t
+                            packets.append(_ldcg_v4_pred(srow + Int64(vi) * 16, Int32(vi < n4)))
+                        for group in cutlass.range_constexpr(2):
+                            vi = base + group * threads + t
+                            token = _token(vi * 4, source, world)
+                            for i in cutlass.range_constexpr(4):
+                                candidate = _mkkey(packets[group][i], token + i)
+                                _append_bounded_rescue_key(
+                                    candidate,
+                                    Int32((vi < n4) & (candidate >= minimum)),
+                                    lane,
+                                    ctr,
+                                    keys,
+                                    capacity,
+                                )
+            else:
+                for base in cutlass.range(0, n4, threads, unroll=1):
+                    vi = base + t
+                    data = _ldcg_v4_pred(srow + Int64(vi) * 16, Int32(vi < n4))
+                    token = _token(vi * Int32(4), source, world)
+                    for i in cutlass.range_constexpr(4):
+                        k = _mkkey(data[i], token + i)
+                        _append_bounded_rescue_key(
+                            k, Int32((vi < n4) & (k >= minimum)), lane, ctr, keys, capacity
+                        )
+            tail = n4 * 4 + t
+            k = Int64(_MIN64)
+            if tail < n:
+                k = _mkkey(_ldcg32(srow + Int64(tail) * 4), _token(tail, source, world))
+            _append_bounded_rescue_key(
+                k, Int32((tail < n) & (k >= minimum)), lane, ctr, keys, capacity
+            )
+
+
+@cute.jit
+def _select_shared_topk(
+    n_keys: Int32, keys: Int32, hist: Int32, bc: Int32, warp, lane, t, nthr: cutlass.Constexpr
+):
+    """Threshold key of the K largest of the ``n_keys`` keys in shared memory (MSB radix select)."""
+    remaining = Int32(TOPK)
+    prefix = Int64(0)
+    done = Int32(0)
+    for ps in cutlass.range_constexpr(8):
+        if done == 0:
+            sh = 56 - 8 * ps
+            if t < 256:
+                _sts32(hist + t * 4, Int32(0))
+            cute.arch.barrier()
+            for i in cutlass.range(t, n_keys, nthr, unroll=1):
+                u = _lds64(keys + i * 8) ^ Int64(_MIN64)
+                if cutlass.const_expr(ps == 0):
+                    _red_shared_add(hist + _byte(u, Int32(sh)) * 4, Int32(1))
+                else:
+                    if _shr64(u, Int32(sh + 8)) == _shr64(prefix, Int32(sh + 8)):
+                        _red_shared_add(hist + _byte(u, Int32(sh)) * 4, Int32(1))
+            cute.arch.barrier()
+            if warp == 0:
+                bstar, above, cnt = _scan_bins(hist, lane, remaining)
+                if lane == 0:
+                    _sts32(bc, bstar)
+                    _sts32(bc + 4, above)
+                    _sts32(bc + 8, cnt)
+            cute.arch.barrier()
+            bstar = _lds32(bc)
+            above = _lds32(bc + 4)
+            cnt = _lds32(bc + 8)
+            remaining = remaining - above
+            prefix = prefix | _shl64(Int64(bstar), Int32(sh))
+            if cnt == remaining:
+                done = Int32(1)
+    return prefix ^ Int64(_MIN64)
+
+
 class KeyShardMergeKernel:
     """Waits for every rank's header and keys, writes the row's K largest keys' tokens (with the certificate and the
     exact fallback) and re-arms what it read."""
@@ -2338,43 +2501,6 @@ class KeyShardMergeKernel:
             stream=stream,
             use_pdl=True,
         )
-
-    @cute.jit
-    def _select(self, n_keys: Int32, keys: Int32, hist: Int32, bc: Int32, warp, lane, t):
-        """Threshold key of the K largest of the ``n_keys`` keys in shared memory (MSB radix select)."""
-        nthr = self.threads
-        remaining = Int32(TOPK)
-        prefix = Int64(0)
-        done = Int32(0)
-        for ps in cutlass.range_constexpr(8):
-            if done == 0:
-                sh = 56 - 8 * ps
-                if t < 256:
-                    _sts32(hist + t * 4, Int32(0))
-                cute.arch.barrier()
-                for i in cutlass.range(t, n_keys, nthr, unroll=1):
-                    u = _lds64(keys + i * 8) ^ Int64(_MIN64)
-                    if cutlass.const_expr(ps == 0):
-                        _red_shared_add(hist + _byte(u, Int32(sh)) * 4, Int32(1))
-                    else:
-                        if _shr64(u, Int32(sh + 8)) == _shr64(prefix, Int32(sh + 8)):
-                            _red_shared_add(hist + _byte(u, Int32(sh)) * 4, Int32(1))
-                cute.arch.barrier()
-                if warp == 0:
-                    bstar, above, cnt = _scan_bins(hist, lane, remaining)
-                    if lane == 0:
-                        _sts32(bc, bstar)
-                        _sts32(bc + 4, above)
-                        _sts32(bc + 8, cnt)
-                cute.arch.barrier()
-                bstar = _lds32(bc)
-                above = _lds32(bc + 4)
-                cnt = _lds32(bc + 8)
-                remaining = remaining - above
-                prefix = prefix | _shl64(Int64(bstar), Int32(sh))
-                if cnt == remaining:
-                    done = Int32(1)
-        return prefix ^ Int64(_MIN64)
 
     @cute.kernel
     def kernel(
@@ -2470,7 +2596,7 @@ class KeyShardMergeKernel:
             for q in cutlass.range(t, W * P // 2, nthr, unroll=1):
                 _lam.st_sentinel_v4(row_lad + Int64(q) * 16)
             cute.arch.barrier()
-            thr = self._select(n_keys, keys, hist, bc, warp, lane, t)
+            thr = _select_shared_topk(n_keys, keys, hist, bc, warp, lane, t, self.threads)
             # Smallest selected key: the certificate compares its score with the incomplete lists' smallest scores.
             kmin = Int64(_MAX64)
             for i in cutlass.range(t, n_keys, nthr, unroll=1):
@@ -2578,6 +2704,300 @@ class KeyShardMergeKernel:
                 _emit_warp(Int32(k >= thr), k, _token(i, w, W), lane, ctr, orow)
 
 
+KeyShardMergeKernel.kernel.set_name_prefix(
+    KeyShardMergeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+@dsl_user_op
+def _warp_total(v, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_iv(v, loc=loc, ip=ip)],
+            "redux.sync.add.s32 $0, $1, 0xffffffff;",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _crossing_2048(hist, wcnt, bc, remaining, warp, lane, t):
+    """Find the crossing in all warps at once using their local suffixes and warp totals."""
+    a, b, c, d = _lds_v4(hist + t * 16)
+    _sts_v4_zero(hist + t * 16)
+    total = a + b + c + d
+    suffix = _warp_suffix_sum(total)
+    if lane == 0:
+        _sts32(wcnt + warp * 4, suffix)
+    cute.arch.barrier()
+    part = Int32(0)
+    if (lane > warp) & (lane < 16):
+        part = _lds32(wcnt + lane * 4)
+    above = _warp_total(part) + suffix - total
+    need = remaining - above
+    if (need > 0) & (need <= total):
+        # Count from high bins to low. A zero-count bin cannot own the crossing.
+        offset = Int32(need <= d) + Int32(need <= d + c) + Int32(need <= d + c + b)
+        prior = d * Int32(need > d) + c * Int32(need > d + c) + b * Int32(need > d + c + b)
+        count = (
+            a * Int32(offset == 0)
+            + b * Int32(offset == 1)
+            + c * Int32(offset == 2)
+            + d * Int32(offset == 3)
+        )
+        _sts32(bc, t * 4 + offset)
+        _sts32(bc + 4, above + prior)
+        _sts32(bc + 8, count)
+    cute.arch.barrier()
+
+
+@cute.jit
+def _rank_crossing_tile(keys, result, count, take, warp, lane, panels: cutlass.Constexpr):
+    """Each of 16 warps ranks two pivots per 32-key register panel."""
+    last = count - 1
+    others = []
+    for p in cutlass.range_constexpr(panels):
+        others.append(_lds64(keys + _min32(lane + p * 32, last) * 8))
+    pivots = []
+    for j in cutlass.range_constexpr(2 * panels):
+        pivots.append(_lds64(keys + _min32(warp + j * 16, last) * 8))
+    for j in cutlass.range_constexpr(2 * panels):
+        ahead = Int32(0)
+        for p in cutlass.range_constexpr(panels):
+            valid = lane + 32 * p < count
+            ahead += _popc(_ballot(Int32(valid & (others[p] > pivots[j]))))
+        if (lane == 0) & (warp + j * 16 < count) & (ahead == take - 1):
+            _sts64(result, pivots[j])
+    cute.arch.barrier()
+    return _lds64(result)
+
+
+@dsl_user_op
+def _load_selected_page(table, page, valid, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_lv(table, loc=loc, ip=ip), _iv(page, loc=loc, ip=ip), _iv(valid, loc=loc, ip=ip)],
+            "{\n.reg .pred p;\n.reg .b64 a;\nsetp.ne.s32 p, $3, 0;\n"
+            "mad.wide.u32 a, $2, 4, $1;\nmov.b32 $0, -1;\n@p ld.global.b32 $0, [a];\n}",
+            "=r,l,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _gather_failed_quads(
+    n_row,
+    row,
+    fail_mask,
+    minimum,
+    peers,
+    scores_off,
+    score_stride,
+    keys,
+    ctr,
+    t,
+    lane,
+):
+    """Read only failed peers. Four coalesced vector planes share one flight."""
+    _, floor_word = _split(minimum)
+    pending = fail_mask
+    while pending != 0:
+        source = _low_bit(pending)
+        pending = pending & (pending - 1)
+        length = _local_count(n_row, source, 16)
+        peer_row = (
+            _lam.ld_nc_u64(peers + Int64(source) * 8)
+            + scores_off
+            + Int64(row) * Int64(score_stride) * 4
+        )
+        n4 = length >> 2
+        for base in cutlass.range(0, n4, 4 * 512, unroll=1):
+            # A failed reservation is permanent. Only this warp may skip the
+            # remaining reads; the CTA still agrees on the full-row fallback.
+            observed = Int32(0)
+            if lane == 0:
+                observed = _atom_shared_add(ctr, Int32(0))
+            if _shfl_idx32(observed, Int32(0)) <= 4096:
+                lines = []
+                for j in cutlass.range_constexpr(4):
+                    vec = base + j * 512 + t
+                    lines.append(_ldcg_v4_pred(peer_row + Int64(vec) * 16, Int32(vec < n4)))
+                for j in cutlass.range_constexpr(4):
+                    vec = base + j * 512 + t
+                    hi_words = []
+                    take_mask = Int32(0)
+                    for z in cutlass.range_constexpr(4):
+                        # minimum has zero low bits, including for negative scores.
+                        hi_word = _score_u_hi(lines[j][z]) ^ Int32(-2147483648)
+                        hi_words.append(hi_word)
+                        take_mask |= Int32(hi_word >= floor_word) << z
+                    if (vec < n4) & (take_mask != 0):
+                        at = _atom_shared_add(ctr, _popc(take_mask))
+                        tok_base = _token(vec * 4, source, 16)
+                        for z in cutlass.range_constexpr(4):
+                            slot = at + _popc(take_mask & Int32((1 << z) - 1))
+                            if ((take_mask & (1 << z)) != 0) & (slot < 4096):
+                                pair = _join((tok_base + z) ^ Int32(-1), hi_words[z])
+                                _sts64(keys + slot * 8, pair)
+        tail = n4 * 4 + t
+        if tail < length:
+            tail_key = _mkkey(_ldcg32(peer_row + Int64(tail) * 4), _token(tail, source, 16))
+            if tail_key >= minimum:
+                tail_slot = _atom_shared_add(ctr, Int32(1))
+                if tail_slot < 4096:
+                    _sts64(keys + tail_slot * 8, tail_key)
+
+
+@cute.jit
+def _low_band_cut(
+    eligible,
+    floor_word,
+    keys,
+    bands,
+    counts,
+    result,
+    hist,
+    bc,
+    warp,
+    lane,
+    t,
+):
+    """Rank the first survivor after dropping eligible-TOPK keys from the low end."""
+    # 11 disjoint bands [0,1024), [1024,2048), ..., [2^19,2^20)
+    # in unsigned score distance. Each stores up to 64 composite keys and
+    # counts *all* members. The reservoir itself remains intact for radix.
+    for i in cutlass.range(t, eligible, 512, unroll=1):
+        key = _lds64(keys + i * 8)
+        _, word = _split(key)
+        distance = _sub_u32(word, floor_word)
+        if Uint32(distance) < Uint32(1 << 20):
+            band = Int32(22) - _clz32(distance | Int32(1023))
+            ticket = _atom_shared_add(counts + band * 4, Int32(1))
+            if ticket < 64:
+                _sts64(bands + (band * 64 + ticket) * 8, key)
+    cute.arch.barrier()
+    count = Int32(0)
+    if lane < 11:
+        count = _lds32(counts + lane * 4)
+    inclusive = _warp_inclusive_sum(count)
+    drop = eligible - TOPK
+    hit = _ballot(Int32((inclusive > drop) & (inclusive - count <= drop)))
+    threshold = Int64(0)
+    ranked = Int32(0)
+    if hit != 0:
+        band_id = _low_bit(hit)
+        size = _shfl_idx32(count, band_id)
+        take = _shfl_idx32(inclusive, band_id) - drop
+        start = bands + band_id * 512
+        if size <= 32:
+            threshold = _rank_crossing_tile(start, result, size, take, warp, lane, 1)
+            ranked = Int32(1)
+        elif size <= 64:
+            threshold = _rank_crossing_tile(start, result, size, take, warp, lane, 2)
+            ranked = Int32(1)
+    if ranked == 0:
+        threshold = _select_shared_topk(eligible, keys, hist, bc, warp, lane, t, 512)
+    return threshold
+
+
+@cute.jit
+def _scan_bitmap_2k(bits, prefix, wcnt, t, lane, warp):
+    """Exclusive popcount scan of 2048 words. Every warp returns the same total."""
+    a, b, c, d = _lds_v4(bits + t * 16)
+    p1 = _popc(a)
+    p2 = p1 + _popc(b)
+    p3 = p2 + _popc(c)
+    total = p3 + _popc(d)
+    inclusive = _warp_inclusive_sum(total)
+    if lane == 31:
+        _sts32(wcnt + warp * 4, inclusive)
+    cute.arch.barrier()
+    weight = Int32(0)
+    if lane < 16:
+        weight = _lds32(wcnt + lane * 4)
+    base = _warp_total(weight * Int32(lane < warp)) + inclusive - total
+    size = _warp_total(weight)
+    _sts_v4(prefix + t * 16, base, base + p1, base + p2, base + p3)
+    cute.arch.barrier()
+    return size
+
+
+@cute.jit
+def _compressed_order(
+    keys,
+    win_toks,
+    wcnt,
+    n_row,
+    table_row,
+    table_width,
+    shift,
+    page_mask,
+    stride_factor,
+    layer_term,
+    orow,
+    t,
+    lane,
+    warp,
+):
+    """Rank 2048 distinct logical tokens in [0,2^21), then remap their slots."""
+    # Four disjoint 8 KiB planes reuse the dead reservoir. The first
+    # represents 65536 groups; at most TOPK groups can be nonempty.
+    groups = keys
+    bits = keys + 8192
+    prefix = keys + 16384
+    slots = keys + 24576
+    _sts_v4_zero(groups + t * 16)
+    _sts_v4_zero(bits + t * 16)
+    toks = _lds_v4(win_toks + t * 16)
+    cute.arch.barrier()
+    masks = []
+    entries = []
+    for j in cutlass.range_constexpr(4):
+        tok = toks[j]
+        valid = (tok >= 0) & (tok < n_row)
+        mask = Int32(1) << ((tok >> 5) & 31)
+        masks.append(mask)
+        if valid:
+            _set_winner_bit(groups + (tok >> 10) * 4, mask)
+        page = tok >> shift
+        entries.append(_load_selected_page(table_row, page, Int32(valid & (page < table_width))))
+    cute.arch.barrier()
+    _scan_bitmap_2k(groups, prefix, wcnt, t, lane, warp)
+    dense = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
+    for j in cutlass.range_constexpr(4):
+        tok = toks[j]
+        dense[j] = Int32(0)
+        if (tok >= 0) & (tok < n_row):
+            off = (tok >> 10) * 4
+            lower = _popc(_lds32(groups + off) & _sub_u32(masks[j], Int32(1)))
+            index = _lds32(prefix + off) + lower
+            dense[j] = index
+            _set_winner_bit(bits + index * 4, Int32(1) << (tok & 31))
+    # No reader of group prefixes may overlap the following prefix writes.
+    cute.arch.barrier()
+    size = _scan_bitmap_2k(bits, prefix, wcnt, t, lane, warp)
+    if size == TOPK:
+        for j in cutlass.range_constexpr(4):
+            tok = toks[j]
+            off = dense[j] * 4
+            mask = _sub_u32(Int32(1) << (tok & 31), Int32(1))
+            pos = _lds32(prefix + off) + _popc(_lds32(bits + off) & mask)
+            val = Int32(-1)
+            if entries[j] >= 0:
+                val = Int32(Int64(entries[j]) * stride_factor + layer_term + Int64(tok & page_mask))
+            _sts32(slots + pos * 4, val)
+        cute.arch.barrier()
+        a, b, c, d = _lds_v4(slots + t * 16)
+        _lam.st_v4(orow + Int64(t) * 16, a, b, c, d)
+    return Int32(size == TOPK)
+
+
 class OneShotKeyShardMergeRemapKernel:
     """Single-launch 1-shot MNNVL multicast exchange, exact merge, and KV-pool remap.
 
@@ -2608,6 +3028,8 @@ class OneShotKeyShardMergeRemapKernel:
         ordered: bool = False,
         stage_winners: bool = False,
         ordered_before: int = 0,
+        vote_on_arrival: bool = False,
+        rank_tile: bool = False,
     ):
         assert world * local_k >= TOPK, "world * local_k must cover TOPK"
         assert local_k >= 256 and (local_k & (local_k - 1)) == 0
@@ -2616,6 +3038,15 @@ class OneShotKeyShardMergeRemapKernel:
         self.ordered_before = ordered_before
         self.ordered = bool(ordered)
         self.stage_winners = bool(stage_winners)
+        self.rank_tile = (
+            rank_tile
+            and world == 16
+            and local_k == 256
+            and pre_pushed
+            and stage_winners
+            and not ordered
+        )
+        self.vote_on_arrival = vote_on_arrival and pre_pushed and world == 16 and local_k == 256
         layout = oneshot_smem_layout(world, local_k)
         self.threads = layout["threads"]
         self.nw_cta = self.threads // 32
@@ -2636,6 +3067,11 @@ class OneShotKeyShardMergeRemapKernel:
         assert self.kpt * self.threads == world * local_k
         buf_i64 = layout["buf_i64"]
         self.buf_bytes = buf_i64 * 8
+        # The bitmap occupies the released key scratch. An index-ordered TP16 merge
+        # can cover either the exact 1M cache's 160K cutoff or the padded cache's 192K cutoff.
+        self.bitmap_words_per_thread = min(
+            12 if ordered_before > 163_840 else 10, layout["buf_bytes"] // (512 * 4)
+        )
 
         @cute.struct
         class Smem:
@@ -3350,16 +3786,34 @@ class OneShotKeyShardMergeRemapKernel:
                     _sts_v4_zero(hist_buf + t * 16)
                     cute.arch.barrier()
 
+                if cutlass.const_expr(self.rank_tile and self.mcast):
+                    first, follow_a, follow_b, follow_c = raw[0], raw[1], raw[2], raw[3]
+                    if _clean_pair(first[0], first[1], first[2], first[3], Int32(1)) == 0:
+                        first = _poll_v4(row_cand + Int64(p_base) * 16, Int32(1), max_spin, state)
+                        # Refresh all still-armed lines in flight before settling any of them.
+                        follow_a = _lam.ld_volatile_v4(row_cand + Int64(p_base + 32) * 16)
+                        follow_b = _lam.ld_volatile_v4(row_cand + Int64(p_base + 64) * 16)
+                        follow_c = _lam.ld_volatile_v4(row_cand + Int64(p_base + 96) * 16)
+                        if is_hdr_thr != 0:
+                            h0, h1, h2, h3 = _lam.ld_volatile_v4(ha)
+                    raw = [first, follow_a, follow_b, follow_c]
                 lo_regs = []
                 hi_regs = []
                 t_mn = Int32(-1)
+                if cutlass.const_expr(self.rank_tile and self.mcast):
+                    bin_ticket = cute.make_rmem_tensor(cute.make_layout((8,)), Int32)
+                    for j in cutlass.range_constexpr(8):
+                        bin_ticket[j] = Int32(0)
                 t_mx = Int32(0)
                 for m in cutlass.range_constexpr(pairs_per_thr):
                     p = p_base + Int32(m * 32)
                     addr = row_cand + Int64(p) * 16
-                    w0, w1, w2, w3 = _settle_v4(
-                        addr, raw[m][0], raw[m][1], raw[m][2], raw[m][3], max_spin, state
-                    )
+                    if cutlass.const_expr(self.rank_tile and self.mcast and m == 0):
+                        w0, w1, w2, w3 = raw[0]
+                    else:
+                        w0, w1, w2, w3 = _settle_v4(
+                            addr, raw[m][0], raw[m][1], raw[m][2], raw[m][3], max_spin, state
+                        )
                     _lam.st_sentinel_v4(addr)
                     lo_regs.append(w0)
                     hi_regs.append(w1)
@@ -3369,10 +3823,24 @@ class OneShotKeyShardMergeRemapKernel:
                         uh = w1 ^ Int32(-2147483648)
                         t_mn = _min_u32(t_mn, uh)
                         t_mx = _max_u32(t_mx, uh)
+                        if cutlass.const_expr(self.vote_on_arrival):
+                            if cutlass.const_expr(self.rank_tile and self.mcast):
+                                bin_ticket[2 * m + 0] = _atom_shared_add(
+                                    hist_buf + _score_prefix_bin(uh) * 4, Int32(1)
+                                )
+                            else:
+                                _red_shared_add(hist_buf + _score_prefix_bin(uh) * 4, Int32(1))
                     if _join(w2, w3) != Int64(_ABSENT):
                         uh = w3 ^ Int32(-2147483648)
                         t_mn = _min_u32(t_mn, uh)
                         t_mx = _max_u32(t_mx, uh)
+                        if cutlass.const_expr(self.vote_on_arrival):
+                            if cutlass.const_expr(self.rank_tile and self.mcast):
+                                bin_ticket[2 * m + 1] = _atom_shared_add(
+                                    hist_buf + _score_prefix_bin(uh) * 4, Int32(1)
+                                )
+                            else:
+                                _red_shared_add(hist_buf + _score_prefix_bin(uh) * 4, Int32(1))
 
                 if is_hdr_thr != 0:
                     if _clean_pair(h0, h1, h2, h3, Int32(1)) == 0:
@@ -3406,32 +3874,60 @@ class OneShotKeyShardMergeRemapKernel:
                 need_wmin = Int32(1)
                 thr = Int64(0)
 
+                if cutlass.const_expr(self.rank_tile and self.mcast):
+                    lead_pages = cute.make_rmem_tensor(cute.make_layout((8,)), Int32)
+                    for j in cutlass.range_constexpr(8):
+                        lead_pages[j] = Int32(-1)
                 if u_min == u_max:
                     p1_all_eq = Int32(1)
                     kmin_hi = u_min ^ Int32(-2147483648)
                     need_wmin = Int32(0)
                 else:
-                    diff_u = _sub_u32(u_max, u_min)
-                    bw = Int32(32) - _clz32(diff_u | Int32(1))
                     sh_cur = Int32(0)
-                    if bw > Int32(bw_bits):
-                        sh_cur = bw - Int32(bw_bits)
-                    for j in cutlass.range_constexpr(kpt):
-                        if _join(lo_regs[j], hi_regs[j]) != Int64(_ABSENT):
-                            uh = hi_regs[j] ^ Int32(-2147483648)
-                            bn = _sub_ushr_clamp(uh, u_min, sh_cur, Int32(max_bin))
-                            _red_shared_add(hist_buf + bn * 4, Int32(1))
-                    cute.arch.barrier()
+                    if cutlass.const_expr(not self.vote_on_arrival):
+                        diff_u = _sub_u32(u_max, u_min)
+                        bw = Int32(32) - _clz32(diff_u | Int32(1))
+                        sh_cur = Int32(0)
+                        if bw > Int32(bw_bits):
+                            sh_cur = bw - Int32(bw_bits)
+                        for j in cutlass.range_constexpr(kpt):
+                            if _join(lo_regs[j], hi_regs[j]) != Int64(_ABSENT):
+                                uh = hi_regs[j] ^ Int32(-2147483648)
+                                bn = _sub_ushr_clamp(uh, u_min, sh_cur, Int32(max_bin))
+                                if cutlass.const_expr(self.rank_tile and self.mcast):
+                                    bin_ticket[j] = _atom_shared_add(hist_buf + bn * 4, Int32(1))
+                                else:
+                                    _red_shared_add(hist_buf + bn * 4, Int32(1))
+                        cute.arch.barrier()
                     if cutlass.const_expr(is_1024t):
                         _scan_4096_1copy_1024t(hist_buf, wcnt, bc, Int32(TOPK), warp, lane, t)
                     else:
-                        _scan_2048_1copy_512t(hist_buf, wcnt, bc, Int32(TOPK), warp, lane, t)
+                        if cutlass.const_expr(self.rank_tile):
+                            _crossing_2048(hist_buf, wcnt, bc, Int32(TOPK), warp, lane, t)
+                        else:
+                            _scan_2048_1copy_512t(hist_buf, wcnt, bc, Int32(TOPK), warp, lane, t)
                     bstar = _lds32(bc)
                     above = _lds32(bc + 4)
                     cnt_cur = _lds32(bc + 8)
                     rem_cur = Int32(TOPK) - above
-                    u_lo = _add_u32(u_min, bstar << sh_cur)
+                    if cutlass.const_expr(self.vote_on_arrival):
+                        u_lo, sh_cur = _score_prefix_range(bstar)
+                    else:
+                        u_lo = _add_u32(u_min, bstar << sh_cur)
 
+                    if cutlass.const_expr(self.rank_tile and self.mcast):
+                        # All winners belong to the crossing bin or a higher bin. The superset
+                        # predicate is only for the page read; the exact 64-bit mask gates stores.
+                        hint_table_row = table_addr + Int64(req) * Int64(table_stride) * 4
+                        hint_floor = u_lo ^ Int32(-2147483648)
+                        for j in cutlass.range_constexpr(kpt):
+                            hint_tok = lo_regs[j] ^ Int32(-1)
+                            hint_page = hint_tok >> shift
+                            hint_valid = (want_order == 0) & (hi_regs[j] >= hint_floor)
+                            hint_valid = hint_valid & (hint_tok >= 0) & (hint_page < table_width)
+                            lead_pages[j] = _load_selected_page(
+                                hint_table_row, hint_page, Int32(hint_valid)
+                            )
                     if cnt_cur > Int32(256):
                         if cnt_cur != rem_cur:
                             if sh_cur > Int32(0):
@@ -3444,7 +3940,12 @@ class OneShotKeyShardMergeRemapKernel:
                                         uh = hi_regs[j] ^ Int32(-2147483648)
                                         if _in_u32_span(uh, u_lo, span1) != 0:
                                             bn2 = _sub_ushr_clamp(uh, u_lo, sh_ad2, Int32(max_bin))
-                                            _red_shared_add(hist_buf + bn2 * 4, Int32(1))
+                                            if cutlass.const_expr(self.rank_tile and self.mcast):
+                                                bin_ticket[j] = _atom_shared_add(
+                                                    hist_buf + bn2 * 4, Int32(1)
+                                                )
+                                            else:
+                                                _red_shared_add(hist_buf + bn2 * 4, Int32(1))
                                 cute.arch.barrier()
                                 if cutlass.const_expr(is_1024t):
                                     _scan_4096_1copy_1024t(
@@ -3468,31 +3969,77 @@ class OneShotKeyShardMergeRemapKernel:
                             need_wmin = Int32(0)
                     elif cnt_cur <= Int32(256):
                         span_c = (Int32(1) << sh_cur) - Int32(1)
-                        for j in cutlass.range_constexpr(kpt):
-                            k_cur = _join(lo_regs[j], hi_regs[j])
-                            is_tie = Int32(0)
-                            if k_cur != Int64(_ABSENT):
-                                uh = hi_regs[j] ^ Int32(-2147483648)
-                                if _in_u32_span(uh, u_lo, span_c) != 0:
-                                    is_tie = Int32(1)
-                            bal = _ballot(is_tie)
-                            pos0 = Int32(0)
-                            if bal != 0:
-                                lead = _low_bit(bal)
-                                if lane == lead:
-                                    pos0 = _atom_shared_add(ctr + 12, _popc(bal))
-                                pos0 = _shfl_idx32(pos0, lead)
-                            if is_tie != 0:
-                                tp = pos0 + _popc(bal & _lanemask_lt())
-                                if tp < Int32(256):
-                                    _sts64(keys + tp * 8, k_cur)
-                        cute.arch.barrier()
-                        if cutlass.const_expr(self.stage_winners):
-                            thr = _warp_select_tie(keys, wmin, cnt_cur, rem_cur, warp, lane)
+                        if cutlass.const_expr(self.rank_tile):
+                            if cutlass.const_expr(self.rank_tile and self.mcast):
+                                # Each atomic histogram vote returned its unique offset within this bin.
+                                # If refinement ran, its atomic replaced the first-pass ticket for every
+                                # member of the refined range. No order on tickets enters the final scan.
+                                for j in cutlass.range_constexpr(kpt):
+                                    k_cur = _join(lo_regs[j], hi_regs[j])
+                                    uh = hi_regs[j] ^ Int32(-2147483648)
+                                    if (k_cur != Int64(_ABSENT)) & (
+                                        _in_u32_span(uh, u_lo, span_c) != 0
+                                    ):
+                                        ticket = bin_ticket[j]
+                                        if ticket < 256:
+                                            _sts64(keys + ticket * 8, k_cur)
+                            else:
+                                tie_mask = Int32(0)
+                                for j in cutlass.range_constexpr(kpt):
+                                    k_cur = _join(lo_regs[j], hi_regs[j])
+                                    uh = hi_regs[j] ^ Int32(-2147483648)
+                                    member = (k_cur != Int64(_ABSENT)) & (
+                                        _in_u32_span(uh, u_lo, span_c) != 0
+                                    )
+                                    tie_mask = tie_mask | (Int32(member) << j)
+                                hits = _popc(tie_mask)
+                                inclusive = _warp_inclusive_sum(hits)
+                                base = Int32(0)
+                                if (lane == 31) & (inclusive != 0):
+                                    base = _atom_shared_add(ctr + 12, inclusive)
+                                pos = _shfl_idx32(base, Int32(31)) + inclusive - hits
+                                for j in cutlass.range_constexpr(kpt):
+                                    if (tie_mask & (1 << j)) != 0:
+                                        if pos < 256:
+                                            _sts64(keys + pos * 8, _join(lo_regs[j], hi_regs[j]))
+                                        pos += 1
+                            cute.arch.barrier()
+                            if cnt_cur <= 32:
+                                thr = _rank_crossing_tile(
+                                    keys, wmin, cnt_cur, rem_cur, warp, lane, 1
+                                )
+                            elif cnt_cur <= 64:
+                                thr = _rank_crossing_tile(
+                                    keys, wmin, cnt_cur, rem_cur, warp, lane, 2
+                                )
+                            else:
+                                thr = _warp_select_tie(keys, wmin, cnt_cur, rem_cur, warp, lane)
                         else:
-                            thr = _resolve_small_ties_smem(
-                                keys, wmin, cnt_cur, rem_cur, t, warp, lane
-                            )
+                            for j in cutlass.range_constexpr(kpt):
+                                k_cur = _join(lo_regs[j], hi_regs[j])
+                                is_tie = Int32(0)
+                                if k_cur != Int64(_ABSENT):
+                                    uh = hi_regs[j] ^ Int32(-2147483648)
+                                    if _in_u32_span(uh, u_lo, span_c) != 0:
+                                        is_tie = Int32(1)
+                                bal = _ballot(is_tie)
+                                pos0 = Int32(0)
+                                if bal != 0:
+                                    lead = _low_bit(bal)
+                                    if lane == lead:
+                                        pos0 = _atom_shared_add(ctr + 12, _popc(bal))
+                                    pos0 = _shfl_idx32(pos0, lead)
+                                if is_tie != 0:
+                                    tp = pos0 + _popc(bal & _lanemask_lt())
+                                    if tp < Int32(256):
+                                        _sts64(keys + tp * 8, k_cur)
+                            cute.arch.barrier()
+                            if cutlass.const_expr(self.stage_winners):
+                                thr = _warp_select_tie(keys, wmin, cnt_cur, rem_cur, warp, lane)
+                            else:
+                                thr = _resolve_small_ties_smem(
+                                    keys, wmin, cnt_cur, rem_cur, t, warp, lane
+                                )
                         _, thr_hi = _split(thr)
                         kmin_hi = thr_hi
                         need_wmin = Int32(0)
@@ -3549,6 +4096,21 @@ class OneShotKeyShardMergeRemapKernel:
                                 sel_mask = sel_mask | Int32(1 << j)
                                 kh = _min32(kh, hi_regs[j])
 
+                if cutlass.const_expr(self.rank_tile):
+                    if cutlass.const_expr(self.rank_tile and self.mcast):
+                        page_words = lead_pages
+                    else:
+                        # Only winning lanes issue a page read, before the rank prefix and certificate.
+                        hint_table_row = table_addr + Int64(req) * Int64(table_stride) * 4
+                        page_words = []
+                        for j in cutlass.range_constexpr(kpt):
+                            hint_tok = lo_regs[j] ^ Int32(-1)
+                            hint_page = hint_tok >> shift
+                            hint_valid = (want_order == 0) & ((sel_mask & (1 << j)) != 0)
+                            hint_valid = hint_valid & (hint_tok >= 0) & (hint_page < table_width)
+                            page_words.append(
+                                _load_selected_page(hint_table_row, hint_page, Int32(hint_valid))
+                            )
                 w_incl = _warp_inclusive_sum(my_cnt)
                 if lane == 31:
                     _sts32(wcnt + warp * 4, w_incl)
@@ -3558,15 +4120,30 @@ class OneShotKeyShardMergeRemapKernel:
                         _sts32(wmin + warp * 4, kh)
                 cute.arch.barrier()
 
-                if need_wmin != 0:
-                    kmin_hi = _lds32(wmin)
-                    for w in cutlass.range_constexpr(1, nw_cta):
-                        kmin_hi = _min32(kmin_hi, _lds32(wmin + w * 4))
+                if cutlass.const_expr(self.rank_tile):
+                    if need_wmin != 0:
+                        source_min = Int32(_INT32_MAX)
+                        if lane < 16:
+                            source_min = _lds32(wmin + lane * 4)
+                        kmin_hi = _warp_min_u32(source_min ^ Int32(-2147483648)) ^ Int32(
+                            -2147483648
+                        )
+                    failed = Int32(0)
+                    if lane < 16:
+                        incomplete = _lds32(hincs + lane * 4)
+                        bound = _lds32(hbs + lane * 4)
+                        failed = Int32((incomplete == 1) & (bound >= kmin_hi))
+                    fail_mask = _ballot(failed)
+                else:
+                    if need_wmin != 0:
+                        kmin_hi = _lds32(wmin)
+                        for w in cutlass.range_constexpr(1, nw_cta):
+                            kmin_hi = _min32(kmin_hi, _lds32(wmin + w * 4))
 
-                for w in cutlass.range_constexpr(W):
-                    if _lds32(hincs + w * 4) == 1:
-                        if _lds32(hbs + w * 4) >= kmin_hi:
-                            fail_mask = fail_mask | Int32(_bit32(w))
+                    for w in cutlass.range_constexpr(W):
+                        if _lds32(hincs + w * 4) == 1:
+                            if _lds32(hbs + w * 4) >= kmin_hi:
+                                fail_mask = fail_mask | Int32(_bit32(w))
 
                 if fail_mask == 0:
                     if p1_all_eq != 0:
@@ -3624,21 +4201,55 @@ class OneShotKeyShardMergeRemapKernel:
                                     outs[3],
                                 )
                     else:
-                        # 5-shuffle deterministic warp-exclusive prefix of wcnt[0..nw_cta-1].
+                        # The exclusive warp prefix preserves the rank, lane and register order.
                         wv = Int32(0)
                         if lane < Int32(nw_cta):
                             wv = _lds32(wcnt + lane * 4)
-                        wincl_b = _warp_inclusive_sum(wv)
-                        w_base = _shfl_idx32(wincl_b - wv, warp)
+                        if cutlass.const_expr(self.rank_tile):
+                            w_base = _warp_total(wv * Int32(lane < warp))
+                        else:
+                            wincl_b = _warp_inclusive_sum(wv)
+                            w_base = _shfl_idx32(wincl_b - wv, warp)
                         pos = w_base + w_incl - my_cnt
                         if cutlass.const_expr(
                             self.ordered or self.stage_winners or self.ordered_before > 0
                         ):
-                            for j in cutlass.range_constexpr(kpt):
-                                if (sel_mask & Int32(1 << j)) != 0:
-                                    if pos < TOPK:
-                                        _sts32(win_toks + pos * 4, lo_regs[j] ^ Int32(-1))
-                                        pos = pos + Int32(1)
+                            if cutlass.const_expr(self.rank_tile and self.mcast):
+                                for j in cutlass.range_constexpr(kpt):
+                                    offset = pos + _popc(sel_mask & Int32((1 << j) - 1))
+                                    if (sel_mask & Int32(1 << j)) != 0:
+                                        if offset < TOPK:
+                                            tok = lo_regs[j] ^ Int32(-1)
+                                            if cutlass.const_expr(self.rank_tile):
+                                                if want_order == 0:
+                                                    entry = page_words[j]
+                                                    slot = Int32(-1)
+                                                    if entry >= 0:
+                                                        slot = Int32(
+                                                            Int64(entry) * stride_factor
+                                                            + layer_term
+                                                            + Int64(tok & page_mask)
+                                                        )
+                                                    tok = slot
+                                            _sts32(win_toks + offset * 4, tok)
+                            else:
+                                for j in cutlass.range_constexpr(kpt):
+                                    if (sel_mask & Int32(1 << j)) != 0:
+                                        if pos < TOPK:
+                                            tok = lo_regs[j] ^ Int32(-1)
+                                            if cutlass.const_expr(self.rank_tile):
+                                                if want_order == 0:
+                                                    entry = page_words[j]
+                                                    slot = Int32(-1)
+                                                    if entry >= 0:
+                                                        slot = Int32(
+                                                            Int64(entry) * stride_factor
+                                                            + layer_term
+                                                            + Int64(tok & page_mask)
+                                                        )
+                                                    tok = slot
+                                            _sts32(win_toks + pos * 4, tok)
+                                            pos = pos + Int32(1)
                             if want_order != 0:
                                 if t == 0:
                                     _sts32(ctr, Int32(TOPK))
@@ -3647,22 +4258,26 @@ class OneShotKeyShardMergeRemapKernel:
                                 cutlass.const_expr(self.stage_winners or self.ordered_before > 0)
                                 and want_order == 0
                             ):
-                                # The prefix scan fixes the order. Consecutive lanes now map and store
-                                # consecutive winners regardless of which lanes selected them.
-                                table_row = table_addr + Int64(req) * Int64(table_stride) * 4
-                                for j in cutlass.range_constexpr(TOPK // nthr):
-                                    idx = j * nthr + t
-                                    tok = _lds32(win_toks + idx * 4)
-                                    o = _winner_pool_row(
-                                        tok,
-                                        table_row,
-                                        table_width,
-                                        shift,
-                                        page_mask,
-                                        stride_factor,
-                                        layer_term,
-                                    )
-                                    _stg32(orow + Int64(idx) * 4, o)
+                                if cutlass.const_expr(self.rank_tile):
+                                    a, b, c, d = _lds_v4(win_toks + t * 16)
+                                    _lam.st_v4(orow + Int64(t) * 16, a, b, c, d)
+                                else:
+                                    # The prefix scan fixes the order. Consecutive lanes now map and store
+                                    # consecutive winners regardless of which lanes selected them.
+                                    table_row = table_addr + Int64(req) * Int64(table_stride) * 4
+                                    for j in cutlass.range_constexpr(TOPK // nthr):
+                                        idx = j * nthr + t
+                                        tok = _lds32(win_toks + idx * 4)
+                                        o = _winner_pool_row(
+                                            tok,
+                                            table_row,
+                                            table_width,
+                                            shift,
+                                            page_mask,
+                                            stride_factor,
+                                            layer_term,
+                                        )
+                                        _stg32(orow + Int64(idx) * 4, o)
                         else:
                             for j in cutlass.range_constexpr(kpt):
                                 if (sel_mask & Int32(1 << j)) != 0:
@@ -3687,36 +4302,130 @@ class OneShotKeyShardMergeRemapKernel:
                 else:
                     if cutlass.const_expr(self.pre_pushed):
                         _lam.griddepcontrol_wait()
-                    # Materialize register keys in canonical rank-major order for _fallback_smem.
-                    for m in cutlass.range_constexpr(pairs_per_thr):
-                        p = p_base + Int32(m * 32)
-                        _sts64(keys + (2 * p) * 8, _join(lo_regs[2 * m], hi_regs[2 * m]))
-                        _sts64(
-                            keys + (2 * p + 1) * 8,
-                            _join(lo_regs[2 * m + 1], hi_regs[2 * m + 1]),
-                        )
                     if t == 0:
                         _sts32(ctr, Int32(0))
                         _lam.atom_add_relaxed_u32(state + Int64(8), Int32(1))
+                    if cutlass.const_expr(self.rank_tile and self.mcast):
+                        if t < 11:
+                            _sts32(wcnt + t * 4, Int32(0))
                     cute.arch.barrier()
-                    self._fallback_smem(
-                        n_row,
-                        r,
-                        rank,
-                        fail_mask,
-                        keys,
-                        win_toks,
-                        peers,
-                        scores_off,
-                        score_stride,
-                        hist256,
-                        bc,
-                        ctr,
-                        warp,
-                        lane,
-                        t,
-                    )
-                    cute.arch.barrier()
+                    rescued = Int32(0)
+                    if cutlass.const_expr(W == 16 and L == 256 and self.pre_pushed):
+                        if p1_all_eq == 0:
+                            minimum = _join(Int32(0), kmin_hi)
+                            # The complete local score rows replace the truncated packets of failing ranks.
+                            for idx in cutlass.range_constexpr(kpt):
+                                k = _join(lo_regs[idx], hi_regs[idx])
+                                keep = Int32(
+                                    ((_ushr32(fail_mask, srank) & 1) == 0)
+                                    & (k != Int64(_ABSENT))
+                                    & (k >= minimum)
+                                )
+                                _append_bounded_rescue_key(k, keep, lane, ctr, keys, W * L)
+                            if cutlass.const_expr(self.rank_tile and self.mcast):
+                                _gather_failed_quads(
+                                    n_row,
+                                    r,
+                                    fail_mask,
+                                    minimum,
+                                    peers,
+                                    scores_off,
+                                    score_stride,
+                                    keys,
+                                    ctr,
+                                    t,
+                                    lane,
+                                )
+                            else:
+                                _gather_missing_shard_scores(
+                                    n_row,
+                                    r,
+                                    fail_mask,
+                                    minimum,
+                                    peers,
+                                    scores_off,
+                                    score_stride,
+                                    keys,
+                                    ctr,
+                                    t,
+                                    lane,
+                                    W,
+                                    nthr,
+                                    W * L,
+                                    self.vote_on_arrival,
+                                )
+                            cute.arch.barrier()
+                            eligible = _lds32(ctr)
+                            cute.arch.barrier()
+                            if TOPK <= eligible and eligible <= W * L:
+                                cutoff = minimum
+                                if eligible > TOPK:
+                                    if cutlass.const_expr(self.rank_tile and self.mcast):
+                                        cutoff = _low_band_cut(
+                                            eligible,
+                                            kmin_hi,
+                                            keys,
+                                            win_toks,
+                                            wcnt,
+                                            wmin,
+                                            hist256,
+                                            bc,
+                                            warp,
+                                            lane,
+                                            t,
+                                        )
+                                    else:
+                                        cutoff = _select_shared_topk(
+                                            eligible, keys, hist256, bc, warp, lane, t, nthr
+                                        )
+                                if t == 0:
+                                    _sts32(ctr, Int32(0))
+                                cute.arch.barrier()
+                                for base in cutlass.range(0, eligible, nthr, unroll=1):
+                                    i = base + t
+                                    k = Int64(_MIN64)
+                                    if i < eligible:
+                                        k = _lds64(keys + i * 8)
+                                    token_bits, _ = _split(k)
+                                    _emit_warp_smem(
+                                        Int32((i < eligible) & (k >= cutoff)),
+                                        token_bits ^ Int32(-1),
+                                        lane,
+                                        ctr,
+                                        win_toks,
+                                    )
+                                cute.arch.barrier()
+                                rescued = Int32(1)
+                    if rescued == 0:
+                        # Materialize register keys in canonical rank-major order for _fallback_smem.
+                        for m in cutlass.range_constexpr(pairs_per_thr):
+                            p = p_base + Int32(m * 32)
+                            _sts64(keys + (2 * p) * 8, _join(lo_regs[2 * m], hi_regs[2 * m]))
+                            _sts64(
+                                keys + (2 * p + 1) * 8,
+                                _join(lo_regs[2 * m + 1], hi_regs[2 * m + 1]),
+                            )
+                        if t == 0:
+                            _sts32(ctr, Int32(0))
+                        cute.arch.barrier()
+                        self._fallback_smem(
+                            n_row,
+                            r,
+                            rank,
+                            fail_mask,
+                            keys,
+                            win_toks,
+                            peers,
+                            scores_off,
+                            score_stride,
+                            hist256,
+                            bc,
+                            ctr,
+                            warp,
+                            lane,
+                            t,
+                        )
+                        cute.arch.barrier()
             else:
                 # SMEM-backed candidate key path for world * local_k > 8192 (e.g. 16384 keys).
                 for p in cutlass.range(t, W * L // 2, nthr, unroll=1):
@@ -3804,7 +4513,10 @@ class OneShotKeyShardMergeRemapKernel:
                 self.ordered_before > 0 and nthr == 512 and self.buf_bytes >= 5120 * 4
             ):
                 use_bitmap = Int32(
-                    (want_order != 0) & (fail_mask == 0) & (n_row <= 163840) & (_lds32(ctr) == TOPK)
+                    (want_order != 0)
+                    & (fail_mask == 0)
+                    & (n_row <= 512 * 32 * self.bitmap_words_per_thread)
+                    & (_lds32(ctr) == TOPK)
                 )
             emitted_bitmap = Int32(0)
             if use_bitmap != 0:
@@ -3822,7 +4534,26 @@ class OneShotKeyShardMergeRemapKernel:
                     t,
                     lane,
                     warp,
+                    self.bitmap_words_per_thread,
                 )
+            if cutlass.const_expr(self.rank_tile and self.mcast):
+                if (fail_mask != 0) & (n_row <= (1 << 21)) & (_lds32(ctr) == TOPK):
+                    emitted_bitmap = _compressed_order(
+                        keys,
+                        win_toks,
+                        wcnt,
+                        n_row,
+                        table_addr + Int64(req) * Int64(table_stride) * 4,
+                        table_width,
+                        shift,
+                        page_mask,
+                        stride_factor,
+                        layer_term,
+                        orow,
+                        t,
+                        lane,
+                        warp,
+                    )
             if (run_phase2 != 0) & (emitted_bitmap == 0):
                 n_out = _lds32(ctr)
                 if cutlass.const_expr(is_1024t):
@@ -3995,6 +4726,8 @@ def _oneshot_remap_launch(
     ordered: bool = False,
     stage_winners: bool = False,
     ordered_before: int = 0,
+    vote_on_arrival: bool = False,
+    rank_tile: bool = False,
 ):
     a = Int64(1 << 20)
     return cute.compile(
@@ -4006,6 +4739,8 @@ def _oneshot_remap_launch(
             ordered=ordered,
             stage_winners=stage_winners,
             ordered_before=ordered_before,
+            vote_on_arrival=vote_on_arrival,
+            rank_tile=rank_tile,
         ),
         Int32(1),
         a,
@@ -4388,6 +5123,8 @@ class KeyShardPrunedExchange:
         ordered: Optional[bool] = None,
         stage_winners: bool = False,
         ordered_before: int = 0,
+        vote_on_arrival: bool = False,
+        rank_tile: bool = False,
     ) -> torch.Tensor:
         """Single-launch 1-shot MNNVL multicast exchange + exact merge + KV-pool remap.
 
@@ -4447,6 +5184,8 @@ class KeyShardPrunedExchange:
             ordered=use_ordered,
             stage_winners=stage_winners and not use_ordered,
             ordered_before=ordered_before,
+            vote_on_arrival=vote_on_arrival,
+            rank_tile=rank_tile,
         )(
             Int32(rows),
             Int64(local_topk_ptr),

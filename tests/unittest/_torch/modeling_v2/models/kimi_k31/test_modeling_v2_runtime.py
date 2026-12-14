@@ -5,6 +5,7 @@
 import pickle
 import sys
 from types import SimpleNamespace
+from typing import Protocol, runtime_checkable
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -275,10 +276,16 @@ def test_k31_runtime_hooks_registers_executor_events() -> None:
         K31_SM103_PERF_RUNTIME_HOOKS,
         K31ExecutorEvents,
     )
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import ExecutorEvents
+
+    @runtime_checkable
+    class EventHooks(ExecutorEvents, Protocol):
+        pass
 
     assert K31_RUNTIME_HOOKS.executor_events is None
     events = K31_SM103_PERF_RUNTIME_HOOKS.executor_events
     assert isinstance(events, K31ExecutorEvents)
+    assert isinstance(events, EventHooks)
     assert callable(events.after_warmup)
     assert callable(events.before_overlap_loop)
     assert callable(events.at_shutdown)

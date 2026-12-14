@@ -44,12 +44,14 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 )
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.speculative.dflash import (
     DFlashSpecMetadata,
     dflash_allocated_ctx_limit,
     dflash_noise_block_embedding,
     dflash_rebased_ctx_view,
 )
+from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.dspark import DSparkWorker as _EngineDSparkWorker
 from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN
 from tensorrt_llm._torch.speculative.vocab_parallel import (
@@ -78,10 +80,6 @@ from ....ops.comm.oproj_allreduce_push import (
     push_serves,
 )
 from ....ops.spec import dflash2_push_conv_add_rmsnorm as _k31_dflash2_push_mod
-from ....ops.spec.dspark_verify_bookkeeping import (
-    k31_finish_single_verify,
-    k31_prepare_single_verify,
-)
 from ....ops.spec.k31_dspark_gqa_ops import (
     DSPARK_PUSH_MAX_M,
     DSPARK_SWA_MAX_BLOCK_SIZE,
@@ -98,10 +96,7 @@ from ....ops.spec.k31_dspark_gqa_ops import (
     k31_gqa_qk_norm_rope_append,
     resolve_swa_tactic,
 )
-from ....ops.spec.tp_dspark_block_verify import (
-    is_tp16_verify_exchange_ready,
-    k31_tp_dspark_block_verify,
-)
+from ....ops.spec.tp_dspark_block_verify import k31_tp_dspark_block_verify
 from ....ops.spec.tp_markov_sampled_chain import (
     gather_vocab_fp32,
     k31_tp_markov_sampled_chain,
@@ -116,6 +111,36 @@ class _K31SideStream:
         self.stream = torch.cuda.Stream()
         self.fork = torch.cuda.Event()
         self.join = torch.cuda.Event()
+
+
+class _K31LocalFeatureFC:
+    """One captured rank-local projection. Its destination is joined before sampling or fallback."""
+
+    def __init__(self, tap: int, source: torch.Tensor, weight: torch.Tensor, side: _K31SideStream):
+        self.tap = tap
+        self.source = source
+        self.weight = weight
+        self.output = source.new_empty((source.shape[0], weight.shape[0]))
+        self.side = side
+        self.started = False
+
+    def publish(self) -> None:
+        from ....kernels.comm.bf16_ar_push_gemm import run_bf16_gemm_local
+
+        self.side.fork.record(torch.cuda.current_stream(self.source.device))
+        with torch.cuda.stream(self.side.stream):
+            self.side.fork.wait(self.side.stream)
+            try:
+                run_bf16_gemm_local(self.source, self.weight, self.output)
+            finally:
+                self.side.join.record(self.side.stream)
+                self.started = True
+
+    def join(self) -> Optional[torch.Tensor]:
+        if self.started:
+            self.side.join.wait(torch.cuda.current_stream(self.source.device))
+            return self.output
+        return None
 
 
 def _k31_decode_plan(mapping) -> Optional[dict]:
@@ -1362,9 +1387,6 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
     ):
         super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
         self._greedy_markov_push = os.environ.get("TRTLLM_K31_NV_GREEDY_MARKOV", "0") == "1"
-        self._k31_early_ctx_side: Optional[_K31SideStream] = None
-        self._k31_early_ctx_kv: Optional[torch.Tensor] = None
-        self._k31_early_ctx_active = False
         self._pair_allreduce = (
             tp_allreduce(mapping)
             if mapping is not None and mapping.tp_size > 1 and not mapping.enable_attention_dp
@@ -1417,6 +1439,261 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         self._k31_ctx_kv_ptrs = None
         self._k31_ctx_kv_ptrs_key = None
 
+    def _k31_head_context_group(self) -> bool:
+        mapping = self.mapping
+        return (
+            mapping is not None
+            and mapping.tp_size == mapping.world_size == 16
+            and not mapping.enable_attention_dp
+            and not torch.compiler.is_compiling()
+            and not is_in_breakable_cuda_graph()
+        )
+
+    @staticmethod
+    def _k31_head_context_window(metadata, spec) -> bool:
+        return (
+            metadata is not None
+            and spec is not None
+            and metadata.num_contexts == 0
+            and metadata.num_seqs == 1
+            and spec.runtime_draft_len == 7
+            and getattr(spec, "is_cuda_graph", False)
+        )
+
+    def _k31_can_fuse_bookkeeping(self, num_contexts, accepted_tokens, page_table):
+        return (
+            num_contexts == 0
+            and not self._ctx_unified_cache
+            and accepted_tokens.stride(-1) == 1
+            and page_table is not None
+            and page_table.ndim == 2
+            and page_table.shape[1] >= 1
+            and page_table.stride(-1) == 1
+            and (
+                self._ctx_block_tables is None
+                or (
+                    self._ctx_block_tables_read is not None
+                    and self._ctx_block_tables_read.shape[1] == page_table.shape[1]
+                    and self._ctx_block_tables_read.stride(-1) == 1
+                    and self._ctx_block_counts is not None
+                    and self._ctx_base_pages is not None
+                )
+            )
+            and (not self._has_unified_draft_cache() or self._ctx_position_offset is not None)
+        )
+
+    def _k31_take_verified_context(self, metadata, spec, drafter, accepted_tokens, total_rows):
+        pending = getattr(self, "_k31_pending_head_context", None)
+        self._k31_pending_head_context = None
+        if not self._k31_head_context_group() or not torch.cuda.is_current_stream_capturing():
+            return None
+        table = (
+            self._ctx_block_tables if self._ctx_block_tables is not None else self._ctx_page_table
+        )
+        ready = (
+            self._k31_head_context_window(metadata, spec)
+            and pending is not None
+            and pending[0] is spec
+            and total_rows == self._draft_tokens_per_req == 8
+            and self._can_use_fused_gqa_ctx_scatter(drafter, spec, 1)
+            and spec.get_hidden_states(total_rows) is not None
+            and self._k31_can_fuse_bookkeeping(0, accepted_tokens, table)
+        )
+        # Falling back on any worker requires the ordinary projection and reduction on all workers.
+        if self._k31_common_head_context_path(ready):
+            return pending[1]
+        return None
+
+    def _k31_common_head_context_path(self, ready: bool) -> bool:
+        from tensorrt_llm._torch.distributed.ops import _mnnvl_workspace_all_succeeded
+        from tensorrt_llm._utils import mpi_comm, mpi_disabled
+
+        comm = self.mapping.tp_group_pg if mpi_disabled() else mpi_comm()
+        if not mpi_disabled() and comm.Get_size() != self.mapping.tp_size:
+            return False
+        with torch.device("cpu"):
+            return _mnnvl_workspace_all_succeeded(comm, bool(ready))
+
+    def _k31_local_feature_projection(self, hidden, metadata, spec, drafter):
+        if (
+            not self._k31_head_context_group()
+            or not torch.cuda.is_current_stream_capturing()
+            or not self._k31_head_context_window(metadata, spec)
+            or not isinstance(drafter, K31GqaDSparkForCausalLM)
+            or not do_multi_stream()
+            or self._ctx_unified_cache
+            or getattr(self, "guided_decoder", None) is not None
+            or self._pair_allreduce is None
+            or not self._can_use_fused_gqa_ctx_scatter(drafter, spec, 1)
+            or getattr(type(spec), "maybe_capture_hidden_states", None)
+            not in (
+                DSparkSpecMetadata.maybe_capture_hidden_states,
+                DFlashSpecMetadata.maybe_capture_hidden_states,
+            )
+            or getattr(spec, "_layer_to_idx", None) != {75: 0, 79: 1, 83: 2, 87: 3, 91: 4}
+            or hidden.shape != (8, 7168)
+        ):
+            return None
+        side = getattr(self, "_k31_feature_fc_stream", None)
+        x = spec.get_hidden_states(8)
+        shard = getattr(drafter, "_fc_input_slice", None)
+        if (
+            side is None
+            or side[1] != hidden.device
+            or x is None
+            or x.shape != (8, 35840)
+            or x.device != hidden.device
+            or x.dtype != torch.bfloat16
+            or not isinstance(shard, slice)
+            or (shard.start, shard.stop, shard.step)
+            != (self.mapping.tp_rank * 2240, (self.mapping.tp_rank + 1) * 2240, None)
+            or (x.data_ptr() | drafter.fc.weight.data_ptr()) % 32 != 0
+            or not _k31_linear_is_unquantized(drafter.fc)
+            or getattr(drafter.fc, "bias", None) is not None
+            or not _k31_norm_can_fuse_rmsnorm(drafter.hidden_norm, 7168, torch.bfloat16)
+            or drafter._fc_all_reduce is None
+            or not _k31_dspark_push_rmsnorm_serves(
+                x[:, shard], drafter.fc.weight, drafter._fc_all_reduce, drafter.hidden_norm.weight
+            )
+        ):
+            return None
+        return _K31LocalFeatureFC(91, x[:, shard], drafter.fc.weight, side[0])
+
+    def _k31_context_before_verify(
+        self, hidden, head, attn_metadata, spec_metadata, drafter, projected_shard=None
+    ):
+        if not self._k31_head_context_group():
+            return None
+        import cutlass.cute as cute
+        from cuda.bindings import driver as cuda
+
+        from ....kernels.spec.draft_context_dependency import K31DraftContextBoundary
+
+        # Capture participation is group-wide. Request metadata, prepared weights and cached results
+        # are individual workers' inputs to the decision.
+        capturing = torch.cuda.is_current_stream_capturing()
+        window = self._k31_head_context_window(attn_metadata, spec_metadata)
+        if not capturing and not window:
+            return None
+        plan = getattr(self, "_k31_low_m_plan", None)
+        linear = head.lm_head if head is not None else None
+        weight = getattr(linear, "weight", None)
+        output_dtype = getattr(linear, "_writes_output_dtype", None)
+        local_gemm = (
+            window
+            and plan is not None
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape == (8, 7168)
+            and isinstance(weight, torch.Tensor)
+            and weight.device == hidden.device
+            and weight.dtype == hidden.dtype
+            and weight.shape == (10240, 7168)
+            and _k31_linear_is_unquantized(linear)
+            and getattr(linear, "bias", None) is None
+            and not (callable(output_dtype) and output_dtype())
+            and low_m_choice(plan, hidden, weight) is not None
+        )
+        prepared = getattr(self, "_k31_head_context_stream", None)
+        if not capturing:
+            if (
+                local_gemm
+                and do_multi_stream()
+                and (prepared is None or prepared[2] != hidden.device)
+            ):
+                with torch.cuda.device(hidden.device):
+                    side = _K31SideStream()
+                    boundary = cute.compile(
+                        K31DraftContextBoundary(),
+                        cuda.CUstream(torch.cuda.current_stream(hidden.device).cuda_stream),
+                    )
+                    feature_side = _K31SideStream()
+                self._k31_head_context_stream = (side, boundary, hidden.device)
+                self._k31_feature_fc_stream = (feature_side, hidden.device)
+                if (
+                    isinstance(drafter, K31GqaDSparkForCausalLM)
+                    and drafter._fc_input_slice is not None
+                ):
+                    from ....kernels.comm import bf16_ar_push_gemm, rubin_lamport_ar
+
+                    warm_features = spec_metadata.get_hidden_states(8)
+                    if warm_features is not None and warm_features.shape == (8, 35840):
+                        warm_shard = warm_features[:, drafter._fc_input_slice]
+                        if (
+                            bf16_ar_push_gemm.can_push(warm_shard, drafter.fc.weight)
+                            and (warm_shard.data_ptr() | drafter.fc.weight.data_ptr()) % 32 == 0
+                        ):
+                            bf16_ar_push_gemm.run_bf16_gemm_local(
+                                warm_shard, drafter.fc.weight, torch.empty_like(hidden)
+                            )
+                            rubin_lamport_ar._compiled_push(
+                                16, 7168, _k31_dspark_ar_use_one_shot(8, 7168, 16), False
+                            )
+            return None
+        ready = (
+            local_gemm
+            and prepared is not None
+            and prepared[2] == hidden.device
+            and getattr(self, "guided_decoder", None) is None
+            and self._pair_allreduce is not None
+            and do_multi_stream()
+            and isinstance(drafter, K31GqaDSparkForCausalLM)
+            and not self._ctx_unified_cache
+            and self._can_use_fused_gqa_ctx_scatter(drafter, spec_metadata, 1)
+            and getattr(drafter, "_fused_kv_weight", None) is not None
+            and getattr(drafter, "_k31_fused_layers_enabled", False)
+        )
+        features = spec_metadata.get_hidden_states(8) if ready else None
+        ready = (
+            ready
+            and features is not None
+            and features.shape == (8, 35840)
+            and features.dtype == torch.bfloat16
+            and features.device == hidden.device
+        )
+        if not self._k31_common_head_context_path(ready):
+            return None
+        side, boundary, _ = prepared
+        execution = torch.cuda.current_stream(hidden.device)
+        stream = cuda.CUstream(execution.cuda_stream)
+        boundary(stream)
+        side.fork.record(execution)
+        with torch.cuda.stream(side.stream):
+            side.fork.wait(side.stream)
+            local = k31_low_m_linear(hidden, weight, plan, True)
+            side.join.record(side.stream)
+        try:
+            if projected_shard is None:
+                projected = drafter.project_target_hidden(features)
+            else:
+                from ....kernels.comm.rubin_lamport_ar import run_lamport_push
+
+                # Both sender forms use the same Lamport representation and exactly one receiver.
+                one_shot = _k31_dspark_ar_use_one_shot(8, 7168, 16)
+                workspace = lamport_workspace(drafter._fc_all_reduce, 8, 7168, one_shot)
+                run_lamport_push(workspace, projected_shard, one_shot, use_pdl=False)
+                projected = torch.empty_like(projected_shard)
+                dspark_lamport_add_rmsnorm(
+                    workspace,
+                    8,
+                    None,
+                    drafter.hidden_norm.weight,
+                    _k31_norm_eps(drafter.hidden_norm),
+                    projected,
+                    one_shot=one_shot,
+                    use_pdl=get_env_enable_pdl(),
+                    two_shot_bits=one_shot
+                    and not _k31_dflash2_push_mod._lam.one_shot_for(
+                        8, 7168, 16, DEFAULT_ONE_SHOT_MAX_BYTES
+                    ),
+                )
+            boundary(stream)
+            raw = drafter._k31_project_context_kv(projected)
+        finally:
+            side.join.wait(execution)
+        self._k31_pending_head_context = (spec_metadata, raw)
+        return local
+
     def target_logits(
         self,
         hidden_states: torch.Tensor,
@@ -1425,12 +1702,18 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         attn_metadata,
         spec_metadata,
         draft_model,
+        projected_shard=None,
     ):
+        self._k31_pending_head_context = None
         head = self.target_vocab_parallel_head
+        local = self._k31_context_before_verify(
+            hidden_states, head, attn_metadata, spec_metadata, draft_model, projected_shard
+        )
         if head is not None and self._pair_allreduce is not None:
-            local = _k31_planned_lm_head_local(
-                head.lm_head, hidden_states, getattr(self, "_k31_low_m_plan", None)
-            )
+            if local is None:
+                local = _k31_planned_lm_head_local(
+                    head.lm_head, hidden_states, getattr(self, "_k31_low_m_plan", None)
+                )
             return _K31VocabShardedLogits(head, local, self._pair_allreduce)
         return super().target_logits(
             hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
@@ -1651,7 +1934,9 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             )
             if single:
                 seed = spec_metadata.request_seeds[:1]
-                gen_local_logits, draft_tokens_i32, offset = k31_prepare_single_verify(
+                from ....kernels.spec.pdl_verify_bookkeeping import prepare
+
+                gen_local_logits, draft_tokens_i32, offset = prepare(
                     local,
                     draft_tokens,
                     slots,
@@ -1685,12 +1970,14 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             )
             if single:
                 if self.force_num_accepted_tokens != 0.0:
-                    k31_finish_single_verify(
-                        accepted_tokens,
-                        num_accepted_tokens,
-                        draft_tokens_i32,
-                        self._fused_force_params(K, spec_metadata, local.device),
-                    )
+                    from ....kernels.spec.pdl_verify_bookkeeping import finish
+
+                    force = self._fused_force_params(K, spec_metadata, local.device)
+                    args = (accepted_tokens, num_accepted_tokens, draft_tokens_i32, force)
+                    if getattr(self, "_k31_can_join_finish", False):
+                        self._k31_pending_finish = args
+                    else:
+                        finish(*args)
                 return accepted_tokens, num_accepted_tokens
             if self.force_num_accepted_tokens != 0.0:
                 accepted_tokens[:, 1 : K + 1].copy_(draft_tokens_i32)
@@ -1709,6 +1996,15 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         if num_gens > 0 and self._can_use_rejection_sampling(spec_metadata):
             self._materialize_sharded_draft_probs(spec_metadata, num_contexts, batch_size)
         return super().sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
+
+    def _k31_finish_pending(self, record=None):
+        args = getattr(self, "_k31_pending_finish", None)
+        if args is None:
+            return None
+        self._k31_pending_finish = None
+        from ....kernels.spec.pdl_verify_bookkeeping import finish
+
+        return finish(*args, record=record)
 
     def _k31_can_defer_accept_record(self, attn_metadata, num_contexts: int, batch_size: int):
         """Return ``(manager, replay, is_dummy)`` when post-verify KDA replay + KV-len setup can
@@ -1755,59 +2051,6 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         ):
             return None
         return manager, replay, is_dummy
-
-    def _k31_start_early_context(
-        self, draft_model, attn_metadata, spec_metadata, logits, total_rows: int
-    ) -> None:
-        # When the verifier's private TP16 exchange is live, the row-parallel context projection
-        # can overlap on the ordinary TP workspace up to the drafter's first cache write.
-        if (
-            not do_multi_stream()
-            or torch.compiler.is_compiling()
-            or self.mapping.tp_size != 16
-            or attn_metadata.num_seqs != 1
-            or total_rows != 8
-            or spec_metadata.runtime_draft_len != 7
-            or self._ctx_unified_cache
-            or self._k31_ctx_kv_ptrs is None
-            or not isinstance(draft_model, K31GqaDSparkForCausalLM)
-            or tuple(logits.local.shape) != (8, 10240)
-            or not self._can_use_fused_gqa_ctx_scatter(draft_model, spec_metadata, 1)
-        ):
-            return
-        features = spec_metadata.get_hidden_states(total_rows)
-        if features is None:
-            return
-        side = self._k31_early_ctx_side
-        if side is None:
-            if torch.cuda.is_current_stream_capturing():
-                return
-            side = self._k31_early_ctx_side = _K31SideStream()
-        if not is_tp16_verify_exchange_ready(self._pair_allreduce, self.mapping, logits.local):
-            return
-        caller = torch.cuda.current_stream(features.device)
-        side.fork.record(caller)
-        self._k31_early_ctx_active = True
-        with torch.cuda.stream(side.stream):
-            side.fork.wait(side.stream)
-            try:
-                projected = draft_model.project_target_hidden(features.reshape(total_rows, -1))
-                self._k31_early_ctx_kv = draft_model._k31_project_context_kv(projected)
-            finally:
-                side.join.record(side.stream)
-
-    def _k31_join_early_context(self) -> Optional[torch.Tensor]:
-        if not self._k31_early_ctx_active:
-            return None
-        side = self._k31_early_ctx_side
-        assert side is not None
-        current = torch.cuda.current_stream()
-        side.join.wait(current)
-        kv, self._k31_early_ctx_kv = self._k31_early_ctx_kv, None
-        self._k31_early_ctx_active = False
-        if kv is not None and not torch.cuda.is_current_stream_capturing():
-            kv.record_stream(current)
-        return kv
 
     def _forward_impl(
         self,
@@ -1887,6 +2130,7 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
                         replay.prev_num_accepted_tokens,
                     )
                     return
+                self._k31_finish_pending()
                 KimiK3HybridCacheManager.update_mamba_states(
                     manager,
                     attn_metadata=attn_metadata,
@@ -1897,16 +2141,26 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
 
             manager.update_mamba_states = _defer_update_mamba_states
 
+        self._k31_pending_finish = None
+        self._k31_can_join_finish = (
+            defer_accept is not None
+            and use_sharded_verify
+            and batch_size == 1
+            and K == 7
+            and (
+                self._accept_stats is None
+                or spec_metadata.is_cuda_graph
+                or torch.cuda.is_current_stream_capturing()
+            )
+            and type(self)._prepare_kv_for_draft_forward
+            is K31DSparkWorker._prepare_kv_for_draft_forward
+        )
         prev_defer_post_draft = self._k31_defer_post_draft
         self._k31_defer_post_draft = fused_bookkeeping
         self._k31_deferred_rewind = None
         self._k31_deferred_accept_record = None
         try:
-            if use_sharded_verify and use_sharded_draft:
-                self._k31_start_early_context(
-                    draft_model, attn_metadata, spec_metadata, logits, input_ids.shape[0]
-                )
-            return super()._forward_impl(
+            outputs = super()._forward_impl(
                 input_ids,
                 position_ids,
                 hidden_states,
@@ -1916,8 +2170,16 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
                 draft_model,
                 resource_manager=resource_manager,
             )
+            step_fold = getattr(self, "_k31_drafter_step_fold", None)
+            if step_fold is not None:
+                step_fold.tag_outputs(outputs)
+            return outputs
         finally:
-            self._k31_join_early_context()
+            step_fold = getattr(self, "_k31_drafter_step_fold", None)
+            if step_fold is not None:
+                step_fold.completed = None
+            self._k31_finish_pending()
+            self._k31_can_join_finish = False
             self._k31_defer_post_draft = prev_defer_post_draft
             self._k31_deferred_rewind = None
             self._k31_deferred_accept_record = None
@@ -1978,9 +2240,9 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         draft_model: nn.Module,
         total_target_tokens: int = 0,
     ):
-        # Always join any in-flight early context projection before delegating or falling back
-        # so no fallback branch can invoke a concurrent FC reduction on the shared TP workspace.
-        early_kv = self._k31_join_early_context()
+        early_context = self._k31_take_verified_context(
+            attn_metadata, spec_metadata, draft_model, accepted_tokens, total_target_tokens
+        )
         num_contexts = attn_metadata.num_contexts
         batch_size = attn_metadata.num_seqs
         num_gens = batch_size - num_contexts
@@ -2046,27 +2308,7 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         page_table = (
             self._ctx_block_tables if self._ctx_block_tables is not None else self._ctx_page_table
         )
-        can_fuse_bookkeeping = (
-            num_contexts == 0
-            and not self._ctx_unified_cache
-            and gen_accepted_tokens.stride(-1) == 1
-            and page_table is not None
-            and page_table.ndim == 2
-            and page_table.shape[1] >= 1
-            and page_table.stride(-1) == 1
-            and (
-                self._ctx_block_tables is None
-                or (
-                    self._ctx_block_tables_read is not None
-                    and self._ctx_block_tables_read.shape[1] == page_table.shape[1]
-                    and self._ctx_block_tables_read.stride(-1) == 1
-                    and self._ctx_block_counts is not None
-                    and self._ctx_base_pages is not None
-                )
-            )
-            and (not self._has_unified_draft_cache() or self._ctx_position_offset is not None)
-        )
-        if can_fuse_bookkeeping:
+        if self._k31_can_fuse_bookkeeping(num_contexts, gen_accepted_tokens, page_table):
             embed_weight = None
             mask_row = None
             if (
@@ -2144,11 +2386,11 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
                 )
             )
 
-            if early_kv is not None:
+            if early_context is not None:
                 caches = _k31_normalize_hnd_layer_caches(self._ctx_kv_buf)
-                assert caches is not None
+                drafter_kv = early_context
                 draft_model._k31_scatter_projected_context(
-                    early_kv,
+                    drafter_kv,
                     prep.ctx_positions_i32,
                     prep.store_pages_i32,
                     prep.store_offsets_i32,
@@ -2442,22 +2684,36 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             ):
                 self._kv_rewind_nc = num_contexts
                 self._kv_rewind_bs = batch_size
-                self._kv_rewind_amount = k31_dflash2_accept_record(
-                    saved_num_acc[:num_gens],
-                    state_indices[:num_gens],
-                    is_dummy[:num_gens],
-                    prev_num_acc,
-                    attn_metadata.kv_lens_cuda[:num_gens],
-                )
+                registered = getattr(self, "_k31_pending_finish", None)
+                if registered is not None and registered[1].data_ptr() == saved_num_acc.data_ptr():
+                    self._kv_rewind_amount = self._k31_finish_pending(
+                        record=(
+                            state_indices[:1],
+                            is_dummy[:1],
+                            prev_num_acc,
+                            attn_metadata.kv_lens_cuda[:1],
+                        )
+                    )
+                else:
+                    self._k31_finish_pending()
+                    self._kv_rewind_amount = k31_dflash2_accept_record(
+                        saved_num_acc[:num_gens],
+                        state_indices[:num_gens],
+                        is_dummy[:num_gens],
+                        prev_num_acc,
+                        attn_metadata.kv_lens_cuda[:num_gens],
+                    )
                 self._kv_rewind_pending = True
                 self._update_metadata_for_draft(attn_metadata)
                 return
+            self._k31_finish_pending()
             KimiK3HybridCacheManager.update_mamba_states(
                 manager,
                 attn_metadata=saved_meta,
                 num_accepted_tokens=saved_num_acc,
                 state_indices=state_indices,
             )
+        self._k31_finish_pending()
         if hasattr(attn_metadata, "kv_lens_cuda"):
             self._kv_rewind_nc = num_contexts
             self._kv_rewind_bs = batch_size
@@ -2535,6 +2791,19 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             else:
                 kv_lens = rewind = num_accepted_tokens.new_empty((0,))
                 apply_rewind = False
+            step_fold = getattr(self, "_k31_drafter_step_fold", None)
+            if step_fold is not None and batch_size == 1:
+                result = step_fold.finish(
+                    kv_lens,
+                    rewind,
+                    accepted_tokens,
+                    batch_indices_cuda[:batch_size],
+                    num_accepted_tokens,
+                    next_draft_tokens,
+                    apply_rewind,
+                )
+                if result is not None:
+                    return result
             return k31_dflash2_draft_tail(
                 kv_lens,
                 rewind,

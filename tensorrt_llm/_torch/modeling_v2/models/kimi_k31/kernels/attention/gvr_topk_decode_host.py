@@ -779,12 +779,22 @@ def _varlen_launcher(
     # safety is unchanged; per-row n / short-row handling lives in-kernel.
     plan_free = route(num_rows, n_route, npad, k, num_sms, sm_version)
     if plan_free["kernel"] == "reg_clus":
+        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
         fn = dev.get_compiled__regclus(
             tuple(plan_free["tpl"]),
             varlen=True,
             next_n=next_n,
             cr_shift=cr_shift,
             hint_free=True,
+            use_pdl=(
+                sm_version == 103
+                and num_rows == next_n == 8
+                and cr == 1
+                and k == 2048
+                and n_kernel in (65536, 131072)
+                and get_env_enable_pdl()
+            ),
             # Keep the narrow register tile for short rows in the TP16 verify envelope.
             adaptive_local=(
                 sm_version == 103

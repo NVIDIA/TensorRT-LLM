@@ -33,6 +33,9 @@ K-tile, else 128 -> ``SWIZZLE_64B`` / 2 MMAs, else 64 -> ``SWIZZLE_32B`` / 1 MMA
   warp at the final ``4`` (``n_tile <= 8``) or ``6`` (``n_tile == 16``) K-tiles so FC1 and FC2
   co-reside per SM under PDL. At TP8 with 16 token columns the contributing CTA computes
   the lower K prefix. The owner resumes from that FP32 accumulator in TMEM.
+  For the TP8/EP2 eight-row verify grid, a CTA can own both fragments of its tiles.
+  Two passes through seven stages feed the same 120-way arithmetic partition, with
+  the split results added in FP32 after the TMEM loads. FC2 can launch with 7 or 10 K-tiles left.
   When ``split_k=2`` is active (``n_tile <= 8`` with even K-tiles), work units partition into
   7-K-tile halves with interior pairs coalesced to full 14-K-tile tiles and boundary halves merged
   in an L2-resident FP32 partial buffer via lock-free per-warp ``atom.release.gpu.global.xor.b32``
@@ -1148,6 +1151,7 @@ class Nvfp4MoeKernel:
         )
         self.dense_w2 = _effective_dense_w2(fc1, dense_w2, inter_lean, n_tile, self.fuse_finalize)
         self.compact_sfb = self.dense_w2
+        self.local_streamk = False
         if self.dense_w2:
             self.sf_mt_atoms = inter_padded // (SF_VEC * 4)
             assert self.sf_mt_atoms in (3, 4), self.sf_mt_atoms
@@ -1231,8 +1235,23 @@ class Nvfp4MoeKernel:
             overhead = 2048
         self.m_group = 1
         self.mt_units = self.mt
-        self.acc_slots = 2
-        self.acc_cols = 2 * n_tile
+        self.local_streamk = (
+            self.streamk_fc1
+            and self.pdl_coresident
+            and self.const_grid == 120
+            and n_tile == 8
+            and inter_lean == inter_padded == _TP8_INTER
+            and hidden == HIDDEN
+            and self.kt == 14
+            and self.mt == 6
+            and max_stages >= 7
+            and cap - overhead >= 7 * stage
+        )
+        if self.local_streamk:
+            self.tma_release_rem = 10
+        # Two ping-pong slots, with a second FP32 accumulator for each split tile.
+        self.acc_slots = 4 if self.local_streamk else 2
+        self.acc_cols = self.acc_slots * n_tile
         tp8_bstat = not fc1 and inter_lean == inter_padded == _TP8_INTER and n_tile in (8, 16)
         b_k_tiles = self.kt if tp8_bstat else 1
         cols = self.acc_cols + (1 + b_k_tiles) * self.sf_tmem_cols
@@ -1276,7 +1295,7 @@ class Nvfp4MoeKernel:
             self.num_a_stages = 0
             if fc1:
                 if self.pdl_coresident:
-                    fc1_cap = _FC1_STREAMK_CORESIDENT_STAGES
+                    fc1_cap = 7 if self.local_streamk else _FC1_STREAMK_CORESIDENT_STAGES
                 else:
                     fc1_cap = (
                         _MAX_FC1_STAGES
@@ -1620,6 +1639,9 @@ class Nvfp4MoeKernel:
                 dma_sfa,
                 cl,
             )
+        if cutlass.const_expr(self.local_streamk):
+            # The logical grid describes only the arithmetic cuts.
+            grid_ctas = Int32(142)
         if cutlass.const_expr(
             _SUPPORTS_LAUNCH_CARVEOUT and self.preferred_smem_carveout is not None
         ):
@@ -2420,6 +2442,73 @@ class Nvfp4MoeKernel:
         return k_begin, k_end, sk_units
 
     @cute.jit
+    def _streamk_plan(self, nt: Int32, bid: Int32, nctas: Int32):
+        """Common K interval and whole-tile iterator for both producers, MMA and epilogue."""
+        if cutlass.const_expr(self.local_streamk):
+            k_rem, u_sk, k0_sk = Int32(0), Int32(0), Int32(0)
+            tiles = nt * Int32(self.mt)
+            width = Int32(142)
+            # Two- and three-pass stripes divide the six M tiles per expert
+            # exactly. Small cohorts still need enough independent TMA issuers.
+            fit = cutlass.select_(tiles <= width * Int32(2), nt * Int32(3), nt * Int32(2))
+            cohort = cutlass.min(width, cutlass.max(Int32(96), fit))
+            # If a 120-CTA stripe is almost full, preserve its regular
+            # assignment and only expand it to eliminate a pass.
+            cohort = cutlass.select_(fit > Int32(120), width, cohort)
+            keep = (fit >= Int32(108)) & (fit <= Int32(120))
+            cohort = cutlass.select_(keep, Int32(120), cohort)
+            g_step = cutlass.select_(tiles <= width, width, cohort)
+            u_dp = bid
+            end_u = cutlass.select_(bid < g_step, tiles, Int32(0))
+        else:
+            k_begin, k_end, sk_units = self._cta_k_slice(nt, bid, nctas)
+            k_rem = k_end - k_begin
+            end_u = nt * Int32(self.mt)
+            u_sk = k_begin // Int32(self.kt)
+            k0_sk = k_begin - u_sk * Int32(self.kt)
+            u_dp = sk_units + bid
+            g_step = Int32(self.const_grid) if cutlass.const_expr(self.const_grid > 0) else nctas
+        return k_rem, u_sk, k0_sk, u_dp, end_u, g_step
+
+    @cute.jit
+    def _streamk_floor(self, n: Int32, d: Int32):
+        """Exact floor(n / d) for 0 <= n < 14 * (120 + 19 * 6), 14 <= d <= 28."""
+        # Q = 2**17. The linear seed uses the midpoint of the range of
+        # d*(42-d), [392,441]. Two integer Newton steps yield ceil(Q/d)
+        # after adding one for each possible d. Products fit signed int32.
+        # With m = ceil(Q/d), 0 <= n*(m*d-Q) < 3276*28 < Q, so rounding
+        # up the reciprocal cannot carry into the next quotient.
+        seed = (Int32(42) - d) * Int32(315)
+        t = (seed * (Int32(262144) - seed * d)) >> Int32(17)
+        m = ((t * (Int32(262144) - t * d)) >> Int32(17)) + Int32(1)
+        return (n * m) >> Int32(17)
+
+    @cute.jit
+    def _streamk_prefix_steps(self, nt: Int32, unit: Int32):
+        """First strict interior endpoint in this unit of the logical 120-worker partition."""
+        # Six M tiles per expert and 120 logical workers. A partial
+        # wave joins one full wave in the same regimes as _cta_k_slice.
+        tail = nt % Int32(20)
+        stream = (tail != 0) & (
+            ((nt > 20) & (nt < 40) & (tail * 6 < _FC1_STREAMK_TAIL_REM_MAX))
+            | ((nt > 40) & (tail * 6 < _FC1_STREAMK_MULTI_REM_MAX))
+        )
+        end = Int32(14)
+        if stream & (unit < Int32(120) + tail * Int32(6)):
+            # B(i) = i*q + min(i,r). To the right of B(r), subtract r before
+            # taking the residue. Both strides are >= 14, so at most one cut fits.
+            length = (Int32(120) + tail * Int32(6)) * Int32(14)
+            q = length // Int32(120)
+            r = length - q * Int32(120)
+            x = unit * Int32(14)
+            front = x < r * (q + Int32(1))
+            width = q + cutlass.select_(front, Int32(1), Int32(0))
+            local = cutlass.select_(front, x, x - r)
+            next_cut = (self._streamk_floor(local, width) + Int32(1)) * width
+            end = cutlass.min(Int32(14), next_cut - local)
+        return end
+
+    @cute.jit
     def _cta_splitk_range(self, nt: Int32, bid: Int32, nctas: Int32):
         """Coalesced tile bounds ``(n_tiles, t_first, start_odd, end_odd)`` for 2-way split-K FC1."""
         total = nt * Int32(self.mt * 2)
@@ -2520,17 +2609,16 @@ class Nvfp4MoeKernel:
                         if idx + Int32(1) < n_tiles:
                             e = Int32(tile_expert[c])
         elif cutlass.const_expr(self.streamk_fc1):
-            k_begin, k_end, sk_units = self._cta_k_slice(nt, bid, nctas)
-            k_rem = k_end - k_begin
-            end_u = nt * Int32(self.mt)
-            u_sk = k_begin // Int32(self.kt)
-            k0_sk = k_begin - u_sk * Int32(self.kt)
-            u_dp = sk_units + bid
-            g_step = Int32(self.const_grid) if cutlass.const_expr(self.const_grid > 0) else nctas
-            dp_cnt = cutlass.select_(
-                u_dp < end_u, (end_u - u_dp + g_step - Int32(1)) // g_step, Int32(0)
-            )
-            k_left = k_rem + dp_cnt * Int32(self.kt)
+            k_rem, u_sk, k0_sk, u_dp, end_u, g_step = self._streamk_plan(nt, bid, nctas)
+            if cutlass.const_expr(self.local_streamk):
+                # The unrolled producer signals within its last full tile. Only idle
+                # CTAs signal at entry, independently of the physical wave stride.
+                k_left = cutlass.select_(u_dp < end_u, Int32(self.kt), Int32(0))
+            else:
+                dp_cnt = cutlass.select_(
+                    u_dp < end_u, (end_u - u_dp + g_step - Int32(1)) // g_step, Int32(0)
+                )
+                k_left = k_rem + dp_cnt * Int32(self.kt)
             released = Int32(0)
             if cutlass.const_expr(self.tma_release_rem >= 0):
                 if k_left <= Int32(self.tma_release_rem):
@@ -2564,35 +2652,73 @@ class Nvfp4MoeKernel:
                     last_c = c
                 if cutlass.const_expr(self.ordered_streamk):
                     k0, k1 = Int32(self.kt) - k1, Int32(self.kt) - k0
-                for kk in cutlass.range(k0, k1, 1, unroll=1):
-                    if warmed != Int32(0):
-                        cute.arch.mbarrier_wait(empty + stage, phase ^ Int32(1))
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(full + stage, self.tx_bytes)
-                    cute.copy(
-                        tma_a,
-                        tAgA[(None, mi, kk, e)],
-                        tAsA[(None, stage)],
-                        tma_bar_ptr=full + stage,
-                        cache_policy=Int64(_EVICT_FIRST),
-                    )
-                    cute.copy(
-                        tma_sfa,
-                        tAgSFA[(None, mi, kk, e)],
-                        tAsSFA[(None, stage)],
-                        tma_bar_ptr=full + stage,
-                        cache_policy=Int64(_EVICT_FIRST),
-                    )
-                    stage += Int32(1)
-                    if stage == Int32(S):
-                        stage = Int32(0)
-                        phase ^= Int32(1)
-                        warmed = Int32(1)
-                    if cutlass.const_expr(self.tma_release_rem >= 0):
-                        k_left -= Int32(1)
-                        if (released == Int32(0)) & (k_left <= Int32(self.tma_release_rem)):
-                            _griddepcontrol_launch_dependents()
-                            released = Int32(1)
+                if cutlass.const_expr(self.local_streamk and self.num_stages == 7):
+                    # K=14 is exactly two passes through the ring. The phase returns
+                    # to zero between units, including across expert transitions.
+                    for panel in cutlass.range_constexpr(2):
+                        for slot in cutlass.range_constexpr(7):
+                            # Leave more of the last panel in flight for light
+                            # routes, whose weights occupy fewer TMA issuers.
+                            if cutlass.const_expr(panel * 7 + slot == 4):
+                                if (u_dp >= end_u) & (nt <= Int32(40)):
+                                    _griddepcontrol_launch_dependents()
+                            if cutlass.const_expr(panel * 7 + slot == 7):
+                                if (u_dp >= end_u) & (nt > Int32(40)):
+                                    _griddepcontrol_launch_dependents()
+                            sidx = Int32(slot)
+                            kk = Int32(panel * 7 + slot)
+                            if cutlass.const_expr(panel == 0):
+                                if warmed != Int32(0):
+                                    cute.arch.mbarrier_wait(empty + sidx, Int32(1))
+                            else:
+                                cute.arch.mbarrier_wait(empty + sidx, Int32(0))
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive_and_expect_tx(full + sidx, self.tx_bytes)
+                            cute.copy(
+                                tma_a,
+                                tAgA[(None, mi, kk, e)],
+                                tAsA[(None, sidx)],
+                                tma_bar_ptr=full + sidx,
+                                cache_policy=Int64(_EVICT_FIRST),
+                            )
+                            cute.copy(
+                                tma_sfa,
+                                tAgSFA[(None, mi, kk, e)],
+                                tAsSFA[(None, sidx)],
+                                tma_bar_ptr=full + sidx,
+                                cache_policy=Int64(_EVICT_FIRST),
+                            )
+                    warmed = Int32(1)
+                else:
+                    for kk in cutlass.range(k0, k1, 1, unroll=1):
+                        if warmed != Int32(0):
+                            cute.arch.mbarrier_wait(empty + stage, phase ^ Int32(1))
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive_and_expect_tx(full + stage, self.tx_bytes)
+                        cute.copy(
+                            tma_a,
+                            tAgA[(None, mi, kk, e)],
+                            tAsA[(None, stage)],
+                            tma_bar_ptr=full + stage,
+                            cache_policy=Int64(_EVICT_FIRST),
+                        )
+                        cute.copy(
+                            tma_sfa,
+                            tAgSFA[(None, mi, kk, e)],
+                            tAsSFA[(None, stage)],
+                            tma_bar_ptr=full + stage,
+                            cache_policy=Int64(_EVICT_FIRST),
+                        )
+                        stage += Int32(1)
+                        if stage == Int32(S):
+                            stage = Int32(0)
+                            phase ^= Int32(1)
+                            warmed = Int32(1)
+                        if cutlass.const_expr(self.tma_release_rem >= 0):
+                            k_left -= Int32(1)
+                            if (released == Int32(0)) & (k_left <= Int32(self.tma_release_rem)):
+                                _griddepcontrol_launch_dependents()
+                                released = Int32(1)
         elif cutlass.const_expr(self.round_robin):
             rem = self._cta_rr_rem(nt, bid, nctas)
             if rem > Int32(0):
@@ -2875,13 +3001,7 @@ class Nvfp4MoeKernel:
                                 ok,
                             )
         elif cutlass.const_expr(self.streamk_fc1):
-            k_begin, k_end, sk_units = self._cta_k_slice(nt, bid, nctas)
-            k_rem = k_end - k_begin
-            end_u = nt * Int32(self.mt)
-            u_sk = k_begin // Int32(self.kt)
-            k0_sk = k_begin - u_sk * Int32(self.kt)
-            u_dp = sk_units + bid
-            g_step = Int32(self.const_grid) if cutlass.const_expr(self.const_grid > 0) else nctas
+            k_rem, u_sk, k0_sk, u_dp, end_u, g_step = self._streamk_plan(nt, bid, nctas)
             S = self.num_stages
             full, empty = st.full.data_ptr(), st.empty.data_ptr()
             stage = Int32(0)
@@ -3213,13 +3333,7 @@ class Nvfp4MoeKernel:
                         acc_phase ^= Int32(1)
                         acc_warmed = Int32(1)
         elif cutlass.const_expr(self.streamk_fc1):
-            k_begin, k_end, sk_units = self._cta_k_slice(nt, bid, nctas)
-            k_rem = k_end - k_begin
-            end_u = nt * Int32(self.mt)
-            u_sk = k_begin // Int32(self.kt)
-            k0_sk = k_begin - u_sk * Int32(self.kt)
-            u_dp = sk_units + bid
-            g_step = Int32(self.const_grid) if cutlass.const_expr(self.const_grid > 0) else nctas
+            k_rem, u_sk, k0_sk, u_dp, end_u, g_step = self._streamk_plan(nt, bid, nctas)
             S = self.num_stages
             stage = Int32(0)
             phase = Int32(0)
@@ -3239,36 +3353,68 @@ class Nvfp4MoeKernel:
                     u_dp = u_dp + g_step
                 if acc_warmed != Int32(0):
                     cute.arch.mbarrier_wait(acc_empty + a, acc_phase ^ Int32(1))
-                tAcc = tAcc_base[(None, None, None, a)]
-                if cutlass.const_expr(self.ordered_streamk):
-                    if resume_acc:
-                        cute.arch.mbarrier_wait(st.acc_seeded, 0)
-                        prims.tcgen05_fence("after_thread_sync")
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, resume_acc)
+                if cutlass.const_expr(self.local_streamk):
+                    unit = u_dp - g_step
+                    cut = self._streamk_prefix_steps(nt, unit)
+                    parts = cutlass.select_(cut < Int32(14), Int32(2), Int32(1))
+                    for part in cutlass.range(0, parts, 1, unroll=1):
+                        slot = a + part * Int32(2)
+                        num_k = cutlass.select_(part == 0, cut, Int32(14) - cut)
+                        tAcc = tAcc_base[(None, None, None, slot)]
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                        for _kk in cutlass.range(0, num_k, 1, unroll=1):
+                            cute.arch.mbarrier_wait(full + stage, phase)
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.copy(s2t_sfa, tCsSFA[(None, None, None, None, stage)], tCtSFA_s2t)
+                            cute.copy(s2t_sfb, tCsSFB[(None, None, None, None, stage)], tCtSFB_s2t)
+                            for kp in cutlass.range_constexpr(nkp):
+                                tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                                tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                                cute.gemm(
+                                    tiled_mma,
+                                    tAcc[(None, 0, 0)],
+                                    tCrA[(None, 0, kp, stage)],
+                                    tCrB[(None, 0, kp, stage)],
+                                    tAcc[(None, 0, 0)],
+                                )
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                            with cute.arch.elect_one():
+                                tcgen05.commit(empty + stage)
+                            stage += Int32(1)
+                            if stage == Int32(S):
+                                stage = Int32(0)
+                                phase ^= Int32(1)
                 else:
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                for _kk in cutlass.range(0, k_cnt, 1, unroll=1):
-                    cute.arch.mbarrier_wait(full + stage, phase)
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    cute.copy(s2t_sfa, tCsSFA[(None, None, None, None, stage)], tCtSFA_s2t)
-                    cute.copy(s2t_sfb, tCsSFB[(None, None, None, None, stage)], tCtSFB_s2t)
-                    for kp in cutlass.range_constexpr(nkp):
-                        tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                        tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                        cute.gemm(
-                            tiled_mma,
-                            tAcc[(None, 0, 0)],
-                            tCrA[(None, 0, kp, stage)],
-                            tCrB[(None, 0, kp, stage)],
-                            tAcc[(None, 0, 0)],
-                        )
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                    with cute.arch.elect_one():
-                        tcgen05.commit(empty + stage)
-                    stage += Int32(1)
-                    if stage == Int32(S):
-                        stage = Int32(0)
-                        phase ^= Int32(1)
+                    tAcc = tAcc_base[(None, None, None, a)]
+                    if cutlass.const_expr(self.ordered_streamk):
+                        if resume_acc:
+                            cute.arch.mbarrier_wait(st.acc_seeded, 0)
+                            prims.tcgen05_fence("after_thread_sync")
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, resume_acc)
+                    else:
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                    for _kk in cutlass.range(0, k_cnt, 1, unroll=1):
+                        cute.arch.mbarrier_wait(full + stage, phase)
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.copy(s2t_sfa, tCsSFA[(None, None, None, None, stage)], tCtSFA_s2t)
+                        cute.copy(s2t_sfb, tCsSFB[(None, None, None, None, stage)], tCtSFB_s2t)
+                        for kp in cutlass.range_constexpr(nkp):
+                            tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                            tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                            cute.gemm(
+                                tiled_mma,
+                                tAcc[(None, 0, 0)],
+                                tCrA[(None, 0, kp, stage)],
+                                tCrB[(None, 0, kp, stage)],
+                                tAcc[(None, 0, 0)],
+                            )
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                        with cute.arch.elect_one():
+                            tcgen05.commit(empty + stage)
+                        stage += Int32(1)
+                        if stage == Int32(S):
+                            stage = Int32(0)
+                            phase ^= Int32(1)
                 with cute.arch.elect_one():
                     tcgen05.commit(acc_full + a)
                 a ^= Int32(1)
@@ -3499,6 +3645,8 @@ class Nvfp4MoeKernel:
         acc_full, acc_empty = st.acc_full.data_ptr(), st.acc_empty.data_ptr()
         if cutlass.const_expr(self.fc1):
             g_step_z = Int32(self.const_grid) if cutlass.const_expr(self.const_grid > 0) else nctas
+            if cutlass.const_expr(self.local_streamk):
+                g_step_z = Int32(142)
             idx = bid * Int32(128) + Int32(tidx)
             stride = g_step_z * Int32(128)
             z = Int32(0)
@@ -3599,13 +3747,9 @@ class Nvfp4MoeKernel:
                         mi = Int32(0)
                         c += Int32(1)
         elif cutlass.const_expr(self.streamk_fc1):
-            k_begin, k_end, sk_units = self._cta_k_slice(nt, bid, nctas)
-            k_rem = k_end - k_begin
-            end_u = nt * Int32(self.mt)
-            u_sk = k_begin // Int32(self.kt)
-            k0_sk = k_begin - u_sk * Int32(self.kt)
-            u_dp = sk_units + bid
-            g_step = Int32(self.const_grid) if cutlass.const_expr(self.const_grid > 0) else nctas
+            k_rem, u_sk, k0_sk, u_dp, end_u, g_step = self._streamk_plan(nt, bid, nctas)
+            if cutlass.const_expr(self.local_streamk):
+                suffix = cute.make_rmem_tensor(tTR_cAcc.shape, Float32)
             part_stride = Int64(n_tile * MMA_M * 4)
             flag_stride = Int64(_FC1_STREAMK_FLAG_STRIDE)
             a = Int32(0)
@@ -3656,9 +3800,17 @@ class Nvfp4MoeKernel:
                             acc_f32_addr + Int64(bid + 1) * part_stride,
                             cnt_addr + Int64(bid + 1) * flag_stride,
                         )
+                if cutlass.const_expr(self.local_streamk):
+                    split = self._streamk_prefix_steps(nt, u) < Int32(14)
                 cute.arch.mbarrier_wait(acc_full + a, acc_phase)
                 if cutlass.const_expr(n_chunks == 1):
                     if row0 < lim:
+                        if cutlass.const_expr(self.local_streamk):
+                            if split:
+                                # One fence completes both TMEM loads before the slot is released.
+                                cute.copy(
+                                    tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a + 2)], suffix
+                                )
                         cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a)], rAcc)
                         cute.arch.fence_view_async_tmem_load()
                     cute.arch.sync_warp()
@@ -3678,37 +3830,59 @@ class Nvfp4MoeKernel:
                         if Int32(tidx) == Int32(0):
                             _st_release_gpu_u32(cnt_addr + Int64(bid) * flag_stride, Int32(1))
                     else:
-                        if k1 < Int32(self.kt):
-                            p1 = bid + Int32(1)
-                            if Int32(tidx) == Int32(0):
-                                _wait_flag_eq_and_zero_u32(
-                                    cnt_addr + Int64(p1) * flag_stride, Int32(1)
-                                )
-                            _bar_sync(_EPI_BAR, 128)
-                            if row0 < lim:
-                                pb1 = acc_f32_addr + Int64(p1) * part_stride
+                        if cutlass.const_expr(self.local_streamk):
+                            if split and row0 < lim:
                                 for k in cutlass.range_constexpr(epi_n):
-                                    r, nk = tTR_cAcc[k]
-                                    if row0 + nk < lim:
-                                        rAcc[k] = rAcc[k] + _ldg_relaxed_gpu_f32(
-                                            pb1 + Int64(nk * Int32(MMA_M) + r) * Int64(4)
-                                        )
+                                    rAcc[k] = rAcc[k] + suffix[k]
+                        else:
+                            if k1 < Int32(self.kt):
+                                p1 = bid + Int32(1)
+                                if Int32(tidx) == Int32(0):
+                                    _wait_flag_eq_and_zero_u32(
+                                        cnt_addr + Int64(p1) * flag_stride, Int32(1)
+                                    )
+                                _bar_sync(_EPI_BAR, 128)
+                                if row0 < lim:
+                                    pb1 = acc_f32_addr + Int64(p1) * part_stride
+                                    for k in cutlass.range_constexpr(epi_n):
+                                        r, nk = tTR_cAcc[k]
+                                        if row0 + nk < lim:
+                                            rAcc[k] = rAcc[k] + _ldg_relaxed_gpu_f32(
+                                                pb1 + Int64(nk * Int32(MMA_M) + r) * Int64(4)
+                                            )
                         if row0 < lim:
-                            self._epi_fc1(
-                                rAcc,
-                                tTR_cAcc,
-                                alpha_e,
-                                out_scale_e,
-                                out_scale_inv_e,
-                                rcp6,
-                                h_addr,
-                                h_sf_addr,
-                                row0,
-                                lim,
-                                mi,
-                                warp,
-                                lane,
-                            )
+                            if cutlass.const_expr(self.local_streamk):
+                                self._epi_fc1_pairs(
+                                    rAcc,
+                                    tTR_cAcc,
+                                    alpha_e,
+                                    out_scale_e,
+                                    out_scale_inv_e,
+                                    rcp6,
+                                    h_addr,
+                                    h_sf_addr,
+                                    row0,
+                                    lim,
+                                    mi,
+                                    warp,
+                                    lane,
+                                )
+                            else:
+                                self._epi_fc1(
+                                    rAcc,
+                                    tTR_cAcc,
+                                    alpha_e,
+                                    out_scale_e,
+                                    out_scale_inv_e,
+                                    rcp6,
+                                    h_addr,
+                                    h_sf_addr,
+                                    row0,
+                                    lim,
+                                    mi,
+                                    warp,
+                                    lane,
+                                )
                 else:
                     if k0 > Int32(0):
                         if row0 < lim:
@@ -4126,6 +4300,85 @@ class Nvfp4MoeKernel:
                 if slot == Int32(0):
                     _sts_b32(tok_s + n * Int32(4), Int32(-1))
         _bar_sync(_EPI_BAR, 128)
+
+    @cute.jit
+    def _pack_fc1_group(
+        self,
+        val: Float32,
+        out_scale_e: Float32,
+        out_scale_inv_e: Float32,
+        rcp6: Float32,
+        h_ptr: Int64,
+        h_sf_ptr: Int64,
+        emit: cutlass.Boolean,
+    ):
+        """The XOR masks keep bit 3 fixed, closing each 16-lane group under every exchange."""
+        amax = cute.math.absf(val)
+        amax = cute.arch.fmax(amax, _shfl_xor_f32(amax, Int32(16)))
+        amax = cute.arch.fmax(amax, _shfl_xor_f32(amax, Int32(1)))
+        amax = cute.arch.fmax(amax, _shfl_xor_f32(amax, Int32(2)))
+        amax = cute.arch.fmax(amax, _shfl_xor_f32(amax, Int32(4)))
+        sf, sc = _nvfp4_scale(amax, out_scale_e, out_scale_inv_e, rcp6)
+        q = _mul_rn_f32(val, sc)
+        q1 = _shfl_xor_f32(q, Int32(16))
+        q2 = _shfl_xor_f32(q, Int32(1))
+        q3 = _shfl_xor_f32(q1, Int32(1))
+        lo16 = _e2m1x4(q, q1, q2, q3)
+        hi16 = _shfl_xor_i32(lo16, Int32(2))
+        w0 = lo16 | (hi16 << Int32(16))
+        w1 = _shfl_xor_i32(w0, Int32(4))
+        if emit:
+            _stg_v2(h_ptr, w0, w1)
+            _stg_u8(h_sf_ptr, sf)
+
+    @cute.jit
+    def _epi_fc1_pairs(
+        self,
+        rAcc,
+        tTR_cAcc,
+        alpha_e: Float32,
+        out_scale_e: Float32,
+        out_scale_inv_e: Float32,
+        rcp6: Float32,
+        h_addr: Int64,
+        h_sf_addr: Int64,
+        row0: Int32,
+        lim: Int32,
+        mi: Int32,
+        warp: Int32,
+        lane: Int32,
+    ):
+        """Scale by ``fc1_alpha[e]``, apply capped SiTU, and requantize to NVFP4 group-16 in
+        registers (zero SMEM staging, zero CTA barriers, uniform early-exit on sparse tiles)."""
+        h_stride = self.inter_lean // 2
+        sf_stride = self.inter_lean // SF_VEC
+        h_base = h_addr + Int64(row0) * Int64(h_stride) + Int64(mi * Int32(32) + warp * Int32(8))
+        sf_base = h_sf_addr + Int64(row0) * Int64(sf_stride) + Int64(mi * Int32(4) + warp)
+        # Lanes differing in bit 3 own a linear/gate pair for each token.
+        # Keep the even linear value and the odd gate in place; cross the
+        # two complementary values with one shuffle. Each half now has a
+        # complete group for one token. No padded row can issue a store.
+        upper = (lane & Int32(8)) != Int32(0)
+        writer = (lane == Int32(0)) | (lane == Int32(8))
+        for k in cutlass.range_constexpr(0, 8, 2):
+            _, lo = tTR_cAcc[k]
+            _, hi = tTR_cAcc[k + 1]
+            if row0 + lo < lim:
+                even = rAcc[k] * alpha_e
+                odd = rAcc[k + 1] * alpha_e
+                cross = _shfl_xor_f32(cutlass.select_(upper, even, odd), Int32(8))
+                gate = cutlass.select_(upper, odd, cross)
+                lin = cutlass.select_(upper, cross, even)
+                n = cutlass.select_(upper, Int32(hi), Int32(lo))
+                self._pack_fc1_group(
+                    self._situ(gate, lin),
+                    out_scale_e,
+                    out_scale_inv_e,
+                    rcp6,
+                    h_base + Int64(n) * Int64(h_stride),
+                    sf_base + Int64(n) * Int64(sf_stride),
+                    writer & (row0 + n < lim),
+                )
 
     @cute.jit
     def _epi_fc1_row(

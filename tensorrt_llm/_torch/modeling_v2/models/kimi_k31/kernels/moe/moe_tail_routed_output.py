@@ -20,3 +20,9 @@ class UnfinalizedRoutedOutput(NamedTuple):
     gemm2_permuted: torch.Tensor
     expert_weights: torch.Tensor
     expanded_idx_to_permuted_idx: torch.Tensor
+
+
+class PreroutedFC2Output(UnfinalizedRoutedOutput):
+    """The row map and weights precede FC1. Only ``gemm2_permuted`` depends on FC2."""
+
+    __slots__ = ()

@@ -476,7 +476,7 @@ def _token(t, ctx, pre, new):
             )
 
 
-def _commit(ctx):
+def _commit(ctx, crossed=False):
     """Scale the state rows by ``P`` of the golden token and store them (the committed state)."""
     (
         hs,
@@ -516,7 +516,15 @@ def _commit(ctx):
     for p in range(RHO):
         for j in range(NCH):
             st_global_b32x4(
-                gaddr(h0, (slot, i_h, vbase + p * GRP + group, 4 * (lr + LPR * j))),
+                gaddr(
+                    h0,
+                    (
+                        slot,
+                        i_h,
+                        vbase + ((p * GRP) ^ ((lr & 4) * 4) if crossed else p * GRP) + group,
+                        4 * (lr + LPR * j),
+                    ),
+                ),
                 *[hs[KL * p + 4 * j + e].bitcast(cutlass.Int32) for e in range(4)],
             )
 
@@ -1616,6 +1624,70 @@ def kda_verify_rec_ws_kernel(
             o[0, i_n * NT + j, hv + vro] = cutlass.BFloat16(gated * inv_rms)
 
 
+def _fetch_crossed(j, ctx, pre):
+    """One 3 x 128 FP32 panel. Lane bit 3 picks the dot this lane keeps."""
+    _, panel, _, _, values, beta, kq, _, _, _, _, _, _, _, lr, a, _, _, _, _, vrow, _ = ctx
+    keep, update, send, scalars = pre
+    row = j * (3 * K_DIM)
+    side = (lr & 8) * 16
+    for chunk in range(2):
+        col = 4 * lr + chunk * 64
+        x = ld_shared_f32x4(saddr(panel, row + side + col))
+        y = ld_shared_f32x4(saddr(panel, row + K_DIM - side + col))
+        c = ld_shared_f32x4(saddr(panel, row + 2 * K_DIM + col))
+        for i in range(4):
+            keep[4 * chunk + i] = x[i]
+            send[4 * chunk + i] = y[i]
+            update[4 * chunk + i] = c[i]
+    scalars[0] = beta[a + j]
+    scalars[1] = values[(a + j) * 32 + vrow]
+    scalars[2] = kq[j]
+
+
+def _crossed_step(t, ctx, pre, new, prefetch=True, update=True):
+    """Bit 2 of the lane selects its first register row, bit 3 its first new dot.
+
+    XOR partners thus supply the complementary register directly. The reduction
+    order remains 8, 4, 2, 1 for both dots and for every replayed state row.
+    """
+    hs, _, _, _, _, _, _, outputs, _, _, _, _, _, group, lr, _, _, _, _, _, vrow, _ = ctx
+    pa, pc, pb, scalars = pre
+    keep = [pa[i] for i in range(8)]
+    send = [pb[i] for i in range(8)] if new else keep
+    cv = [pc[i] for i in range(8)] if update else None
+    beta, value = scalars[0], scalars[1]
+    kq = scalars[2] if new else None
+    if prefetch:
+        if new:
+            _fetch_crossed(t + 1, ctx, pre)
+        else:
+            _prefetch_ws8_ac(t + 1, ctx, pre)
+    dots = []
+    for row in range(2):
+        x = _dot8(hs, row * 8, keep)
+        y = _dot8(hs, row * 8, send) if new else x
+        dots.append(x + cute.arch.shuffle_sync_bfly(y, offset=8, mask=-1, mask_and_clamp=31))
+    val = dots[0] + cute.arch.shuffle_sync_bfly(dots[1], offset=4, mask=-1, mask_and_clamp=31)
+    for off in (2, 1):
+        val = val + cute.arch.shuffle_sync_bfly(val, offset=off, mask=-1, mask_and_clamp=31)
+    delta = beta * (value - val)
+    if new:
+        src = ((group & 1) << 4) + (lr & 4)
+        d0 = cute.arch.shuffle_sync(delta, offset=src, mask=-1, mask_and_clamp=31)
+        if update:
+            d1 = cute.arch.shuffle_sync(delta, offset=src ^ 4, mask=-1, mask_and_clamp=31)
+        ov = cutlass.Float32(cutlass.BFloat16(val + kq * d0))
+        st_shared_f32_if(saddr(outputs, t * 32 + vrow), ov, cutlass.Int32((lr & 11) == 8))
+    else:
+        d0 = delta
+        d1 = cute.arch.shuffle_sync_bfly(delta, offset=4, mask=-1, mask_and_clamp=31)
+    if update:
+        for row, d in enumerate((d0, d1)):
+            for i in range(0, 8, 2):
+                pos = 8 * row + i
+                hs[pos], hs[pos + 1] = ffma2(cv[i], cv[i + 1], d, d, hs[pos], hs[pos + 1])
+
+
 @cute.kernel
 def kda_verify_rec_ws8_kernel(
     h0: cute.Tensor,
@@ -1647,6 +1719,7 @@ def kda_verify_rec_ws8_kernel(
     onorm_eps: cutlass.Constexpr[float],
     C: cutlass.Constexpr[int],
     NORM_C: cutlass.Constexpr[int],
+    SPLIT_REPLAY: cutlass.Constexpr[bool] = False,
 ):
     """8-key-warp + 1-value-warp specialized kernel (:data:`WS8_THREADS` = 288 threads) for ``C in (4, 8)``
     (``R = 128 // C in {32, 16}``, ``GRP = 16``, ``RHO = R // 16 in {2, 1}``).
@@ -1658,6 +1731,10 @@ def kda_verify_rec_ws8_kernel(
     commits key-side cache rows during the recurrence. All 8 key warps run the recurrence with ``LPR = 16``,
     ``NCH = 2`` (bitwise identical per-lane key layout and reduction trees to :func:`kda_verify_rec_ws_kernel`),
     and the 9 warps finish the gated RMSNorm and coalesced ``o`` stores in a single pass.
+
+    With SPLIT_REPLAY, warps 9..16 hold the state throughout. They process accepted
+    drafts independently of the nine conv warps. Lane bits 2 and 3 route
+    the paired state rows and key/query products into a fixed butterfly.
     """
     K = K_DIM
     V = V_DIM
@@ -1669,7 +1746,7 @@ def kda_verify_rec_ws8_kernel(
     GRP = (2 * K) // LPR  # 16 state rows updated at once by the 8 key warps
     RHO = R // GRP  # state rows per key thread (2 at C=4, 1 at C=8)
     NT = NUM_SPEC + 1
-    NT0 = (NT + 1) // 2
+    NT0 = 3 if SPLIT_REPLAY else (NT + 1) // 2
     NT1 = NT - NT0
     TMAX = 2 * NUM_SPEC + 1
     SROWS = 3 + NUM_SPEC + NT
@@ -1740,6 +1817,10 @@ def kda_verify_rec_ws8_kernel(
     DPC = (NUM_SPEC + C - 1) // C
     sStageB = smem.allocate_tensor(cutlass.BFloat16, cute.make_layout(((3 * DPC + 2) * K,)), 16)
     sStageG = smem.allocate_tensor(cutlass.Float32, cute.make_layout((DPC * K,)), 16)
+    if cutlass.const_expr(SPLIT_REPLAY):
+        assert C == 4 and NORM_C == 4 and NUM_SPEC == 7 and R == 32
+        sPanel = smem.allocate_tensor(cutlass.Float32, cute.make_layout((3 * NT * K,)), 16)
+        sReplayA = smem.allocate_tensor(cutlass.Float32, cute.make_layout((NUM_SPEC * K,)), 16)
     mbar_part = smem.allocate_array(cutlass.Int64, 1)
 
     if tidx == 0:
@@ -1763,7 +1844,7 @@ def kda_verify_rec_ws8_kernel(
             w_b[w] = wk_w[w].bitcast(cutlass.Float32)
         dtb_al[0] = cutlass.Float32(dt_bias[hk + kx])
         dtb_al[1] = cutlass.Float32(A_log[i_h])
-    else:
+    elif warp == 8:
         if vr < R:
             wv_w = ld_global_b32x4(gaddr(w_v, (hv + vr, 0)))
             for w in cutlass.range_constexpr(CONV_WIDTH):
@@ -1772,33 +1853,128 @@ def kda_verify_rec_ws8_kernel(
         cp_async(saddr(sOnW, tidx), gaddr(onorm_weight, (vbase + tidx,)), 4)
     slot = Int64(slot32)
     commit_raw = num_accepted_tokens[slot]
+    commit_len = commit_raw
+    if commit_len > NUM_SPEC:
+        commit_len = cutlass.Int32(NUM_SPEC)
+    a = commit_len
     bc_r = cutlass.Float32(0.0)
-    if tidx < NUM_SPEC:
-        bc_r = cutlass.Float32(beta_cache[slot, tidx, i_h])
+    if cutlass.const_expr(not SPLIT_REPLAY):
+        if tidx < NUM_SPEC:
+            bc_r = cutlass.Float32(beta_cache[slot, tidx, i_h])
     for r in cutlass.range_constexpr(3 + NUM_SPEC):
         if warp == r % NW:
             _cp_row4(sXQ, r * K + k4, cs_q, (slot, hk + k4, r))
             _cp_row4(sXK, r * K + k4, cs_k, (slot, hk + k4, r))
             if lane < R // 4:
                 _cp_row4(sXV, r * R + v4, cs_v, (slot, hv + v4, r))
-            if cutlass.const_expr(r >= 3):
+            if cutlass.const_expr(r >= 3 and not SPLIT_REPLAY):
                 i = r - 3
                 _cp_row4(sKc, i * K + k4, k_cache, (slot, i, hk + k4))
                 _cp_row4(sGc, i * K + k4, g_cache, (slot, i, hk + k4))
                 if lane < R // 4:
                     _cp_row4(sVc, i * R + v4, v_cache, (slot, i, hv + v4))
+    if cutlass.const_expr(SPLIT_REPLAY):
+        # Replay warps own the old K/G/V rows. Their buffers and the live conv rows
+        # are disjoint until the CTA joins at the end of the conv precompute.
+        for i in cutlass.range_constexpr(NUM_SPEC):
+            if warp == NW + i:
+                _cp_row4(sKc, i * K + k4, k_cache, (slot, i, hk + k4))
+                _cp_row4(sGc, i * K + k4, g_cache, (slot, i, hk + k4))
+                if lane < R // 4:
+                    _cp_row4(sVc, i * R + v4, v_cache, (slot, i, hv + v4))
+        if (warp == NW) & (lane < NUM_SPEC):
+            bc_r = cutlass.Float32(beta_cache[slot, lane, i_h])
     cp_async_commit()
-    group = tidx // LPR
+    if cutlass.const_expr(SPLIT_REPLAY):
+        is_state = warp >= NW
+        group = (tidx - WS8_THREADS) // LPR
+    else:
+        is_state = is_key
+        group = tidx // LPR
     lr = tidx % LPR
     hs = cute.make_rmem_tensor(cute.make_layout((RHO * 4 * NCH,)), cutlass.Float32)
-    if is_key:
+    if is_state:
         for p in cutlass.range_constexpr(RHO):
             for j in cutlass.range_constexpr(NCH):
                 wv = ld_global_b32x4(
-                    gaddr(h0, (slot, i_h, vbase + p * GRP + group, 4 * (lr + LPR * j)))
+                    gaddr(
+                        h0,
+                        (
+                            slot,
+                            i_h,
+                            vbase
+                            + ((p * GRP) ^ ((lr & 4) * 4) if SPLIT_REPLAY else p * GRP)
+                            + group,
+                            4 * (lr + LPR * j),
+                        ),
+                    )
                 )
                 for e in cutlass.range_constexpr(4):
                     hs[4 * NCH * p + 4 * j + e] = wv[e].bitcast(cutlass.Float32)
+
+    if cutlass.const_expr(SPLIT_REPLAY):
+        if is_state:
+            if (warp == NW) & (lane < a):
+                sBeta[lane] = bc_r
+            cp_async_wait_all()
+            cute.arch.barrier(barrier_id=2, number_of_threads=2 * K)
+            # Only replay readers use sGc until the join. Reuse it for k/P.
+            if warp < NW + 4:
+                key = tidx - WS8_THREADS
+                decay = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+                decay[0] = cutlass.Float32(0.0)
+                for i in cutlass.range_constexpr(NUM_SPEC):
+                    if i < a:
+                        kr = cutlass.Float32(sKc[i * K + key])
+                        gc = decay[0] + sGc[i * K + key]
+                        decay[0] = gc
+                        sReplayA[i * K + key] = cute.math.exp(gc, fastmath=True) * kr
+                        sGc[i * K + key] = kr * cute.math.exp(-gc, fastmath=True)
+                sPc[key] = decay[0]
+                # Old caches are local after the first replay barrier. Publish
+                # only the decay prefix here; the state still replays in registers.
+                _asm("bar.arrive 4, 288;", "", [])
+            elif warp == NW + 4:
+                for i in cutlass.range_constexpr(NUM_SPEC):
+                    if i < a:
+                        sV[i * R + lane] = cutlass.Float32(sVc[i * R + lane])
+            cute.arch.barrier(barrier_id=2, number_of_threads=2 * K)
+            if a > 0:
+                vrow = (lr // ((LPR // 2) // RHO)) % RHO * GRP + group
+                replay_ctx = (
+                    hs,
+                    sReplayA,
+                    sGc,
+                    sB,
+                    sV,
+                    sBeta,
+                    sKQ,
+                    sO,
+                    sPc,
+                    h0,
+                    slot,
+                    i_h,
+                    vbase,
+                    group,
+                    lr,
+                    a,
+                    R,
+                    RHO,
+                    LPR,
+                    NCH,
+                    vrow,
+                    GRP,
+                )
+                replay_pre = (
+                    cute.make_rmem_tensor(cute.make_layout((4 * NCH,)), cutlass.Float32),
+                    cute.make_rmem_tensor(cute.make_layout((4 * NCH,)), cutlass.Float32),
+                    cute.make_rmem_tensor(cute.make_layout((4 * NCH,)), cutlass.Float32),
+                    cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32),
+                )
+                _prefetch_ws8_ac(cutlass.Int32(0), replay_ctx, replay_pre)
+                for t in cutlass.range(0, a - 1, 1):
+                    _crossed_step(t, replay_ctx, replay_pre, False)
+                _crossed_step(a - 1, replay_ctx, replay_pre, False, prefetch=False)
 
     # ---- load phase 2: the new-token rows (the projection GEMM's outputs)
     griddepcontrol_wait()
@@ -1817,17 +1993,19 @@ def kda_verify_rec_ws8_kernel(
     if tidx < NT:
         braw_r = cutlass.Float32(beta[0, i_n * NT + tidx, i_h])
     cp_async_commit()
-    if tidx < NUM_SPEC:
-        sBc[tidx] = bc_r
+    if cutlass.const_expr(not SPLIT_REPLAY):
+        if tidx < NUM_SPEC:
+            sBc[tidx] = bc_r
     if tidx < NT:
         sBraw[tidx] = braw_r
-    commit_len = commit_raw
-    if commit_len > NUM_SPEC:
-        commit_len = cutlass.Int32(NUM_SPEC)
-    a = commit_len
     cp_async_wait_all()
-    cute.arch.barrier()
-    cute.arch.cluster_arrive_relaxed()
+    if cutlass.const_expr(SPLIT_REPLAY):
+        if warp < NW:
+            cute.arch.barrier(barrier_id=1, number_of_threads=WS8_THREADS)
+        cute.arch.cluster_arrive_relaxed()
+    else:
+        cute.arch.barrier()
+        cute.arch.cluster_arrive_relaxed()
 
     # ---- precompute phase A (2-way token split on warps 0..3 / 4..7; value side on warp 8)
     # Per-role register carry across the precompute barrier (disjoint warp roles share the same rmem buffer).
@@ -1894,9 +2072,10 @@ def kda_verify_rec_ws8_kernel(
             red0.append(cutlass.Float32(0.0))
         part0, ridx0 = _reduce_scatter(red0, lane, [16, 8, 4, 2, 1])
         sRed[ridx0 * 4 + warp] = part0
-        for i in cutlass.range_constexpr(NUM_SPEC):
-            kq[3 * NT0 + i] = cutlass.Float32(sKc[i * K + kx])
-            kq[3 * NT0 + NUM_SPEC + i] = sGc[i * K + kx]
+        if cutlass.const_expr(not SPLIT_REPLAY):
+            for i in cutlass.range_constexpr(NUM_SPEC):
+                kq[3 * NT0 + i] = cutlass.Float32(sKc[i * K + kx])
+                kq[3 * NT0 + NUM_SPEC + i] = sGc[i * K + kx]
     elif is_key:
         dtb = dtb_al[0]
         exp_a = cute.math.exp(dtb_al[1], fastmath=True)
@@ -1948,12 +2127,13 @@ def kda_verify_rec_ws8_kernel(
             red1.append(cutlass.Float32(0.0))
         part1, ridx1 = _reduce_scatter(red1, lane, [16, 8, 4, 2, 1])
         sRed[(NRED0 + ridx1) * 4 + (warp - 4)] = part1
-    else:
+    elif warp == 8:
         if lane < NT:
             sBeta[a + lane] = _sigmoid(sBraw[lane])
-        if (lane >= 16) & (lane < 16 + NUM_SPEC):
-            if lane - 16 < a:
-                sBeta[lane - 16] = sBc[lane - 16]
+        if cutlass.const_expr(not SPLIT_REPLAY):
+            if (lane >= 16) & (lane < 16 + NUM_SPEC):
+                if lane - 16 < a:
+                    sBeta[lane - 16] = sBc[lane - 16]
         if vr < R:
             seqv = []
             for m in cutlass.range_constexpr(NT + 3):
@@ -1965,44 +2145,77 @@ def kda_verify_rec_ws8_kernel(
                 for w in cutlass.range_constexpr(CONV_WIDTH):
                     vc += seqv[j + w] * w_a[w]
                 vnew.append(vc * _sigmoid(vc))
-            vrep = []
-            for i in cutlass.range_constexpr(NUM_SPEC):
-                vrep.append(cutlass.Float32(sVc[i * R + vr]))
+            if cutlass.const_expr(not SPLIT_REPLAY):
+                vrep = []
+                for i in cutlass.range_constexpr(NUM_SPEC):
+                    vrep.append(cutlass.Float32(sVc[i * R + vr]))
             for j in cutlass.range_constexpr(NT):
                 sV[(a + j) * R + vr] = vnew[j]
-            for i in cutlass.range_constexpr(NUM_SPEC):
-                if i < a:
-                    sV[i * R + vr] = vrep[i]
+            if cutlass.const_expr(not SPLIT_REPLAY):
+                for i in cutlass.range_constexpr(NUM_SPEC):
+                    if i < a:
+                        sV[i * R + vr] = vrep[i]
             # Carry v_cache / cs_v payloads in registers so global stores overlap with norms + deferred decay.
             for pd in cutlass.range_constexpr(NUM_SPEC):
                 kq[pd] = vnew[pd + 1]
                 kq[NUM_SPEC + 3 + pd] = seqv[4 + pd]
             for w in cutlass.range_constexpr(3):
                 kq[NUM_SPEC + w] = seqv[1 + w]
-    cute.arch.barrier()
+    # All raw cache reads precede the cluster arrival. The two sets of key
+    # warps now write disjoint panels, independent of the raw storage.
+    if cutlass.const_expr(SPLIT_REPLAY):
+        if is_half0:
+            # Publish the prefix gate to the tail without waiting for its convolution.
+            _asm("bar.arrive 3, 256;", "", [])
+        if (warp >= 4) & (warp < 8):
+            cute.arch.barrier(barrier_id=3, number_of_threads=256)
+        elif warp < NW:
+            # Four decay producers, four key warps and the value warp.
+            # Barrier 5 joins the state readers before the golden update.
+            cute.arch.barrier(barrier_id=4, number_of_threads=288)
+    else:
+        cute.arch.barrier()
 
     # ---- precompute phase B: parallel norms + segment-parallel deferred decay (warps 0..7)
     #      overlapped with warp 8's disjoint v_cache / cs_v global stores
     if is_half0:
         # Run replay decays first so sKc / sGc registers die before norms allocate rnq / rnk / qn / kn.
         gcum = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-        gcum[0] = cutlass.Float32(0.0)
-        for i in cutlass.range_constexpr(NUM_SPEC):
-            if i < a:
-                kr = kq[3 * NT0 + i]
-                gc = gcum[0] + kq[3 * NT0 + NUM_SPEC + i]
-                gcum[0] = gc
-                sA[i * K + kx] = cute.math.exp(gc, fastmath=True) * kr
-                sC[i * K + kx] = kr * cute.math.exp(-gc, fastmath=True)
+        if cutlass.const_expr(not SPLIT_REPLAY):
+            gcum[0] = cutlass.Float32(0.0)
+            for i in cutlass.range_constexpr(NUM_SPEC):
+                if i < a:
+                    kr = kq[3 * NT0 + i]
+                    gc = gcum[0] + kq[3 * NT0 + NUM_SPEC + i]
+                    gcum[0] = gc
+                    sA[i * K + kx] = cute.math.exp(gc, fastmath=True) * kr
+                    sC[i * K + kx] = kr * cute.math.exp(-gc, fastmath=True)
+        else:
+            gcum[0] = sPc[kx]
+        if cutlass.const_expr(SPLIT_REPLAY):
+            # A lane owns one row's four warp sums. Keep the pairwise
+            # addition tree and broadcast the norms after the reduction.
+            stat = lane & 15
+            parts = ld_shared_f32x4(saddr(sRed, 4 * (stat)))
+            row_sum = (parts[0] + parts[1]) + (parts[2] + parts[3])
+            square = cutlass.select_(stat < 2 * NT0, row_sum, cutlass.Float32(0.0))
+            norm = cute.math.rsqrt(square + 1e-06, fastmath=True)
         for j in cutlass.range_constexpr(NT0):
-            p4_q = ld_shared_f32x4(saddr(sRed, 4 * j))
-            tot_q = (p4_q[0] + p4_q[1]) + (p4_q[2] + p4_q[3])
-            p4_k = ld_shared_f32x4(saddr(sRed, 4 * (NT0 + j)))
-            tot_k = (p4_k[0] + p4_k[1]) + (p4_k[2] + p4_k[3])
-            p4_qk = ld_shared_f32x4(saddr(sRed, 4 * (2 * NT0 + j)))
-            tot_qk = (p4_qk[0] + p4_qk[1]) + (p4_qk[2] + p4_qk[3])
-            rnq = cute.math.rsqrt(tot_q + 1e-06, fastmath=True) * scale
-            rnk = cute.math.rsqrt(tot_k + 1e-06, fastmath=True)
+            if cutlass.const_expr(SPLIT_REPLAY):
+                rnq = cute.arch.shuffle_sync(norm, offset=j, mask=-1, mask_and_clamp=31) * scale
+                rnk = cute.arch.shuffle_sync(norm, offset=NT0 + j, mask=-1, mask_and_clamp=31)
+                tot_qk = cute.arch.shuffle_sync(
+                    row_sum, offset=2 * NT0 + j, mask=-1, mask_and_clamp=31
+                )
+            else:
+                p4_q = ld_shared_f32x4(saddr(sRed, 4 * j))
+                tot_q = (p4_q[0] + p4_q[1]) + (p4_q[2] + p4_q[3])
+                p4_k = ld_shared_f32x4(saddr(sRed, 4 * (NT0 + j)))
+                tot_k = (p4_k[0] + p4_k[1]) + (p4_k[2] + p4_k[3])
+                p4_qk = ld_shared_f32x4(saddr(sRed, 4 * (2 * NT0 + j)))
+                tot_qk = (p4_qk[0] + p4_qk[1]) + (p4_qk[2] + p4_qk[3])
+                rnq = cute.math.rsqrt(tot_q + 1e-06, fastmath=True) * scale
+                rnk = cute.math.rsqrt(tot_k + 1e-06, fastmath=True)
             qn_j = kq[j] * rnq
             kn_j = kq[NT0 + j] * rnk
             if tidx == 0:
@@ -2019,9 +2232,14 @@ def kda_verify_rec_ws8_kernel(
                 gc = gcum[0] + kq[2 * NT0 + j]
             gcum[0] = gc
             pt = cute.math.exp(gc, fastmath=True)
-            sA[(a + j) * K + kx] = pt * kn_j
-            sC[(a + j) * K + kx] = kn_j * cute.math.exp(-gc, fastmath=True)
-            sB[j * K + kx] = pt * qn_j
+            if cutlass.const_expr(SPLIT_REPLAY):
+                sPanel[(3 * j) * K + kx] = pt * kn_j
+                sPanel[(3 * j + 1) * K + kx] = pt * qn_j
+                sPanel[(3 * j + 2) * K + kx] = kn_j * cute.math.exp(-gc, fastmath=True)
+            else:
+                sA[(a + j) * K + kx] = pt * kn_j
+                sC[(a + j) * K + kx] = kn_j * cute.math.exp(-gc, fastmath=True)
+                sB[j * K + kx] = pt * qn_j
             if cutlass.const_expr(j == 0):
                 sPc[kx] = pt
     elif is_key:
@@ -2030,15 +2248,30 @@ def kda_verify_rec_ws8_kernel(
             gcum1[0] = sGPre[kx]
         else:
             gcum1[0] = cutlass.Float32(0.0)
+        if cutlass.const_expr(SPLIT_REPLAY):
+            # A lane owns one row's four warp sums. Keep the pairwise
+            # addition tree and broadcast the norms after the reduction.
+            stat = lane & 15
+            parts = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + stat)))
+            row_sum = (parts[0] + parts[1]) + (parts[2] + parts[3])
+            square = cutlass.select_(stat < 2 * NT1, row_sum, cutlass.Float32(0.0))
+            norm = cute.math.rsqrt(square + 1e-06, fastmath=True)
         for j1 in cutlass.range_constexpr(NT1):
-            p4_q = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + j1)))
-            tot_q = (p4_q[0] + p4_q[1]) + (p4_q[2] + p4_q[3])
-            p4_k = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + NT1 + j1)))
-            tot_k = (p4_k[0] + p4_k[1]) + (p4_k[2] + p4_k[3])
-            p4_qk = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + 2 * NT1 + j1)))
-            tot_qk = (p4_qk[0] + p4_qk[1]) + (p4_qk[2] + p4_qk[3])
-            rnq = cute.math.rsqrt(tot_q + 1e-06, fastmath=True) * scale
-            rnk = cute.math.rsqrt(tot_k + 1e-06, fastmath=True)
+            if cutlass.const_expr(SPLIT_REPLAY):
+                rnq = cute.arch.shuffle_sync(norm, offset=j1, mask=-1, mask_and_clamp=31) * scale
+                rnk = cute.arch.shuffle_sync(norm, offset=NT1 + j1, mask=-1, mask_and_clamp=31)
+                tot_qk = cute.arch.shuffle_sync(
+                    row_sum, offset=2 * NT1 + j1, mask=-1, mask_and_clamp=31
+                )
+            else:
+                p4_q = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + j1)))
+                tot_q = (p4_q[0] + p4_q[1]) + (p4_q[2] + p4_q[3])
+                p4_k = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + NT1 + j1)))
+                tot_k = (p4_k[0] + p4_k[1]) + (p4_k[2] + p4_k[3])
+                p4_qk = ld_shared_f32x4(saddr(sRed, 4 * (NRED0 + 2 * NT1 + j1)))
+                tot_qk = (p4_qk[0] + p4_qk[1]) + (p4_qk[2] + p4_qk[3])
+                rnq = cute.math.rsqrt(tot_q + 1e-06, fastmath=True) * scale
+                rnk = cute.math.rsqrt(tot_k + 1e-06, fastmath=True)
             qn_j = kq[j1] * rnq
             kn_j = kq[NT1 + j1] * rnk
             if tidx == K:
@@ -2050,24 +2283,41 @@ def kda_verify_rec_ws8_kernel(
             gc = gcum1[0] + kq[2 * NT1 + j1]
             gcum1[0] = gc
             pt = cute.math.exp(gc, fastmath=True)
-            sA[(a + j) * K + kx] = pt * kn_j
-            sC[(a + j) * K + kx] = kn_j * cute.math.exp(-gc, fastmath=True)
-            sB[j * K + kx] = pt * qn_j
-    else:
+            if cutlass.const_expr(SPLIT_REPLAY):
+                sPanel[(3 * j) * K + kx] = pt * kn_j
+                sPanel[(3 * j + 1) * K + kx] = pt * qn_j
+                sPanel[(3 * j + 2) * K + kx] = kn_j * cute.math.exp(-gc, fastmath=True)
+            else:
+                sA[(a + j) * K + kx] = pt * kn_j
+                sC[(a + j) * K + kx] = kn_j * cute.math.exp(-gc, fastmath=True)
+                sB[j * K + kx] = pt * qn_j
+    elif warp == 8:
         if vr < R:
             for pd in cutlass.range_constexpr(NUM_SPEC):
                 st_global_b16(gaddr(v_cache, (slot, pd, hv + vr)), kq[pd])
                 st_global_b16(gaddr(cs_v, (slot, hv + vr, 3 + pd)), kq[NUM_SPEC + 3 + pd])
             for w in cutlass.range_constexpr(3):
                 st_global_b16(gaddr(cs_v, (slot, hv + vr, w)), kq[NUM_SPEC + w])
-    cute.arch.barrier()
+    if cutlass.const_expr(SPLIT_REPLAY):
+        # Each group of four producers signals eight state readers and the
+        # cache writer. The latter needs both panels before publishing K/G.
+        if is_half0:
+            _asm("bar.arrive 5, 416;", "", [])
+        elif is_key:
+            _asm("bar.arrive 6, 416;", "", [])
+        else:
+            cute.arch.barrier(barrier_id=5, number_of_threads=416)
+            if warp == 8:
+                cute.arch.barrier(barrier_id=6, number_of_threads=416)
+    else:
+        cute.arch.barrier()
 
-    # ---- recurrence (warps 0..7, RHO in {1, 2}) overlapped with warp 8 key-side cache commits
-    if is_key:
+    # ---- recurrence overlapped with warp 8 key-side cache commits
+    if is_state:
         vrow_u = (lr // ((LPR // 2) // RHO)) % RHO * GRP + group
         ctx = (
             hs,
-            sA,
+            sPanel if SPLIT_REPLAY else sA,
             sC,
             sB,
             sV,
@@ -2095,17 +2345,30 @@ def kda_verify_rec_ws8_kernel(
             cute.make_rmem_tensor(cute.make_layout((4 * NCH,)), cutlass.Float32),
             cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32),
         )
-        _prefetch_ws8_ac(cutlass.Int32(0), ctx, pre)
-        for t in cutlass.range(0, a, 1):
-            _token_ws8(t, ctx, pre, False, pref_next=True, update_hs=True)
-        _prefetch_ws8_b(cutlass.Int32(0), ctx, pre)
-        _token_ws8(a, ctx, pre, True, pref_next=True, update_hs=True)
-        _commit(ctx)
-        for t in cutlass.range(a + 1, a + NT - 1, 1):
-            _token_ws8(t, ctx, pre, True, pref_next=True, update_hs=True)
-        _token_ws8(a + NT - 1, ctx, pre, True, pref_next=False, update_hs=False)
+        if cutlass.const_expr(not SPLIT_REPLAY):
+            _prefetch_ws8_ac(cutlass.Int32(0), ctx, pre)
+            for t in cutlass.range(0, a, 1):
+                _token_ws8(t, ctx, pre, False, pref_next=True, update_hs=True)
+            _prefetch_ws8_b(cutlass.Int32(0), ctx, pre)
+            _token_ws8(a, ctx, pre, True, pref_next=True, update_hs=True)
+            _commit(ctx)
+            for t in cutlass.range(a + 1, a + NT - 1, 1):
+                _token_ws8(t, ctx, pre, True, pref_next=True, update_hs=True)
+            _token_ws8(a + NT - 1, ctx, pre, True, pref_next=False, update_hs=False)
+        else:
+            _fetch_crossed(cutlass.Int32(0), ctx, pre)
+            _crossed_step(cutlass.Int32(0), ctx, pre, True)
+            _commit(ctx, crossed=True)
+            for j in cutlass.range_constexpr(1, 3):
+                if cutlass.const_expr(j == 2):
+                    # Consume the first tail panel alongside the last prefix dot.
+                    cute.arch.barrier(barrier_id=6, number_of_threads=416)
+                _crossed_step(cutlass.Int32(j), ctx, pre, True)
+            for j in cutlass.range(3, NT - 1, 1):
+                _crossed_step(j, ctx, pre, True)
+            _crossed_step(cutlass.Int32(NT - 1), ctx, pre, True, prefetch=False, update=False)
         cute.arch.cluster_wait()
-    else:
+    elif warp == 8:
         cute.arch.cluster_wait()
         for d in cutlass.range_constexpr(DPC):
             pd = rank + d * C
@@ -2127,6 +2390,8 @@ def kda_verify_rec_ws8_kernel(
             kw = ld_shared_b32x2(saddr(sStageB, (3 * DPC + 1) * K + k4))
             st_global_b32x2(gaddr(cs_q, (slot, hk + k4, w_own)), qw[0], qw[1])
             st_global_b32x2(gaddr(cs_k, (slot, hk + k4, w_own)), kw[0], kw[1])
+    else:
+        cute.arch.cluster_wait()
     cute.arch.barrier()
 
     # ---- gated RMSNorm: 1-pass partial sums (NW = 9 >= NT) and 1-pass coalesced output write (warps 0..NT-1)
@@ -2214,7 +2479,7 @@ def _run_kda_verify_rec(
     stream: cuda.CUstream,
 ):
     if cutlass.const_expr(WS):
-        if cutlass.const_expr(NTHR == WS8_THREADS):
+        if cutlass.const_expr(NTHR == WS8_THREADS or NTHR == WS8_THREADS + 2 * K_DIM):
             kda_verify_rec_ws8_kernel(
                 h0,
                 x_q,
@@ -2245,9 +2510,10 @@ def _run_kda_verify_rec(
                 onorm_eps,
                 C,
                 NORM_C,
+                NTHR != WS8_THREADS,
             ).launch(
                 grid=(C, H, N),
-                block=[WS8_THREADS, 1, 1],
+                block=[NTHR, 1, 1],
                 cluster=(C, 1, 1),
                 stream=stream,
                 use_pdl=True,
@@ -2544,6 +2810,17 @@ def kda_verify_rec(
         (num_accepted_tokens, 4),
     ]
     ws_nthr = WS8_THREADS if (ws and use_specialized_8w(C, H * N, num_sms)) else WS_THREADS
+    if (
+        ws_nthr == WS8_THREADS
+        and cluster is None
+        and specialized is None
+        and N == 1
+        and H == 6
+        and num_spec == 7
+        and C == norm_c == 4
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    ):
+        ws_nthr += 2 * K_DIM
     constexprs = dict(
         scale=float(scale),
         H=H,

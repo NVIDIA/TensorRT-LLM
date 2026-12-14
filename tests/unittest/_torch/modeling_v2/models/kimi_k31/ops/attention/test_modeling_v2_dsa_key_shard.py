@@ -396,3 +396,126 @@ def test_oneshot_ordered_before_bitmap_emit_matches_ordered_sort() -> None:
     k_tp16 = OneShotKeyShardMergeRemapKernel(16, 256, False, ordered_before=163_832)
     assert k_small.buf_bytes == 16_384 < 5120 * 4
     assert k_tp16.buf_bytes == 32_768 >= 5120 * 4
+
+
+@pytest.mark.parametrize("vote_on_arrival", [False, True])
+def test_exact_rescue_on_both_sides_of_the_shared_candidate_capacity(vote_on_arrival):
+    world, local_k = 16, 256
+    rows = 2
+    width = 8448 if vote_on_arrival else 4096
+    # Source 3 has one final float4 and three scalar scores after two full pairs of vector loads.
+    length = world * 8192 + 3 * PAGE + 7 if vote_on_arrival else world * width
+    tokens = torch.arange(length, device="cuda", dtype=torch.int32)
+    owner = (tokens // PAGE) % world
+    local_column = (tokens // (PAGE * world)) * PAGE + tokens % PAGE
+    scores = -tokens.float().repeat(rows, 1)
+    promoted = (
+        (local_column < 313) | (local_column >= 8192) if vote_on_arrival else local_column < 320
+    )
+    scores[0, (owner == 3) & promoted] += length * 2
+    scores[1, owner == 3] += length * 2
+    lengths = torch.full((rows,), length, device="cuda", dtype=torch.int32)
+    table = torch.arange((length + PAGE - 1) // PAGE, device="cuda", dtype=torch.int32).repeat(
+        rows, 1
+    )
+    size = KeyShardPrunedExchange.bytes_needed(rows, world, local_k, width)
+    buffers = [torch.empty(size, device="cuda", dtype=torch.uint8) for _ in range(world)]
+    exchanges = [
+        KeyShardPrunedExchange(buffers, rank, rows, 2048, width, local_k) for rank in range(world)
+    ]
+    for rank, exchange in enumerate(exchanges):
+        exchange.rearm()
+        local = scores[:, owner == rank]
+        exchange.local_logits.fill_(-torch.inf)
+        exchange.local_logits[:, : local.shape[1]].copy_(local)
+    for exchange in exchanges:
+        candidates = exchange.local_logits.topk(local_k, dim=1).indices.to(torch.int32)
+        exchange.publish(candidates, lengths, 1)
+    expected = scores.topk(2048, dim=1).indices.sort(dim=1).values.to(torch.int32)
+    out = torch.empty_like(expected)
+    for exchange in exchanges:
+        exchange.exchange_oneshot_remap(
+            None,
+            exchange.local_logits,
+            lengths,
+            1,
+            out,
+            table,
+            PAGE,
+            0,
+            PAGE,
+            pre_pushed=True,
+            vote_on_arrival=vote_on_arrival,
+        )
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert exchange.state.tolist()[2:] == [rows, 0]
+
+
+@pytest.mark.parametrize("ordered_before", [0, 196600])
+def test_tp16_crossing_tile_keeps_winner_order_and_rescue(ordered_before, monkeypatch):
+    """Compare register tiles to a scalar receiver sharing exactly the same packet stream."""
+    world, local_k, width = 16, 256, 1024
+    tile_sizes = (16, 17, 32, 33, 64, 65, 257)
+    rows = len(tile_sizes) + 1
+    lengths = torch.full((rows,), world * width, device="cuda", dtype=torch.int32)
+    table = torch.arange(27, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    table[:, 2::5] = -1
+    size = KeyShardPrunedExchange.bytes_needed(rows, world, local_k, width)
+    buffers = [torch.empty(size, device="cuda", dtype=torch.uint8) for _ in range(world)]
+    peers = [
+        KeyShardPrunedExchange(buffers, rank, rows, 2048, width, local_k) for rank in range(world)
+    ]
+    for peer in peers:
+        peer.rearm()
+    cols = torch.arange(width, device="cuda", dtype=torch.int32)
+    for rank, peer in enumerate(peers):
+        order = cols * world + rank
+        scores = peer.local_logits
+        scores.fill_(1.0)
+        for row, count in enumerate(tile_sizes):
+            # Exactly 16 more entries are needed from the crossing score.
+            scores[row, order < 2032 + count] = 3.0
+            scores[row, order < 2032] = 4.0
+        scores[-1].copy_(-order.float())
+        if rank == 3:
+            scores[-1, :320] += 2 * world * width
+        selected = scores.argsort(dim=-1, descending=True, stable=True)[:, :local_k]
+        peer.publish(selected.to(torch.int32).contiguous(), lengths, 1)
+    expected = torch.empty((rows, 2048), device="cuda", dtype=torch.int32)
+    actual = torch.empty_like(expected)
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        dsa_key_shard_prune,
+    )
+
+    compile_receiver = dsa_key_shard_prune._oneshot_remap_launch
+
+    def multicast_receiver(world, local_k, mcast, **options):
+        # All writes are complete. With pre_pushed, the receive kernel never
+        # uses a multicast address, even for its multicast specialization.
+        assert options["pre_pushed"] and options["rank_tile"]
+        return compile_receiver(world, local_k, True, **options)
+
+    for rank, peer in enumerate(peers):
+        if rank == world - 1:
+            monkeypatch.setattr(dsa_key_shard_prune, "_oneshot_remap_launch", multicast_receiver)
+        peer.exchange_oneshot_remap(
+            None,
+            None,
+            lengths,
+            1,
+            actual if rank else expected,
+            table,
+            PAGE,
+            POOL_LAYER,
+            POOL_SCALE * PAGE,
+            pre_pushed=True,
+            ordered=False,
+            stage_winners=True,
+            ordered_before=ordered_before,
+            vote_on_arrival=bool(ordered_before),
+            rank_tile=rank != 0,
+        )
+        if rank:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert peer.state.tolist()[2:] == [1, 0]
+        assert bool((peer.lamport == -(2**31)).all())

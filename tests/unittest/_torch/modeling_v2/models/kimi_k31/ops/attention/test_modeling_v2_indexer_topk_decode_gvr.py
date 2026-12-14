@@ -584,3 +584,100 @@ def test_ordinary_page_sampler_preserves_signed_zero_ties_on_replay():
         balanced.fill_(-2)
         graph.replay()
         assert torch.equal(original, balanced)
+
+
+@pytest.mark.parametrize("envelope,vectors", [(65536, 2), (131072, 4)])
+def test_pdl_histogram_keeps_ordered_ties_on_graph_replay(envelope, vectors):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import gvr_topk_decode
+
+    shape = (1024, vectors, 8, 2048)
+    old, new = (
+        gvr_topk_decode.get_compiled__regclus(
+            shape, varlen=True, next_n=8, hint_free=True, adaptive_local=vectors == 4, use_pdl=pdl
+        )
+        for pdl in (False, True)
+    )
+    generator = torch.Generator(device="cuda").manual_seed(381)
+    scores = torch.randint(-32, 32, (8, envelope), generator=generator, device="cuda").float()
+    lens = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    hints = torch.zeros((1, 2048), dtype=torch.int32, device="cuda")
+    indices = torch.empty((8, 2048), dtype=torch.int32, device="cuda")
+    expected = torch.empty_like(indices)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        new(scores, hints, lens, indices, envelope)
+    for end in (7, 2048, envelope // 2 + 3, envelope - 2, envelope):
+        lens.fill_(end)
+        old(scores, hints, lens, expected, envelope)
+        indices.fill_(-2)
+        graph.replay()
+        assert torch.equal(indices, expected)
+
+
+@pytest.mark.parametrize("envelope", [65_536, 98_304, 131_072])
+def test_register_pool_writer_orders_duplicate_scores_and_negative_pages(envelope):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode_regclus import (
+        get_compiled__regclus,
+    )
+
+    vectors = envelope // (8 * 1024 * 4)
+    fn = get_compiled__regclus(
+        (1024, vectors, 8, 2048),
+        varlen=True,
+        next_n=8,
+        hint_free=True,
+        adaptive_local=vectors == 4,
+        use_pdl=True,
+        pool_rows=True,
+    )
+    x = torch.empty((8, envelope), device="cuda", dtype=torch.float32)
+    pages = torch.arange(envelope // 64, device="cuda", dtype=torch.int32).flip(0).view(1, -1)
+    pages[:, 2::7] = -1
+    out = torch.empty((8, 2048), device="cuda", dtype=torch.int32)
+    pos = torch.arange(envelope, device="cuda", dtype=torch.int32)
+    x.copy_(((pos * 13) % 29).float().expand_as(x))
+    length = torch.tensor([envelope - 3], device="cuda", dtype=torch.int32)
+
+    def launch():
+        fn(x, pages, length, out, envelope, 192, 64)
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    cases = {0, 2047, 2049, envelope // 2 + 3, envelope - 7, envelope - 3, envelope}
+    if envelope > 65_536:
+        cases.update(range(65_530, 65_545))
+    if envelope == 98_304:
+        cases.update(range(32_760, 32_777))
+    for actual in sorted(cases):
+        length.fill_(actual)
+        graph.replay()
+        n = (length - 7 + torch.arange(8, device="cuda")).clamp_min(0)
+        keep = pos[None, :] < n[:, None]
+        sorted_scores = x.masked_fill(~keep, -float("inf"))
+        sel = (
+            torch.argsort(sorted_scores, dim=-1, descending=True, stable=True)[:, :2048]
+            .sort(dim=-1)
+            .values
+        )
+        valid = sel < n[:, None]
+        physical = pages[0, sel // 64]
+        expected = torch.where(valid & (physical >= 0), physical * 192 + 64 + (sel % 64), -1)
+        torch.testing.assert_close(out, expected.int(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("odd_stride", [False, True])
+def test_register_pool_writer_keeps_score_vector_alignment_checks(odd_stride):
+    n = 65_536
+    if odd_stride:
+        scores = torch.empty((8, n + 1), device="cuda", dtype=torch.float32)[:, :n]
+        message = "row stride.*multiple of 4"
+    else:
+        scores = torch.empty(8 * n + 1, device="cuda", dtype=torch.float32)[1:].view(8, n)
+        message = "base must be 16-byte aligned"
+    pages = torch.arange(n // 64, device="cuda", dtype=torch.int32).view(1, -1)
+    lengths = torch.tensor([n - 8], device="cuda", dtype=torch.int32)
+    indices = torch.empty((8, 2048), device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match=message):
+        paged_op(scores, lengths, indices, 8, n, pages, 64, 64, 0)

@@ -1257,6 +1257,40 @@ def tp_dspark_block_verify(
         num_warps=4,
     )
 
+    if (
+        use_parallel_positions
+        and use_exchange
+        and epochs.numel() >= 24
+        and slots is not None
+        and slots.dtype in (torch.int32, torch.int64)
+        and shard_width == 10240
+        and local_target_logits.dtype in (torch.float32, torch.bfloat16)
+        and temperatures.dtype == torch.float32
+        and seeds.dtype == offsets.dtype == torch.int64
+        and get_env_enable_pdl()
+    ):
+        from .block_verify_draw import finish_block_verify
+
+        finish_block_verify(
+            local_target_logits,
+            draft_tokens,
+            local_draft_probs,
+            temperatures,
+            seeds,
+            offsets,
+            slots,
+            norm,
+            w,
+            tp_rank,
+            greedy_threshold,
+            mc,
+            local,
+            epochs,
+            accepted_tokens,
+            num_accepted_tokens,
+        )
+        return accepted_tokens, num_accepted_tokens
+
     # --- Pass 2: parallel residual masses across all K positions + acceptance decision ---
     total_draft_rows = num_reqs * num_drafts
     padded_res_width = _pad4(2 * num_drafts)

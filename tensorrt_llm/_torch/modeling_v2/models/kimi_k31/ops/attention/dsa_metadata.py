@@ -75,6 +75,15 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.paged_mqa_sch
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
+from .decode_page_copies import (
+    DecodePage,
+    forget_page_uploads,
+    native_page_bounds,
+    native_page_view,
+    upload_page_prefix,
+    write_fused_page_metadata,
+)
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
     from tensorrt_llm._torch.speculative.spec_tree_manager import SpecTreeManager
@@ -193,7 +202,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         if name == KEY_SHARD_GRAPH_VARIANT:
             manager = getattr(self, "kv_cache_manager", None)
             bounded_fp8 = (
-                value in (2, 3, 4)
+                value in (2, 3, 4, 5)
                 and self._k31_perf
                 and manager is not None
                 and not getattr(manager, "use_fp4", False)
@@ -465,6 +474,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
 
     def prepare_for_draft_forward(self) -> dict | None:
         """Select native DSA indexer metadata for a draft forward."""
+        forget_page_uploads(self)
         # Only DSA cache managers have the indexer draft-replay buffers below.
         if not is_dsa_cache_manager(self.kv_cache_manager):
             return None
@@ -603,6 +613,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             self.slot_mapping_fp8[: self.num_tokens] = fp8_indices
             self.slot_mapping_scale[: self.num_tokens] = scale_indices
 
+        native_pages_ready = False
         key_shard = getattr(self, "_k31_key_shard", None)
         if self.num_generations > 0:
             if not fused_eligible:
@@ -626,8 +637,24 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             gen_kv_lens = self.kv_lens_cuda[self.num_contexts : self.num_seqs]
             gen_indexer_kv_lens = self.get_indexer_kv_lens(gen_kv_lens)
             self.gen_indexer_kv_lens_cuda_runtime = gen_indexer_kv_lens
+            selected = (
+                key_shard is not None
+                and gen_indexer_kv_lens is not None
+                and self.num_generations == 1
+                and self.num_tokens == 8
+                and not key_shard.use_fp4
+                and key_shard.world == 16
+                and key_shard.should_use_key_shard(self)
+            )
+            if fused_eligible:
+                native_pages_ready = write_fused_page_metadata(
+                    self, key_shard if selected else None, gen_indexer_kv_lens
+                )
             if key_shard is not None:
-                key_shard.prepare(self, gen_indexer_kv_lens)
+                if selected and native_pages_ready:
+                    key_shard.prepare(self, gen_indexer_kv_lens, rows_ready=True)
+                else:
+                    key_shard.prepare(self, gen_indexer_kv_lens)
             key_shard_active = key_shard is not None and key_shard.next_n > 0
             if not key_shard_active:
                 use_dsl = self.use_cute_dsl_paged_mqa_logits
@@ -701,7 +728,8 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
                     f"num_tokens={self.num_tokens})."
                 )
                 self._fused_dsa_meta_armed = True
-            self._run_fused_dsa_decode_metadata()
+            if not native_pages_ready:
+                self._run_fused_dsa_decode_metadata()
 
         self.prepare_dense_topk_indices(self.kv_lens_cuda, device=True)
 
@@ -836,6 +864,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         )
 
     def create_buffers_for_indexer(self, capture_graph=False):
+        forget_page_uploads(self)
         sparse_metadata_params = self.sparse_metadata_params
         if not isinstance(sparse_metadata_params, DSAMetadataParams):
             raise ValueError("DSA sparse attention metadata params are not set")
@@ -1223,10 +1252,15 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks].copy_(page_indices)
         if self.num_seqs == 1 and num_blocks > 0:
             # Single-sequence leading columns are contiguous; avoid transferring trailing zeros.
-            self.indexer_k_cache_block_offsets[:1, :num_blocks].copy_(
-                self.host_indexer_k_cache_block_offsets[:1, :num_blocks], non_blocking=True
-            )
+            if native_page_view(self) is None:
+                upload_page_prefix(
+                    self,
+                    DecodePage.INDEX,
+                    self.indexer_k_cache_block_offsets,
+                    self.host_indexer_k_cache_block_offsets[:1, :num_blocks],
+                )
         else:
+            forget_page_uploads(self)
             self.indexer_k_cache_block_offsets[: self.num_seqs].copy_(
                 self.host_indexer_k_cache_block_offsets[: self.num_seqs], non_blocking=True
             )
@@ -1434,13 +1468,16 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             if dirty_map is not None:
                 dirty_map[id(host_bt)] = (max(high_rows, self.num_seqs), max_blocks_used)
             if self.num_seqs == 1:
-                self.block_table[:1, :max_blocks_used].copy_(
-                    host_bt[:1, :max_blocks_used], non_blocking=True
-                )
+                if not native_page_bounds(self, pool_indices.shape[1], max_blocks_used):
+                    upload_page_prefix(
+                        self, DecodePage.LATENT, self.block_table, host_bt[:1, :max_blocks_used]
+                    )
             else:
+                forget_page_uploads(self)
                 self.block_table[: self.num_seqs].copy_(host_bt[: self.num_seqs], non_blocking=True)
             return
 
+        forget_page_uploads(self)
         # Fallback for CPU stubs or metadata without a persistent host_block_table.
         host_block_table = torch.empty(
             (pool_indices.shape[0], max_blocks_used),
@@ -1675,6 +1712,7 @@ class HelixDSAMetadataMixin:
     def _helix_indexer_block_table(self) -> None:
         """The engine's indexer K-cache table (``DSAtrtllmAttentionMetadata.prepare_for_indexer_k_cache``) built
         from the rank-local KV lengths of ``_helix_local_kv_lens`` instead of the engine's Helix lengths."""
+        forget_page_uploads(self)
         # Keep physical slots for the primary-pool TopK conversion below.
         pool_indices = self._update_indexer_k_cache_block_offsets()
 

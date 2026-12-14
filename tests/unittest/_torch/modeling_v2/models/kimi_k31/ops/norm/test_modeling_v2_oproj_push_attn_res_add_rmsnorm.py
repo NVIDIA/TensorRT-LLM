@@ -109,3 +109,44 @@ def test_certified_cells(cell, mpi_pool_executor) -> None:
     seed = zlib.crc32(cell.why.encode()) % 2**31
     for r in run_per_rank(mpi_pool_executor, _rank_cell, cell.spec, seed, world=WORLD):
         assert r["updated_bitwise"] and r["out_bitwise"] and r["out_vs_ref"], r
+
+
+def _rank_new_snapshot(seed: int) -> dict:
+    import tensorrt_llm
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.norm.attn_res import (
+        k31_attn_res_rmsnorm,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.oproj_allreduce_push import (
+        oproj_allreduce_push,
+    )
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    _, ar = tray_allreduce(rank, WORLD)
+    inputs, weights, _, block, mix = _inputs(dict(rows=8, k=768, candidates=3), seed)
+    x = inputs[rank]
+    weight = weights[rank]
+    args = x, weight, ar, None, block, *mix, EPS, EPS
+    with torch.inference_mode():
+        op.is_valid(*args)
+        matches = []
+        for zero in (False, True, False):
+            if zero:
+                x.zero_()
+            else:
+                x.copy_(inputs[(rank + 1) % WORLD])
+            reference = oproj_allreduce_push(x, weight, ar)
+            normalized = k31_attn_res_rmsnorm(reference, block, *mix, EPS, EPS)
+            prefix, out = op(*args)
+            matches.append(
+                torch.equal(prefix.view(torch.int16), reference.view(torch.int16))
+                and torch.equal(out.view(torch.int16), normalized.view(torch.int16))
+            )
+        return dict(rank=rank, matched=all(matches))
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+def test_new_snapshot_keeps_the_reduced_projection(mpi_pool_executor) -> None:
+    for result in run_per_rank(mpi_pool_executor, _rank_new_snapshot, 17818, world=WORLD):
+        assert result["matched"], result

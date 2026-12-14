@@ -505,6 +505,8 @@ def key_shard_kv_variant_enabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+_FP8_TP16_ORDERED_SHARD_MIN = 98_304
+_FP8_TP16_LOCAL_THREE_VECTOR_LIMIT = 3 * 32_768
 _FP8_TP16_LOCAL_TOPK_LIMIT = 131072
 _FP8_TP16_SHARD_TOPK_LIMIT = 262144
 _FP8_TP16_ONE_VECTOR_LIMIT = 32768 * 16
@@ -518,6 +520,8 @@ def _replayable_key_shard_variant(value: int, captured: Sequence[int]) -> int:
     """
     if not captured or value in captured:
         return value
+    if value == 5 and 2 in captured:
+        return 2
     return next((variant for variant in (0, 1) if variant in captured), value)
 
 
@@ -541,7 +545,9 @@ def _key_shard_capture_passes(
         else:
             for value in values:
                 extent = length_i
-                if value == 2:
+                if value == 5:
+                    extent = min(extent, _FP8_TP16_LOCAL_THREE_VECTOR_LIMIT)
+                elif value == 2:
                     extent = min(extent, _FP8_TP16_LOCAL_TOPK_LIMIT)
                 elif value == 3:
                     extent = min(extent, _FP8_TP16_SHARD_TOPK_LIMIT)
@@ -558,6 +564,13 @@ def _kv_cache_max_seq_len(kv_cache_manager: Any) -> int:
             getattr(kv_cache_manager, "max_blocks_per_seq", 0) * KEY_SHARD_TOKENS_PER_BLOCK
         )
     return int(max_seq_len or 0)
+
+
+def _fp8_verify8_shard_threshold(cache_capacity: int) -> int:
+    """Upper end of the replicated FP8 selector's token-ordered range for one TP16 request."""
+    if cache_capacity == 1_048_576:
+        return _TP16_FP8_VERIFY8_KV_THRESHOLD
+    return TP16_KEY_SHARD_KV_THRESHOLDS[1]
 
 
 def supports_bounded_fp8_verify_graphs(manager: Any) -> bool:
@@ -578,7 +591,7 @@ def resolve_key_shard_graph_variant(
     separate_full_index_band: bool = False,
 ) -> Optional["GraphVariant"]:
     """Decode ``GraphVariant`` splitting TP8 / TP16 / TP32 ``B = 1..4`` graphs by KV length
-    (0 = local, 1 = sharded, 2 = bounded local, 3 = bounded sharded).
+    (0 = local, 1 = sharded, 2 = bounded local, 3 and 4 = bounded sharded, 5 = 96 Ki-token local).
 
     Supports FP4 and FP8 index-K caches. Under Attention-TP (``enable_attention_dp=False``,
     ``cp_size=1``), every TP rank schedules the identical batch and KV lengths, so every rank selects the
@@ -639,11 +652,15 @@ def resolve_key_shard_graph_variant(
         )
 
     # The token-ordered merge requires the 152-SM producer geometry.
-    ordered_crossover = bounded_shard and sm_count_fn is not None and sm_count_fn() == 152
+    ordered_crossover = (
+        bounded_shard and ONESHOT_MAX_ROWS >= 8 and sm_count_fn is not None and sm_count_fn() == 152
+    )
+
+    three_vector_local = ordered_crossover and separate_full_index_band
 
     def _threshold(batch_size: int, draft_len: int) -> Optional[int]:
         if tp16_fp8 and batch_size == 1 and draft_len == 7:
-            return _TP16_FP8_VERIFY8_KV_THRESHOLD
+            return _fp8_verify8_shard_threshold(max_seq_len)
         return kv_thresholds.get(batch_size)
 
     def _shape_supported(batch_size: int, draft_len: int) -> bool:
@@ -659,6 +676,8 @@ def resolve_key_shard_graph_variant(
         threshold = _threshold(bs, draft_len)
         if threshold is not None:
             if bounded_local and bs == 1 and draft_len == 7:
+                if three_vector_local and threshold >= _TP16_FP8_VERIFY8_KV_THRESHOLD:
+                    return (0, 1, 5, 3, 4)
                 return (
                     (0, 1, 2, 3, 4)
                     if separate_full_index_band and bounded_shard
@@ -678,29 +697,41 @@ def resolve_key_shard_graph_variant(
             if max_seq_len < threshold:
                 return 0
             overlap_headroom = draft_len + 1
-            if (
-                bounded_local
-                and bs == 1
-                and draft_len == 7
-                and kv_lens
-                # Reserve worst-case overlap headroom (draft_len + 1) so full acceptance from an
-                # in-flight predecessor can never push the last verify row past the GVR 131,072 clamp.
-                and 2048 < max(kv_lens) <= _FP8_TP16_LOCAL_TOPK_LIMIT - overlap_headroom
-            ):
-                return 2
             # The same bounded sharded graph emits the local selector's ascending token order
             # below the original dispatch threshold. Keep a full verify window on each side of
             # the device switch so host/device overlap cannot change the order of a replay.
+            three_vector_step = (
+                three_vector_local
+                and bs == 1
+                and draft_len == 7
+                and threshold >= _TP16_FP8_VERIFY8_KV_THRESHOLD
+            )
+            local_limit = (
+                _FP8_TP16_LOCAL_THREE_VECTOR_LIMIT
+                if three_vector_step
+                else _FP8_TP16_LOCAL_TOPK_LIMIT
+            )
+            first_ordered = (
+                local_limit - overlap_headroom + 1
+                if three_vector_step
+                else _FP8_TP16_ORDERED_SHARD_MIN
+            )
             if (
                 ordered_crossover
                 and threshold >= _TP16_FP8_VERIFY8_KV_THRESHOLD
                 and bs == 1
                 and draft_len == 7
-                and _FP8_TP16_LOCAL_TOPK_LIMIT
-                <= max(kv_lens, default=0)
-                < _TP16_FP8_VERIFY8_KV_THRESHOLD - 2 * overlap_headroom
+                and first_ordered <= max(kv_lens, default=0) < threshold - 2 * overlap_headroom
             ):
                 return 3
+            if (
+                bounded_local
+                and bs == 1
+                and draft_len == 7
+                # Leave room for full acceptance of the in-flight verify window.
+                and 2048 < max(kv_lens, default=0) <= local_limit - overlap_headroom
+            ):
+                return 5 if three_vector_step else 2
             if (
                 bounded_shard
                 and bs == 1
@@ -829,6 +860,9 @@ class KeyShardDecode:
             )
         self.num_sms = metadata.num_sms
         self.bounded_selection = False
+        self.ordered_threshold = _fp8_verify8_shard_threshold(
+            _kv_cache_max_seq_len(metadata.kv_cache_manager)
+        )
         self.next_n = 0
         self.num_next_n_atoms = 1
         self.atom: Optional[int] = None
@@ -891,7 +925,9 @@ class KeyShardDecode:
             return variant in (1, 3, 4)
         return num_gen >= self.layout.min_seqs
 
-    def prepare(self, metadata, gen_indexer_kv_lens: Optional[torch.Tensor]) -> None:
+    def prepare(
+        self, metadata, gen_indexer_kv_lens: Optional[torch.Tensor], *, rows_ready: bool = False
+    ) -> None:
         """The per-step local views for the generation rows (``gen_indexer_kv_lens``, None without any;
         graph-capturable); ``next_n`` = 0 when the step keeps the replicated path. Mixed context + generation steps
         keep it too."""
@@ -904,17 +940,18 @@ class KeyShardDecode:
         num_gen = metadata.num_generations
         num_gen_tokens = metadata.num_tokens - metadata.num_ctx_tokens
         next_n = num_gen_tokens // num_gen
-        key_shard_prepare_rows(
-            gen_indexer_kv_lens,
-            metadata.indexer_k_cache_block_offsets[metadata.num_contexts : metadata.num_seqs],
-            self.block_table,
-            self.ctx_lens,
-            self.row_lens,
-            self.rank,
-            self.world,
-            next_n,
-            self.kv_lens,
-        )
+        if not rows_ready:
+            key_shard_prepare_rows(
+                gen_indexer_kv_lens,
+                metadata.indexer_k_cache_block_offsets[metadata.num_contexts : metadata.num_seqs],
+                self.block_table,
+                self.ctx_lens,
+                self.row_lens,
+                self.rank,
+                self.world,
+                next_n,
+                self.kv_lens,
+            )
         num_atoms = 1
         atom: Optional[int] = None
         if self.use_fp4:
@@ -937,7 +974,7 @@ class KeyShardDecode:
                 paged_mqa_schedule(
                     self.atom_lens[:num_atom_rows].view(-1, 1), 64, self.num_sms, self.sched
                 )
-        if num_atoms == 1:
+        if num_atoms == 1 and not rows_ready:
             paged_mqa_schedule(self.ctx_lens[:num_gen].view(-1, 1), 64, self.num_sms, self.sched)
         self.num_next_n_atoms = num_atoms
         self.atom = atom
@@ -1009,7 +1046,11 @@ class KeyShardDecode:
             num_next_n_atoms=self.num_next_n_atoms,
             atom=self.atom,
             **({"pool_remap": pool_remap} if remap_in_merge else {}),
-            **({"bounded_selection": True} if self.bounded_selection else {}),
+            **(
+                {"bounded_selection": True, "ordered_threshold": self.ordered_threshold}
+                if self.bounded_selection
+                else {}
+            ),
         )
         if pool_remap is not None and not remap_in_merge:
             dsa_topk_order_remap_into(rows_out, rows_out, None, *pool_remap, rows_per_req=next_n)
@@ -1119,6 +1160,7 @@ class K31KeyShardTopk(OpWrapper):
         atom: Optional[int] = None,
         pool_remap: Optional[tuple] = None,
         bounded_selection: bool = False,
+        ordered_threshold: int = _TP16_FP8_VERIFY8_KV_THRESHOLD,
     ) -> torch.Tensor:
         rows = row_lens.shape[0]
         logits = merge.local_logits[:rows, :max_local_len]
@@ -1197,6 +1239,7 @@ class K31KeyShardTopk(OpWrapper):
                 1,
                 None,
                 logits,
+                release_for_key_shard=stage_winners,
             )
         separate_publish = remap_in_merge and rows > ONESHOT_MAX_ROWS
         regclus_tpl = (
@@ -1247,7 +1290,15 @@ class K31KeyShardTopk(OpWrapper):
                 remap_layer_id,
                 remap_stride_factor,
                 pre_pushed=True,
-                ordered_before=_TP16_FP8_VERIFY8_KV_THRESHOLD - q.shape[1] if order_stripes else 0,
+                ordered_before=ordered_threshold - q.shape[1] if order_stripes else 0,
+                vote_on_arrival=order_stripes,
+                rank_tile=(
+                    stage_winners
+                    and q_scale is None
+                    and q.shape == (1, 8, 32, 128)
+                    and merge.world == 16
+                    and merge.local_k == 256
+                ),
                 stage_winners=stage_winners,
             )
             return out
@@ -1308,6 +1359,7 @@ class K31KeyShardTopk(OpWrapper):
         atom: Optional[int] = None,
         pool_remap: Optional[tuple] = None,
         bounded_selection: bool = False,
+        ordered_threshold: int = _TP16_FP8_VERIFY8_KV_THRESHOLD,
     ) -> torch.Tensor:
         """The collective exception: ``q`` .. ``schedule_meta`` / ``block_table`` are the GROUP's full-row inputs
         (``block_table`` the full table, ``context_lens`` the full key counts); ``row_lens``, ``local_topk``,
@@ -1377,6 +1429,7 @@ class K31KeyShardTopk(OpWrapper):
         atom: Optional[int] = None,
         pool_remap: Optional[tuple] = None,
         bounded_selection: bool = False,
+        ordered_threshold: int = _TP16_FP8_VERIFY8_KV_THRESHOLD,
     ) -> None:
         rows = q.shape[0] * q.shape[1]
         assert row_lens.shape[0] == rows and out.shape[0] == rows and local_topk.shape[0] == rows

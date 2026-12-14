@@ -112,7 +112,9 @@ def num_tmem_cols_for(cta_n: int) -> int:
     return max(32, 1 << (cta_n - 1).bit_length())
 
 
-def smem_bytes(tactic: SplitKTactic, ab_stages: int, *, has_bias: bool = False) -> int:
+def smem_bytes(
+    tactic: SplitKTactic, ab_stages: int, *, has_bias: bool = False, stage_weights: bool = False
+) -> int:
     """Exact dynamic shared-memory footprint matching :meth:`ChunkedSplitKGemmKernel.kernel`."""
     cursor = (
         _align_up(
@@ -122,7 +124,7 @@ def smem_bytes(tactic: SplitKTactic, ab_stages: int, *, has_bias: bool = False) 
         + tactic.mma_n * _CTA_K * _AB_ELEMENT_BYTES * ab_stages
     )
     cursor = _align_up(cursor, _MBARRIER_BYTES)
-    cursor += 2 * ab_stages * _MBARRIER_BYTES
+    cursor += (4 if stage_weights else 2) * ab_stages * _MBARRIER_BYTES
     cursor += (3 if has_bias else 2) * _MBARRIER_BYTES
     cursor = _align_up(cursor, _TMEM_POINTER_BYTES)
     cursor += _TMEM_POINTER_BYTES
@@ -143,9 +145,10 @@ def launch_smem_bytes(
     *,
     has_bias: bool = False,
     smem_capacity: int = _SMEM_CAPACITY_BYTES,
+    stage_weights: bool = False,
 ) -> int:
     """Dynamic shared memory requested at kernel launch (1 KiB aligned with 1 KiB safety headroom)."""
-    raw = smem_bytes(tactic, tactic.ab_stages, has_bias=has_bias)
+    raw = smem_bytes(tactic, tactic.ab_stages, has_bias=has_bias, stage_weights=stage_weights)
     return min(_align_up(raw, 1024) + 1024, smem_capacity)
 
 
@@ -489,6 +492,75 @@ def _hint_slice(addr, *, loc=None, ip=None):
     )
 
 
+# Seven 128×128 BF16 tiles use 448 columns of a 512-column TMEM allocation.
+_WEIGHT_TMEM_TILES = 7
+_WEIGHT_TMEM_BASE = 32
+
+
+@cute.experimental.jit
+def _bf16_k_major_descriptor(address):
+    # SW128, 16-byte leading offset, 1,024-byte stride offset, matrix descriptor version 1.
+    return cutlass.Uint64((cutlass.Uint32(address) & 0x3FFFF) >> 4) | cutlass.Uint64(
+        (1 << 16) | (64 << 32) | (1 << 46) | (2 << 61)
+    )
+
+
+@dsl_user_op
+def _copy_bf16_weight(destination, descriptor, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int32(destination).ir_value(loc=loc, ip=ip), descriptor.ir_value(loc=loc, ip=ip)],
+        "tcgen05.cp.cta_group::1.128x256b [$0], $1;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mma_with_tmem_weight(accumulator, weight, activation, accumulate, *, loc=None, ip=None):
+    # M128 N8 K16, BF16 A and B, FP32 accumulation.
+    instruction = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 17) | (8 << 24)
+    llvm.inline_asm(
+        None,
+        [
+            Int32(accumulator).ir_value(loc=loc, ip=ip),
+            Int32(weight).ir_value(loc=loc, ip=ip),
+            activation.ir_value(loc=loc, ip=ip),
+            Int32(accumulate).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; setp.ne.u32 p,$3,0; tcgen05.mma.cta_group::1.kind::f16 "
+        f"[$0],[$1],$2,{instruction},p; }}",
+        "r,r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _activation_ready(barrier, *, loc=None, ip=None):
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [barrier.toint(loc=loc, ip=ip).ir_value()],
+            "{ .reg .pred ready; mbarrier.test_wait.parity.shared::cta.b64 ready,[$1],0; "
+            "selp.u32 $0,1,0,ready; }",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 class ChunkedSplitKGemmKernel:
     """Blackwell cluster split-K BF16/FP16 GEMM with front-heavy K chunks."""
 
@@ -502,11 +574,20 @@ class ChunkedSplitKGemmKernel:
         fuse_situ: bool = False,
         arch: str = "sm_100",
         release_ahead: int = 0,
+        stage_weights: bool = False,
     ) -> None:
         if release_ahead < 0:
             raise ValueError(f"release_ahead must be non-negative, got {release_ahead}")
         self.forecast = 0
+        self.prefetch_frequent_at_long_context = False
         self.release_ahead = release_ahead
+        self.verify_qkvg = (
+            use_pdl
+            and not (stage_weights or has_bias or fuse_swiglu or fuse_situ)
+            and release_ahead == 6
+            and tactic == SplitKTactic(128, 8, 4, 6)
+        )
+        self.stage_weights = stage_weights
         self.acc_dtype = cutlass.Float32
         self.arch = arch
         self.cta_m = tactic.mma_m
@@ -531,8 +612,9 @@ class ChunkedSplitKGemmKernel:
             tactic,
             has_bias=has_bias,
             smem_capacity=utils.get_smem_capacity_in_bytes(arch),
+            stage_weights=stage_weights,
         )
-        self.num_tmem_cols = num_tmem_cols_for(tactic.mma_n)
+        self.num_tmem_cols = 512 if stage_weights else num_tmem_cols_for(tactic.mma_n)
 
         self.threads_per_cta = 256
         self.epilog_threads = 128
@@ -690,6 +772,21 @@ class ChunkedSplitKGemmKernel:
             cute.make_layout(stages),
             alignment=_MBARRIER_BYTES,
         ).iterator
+        if cutlass.const_expr(self.stage_weights):
+            weight_full = cute_ext.allocate(
+                cutlass.Int64,
+                cute.AddressSpace.smem,
+                cute.make_layout(stages),
+                alignment=_MBARRIER_BYTES,
+            ).iterator
+            weight_empty = cute_ext.allocate(
+                cutlass.Int64,
+                cute.AddressSpace.smem,
+                cute.make_layout(stages),
+                alignment=_MBARRIER_BYTES,
+            ).iterator
+        else:
+            weight_full, weight_empty = bar_full, bar_empty
         if cutlass.const_expr(self.has_bias):
             bar_tma_epilog = cute_ext.allocate(
                 cutlass.Int64,
@@ -738,7 +835,12 @@ class ChunkedSplitKGemmKernel:
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in range(stages):
-                    cute.arch.mbarrier_init(bar_full + i, 2)
+                    if cutlass.const_expr(self.stage_weights):
+                        cute.arch.mbarrier_init(weight_full + i, 1)
+                        cute.arch.mbarrier_init(weight_empty + i, 1)
+                        cute.arch.mbarrier_init(bar_full + i, 1)
+                    else:
+                        cute.arch.mbarrier_init(bar_full + i, 2)
                     cute.arch.mbarrier_init(bar_empty + i, 1)
                 if cutlass.const_expr(self.has_bias):
                     cute.arch.mbarrier_init(bar_tma_epilog, 32)
@@ -770,25 +872,25 @@ class ChunkedSplitKGemmKernel:
             k_tile_count = k_tiles
             k_tile_start = Int32(0)
 
-        # Warp 3 is idle; warps 4-7 run the epilogue.
+        gA = cute.local_tile(
+            mA,
+            cute.slice_(mnk_tiler, (None, 0, None)),
+            (None, None, None),
+        )
+        tCgA = tiled_mma.get_slice(0).partition_A(gA)
+        tAsA, tAgA = cpasync.tma_partition(
+            tma_atom_a,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(sA, 0, 3),
+            cute.group_modes(tCgA, 0, 3),
+        )
+
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
-            gA = cute.local_tile(
-                mA,
-                cute.slice_(mnk_tiler, (None, 0, None)),
-                (None, None, None),
-            )
-            tCgA = tiled_mma.get_slice(0).partition_A(gA)
-            tAsA, tAgA = cpasync.tma_partition(
-                tma_atom_a,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(sA, 0, 3),
-                cute.group_modes(tCgA, 0, 3),
-            )
             self.dma_warp_a(
-                bar_full,
-                bar_empty,
+                weight_full,
+                weight_empty,
                 tma_atom_a,
                 tAgA[(None, bidx, None, l_idx)],
                 tAsA,
@@ -816,8 +918,8 @@ class ChunkedSplitKGemmKernel:
                 # Four CTAs partition each predicted expert's W13. A wrong prediction only warms unused bytes.
                 worker = block_idx[0] * Int32(self.split_k) + block_idx[1]
                 if worker < 16:
-                    # A second index-score vector per rank leaves less bandwidth for speculative reads.
-                    if _route_load(kv_length) <= Int32(32768 * 16):
+                    long_context = _route_load(kv_length) > Int32(32768 * 16)
+                    if long_context == cutlass.const_expr(self.prefetch_frequent_at_long_context):
                         lane = cute.arch.lane_idx()
                         entries = [
                             _route_load(prior_ids + Int64(lane + 32 * i) * 4) for i in range(4)
@@ -835,7 +937,11 @@ class ChunkedSplitKGemmKernel:
                                     entries[i] == selected, Int32(0), entries[i]
                                 )
                         expert = Int32(1023) - (selected & Int32(1023))
-                        if (selected > 0) & (expert >= 0) & (expert < 448):
+                        valid = (selected > 0) & (expert >= 0) & (expert < 448)
+                        if cutlass.const_expr(self.prefetch_frequent_at_long_context):
+                            # The high bits are the number of preceding rows routed to this expert.
+                            valid = valid & (selected >= Int32(4 << 10))
+                        if valid:
                             hint_address = expert_w1 + Int64(expert) * Int64(1376256)
                             for segment in cutlass.range_constexpr(6):
                                 chunk = (worker & 3) + 4 * segment
@@ -844,6 +950,8 @@ class ChunkedSplitKGemmKernel:
                                         _hint_slice(hint_address + Int64(chunk) * 65536)
         elif warp_idx == 2:
             self.mma_warp(
+                weight_full,
+                weight_empty,
                 bar_full,
                 bar_empty,
                 bar_mma_epilog,
@@ -857,6 +965,13 @@ class ChunkedSplitKGemmKernel:
                 k_tile_count,
             )
         elif warp_idx >= 4:
+            if cutlass.const_expr(self.verify_qkvg):
+                # While the first six K tiles fill shared memory, each epilogue
+                # warp warms a disjoint weight stripe in L2 without taking a slot.
+                if k_tile_count >= stages + self.epilog_threads // 32:
+                    tile = k_tile_start + stages + (warp_idx - 4)
+                    with cute.arch.elect_one():
+                        cute.prefetch(tma_atom_a, tAgA[(None, bidx, tile, l_idx)])
             if cutlass.const_expr(self.fuse_gate):
                 self.epilog_warp_gated(
                     bar_mma_epilog,
@@ -1004,6 +1119,8 @@ class ChunkedSplitKGemmKernel:
     @cute.experimental.jit
     def mma_warp(
         self,
+        weight_full,
+        weight_empty,
         bar_full,
         bar_empty,
         bar_mma_epilog,
@@ -1025,22 +1142,70 @@ class ChunkedSplitKGemmKernel:
         tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
         accumulator = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 0]
         mma_atom = cute.make_mma_atom(tiled_mma.op)
+        staged = Int32(0)
+        if cutlass.const_expr(self.stage_weights):
+            # A and B have separate credits. Release a shared weight stage as soon as its
+            # copy into tensor memory finishes, allowing the immutable-weight TMA to refill it.
+            for tile in cutlass.range_constexpr(_WEIGHT_TMEM_TILES):
+                if staged == tile and cute.arch.make_warp_uniform(_activation_ready(bar_full)) == 0:
+                    weight_stage = tile % self.num_ab_stage
+                    _mbarrier_test_wait_cta(
+                        weight_full + weight_stage, Int32((tile // self.num_ab_stage) % 2)
+                    )
+                    _tcgen05_fence(before=False)
+                    with cute.arch.elect_one():
+                        for block in cutlass.range_constexpr(8):
+                            address = (
+                                sA.iterator.toint()
+                                + weight_stage * 32768
+                                + (block // 4) * 16384
+                                + (block % 4) * 32
+                            )
+                            tile_column = _WEIGHT_TMEM_BASE + tile * 64 + block * 8
+                            _copy_bf16_weight(
+                                tmem_ptr.toint() + tile_column, _bf16_k_major_descriptor(address)
+                            )
+                        tcgen05.commit(weight_empty + weight_stage, None, self.cta_group)
+                    staged += 1
         full_phase = Int32(0)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
             stage = k_tile % self.num_ab_stage
             _mbarrier_test_wait_cta(bar_full + stage, full_phase)
-            _tcgen05_fence(before=False)
-            for k_block in range(mma_inst_tile_k):
-                if k_block == 0:
-                    mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
-                else:
-                    mma_atom.set(tcgen05.Field.ACCUMULATE, True)
-                cute_ext.dot(
-                    mma_atom,
-                    cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
-                    cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
-                    accumulator,
-                )
+            if cutlass.const_expr(self.stage_weights) and k_tile < staged:
+                _tcgen05_fence(before=False)
+                with cute.arch.elect_one():
+                    for block in cutlass.range_constexpr(8):
+                        address = (
+                            sB.iterator.toint()
+                            + stage * 2048
+                            + (block // 4) * 1024
+                            + (block % 4) * 32
+                        )
+                        tile_column = _WEIGHT_TMEM_BASE + k_tile * 64 + block * 8
+                        _mma_with_tmem_weight(
+                            tmem_ptr.toint(),
+                            tmem_ptr.toint() + tile_column,
+                            _bf16_k_major_descriptor(address),
+                            Int32((k_tile != 0) | (block != 0)),
+                        )
+            else:
+                if cutlass.const_expr(self.stage_weights):
+                    _mbarrier_test_wait_cta(weight_full + stage, full_phase)
+                _tcgen05_fence(before=False)
+                for k_block in range(mma_inst_tile_k):
+                    if k_block == 0:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                    else:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, True)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
+                        accumulator,
+                    )
+                if cutlass.const_expr(self.stage_weights):
+                    with cute.arch.elect_one():
+                        tcgen05.commit(weight_empty + stage, None, self.cta_group)
             with cute.arch.elect_one():
                 tcgen05.commit(bar_empty + stage, None, self.cta_group)
             if stage == self.num_ab_stage - 1:
@@ -1481,6 +1646,8 @@ def _compiled(
     fuse_situ: bool = False,
     release_ahead: int = 0,
     forecast: int = 0,
+    stage_weights: bool = False,
+    prefetch_frequent_at_long_context: bool = False,
 ):
     """The kernel compiled for ``config`` on ``device`` (one JIT per key; before CUDA-graph capture)."""
     key = (
@@ -1493,6 +1660,8 @@ def _compiled(
         fuse_situ,
         release_ahead,
         forecast,
+        stage_weights,
+        prefetch_frequent_at_long_context,
     )
     hit = _compiled_tactics.get(key)
     if hit is not None:
@@ -1509,6 +1678,8 @@ def _compiled(
                 fuse_situ,
                 release_ahead,
                 forecast,
+                stage_weights,
+                prefetch_frequent_at_long_context,
             )
         return _compiled_tactics[key]
 
@@ -1523,6 +1694,8 @@ def _compile_tactic(
     fuse_situ: bool = False,
     release_ahead: int = 0,
     forecast: int = 0,
+    stage_weights: bool = False,
+    prefetch_frequent_at_long_context: bool = False,
 ):
     """The kernel compiled for ``config`` on ``device`` (one JIT per key; before CUDA-graph capture)."""
     cuda_device = torch.device("cuda", device)
@@ -1535,6 +1708,7 @@ def _compile_tactic(
             fuse_situ=fuse_situ,
             arch=_arch_for_device(device),
             release_ahead=release_ahead,
+            stage_weights=stage_weights,
         )
         compile_tensors = _make_compile_repr_tensors(
             dtype, *leading_dims, cuda_device, fuse_swiglu=fuse_swiglu or fuse_situ
@@ -1542,6 +1716,7 @@ def _compile_tactic(
         stream = _cuda.CUstream(torch.cuda.current_stream(cuda_device).cuda_stream)
         if forecast:
             kernel.forecast = forecast
+            kernel.prefetch_frequent_at_long_context = prefetch_frequent_at_long_context
             return cute_ext.compile(
                 _bmm_with_route_hint,
                 kernel,
@@ -1677,6 +1852,7 @@ def run_chunked_splitk(
         t_a, t_b, t_c, leading_dims = _to_cute_swap(a, w_t, out)
         cfg_tuple = tuple(config)
         release_ahead = 0
+        stage_weights = False
         if (
             pdl
             and a.shape == (8, 7168)
@@ -1688,6 +1864,7 @@ def run_chunked_splitk(
             and _is_sm103(device_index)
         ):
             release_ahead = 6
+            stage_weights = out.shape[1] == 3040
         if release_ahead:
             from ..moe.route_weight_lookahead import projection_history
 
@@ -1701,6 +1878,8 @@ def run_chunked_splitk(
                     a.dtype,
                     release_ahead=release_ahead,
                     forecast=4,
+                    stage_weights=stage_weights,
+                    prefetch_frequent_at_long_context=history.long_kda_capture,
                 )
                 compiled(
                     t_a,
@@ -1719,6 +1898,7 @@ def run_chunked_splitk(
                 device_index,
                 a.dtype,
                 release_ahead=release_ahead,
+                stage_weights=stage_weights,
             )
         else:
             compiled = _compiled(cfg_tuple, bool(pdl), leading_dims, device_index, a.dtype)

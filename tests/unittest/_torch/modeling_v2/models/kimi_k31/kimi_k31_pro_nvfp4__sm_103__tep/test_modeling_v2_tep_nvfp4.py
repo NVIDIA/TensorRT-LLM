@@ -503,6 +503,92 @@ def test_nvfp4_prologue_small_grid_capture(monkeypatch):
 
 
 @pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+def test_tp8_verify_streamk_tiles(monkeypatch):
+    """Compare the local TMEM cut and the two-CTA cut across changing graph replay sizes."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.kernels.moe import (
+        nvfp4_moe_gemm as kern,
+    )
+
+    # Keep the logical partition without allocating 448 expert weights.
+    monkeypatch.setattr(kern, "num_sms", lambda: 120)
+    tile, lean, tiles = 8, 384, 128
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(1841)
+    idx = torch.arange(tiles, device=dev, dtype=torch.int32)
+    expert = idx % 2
+    limit = idx * tile + 1 + idx % tile
+    p2t = torch.arange(tiles * tile, device=dev, dtype=torch.int32) % tile
+    count = torch.zeros(1, device=dev, dtype=torch.int32)
+    x = torch.zeros((tile, _HIDDEN // 2), dtype=torch.uint8, device=dev)
+    w = torch.zeros((2, 2 * lean, _HIDDEN // 2), dtype=torch.uint8, device=dev)
+    xs = torch.full((tile, _HIDDEN // 16), 0x7E, dtype=torch.uint8, device=dev)
+    ws = torch.full((2, 2 * lean, _HIDDEN // 16), 0x7E, dtype=torch.uint8, device=dev)
+    # The last small product is lost when added to the negative suffix
+    # before cancellation, so an unintended unsplit tile is visible after packing.
+    x[:, :8] = w[:, :, :8] = 0x77
+    x[:, -64:-56] = 0x77
+    w[:, :, -64:-56] = 0xFF
+    x[:, -32] = w[:, :, -32] = 0x02
+    xs[:, -4] = 1
+    h = torch.zeros((tiles * tile, lean // 2), device=dev, dtype=torch.uint8)
+    hs = torch.zeros((tiles * tile, lean // 16), device=dev, dtype=torch.uint8)
+    y = torch.empty((80, _HIDDEN), device=dev, dtype=torch.bfloat16)
+    alpha = torch.ones(2, device=dev)
+
+    def run(stages: int):
+        kern.run_nvfp4_moe(
+            w,
+            ws,
+            None,
+            None,
+            alpha,
+            alpha,
+            x,
+            xs,
+            h,
+            hs,
+            None,
+            expert,
+            limit,
+            p2t,
+            count,
+            tile,
+            inter_lean=lean,
+            early_release=True,
+            streamk_fc1=True,
+            max_stages=stages,
+            zero_out=y,
+        )
+
+    run(6)
+    run(16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(16)
+    for randomize in (False, True):
+        if randomize:
+            w.random_(256, generator=gen)
+            x.random_(256, generator=gen)
+            xs.random_(3, 7, generator=gen).mul_(8)
+            ws.random_(3, 7, generator=gen).mul_(8)
+        # Cover every change in CTA count, logical cut, and release phase.
+        # Shrink the live range again to check stores after a full graph replay.
+        for n in (*range(tiles + 1), 23, 0):
+            count.fill_(n)
+            h.fill_(67)
+            hs.fill_(79)
+            run(6)
+            expected = h.clone(), hs.clone()
+            h.fill_(67)
+            hs.fill_(79)
+            y.fill_(3)
+            graph.replay()
+            assert torch.equal(h, expected[0])
+            assert torch.equal(hs, expected[1])
+            assert torch.count_nonzero(y) == 0
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
 @pytest.mark.parametrize(
     ("inter_lean", "inter_padded", "moe_tp", "moe_ep"),
     [
@@ -1293,6 +1379,46 @@ def test_mxfp8_lowm_quant_situ_and_preq_parity_gpu(monkeypatch):
             torch.cuda.synchronize()
             assert torch.equal(g_out, y_fast), f"TP{tp} M={m} CUDA graph mismatch"
     monkeypatch.delenv("TRTLLM_K31_NV_TEP_SHARED_BF16_MAX_ROWS", raising=False)
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+def test_nvfp4_fc2_l2_prefetch_verify_projection_window(monkeypatch) -> None:
+    mib = 1024 * 1024
+    monkeypatch.delenv(nvfp4_cute_mod.ENV_NVFP4_L2_PREFETCH_MB, raising=False)
+    experts = SimpleNamespace(intermediate_size_lean=384, ep_size=2)
+    moe = SimpleNamespace(routed_experts=experts, _front_tp=16, _single_request_history=True)
+    weight = torch.empty((3072, 7168), device="cuda", dtype=torch.bfloat16)
+    base = weight.data_ptr()
+
+    def window(rows=8):
+        return tep_nvfp4_modeling.K31Nvfp4MoE._resolve_fc2_l2_prefetch(moe, rows)
+
+    tep_nvfp4_modeling.K31Nvfp4MoE.set_next_attention_weight(moe, weight)
+    assert window() == (base + 34 * mib, 8 * mib)
+    assert window(7) == window(16) == (base, 8 * mib)
+    assert window(17) == (0, 0)
+    experts.ep_size = 1
+    assert window() == (base, 8 * mib)
+    experts.ep_size = 2
+    moe._front_tp = 8
+    assert window() == (base, 4 * mib)
+    moe._front_tp = 16
+    moe._single_request_history = False
+    assert window() == (base, 8 * mib)
+    moe._single_request_history = True
+    tep_nvfp4_modeling.K31Nvfp4MoE.set_next_attention_weight(moe, weight[:3040])
+    assert window() == (base, 8 * mib)
+    tep_nvfp4_modeling.K31Nvfp4MoE.set_next_attention_weight(moe, weight.view(torch.uint8))
+    assert window() == (base, 4 * mib)
+    tep_nvfp4_modeling.K31Nvfp4MoE.set_next_attention_weight(moe, weight.T)
+    assert window() == (0, 0)
+    tep_nvfp4_modeling.K31Nvfp4MoE.set_next_attention_weight(moe, weight)
+    monkeypatch.setenv(nvfp4_cute_mod.ENV_NVFP4_L2_PREFETCH_MB, "4")
+    assert window() == (base + 38 * mib, 4 * mib)
+    monkeypatch.setenv(nvfp4_cute_mod.ENV_NVFP4_L2_PREFETCH_MB, "512")
+    assert window() == (base, 42 * mib)
+    monkeypatch.setenv(nvfp4_cute_mod.ENV_NVFP4_L2_PREFETCH_MB, "0")
+    assert window() == (0, 0)
 
 
 @pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")

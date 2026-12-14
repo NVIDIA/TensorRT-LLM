@@ -22,6 +22,7 @@ class ExpertWeightHistory:
         self.down = down
         self.entries = torch.zeros(128, device=up.device, dtype=torch.int32)
         self.kv_lengths: torch.Tensor | None = None
+        self.long_kda_capture = False
 
 
 def prepare_history(

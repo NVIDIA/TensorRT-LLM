@@ -138,6 +138,7 @@ class K31LookupSampledMarkovKernel:
             smem=3456,
             stream=stream,
             cooperative=True,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -178,6 +179,7 @@ class K31LookupSampledMarkovKernel:
         stat = arena.allocate_tensor(Int32, cute.make_layout((32,)), byte_alignment=16)
         fin = arena.allocate_tensor(Int32, cute.make_layout((700,)), byte_alignment=16)
         cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
         for step in cutlass.range(7, unroll=1):
             previous = Int32(0)
             if step == 0:
@@ -219,6 +221,43 @@ class K31LookupSampledMarkovKernel:
             cute.arch.barrier()
 
     @cute.jit
+    def _prepare_position(
+        self,
+        logits: Int64,
+        tid: Int32,
+        slots: Int64,
+        pad: Int64,
+        dummy: Int32,
+        temp_ptr: Int64,
+        threshold: Float32,
+    ):
+        """Fetch parent-independent data after the PDL wait, before the token ticket."""
+        temp = _ld_nc_f32(temp_ptr)
+        greedy = _le_f32_i32(temp, threshold)
+        inv_t = _div_rn_f32(Float32(1.0), _lmr._selp_f32(greedy, Float32(1.0), temp))
+        slot = Int64(0)
+        if cutlass.const_expr(self.store_scaled and self.has_slots and not self.slots_i64):
+            slot = Int64(_ld_i32(slots))
+        skip = Int32(0)
+        if cutlass.const_expr(self.has_dummy_slot):
+            row = Int32(_ld_i64(pad)) if cutlass.const_expr(self.pad_slots_i64) else _ld_i32(pad)
+            if row == dummy:
+                skip = Int32(1)
+        x0, x1, x2, x3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if skip == 0:
+            if cutlass.const_expr(self.logits_bf16):
+                a, b = _ld_v2_b32(logits + Int64(tid) * 8)
+                x0, x1 = _unpack_bf16x2_f32(a)
+                x2, x3 = _unpack_bf16x2_f32(b)
+            else:
+                values = _lam.ld_v4(logits + Int64(tid) * 16)
+                x0 = _lmr._i32_to_f32_bits(values[0])
+                x1 = _lmr._i32_to_f32_bits(values[1])
+                x2 = _lmr._i32_to_f32_bits(values[2])
+                x3 = _lmr._i32_to_f32_bits(values[3])
+        return greedy, inv_t, slot, x0, x1, x2, x3
+
+    @cute.jit
     def local_summary(
         self,
         bidx: Int32,
@@ -238,32 +277,43 @@ class K31LookupSampledMarkovKernel:
         col_base: Int32,
         dummy_slot_row: Int32,
         greedy_threshold: Float32,
+        prepared_noise=None,
+        prepared=None,
     ):
         elane = epi_tid
         v0 = bidx * Int32(_CTA_M)
 
         req = Int32(0)
-        temp = _ld_nc_f32(temp_ptr)
-        is_greedy = _le_f32_i32(temp, greedy_threshold)
-        inv_t = _div_rn_f32(Float32(1.0), _lmr._selp_f32(is_greedy, Float32(1.0), temp))
-        is_pad = Int32(0)
-        if cutlass.const_expr(self.has_dummy_slot):
-            ps = Int32(0)
-            if cutlass.const_expr(self.pad_slots_i64):
-                ps = Int32(_ld_i64(pad_slots_ptr + Int64(req) * Int64(8)))
-            else:
-                ps = _ld_i32(pad_slots_ptr + Int64(req) * Int64(4))
-            if ps == dummy_slot_row:
-                is_pad = Int32(1)
-        out_row_ptr = Int64(0)
-        if cutlass.const_expr(self.store_scaled):
-            slot_id = Int64(req)
-            if cutlass.const_expr(self.has_slots):
-                if cutlass.const_expr(self.slots_i64):
-                    slot_id = _ld_i64(slots_ptr + Int64(req) * Int64(8))
-                else:
-                    slot_id = Int64(_ld_i32(slots_ptr + Int64(req) * Int64(4)))
+        if cutlass.const_expr(prepared is not None):
+            is_greedy, inv_t, slot_id, x0, x1, x2, x3 = prepared
+            if cutlass.const_expr(self.store_scaled and self.has_slots and self.slots_i64):
+                slot_id = _ld_i64(slots_ptr)
+            is_pad = Int32(0)
             out_row_ptr = out_ptr + slot_id * stride_out_slot * Int64(4)
+            tile = (x0, x1, x2, x3)
+        else:
+            tile = None
+            temp = _ld_nc_f32(temp_ptr)
+            is_greedy = _le_f32_i32(temp, greedy_threshold)
+            inv_t = _div_rn_f32(Float32(1.0), _lmr._selp_f32(is_greedy, Float32(1.0), temp))
+            is_pad = Int32(0)
+            if cutlass.const_expr(self.has_dummy_slot):
+                ps = Int32(0)
+                if cutlass.const_expr(self.pad_slots_i64):
+                    ps = Int32(_ld_i64(pad_slots_ptr + Int64(req) * Int64(8)))
+                else:
+                    ps = _ld_i32(pad_slots_ptr + Int64(req) * Int64(4))
+                if ps == dummy_slot_row:
+                    is_pad = Int32(1)
+            out_row_ptr = Int64(0)
+            if cutlass.const_expr(self.store_scaled):
+                slot_id = Int64(req)
+                if cutlass.const_expr(self.has_slots):
+                    if cutlass.const_expr(self.slots_i64):
+                        slot_id = _ld_i64(slots_ptr + Int64(req) * Int64(8))
+                    else:
+                        slot_id = Int64(_ld_i32(slots_ptr + Int64(req) * Int64(4)))
+                out_row_ptr = out_ptr + slot_id * stride_out_slot * Int64(4)
         base_row_ptr = base_ptr
 
         c4 = elane * Int32(4)
@@ -292,6 +342,8 @@ class K31LookupSampledMarkovKernel:
             inv_t,
             self.logits_bf16,
             self.store_scaled,
+            prepared_noise,
+            tile,
         )
         if elane == Int32(0):
             gidx_f = _lmr._selp_f32(
@@ -315,6 +367,7 @@ class K31LookupSampledMarkovKernel:
         flags_ptr: Int64,
         rank: Int32,
         step: Int32,
+        header=None,
     ):
         epi_tid = elane
         num_reqs = Int32(1)
@@ -332,9 +385,14 @@ class K31LookupSampledMarkovKernel:
             pmax = _lmr._i32_to_f32_bits(pw[2])
             psum = _lmr._i32_to_f32_bits(pw[3])
 
-        gbv, gbi, grm, grs = base._merge_eight(pv, pi, pmax, psum)
+        # Only lanes 0..7 carry a live group; all other lanes have -inf
+        # and INT_MAX. The other Markov GEMM packs four live groups per warp.
+        gbv, gbi, grm, grs = base._merge_eight(pv, pi, pmax, psum, header is not None)
         if req_cl < num_reqs and sub == Int32(0):
-            cur, _d, nbytes, _s = _lam.ld_volatile_v4(flags_ptr)
+            if cutlass.const_expr(header is not None):
+                cur, nbytes = header[0], header[2]
+            else:
+                cur, _d, nbytes, _s = _lam.ld_volatile_v4(flags_ptr)
             gidx_f = _lmr._selp_f32(
                 _eq_i32_i32(gbi, Int32(_INT32_MAX)),
                 Float32(_EMPTY_INDEX_F32),
@@ -365,6 +423,8 @@ class K31LookupSampledMarkovKernel:
         stride_tokens: Int32,
         stride_norm: Int32,
         step: Int32,
+        ticket=None,
+        header=None,
     ):
         bidx = Int32(0)
         m = Int32(1)
@@ -375,7 +435,11 @@ class K31LookupSampledMarkovKernel:
         row_bytes = self.total_slots * 16
 
         req = bidx
-        cur, dirty, nbytes, dstages, c0, c1, c2, c3 = _lam.lamport_state(flags)
+        if cutlass.const_expr(header is not None):
+            cur, dirty, nbytes, dstages = header
+            c0, c1, c2, c3 = _lam.ld_volatile_v4(flags + Int64(16))
+        else:
+            cur, dirty, nbytes, dstages, c0, c1, c2, c3 = _lam.lamport_state(flags)
         cute.arch.barrier()
 
         for batch in cutlass.range_constexpr(1):
@@ -390,7 +454,17 @@ class K31LookupSampledMarkovKernel:
                     rm = _lmr._max_f32(rm, _lmr._shfl_xor_f32(rm, 16 >> off))
                 if lane == 0:
                     _lmr._sts_f32(smem_max + (warp + batch * 4) * 4, rm)
-        _lam.clear_dirty_stages(uc_local, dirty, nbytes, dstages, c0, c1, c2, c3, tidx, Int32(256))
+        if cutlass.const_expr(header is not None):
+            # Five warps poll all 160 slots. The other three re-arm the last
+            # collective, which may have used a different size and stage count.
+            if tidx >= 160:
+                _lam.clear_dirty_stages(
+                    uc_local, dirty, nbytes, dstages, c0, c1, c2, c3, tidx - 160, Int32(96)
+                )
+        else:
+            _lam.clear_dirty_stages(
+                uc_local, dirty, nbytes, dstages, c0, c1, c2, c3, tidx, Int32(256)
+            )
         cute.arch.barrier()
         if warp == 0:
             wm = _lmr._neg_inf_f32()
@@ -418,11 +492,14 @@ class K31LookupSampledMarkovKernel:
                 term = _lmr._mul_f32(ssum, scale)
 
                 bv, bi, rs = adj_val, gidx, term
+                if cutlass.const_expr(header is not None):
+                    bv, bi = base._warp_winner(bv, bi)
                 for off in cutlass.range_constexpr(5):
                     sh = 16 >> off
-                    ov = _lmr._shfl_xor_f32(bv, sh)
-                    oi = _lmr._shfl_xor_i32(bi, sh)
-                    bv, bi = _lmr._argmax_combine_pair(bv, bi, ov, oi)
+                    if cutlass.const_expr(header is None):
+                        ov = _lmr._shfl_xor_f32(bv, sh)
+                        oi = _lmr._shfl_xor_i32(bi, sh)
+                        bv, bi = _lmr._argmax_combine_pair(bv, bi, ov, oi)
                     rs = _lmr._add_f32(rs, _lmr._shfl_xor_f32(rs, sh))
                 if lane == 0:
                     _lmr._sts_f32(smem_val + (warp + batch * 4) * 4, bv)
@@ -430,21 +507,22 @@ class K31LookupSampledMarkovKernel:
                     _lmr._sts_f32(smem_sum + (warp + batch * 4) * 4, rs)
         cute.arch.barrier()
 
-        # Wait for producer completion before releasing next step and writing outputs/emb.
-
+        wi = Int32(_INT32_MAX)
         if warp == 0:
             wv = _lmr._neg_inf_f32()
-            wi = Int32(_INT32_MAX)
             ws = Float32(0.0)
             if lane < self.warps:
                 wv = _lmr._lds_f32(smem_val + lane * 4)
                 wi = _lmr._lds_i32(smem_idx + lane * 4)
                 ws = _lmr._lds_f32(smem_sum + lane * 4)
+            if cutlass.const_expr(header is not None):
+                wv, wi = base._warp_winner(wv, wi)
             for off in cutlass.range_constexpr(3):
                 sh = 4 >> off
-                ov = _lmr._shfl_xor_f32(wv, sh)
-                oi = _lmr._shfl_xor_i32(wi, sh)
-                wv, wi = _lmr._argmax_combine_pair(wv, wi, ov, oi)
+                if cutlass.const_expr(header is None):
+                    ov = _lmr._shfl_xor_f32(wv, sh)
+                    oi = _lmr._shfl_xor_i32(wi, sh)
+                    wv, wi = _lmr._argmax_combine_pair(wv, wi, ov, oi)
                 ws = _lmr._add_f32(ws, _lmr._shfl_xor_f32(ws, sh))
             if lane == 0:
                 _lmr._stg_i32(
@@ -458,6 +536,10 @@ class K31LookupSampledMarkovKernel:
         if tidx == 0:
             _lam.st_v4(flags, (cur + 1) % _lam.NUM_BUFFERS, cur, nbytes, Int32(1))
             _lam.st_v4(flags + Int64(16), m * row_bytes, Int32(0), Int32(0), Int32(0))
+            if cutlass.const_expr(ticket is not None):
+                # The complement of any nonnegative token is nonzero. Publish only after
+                # the output, dirty-stage cleanup and both rotation-state writes.
+                _step_progress(ticket, Int32(-1) - wi, True)
 
 
 K31LookupSampledMarkovKernel.kernel.set_name_prefix(
