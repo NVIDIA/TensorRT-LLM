@@ -950,5 +950,5 @@ class CuteDslMlaFmha(PhasedFmha):
             resize_tensor_with_oom_kv_borrow(
                 workspace,
                 (required_workspace_numel,),
-                site="CuteDslMlaFmha.prepare_workspace",
+                site=f"{type(self).__name__}.prepare_workspace",
             )
