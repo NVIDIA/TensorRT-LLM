@@ -513,6 +513,14 @@ def _bound_client_poll(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(client, "poll", bounded_poll)
 
 
+def _forbid_client_sends(monkeypatch: pytest.MonkeyPatch,
+                         client: RemoteMpiCommSessionClient) -> None:
+    fail_send = Mock(
+        side_effect=AssertionError("unexpected send after worker death"))
+    monkeypatch.setattr(client.queue, "put", fail_send)
+    monkeypatch.setattr(client.queue, "send_raw", fail_send)
+
+
 @pytest.mark.cpu_only
 def test_remote_mpi_submit_sync_raises_on_worker_death(
         monkeypatch: pytest.MonkeyPatch) -> None:
@@ -538,6 +546,7 @@ def test_remote_mpi_submit_sync_raises_on_worker_death(
         assert isinstance(monitor_error, RuntimeError)
         assert "rank 0 startup failed" in str(monitor_error)
         assert client.check_worker_error() is None
+        _forbid_client_sends(monkeypatch, client)
         with pytest.raises(RuntimeError, match=expected):
             client.submit_sync(abs, -1)
         with pytest.raises(RuntimeError, match=expected):
@@ -570,13 +579,17 @@ def test_remote_mpi_poll_preserves_order_and_nonblocking_monitor(
     with _remote_mpi_pair_session(monkeypatch, reply_then_death) as (client, _):
         original_poll = client.poll
         consumed = False
-        deadline = time.monotonic() + 5
+        initial_deadline = time.monotonic() + 10
+        completion_deadline: float | None = None
 
         def observe_poll() -> object:
-            nonlocal consumed
-            if time.monotonic() > deadline:
-                raise TimeoutError(
-                    "submit_sync blocked waiting for buffered reply")
+            nonlocal consumed, completion_deadline
+            if completion_deadline is not None:
+                if time.monotonic() > completion_deadline:
+                    raise TimeoutError(
+                        "submit_sync blocked waiting for buffered reply")
+            elif time.monotonic() > initial_deadline:
+                raise TimeoutError("submit_sync blocked before initial poll")
             result = original_poll()
             if not result and not consumed:
                 first_empty_poll.set()
@@ -590,10 +603,12 @@ def test_remote_mpi_poll_preserves_order_and_nonblocking_monitor(
                 assert isinstance(monitor_error, RuntimeError)
                 assert "rank 3 died later" in str(monitor_error)
                 consumed = True
+                completion_deadline = time.monotonic() + 5
             return result
 
         monkeypatch.setattr(client, "poll", observe_poll)
         assert client.submit_sync(abs, -1) == [1, 2]
+        _forbid_client_sends(monkeypatch, client)
         with pytest.raises(
                 RuntimeError,
                 match="Remote MPI worker died: RuntimeError: rank 3 died later"
@@ -636,40 +651,58 @@ def test_remote_mpi_poll_preserves_order_and_nonblocking_monitor(
                            match="unavailable_remote_type"):
             client.poll()
 
-    # 3. check_worker_error() stays nonblocking while submit() is paused in put().
+    # 3. check_worker_error() stays nonblocking while submit() is paused in send_raw(),
+    #    and serialization runs outside _io_lock (allowing reentrant submit and death observation).
     death_sent = threading.Event()
+    received_during_send: list[object] = []
 
-    def send_death_before_paused_put(server: ZeroMqQueue,
-                                     release: threading.Event) -> None:
-        assert server.get(timeout=10).sync
+    def send_death_before_paused_send(server: ZeroMqQueue,
+                                      release: threading.Event) -> None:
+        received_during_send.append(server.get(timeout=10))
         server.put(RemoteWorkerDeath.from_exception(
             RuntimeError("rank 6 died")))
         death_sent.set()
+        received_during_send.append(server.get(timeout=10))
         assert release.wait(10)
+        assert not server.poll(0.05)
 
     with _remote_mpi_pair_session(monkeypatch,
-                                  send_death_before_paused_put) as (client,
-                                                                    executor):
+                                  send_death_before_paused_send) as (client,
+                                                                     executor):
         client.submit(abs, -1, sync=True)
         assert death_sent.wait(10)
         wait_until = time.monotonic() + 5
         while not client.queue.poll(0.05):
             assert time.monotonic() < wait_until
-        original_put = client.queue.put
+        original_send_raw = client.queue.send_raw
         monitor_busy_result: list[object] = []
 
-        def paused_put(obj: object) -> None:
+        def paused_send_raw(data: bytes) -> None:
             monitor_future = executor.submit(client.check_worker_error)
             monitor_busy_result.append(monitor_future.result(timeout=5))
-            original_put(obj)
+            original_send_raw(data)
 
-        monkeypatch.setattr(client.queue, "put", paused_put)
-        client.submit(abs, -1)
+        monkeypatch.setattr(client.queue, "send_raw", paused_send_raw)
+
+        class _ReentrantArg:
+
+            def __reduce__(self):
+                # Serialization must run outside _io_lock so reentrant submit does not
+                # self-deadlock and check_worker_error() can observe a queued death.
+                assert not client._io_lock.locked()
+                client.submit(abs, -2)
+                observed = client.check_worker_error()
+                assert isinstance(observed, RuntimeError)
+                assert "rank 6 died" in str(observed)
+                return (int, (0, ))
+
+        with pytest.raises(
+                RuntimeError,
+                match="Remote MPI worker died: RuntimeError: rank 6 died"):
+            client.submit(abs, _ReentrantArg())
         assert monitor_busy_result == [None]
-        monitor_error = client.check_worker_error()
-        assert isinstance(monitor_error, RuntimeError)
-        assert "rank 6 died" in str(monitor_error)
         assert client.check_worker_error() is None
+    assert len(received_during_send) == 2
 
 
 @pytest.mark.cpu_only
@@ -733,6 +766,7 @@ def test_remote_mpi_poll_and_check_worker_error_serialize_single_death(
         assert isinstance(monitor_error, RuntimeError)
         assert "rank 5 died" in str(monitor_error)
         assert client.check_worker_error() is None
+        _forbid_client_sends(monkeypatch, client)
         with pytest.raises(RuntimeError, match=expected):
             client.submit(abs, -1)
 
@@ -745,9 +779,15 @@ def test_remote_mpi_submit_after_check_worker_error_raises(
     """Once check_worker_error consumes RemoteWorkerDeath, later submits must fail fast."""
     from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
+    death_reported = threading.Event()
+    trailing_sent = threading.Event()
+
     def send_death(server: ZeroMqQueue, release: threading.Event) -> None:
         server.put(
             RemoteWorkerDeath.from_exception(RuntimeError("rank 1 crashed")))
+        assert death_reported.wait(10)
+        server.put("SHUTDOWN_ACK")
+        trailing_sent.set()
         assert release.wait(10)
         assert not server.poll(0.05)
 
@@ -760,13 +800,99 @@ def test_remote_mpi_submit_after_check_worker_error_raises(
                 time.sleep(0.01)
         assert isinstance(error, RuntimeError)
         assert "rank 1 crashed" in str(error)
+        death_reported.set()
+        assert trailing_sent.wait(10)
+        wait_until = time.monotonic() + 5
+        while not client.queue.poll(0.05):
+            assert time.monotonic() < wait_until
         assert client.check_worker_error() is None
-        _bound_client_poll(monkeypatch, client)
         expected = "Remote MPI worker died: RuntimeError: rank 1 crashed"
+        with pytest.raises(RuntimeError, match=expected):
+            client.poll()
+        _forbid_client_sends(monkeypatch, client)
+        _bound_client_poll(monkeypatch, client)
         with pytest.raises(RuntimeError, match=expected):
             client.submit_sync(abs, -1)
         with pytest.raises(RuntimeError, match=expected):
             client.submit(abs, -1)
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_singleton_init_serializes_first_construction(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent first construction must serialize on _global_instance_lock and init once."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    second_progressed = threading.Event()
+    contended = threading.Event()
+    second_done = threading.Event()
+    init_entered = threading.Event()
+    release_init = threading.Event()
+    init_calls = 0
+    original_zmq_init = ZeroMqQueue.__init__
+
+    class _ObservingLock:
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> None:
+            if not self._lock.acquire(blocking=False):
+                contended.set()
+                second_progressed.set()
+                self._lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.release()
+
+    def paused_first_queue_init(self, *args, **kwargs):
+        nonlocal init_calls
+        init_calls += 1
+        if init_calls == 1:
+            init_entered.set()
+            assert release_init.wait(5)
+        return original_zmq_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RemoteMpiCommSessionClient, "_global_instance", None)
+    monkeypatch.setattr(RemoteMpiCommSessionClient, "_global_instance_lock",
+                        _ObservingLock())
+    monkeypatch.setattr(ZeroMqQueue, "__init__", paused_first_queue_init)
+    endpoint, key = "tcp://127.0.0.1:1", b"k" * 32
+
+    def construct_second() -> RemoteMpiCommSessionClient:
+        client = RemoteMpiCommSessionClient(endpoint, key)
+        second_done.set()
+        second_progressed.set()
+        return client
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_client = None
+        try:
+            first_fut = pool.submit(RemoteMpiCommSessionClient, endpoint, key)
+            assert init_entered.wait(5)
+            second_fut = pool.submit(construct_second)
+            assert second_progressed.wait(5)
+            assert contended.is_set()
+            assert not second_done.is_set()
+            release_init.set()
+            first_client = first_fut.result(timeout=5)
+            second_client = second_fut.result(timeout=5)
+            assert first_client is second_client
+            assert init_calls == 1
+
+            # A subsequent construction must keep the recorded death and I/O lock.
+            recorded = RemoteWorkerDeath.from_exception(
+                RuntimeError("rank 4 crashed"))
+            original_lock = first_client._io_lock
+            first_client._record_worker_death_locked(recorded)
+            reused = RemoteMpiCommSessionClient(endpoint, key)
+            assert reused is first_client
+            assert reused._io_lock is original_lock
+            assert reused._worker_death is recorded
+        finally:
+            release_init.set()
+            if first_client is not None:
+                first_client.queue.close()
 
 
 @pytest.mark.cpu_only
@@ -789,12 +915,16 @@ def test_remote_mpi_submit_sync_unblocks_after_check_worker_error(
     with _remote_mpi_pair_session(monkeypatch, send_death) as (client, _):
         original_poll = client.poll
         consumed = False
-        deadline = time.monotonic() + 5
+        initial_deadline = time.monotonic() + 10
+        completion_deadline: float | None = None
 
         def observe_poll() -> object:
-            nonlocal consumed
-            if time.monotonic() > deadline:
-                raise TimeoutError("submit_sync blocked after worker death")
+            nonlocal consumed, completion_deadline
+            if completion_deadline is not None:
+                if time.monotonic() > completion_deadline:
+                    raise TimeoutError("submit_sync blocked after worker death")
+            elif time.monotonic() > initial_deadline:
+                raise TimeoutError("submit_sync blocked before initial poll")
             result = original_poll()
             if not result and not consumed:
                 first_empty_poll.set()
@@ -807,6 +937,7 @@ def test_remote_mpi_submit_sync_unblocks_after_check_worker_error(
                         time.sleep(0.01)
                 assert isinstance(error, RuntimeError)
                 consumed = True
+                completion_deadline = time.monotonic() + 5
             return result
 
         monkeypatch.setattr(client, "poll", observe_poll)
@@ -1012,10 +1143,12 @@ def test_remote_mpi_submit_resolves_client_sys_path(
     client.addr = "unused"
     client._io_lock = threading.Lock()
     client.queue = Mock()
+    client.queue._prepare_data.return_value = b"prepared-frame"
 
     client.submit(dict)
 
-    request = client.queue.put.call_args.args[0]
+    request = client.queue._prepare_data.call_args.args[0]
+    client.queue.send_raw.assert_called_once_with(b"prepared-frame")
     assert request.sys_path == (absolute, str(tmp_path / "plugins"),
                                 str(tmp_path), str(tmp_path / "plugins"))
     assert sys.path == paths
