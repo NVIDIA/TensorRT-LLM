@@ -23,7 +23,10 @@
 #include "tensorrt_llm/runtime/ipcNvlsMemoryTorch.h"
 #include "tensorrt_llm/thop/thUtils.h"
 
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/EmptyTensor.h>
+
+#include <algorithm>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstddef>
@@ -31,6 +34,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -168,14 +174,15 @@ size_t getPreferredWorkspaceSize()
 class GemmAllreduceNvlsMemoryManager
 {
 public:
-    GemmAllreduceNvlsMemoryManager()
+    // Keep host collective order and GPU launch order together across streams.
+    std::unique_lock<std::mutex> acquireLock()
     {
-        TLLM_LOG_DEBUG("GemmAllreduceNvlsMemoryManager constructor");
+        return std::unique_lock<std::mutex>(mMutex);
     }
 
-    ~GemmAllreduceNvlsMemoryManager()
+    at::cuda::CUDAEvent& completionEvent(AllocationKey const& key)
     {
-        TLLM_LOG_DEBUG("GemmAllreduceNvlsMemoryManager destructor");
+        return mCompletionEvents[key.device_index];
     }
 
     std::pair<PersistentWorkspaceInterface*, tensorrt_llm::runtime::IpcNvlsHandle*> getWorkspace(
@@ -183,50 +190,89 @@ public:
         AllocationKey const& key, at::ScalarType outputDtype,
         tensorrt_llm::runtime::IpcNvlsRendezvousPtr const& rendezvous, cudaStream_t stream)
     {
-        int M = std::get<0>(problem.problem_size);
-        int N = std::get<1>(problem.problem_size);
-        TLLM_CHECK_WITH_INFO(M > 0 && N > 0, "GEMM dimensions must be positive");
+        int const m = std::get<0>(problem.problem_size);
+        int const n = std::get<1>(problem.problem_size);
+        TLLM_CHECK_WITH_INFO(m > 0 && n > 0, "GEMM dimensions must be positive");
         size_t const elementSize = c10::elementSize(outputDtype);
-        size_t requiredSize = static_cast<size_t>(M) * static_cast<size_t>(N) * elementSize;
-        size_t preferredWorkspaceSize = getPreferredWorkspaceSize();
-        if (requiredSize > preferredWorkspaceSize)
+        size_t const requiredSize = static_cast<size_t>(m) * n * elementSize;
+        size_t const capacity = getPreferredWorkspaceSize();
+        auto found = mEntries.find(key);
+        cudaStreamCaptureStatus captureStatus;
+        TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
+        if (captureStatus != cudaStreamCaptureStatusNone)
         {
-            std::stringstream ss;
-            ss << "Please set TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least " << requiredSize << " bytes";
-            TLLM_THROW("%s", ss.str().c_str());
-        }
-
-        auto handle = mHandles[key];
-        if (handle == nullptr)
-        {
-            cudaStreamCaptureStatus captureStatus;
-            TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
-            TLLM_CHECK_WITH_INFO(captureStatus == cudaStreamCaptureStatusNone,
+            // Capture the same logical lane warmed collectively on all ranks.
+            // Bindings never change, and entries are never evicted: captured
+            // graphs retain valid workspace addresses even after later warmups.
+            TLLM_CHECK_WITH_INFO(found != mEntries.end(),
                 "GEMM+allreduce workspace must be warmed up on the capture stream before CUDA graph capture");
-            TLLM_LOG_DEBUG("Creating allreduce workspace for %s", key.toString().c_str());
-            // Every NVLS allocation below (the output buffer and the workspace's barriers) is recorded, at its
-            // rounded size, under this label until it is freed.
-            tensorrt_llm::common::NativeMemoryLabelScope const nativeMemoryLabel(
-                tensorrt_llm::common::nativeMemoryLabels::kGemmAllreduceNvls);
-            handle = std::make_shared<IpcNvlsHandleWrapper>(preferredWorkspaceSize, rendezvous);
-            GemmAllReduceImplInterface::ProblemArgs tmpArgs;
-            // Keep N in the cache key: equal output bytes do not imply equal tile counts.
-            int maxN = N;
-            int maxM = preferredWorkspaceSize / (maxN * elementSize);
-            tmpArgs.argProblemShape(maxM, maxN, 512, 1)
-                .argRanks(problem.rank, problem.ranks)
-                .argLaunchConfig(runner->getSupportedLaunchConfigs()[0]);
-            auto workspace = runner->getPersistentWorkspace(tmpArgs);
-            workspace->allocate();
-            mWorkspaces[key] = workspace;
-            mHandles[key] = handle;
         }
-        return std::make_pair(mWorkspaces[key].get(), mHandles[key]->getHandle());
+        else
+        {
+            auto const groupKey = std::make_tuple(key.device_index, key.group, key.rendezvous_identity);
+            auto const nextSlot = mNextSlot[groupKey];
+            int64_t const slot = found == mEntries.end() ? -1 : found->second.slot;
+            std::vector<int64_t> metadata{m, n, std::get<2>(problem.problem_size),
+                static_cast<int64_t>(key.input_dtype), static_cast<int64_t>(key.output_dtype),
+                static_cast<int64_t>(key.runner_kind), static_cast<int64_t>(capacity), slot, nextSlot,
+                mEntriesPerDevice[key.device_index] < kMaxSlotsPerDevice};
+            auto const peers = rendezvous->allGather(metadata);
+            bool available = true;
+            for (int peer = 0; peer < rendezvous->size(); ++peer)
+            {
+                auto const offset = peer * metadata.size();
+                TLLM_CHECK_WITH_INFO(std::equal(metadata.begin(), metadata.begin() + 7, peers.begin() + offset),
+                    "GEMM+allreduce workspace descriptors must match across ranks");
+                TLLM_CHECK_WITH_INFO(peers[offset + 7] == slot && peers[offset + 8] == nextSlot,
+                    "GEMM+allreduce stream bindings differ across ranks; warm a new stream on every rank together");
+                available = available && peers[offset + 9];
+            }
+            TLLM_CHECK_WITH_INFO(requiredSize <= capacity,
+                "Please set TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least %zu bytes", requiredSize);
+            if (found == mEntries.end())
+            {
+                // A fixed bound includes all streams, widths, dtypes and groups
+                // on the device. Do not evict: even idle entries may be embedded
+                // in a CUDA graph. Each slot has one capacity-sized output and
+                // one fixed-size persistent workspace (including staging).
+                TLLM_CHECK_WITH_INFO(available,
+                    "GEMM+allreduce workspace slot limit (%zu per device) reached; captured entries cannot be evicted",
+                    kMaxSlotsPerDevice);
+                tensorrt_llm::common::NativeMemoryLabelScope const nativeMemoryLabel(
+                    tensorrt_llm::common::nativeMemoryLabels::kGemmAllreduceNvls);
+                auto handle = std::make_shared<IpcNvlsHandleWrapper>(capacity, rendezvous);
+                GemmAllReduceImplInterface::ProblemArgs maxProblem;
+                int const maxM = capacity / (n * elementSize);
+                maxProblem.argProblemShape(maxM, n, 512, 1)
+                    .argRanks(problem.rank, problem.ranks)
+                    .argLaunchConfig(runner->getSupportedLaunchConfigs()[0]);
+                auto workspace = runner->getPersistentWorkspace(maxProblem);
+                workspace->allocate();
+                found = mEntries.emplace(key, Entry{nextSlot, std::move(workspace), std::move(handle)}).first;
+                ++mNextSlot[groupKey];
+                ++mEntriesPerDevice[key.device_index];
+            }
+        }
+        TLLM_CHECK_WITH_INFO(requiredSize <= capacity,
+            "Please set TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least %zu bytes", requiredSize);
+        return {found->second.workspace.get(), found->second.handle->getHandle()};
     }
 
 private:
-    std::unordered_map<AllocationKey, std::shared_ptr<PersistentWorkspaceInterface>, AllocationKeyHash> mWorkspaces;
-    std::unordered_map<AllocationKey, std::shared_ptr<IpcNvlsHandleWrapper>, AllocationKeyHash> mHandles;
+    static constexpr size_t kMaxSlotsPerDevice = 16;
+
+    struct Entry
+    {
+        int64_t slot;
+        std::shared_ptr<PersistentWorkspaceInterface> workspace;
+        std::shared_ptr<IpcNvlsHandleWrapper> handle;
+    };
+
+    std::mutex mMutex;
+    std::map<int64_t, at::cuda::CUDAEvent> mCompletionEvents;
+    std::unordered_map<AllocationKey, Entry, AllocationKeyHash> mEntries;
+    std::map<std::tuple<int64_t, std::set<int>, uintptr_t>, int64_t> mNextSlot;
+    std::map<int64_t, size_t> mEntriesPerDevice;
 };
 
 GemmAllreduceNvlsMemoryManager* getGemmAllreduceNvlsMemoryManager()
@@ -241,23 +287,46 @@ at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInte
     GemmAllreduceRunnerKind runnerKind = GemmAllreduceRunnerKind::kDefault)
 {
     c10::cuda::CUDAGuard const deviceGuard(stream.device());
+    TORCH_CHECK(std::get<1>(problem.problem_size) > 0 && std::get<2>(problem.problem_size) > 0,
+        "GEMM N and K dimensions must be positive");
+    if (std::get<0>(problem.problem_size) == 0)
+    {
+        return at::detail::empty_cuda(
+            {0, std::get<1>(problem.problem_size)}, outputDtype, stream.device(), std::nullopt);
+    }
     if (!rendezvous)
     {
         rendezvous = tensorrt_llm::runtime::makeMpiIpcNvlsRendezvous(problem.ranks);
     }
     AllocationKey key{stream.device_index(), stream.id(), std::get<1>(problem.problem_size), problem.ranks,
         rendezvous->identity(), inputDtype, outputDtype, runnerKind};
-    auto [workspace, handle]
-        = getGemmAllreduceNvlsMemoryManager()->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
+    auto* manager = getGemmAllreduceNvlsMemoryManager();
+    auto lock = manager->acquireLock();
+    auto [workspace, handle] = manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
+    cudaStreamCaptureStatus captureStatus;
+    TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
+    at::cuda::CUDAEvent* completion = nullptr;
+    if (captureStatus == cudaStreamCaptureStatusNone)
+    {
+        // Cooperative kernels may occupy the whole device. Keep eager calls in
+        // collective host order so ranks cannot run different stream generations
+        // while each waits for the other. Graph replay ordering is caller-owned.
+        completion = &manager->completionEvent(key);
+        completion->block(stream);
+    }
+    auto D = at::detail::empty_cuda({std::get<0>(problem.problem_size), std::get<1>(problem.problem_size)}, outputDtype,
+        stream.device(), std::nullopt);
     problem.argD((void*) handle->uc_ptr, (void*) handle->mc_ptr, (void**) handle->ipc_uc_ptrs.data());
     problem.argWorkspace(workspace);
     runner->run(problem, stream);
     size_t dSize
         = std::get<0>(problem.problem_size) * std::get<1>(problem.problem_size) * c10::elementSize(outputDtype);
-    auto D = at::detail::empty_cuda({std::get<0>(problem.problem_size), std::get<1>(problem.problem_size)}, outputDtype,
-        stream.device(), std::nullopt);
     TLLM_CUDA_CHECK(cudaMemcpyAsync(
         D.data_ptr(), reinterpret_cast<void const*>(handle->uc_ptr), dSize, cudaMemcpyDeviceToDevice, stream));
+    if (completion)
+    {
+        completion->record(stream);
+    }
     return D;
 }
 } // namespace

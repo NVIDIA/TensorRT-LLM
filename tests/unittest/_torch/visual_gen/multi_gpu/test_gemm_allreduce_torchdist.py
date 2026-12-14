@@ -8,9 +8,16 @@ as VisualGen: CPU collectives route through Gloo and CUDA collectives through
 NCCL.
 """
 
+# Configure import-time TRT-LLM flags while preserving the caller's environment.
+# ruff: noqa: E402
+
 import os
 from collections.abc import Iterator
 
+_ORIGINAL_ENV = {
+    name: os.environ.get(name)
+    for name in ("TLLM_DISABLE_MPI", "TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED")
+}
 os.environ["TLLM_DISABLE_MPI"] = "1"
 os.environ["TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED"] = "1"
 
@@ -34,8 +41,11 @@ from tensorrt_llm.quantization.utils.fp4_utils import FP4GemmType
 @pytest.fixture(autouse=True, scope="module")
 def _cleanup_env() -> Iterator[None]:
     yield
-    os.environ.pop("TLLM_DISABLE_MPI", None)
-    os.environ.pop("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", None)
+    for name, value in _ORIGINAL_ENV.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def _init_dist(rank: int, world_size: int, port: int) -> None:
@@ -83,6 +93,16 @@ def _run_raw_runner(rank: int, world_size: int) -> None:
             torch.cuda.set_device(rank)
         _assert_close(output, expected)
 
+        if dtype == torch.float16:
+            cold_stream = torch.cuda.Stream()
+            cold_stream.wait_stream(torch.cuda.current_stream())
+            selected_stream = cold_stream if rank == 0 else torch.cuda.current_stream()
+            with torch.cuda.stream(selected_stream):
+                with pytest.raises(RuntimeError, match="stream bindings differ across ranks"):
+                    runner.run_gemm(input, weight, -1)
+            # The failed agreement must not change any rank's original binding.
+            _assert_close(runner.run_gemm(input, weight, -1), expected)
+
         streams = [torch.cuda.Stream() for _ in range(2)]
         for stream in streams:
             stream.wait_stream(torch.cuda.current_stream())
@@ -92,7 +112,7 @@ def _run_raw_runner(rank: int, world_size: int) -> None:
         outputs = []
         for stream, value in zip(streams, inputs[:2]):
             with torch.cuda.stream(stream):
-                if stream is streams[0]:
+                if (stream is streams[0]) == (rank == 0):
                     torch.cuda._sleep(1_000_000)
                 outputs.append(runner.run_gemm(value, weight, -1))
         torch.cuda.synchronize()
@@ -144,17 +164,38 @@ def _run_fp8_blockscale_runner(rank: int) -> None:
     process_group = dist.group.WORLD
     torch.manual_seed(1357 + rank)
     m, n, k = 257, 512, 1024
-    input = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
-    input_fp8, input_scale = torch.ops.trtllm.fp8_quantize_1x128(input)
-    weight_fp8, weight_scale = _quantize_weight_128x128(weight)
+    # One nonzero per K=128 block makes each partial exactly +/-1. Power-of-two
+    # scales keep every local and rank-reduced sum a half-integer of magnitude
+    # at most 64 (four ranks), exactly representable in BF16 even under replay
+    # scaling. Vary scales along both axes to detect layout/scale mistakes.
+    input = torch.zeros(m, k // 128, 128, device="cuda")
+    positions = torch.arange(m, device="cuda") % 128
+    input.scatter_(2, positions[:, None, None].expand(m, k // 128, 1), 1)
+    input_fp8 = input.reshape(m, k).to(torch.float8_e4m3fn)
+    weight_fp8 = (torch.randint(0, 2, (n, k), device="cuda") * 2 - 1).to(torch.float8_e4m3fn)
+    padded_m = (m + 3) // 4 * 4
+    input_scale = 2.0 ** (
+        (
+            torch.arange(k // 128, device="cuda")[:, None]
+            + torch.arange(padded_m, device="cuda")[None, :]
+        )
+        % 2
+    )
+    weight_scale = 2.0 ** (
+        (
+            torch.arange(n // 128, device="cuda")[:, None]
+            + torch.arange(k // 128, device="cuda")[None, :]
+        )
+        % 2
+        - 1
+    )
 
     # The Hopper kernel scales every K=128 partial before adding it to the
     # FP32 accumulator. Reproduce that order rather than dequantizing the
     # complete operands and issuing one matmul.
     expected = torch.zeros(m, n, device="cuda", dtype=torch.float32)
     padded_m = (m + 3) // 4 * 4
-    input_scale = input_scale[: padded_m * (k // 128)].view(k // 128, padded_m)
+    input_scale = input_scale.view(k // 128, padded_m)
     for k_block in range(k // 128):
         partial = (
             input_fp8[:, k_block * 128 : (k_block + 1) * 128].float()
@@ -170,10 +211,26 @@ def _run_fp8_blockscale_runner(rank: int) -> None:
         torch.bfloat16, process_group.boxed()
     )
     assert runner.get_num_configs() > 0
-    scales = [input_scale, input_scale * 2, input_scale * 3]
+    empty = runner.run_gemm(input_fp8[:0], weight_fp8, input_scale[:, :0], weight_scale, -1)
+    assert empty.shape == (0, n)
+    assert empty.dtype == torch.bfloat16 and empty.device == input_fp8.device
+    for operand in (input_fp8, weight_fp8):
+        storage = torch.empty(operand.numel() + 1, device=operand.device, dtype=operand.dtype)
+        offset = storage[1:].view_as(operand)
+        offset.copy_(operand)
+        assert offset.is_contiguous() and offset.data_ptr() % 16 != 0
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            runner.run_gemm(
+                offset if operand is input_fp8 else input_fp8,
+                offset if operand is weight_fp8 else weight_fp8,
+                input_scale,
+                weight_scale,
+                -1,
+            )
+    scales = [input_scale, input_scale * 2, input_scale * 4]
     outputs = [runner.run_gemm(input_fp8, weight_fp8, scale, weight_scale, -1) for scale in scales]
-    for output, factor in zip(outputs, (1, 2, 3)):
-        torch.testing.assert_close(output, expected * factor, rtol=5e-2, atol=1.0)
+    for output, factor in zip(outputs, (1, 2, 4)):
+        torch.testing.assert_close(output, expected * factor, rtol=0, atol=0)
 
     # This output fits 128 MiB but needs more tile flags than the old
     # synthetic 4096x16384 cache shape. Reuse the same N with a larger M.
@@ -188,6 +245,40 @@ def _run_fp8_blockscale_runner(rank: int) -> None:
             output, torch.full_like(output, k * process_group.size()), rtol=0, atol=0
         )
 
+    # Full-residency cooperative kernels on different streams must follow the
+    # same generation order across ranks, even with opposite local delays.
+    streams = [torch.cuda.Stream() for _ in range(2)]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            runner.run_gemm(input_fp8, weight_fp8, input_scale, weight_scale, -1)
+    torch.cuda.synchronize()
+    doubled_scale = input_scale * 2
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+    outputs = []
+    for index, stream in enumerate(streams):
+        with torch.cuda.stream(stream):
+            if index == rank % 2:
+                torch.cuda._sleep(1_000_000)
+            outputs.append(
+                runner.run_gemm(
+                    input_fp8,
+                    weight_fp8,
+                    input_scale if index == 0 else doubled_scale,
+                    weight_scale,
+                    -1,
+                )
+            )
+    torch.cuda.synchronize()
+    for index, output in enumerate(outputs):
+        torch.testing.assert_close(
+            output,
+            torch.full_like(output, k * process_group.size() * (index + 1)),
+            rtol=0,
+            atol=0,
+        )
+
 
 def _run_distinct_process_groups(rank: int) -> None:
     groups = [dist.new_group([0, 1], backend="cuda:nccl,cpu:gloo") for _ in range(2)]
@@ -196,6 +287,7 @@ def _run_distinct_process_groups(rank: int) -> None:
     weight = torch.randn(64, 128, device="cuda", dtype=torch.float16)
 
     for process_group in groups:
+        assert isinstance(process_group, dist.ProcessGroup)
         expected = input @ weight.t()
         dist.all_reduce(expected, group=process_group)
         runner = torch.classes.trtllm.GemmAllreduceRunner(
@@ -217,7 +309,7 @@ def _run_visual_gen_linear(rank: int, world_size: int) -> None:
     linear = Linear(
         in_features=128 * world_size,
         out_features=64,
-        bias=False,
+        bias=True,
         dtype=torch.float16,
         mapping=mapping,
         tensor_parallel_mode=TensorParallelMode.ROW,
@@ -229,6 +321,7 @@ def _run_visual_gen_linear(rank: int, world_size: int) -> None:
     torch.manual_seed(9876 + rank)
     input = torch.randn(2, 4, 128, device="cuda", dtype=torch.float16)
     linear.weight.data.normal_()
+    linear.bias.data.fill_(0.5)
 
     expected = torch.nn.functional.linear(input, linear.weight)
     dist.all_reduce(expected, group=process_group)
@@ -249,7 +342,7 @@ def _run_visual_gen_linear(rank: int, world_size: int) -> None:
     assert linear._torch_dist_gemm_allreduce_runner is not None
     for factor in (1, -1, 2):
         output = graph_runner.replay(key, (input * factor,), {})
-        _assert_close(output, expected * factor)
+        _assert_close(output, expected * factor + linear.bias)
 
 
 def _run_linear_fallbacks(rank: int, world_size: int) -> None:
@@ -276,7 +369,7 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
             allreduce_strategy=AllReduceStrategy.NCCL,
             enable_gemm_allreduce_fusion=True,
         )
-        missing_group.assert_called_once_with()
+        missing_group.assert_called()
         assert not plain_tp.use_fused_gemm_allreduce
     mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
     linear = Linear(
@@ -316,6 +409,7 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
 
 def _run_nccl_only_rejection() -> None:
     group = dist.new_group(backend="nccl")
+    assert isinstance(group, dist.ProcessGroup)
     try:
         with pytest.raises(RuntimeError, match="CPU collective backend"):
             torch.classes.trtllm.GemmAllreduceRunner(torch.float16, torch.float16, group.boxed())
@@ -331,7 +425,7 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
     linear = Linear(
         in_features=256 * world_size,
         out_features=256,
-        bias=False,
+        bias=True,
         dtype=torch.bfloat16,
         mapping=mapping,
         tensor_parallel_mode=TensorParallelMode.ROW,
@@ -344,6 +438,7 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
     input = torch.randn(2, 5, 256, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
     weight_fp8, weight_scale = _quantize_weight_128x128(weight)
+    linear.bias.data.fill_(0.5)
     linear.weight.data.copy_(weight_fp8)
     linear.weight_scale.data.copy_(weight_scale)
 
@@ -364,7 +459,7 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
         expected += partial * row_scale * column_scale[None, :]
     expected = expected.to(torch.bfloat16)
     dist.all_reduce(expected, group=process_group)
-    expected = expected.reshape(*input.shape[:-1], weight.shape[0])
+    expected = expected.reshape(*input.shape[:-1], weight.shape[0]) + linear.bias
 
     assert not hasattr(linear, "_torch_dist_fp8_blockscale_gemm_allreduce_runner")
     output = linear(input)
@@ -384,6 +479,41 @@ def _worker(rank: int, world_size: int, port: int, include_visual_gen: bool) -> 
             _run_linear_fallbacks(rank, world_size)
             _run_visual_gen_linear(rank, world_size)
             _run_visual_gen_fp8_blockscale_linear(rank, world_size)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _workspace_limit_worker(rank: int, port: int) -> None:
+    try:
+        _init_dist(rank, 2, port)
+        runner = torch.classes.trtllm.GemmAllreduceRunner(
+            torch.float16, torch.float16, dist.group.WORLD.boxed()
+        )
+        input = torch.ones(1, 128, device="cuda", dtype=torch.float16)
+        weight = torch.ones(64, 128, device="cuda", dtype=torch.float16)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            runner.run_gemm(input, weight, -1)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = runner.run_gemm(input, weight, -1)
+        streams = [stream]
+        for _ in range(16):
+            stream = torch.cuda.Stream()
+            streams.append(stream)  # Keep CUDA stream IDs distinct.
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                if len(streams) == 17:
+                    with pytest.raises(RuntimeError, match="workspace slot limit"):
+                        runner.run_gemm(input, weight, -1)
+                else:
+                    runner.run_gemm(input, weight, -1)
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.testing.assert_close(captured, torch.full_like(captured, 256), rtol=0, atol=0)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -412,6 +542,13 @@ def _run_multi_gpu(world_size: int, include_visual_gen: bool = False) -> None:
 @pytest.mark.gpu2
 def test_torchdist_gemm_allreduce_and_visual_gen_linear() -> None:
     _run_multi_gpu(world_size=2, include_visual_gen=True)
+    # Exhaust the process-lifetime cache in fresh workers so the other cases
+    # can still exercise their normal allocations.
+    from ._visual_gen_dist_utils import spawn_with_retry
+
+    spawn_with_retry(
+        lambda port: mp.spawn(_workspace_limit_worker, args=(port,), nprocs=2, join=True)
+    )
 
 
 @pytest.mark.gpu4

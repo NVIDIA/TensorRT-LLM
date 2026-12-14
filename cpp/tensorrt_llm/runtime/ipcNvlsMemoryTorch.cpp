@@ -244,6 +244,23 @@ public:
         }
     }
 
+    std::vector<int64_t> allGather(std::vector<int64_t> const& values) const override
+    {
+        auto options = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+        auto input = at::from_blob(const_cast<int64_t*>(values.data()), {static_cast<int64_t>(values.size())}, options);
+        std::vector<int64_t> result(values.size() * size());
+        std::vector<at::Tensor> outputs;
+        for (int peer = 0; peer < size(); ++peer)
+        {
+            outputs.push_back(
+                at::from_blob(result.data() + peer * values.size(), {static_cast<int64_t>(values.size())}, options));
+        }
+        std::vector<std::vector<at::Tensor>> outputLists{outputs};
+        std::vector<at::Tensor> inputs{input};
+        PGCHECK_THROW(mProcessGroup->allgather(outputLists, inputs));
+        return result;
+    }
+
     [[nodiscard]] int rank() const override
     {
         return mProcessGroup->getRank();

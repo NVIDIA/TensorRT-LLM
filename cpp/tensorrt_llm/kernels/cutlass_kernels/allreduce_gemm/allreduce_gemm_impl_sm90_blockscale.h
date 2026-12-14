@@ -19,6 +19,8 @@
 #include "../include/allreduce_gemm_runner.h"
 #include "./communication/sm90_allreduce_nvls_warpspecialized.hpp"
 
+#include <algorithm>
+
 #include "cutlass_extensions/gemm_configs.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/runtime/ipcNvlsMemory.h"
@@ -33,33 +35,36 @@ namespace detail
 template <typename GemmKernel, typename CollectiveAllReduce>
 CUTLASS_GLOBAL void sm90Fp8BlockScaleGemmAllReduceKernel(uint32_t shapeM, uint32_t shapeN, uint32_t shapeK,
     void const* a, void const* b, void* d, float const* scalesA, float const* scalesB,
-    typename CollectiveAllReduce::Params allReduceParams)
+    typename CollectiveAllReduce::Params allReduceParams, uint32_t tilesM, uint32_t tilesN)
 {
-    GemmKernel gemm;
-    gemm.invoke(shapeM, shapeN, shapeK, a, b, d, scalesA, scalesB);
-
-    if (allReduceParams.world_size <= 1)
+    // All ranks launch the same cooperatively resident workers. Each worker
+    // visits the same ordered tile sequence, so a peer tile can never be
+    // stranded behind a wave of CTAs spinning on it.
+    for (uint32_t tile = blockIdx.x; tile < tilesM * tilesN; tile += gridDim.x)
     {
-        return;
+        uint32_t const tileM = tile % tilesM;
+        uint32_t const tileN = tile / tilesM;
+        GemmKernel gemm(tileM, tileN);
+        gemm.invoke(shapeM, shapeN, shapeK, a, b, d, scalesA, scalesB);
+
+        if (allReduceParams.world_size > 1)
+        {
+            __threadfence_system();
+            __syncthreads();
+            int const tileIndex = allReduceParams.tile_layout(tileM, tileN);
+            using SystemBarrier = typename CollectiveAllReduce::SystemBarrier;
+            SystemBarrier::template arrive_inc<cuda::thread_scope::thread_scope_device>(allReduceParams.barrier_params,
+                threadIdx.x, tileIndex, allReduceParams.rank, allReduceParams.world_size);
+
+            constexpr uint32_t kNamedBarrier = 0;
+            CollectiveAllReduce collectiveAllReduce(allReduceParams, kNamedBarrier);
+            auto const problemShape = cute::make_shape(shapeM, shapeN, shapeK, 1);
+            auto const tileCoord = cute::make_coord(tileM, tileN, 0, 0);
+            collectiveAllReduce.gather_reduce_broadcast(problemShape, tileCoord, threadIdx.x);
+            collectiveAllReduce.tile_global_sync(problemShape, tileCoord, threadIdx.x);
+        }
+        __syncthreads();
     }
-
-    // The blockwise GEMM epilogue uses ordinary global stores. Every thread
-    // fences its stores before thread 0 publishes this tile to the system-wide
-    // ready barrier.
-    __threadfence_system();
-    __syncthreads();
-
-    int const tileIndex = allReduceParams.tile_layout(blockIdx.x, blockIdx.y);
-    using SystemBarrier = typename CollectiveAllReduce::SystemBarrier;
-    SystemBarrier::template arrive_inc<cuda::thread_scope::thread_scope_device>(
-        allReduceParams.barrier_params, threadIdx.x, tileIndex, allReduceParams.rank, allReduceParams.world_size);
-
-    constexpr uint32_t kNamedBarrier = 0;
-    CollectiveAllReduce collectiveAllReduce(allReduceParams, kNamedBarrier);
-    auto const problemShape = cute::make_shape(shapeM, shapeN, shapeK, 1);
-    auto const tileCoord = cute::make_coord(blockIdx.x, blockIdx.y, 0, 0);
-    collectiveAllReduce.gather_reduce_broadcast(problemShape, tileCoord, threadIdx.x);
-    collectiveAllReduce.tile_global_sync(problemShape, tileCoord, threadIdx.x);
 }
 
 } // namespace detail
@@ -120,6 +125,19 @@ public:
 
         void allocate() override
         {
+            auto kernel = detail::sm90Fp8BlockScaleGemmAllReduceKernel<BlockScaleGemm, CollectiveAllReduce>;
+            TLLM_CUDA_CHECK(
+                cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BlockScaleTraits::kSmemSize));
+            int device, multiprocessors, cooperative, blocksPerSm;
+            TLLM_CUDA_CHECK(cudaGetDevice(&device));
+            TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
+            TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device));
+            TLLM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &blocksPerSm, kernel, BlockScaleTraits::kThreadCount, BlockScaleTraits::kSmemSize));
+            auto capacities = mRendezvous->allGather({cooperative ? blocksPerSm * multiprocessors : 0});
+            mWorkerCount = *std::min_element(capacities.begin(), capacities.end());
+            TLLM_CHECK_WITH_INFO(
+                mWorkerCount > 0, "SM90 FP8 block-scaled GEMM requires cooperative launch support on every rank");
             mTileBarriers.reset(mNumTileBarriers, mRendezvous);
             mCompletionBarriers.reset(mNumCompletionBarriers, mRendezvous);
             if (mRendezvous->size() == 2)
@@ -165,6 +183,7 @@ public:
         }
 
         runtime::IpcNvlsRendezvousPtr mRendezvous;
+        int mWorkerCount{0};
         size_t mNumElements;
         size_t mNumTileBarriers;
         size_t mNumCompletionBarriers;
@@ -202,6 +221,9 @@ public:
         TLLM_CHECK_WITH_INFO(n % 8 == 0, "SM90 FP8 block-scaled GEMM requires N to be a multiple of 8");
         TLLM_CHECK_WITH_INFO(problem.A != nullptr && problem.B != nullptr && problem.D != nullptr,
             "SM90 FP8 block-scaled GEMM requires A, B, and D");
+        TLLM_CHECK_WITH_INFO(
+            reinterpret_cast<uintptr_t>(problem.A) % 16 == 0 && reinterpret_cast<uintptr_t>(problem.B) % 16 == 0,
+            "SM90 FP8 block-scaled GEMM operands must be 16-byte aligned");
         TLLM_CHECK_WITH_INFO(problem.A_scale != nullptr && problem.B_scale != nullptr,
             "SM90 FP8 block-scaled GEMM requires A and B scales");
         TLLM_CHECK_WITH_INFO(
@@ -239,6 +261,10 @@ public:
             ipcGemmOutput = workspace->mStageBuffer.getIpcUnicastPointers();
         }
 
+        TLLM_CHECK_WITH_INFO(
+            reinterpret_cast<uintptr_t>(gemmOutput) % 16 == 0 && reinterpret_cast<uintptr_t>(problem.D) % 16 == 0,
+            "SM90 FP8 block-scaled GEMM output must be 16-byte aligned");
+
         auto const strideD = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, 1));
         typename CollectiveAllReduce::Arguments allReduceArguments{multicastGemmOutput,
             reinterpret_cast<ElementD*>(problem.D_mc), ipcGemmOutput, reinterpret_cast<ElementD**>(problem.D_ipc),
@@ -248,14 +274,34 @@ public:
         auto const allReduceParams
             = CollectiveAllReduce::to_underlying_arguments(cute::make_shape(m, n, k, 1), allReduceArguments);
 
-        dim3 const grid(cute::ceil_div(m, kTileM), cute::ceil_div(n, kTileN), 1);
+        uint32_t tilesM = cute::ceil_div(m, kTileM);
+        uint32_t tilesN = cute::ceil_div(n, kTileN);
+        uint32_t const workers
+            = worldSize > 1 ? std::min<uint32_t>(tilesM * tilesN, workspace->mWorkerCount) : tilesM * tilesN;
+        dim3 const grid(workers, 1, 1);
         dim3 const block(BlockScaleTraits::kThreadCount, 1, 1);
         constexpr int kSmemSize = BlockScaleTraits::kSmemSize;
         auto kernel = detail::sm90Fp8BlockScaleGemmAllReduceKernel<BlockScaleGemm, CollectiveAllReduce>;
         TLLM_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize));
-        kernel<<<grid, block, kSmemSize, stream>>>(m, n, k, problem.A, problem.B, gemmOutput,
-            reinterpret_cast<float const*>(problem.A_scale), reinterpret_cast<float const*>(problem.B_scale),
-            allReduceParams);
+        if (worldSize > 1)
+        {
+            uint32_t shapeM = m, shapeN = n, shapeK = k;
+            void const* a = problem.A;
+            void const* b = problem.B;
+            void* d = gemmOutput;
+            auto scalesA = reinterpret_cast<float const*>(problem.A_scale);
+            auto scalesB = reinterpret_cast<float const*>(problem.B_scale);
+            auto params = allReduceParams;
+            void* args[]{&shapeM, &shapeN, &shapeK, &a, &b, &d, &scalesA, &scalesB, &params, &tilesM, &tilesN};
+            TLLM_CUDA_CHECK(cudaLaunchCooperativeKernel(
+                reinterpret_cast<void const*>(kernel), grid, block, args, kSmemSize, stream));
+        }
+        else
+        {
+            kernel<<<grid, block, kSmemSize, stream>>>(m, n, k, problem.A, problem.B, gemmOutput,
+                reinterpret_cast<float const*>(problem.A_scale), reinterpret_cast<float const*>(problem.B_scale),
+                allReduceParams, tilesM, tilesN);
+        }
         TLLM_CUDA_CHECK(cudaGetLastError());
         return 0;
     }

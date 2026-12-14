@@ -99,6 +99,8 @@ public:
 
     virtual IpcNvlsHandle* allocate(size_t bytes) const = 0;
     virtual void barrier() const = 0;
+    //! Gather equal-length host metadata in group-rank order, outside CUDA graph capture.
+    virtual std::vector<int64_t> allGather(std::vector<int64_t> const& values) const = 0;
     [[nodiscard]] virtual int rank() const = 0;
     [[nodiscard]] virtual int size() const = 0;
     [[nodiscard]] virtual uintptr_t identity() const = 0;

@@ -1029,6 +1029,15 @@ TEST(GemmAllReduceValidation, BlockScaleCommunicationPointers)
     expectError("exceeds workspace element capacity");
     problem.argWorkspace(nullptr).argProblemShape(32, 128, 128, 1);
 
+    problem.argRanks(0, {0}).argD(d.device_data());
+    problem.argA(a.device_data() + 1);
+    expectError("operands must be 16-byte aligned");
+    problem.argA(a.device_data()).argB(b.device_data() + 1);
+    expectError("operands must be 16-byte aligned");
+    problem.argB(b.device_data()).argD(d.device_data() + 1);
+    expectError("output must be 16-byte aligned");
+    problem.argD(d.device_data());
+
     // One rank is an ordinary GEMM: no NVLS allocation or workspace is needed.
     cutlass::reference::host::TensorFill(a.host_view(), cutlass::float_e4m3_t(1.0F));
     cutlass::reference::host::TensorFill(b.host_view(), cutlass::float_e4m3_t(1.0F));

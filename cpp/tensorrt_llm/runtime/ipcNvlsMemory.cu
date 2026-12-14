@@ -878,6 +878,31 @@ public:
         }
     }
 
+    std::vector<int64_t> allGather(std::vector<int64_t> const& values) const override
+    {
+        if (size() == 1)
+        {
+            return values;
+        }
+#if ENABLE_MULTI_DEVICE
+        std::vector<int> ranks(mRanks.begin(), mRanks.end());
+        MPI_Group worldGroup, group;
+        MPI_Comm comm;
+        MPI_Comm_group(COMM_SESSION, &worldGroup);
+        MPI_Group_incl(worldGroup, size(), ranks.data(), &group);
+        MPI_Comm_create_group(COMM_SESSION, group, 0, &comm);
+        std::vector<int64_t> result(values.size() * size());
+        MPI_Allgather(values.data(), static_cast<int>(values.size()), MPI_INT64_T, result.data(),
+            static_cast<int>(values.size()), MPI_INT64_T, comm);
+        MPI_Comm_free(&comm);
+        MPI_Group_free(&group);
+        MPI_Group_free(&worldGroup);
+        return result;
+#else
+        TLLM_THROW("NVLS metadata exchange requires ENABLE_MULTI_DEVICE");
+#endif
+    }
+
     [[nodiscard]] int rank() const override
     {
         auto const worldRank = COMM_SESSION.getRank();

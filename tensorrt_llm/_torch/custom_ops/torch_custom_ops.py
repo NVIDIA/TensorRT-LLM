@@ -3556,6 +3556,17 @@ class GemmAllreduceRunner:
 
     The C++ custom class owns the ProcessGroup, so callers need not pass a
     non-Tensor distributed object through every compiled forward.
+
+    All ranks must issue eager fused calls in matching host order, including
+    calls using different groups on the same device. Warm each capture stream
+    collectively before capture. Eager calls are ordered across device streams;
+    callers must explicitly order graph replays against eager collectives and
+    other collective graphs with stream dependencies.
+
+    Workspaces have immutable stream/group/width/dtype bindings, retained for
+    captured graphs. At most 16 bindings per device are retained; new bindings
+    fail collectively at that limit. Each retains the configured output capacity
+    (128 MiB by default) plus the runner's persistent staging/barrier workspace.
     """
 
     runner_dict = dict()
@@ -3583,7 +3594,11 @@ class GemmAllreduceRunner:
 
 
 class Fp8BlockScaleGemmAllreduceRunner:
-    """ProcessGroup-bound FP8 block-scaled GEMM + all-reduce runner."""
+    """ProcessGroup-bound FP8 block-scaled GEMM + all-reduce runner.
+
+    Uses the collective ordering and workspace lifetime contract documented by
+    :class:`GemmAllreduceRunner`.
+    """
 
     runner_dict = dict()
 
@@ -3609,6 +3624,8 @@ class Fp8BlockScaleGemmAllreduceRunner:
 
 
 class Fp4GemmAllreduceRunner(TunableRunner):
+    """FP4 runner with the ordering/lifetime contract of GemmAllreduceRunner."""
+
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, get_last_power_of_2_num_tokens_buckets,
