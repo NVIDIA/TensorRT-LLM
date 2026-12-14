@@ -258,15 +258,12 @@ class ShortcutDecoder(DecoderModel):
         if moe_eplb_mode(model_config) is not None:
             from .expert_placement import create_placements
 
-            mtp_repeat = max(1, int(spec.max_draft_len)) if self.mtp_enabled else 1
             self.eplb, self.expert_placements = create_placements(
                 model_config,
                 self.kinds,
                 (_ATTN_MOE, _GDP_MOE),
                 self.num_experts,
                 self.topk,
-                mtp_enabled=self.mtp_enabled,
-                mtp_repeat_count=mtp_repeat,
             )
 
         attention_layers = [i for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE]
@@ -395,10 +392,12 @@ class ShortcutDecoder(DecoderModel):
         self._declare_matrix(w, f"{prefix}shared_down", (H, self.shared_inter), P)
 
     def slot_weights(self, prefix: str) -> dict[str, nn.Parameter]:
-        """Per-slot expert weights registered for online migration."""
+        """Per-slot expert weights and scales registered for online migration."""
+        head = f"{prefix}experts_"
         return {
-            "up": self.w[f"{prefix}experts_up"],
-            "down": self.w[f"{prefix}experts_down"],
+            name.removeprefix(head): param
+            for name, param in self.w.items()
+            if name.startswith(head)
         }
 
     def bind_eplb_slots(self) -> None:
@@ -994,7 +993,10 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)
 
+    def transform_weights(self) -> None:
+        super().transform_weights()
+        self.model.bind_eplb_slots()
+
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
-        self.model.bind_eplb_slots()
         self.model.build_layer_views()

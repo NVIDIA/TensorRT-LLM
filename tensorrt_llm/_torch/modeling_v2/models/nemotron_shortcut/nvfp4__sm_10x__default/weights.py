@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -206,39 +207,45 @@ def _read_scalar(weights: Mapping[str, Any], key: str, device: torch.device) -> 
     return out
 
 
-def _prepare_nvfp4_bank_weight(
+def _read_nvfp4_bank_plane(
     part: Projection,
+    suffix: str,
     expert: int,
     weights: Mapping[str, Any],
     padded_rows: int,
     device: torch.device,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, cols = part.shape[-2:]
     ((window, _),) = part.windows
     win = window[1:] or (slice(None),)
-    key = part.module(expert) + ".weight"
-    out = torch.zeros((padded_rows, cols // 2), dtype=torch.uint8, device=device)
-    copy_checked(out[:rows], weights[key][block_columns(win, 2)], key)
-    return out
-
-
-def _prepare_nvfp4_bank_scale(
-    part: Projection,
-    expert: int,
-    weights: Mapping[str, Any],
-    padded_rows: int,
-    device: torch.device,
-) -> torch.Tensor:
-    rows, cols = part.shape[-2:]
-    ((window, _),) = part.windows
-    win = window[1:] or (slice(None),)
-    key = part.module(expert) + ".weight_scale"
-    linear = torch.zeros((padded_rows, cols // 16), dtype=torch.uint8, device=device)
-    copy_checked(linear[:rows].view(torch.float8_e4m3fn), weights[key][block_columns(win, 16)], key)
-    # MV2-EXCEPTION(op): keep load-only scale packing beside its sharding windows;
-    # test_separate_attention_scales_and_padded_segmented_projection certifies
-    # the calibrated projection against an independent dequantized oracle.
-    return torch.ops.trtllm.block_scale_interleave(linear).reshape(-1).view(torch.uint8)
+    module = part.module(expert)
+    if suffix == "":
+        key = module + ".weight"
+        matrix = (
+            torch.empty((padded_rows, cols // 2), dtype=torch.uint8, device=device)
+            if out is None
+            else out
+        )
+        matrix[rows:].zero_()
+        copy_checked(matrix[:rows], weights[key][block_columns(win, 2)], key)
+        return matrix
+    if suffix == "weight_scale":
+        key = module + ".weight_scale"
+        linear = torch.zeros((padded_rows, cols // 16), dtype=torch.uint8, device=device)
+        copy_checked(
+            linear[:rows].view(torch.float8_e4m3fn), weights[key][block_columns(win, 16)], key
+        )
+        # MV2-EXCEPTION(op): keep load-only scale packing beside its sharding windows;
+        # test_expert_calibration_and_weighted_fc2_across_ep certifies the calibrated
+        # expert bank against an independent per-expert oracle.
+        return torch.ops.trtllm.block_scale_interleave(linear).reshape(-1).view(torch.uint8)
+    inp = _read_scalar(weights, module + ".input_scale", device)
+    if suffix == "inv_input_scale":
+        return inp.reciprocal()
+    if suffix == "alpha":
+        return inp * _read_scalar(weights, module + ".weight_scale_2", device)
+    raise ValueError(f"Unexpected expert slot plane suffix: {suffix}")
 
 
 def _load_projection(
@@ -263,17 +270,15 @@ def _load_projection(
         rows, cols = part.shape[-2:]
         if part.is_bank and nvfp4:
             padded_rows = weight.shape[0]
-            weight[rows:].zero_()
-            win = windows[0][0] or (slice(None),)
-            key = module + ".weight"
-            copy_checked(weight[:rows], weights[key][block_columns(win, 2)], key)
-            w[name + "_weight_scale"][i].copy_(
-                _prepare_nvfp4_bank_scale(part, expert, weights, padded_rows, weight.device)
+            _read_nvfp4_bank_plane(
+                part, "", expert, weights, padded_rows, weight.device, out=weight
             )
-            inp = _read_scalar(weights, module + ".input_scale", weight.device)
-            ws2 = _read_scalar(weights, module + ".weight_scale_2", weight.device)
-            w[name + "_inv_input_scale"][i].copy_(inp.reciprocal())
-            w[name + "_alpha"][i].copy_(inp * ws2)
+            for suffix in ("weight_scale", "inv_input_scale", "alpha"):
+                w[f"{name}_{suffix}"][i].copy_(
+                    _read_nvfp4_bank_plane(
+                        part, suffix, expert, weights, padded_rows, weight.device
+                    )
+                )
             continue
         scale = w[name + "_weight_scale"]
         inp_scale = w[name + "_input_scale"][i]
@@ -305,6 +310,32 @@ def _load_projection(
             scale.copy_(swizzled.reshape(-1).view(torch.uint8))
 
 
+def _read_host_expert_plane(
+    name: str,
+    expert: int,
+    parts: Mapping[str, Projection],
+    slot_weights: Mapping[str, torch.nn.Parameter],
+    weights: Mapping[str, Any],
+) -> torch.Tensor:
+    if name in ("up", "down"):
+        part = parts[name]
+        if part.algorithm == "BF16":
+            ((window, _),) = part.windows
+            return weights[part.module(expert) + ".weight"][window[1:] or (slice(None),)]
+        return _read_nvfp4_bank_plane(
+            part, "", expert, weights, slot_weights[name].shape[-2], torch.device("cpu")
+        )
+    plane, suffix = name.split("_", 1)
+    return _read_nvfp4_bank_plane(
+        parts[plane],
+        suffix,
+        expert,
+        weights,
+        slot_weights[plane].shape[-2],
+        slot_weights[name].device,
+    )
+
+
 def _share_experts(core: Any, weights: Mapping[str, Any]) -> None:
     """Share this rank's host copies of routed experts in slot layout for online EPLB."""
     for prefix, eplb in core.expert_placements.items():
@@ -312,38 +343,15 @@ def _share_experts(core: Any, weights: Mapping[str, Any]) -> None:
             continue
         slot_weights = core.slot_weights(prefix)
         parts = {plane: core.projections[f"{prefix}experts_{plane}"][0] for plane in ("up", "down")}
-
-        def expert_weight(
-            name: str,
-            expert: int,
-            parts: dict[str, Projection] = parts,
-            slot_weights: dict[str, torch.nn.Parameter] = slot_weights,
-        ) -> torch.Tensor:
-            if name in ("up", "down"):
-                part = parts[name]
-                if part.algorithm == "BF16":
-                    ((window, _),) = part.windows
-                    return weights[part.module(expert) + ".weight"][window[1:] or (slice(None),)]
-                return _prepare_nvfp4_bank_weight(
-                    part, expert, weights, slot_weights[name].shape[-2], torch.device("cpu")
-                )
-            plane, suffix = name.split("_", 1)
-            part = parts[plane]
-            device = slot_weights[name].device
-            if suffix == "weight_scale":
-                return _prepare_nvfp4_bank_scale(
-                    part, expert, weights, slot_weights[plane].shape[-2], device
-                )
-            module = part.module(expert)
-            inp = _read_scalar(weights, module + ".input_scale", device)
-            if suffix == "inv_input_scale":
-                return inp.reciprocal()
-            if suffix == "alpha":
-                ws2 = _read_scalar(weights, module + ".weight_scale_2", device)
-                return inp * ws2
-            raise ValueError(f"Unexpected expert slot plane: {name}")
-
-        eplb.share_experts(slot_weights, expert_weight)
+        eplb.share_experts(
+            slot_weights,
+            partial(
+                _read_host_expert_plane,
+                parts=parts,
+                slot_weights=slot_weights,
+                weights=weights,
+            ),
+        )
         core.eplb_host_copies.add(prefix)
 
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Any
 
 import torch
@@ -52,7 +53,7 @@ def plan_weights(model_config: Any) -> tuple[dict, dict, dict]:
     return manifest, shapes, quantized_shapes
 
 
-def _prepare_mxfp8_weight(
+def _read_mxfp8_weight(
     weights: Mapping[str, Any],
     key: str,
     axes: tuple[Any, ...],
@@ -60,14 +61,19 @@ def _prepare_mxfp8_weight(
     shape: tuple[int, int],
     padded_shape: tuple[int, int],
     device: torch.device,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, cols = shape
-    matrix = torch.zeros(padded_shape, dtype=torch.float8_e4m3fn, device=device)
+    matrix = (
+        torch.empty(padded_shape, dtype=torch.float8_e4m3fn, device=device) if out is None else out
+    )
+    matrix[rows:, :].zero_()
+    matrix[:, cols:].zero_()
     copy_checked(matrix[:rows, :cols], weights[key][(expert, *axes)], key)
     return matrix
 
 
-def _prepare_mxfp8_scale(
+def _read_mxfp8_scale(
     weights: Mapping[str, Any],
     key: str,
     axes: tuple[Any, ...],
@@ -104,20 +110,13 @@ def _load_projection(
         # Stream one local expert at a time from the fused on-disk bank.
         ((key, (experts, *axes), _, _),) = entries
         axes_tuple = tuple(axes)
-        target[..., rows:, :].zero_()
-        target[..., :, cols:].zero_()
+        padded = (padded_n, padded_k)
         for local, expert in enumerate(expert_ids(experts)):
-            copy_checked(target[local, :rows, :cols], weights[key][(expert, *axes_tuple)], key)
+            _read_mxfp8_weight(
+                weights, key, axes_tuple, expert, shape, padded, target.device, out=target[local]
+            )
             scales[local].copy_(
-                _prepare_mxfp8_scale(
-                    weights,
-                    key,
-                    axes_tuple,
-                    expert,
-                    shape,
-                    (padded_n, padded_k),
-                    scales.device,
-                )
+                _read_mxfp8_scale(weights, key, axes_tuple, expert, shape, padded, scales.device)
             )
         return
     target[..., rows:, :].zero_()
@@ -139,52 +138,51 @@ def _load_projection(
     scales.copy_(torch.ops.trtllm.block_scale_interleave(linear_scales).reshape(-1))
 
 
+def _read_host_expert_plane(
+    name: str,
+    expert: int,
+    sources: Mapping[str, tuple[str, str, tuple[Any, ...]]],
+    slot_weights: Mapping[str, torch.nn.Parameter],
+    mxfp8_shapes: Mapping[str, tuple[int, int]],
+    weights: Mapping[str, Any],
+) -> torch.Tensor:
+    if name.endswith("_scale"):
+        plane = name.removesuffix("_scale")
+        param_name, key, axes = sources[plane]
+        padded = tuple(slot_weights[plane].shape[-2:])
+        return _read_mxfp8_scale(
+            weights, key, axes, expert, mxfp8_shapes[param_name], padded, slot_weights[name].device
+        )
+    param_name, key, axes = sources[name]
+    if param_name not in mxfp8_shapes:
+        return weights[key][(expert, *axes)]
+    padded = tuple(slot_weights[name].shape[-2:])
+    return _read_mxfp8_weight(
+        weights, key, axes, expert, mxfp8_shapes[param_name], padded, torch.device("cpu")
+    )
+
+
 def _share_experts(core: Any, manifest: Mapping[str, Any], weights: Mapping[str, Any]) -> None:
     """Share this rank's host copies of routed experts in slot layout for online EPLB."""
     for prefix, eplb in core.expert_placements.items():
         if not eplb.online:
             continue
         slot_weights = core.slot_weights(prefix)
-        sources = {}
+        sources: dict[str, tuple[str, str, tuple[Any, ...]]] = {}
         for plane in ("up", "down"):
             param_name = f"{prefix}experts_{plane}"
             ((key, (_, *axes), _, _),) = manifest[param_name]
             sources[plane] = (param_name, key, tuple(axes))
-
-        def expert_weight(
-            name: str,
-            expert: int,
-            sources: dict[str, tuple[str, str, tuple[Any, ...]]] = sources,
-            slot_weights: dict[str, torch.nn.Parameter] = slot_weights,
-        ) -> torch.Tensor:
-            if name.endswith("_scale"):
-                plane = name.removesuffix("_scale")
-                param_name, key, axes = sources[plane]
-                padded = tuple(slot_weights[plane].shape[-2:])
-                return _prepare_mxfp8_scale(
-                    weights,
-                    key,
-                    axes,
-                    expert,
-                    core.mxfp8_shapes[param_name],
-                    padded,
-                    slot_weights[name].device,
-                )
-            param_name, key, axes = sources[name]
-            if param_name not in core.mxfp8_shapes:
-                return weights[key][(expert, *axes)]
-            padded = tuple(slot_weights[name].shape[-2:])
-            return _prepare_mxfp8_weight(
-                weights,
-                key,
-                axes,
-                expert,
-                core.mxfp8_shapes[param_name],
-                padded,
-                torch.device("cpu"),
-            )
-
-        eplb.share_experts(slot_weights, expert_weight)
+        eplb.share_experts(
+            slot_weights,
+            partial(
+                _read_host_expert_plane,
+                sources=sources,
+                slot_weights=slot_weights,
+                mxfp8_shapes=core.mxfp8_shapes,
+                weights=weights,
+            ),
+        )
         core.eplb_host_copies.add(prefix)
 
 

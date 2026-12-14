@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import functools
 from dataclasses import replace
 
 import pytest
@@ -20,6 +19,7 @@ from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
+    LoadFormat,
     LoraConfig,
     MoeLoadBalancerConfig,
     MTPDecodingConfig,
@@ -279,73 +279,139 @@ def test_rejects_unsupported_cache_layout(kwargs, requirement) -> None:
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, **kwargs)
 
 
-def test_target_features_admit_static_and_online_expert_placement():
-    args = TorchLlmArgs(model="/tmp/dummy_model")
-    for updates in (0, 1):
-        lb = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=updates)
-        cls = _route(QuantAlgo.MIXED_PRECISION, 4, 1, attn_dp=True, moe_load_balancer=lb)
-        config = ModelConfig(
-            pretrained_config=NemotronShortcutTextConfig(
-                architectures=[NemotronShortcutTextConfig.causal_lm_architecture]
-            ),
-            mapping=Mapping(
-                world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, enable_attention_dp=True
-            ),
-            moe_load_balancer=lb,
-        )
-        # Feature admission must agree with the family's static and online placement.
-        assert MoeLoadBalancer.gap(cls, config, args) is None
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,attn_dp,cap,updates,mtp",
+    [
+        (QuantAlgo.MIXED_PRECISION, 4, 1, True, (10, 0), 1, False),
+        (QuantAlgo.MIXED_PRECISION, 2, 1, False, (10, 3), 1, True),
+        (QuantAlgo.MXFP8, 4, 1, False, (10, 0), 1, False),
+        (QuantAlgo.MXFP8, 2, 1, False, (10, 3), 1, False),
+        (None, 4, 2, False, (10, 3), 0, False),
+    ],
+    ids=[
+        "nvfp4-dep4-sm100",
+        "nvfp4-tp2_ep2-mtp",
+        "mxfp8-tp4_ep4-sm100",
+        "mxfp8-tp2_ep2",
+        "bf16-static",
+    ],
+)
+def test_admits_expert_placement(
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    attn_dp: bool,
+    cap: tuple[int, int],
+    updates: int,
+    mtp: bool,
+) -> None:
+    spec = MTPDecodingConfig(max_draft_len=2) if mtp else None
+    ep = world // moe_tp
+    placement = list(range(16)) + list(range(ep))
+    assignments = {2: placement, 3: placement, 6: placement} if mtp else None
+    lb = MoeLoadBalancerConfig(
+        num_slots=len(placement),
+        layer_updates_per_iter=updates,
+        initial_global_assignments=assignments,
+    )
+    cls = _route(
+        quant, world, moe_tp, attn_dp=attn_dp, capability=cap, spec=spec, moe_load_balancer=lb
+    )
+    config = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(
+            architectures=[NemotronShortcutTextConfig.causal_lm_architecture]
+        ),
+        mapping=Mapping(
+            world_size=world,
+            tp_size=world,
+            moe_tp_size=moe_tp,
+            moe_ep_size=world // moe_tp,
+            enable_attention_dp=attn_dp,
+        ),
+        moe_load_balancer=lb,
+    )
+    assert MoeLoadBalancer.gap(cls, config, TorchLlmArgs(model="/tmp/dummy_model")) is None
 
 
-def test_accepts_static_and_online_expert_placement():
-    for quant, world, moe_tp, attn_dp, cap in (
-        (QuantAlgo.MXFP8, 4, 2, False, (10, 3)),
-        (QuantAlgo.MXFP8, 4, 1, True, (10, 0)),
-        (QuantAlgo.MIXED_PRECISION, 4, 2, False, (10, 3)),
-        (QuantAlgo.MIXED_PRECISION, 4, 1, True, (10, 0)),
-        (QuantAlgo.MIXED_PRECISION, 2, 1, False, (10, 0)),
-    ):
-        for updates in (0, 1):
-            lb = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=updates)
-            route = functools.partial(
-                _route, quant, world, moe_tp, attn_dp=attn_dp, capability=cap, moe_load_balancer=lb
-            )
-            if updates and moe_tp > 1:
-                with pytest.raises(NoTarget, match="moe_tensor_parallel_size=1"):
-                    route()
-                continue
-            if updates and quant == QuantAlgo.MXFP8 and attn_dp:
-                with pytest.raises(NoTarget, match="MXFP8 online expert placement"):
-                    route()
-                continue
-            route()
-    bf16_static = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
-    _route(None, 4, 2, moe_load_balancer=bf16_static)
-    bf16_online = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)
-    with pytest.raises(NoTarget, match="host shared-memory capacity"):
-        _route(None, 4, 1, moe_load_balancer=bf16_online)
-    spec = MTPDecodingConfig(max_draft_len=2)
-    online = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
-    assert _route(
-        QuantAlgo.MIXED_PRECISION, 2, 1, spec=spec, moe_load_balancer=online
-    ).__name__.endswith("ForCausalLM")
-    # Explicit initial assignments with MTP enabled must also cover the MTP layer (layer 6).
-    placement = list(range(16)) + [0, 1]
-    trunk_only = MoeLoadBalancerConfig(
-        num_slots=18,
-        layer_updates_per_iter=1,
-        initial_global_assignments={2: placement, 3: placement},
-    )
-    with pytest.raises(NoTarget, match="Invalid expert placement"):
-        _route(QuantAlgo.MIXED_PRECISION, 2, 1, spec=spec, moe_load_balancer=trunk_only)
-    with_mtp = MoeLoadBalancerConfig(
-        num_slots=18,
-        layer_updates_per_iter=1,
-        initial_global_assignments={2: placement, 3: placement, 6: placement},
-    )
-    assert _route(
-        QuantAlgo.MIXED_PRECISION, 2, 1, spec=spec, moe_load_balancer=with_mtp
-    ).__name__.endswith("ForCausalLM")
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,kwargs,match",
+    [
+        (
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
+            "moe_tensor_parallel_size=1",
+        ),
+        (
+            QuantAlgo.MXFP8,
+            4,
+            1,
+            {
+                "attn_dp": True,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "MXFP8 online expert placement",
+        ),
+        (
+            None,
+            4,
+            1,
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
+            "host shared-memory capacity",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            1,
+            {
+                "spec": MTPDecodingConfig(max_draft_len=2),
+                "moe_load_balancer": MoeLoadBalancerConfig(
+                    num_slots=18,
+                    layer_updates_per_iter=1,
+                    initial_global_assignments={
+                        2: list(range(16)) + [0, 1],
+                        3: list(range(16)) + [0, 1],
+                    },
+                ),
+            },
+            "MTP layer at index 6",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            1,
+            {
+                "load_format": LoadFormat.DUMMY,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1),
+            },
+            "load_format=DUMMY",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            1,
+            {
+                "checkpoint_format": "MX",
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1),
+            },
+            "checkpoint_format=MX",
+        ),
+    ],
+    ids=["moe_tp>1", "mxfp8-attn_dp", "bf16", "mtp-missing-layer", "dummy-load", "mx-load"],
+)
+def test_rejects_unsupported_online_expert_placement(
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    kwargs: dict[str, object],
+    match: str,
+) -> None:
+    with pytest.raises(NoTarget, match=match):
+        _route(quant, world, moe_tp, **kwargs)
+
+
+def test_allreduce_strategy_and_disabled_mm_encoder() -> None:
     for strategy in ("UB", "LOWPRECISION"):
         with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
             _route(QuantAlgo.MIXED_PRECISION, 4, 2, allreduce_strategy=strategy)
@@ -363,11 +429,10 @@ def test_accepts_static_and_online_expert_placement():
     # Multimodal checkpoints keep the VLM class even when disable_mm_encoder=True.
     vlm_cls = _route(
         QuantAlgo.MIXED_PRECISION,
+        4,
         2,
-        1,
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
-        moe_load_balancer=online,
     )
     assert vlm_cls.__name__.endswith("ForConditionalGeneration")
 
@@ -378,8 +443,11 @@ def test_accepts_static_and_online_expert_placement():
         ({"attn_dp": True}, "attention DP over more than two ranks"),
         ({"lora_config": LoraConfig(lora_target_modules=["attn_q"])}, "LoRA"),
         (
-            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
-            "online expert placement",
+            {
+                "moe_tp": 1,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "FORCE_DETERMINISTIC=1 does not support online expert placement",
         ),
         (
             {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)},
@@ -387,10 +455,14 @@ def test_accepts_static_and_online_expert_placement():
         ),
     ],
 )
-def test_force_deterministic_rejects_non_batch_invariant_modes(monkeypatch, overrides, match):
+def test_force_deterministic_rejects_non_batch_invariant_modes(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object], match: str
+) -> None:
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    opts = dict(overrides)
+    moe_tp = opts.pop("moe_tp", 2)
     with pytest.raises(NoTarget, match=match):
-        _route(QuantAlgo.MIXED_PRECISION, 4, 2, **overrides)
+        _route(QuantAlgo.MIXED_PRECISION, 4, moe_tp, **opts)
 
 
 @pytest.mark.parametrize(
@@ -439,17 +511,3 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
-
-
-def test_online_expert_placement_requires_checkpoint_host_copies():
-    from tensorrt_llm.llmapi.llm_args import LoadFormat
-
-    online = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
-    static = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)
-    # VISION_ONLY and GMS take the same load_format branch as DUMMY.
-    for fmt in (LoadFormat.DUMMY,):
-        with pytest.raises(NoTarget, match=f"load_format={fmt.name}"):
-            _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=online, load_format=fmt)
-        _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=static, load_format=fmt)
-    with pytest.raises(NoTarget, match="checkpoint_format=MX"):
-        _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=online, checkpoint_format="MX")

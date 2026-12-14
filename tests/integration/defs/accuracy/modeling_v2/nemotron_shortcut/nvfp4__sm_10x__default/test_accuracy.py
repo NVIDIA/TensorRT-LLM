@@ -10,7 +10,7 @@ from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 
 from ....accuracy_core import assert_acceptance_length, compute_acceptance_length
-from .._common import ONLINE_EPLB_LAYOUTS, ShortcutTextAccuracy
+from .._common import ShortcutTextAccuracy
 from .._engine import shortcut_text_engine
 
 
@@ -20,9 +20,15 @@ class TestShortcutNvfp4(ShortcutTextAccuracy):
     def test_gsm8k(self):
         self.evaluate_gsm8k()
 
-    @pytest.mark.parametrize("layout", ONLINE_EPLB_LAYOUTS)
-    def test_gsm8k_online_eplb(self, layout):
-        self.evaluate_gsm8k_online_eplb(layout)
+    @pytest.mark.skip_device_not_contain(["GB200", "GB300"])
+    def test_gsm8k_online_eplb(self) -> None:
+        # One load verifies NVFP4 online migration, attention DP (dep4), and MTP2 draft migration.
+        self.evaluate_gsm8k_online_eplb(
+            attention_dp=True,
+            speculative_config=MTPDecodingConfig(max_draft_len=2),
+            enable_iter_perf_stats=True,
+            acceptance_key="ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k",
+        )
 
 
 @pytest.mark.skip_less_device(4)
