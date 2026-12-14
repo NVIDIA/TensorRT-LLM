@@ -1352,6 +1352,9 @@ class UlyssesPeerWrite:
         refusing exchanges after ``prepare`` too, and ``recover`` keeps raising for its group:
         restart the worker processes.
         """
+        # Copies that an abandoned call queued may still read their source, and the device is
+        # drained by the pool's release, below: the source stays referenced until then.
+        pending = self._ce_output
         self._drop_views()
         self._active = None
         self._ce_output = None
@@ -1362,6 +1365,7 @@ class UlyssesPeerWrite:
         if self._pool is not None:
             self._pool.release()
             self._pool = None
+        del pending
 
 
 def _exchange(identifier: int, group_size: int) -> UlyssesPeerWrite:

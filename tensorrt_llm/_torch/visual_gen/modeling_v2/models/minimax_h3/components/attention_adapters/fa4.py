@@ -126,8 +126,10 @@ class H3FA4Attention(H3AdapterBase):
 
         FA4 splits the keys of a short call over all heads, which the two head groups never
         do (other bits), and at most lengths the two head groups take one more FA4 round
-        than the single call (the same bits, later); such a call keeps ``forward``. From the
-        shapes and the GPU model only, so the ranks of a group answer alike.
+        than the single call (the same bits, later); such a call keeps ``forward``. The
+        rounds are those of FA4's one-CTA forward: with the 2-CTA forward enabled every call
+        keeps ``forward``. From the shapes, the GPU model and that setting only, so ranks
+        that share them answer alike.
 
         Args:
             q: Queries ``[1, S, heads, D]``.

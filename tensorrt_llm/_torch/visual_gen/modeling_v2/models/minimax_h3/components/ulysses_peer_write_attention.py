@@ -306,8 +306,10 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         splits the keys of a short sequence over all local heads), or would take one more FA4
         round that way, keeps the single attention call and the store kernel for its whole
         output: this path changes how the output travels, never its bits. The adapter decides
-        from the shapes and the GPU model, which the ranks share, and the exchange issues the
-        same two barriers either way.
+        from the shapes and the GPU model, which the ranks share, and from FA4's forward
+        setting: the rounds are those of its one-CTA forward, and with the 2-CTA forward
+        enabled every call keeps the single attention call. The exchange issues the same two
+        barriers either way.
         """
         exchange = self.peer_write
         # One answer per shape: the adapter asks the device for its architecture and SM count.
@@ -318,7 +320,7 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
             self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
         reason = self._ce_output_declines[shape]
         if reason is not None:
-            _log_decline(self.group, _KEEPS_OUTPUT_STORE, f"{reason} (calls of such lengths only)")
+            _log_decline(self.group, _KEEPS_OUTPUT_STORE, reason)
             out = self.inner.forward(q=q, k=k, v=v, **kwargs)
             out = out.reshape(q.shape[0], q.shape[1], self.inner.num_heads, self.inner.head_dim)
             return ulysses_peer_write_output(exchange, out)

@@ -362,6 +362,24 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
         )
 
 
+@pytest.mark.cpu_only
+def test_last_head_apart_declines_with_the_2cta_forward(
+    b200: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rounds are counted for FA4's one-CTA forward. With the 2-CTA forward enabled a call
+    keeps the single call, also one that the one-CTA count admits."""
+    op = fa4.flash_attention_4
+    # 14 heads of 11 query blocks: 154 blocks take two rounds on 148 SMs, and so do the 143
+    # and the 11 blocks of the two head groups. No tail split, and no key split.
+    q = _FakeCudaTensor(1, 11 * 256, 14)
+    assert op.last_head_apart_decline(q, q) is None
+    monkeypatch.setattr(fa4, "_FA4_ONE_CTA", False)
+    assert op.last_head_apart_decline(q, q) == (
+        "FA4's 2-CTA forward is enabled, and the rounds of the last head attended apart are "
+        "known for the one-CTA forward only"
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
 @pytest.mark.parametrize("heads", [7, 14, 28], ids=lambda heads: f"{heads}heads")
 def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:

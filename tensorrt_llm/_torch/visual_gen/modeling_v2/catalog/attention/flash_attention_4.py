@@ -132,7 +132,8 @@ def _apart_adds_a_round(heads: int, query_rows: int, num_sms: int) -> bool:
     own. With ``B`` blocks a head the two calls take ``ceil((heads - 1) * B / SMs) +
     ceil(B / SMs)`` rounds against ``ceil(heads * B / SMs)``: never fewer, and one more unless
     the partial rounds of the two groups add up to more than one round or one of them is
-    whole. They are equal when ``B`` is a multiple of the SM count.
+    whole. They are equal when ``B`` is a multiple of the SM count. As in
+    ``_tail_split_rows``, these are the rounds of FA4's one-CTA forward only.
     """
     blocks = -(-query_rows // _FA4_SM100_QUERY_ROWS_PER_CTA)
     apart = -(-(heads - 1) * blocks // num_sms) + -(-blocks // num_sms)
@@ -166,16 +167,24 @@ def _last_head_apart_changes_bits(q: torch.Tensor, k: torch.Tensor) -> str | Non
 def _last_head_apart_decline(q: torch.Tensor, k: torch.Tensor) -> str | None:
     """Why a caller should keep ``_run_fa4`` over ``_run_fa4_last_head_apart``, or None.
 
-    Two reasons, both from the shapes and the GPU model only, so ranks that share both answer
-    alike: the single call would give other bits (``_last_head_apart_changes_bits``), or the
-    two head groups would take one more FA4 round than the single call
-    (``_apart_adds_a_round``, counted over the rows the head groups get: all rows, or the
-    main rows when the call takes the tail split). The second is about time only: the bits
-    are the same either way.
+    Two reasons, both from the shapes, the GPU model and FA4's forward setting only, so ranks
+    that share them answer alike: the single call would give other bits
+    (``_last_head_apart_changes_bits``), or the two head groups would take one more FA4 round
+    than the single call (``_apart_adds_a_round``, counted over the rows the head groups get:
+    all rows, or the main rows when the call takes the tail split). The second is about time
+    only: the bits are the same either way. It counts the rounds of FA4's one-CTA forward, so
+    with the 2-CTA forward enabled (a setting of the process, ``_FA4_ONE_CTA``) every call on
+    a GPU keeps ``_run_fa4``.
     """
     reason = _last_head_apart_changes_bits(q, k)
     if reason is not None or not q.is_cuda:
         return reason
+    # The round count below is not the 2-CTA forward's, so it cannot admit a call for it.
+    if not _FA4_ONE_CTA:
+        return (
+            "FA4's 2-CTA forward is enabled, and the rounds of the last head attended apart "
+            "are known for the one-CTA forward only"
+        )
     num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     # The last-head-apart path takes values of the query's head dimension only, so q stands in.
     rows = _tail_split_rows(q, k, q, False) or q.size(1)
@@ -438,8 +447,10 @@ class FlashAttention4(OpWrapper):
         The single call over all heads splits its keys over idle SMs for short sequences
         (more than four key blocks, query blocks on at most half of the SMs), which the two
         head groups never do: other bits. And at most lengths the two head groups take one
-        more FA4 round than the single call: the same bits, later. From the shapes and the
-        GPU model only: ranks that share both answer alike.
+        more FA4 round than the single call: the same bits, later. The rounds are those of
+        FA4's one-CTA forward, the default of this module: with the 2-CTA forward enabled
+        (``FA_DISABLE_2CTA`` other than 1) every call on a GPU keeps the single call. From
+        the shapes, the GPU model and that setting only: ranks that share them answer alike.
 
         Args:
             q: Queries ``[1, Sq, H, D]``.

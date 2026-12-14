@@ -12,6 +12,7 @@ what the plain output store leaves there. The cases on real ranks are in
 """
 
 import ctypes
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -641,6 +642,35 @@ def test_recover_waits_for_the_copies_of_an_abandoned_call(
         assert exchange.completed == exchange.ce_outputs == 1
 
 
+def test_release_keeps_the_copy_source_until_the_pool_is_released(
+    ce_exchanges, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call abandoned behind ``start_ce_output`` leaves copies queued that read their source,
+    and the pool's release is what drains the device. ``release`` forgets the call first and
+    lets go of the source only once the pool's release has returned."""
+    size, rows, local_heads, dim = 2, 6, 3, 16
+    generator = torch.Generator().manual_seed(9)
+    qkv = _qkv(size, rows, size * local_heads, dim, generator)
+    first, _, _ = _split_output(_exact((1, size * rows, local_heads, dim), generator), 0)
+    ce_exchanges.sources.append(first)
+    _, (exchange, _) = ce_exchanges.build(size)
+    with torch.inference_mode():
+        exchange.exchange_qkv(*qkv[0])
+        exchange.start_ce_output(first)
+    # From here on the exchange alone keeps the source alive.
+    source = weakref.ref(first)
+    ce_exchanges.sources.clear()
+    del first
+    seen = []
+
+    def release_pool(self) -> None:
+        seen.append((exchange._ce_output, source() is not None))
+
+    monkeypatch.setattr(Pool, "release", release_pool)
+    exchange.release()
+    assert seen == [(None, True)] and source() is None
+
+
 # ---------------------------------------------------------------------------------------------
 # The wrapper end to end on stand-ins, against the wrapper that keeps the store kernel
 # ---------------------------------------------------------------------------------------------
@@ -811,7 +841,7 @@ def test_ce_output_wrapper_keeps_the_single_call_where_the_adapter_declines(
     # layers that keep the store kernel never.
     assert sorted(asked) == sorted([(size * rows,) * 2 for rows in (5, short_rows, 9)] * size)
     logged = [call.args for call in emitted.call_args_list if "store kernel" in call.args[1]]
-    assert logged == [(logger.INFO, f"{_KEEPS_OUTPUT_STORE}{reason} (calls of such lengths only).")]
+    assert logged == [(logger.INFO, f"{_KEEPS_OUTPUT_STORE}{reason}.")]
 
 
 # ---------------------------------------------------------------------------------------------
