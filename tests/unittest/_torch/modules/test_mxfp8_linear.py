@@ -1546,7 +1546,7 @@ def test_mxfp8_flashinfer_cute_dsl_kernels_are_shared(
         "get_valid_tactics",
         lambda self, *args, **kwargs: all_tactics(self, *args, **kwargs)[:1],
     )
-    inputs = _mxfp8_swapab_inputs(32, 256, 512)
+    act, act_scale, weight, weight_scale = _mxfp8_swapab_inputs(32, 256, 512)
 
     def tune_in_a_new_process() -> tuple[torch.Tensor, dict]:
         monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
@@ -1554,7 +1554,13 @@ def test_mxfp8_flashinfer_cute_dsl_kernels_are_shared(
         # original back after the test.
         monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
         out = custom_ops_module.mxfp8_gemm_autotuned(
-            *inputs, torch.bfloat16, ("flashinfer_cute_dsl",), tune=True
+            act,
+            act_scale,
+            weight,
+            weight_scale,
+            torch.bfloat16,
+            ("flashinfer_cute_dsl",),
+            tune=True,
         )
         cache = gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
         assert isinstance(cache, jit_share.SharedKernelCache)

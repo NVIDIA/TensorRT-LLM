@@ -736,7 +736,7 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
             assert wedged not in fake_mod.THREADS_QUEUES
             shutdown_locks = getattr(_threading, "_shutdown_locks", None)
             if shutdown_locks is not None:  # CPython 3.9-3.12
-                assert wedged._tstate_lock not in shutdown_locks
+                assert vars(wedged)["_tstate_lock"] not in shutdown_locks
         finally:
             if prev is None:
                 del _sys.modules["mpi4py.futures._lib"]

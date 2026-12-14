@@ -15,6 +15,7 @@ import threading
 import time
 import weakref
 from collections import deque
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import numpy as np
@@ -216,6 +217,10 @@ def executor_progress(requests: list) -> tuple:
     return len(requests), lambda start, stop: generation_progress(requests, start, stop)
 
 
+class _RankRuntime(rt.AdaptiveRuntime):
+    waiting: Callable[[], int]
+
+
 def make_ranks(decisions, clock, copy_delays=(1, 1)):
     group = FakeGroup()
     ranks = []
@@ -225,7 +230,7 @@ def make_ranks(decisions, clock, copy_delays=(1, 1)):
         transport = FakeTransport(clock, delay)
         gather = group.gather(rank)
         tables = torch.zeros(L, TABLE, dtype=torch.int32)
-        runtime = rt.AdaptiveRuntime(
+        runtime = _RankRuntime(
             layers, transport, STREAM, decision, gather, "cpu", tables, buffers, None, rank == 0
         )
         runtime._event = Events(rank)
@@ -2040,13 +2045,12 @@ def test_a_close_whose_worker_outlives_it_stays_incomplete_until_the_worker_ends
     ranks = make_ranks([FakeDecision(rank) for rank in range(R)], [0])
     runtime, unhooked = ranks[0], []
     monkeypatch.setattr(rt.atexit, "unregister", unhooked.append)
+    completed = threading.Event()
     if pending == "gpu_event":
-        held = threading.Event()
-        runtime.worker.post(lambda: held.wait(30))
+        runtime.worker.post(lambda: completed.wait(30))
     else:
         monkeypatch.setattr(rt, "PAD_WAIT_S", 0.3)
-        work = SimpleNamespace(done=False)
-        work.is_completed = lambda: work.done
+        work = SimpleNamespace(is_completed=completed.is_set)
 
         def gather(send, rows, leave):  # a peer that never posts: pending until completed
             while not leave.is_set():
@@ -2062,9 +2066,8 @@ def test_a_close_whose_worker_outlives_it_stays_incomplete_until_the_worker_ends
         # The worker ended on its posted gather, and no zeros were posted for it.
         assert not runtime.worker.is_alive() and runtime._gathers_run == 1
         assert runtime.close() is False  # still pending
-        work.done = True  # a peer posted it, or the group's connection closed
-    else:
-        held.set()
+    completed.set()
+    if pending == "gpu_event":
         runtime.worker.join(timeout=30)
     assert runtime.close() is True and unhooked == [runtime.close]
 

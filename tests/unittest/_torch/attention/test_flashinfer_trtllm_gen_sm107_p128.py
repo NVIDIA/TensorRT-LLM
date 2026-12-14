@@ -126,8 +126,12 @@ def _attention(kv_dtype: torch.dtype) -> TrtllmAttention:
     )
 
 
+class _Page128KVCacheManager(KVCacheManager):
+    trtllm_gen_extra_tokens_per_block = frozenset({_PAGE})
+
+
 def _kv_manager(kv_dtype: torch.dtype, num_tokens: int) -> KVCacheManager:
-    manager = KVCacheManager(
+    manager = _Page128KVCacheManager(
         KvCacheConfig(max_tokens=num_tokens, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
         num_layers=1,
@@ -139,8 +143,6 @@ def _kv_manager(kv_dtype: torch.dtype, num_tokens: int) -> KVCacheManager:
         mapping=Mapping(world_size=1, tp_size=1, rank=0),
         dtype=DataType.FP8 if kv_dtype == torch.float8_e4m3fn else DataType.BF16,
     )
-    # As MiniMax-M3's KV managers list it: this is what admits 128-token pages to FlashInfer on SM107.
-    manager.trtllm_gen_extra_tokens_per_block = frozenset({_PAGE})
     # Zero the pool, as MiniMax-M3's managers do at allocation (see the module docstring).
     _raw_pool(manager).zero_()
     return manager

@@ -286,8 +286,8 @@ def binding_to_torch_dtype(binding_dtype) -> torch.dtype:
     return str_dtype_to_torch(ret)
 
 
-def binding_dtype_size(dtype: DataType):
-    return _binding_dtype_size[dtype]
+def binding_dtype_size(dtype: DataType) -> int:
+    return get_size_in_bytes(1, dtype)
 
 
 def get_size_in_bytes(num_elements: int, dtype: DataType):
@@ -836,14 +836,12 @@ def trace_func(func):
                 code = frame.f_code
                 filename = frame.f_globals.get('__file__', None)
                 if filename:
-                    modulename = trace._modname(filename)
-                    if modulename is not None:
-                        ignore_it = tracer.ignore.names(filename, modulename)
-                        if not ignore_it:
-                            print(
-                                f"[rank{rank}] --- path: {filename} , funcname: {code.co_name}"
-                            )
-                            return localtrace
+                    modulename = os.path.splitext(os.path.basename(filename))[0]
+                    if not tracer.ignore.names(filename, modulename):
+                        print(
+                            f"[rank{rank}] --- path: {filename} , funcname: {code.co_name}"
+                        )
+                        return localtrace
                 else:
                     return None
 
@@ -1289,6 +1287,9 @@ class KVCacheEventSerializer:
             return []
 
 
+prometheus_multiproc_dir: tempfile.TemporaryDirectory[str]
+
+
 def set_prometheus_multiproc_dir() -> object:
     # Adapted from: https://github.com/sgl-project/sglang/blob/v0.4.10/python/sglang/srt/utils.py#L1266
     global prometheus_multiproc_dir
@@ -1335,7 +1336,8 @@ def get_cc_and_nvle_status() -> tuple[bool, bool]:
                       == pynvml.NVML_CC_SYSTEM_MULTIGPU_PROTECTED_PCIE)
         nvle_enabled = (
             cc_settings.multiGpuMode == pynvml.NVML_CC_SYSTEM_MULTIGPU_NVLE)
-    except pynvml.NVMLError_NotSupported:
+    # pynvml generates its error subclasses from NVML status codes.
+    except pynvml.NVMLError_NotSupported:  # pyrefly: ignore[missing-attribute]
         # Simple query for older GPUs
         try:
             cc_state = pynvml.nvmlSystemGetConfComputeState()
@@ -1561,7 +1563,9 @@ TORCH_PYBIND11_ABI = None
 def torch_pybind11_abi() -> str:
     global TORCH_PYBIND11_ABI
     if TORCH_PYBIND11_ABI is None:
-        if hasattr(torch._C, '_PYBIND11_COMPILER_TYPE'):
+        if (hasattr(torch._C, '_PYBIND11_COMPILER_TYPE')
+                and hasattr(torch._C, '_PYBIND11_STDLIB')
+                and hasattr(torch._C, '_PYBIND11_BUILD_ABI')):
             # Old pybind11 abi string before torch 2.9.0
             TORCH_PYBIND11_ABI = f"{torch._C._PYBIND11_COMPILER_TYPE}{torch._C._PYBIND11_STDLIB}{torch._C._PYBIND11_BUILD_ABI}"
         else:

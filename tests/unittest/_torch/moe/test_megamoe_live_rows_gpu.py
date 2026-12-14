@@ -255,11 +255,15 @@ def _megamoe_layer(
             if not adaptive:
                 yield fused_moe, x, router_logits, routing_method, rank
                 return
+            from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import (
+                AdaptiveMoeLoadBalancer,
+            )
             from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import (
                 find_backends,
                 prepare_layers,
             )
 
+            assert isinstance(moe_balancer, AdaptiveMoeLoadBalancer)
             moe_balancer.register_weight_slots_after_to_cuda()
             moe_balancer.finalize_model()
             prepare_layers(

@@ -1325,6 +1325,46 @@ def test_view_validation_allows_nonoverlapping_pp_stage() -> None:
 
 
 @pytest.mark.parametrize(
+    ("local_exponent", "peer_exponent", "error"),
+    [
+        (None, None, None),
+        (0, 0, None),
+        (2, 2, None),
+        (0, 2, "TRTLLM_CSA2_SWA_FP8_AMAX"),
+        (-3, 0, "TRTLLM_CSA2_SWA_FP8_AMAX"),
+        # Scaled records on one side differ in row size instead (test_csa2_kv_transfer.py).
+        (None, 0, None),
+    ],
+)
+def test_peer_registrar_requires_one_csa2_swa_fp8_scale(local_exponent, peer_exponent, error):
+    """A peer storing CSA2 swa_fp8 SWA rows at another storage scale is rejected.
+
+    The rows carry no scale, so both peers must store them at the same power-of-two exponent.
+    """
+    self_rankinfo = make_rankinfo(instance_name="local")
+    self_rankinfo.swa_fp8_scale_exponent = local_exponent
+    reg = _make_peer_registrar(self_rankinfo)
+    peer_ri = make_rankinfo(
+        instance_name="peer",
+        instance_rank=1,
+        layer_num_per_pp=[2],
+        page_table=make_page_table(),
+    )
+    peer_ri.swa_fp8_scale_exponent = peer_exponent
+    if error is None:
+        reg.validate_swa_scale_compatible(peer_ri)
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+        assert reg.get_peer_rank_info("peer", 1) == peer_ri
+        return
+    with pytest.raises(ValueError, match=error):
+        reg.validate_swa_scale_compatible(peer_ri)
+    with pytest.raises(ValueError, match=error):
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    with pytest.raises(KeyError):
+        reg.get_peer_rank_info("peer", 1)
+
+
+@pytest.mark.parametrize(
     ("local_replay", "peer_replay"),
     [(False, False), (True, True), (False, True), (True, False)],
 )
@@ -1726,6 +1766,8 @@ def test_nhd_head_mismatch_mapper_slices_each_token():
 
     # Source NHD has two heads per token: select head 0 at offsets 0 and 8
     # for K, then 16 and 24 for V. Destination has one head per token.
+    assert isinstance(pair.src.memory, MemRegionGroup)
+    assert isinstance(pair.dst.memory, MemRegionGroup)
     assert pair.src.memory.ptrs.tolist() == [1000, 1008, 1016, 1024]
     assert pair.dst.memory.ptrs.tolist() == [2000, 2004, 2008, 2012]
     assert pair.src.memory.bytes_per_region == 4
@@ -1766,6 +1808,8 @@ def test_nhd_head_mismatch_mapper_uses_scale_pool_geometry():
         SpecRegion(memory=MemRegionGroup(ptrs=np.array([2000]), bytes_per_region=4)),
     )
 
+    assert isinstance(pair.src.memory, MemRegionGroup)
+    assert isinstance(pair.dst.memory, MemRegionGroup)
     assert pair.src.memory.ptrs.tolist() == [1000, 1002, 1004, 1006]
     assert pair.dst.memory.ptrs.tolist() == [2000, 2001, 2002, 2003]
     assert pair.src.memory.bytes_per_region == 1
@@ -1876,8 +1920,12 @@ def test_ring_mapper_splits_positions_where_either_ring_wraps():
     pairs = mapper.map_positions(np.array([1000]), np.array([5000]), [(30, 46)])
 
     moved = {}
+    run_lengths = []
     for pair in pairs:
+        assert isinstance(pair.src.memory, MemRegionGroup)
+        assert isinstance(pair.dst.memory, MemRegionGroup)
         size = pair.src.memory.bytes_per_region
+        run_lengths.append(size // 2)
         assert pair.dst.memory.bytes_per_region == size
         for src, dst in zip(pair.src.memory.ptrs.tolist(), pair.dst.memory.ptrs.tolist()):
             for i in range(size // 2):
@@ -1889,7 +1937,7 @@ def test_ring_mapper_splits_positions_where_either_ring_wraps():
     }
     assert moved == expected
     # Runs break at src slot 16 (p=32) and dst slot 21 (p=42): 2 + 10 + 4.
-    assert sorted(pair.src.memory.bytes_per_region // 2 for pair in pairs) == [2, 4, 10]
+    assert sorted(run_lengths) == [2, 4, 10]
 
     with pytest.raises(ValueError, match="positions both rings retain"):
         mapper.map_positions(np.array([1000]), np.array([5000]), [(29, 46)])
@@ -2284,6 +2332,8 @@ def test_indexed_head_mismatch_subbyte_geometry_is_entries_derived():
     )
     # peer tp_rank=1 selects head 1 inside self's per-rank pair of heads:
     # src_head_off = 1 x 64B; fragments = (layer, k/v) x 2 layers.
+    assert isinstance(pair.src.memory, MemRegionGroup)
+    assert isinstance(pair.dst.memory, MemRegionGroup)
     assert pair.src.memory.ptrs.tolist() == [1064, 1192, 1320, 1448]
     assert pair.dst.memory.ptrs.tolist() == [2000, 2064, 2128, 2192]
     assert pair.src.memory.bytes_per_region == 64
