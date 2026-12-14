@@ -79,6 +79,18 @@ std::pair<size_t, size_t> KvCacheIntrospection::livingCacheAndBatchCounts(KvCach
     return {manager.mLivingKvCaches.size(), manager.mLivingBatches.size()};
 }
 
+size_t KvCacheIntrospection::gpuPhysicalBytes(KvCacheManager& manager)
+{
+    auto const lock = manager.lockShared();
+    auto const& allocator = *manager.storage().mGpuPhysMemAllocator;
+    size_t total = 0;
+    for (auto const& pool : allocator.mPools)
+    {
+        total += (pool->outstandingCount() + pool->cachedCount()) * allocator.physMemSize();
+    }
+    return total;
+}
+
 KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBytes(KvCacheManager& manager)
 {
     auto const lock = manager.lockExclusive();

@@ -371,6 +371,20 @@ public:
         return minNumSlots;
     }
 
+    //! Live tail shrink that preserves surviving host registrations by decommitting directly to
+    //! the checked cutoff. Defaults to ordinary resize().
+    virtual void shrinkLive(SlotCount newNumSlots)
+    {
+        resize(newNumSlots);
+    }
+
+    //! Transactional synchronous grow for best-efforts expansion: guarantees backing is usable
+    //! before returning, and rolls back only the speculative tail on failure. Defaults to resize().
+    virtual void tryGrowSync(SlotCount newNumSlots)
+    {
+        resize(newNumSlots);
+    }
+
     virtual void destroy() = 0;
     virtual void resize(SlotCount newNumSlots) = 0;
     virtual Address slotAddress(SlotId slot) const = 0;
@@ -465,6 +479,8 @@ public:
     //! exception if the fill failed.
     void waitSlotUsable(SlotId slot) const override;
     SlotCount safeLiveShrinkSlots(SlotCount minNumSlots) override;
+    void shrinkLive(SlotCount newNumSlots) override;
+    void tryGrowSync(SlotCount newNumSlots) override;
 
 private:
     friend class KvCacheIntrospection;
@@ -625,6 +641,14 @@ public:
 
     virtual void resizePools(
         std::optional<SlotCount> newNumSlots = std::nullopt, LocalityDomainId localityDomainId = LocalityDomainId{0});
+
+    //! Live tail shrink of pool backing: uses direct registration-preserving shrink on host pools.
+    void shrinkPoolsLive(SlotCount newNumSlots, LocalityDomainId localityDomainId = LocalityDomainId{0});
+
+    //! Transactional best-efforts growth of pool backing: waits/confirms host fills synchronously
+    //! inside the rollback scope so a failed sparse or host grow rolls back dense GPU pools too
+    //! without poisoning existing prefix slots.
+    void tryExpandPoolsSync(SlotCount newNumSlots, LocalityDomainId localityDomainId = LocalityDomainId{0});
 
     // Usable global slot ranges [begin, end), merged and sorted, excluding unmapped holes.
     virtual std::vector<HalfOpenRange<SlotCount>> slotRanges() const;

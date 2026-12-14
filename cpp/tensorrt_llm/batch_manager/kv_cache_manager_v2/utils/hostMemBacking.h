@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <stack>
+#include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -177,6 +177,15 @@ public:
     //! to do in between.
     void resizeTo(size_t size);
 
+    //! Shrink directly to `size` (<= committedSize()) in one decommit pass without intermediate
+    //! commit-chunk boundaries, so a shrink targeting a registration boundary drops only whole
+    //! registrations without splitting/re-registering intermediate tail chunks.
+    void shrinkToDirectly(size_t size);
+
+    //! Abort an in-progress grow by resetting target and decommitting back to `size`
+    //! (<= committedSize()), leaving `committedSize() == targetSize() == size`.
+    void abortGrowTo(size_t size) noexcept;
+
     //! Releases everything, including the reservation. Idempotent.
     void destroy() noexcept;
 
@@ -273,7 +282,7 @@ private:
     //! fill resumed at a higher target begins where the previous target's partial
     //! tail ended -- and those are what this holds, one per resumed fill rather
     //! than one per chunk of the tier.
-    std::stack<size_t> mUnalignedRegStarts;
+    std::vector<size_t> mUnalignedRegStarts;
 
     //! End of the registered prefix, always a whole number of register units.
     size_t mRegisteredEnd = 0;

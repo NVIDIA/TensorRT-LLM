@@ -259,6 +259,14 @@ void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
     TLLM_CHECK_DEBUG(check());
     TLLM_CHECK_DEBUG(mTargetCapacity == mCapacity);
     TLLM_CHECK_DEBUG(newNumSlots < mCapacity);
+    // When no issued slot lies in [newNumSlots, mCapacity), every recycled slot is already in
+    // [0, newNumSlots), so we can lower mTargetCapacity without rebuilding mRecycledSlots.
+    if (mNumActiveSlots <= newNumSlots)
+    {
+        mTargetCapacity = newNumSlots;
+        TLLM_CHECK_DEBUG(check());
+        return;
+    }
     decltype(mRecycledSlots) newRecycled;
     SlotCount newNumReady = 0;
     SlotCount const oldNumReady = mNumReadyRecycledSlots;
@@ -528,6 +536,16 @@ SlotCount HostSlotPool::safeLiveShrinkSlots(SlotCount minNumSlots)
     return std::max(minNumSlots, slotCountValueFromSize(safeBytes / mSlotSize));
 }
 
+void HostSlotPool::shrinkLive(SlotCount newNumSlots)
+{
+    mHostMem.shrinkLive(alignedSize(newNumSlots));
+}
+
+void HostSlotPool::tryGrowSync(SlotCount newNumSlots)
+{
+    mHostMem.tryGrowSync(alignedSize(newNumSlots));
+}
+
 size_t HostSlotPool::alignedSize(SlotCount numSlots) const noexcept
 {
     // Rounded to the unit memory is allocated and released in, which is what
@@ -785,6 +803,56 @@ void PoolGroupBase::destroy()
     for (auto& p : mPools)
         p->destroy();
     mDestroyed = true;
+}
+
+void PoolGroupBase::shrinkPoolsLive(SlotCount newNumSlots, LocalityDomainId localityDomainId)
+{
+    if (numLocalityDomains() > 1)
+    {
+        resizePools(newNumSlots, localityDomainId);
+        return;
+    }
+    TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
+    for (auto& p : mPools)
+    {
+        p->shrinkLive(newNumSlots);
+    }
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
+        "After shrinkPoolsLive: allocator capacity exceeds pool capacity");
+}
+
+void PoolGroupBase::tryExpandPoolsSync(SlotCount newNumSlots, LocalityDomainId localityDomainId)
+{
+    if (numLocalityDomains() > 1)
+    {
+        resizePools(newNumSlots, localityDomainId);
+        return;
+    }
+    TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
+    std::vector<SlotCount> oldCounts;
+    oldCounts.reserve(mPools.stdSize());
+    for (auto const& p : mPools)
+    {
+        oldCounts.push_back(p->numSlots());
+    }
+    PoolIndex resized{0};
+    try
+    {
+        for (; resized < mPools.size(); ++resized)
+        {
+            mPools[resized]->tryGrowSync(newNumSlots);
+        }
+    }
+    catch (...)
+    {
+        for (PoolIndex poolIdx{0}; poolIdx < resized; ++poolIdx)
+        {
+            mPools[poolIdx]->shrinkLive(oldCounts[toSizeT(poolIdx)]);
+        }
+        throw;
+    }
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
+        "After tryExpandPoolsSync: allocator capacity exceeds pool capacity");
 }
 
 void PoolGroupBase::resizePools(std::optional<SlotCount> newNumSlots, LocalityDomainId localityDomainId)

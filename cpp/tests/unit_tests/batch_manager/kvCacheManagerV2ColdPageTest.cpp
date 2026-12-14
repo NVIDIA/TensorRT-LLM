@@ -1778,19 +1778,18 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         seed->close();
     }
 
-    size_t freeBeforeShrink = 0;
-    size_t totalGpuMem = 0;
-    ASSERT_EQ(cudaMemGetInfo(&freeBeforeShrink, &totalGpuMem), cudaSuccess);
+    size_t const physicalBeforeShrink = KvCacheIntrospection::gpuPhysicalBytes(*manager);
 
     EXPECT_TRUE(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/true));
     auto const shrunkQuota = manager->getQuota(kHotLevel);
     EXPECT_LT(shrunkQuota, initialQuota);
     EXPECT_LE(shrunkQuota, kShrinkTarget);
 
-    // Physical VMM chunks must have been released back to the CUDA driver.
-    size_t freeAfterShrink = 0;
-    ASSERT_EQ(cudaMemGetInfo(&freeAfterShrink, &totalGpuMem), cudaSuccess);
-    EXPECT_GT(freeAfterShrink, freeBeforeShrink);
+    // Physical VMM chunks must have been released back to the CUDA driver (not left cached in
+    // PooledPhysMemAllocator). Measured via manager-scoped introspection to avoid external GPU noise.
+    size_t const physicalAfterShrink = KvCacheIntrospection::gpuPhysicalBytes(*manager);
+    EXPECT_LT(physicalAfterShrink, physicalBeforeShrink);
+    EXPECT_EQ(physicalAfterShrink, shrunkQuota);
 
     // The ACTIVE cache's page indices and payload must be untouched.
     EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
@@ -2000,7 +1999,7 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         auto config = makeSplitColdGroupingConfig();
         config.cacheTiers[1] = HostCacheTierConfig{kQuota, kMaxQuota};
         auto manager = std::make_shared<KvCacheManager>(std::move(config));
-        auto const& storage = manager->storage();
+        auto& storage = manager->storage();
         CacheLevel const coldLevel{1};
         size_t const expectedMinQuota
             = static_cast<size_t>(storage.numPoolGroups(coldLevel).value()) * HostMem::sizeGranularity();
@@ -2011,6 +2010,13 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_FALSE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
 
+        // Stamp a low host slot and verify its CUDA host registration and payload survive shrink.
+        PoolGroupIndex const coldPg{0};
+        auto const coldSlotBytes = storage.slotSize(coldLevel, coldPg).at(PoolIndex{0});
+        auto const hostSlot0Addr
+            = std::get<MemAddress>(storage.slotAddress(coldLevel, coldPg, SlotId{0}, PoolIndex{0}));
+        std::memset(reinterpret_cast<void*>(hostSlot0Addr), 0x3C, coldSlotBytes);
+
         EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
         auto const minAchieved = manager->getQuota(coldLevel);
         EXPECT_GE(minAchieved, expectedMinQuota);
@@ -2018,6 +2024,18 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_LT(minAchieved, kMaxQuota);
         EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(coldLevel), minAchieved);
+
+        unsigned int hostFlags = 0;
+        EXPECT_EQ(cudaHostGetFlags(&hostFlags, reinterpret_cast<void*>(hostSlot0Addr)), cudaSuccess);
+        void* devTmp = nullptr;
+        ASSERT_EQ(cudaMalloc(&devTmp, coldSlotBytes), cudaSuccess);
+        FuncGuard devGuard([&] { cudaFree(devTmp); });
+        ASSERT_EQ(
+            cudaMemcpy(devTmp, reinterpret_cast<void const*>(hostSlot0Addr), coldSlotBytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+        std::vector<uint8_t> readBack(coldSlotBytes, 0);
+        ASSERT_EQ(cudaMemcpy(readBack.data(), devTmp, coldSlotBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_TRUE(std::all_of(readBack.begin(), readBack.end(), [](uint8_t b) { return b == 0x3C; }));
     }
 
     // Starting at one allocation unit creates a single prefix registration covering the min_slots

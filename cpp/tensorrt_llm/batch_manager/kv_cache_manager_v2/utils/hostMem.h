@@ -133,6 +133,15 @@ public:
     //! registration boundaries are settled before inspecting them.
     [[nodiscard]] size_t safeShrinkSize(size_t minSize);
 
+    //! Live shrink to `newSize` (<= mSize) in a single backing decommit pass without intermediate
+    //! commit-chunk boundaries, preserving every surviving registration below `newSize`.
+    void shrinkLive(size_t newSize);
+
+    //! Speculative synchronous grow to `newSize` (>= mSize). On failure (e.g. HostOOMError),
+    //! discards only the speculative tail and restores the pre-grow prefix size without poisoning
+    //! `mUsable` / `mFillFailure`, so existing slots stay usable and smaller retries can succeed.
+    void tryGrowSync(size_t newSize);
+
 private:
     friend class KvCacheIntrospection;
 
