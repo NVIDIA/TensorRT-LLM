@@ -955,15 +955,36 @@ class MistralLarge4Weights(ABC):
                 if local_comm is not None:
                     local_comm.Barrier()
                 rows = by_file.get(name)
+                local_err: Exception | None = None
                 if rows:
-                    with safe_open(str(fpath), framework="pt", device="cpu") as handle:
-                        for param, ckpt, index, transform, shard in rows:
-                            fill(param, ckpt, handle.get_slice(ckpt), index, transform, shard)
-                    if on_device:
-                        torch.cuda.synchronize()
+                    try:
+                        with safe_open(str(fpath), framework="pt", device="cpu") as handle:
+                            for param, ckpt, index, transform, shard in rows:
+                                fill(param, ckpt, handle.get_slice(ckpt), index, transform, shard)
+                        if on_device:
+                            torch.cuda.synchronize()
+                    except Exception as exc:
+                        if local_comm is None:
+                            raise
+                        local_err = exc
                 if local_comm is not None:
-                    local_comm.Barrier()
-                if local_rank == 0:
+                    errors = local_comm.allgather(
+                        None
+                        if local_err is None
+                        else (local_rank, type(local_err).__name__, str(local_err))
+                    )
+                    if local_rank == 0:
+                        _drop_page_cache(fpath)
+                    first_err = next((e for e in errors if e is not None), None)
+                    if first_err is not None:
+                        if local_err is not None:
+                            raise local_err
+                        failed_rank, err_type, err_msg = first_err
+                        raise RuntimeError(
+                            f"Local rank {failed_rank} failed while loading shard {name}: "
+                            f"{err_type}: {err_msg}"
+                        )
+                elif local_rank == 0:
                     _drop_page_cache(fpath)
         # Every source has landed: rearrange each expert in place, one at a time.
         for entry in self._entries(d):
