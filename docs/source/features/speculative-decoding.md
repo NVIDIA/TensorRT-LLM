@@ -640,7 +640,11 @@ SM103 with DeepSeek-V4.1 Modeling V2. The default is `0`. The executor runs
 the first step normally and replays up to seven follow-up steps in one CUDA
 graph launch. Each follow-up uses the previous step's accepted tokens and
 drafts. The executor reserves KV capacity before launching the group and
-reclaims unused capacity when it reads the results.
+reclaims unused capacity when it reads the results. The first token is
+published through the ordinary overlap scheduler before multi-step replay
+starts. After a replay, the sampler stages the final tokens and the group's
+combined offset for the next forward while the executor commits the saved
+per-step results in order.
 
 The graph is eligible when `max_batch_size=1` and the active request uses
 non-streaming greedy sampling, ignores EOS, and has no stop sequences. It

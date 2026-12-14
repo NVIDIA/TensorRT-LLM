@@ -853,6 +853,10 @@ class BatchState:
     # sampler event has been synchronized (_take_capturable_guided_failures);
     # None until then.
     guided_failures: Optional[List[Tuple[int, str]]] = None
+    # Earlier samples in a DSpark graph group. The final sample provides the
+    # next forward's inputs, with its device offset covering the whole group.
+    multistep_prefix: tuple[SampleStateSpec, ...] = ()
+    multistep_reservation: int = 0
 
 
 @dataclasses.dataclass
@@ -10468,6 +10472,7 @@ class PyExecutor:
                                              for_recompute=True)
 
                 gpu_forward_events_from_perf_pool = False
+                sample_state = None
                 multistep_reservation = 0
                 multistep_samples = []
                 # Per-iteration scope labels for torch.profiler. The
@@ -10630,6 +10635,8 @@ class PyExecutor:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
                     try:
+                        if self.previous_batch.multistep_prefix:
+                            self._harvest_multistep_prefix(self.previous_batch)
                         self._update_requests(self.previous_batch.sample_state)
                     finally:
                         if not self.is_shutdown:
@@ -10800,6 +10807,12 @@ class PyExecutor:
                             fwd_timing.start_time, fwd_timing.end_time,
                             sample_timing.start_time, sample_timing.end_time)
 
+                    multistep_prefix = ()
+                    if multistep_samples:
+                        assert sample_state is not None
+                        multistep_prefix = (sample_state,
+                                            *multistep_samples[:-1])
+                        sample_state = multistep_samples[-1]
                     self.previous_batch = BatchState(
                         scheduled_requests=scheduled_batch,
                         sample_state=sample_state,
@@ -10812,11 +10825,10 @@ class PyExecutor:
                         gpu_forward_end_event=gpu_forward_end,
                         gpu_forward_events_from_perf_pool=
                         gpu_forward_events_from_perf_pool,
-                        guided_batch_id=self._capturable_guided_batch_id())
-                    if multistep_samples:
-                        self._finish_multistep_decode(sample_state,
-                                                      multistep_samples,
-                                                      multistep_reservation)
+                        guided_batch_id=self._capturable_guided_batch_id(),
+                        multistep_prefix=multistep_prefix,
+                        multistep_reservation=multistep_reservation
+                        if multistep_prefix else 0)
                 elif not can_queue_this_rank:
                     # If the batch is empty on this rank, we need to clear the previous batch.
                     self.previous_batch = None
@@ -10858,13 +10870,18 @@ class PyExecutor:
                 or self.enable_kv_cache_events
                 or self.speculation_gate is not None
                 or self.previous_batch is None or batch.context_requests
-                or len(batch.generation_requests) != 1
-                or not isinstance(self.sampler, SpecSampler)
-                or self.runtime_draft_len == 0
-                or self.runtime_draft_len != self.max_draft_len):
+                # Let the normal overlap path publish the prefill's first token.
+                or self.previous_batch.scheduled_requests.context_requests or
+                len(batch.generation_requests) != 1 or
+                not isinstance(self.sampler, SpecSampler) or
+                self.sampler.spec_step_fold is not None or
+                self.runtime_draft_len == 0 or self.runtime_draft_len
+                != self.max_draft_len):
             return 0
         request = batch.generation_requests[0]
         width = self.runtime_draft_len + 1
+        # A pending group may advance by its full width before this graph runs.
+        lookahead = (9 + len(self.previous_batch.multistep_prefix)) * width
         room = max_token_room(request, self.max_seq_len)
         if (request.state != LlmRequestState.GENERATION_IN_PROGRESS
                 or request.is_dummy or request.streaming
@@ -10874,7 +10891,7 @@ class PyExecutor:
                 or request.py_return_generation_logits
                 or request.py_return_log_probs or request.py_additional_outputs
                 or self.previous_batch.sample_state.requests != [request]
-                or room <= 9 * width
+                or room <= lookahead
                 or not OneModelSamplingParams.of_request(request).is_greedy):
             return 0
         graphs = self.model_engine.cuda_graph_runner
@@ -10882,7 +10899,7 @@ class PyExecutor:
             return 0
         threshold = graphs.short_long_seq_len_threshold
         n = request.get_num_tokens(0)
-        if threshold is not None and n <= threshold < n + 9 * width:
+        if threshold is not None and n <= threshold < n + lookahead:
             return 0
 
         extra = 7 * width
@@ -10939,29 +10956,25 @@ class PyExecutor:
         chain.replay()
         logger.info_once("DSpark multi-step CUDA graph launched",
                          key="dspark_multistep_graph_launched")
-        return self.sampler.multistep_samples(sample_state, chain.rows)
+        return self.sampler.multistep_samples(sample_state, chain.rows,
+                                              batch_outputs,
+                                              chain.accepted_total)
 
-    def _finish_multistep_decode(self, first: SampleStateSpec,
-                                 followups: list[SampleStateSpec],
-                                 reservation: int) -> None:
-        """Harvest the group before the scheduler can reuse its request's KV or graph inputs."""
-        assert self.previous_batch is not None
+    def _harvest_multistep_prefix(self, batch: BatchState) -> None:
+        """Commit the other group steps after staging the next forward."""
+        first = batch.multistep_prefix[0]
         request = first.requests[0]
         width = first.runtime_draft_len + 1
-        assert reservation == len(followups) * width
-        # The final step goes through the usual generation update. Reclaim the
-        # rejected slots of the other steps from the group's single reservation.
+        assert batch.multistep_reservation == len(
+            batch.multistep_prefix) * width
         unused = 0
-        for state in [first, *followups[:-1]]:
+        for state in batch.multistep_prefix:
             self._update_requests(state)
             unused += width - int(state.host.new_tokens_lens[0])
-        self._update_requests(followups[-1])
+        self._wait_for_model_engine_input_copy()
         self.kv_cache_manager.release_generation_graph(request, unused)
-        self._commit_kv_cache_stats(self.previous_batch.scheduled_requests)
-        self._process_previous_batch()
-        self.perf_manager.compute_batch_gpu_times(
-            self.previous_batch.scheduled_requests.all_requests())
-        self.previous_batch = None
+        batch.multistep_prefix = ()
+        batch.multistep_reservation = 0
 
     def _update_v2_generation_resources(
             self, scheduled_requests: ScheduledRequests) -> None:
