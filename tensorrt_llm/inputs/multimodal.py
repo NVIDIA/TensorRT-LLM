@@ -1193,6 +1193,8 @@ class MultimodalParams:
                     return None
                 from tensorrt_llm._torch.shared_tensor import \
                     SharedTensorContainer
+                from tensorrt_llm._torch.shared_tensor.shared_tensor import \
+                    _SharedTensorRebuildMethodRegistry
 
                 # References to one embedding index alias a single one-shot export.
                 resolved = kwargs["resolved"]
@@ -1204,7 +1206,10 @@ class MultimodalParams:
                         else:
                             container = SharedTensorContainer.from_dict(
                                 input_data)
-                            resolved[key] = None
+                            if (container.method_key ==
+                                    _SharedTensorRebuildMethodRegistry.
+                                    REBUILD_CPU):
+                                resolved[key] = None
                             resolved[key] = container.get_local_view()
                     except (KeyError, OSError, RuntimeError, TypeError,
                             ValueError) as exc:

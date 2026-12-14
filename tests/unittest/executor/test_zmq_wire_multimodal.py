@@ -295,6 +295,7 @@ def test_encoder_only_result_publishes_all_external_tensors() -> None:
     assert worker_publish_responses(worker, [ZmqStepResponse(89, 89, result=result)], mode="strict")
     (raw,) = queue.sent
     (response,) = proxy_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(response, ZmqStepResponse)
     assert response.result.is_final and response.result.is_request_done
     assert response.result.mm_embedding_handles == handles
     assert response.result.mrope_position_ids_handle == ids
@@ -535,6 +536,7 @@ def test_result_requires_frontend_opt_in_and_releases_rejected_export(
     assert worker_publish_responses(worker, responses, mode="strict")
     rejected, sibling = proxy_decode_raw_frame(queue.sent[0], queue.hmac_key)
     assert "frontend did not opt in" in rejected.error_msg
+    assert isinstance(sibling, ZmqStepResponse)
     assert sibling.result.output_token_ids == [[41]]
     assert released == [handle]
 
@@ -1055,6 +1057,52 @@ def test_base_worker_submit_failure_releases_unopened_multimodal_handles(
         worker.submit(req)
     assert released == [handle]
 
+    # Disaggregated-only context request (multimodal_params=None) also releases exports on failure.
+    released.clear()
+    dp_handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    dp_req = _request(
+        dp=DisaggregatedParams(
+            request_type="context_only", multimodal_embedding_handles=[dp_handle]
+        ),
+        request_id=602,
+    )
+    with pytest.raises(ValueError, match="max_seq_len"):
+        worker.submit(dp_req)
+    assert released == [dp_handle]
+
+    # Aliased handle in both multimodal_params and disaggregated_params is released exactly once.
+    released.clear()
+    shared = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    alias_req = _request(
+        MultimodalParams(multimodal_data={"multimodal_embedding": [shared]}),
+        dp=DisaggregatedParams(request_type="context_only", multimodal_embedding_handles=[shared]),
+        request_id=603,
+    )
+    with pytest.raises(ValueError, match="max_seq_len"):
+        worker.submit(alias_req)
+    assert released == [shared]
+
+    # When to_tensor() consumes an aliased handle before enqueue fails, dp must not double-release.
+    released.clear()
+    consumed = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    consumed_req = _request(
+        MultimodalParams(multimodal_data={"multimodal_embedding": [consumed]}),
+        dp=DisaggregatedParams(
+            request_type="context_only", multimodal_embedding_handles=[consumed]
+        ),
+        request_id=604,
+    )
+
+    def _enqueue_after_to_tensor(r: GenerationRequest) -> int:
+        assert r.multimodal_params is not None
+        r.multimodal_params.to_tensor("multimodal_data")
+        raise ValueError("engine enqueue boom")
+
+    worker._enqueue_request = _enqueue_after_to_tensor
+    with pytest.raises(ValueError, match="engine enqueue boom"):
+        worker.submit(consumed_req)
+    assert released == []
+
 
 def test_local_handle_in_multimodal_embedding_materializes_by_value() -> None:
     tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
@@ -1087,7 +1135,7 @@ def test_local_handle_in_multimodal_embedding_materializes_by_value() -> None:
     )
     assert SharedTensorContainer.from_dict(handle2).get_local_view() is tensor2
 
-    # Verify async on_drop releases the restored local token instead of leaking it in the store.
+    # Verify async on_drop restores the local token back into the same-process registry.
     class _AsyncDropSender:
         def __init__(self) -> None:
             self.on_drop = None
@@ -1108,8 +1156,7 @@ def test_local_handle_in_multimodal_embedding_materializes_by_value() -> None:
     )
     assert async_sender.on_drop is not None
     async_sender.on_drop()
-    with pytest.raises(RuntimeError, match="missing from same-process registry"):
-        SharedTensorContainer.from_dict(handle3).get_local_view()
+    assert SharedTensorContainer.from_dict(handle3).get_local_view() is tensor3
 
     # Verify strict encode failure releases rolled-back local token while auto preserves it.
     tensor4 = torch.full((2, 2), 11.0)

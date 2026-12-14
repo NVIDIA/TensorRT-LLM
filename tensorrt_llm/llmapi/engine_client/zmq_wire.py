@@ -637,17 +637,18 @@ def proxy_send_request(
                 handles.append(h)
     export_lock = threading.Lock() if (handles or local_handles) else None
 
-    def _release_exports() -> None:
+    def _release_exports(*, include_local: bool = True) -> None:
         if export_lock is not None:
             with export_lock:
                 while handles:
                     handle = handles.pop()
                     if is_external_tensor_handle(handle):
                         release_external_tensor_handle(handle)
-                while local_handles:
-                    handle = local_handles.pop()
-                    if is_external_tensor_handle(handle):
-                        release_external_tensor_handle(handle)
+                if include_local:
+                    while local_handles:
+                        handle = local_handles.pop()
+                        if is_external_tensor_handle(handle):
+                            release_external_tensor_handle(handle)
 
     if mode == "off":
         return False
@@ -790,9 +791,10 @@ def proxy_send_request(
 
             def _cleanup_on_drop() -> None:
                 # Asynchronous drop happens after proxy_send_request already returned True,
-                # so neither strict nor auto mode will fall back to pickle; reclaim restored handles.
+                # so neither strict nor auto mode will fall back to pickle; reclaim restored
+                # IPC handles while keeping rolled-back same-process REBUILD_LOCAL tokens intact.
                 _cleanup_on_unsent(release_restored=True)
-                _release_exports()
+                _release_exports(include_local=False)
 
             sent = 0
             try:

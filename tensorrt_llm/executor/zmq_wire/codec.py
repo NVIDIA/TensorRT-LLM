@@ -2206,16 +2206,18 @@ def encode_generation_requests(
         )
         encoded = True
     finally:
-        if not encoded:
-            unlink_untracked_shm(written_shm)
-            written_shm = []
-            rollback_journal.rollback()
-        _UNTRACKED_SHM.locations = outer_shm
-        if outer_shm is not None:
-            outer_shm.extend(written_shm)
-        _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
-        if encoded and outer_journal is not None:
-            outer_journal.extend(rollback_journal)
+        try:
+            if not encoded:
+                unlink_untracked_shm(written_shm)
+                written_shm = []
+                rollback_journal.rollback()
+        finally:
+            _UNTRACKED_SHM.locations = outer_shm
+            if outer_shm is not None:
+                outer_shm.extend(written_shm)
+            _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
+            if encoded and outer_journal is not None:
+                outer_journal.extend(rollback_journal)
     return cmsg
 
 
@@ -4846,15 +4848,17 @@ def encode_step_responses_bytes(
         encoded = True
         return out
     finally:
-        _UNTRACKED_SHM.locations = outer_shm
-        if encoded and outer_shm is not None:
-            outer_shm.extend(written_shm)
-        elif not encoded:
-            unlink_untracked_shm(written_shm)
-            rollback_journal.rollback()
-        _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
-        if encoded and outer_journal is not None:
-            outer_journal.extend(rollback_journal)
+        try:
+            if not encoded:
+                unlink_untracked_shm(written_shm)
+                rollback_journal.rollback()
+        finally:
+            _UNTRACKED_SHM.locations = outer_shm
+            if encoded and outer_shm is not None:
+                outer_shm.extend(written_shm)
+            _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
+            if encoded and outer_journal is not None:
+                outer_journal.extend(rollback_journal)
 
 
 def encode_step_responses(
@@ -4926,15 +4930,17 @@ def encode_step_responses(
         encoded = True
         return out
     finally:
-        _UNTRACKED_SHM.locations = outer_shm
-        if encoded and outer_shm is not None:
-            outer_shm.extend(written_shm)
-        elif not encoded:
-            unlink_untracked_shm(written_shm)
-            rollback_journal.rollback()
-        _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
-        if encoded and outer_journal is not None:
-            outer_journal.extend(rollback_journal)
+        try:
+            if not encoded:
+                unlink_untracked_shm(written_shm)
+                rollback_journal.rollback()
+        finally:
+            _UNTRACKED_SHM.locations = outer_shm
+            if encoded and outer_shm is not None:
+                outer_shm.extend(written_shm)
+            _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
+            if encoded and outer_journal is not None:
+                outer_journal.extend(rollback_journal)
 
 
 # ============================================================================

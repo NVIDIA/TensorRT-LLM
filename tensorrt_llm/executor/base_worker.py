@@ -943,6 +943,15 @@ class BaseWorker(GenerationExecutor):
                 request, "_accepts_external_tensor_results", False):
             external_tensor_clients.add(client_id)
 
+        mm_handle_ids: set[int] = set()
+        if (request.multimodal_params is not None
+                and request.disaggregated_params is not None):
+            from .zmq_wire.tensor_handles import \
+                _collect_external_tensor_handles
+            mm_handle_ids.update(
+                id(h) for h in _collect_external_tensor_handles(
+                    request.multimodal_params.multimodal_data))
+
         enqueued = False
         try:
             request_id = self._enqueue_request(request)
@@ -951,6 +960,20 @@ class BaseWorker(GenerationExecutor):
             if not enqueued:
                 if request.multimodal_params is not None:
                     request.multimodal_params.release_handles()
+                if request.disaggregated_params is not None:
+                    from .zmq_wire.tensor_handles import (
+                        _collect_external_tensor_handles,
+                        release_external_tensor_handle)
+
+                    dp = request.disaggregated_params
+                    for h in _collect_external_tensor_handles(
+                            getattr(dp, "multimodal_embedding_handles", None),
+                            getattr(dp, "mrope_position_ids_handle", None),
+                            getattr(dp, "mrope_position_deltas_handle", None),
+                    ):
+                        if id(h) not in mm_handle_ids:
+                            mm_handle_ids.add(id(h))
+                            release_external_tensor_handle(h)
                 self._results.pop(client_id, None)
                 if origins is not None:
                     origins.pop(client_id, None)
