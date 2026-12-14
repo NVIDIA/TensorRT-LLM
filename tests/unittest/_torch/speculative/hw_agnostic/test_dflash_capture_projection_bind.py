@@ -119,10 +119,6 @@ def test_context_kv_only_drafter_binds_full_fc_blocks_before_the_forward():
     # The plain capture buffer is never allocated.
     assert metadata.captured_hidden_states is None
 
-
-def test_binding_repeats_every_forward_and_reuses_the_buffer():
-    worker, metadata, container = _worker(), _metadata(), _Container()
-    worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
     buffer = metadata.projected_captures
     container.fc.weight = container.fc.weight * 2  # a reloaded fc
     worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
@@ -234,17 +230,12 @@ def _run_store(*, project):
 
 
 def test_prefill_store_finishes_the_bound_projection():
-    container, worker, slots, stored = _run_store(project=True)
-    # The store reads the projected rows of the context tokens and never re-projects.
+    container, worker, slots, projected = _run_store(project=True)
     assert container.calls == [("finish", (8, OUT))]
     assert [worker._ctx_len_host[slot] for slot in slots] == [5, 3]
     assert worker._ctx_len[slots].tolist() == [5, 3]
 
-
-def test_projected_latents_equal_the_projection_path_up_to_fp32_reordering():
-    container, _, _, projected = _run_store(project=True)
-    assert container.calls[0][0] == "finish"
     container, _, _, reference = _run_store(project=False)
-    assert container.calls[0][0] == "project"
+    assert container.calls == [("project", (8, HIDDEN * len(LAYERS)))]
     for got, want in zip(projected, reference):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)

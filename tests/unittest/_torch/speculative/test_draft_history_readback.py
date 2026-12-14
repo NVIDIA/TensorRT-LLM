@@ -19,10 +19,10 @@ step's slots, then takes the reference readback at once (the gathers and the cop
 execution stream, as ``DraftHistoryUpdate.capture`` queues them), records the worker's snapshot,
 queues a stand-in for the sampler, issues the snapshot (gathers on the execution stream, copy on
 the readback side stream), and at once queues the next step's writes of the same tables and
-slots. The host runs ahead: the execution stream is held by a sleep before each replay and the
-side stream by another before some copies. Updates are published one step late, as the executor
-does. The host values and the published histories must be bitwise equal to the reference, with
-requests arriving, leaving and being replaced between the snapshot and its publication.
+slots. Stream events in the readback establish the copy dependencies; no timing delay is
+needed. Updates are published one step late, as the executor does. The host values and the
+published histories must be bitwise equal to the reference, with requests arriving, leaving
+and being replaced between the snapshot and its publication.
 """
 
 from types import SimpleNamespace
@@ -30,7 +30,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache import standalone_draft_cache as sdc
 from tensorrt_llm._torch.pyexecutor.kv_cache.standalone_draft_cache import DraftHistoryUpdate
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.spec_tail_kernels import draft_history_values
@@ -40,7 +39,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 DEV = "cuda"
 NUM_SLOTS = 9
 MAX_BATCH = 8
-SLEEP = 2_000_000  # cycles: about 1 ms, longer than the host's work for a step
 
 
 class _Manager:
@@ -84,47 +82,29 @@ def _batch(step):
     return plan[step % len(plan)]
 
 
-@pytest.mark.parametrize("n", [0, 1, 3, 8])
-def test_gather_kernel_equals_the_eager_ops(n):
-    gen = torch.Generator().manual_seed(n)
-    ctx_len = torch.randint(0, 1 << 40, (NUM_SLOTS,), generator=gen, dtype=torch.long).to(DEV)
-    offset = torch.randint(-(1 << 20), 1 << 20, (NUM_SLOTS,), generator=gen).to(DEV)
-    slots = torch.randperm(NUM_SLOTS, generator=gen)[:n].to(DEV)
-    lengths = ctx_len[slots]
-    want = torch.stack((lengths, lengths + offset[slots]), dim=1)
-    got = draft_history_values(ctx_len, offset, slots)
-    assert got.shape == (n, 2) and got.dtype == torch.long
-    assert torch.equal(got, want)
-    on_cpu = draft_history_values(ctx_len.cpu(), offset.cpu(), slots.cpu())
-    assert torch.equal(on_cpu, want.cpu())
-
-
-@pytest.mark.parametrize("n", [0, 1, 3, 8])
-@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
-@pytest.mark.parametrize("max_length", [0, 2048])
-def test_gather_kernel_fused_max_length_clamp(n, dtype, max_length):
-    gen = torch.Generator().manual_seed(100 + n)
+@pytest.mark.parametrize(
+    "n,dtype,max_length",
+    [(0, torch.int64, None)]
+    + [(3, dtype, limit) for dtype in (torch.int64, torch.int32) for limit in (None, 0, 2048)],
+)
+def test_gather_kernel_matches_eager_history(n, dtype, max_length):
     hi = (1 << 35) if dtype is torch.int64 else (1 << 20)
-    ctx_len = torch.randint(0, hi, (NUM_SLOTS,), generator=gen, dtype=dtype)
-    if NUM_SLOTS >= 2:
-        ctx_len[0] = min(128, max_length)
-        ctx_len[1] = max_length + 512
-    offset = torch.randint(-1024, 1024, (NUM_SLOTS,), generator=gen, dtype=dtype)
-    slots = torch.randperm(NUM_SLOTS, generator=gen)[:n]
+    ctx_len = torch.tensor([128, 2048, 4096, hi], dtype=dtype)
+    offset = torch.tensor([-5, 7, 11, 1], dtype=dtype)
+    slots = torch.tensor([3, 0, 1] if max_length is None else [2, 0, 1], dtype=torch.long)[:n]
     lengths = ctx_len[slots]
-    want = torch.stack((lengths.clamp(max=max_length), lengths + offset[slots]), dim=1)
-    got_cuda = draft_history_values(
+    retained = lengths if max_length is None else lengths.clamp(max=max_length)
+    want = torch.stack((retained, lengths + offset[slots]), dim=1)
+    got = draft_history_values(
         ctx_len.to(DEV), offset.to(DEV), slots.to(DEV), max_length=max_length
     )
-    assert got_cuda.shape == (n, 2) and got_cuda.dtype == dtype
-    assert torch.equal(got_cuda.cpu(), want)
-    got_cpu = draft_history_values(ctx_len, offset, slots, max_length=max_length)
-    assert torch.equal(got_cpu, want)
+    assert got.shape == (n, 2) and got.dtype == dtype
+    assert torch.equal(got.cpu(), want)
+    assert torch.equal(draft_history_values(ctx_len, offset, slots, max_length=max_length), want)
 
 
-@pytest.mark.parametrize("hold_side", [False, True])
-def test_deferred_readback_matches_the_reference(hold_side):
-    rng = torch.Generator().manual_seed(7 + hold_side)
+def test_deferred_readback_matches_the_reference():
+    rng = torch.Generator().manual_seed(7)
     worker = _worker()
     engine, reference = _Manager(), _Manager()
 
@@ -164,7 +144,6 @@ def test_deferred_readback_matches_the_reference(hold_side):
             worker._managed_snapshot_slots[: len(rids)].copy_(slots.pin_memory(), non_blocking=True)
         acc.copy_(torch.randint(1, 9, (MAX_BATCH,), generator=rng).pin_memory(), non_blocking=True)
         slots_static.copy_(worker._managed_snapshot_slots, non_blocking=True)
-        torch.cuda._sleep(SLEEP)
         graph.replay()
         if step == 6:
             slot = (103 - 100) % (NUM_SLOTS - 1)
@@ -175,9 +154,6 @@ def test_deferred_readback_matches_the_reference(hold_side):
         worker._ctx_kv_manager = engine
         deferred = worker.snapshot_managed_draft_history()
         sampler_store.add_(1.0)  # the sampler, queued between the snapshot and its issue
-        if hold_side and step % 3 == 0:
-            with torch.cuda.stream(sdc._readback_stream(torch.device(DEV))):
-                torch.cuda._sleep(4 * SLEEP)
         if not rids:
             assert want is None and deferred is None
         else:

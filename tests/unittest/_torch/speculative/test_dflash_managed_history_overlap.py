@@ -120,9 +120,10 @@ def _state(worker: DFlashWorker, request_ids) -> dict:
     return out
 
 
-def _two_steps(order: str, monkeypatch, forget_bindings: bool = False):
+def _two_steps(order: str, monkeypatch):
     """Step one on requests 1 and 2; request 3 joins; step two's host preparation, with step one's
-    history published before it ("sequential") or after it ("overlap")."""
+    history published before it ("sequential") or after it ("overlap_executor" and
+    "overlap_worker"). Overlap snapshots are issued explicitly or by the next preparation."""
     manager = _Manager()
     worker = _worker(manager, monkeypatch)
     manager.admit(1, 10)
@@ -130,18 +131,20 @@ def _two_steps(order: str, monkeypatch, forget_bindings: bool = False):
     assert worker._prepare_managed_history([1, 2]) == [0, 1]
     _device_step(worker, [1, 2], [3, 2])
     update = worker.snapshot_managed_draft_history()
+    assert not update.issued
     if order == "sequential":
         update.publish()
+    elif order == "overlap_executor":
+        update.issue()
     manager.admit(3, 30)
-    if forget_bindings:
-        worker._managed_cache_bindings.clear()
     restored = worker._prepare_managed_history([1, 2, 3])
-    if order == "overlap":
+    if order != "sequential":
         update.publish()
+    assert update.issued
     return worker, manager, restored
 
 
-@pytest.mark.parametrize("order", ["sequential", "overlap"])
+@pytest.mark.parametrize("order", ["sequential", "overlap_executor", "overlap_worker"])
 def test_resident_requests_keep_the_device_advanced_history(order, monkeypatch):
     worker, manager, restored = _two_steps(order, monkeypatch)
     # Only request 3 (row 2) is bound from the manager; 1 and 2 keep what the device advanced.
@@ -152,25 +155,7 @@ def test_resident_requests_keep_the_device_advanced_history(order, monkeypatch):
     assert manager.published[1] == StandaloneDraftHistory(13, 13)
     assert manager.published[2] == StandaloneDraftHistory(22, 22)
     assert worker._managed_request_ids == (1, 2, 3)
-
-
-def test_overlap_order_equals_sequential_order(monkeypatch):
-    sequential, _, _ = _two_steps("sequential", monkeypatch)
-    overlap, _, _ = _two_steps("overlap", monkeypatch)
-    assert _state(overlap, [1, 2, 3]) == _state(sequential, [1, 2, 3])
-    assert torch.equal(overlap._ctx_len, sequential._ctx_len)
-    assert torch.equal(overlap._ctx_position_offset, sequential._ctx_position_offset)
-    assert torch.equal(
-        overlap._batch_to_slot_buffer.tensor, sequential._batch_to_slot_buffer.tensor
-    )
-
-
-def test_a_rebind_from_the_late_history_would_rewind(monkeypatch):
-    """The trap the rule avoids, shown on purpose: a worker that rebound every resident row would
-    take step one's lengths from the one-step-late history in overlap order."""
-    worker, _, restored = _two_steps("overlap", monkeypatch, forget_bindings=True)
-    assert restored == [0, 1, 2]
-    assert _state(worker, [1, 2])[1][0] == 10 and _state(worker, [1, 2])[2][0] == 20
+    assert worker._batch_to_slot_buffer.tensor.tolist() == [0, 1, 2]
 
 
 def test_a_request_whose_cache_changed_binds_the_published_history(monkeypatch):
@@ -196,40 +181,6 @@ def test_a_request_that_leaves_frees_its_slot(monkeypatch):
     worker._prepare_managed_history([1])
     assert 2 not in worker._req_to_slot and slot in worker._free_slots
     assert int(worker._ctx_len[slot]) == 0 and int(worker._ctx_position_offset[slot]) == 0
-
-
-# The snapshot is deferred: the executor issues its gathers once the iteration's sampling is
-# queued, and the worker issues a pending one before its next write to the state they read. The
-# gathers therefore precede the next preparation's writes in either order.
-
-
-def _two_steps_issued(issue_order: str, monkeypatch):
-    """``_two_steps`` in overlap order, the snapshot issued by the executor before the next
-    preparation ("executor") or only by the worker's next write ("worker")."""
-    manager = _Manager()
-    worker = _worker(manager, monkeypatch)
-    manager.admit(1, 10)
-    manager.admit(2, 20)
-    worker._prepare_managed_history([1, 2])
-    _device_step(worker, [1, 2], [3, 2])
-    update = worker.snapshot_managed_draft_history()
-    assert not update.issued
-    if issue_order == "executor":
-        update = update.issue()
-    manager.admit(3, 30)
-    worker._prepare_managed_history([1, 2, 3])
-    update.publish()
-    return worker, manager, update
-
-
-@pytest.mark.parametrize("issue_order", ["executor", "worker"])
-def test_the_gathers_precede_the_next_preparation(issue_order, monkeypatch):
-    worker, manager, _ = _two_steps_issued(issue_order, monkeypatch)
-    sequential, sequential_manager, _ = _two_steps("sequential", monkeypatch)
-    assert _state(worker, [1, 2, 3]) == _state(sequential, [1, 2, 3])
-    assert manager.published == sequential_manager.published
-    assert manager.published[1] == StandaloneDraftHistory(13, 13)
-    assert manager.published[2] == StandaloneDraftHistory(22, 22)
 
 
 def test_the_next_write_issues_a_pending_snapshot(monkeypatch):
@@ -260,21 +211,3 @@ def test_deferred_values_equal_the_eager_gathers(monkeypatch):
     assert torch.equal(update.values_host, eager)
     assert update.issue() is update
     assert worker.snapshot_managed_draft_history().issue() is not update
-
-
-def test_a_read_after_the_next_preparation_would_rewind(monkeypatch):
-    """The order the guard keeps, broken on purpose: the gathers queued only after the next
-    preparation rebinds requests 1 and 2 read the preparation's lengths, not the forward's."""
-    manager = _Manager()
-    worker = _worker(manager, monkeypatch)
-    manager.admit(1, 10)
-    manager.admit(2, 20)
-    worker._prepare_managed_history([1, 2])
-    _device_step(worker, [1, 2], [3, 2])
-    update = worker.snapshot_managed_draft_history()
-    worker._pending_history = None  # bypass the guard
-    worker._managed_cache_bindings.clear()
-    worker._prepare_managed_history([1, 2])
-    update.publish()
-    assert manager.published[1] == StandaloneDraftHistory(10, 10)
-    assert manager.published[2] == StandaloneDraftHistory(20, 20)

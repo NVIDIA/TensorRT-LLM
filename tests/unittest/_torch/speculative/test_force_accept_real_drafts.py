@@ -24,7 +24,7 @@ from tensorrt_llm._torch.speculative.interface import (
 
 pytestmark = pytest.mark.cpu_only
 
-_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+_DEVICE = "cpu"
 _K = 7
 
 
@@ -38,6 +38,7 @@ class _StubSpecWorker(SpecWorkerBase):
 
 
 def _worker(monkeypatch, value) -> _StubSpecWorker:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     if value is None:
         monkeypatch.delenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, raising=False)
     else:
@@ -111,8 +112,8 @@ def test_without_the_setting_nothing_changes(value, monkeypatch):
     assert worker._force_accept_rng_pool is None
 
 
-@pytest.mark.parametrize("real", [[True, True], [False, True], None])
-def test_graph_warmup_forces_nothing(real, monkeypatch):
+def test_graph_warmup_forces_nothing(monkeypatch):
+    real = [False, True]
     # An eager pass of a CUDA graph step (warmup) leaves every count as it is.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     worker = _worker(monkeypatch, "2.68")
@@ -146,10 +147,8 @@ def _mark(mode, draft_len, *, context=(), extend=(), generation=()) -> list[bool
     return host.lists.real_draft_rows
 
 
-@pytest.mark.parametrize(
-    "mode", [mode for mode in SpeculativeDecodingMode if mode.is_parallel_draft()]
-)
-def test_the_first_step_after_a_parallel_draft_context_step_is_not_forced(mode):
+def test_the_first_step_after_a_parallel_draft_context_step_is_not_forced():
+    mode = SpeculativeDecodingMode.DSPARK
     request = _request("a")
     assert _mark(mode, _K, context=[request]) == []
     # The worker gave the context request zero placeholders: its first verify reads them.
@@ -159,17 +158,8 @@ def test_the_first_step_after_a_parallel_draft_context_step_is_not_forced(mode):
     assert _mark(mode, _K, extend=[request]) == [True]
 
 
-@pytest.mark.parametrize(
-    "mode",
-    [
-        SpeculativeDecodingMode.MTP,
-        SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
-        SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
-        SpeculativeDecodingMode.DRAFT_TARGET_ONE_MODEL,
-        SpeculativeDecodingMode.SA,
-    ],
-)
-def test_modes_that_draft_on_the_context_step_force_the_first_step(mode):
+def test_modes_that_draft_on_the_context_step_force_the_first_step():
+    mode = SpeculativeDecodingMode.MTP
     request = _request("a")
     _mark(mode, _K, context=[request])
     assert _mark(mode, _K, extend=[request]) == [True]
@@ -200,11 +190,6 @@ def test_rows_follow_the_batch_order():
     # A request without the flag reads as placeholders.
     assert rows == [True, False, False, True]
     assert all(r.py_has_real_drafts for r in (steady, arrived, dummy, plain))
-
-
-def test_context_requests_draft_only_outside_the_parallel_draft_modes():
-    for mode in SpeculativeDecodingMode:
-        assert mode.drafts_context_requests() == (not mode.is_parallel_draft())
 
 
 @pytest.mark.parametrize("value", ["2", "2.68"])

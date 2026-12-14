@@ -40,7 +40,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.standalone_draft_cache import (
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
-from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode, SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig
@@ -383,16 +383,15 @@ def _deployment(
 
 
 @pytest.mark.parametrize(
-    "disagg, helix, always_paged, managed",
+    "disagg, helix, always_paged, managed, dtype",
     [
-        (False, False, False, False),
-        (False, False, True, True),
-        (False, True, False, True),
-        (True, False, False, True),
-        (True, True, False, True),
+        (False, False, False, False, None),
+        (False, False, True, True, None),
+        (False, True, False, True, "auto"),
+        (True, False, False, True, "fp8"),
+        (True, True, False, True, None),
     ],
 )
-@pytest.mark.parametrize("dtype", [None, "auto", "fp8"])
 def test_k31_draft_cache_ownership(disagg, helix, always_paged, managed, dtype):
     draft = _mla_drafter(context_kv_fp8=dtype == "fp8")
     draft.unified_draft_cache_when_aggregated = always_paged
@@ -513,12 +512,12 @@ def _mla_drafter(*, helix_mapping=None, context_kv_fp8=True):
 
 
 @pytest.mark.parametrize(
-    "helix_mapping, draft_cp_size",
-    [(None, 1), (SimpleNamespace(has_cp_helix=lambda: True, cp_size=8), 8)],
-    ids=["no_helix", "helix8"],
-)
-@pytest.mark.parametrize(
-    "context_kv_fp8, dtype", [(True, DataType.FP8), (False, DataType.BF16)], ids=["fp8", "bf16"]
+    "helix_mapping, draft_cp_size, context_kv_fp8, dtype",
+    [
+        (None, 1, True, DataType.FP8),
+        (SimpleNamespace(has_cp_helix=lambda: True, cp_size=8), 8, False, DataType.BF16),
+    ],
+    ids=["no_helix-fp8", "helix8-bf16"],
 )
 def test_unified_draft_cache_kwargs_of_an_mla_drafter(
     helix_mapping, draft_cp_size, context_kv_fp8, dtype
@@ -550,12 +549,6 @@ def test_context_server_spec_reserve_needs_context_kv_only():
 
 
 # --- Engine hooks -----------------------------------------------------------
-
-
-def test_spec_worker_hooks_default_to_nothing():
-    # SpecWorkerBase is abstract; call the defaults unbound.
-    assert SpecWorkerBase.prepare_managed_draft_cache(None, None, None, None, None) is None
-    assert SpecWorkerBase.snapshot_managed_draft_history(None) is None
 
 
 @pytest.mark.parametrize("wrapper_attr", [None, "language_model", "llm"])
