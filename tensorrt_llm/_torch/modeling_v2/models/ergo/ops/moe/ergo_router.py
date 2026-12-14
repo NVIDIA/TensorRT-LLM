@@ -14,12 +14,12 @@ Two entries:
 
 * `ergo_router` starts at the logits and is one kernel a step: a program sorts one token's
   biased scores and writes its ids and weights.
-* `ergo_router_logits` computes the logits of a few rows as fp32 dot products, one program per
-  token and expert block. A decode step has too few rows for a GEMM library call to pay off.
-
-A ModelCore computes the logits of a larger step with `gemm/cublas_mm` at an fp32 output, an
-IEEE fp32 accumulation of the bf16 operands; a plain torch fp32 product is TF32 on this
-hardware, about 1e-3 relative, enough to swap two experts whose scores are close.
+* `ergo_router_logits` computes the logits, on one of two kernels by the step's row count. A
+  few rows are fp32 dot products, one program per token and expert block: a decode step has
+  too few rows for a GEMM library call to pay off. A larger step is `gemm/cublas_mm` at an
+  fp32 output, an fp32 accumulation of the bf16 operands: at 16384 rows it is within 1.7e-5
+  of an fp64 product, relative to a row's largest logit. A plain torch fp32 product is TF32
+  on this hardware, about 1e-3 relative, enough to swap two experts whose scores are close.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
 _ROUTER_WARPS = 4
 # The sort key keeps an expert id in its low 8 bits.
@@ -167,7 +168,11 @@ class ErgoRouter(OpWrapper):
 
 class ErgoRouterLogits(OpWrapper):
     """`x` `[T, H]` and `weight_rows` `[E, H]` in the activation dtype ->
-    `x @ weight_rows.T` accumulated in fp32, `[T, E]` fp32."""
+    `x @ weight_rows.T` accumulated in fp32, `[T, E]` fp32.
+
+    `dot_rows` is the largest step the dot-product kernel takes, fixed by the ModelCore at
+    load: a step of more rows runs the GEMM.
+    """
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -181,20 +186,36 @@ class ErgoRouterLogits(OpWrapper):
             spec=dict(tokens=9, experts=256, hidden=8192),
         ),
         Cell(
-            why="the largest step the ModelCore sends here",
+            why="the largest step of dot products",
             spec=dict(tokens=15, experts=256, hidden=8192),
+        ),
+        # The GEMM steps: past `dot_rows`.
+        Cell(
+            why="the smallest step the GEMM takes: 16 rows",
+            spec=dict(tokens=16, experts=256, hidden=8192),
+        ),
+        Cell(
+            why="a DSpark verify step of 8 requests: 72 rows through the GEMM",
+            spec=dict(tokens=72, experts=256, hidden=8192),
+        ),
+        Cell(
+            why="a max_num_tokens prefill chunk: 16384 rows through the GEMM",
+            spec=dict(tokens=16384, experts=256, hidden=8192),
         ),
     )
 
     note = """
-    For a few rows only: a program is one token and one or two experts, so the work grows with
-    `T * E` programs where a GEMM tiles it. `weight_rows` is the router weight as stored,
-    `[experts, hidden]` rows, not the column-major view `gemm/cublas_mm` takes. Fused
-    multiply-add is off, so each product is rounded before it is summed.
+    The dot products are for a few rows only: a program is one token and one or two experts,
+    so the work grows with `T * E` programs where a GEMM tiles it. `weight_rows` is the router
+    weight as stored, `[experts, hidden]` rows; the GEMM reads its `.t()`, the column-major
+    view `gemm/cublas_mm` takes. Fused multiply-add is off in the dot products, so each product
+    is rounded before it is summed.
     """
 
-    def __call__(self, x: torch.Tensor, weight_rows: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, weight_rows: torch.Tensor, dot_rows: int) -> torch.Tensor:
         tokens, hidden = x.shape
+        if tokens > dot_rows:
+            return cublas_mm(x, weight_rows.t(), None, torch.float32)
         experts = weight_rows.shape[0]
         out = torch.empty((tokens, experts), dtype=torch.float32, device=x.device)
         # Experts a program and warps a program, as measured for these shapes on GB300.
@@ -211,12 +232,12 @@ class ErgoRouterLogits(OpWrapper):
         )
         return out
 
-    def reference(self, x: torch.Tensor, weight_rows: torch.Tensor) -> torch.Tensor:
-        """fp64 products and sums, rounded once to fp32."""
+    def reference(self, x: torch.Tensor, weight_rows: torch.Tensor, dot_rows: int) -> torch.Tensor:
+        """fp64 products and sums, rounded once to fp32. `dot_rows` does not change the value."""
         with true_fp32_matmul():
             return (x.double() @ weight_rows.double().t()).float()
 
-    def is_valid(self, x: torch.Tensor, weight_rows: torch.Tensor) -> None:
+    def is_valid(self, x: torch.Tensor, weight_rows: torch.Tensor, dot_rows: int) -> None:
         assert x.dim() == 2 and x.is_contiguous(), "x is a contiguous [T, H]"
         assert weight_rows.is_contiguous() and weight_rows.shape[1] == x.shape[1], (
             "weight_rows is the router weight as contiguous [E, H] rows"

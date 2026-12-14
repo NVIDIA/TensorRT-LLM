@@ -256,13 +256,22 @@ def test_a_stream_cut_off_before_the_name_of_a_call_is_content(tools) -> None:
 
 
 def test_a_stream_cut_off_after_the_name_keeps_the_call(tools) -> None:
-    """The name went to the client already, so the call stays a call with the arguments so far."""
-    text = BOT + '{"name":"get_time","arguments":{'
-    parser = ErgoToolParser()
-    results = [parser.parse_streaming_increment(piece, tools) for piece in text]
-    results.append(parser.finish(tools))
-    assert [call.name for result in results for call in result.calls if call.name] == ["get_time"]
-    assert "".join(result.normal_text for result in results) == ""
+    """The name went to the client already, so the call stays a call.
+
+    Nothing turns into content, and the arguments the client holds are the start of the ones
+    the model wrote.
+    """
+    text = BOT + '{"name":"get_weather","arguments":{"city":"Par'
+    written = '{"city": "Par'
+    for increments in (list(text), [text]):
+        _, content, calls = _stream(increments, tools)
+        assert content == "", increments
+        assert [name for name, _ in calls] == ["get_weather"], increments
+        ((_, arguments),) = calls
+        assert written.startswith(arguments), (increments, arguments)
+    # Sent a character at a time, the arguments reach the client as they are written.
+    _, _, ((_, arguments),) = _stream(list(text), tools)
+    assert arguments.startswith('{"city": "P'), arguments
 
 
 def test_parameters_key_is_read_as_arguments(tools) -> None:

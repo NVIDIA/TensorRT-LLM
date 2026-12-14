@@ -264,6 +264,40 @@ def test_speculative_decoding_other_than_dspark_does_not_match(spec_config, miss
     _assert_declined(config, missed)
 
 
+def _embedded_dspark():
+    """DSpark whose drafter is the target checkpoint's own `mtp.*` weights.
+
+    The config resolves the flag from the checkpoint's weight index; this sets the resolved
+    value.
+    """
+    spec_config = DSparkDecodingConfig(max_draft_len=8, speculative_model=_DUMMY_MODEL)
+    spec_config.__dict__["draft_is_embedded_in_target"] = True
+    return spec_config
+
+
+def _confidence_scheduled_dspark():
+    """DSpark that picks how many draft tokens each step verifies."""
+    return DSparkDecodingConfig(
+        max_draft_len=8,
+        speculative_model=_DUMMY_MODEL,
+        enable_confidence_scheduling=True,
+        confidence_cost_table_path="/tmp/dummy_cost_table.json",
+    )
+
+
+@pytest.mark.parametrize(
+    "spec_config",
+    [_embedded_dspark, _confidence_scheduled_dspark],
+    ids=["embedded drafter", "confidence scheduling"],
+)
+def test_dspark_other_than_standalone_at_one_draft_length_does_not_match(spec_config):
+    """A drafter inside the target checkpoint and a per-step draft length are not served."""
+    spec_config = spec_config()
+    assert spec_config.spec_dec_mode.is_dspark()
+    config = _model_config(_ergo_config(), spec_config=spec_config, **_TEP4)
+    _assert_declined(config, "speculative decoding DSparkDecodingConfig")
+
+
 @pytest.mark.parametrize("rank", range(4))
 def test_standalone_dspark_matches_under_attention_tp(rank):
     config = _model_config(_ergo_config(), spec_config=_DSPARK, **dict(_TEP4, rank=rank))
@@ -302,6 +336,22 @@ def test_a_prefill_cuda_graph_does_not_match(backend):
 )
 def test_another_shape_does_not_match(config_kwargs, missed):
     _assert_declined(_model_config(_ergo_config(**config_kwargs)), missed)
+
+
+@pytest.mark.parametrize(
+    "config_kwargs, missed",
+    [
+        (dict(num_attention_heads=62), "heads 62/8, shared 8192, first dense 32768"),
+        (dict(num_key_value_heads=2), "heads 64/2, shared 8192, first dense 32768"),
+        (dict(shared_intermediate_size=8190), "heads 64/8, shared 8190, first dense 32768"),
+        (dict(first_dense_intermediate_size=32766), "heads 64/8, shared 8192, first dense 32766"),
+    ],
+    ids=["query-heads", "kv-heads", "shared-expert", "dense-block"],
+)
+def test_a_size_that_does_not_split_over_attention_tp_does_not_match(config_kwargs, missed):
+    """The ModelCore gives each attention TP rank a whole share of the heads and the units."""
+    config = _model_config(_ergo_config(**config_kwargs), **_TEP4)
+    _assert_declined(config, missed + " over attention TP 4")
 
 
 @pytest.mark.parametrize(

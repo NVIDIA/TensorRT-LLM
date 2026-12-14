@@ -123,3 +123,94 @@ def test_request_is_left_alone(reasoning_parser, speculative_config):
             params, reasoning_parser=reasoning_parser, speculative_config=speculative_config
         )
         assert params.bad == bad
+
+
+class _ErgoPromptTokenizer:
+    """Renders every conversation to one prompt that opens the reasoning block."""
+
+    def __init__(self) -> None:
+        self.tokenizer = self
+        self.vocab_size = 1024
+        self.name_or_path = None
+
+    def apply_chat_template(self, *args, **kwargs) -> str:
+        return "<rendered><ctrl1>"
+
+    def encode(self, text, **kwargs):
+        return [1, 2, 3]
+
+
+def _bad_words_through_openai_chat(tmp_path, reasoning_parser, speculative_config):
+    """The bad words the real `openai_chat` hands the engine for one chat request."""
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from tensorrt_llm.serve.openai_protocol import (
+        ChatCompletionResponse,
+        ChatCompletionResponseChoice,
+        ChatMessage,
+        UsageInfo,
+    )
+
+    from .apps.openai_server_stub import make_stub_openai_server
+
+    seen = []
+
+    def generate_async(**kwargs):
+        seen.append(kwargs["sampling_params"])
+        return SimpleNamespace(request_id=7, prompt_token_ids=[1, 2, 3])
+
+    server = make_stub_openai_server(
+        tmp_path,
+        "ergo",
+        SimpleNamespace(model_type="ergo", vocab_size=1024),
+        generate_async,
+        tokenizer=_ErgoPromptTokenizer(),
+    )
+    server.generator.args.reasoning_parser = reasoning_parser
+    server.generator.args.speculative_config = speculative_config
+    server.await_disconnected = AsyncMock()
+    server._create_chat_response = AsyncMock(
+        return_value=ChatCompletionResponse(
+            id="chatcmpl-bad-words-test",
+            model="ergo",
+            choices=[
+                ChatCompletionResponseChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content="hello"),
+                    finish_reason="stop",
+                )
+            ],
+            usage=UsageInfo(prompt_tokens=3, completion_tokens=1, total_tokens=4),
+        )
+    )
+    app = FastAPI()
+    app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
+    request = {"model": "ergo", "messages": [{"role": "user", "content": "hello"}]}
+    response = TestClient(app).post("/v1/chat/completions", json=request)
+    assert response.status_code == 200, response.text
+    (sampling_params,) = seen
+    return sampling_params.bad
+
+
+def test_openai_chat_adds_the_words_where_the_deployment_applies_them(tmp_path):
+    bad = _bad_words_through_openai_chat(tmp_path, "ergo", _spec(enable_penalty=True))
+    assert bad == ERGO_WORDS
+
+
+@pytest.mark.parametrize(
+    "reasoning_parser, speculative_config",
+    [
+        ("ergo", None),
+        ("ergo", _spec(enable_penalty=False)),
+        ("ergo", _spec(one_engine=False, enable_penalty=True)),
+        (None, _spec(enable_penalty=True)),
+    ],
+    ids=["no speculative decoding", "no enable_penalty", "two models", "no reasoning parser"],
+)
+def test_openai_chat_leaves_the_request_alone_elsewhere(
+    tmp_path, reasoning_parser, speculative_config
+):
+    assert not _bad_words_through_openai_chat(tmp_path, reasoning_parser, speculative_config)

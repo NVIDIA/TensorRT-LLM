@@ -20,6 +20,10 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "ergo_mxfp4_experts requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 3),
+    reason="certified on sm_103",
+)
 
 EPS = 1e-6
 # The model's routed_scaling_factor, 2 * sqrt(2): what a token's weights sum to.

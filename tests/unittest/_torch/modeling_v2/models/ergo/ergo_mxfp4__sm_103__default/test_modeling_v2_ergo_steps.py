@@ -201,11 +201,10 @@ class _MoeStandIns:
         self.calls: list[torch.Tensor] = []
         self.gathered: torch.Tensor | None = None
         # The projections keep their rows; the activation marks the shared expert's path.
-        monkeypatch.setattr(modeling, "_mm", lambda x, weight: x)
+        monkeypatch.setattr(modeling, "ergo_mm", lambda x, weight, small_rows: x)
         monkeypatch.setattr(modeling, "ergo_relu2", lambda x: _as(_SHARED, x))
         # The router's logits, ids and weights are the rows themselves.
-        monkeypatch.setattr(modeling, "cublas_mm", lambda x, weight, out_dtype: x)
-        monkeypatch.setattr(modeling, "ergo_router_logits", lambda x, weight: x)
+        monkeypatch.setattr(modeling, "ergo_router_logits", lambda x, weight, dot_rows: x)
         monkeypatch.setattr(modeling, "ergo_router", lambda logits, *args: (logits.long(), logits))
         monkeypatch.setattr(modeling, "ergo_mxfp4_experts", self._experts)
         monkeypatch.setattr(modeling, "allgather", self._allgather)
@@ -249,7 +248,7 @@ def _moe_feed_forward(core, tokens: int, pad_rows: int):
     target = core._prefill
     x = _rows(tokens, core.rank)
     routed, shared = target._moe_feed_forward(
-        1, target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, pad_rows
+        target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, pad_rows
     )
     return x, routed, shared
 

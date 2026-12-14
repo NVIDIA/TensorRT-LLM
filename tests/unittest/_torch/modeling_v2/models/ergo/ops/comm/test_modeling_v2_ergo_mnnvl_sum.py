@@ -15,6 +15,10 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_mnnvl_sum import 
 )
 
 assert torch.cuda.is_available(), "ergo_mnnvl_sum requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 3),
+    reason="certified on sm_103",
+)
 
 BF16 = torch.bfloat16
 HIDDEN = 8192

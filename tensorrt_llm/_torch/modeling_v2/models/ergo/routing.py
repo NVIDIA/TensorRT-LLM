@@ -98,6 +98,19 @@ def route(
         and not spec_config.draft_is_embedded_in_target
         and not spec_config.enable_confidence_scheduling
     )
+    # What the ModelCore splits over the attention TP group: the heads and the units of the
+    # shared expert and of the leading dense block. Under attention DP a rank holds them whole.
+    attn_tp = 1 if mapping.enable_attention_dp else mapping.tp_size
+    split = tuple(
+        getattr(pretrained_config, name, None)
+        for name in (
+            "num_attention_heads",
+            "num_key_value_heads",
+            "shared_intermediate_size",
+            "first_dense_intermediate_size",
+        )
+    )
+    splits_evenly = all(isinstance(size, int) and size % attn_tp == 0 for size in split)
     nodes = -(-mapping.world_size // mapping.gpus_per_node)
     layout = (
         mapping.world_size,
@@ -145,6 +158,12 @@ def route(
                 expert_quant == "mxfp4",
             ),
             (f"options {options}", "the defaults only", implemented_options),
+            (
+                f"heads {split[0]}/{split[1]}, shared {split[2]}, first dense {split[3]} "
+                f"over attention TP {attn_tp}",
+                "each a multiple of the attention TP size",
+                splits_evenly,
+            ),
             (
                 f"speculative decoding {spec_name}",
                 "off, or standalone DSpark at one draft length",

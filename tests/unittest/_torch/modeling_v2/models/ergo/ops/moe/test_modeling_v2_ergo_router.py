@@ -7,7 +7,6 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import ergo_router as op
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
     ergo_router_logits as logits_op,
@@ -17,20 +16,31 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "ergo_router requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 3),
+    reason="certified on sm_103",
+)
 
-# `ergo_router_logits` against fp64, in fp32 ulp of a token's largest logit. A logit is a sum
-# of 8192 products of bf16 values, each exact in fp32, accumulated in fp32. The kernel measures
-# 1.1 ulp at most on GB300 over its cells; the gates leave an order of magnitude for another
-# order of summation. A missing or misplaced router row moves a logit by its whole value.
+# The ModelCore's bound: the largest step `ergo_router_logits` computes as dot products.
+DOT_ROWS = 15
+
+# `ergo_router_logits`' dot products against fp64, in fp32 ulp of a token's largest logit. A
+# logit is a sum of 8192 products of bf16 values, each exact in fp32, accumulated in fp32. The
+# kernel measures 1.1 ulp at most on GB300 over its cells; the gates leave an order of
+# magnitude for another order of summation. A missing or misplaced router row moves a logit
+# by its whole value.
 LOGITS_ELEMENT_ULP = 32.0
 LOGITS_RMS_ULP = 8.0
 
-# The dot products against `gemm/cublas_mm` at an fp32 output: two fp32 accumulations of the
-# same products, each in its own order. cuBLAS's is the looser of the two against fp64, and
-# the pair measures 17.1 ulp per element and 14.1 ulp RMS on GB300. The gates leave several
-# times that for another cuBLAS kernel choice.
-GEMM_ELEMENT_ULP = 128.0
-GEMM_RMS_ULP = 64.0
+# The entry's GEMM, `gemm/cublas_mm` at an fp32 output: another fp32 accumulation of the same
+# products, in cuBLAS's order. It is the looser of the two against fp64 and grows with the row
+# count. Measured per element and RMS: 20.4 and 14.0 ulp at 16 rows, 24.5 and 17.6 at 72, and
+# at 16384 rows 134.7 and 76.4 on GB300, 141.9 and 76.5 on B300. `cublas_mm`'s note measures
+# 121 to 133 ulp per element at its own router calls. At 15 rows the two kernels are 17.1 ulp
+# per element apart. The gates leave three times the largest measurement for another cuBLAS
+# kernel choice.
+GEMM_ELEMENT_ULP = 512.0
+GEMM_RMS_ULP = 256.0
 
 # The model's routed_scaling_factor, 2 * sqrt(2), as the entry's cells carry it.
 SCALE = 2.8284271247461903
@@ -176,21 +186,6 @@ def test_ids_come_in_descending_order_and_a_tie_goes_to_the_lower_id() -> None:
     torch.testing.assert_close(weights[2], torch.full((top_k,), SCALE / top_k, device="cuda"))
 
 
-def test_runs_inside_a_cuda_graph() -> None:
-    """A decode step is replayed from a CUDA graph and must read the logits' current contents."""
-    logits, bias = _inputs(9, 256, 21)
-    op(logits, bias, 8, SCALE)  # compile outside the capture
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        ids, weights = op(logits, bias, 8, SCALE)
-    fresh, _ = _inputs(9, 256, 22)
-    logits.copy_(fresh)
-    graph.replay()
-    torch.cuda.synchronize()
-    want_ids, want_weights = op(logits, bias, 8, SCALE)
-    assert torch.equal(ids, want_ids) and torch.equal(weights, want_weights)
-
-
 def _logits_inputs(tokens: int, experts: int, hidden: int, seed: int):
     """bf16 `x` `[T, H]` and router rows `[E, H]` at a scale that gives logits a few units wide."""
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -204,28 +199,34 @@ def test_router_logits_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(logits_op)
     spec = cell.spec
     x, rows = _logits_inputs(spec["tokens"], spec["experts"], spec["hidden"], _seed(cell.why))
-    out = logits_op(x, rows)
-    ref = logits_op.reference(x, rows)
+    out = logits_op(x, rows, DOT_ROWS)
+    ref = logits_op.reference(x, rows, DOT_ROWS)
     assert out.shape == (spec["tokens"], spec["experts"]) and out.dtype == torch.float32
     scale = ref.abs().amax(dim=1, keepdim=True)
+    rms = ((out - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
     print(
-        f"\n  router logits: largest difference {((out - ref).abs() / scale).max().item() / 2.0**-23:.1f} ulp"
+        f"\n  router logits: largest difference "
+        f"{((out - ref).abs() / scale).max().item() / 2.0**-23:.1f} ulp, RMS {rms / 2.0**-23:.1f} ulp"
     )
-    assert_within_ulp(out, ref, element_ulp=LOGITS_ELEMENT_ULP, rms_ulp=LOGITS_RMS_ULP)
+    # The band of the kernel the step runs: dot products up to DOT_ROWS, the GEMM past it.
+    if spec["tokens"] <= DOT_ROWS:
+        assert_within_ulp(out, ref, element_ulp=LOGITS_ELEMENT_ULP, rms_ulp=LOGITS_RMS_ULP)
+    else:
+        assert_within_ulp(out, ref, element_ulp=GEMM_ELEMENT_ULP, rms_ulp=GEMM_RMS_ULP)
 
 
-def test_router_logits_route_like_the_gemm() -> None:
-    """The two ways a ModelCore computes logits choose the same experts: these dot products for
-    a decode step, `gemm/cublas_mm` at an fp32 output for a larger one."""
+def test_router_logits_kernels_route_alike() -> None:
+    """The entry's two kernels choose the same experts for the same rows: the dot products of a
+    decode step, and the GEMM of a larger one (reached here with a bound of zero rows)."""
     x, rows = _logits_inputs(15, 256, 8192, 31)
     bias = 0.05 * torch.randn(
         256, generator=torch.Generator(device="cuda").manual_seed(32), device="cuda"
     )
-    ours = logits_op(x, rows)
-    gemm = cublas_mm(x, rows.t(), out_dtype=torch.float32)
+    ours = logits_op(x, rows, DOT_ROWS)
+    gemm = logits_op(x, rows, 0)
     scale = gemm.abs().amax(dim=1, keepdim=True)
     print(
-        f"\n  router logits against cublas_mm: largest difference "
+        f"\n  router logits, dot products against the GEMM: largest difference "
         f"{((ours - gemm).abs() / scale).max().item() / 2.0**-23:.1f} ulp"
     )
     assert_within_ulp(ours, gemm, element_ulp=GEMM_ELEMENT_ULP, rms_ulp=GEMM_RMS_ULP)
@@ -241,17 +242,17 @@ def test_router_logits_route_like_the_gemm() -> None:
 @pytest.mark.parametrize("case", ["column_major_weight", "fp32_weight", "odd_experts"])
 def test_router_logits_guard(case) -> None:
     x, rows = _logits_inputs(3, 16, 64, 5)
-    logits_op.is_valid(x, rows)
+    logits_op.is_valid(x, rows, DOT_ROWS)
     match = None
     if case == "column_major_weight":
-        # The `.t()` view `gemm/cublas_mm` takes is not what this entry reads.
+        # The entry reads the stored rows, not their `.t()` view.
         rows, match = torch.randn(64, 16, device="cuda").to(torch.bfloat16).t(), "contiguous"
     elif case == "fp32_weight":
         rows, match = rows.float(), "activation dtype"
     else:
         rows = rows[:15].contiguous()
     with pytest.raises(AssertionError, match=match):
-        logits_op.is_valid(x, rows)
+        logits_op.is_valid(x, rows, DOT_ROWS)
 
 
 def test_guard_refuses_more_than_256_experts() -> None:

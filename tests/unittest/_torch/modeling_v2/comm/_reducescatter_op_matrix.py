@@ -144,6 +144,14 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
     }
 
 
+def _amp() -> int:
+    """The largest |k| a block draws by default: 31 up to 8 ranks, 15 at 16.
+
+    `WORLD * _amp() <= 255` is what `_block`'s exactness argument needs.
+    """
+    return min(31, 255 // WORLD)
+
+
 def _block(
     rank: int,
     dest: int,
@@ -151,7 +159,7 @@ def _block(
     seed: int,
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
-    amp: int = 31,
+    amp: Optional[int] = None,
 ) -> torch.Tensor:
     """The part of `rank`'s input that ends up on group position `dest`.
 
@@ -163,11 +171,13 @@ def _block(
 
     The float value set is multiples of 1/8 with |x| <= amp/8. bf16, fp16 and
     fp32 all represent k/8 exactly for |k| <= 255, and a sum of WORLD of them
-    reaches |k| <= 4 * 31 = 124, so **every partial sum is exact in every
+    reaches |k| <= WORLD * amp, which `_amp` keeps within 255 (4 * 31 = 124,
+    16 * 15 = 240), so **every partial sum is exact in every
     summation order**. That is what lets the assertions be bitwise despite the
     op summing in the input dtype (see check_reduction_is_deterministic_and_
     accumulates_in_the_input_dtype for what happens when they are not).
     """
+    amp = _amp() if amp is None else amp
     gen = torch.Generator(device="cuda").manual_seed((seed * 977 + rank) * 131 + dest + 1)
     shape = (rows, *trailing)
     if dtype in (torch.uint8, torch.int8, torch.int32, torch.int64):
@@ -185,7 +195,7 @@ def _input(
     seed: int,
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
-    amp: int = 31,
+    amp: Optional[int] = None,
 ) -> torch.Tensor:
     """One rank's whole contribution: every destination's block, concatenated."""
     return torch.cat(
@@ -201,7 +211,7 @@ def _ref(
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
     ranks: Optional[Sequence[int]] = None,
-    amp: int = 31,
+    amp: Optional[int] = None,
 ) -> torch.Tensor:
     """Arithmetic reference: the sum this group position is supposed to get.
 
@@ -733,31 +743,35 @@ def check_round_trip_with_a_gather_returns_each_rank_its_own_rows() -> None:
     """The attention-DP MoE round trip, end to end, against a local reference.
 
     Gather every rank's tokens, let each rank apply its own expert window to
-    the whole token set, reduce-scatter the four partial outputs. The claim
+    the whole token set, reduce-scatter the partial outputs. The claim
     under test is that the scatter undoes the gather: rank i gets back exactly
-    the rows rank i contributed, holding the sum of the four windows.
+    the rows rank i contributed, holding the sum of the windows.
 
     `torch.ops.trtllm.allgather_pg` appears here as a **fixture**, to build the
     input the way the target will — never as the reference. The reference is
-    this rank's own rows times the sum of the four window scales, computed
+    this rank's own rows times the sum of the window scales, computed
     locally. The gathered tensor is also checked against a local `torch.cat`,
     so a wrong gather cannot be mistaken for a right reduce-scatter.
     """
     sizes = [1 + 4 * r for r in range(WORLD)]
     seed = 10500
-    # Scales are k/4 and payloads k/8 with |k| <= 7, so every product and every
-    # partial sum stays exactly representable and the gate can be bitwise.
-    own = [_block(r, 0, sizes[r], seed, amp=7) for r in range(WORLD)]
+    # Rank r scales by (r % 8 + 1) / 4 and payloads are k/8 with |k| <= amp, so a partial sum
+    # is k * m / 32 with m at most the sum of the scales' numerators. `amp` keeps k * m within
+    # 255 (7 up to 8 ranks, 3 at 16), so every product and every partial sum stays exactly
+    # representable and the gate can be bitwise.
+    numerators = [r % 8 + 1 for r in range(WORLD)]
+    amp = min(7, 255 // sum(numerators))
+    own = [_block(r, 0, sizes[r], seed, amp=amp) for r in range(WORLD)]
     mine = own[RANK]
     gathered = torch.ops.trtllm.allgather_pg(mine, sizes, GROUP, PG_BOXED)
     torch.cuda.synchronize()
     _assert_bitwise(gathered, torch.cat(own, dim=0), "gather fixture")
 
-    scale = float(RANK + 1) / 4.0
+    scale = numerators[RANK] / 4.0
     partial = (gathered.float() * scale).to(torch.bfloat16)
     out = reducescatter(partial, sizes, GROUP)
     torch.cuda.synchronize()
-    total_scale = sum((r + 1) / 4.0 for r in range(WORLD))
+    total_scale = sum(numerators) / 4.0
     assert out.shape == mine.shape, (out.shape, mine.shape)
     _assert_bitwise(out, (mine.float() * total_scale).to(torch.bfloat16), "round trip")
     dist.barrier()

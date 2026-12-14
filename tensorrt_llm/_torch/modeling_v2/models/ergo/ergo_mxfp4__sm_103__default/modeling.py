@@ -53,10 +53,11 @@ residual join also writes the pre-norm the next sublayer reads (`ergo_gated_resi
 a layer makes two passes over the stream. The q and k norms run in place on the projection's
 output (`ergo_qk_norm`), the activation in place on its input (`ergo_relu2`), the router is
 one kernel from the logits (`ergo_router`), and the experts' entry normalizes and sums a
-token's routes into the collective's message (`ergo_mxfp4_experts`). A step of at most 16
-rows captured into a CUDA graph runs its projections on a small-batch GEMM (`ergo_small_mm`),
-and a step of at most 15 rows computes its router logits as dot products
-(`ergo_router_logits`), captured or not; every other step runs both on cuBLAS.
+token's routes into the collective's message (`ergo_mxfp4_experts`). The projections
+(`ergo_mm`) and the router logits (`ergo_router_logits`) each pick their kernel by the step:
+a step of at most 16 rows captured into a CUDA graph projects on a small-batch GEMM, a step
+of at most 15 rows computes its router logits as dot products, captured or not, and every
+other step runs cuBLAS.
 
 Under attention DP the attention, the dense block and the shared expert are complete on the
 rank that holds the token, and only the routed experts cross ranks: the ranks' tokens are
@@ -94,7 +95,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
-from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.models.modeling_speculative import (
     SpecDecOneEngineForCausalLM,
     external_drafter_config_kwargs,
@@ -108,7 +108,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..ops.activation.ergo_relu2 import ergo_relu2
 from ..ops.attention.ergo_qk_norm import ergo_qk_norm
 from ..ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
-from ..ops.gemm.ergo_small_mm import ergo_small_mm
+from ..ops.gemm.ergo_mm import ergo_mm
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 from ..ops.moe.ergo_router import ergo_router, ergo_router_logits
 from ..ops.residual.ergo_gated_residual import (
@@ -183,20 +183,10 @@ _CALL_CONSTANTS = dict(
 _MOE_MAX_ROWS = 16384
 
 # A decode step is one row a request, or under speculative decoding the anchor and the draft
-# tokens of one request. The two kernels for such a step take it up to the largest row count
-# their entry is certified at: `ergo_small_mm` 16 rows, `ergo_router_logits` 15.
+# tokens of one request. The largest step each entry's kernel for such a step is certified
+# at: the small-batch GEMM of `ergo_mm` 16 rows, the dot products of `ergo_router_logits` 15.
 _SMALL_GEMM_ROWS = 16
 _ROUTER_DOT_ROWS = 15
-
-
-def _mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """`x @ weight` for bf16 `x` `[T, K]` and the column-major `[K, N]` operand both GEMM entries
-    take. A step of at most `_SMALL_GEMM_ROWS` rows being captured into a CUDA graph runs the
-    small-batch kernel; an eager step and a larger one run cuBLAS (`ergo_small_mm`'s note says
-    why)."""
-    if x.shape[0] <= _SMALL_GEMM_ROWS and torch.cuda.is_current_stream_capturing():
-        return ergo_small_mm(x, weight)
-    return cublas_mm(x, weight)
 
 
 class _LayerWeights(NamedTuple):
@@ -258,7 +248,7 @@ def _layer_views(w, d, is_local: list[bool]) -> list[_LayerWeights]:
                 ffn_residual=ffn_residual,
                 dense_up=w[f"l{i}_dense_up"].t() if dense else None,
                 dense_down=w[f"l{i}_dense_down"].t() if dense else None,
-                router=None if dense else w[f"l{i}_router"].t(),
+                router=moe("router"),
                 router_bias=moe("router_bias"),
                 fc1_w=moe("fc1_w"),
                 fc1_s=moe("fc1_s"),
@@ -534,8 +524,6 @@ class _Target:
             for L in layers
         ]
         self._next_norm = [L.norm1 for L in layers[1:]] + [w["final_norm"]]
-        # The router weight as `[experts, hidden]` rows: what `L.router` is the transpose of.
-        self._router_rows = [None if L.router is None else L.router.t() for L in layers]
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast, run when TRTLLM_MODELING_V2_VALIDATE asks for it:
@@ -636,7 +624,12 @@ class _Target:
         for i, L in enumerate(self._layers):
             # --- attention
             qkv = ergo_qk_norm(
-                _mm(x, L.qkv), self._qk_weight[i], eps, d.heads_q, d.heads_kv, head_dim
+                ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS),
+                self._qk_weight[i],
+                eps,
+                d.heads_q,
+                d.heads_kv,
+                head_dim,
             )
             if L.is_local:
                 qkv = fused_qk_norm_rope(
@@ -670,19 +663,20 @@ class _Target:
                 **step,
                 **_CALL_CONSTANTS,
             )
-            o = self._tp_sum(_mm(attn_out, L.o))
+            o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS))
             h, x = ergo_gated_residual(
                 o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2, eps, dtype
             )
             # --- feed-forward
             next_norm = self._next_norm[i]
             if L.dense_up is not None:
-                f = self._tp_sum(_mm(ergo_relu2(_mm(x, L.dense_up)), L.dense_down))
+                up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS))
+                f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS))
                 h, x = ergo_gated_residual(
                     f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
                 )
             else:
-                h, x = self._moe_feed_forward(i, L, x, h, next_norm, num_tokens, pad_rows)
+                h, x = self._moe_feed_forward(L, x, h, next_norm, num_tokens, pad_rows)
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                 spec_metadata.maybe_capture_hidden_states(i, h)
@@ -692,7 +686,6 @@ class _Target:
 
     def _moe_feed_forward(
         self,
-        i: int,
         L: _LayerWeights,
         x: torch.Tensor,
         h: torch.Tensor,
@@ -708,7 +701,8 @@ class _Target:
         eps = cfg.rms_norm_eps
         dtype = d.dtype
 
-        shared = _mm(ergo_relu2(_mm(x, L.shared_up)), L.shared_down)
+        up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS))
+        shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS)
         # The rows the routed experts run over: this rank's, or under attention DP every
         # rank's, gathered so that the routing is the same on every rank. A padding row is
         # zero on every rank and its routes sum to zero.
@@ -718,11 +712,7 @@ class _Target:
         else:
             x_route = x
         route_rows = x_route.shape[0]
-        # Dot products for a few rows, in a CUDA graph or not; a GEMM tiles more rows better.
-        if route_rows <= _ROUTER_DOT_ROWS:
-            logits = ergo_router_logits(x_route, self._router_rows[i])
-        else:
-            logits = cublas_mm(x_route, L.router, out_dtype=torch.float32)
+        logits = ergo_router_logits(x_route, L.router, _ROUTER_DOT_ROWS)
         ids, weights = ergo_router(logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor)
         # Under attention TP a step within the bound is one call, and the experts' entry writes
         # the shared rows behind its sums: the routed partial sums and the shared partial
