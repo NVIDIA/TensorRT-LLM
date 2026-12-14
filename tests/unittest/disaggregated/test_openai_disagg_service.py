@@ -337,6 +337,47 @@ async def _mock_streaming_response(chunks):
         yield chunk
 
 
+@pytest.mark.asyncio
+async def test_prompt_split_requires_context_first() -> None:
+    request = CompletionRequest(model="test-model", prompt=[1, 2], context_token_count=1)
+    with pytest.raises(HTTPException) as error:
+        await _make_service("generation_first")._send_disagg_request_gen_first(request)
+    assert error.value.status_code == 400
+    with pytest.raises(ValueError, match="context_token_count"):
+        CompletionRequest(model="test-model", prompt=[1, 2], context_token_count=0)
+
+
+def test_split_chat_relays_boundary_and_multimodal_state() -> None:
+    service = _make_service("context_first")
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "describe"}],
+        context_token_count=2,
+    )
+    ctx = service._get_ctx_request(request, 42)
+    assert ctx.disaggregated_params.remote_tail_start == 2
+    response = _make_chat_response("length")
+    params = response.choices[0].disaggregated_params
+    with pytest.raises(HTTPException) as error:
+        service._get_gen_request(request.model_copy(), response, 42)
+    assert error.value.status_code == 502
+    with pytest.raises(ValueError, match="Unexpected multimodal decode state"):
+        type(params).model_validate(dict(params.model_dump(), multimodal_decode_state={"x": 1}))
+    params.remote_tail_start = 2
+    params.multimodal_decode_state = {"mrope_config": {}}
+    params.first_gen_tokens = []
+    assert service._need_gen(response)
+    gen = service._get_gen_request(request, response, 42)
+    assert gen.prompt_token_ids == [1, 2, 3]
+    assert (
+        type(params)
+        .model_validate_json(gen.disaggregated_params.model_dump_json())
+        .remote_tail_start
+        == 2
+    )
+    assert gen.disaggregated_params.multimodal_decode_state == {"mrope_config": {}}
+
+
 def test_get_gen_request_uses_ctx_response_prompt_token_ids_for_chat():
     service = _make_service("context_first")
     ctx_prompt_token_ids = [101, 102, 103]

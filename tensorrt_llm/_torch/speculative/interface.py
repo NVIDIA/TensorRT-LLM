@@ -951,8 +951,10 @@ class SpecMetadata:
     draft_tokens: Optional[torch.Tensor] = None
     # The length of the draft tokens.
     draft_lens: Optional[torch.Tensor] = None
+    # A prefix-only batch builds draft KV without sampling or proposing tokens.
+    is_prefix_only: bool = field(default=False, init=False)
     # Immediate prompt token following each context request's current chunk.
-    # Shape: [max_num_requests]. Final-chunk rows contain
+    # Shape: [max_num_requests]. Rows at the end of the full prompt contain
     # INVALID_PROMPT_LOOKAHEAD_TOKEN.
     context_prompt_lookahead_tokens: Optional[torch.Tensor] = None
     # The request ID of each sequence in the batch.

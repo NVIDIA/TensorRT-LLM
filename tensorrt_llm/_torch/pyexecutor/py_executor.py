@@ -787,6 +787,10 @@ class _ADPLoopHeadResult:
     timed_out_requests: List[LlmRequest]
 
 
+class _PrefixOnlyState(SampleState):
+    """Completion event for a context batch that produced KV without sampling."""
+
+
 @dataclasses.dataclass
 class ScheduledBatchStats:
     # None means the counter was not captured and _update_iter_stats should
@@ -10569,6 +10573,56 @@ class PyExecutor:
                 f"the limit value ({min(limits.values())}) of one encoder "
                 f"iteration ({details}).")
 
+    def _configure_prompt_split(self, request: LlmRequest, start: int) -> None:
+        """Schedule an explicit full-layer prefix and a text-only suffix."""
+        params = request.py_disaggregated_params
+        prefix_ids = getattr(self.model_engine.model, "disagg_prefix_token_ids",
+                             None)
+        if prefix_ids is None:
+            raise ValueError("Model does not support an explicit prompt split")
+        if not 0 < start < request.prompt_len:
+            raise ValueError(
+                f"remote_tail_start must be between 1 and {request.prompt_len - 1}"
+            )
+        if (params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+                or self.kv_cache_transceiver is None
+                or self.kv_cache_transceiver.pipeline_transfer_enabled
+                or not self._is_kv_manager_v2 or self.enable_kv_cache_reuse
+                or self.dist.pp_size > 1 or self.dist.cp_size > 1
+                or self.enable_attention_dp):
+            raise ValueError(
+                "Prompt split requires context-first KV V2 transfer without "
+                "block reuse, pipelined transfer, PP, CP or attention DP")
+        if (request.py_beam_width != 1 or request.py_return_context_logits
+                or getattr(request, "py_prompt_embeds", None) is not None):
+            raise ValueError(
+                "Prompt split requires beam width 1 without context logits or prompt embeddings"
+            )
+        spec = self.model_engine.spec_config
+        if spec is not None and not spec.spec_dec_mode.is_mtp_eagle_one_model():
+            raise ValueError("Prompt split supports only one-model MTP")
+        suffix = request.get_tokens_range(0, start, request.prompt_len)
+        if any(token in suffix for token in prefix_ids):
+            raise ValueError(
+                "Prompt split must follow the last vision end token")
+        if request.is_context_only_request:
+            mode = "source"
+        elif request.is_generation_only_request:
+            if params.first_gen_tokens or params.draft_tokens:
+                raise ValueError("Prompt split cannot include generated tokens")
+            mode = "destination"
+            for limit in (self.max_num_tokens,
+                          getattr(self.scheduler, "max_context_length", None)):
+                if limit is not None and request.prompt_len - start > limit:
+                    raise ValueError("Prompt suffix exceeds the prefill budget")
+        else:
+            raise ValueError("Prompt split requires a disaggregated request")
+        # The remote-tail scheduler isolates source batches and re-enters
+        # context on receive. Leave the layer split unset to transfer all layers.
+        request.py_is_disagg_prefix_only = mode == "source"
+        request.py_csa2_remote_tail_mode = mode
+        request.py_csa2_remote_tail_start = start
+
     def _configure_csa2_remote_tail(self, request: LlmRequest) -> None:
         """Attach the model-derived remote-tail contract to a disagg request."""
         causal_model = getattr(self.model_engine, "model", None)
@@ -10727,6 +10781,10 @@ class PyExecutor:
 
             validate_confidence_request(self.model_engine.spec_config, request)
         self._configure_csa2_remote_tail(request)
+        params = request.py_disaggregated_params
+        if (params is not None and params.remote_tail_start is not None
+                and request.py_csa2_remote_tail_mode is None):
+            self._configure_prompt_split(request, params.remote_tail_start)
         retention = request.kv_cache_retention_config
         if self._is_kv_manager_v2 and retention is not None:
             if retention.transfer_mode != KvCacheTransferMode.DRAM:
@@ -14609,6 +14667,13 @@ class PyExecutor:
         self._maybe_record_hang_diagnostic_phase("sampling", scheduled_batch)
         try:
             if batch_outputs is not None:
+                contexts = scheduled_batch.context_requests
+                if contexts and contexts[0].py_is_disagg_prefix_only:
+                    event = torch.cuda.Event()
+                    event.record()
+                    return _PrefixOnlyState(
+                        requests=[],
+                        sampler_event=SamplerEvent(cuda_event=event))
                 num_context_logits_prefix_sum = [0]
                 prefix_sum = 0
                 num_context_tokens = 0
@@ -14674,6 +14739,9 @@ class PyExecutor:
                          resource_manager: Optional[ResourceManager] = None):
         """Apply sampled results and route sampling errors to the executor."""
         try:
+            if isinstance(sample_state, _PrefixOnlyState):
+                sample_state.sampler_event.synchronize()
+                return
             self.sampler.update_requests(sample_state, resource_manager)
             failing = self._nonfinite_failing_ids(sample_state)
             for request in sample_state.requests if failing else ():

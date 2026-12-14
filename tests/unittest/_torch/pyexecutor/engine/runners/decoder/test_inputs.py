@@ -419,6 +419,17 @@ def test_context_prompt_lookahead_stops_at_prompt_boundary() -> None:
     request.context_chunk_size = 2
     assert _get_context_prompt_lookahead_token(request, 4) == 14
 
+    # A prefix-only worker ends here, but MTP still consumes the first suffix token.
+    request.py_csa2_remote_tail_mode = "source"
+    request.py_csa2_remote_tail_start = 4
+    assert request.is_last_context_chunk
+    assert _get_context_prompt_lookahead_token(request, 4) == INVALID_PROMPT_LOOKAHEAD_TOKEN
+    request.py_is_disagg_prefix_only = True
+    assert request.is_last_context_chunk
+    assert _get_context_prompt_lookahead_token(request, 4) == 14
+    request.py_csa2_remote_tail_mode = None
+    request.py_is_disagg_prefix_only = False
+
     # Final chunk [2, 5): nothing follows in the prompt, so the drafter falls
     # back to the token the target just sampled.
     request.context_chunk_size = 3

@@ -163,7 +163,7 @@ def _get_context_prompt_lookahead_token(request: LlmRequest, chunk_end: int) -> 
     """Prompt token immediately following a context chunk. Uses the live C++
     ``mPromptLen``; ``py_prompt_len`` goes stale after a non-recompute preemption.
     """
-    if request.is_last_context_chunk:
+    if request.is_last_context_chunk and not request.py_is_disagg_prefix_only:
         return INVALID_PROMPT_LOOKAHEAD_TOKEN
     return request.get_token(0, chunk_end)
 
@@ -403,6 +403,7 @@ class HostInputs:
     previous_batch_tokens_per_request: list[int] | None = None
     host_position_ids: torch.Tensor | None = None
     num_cached_tokens_snapshot: list[int] | None = None
+    is_prefix_only: bool = False
     remote_tail_modes: set[Any] = field(default_factory=set)
     spec_all_rank_counts: list[list[int]] | None = None
     virtual_num_tokens: int = 0
@@ -1398,6 +1399,7 @@ class DecoderInputPreparer:
         self.moe_graph_padding = None
         if spec_metadata is not None:
             spec_metadata.is_warmup = is_dummy
+            spec_metadata.is_prefix_only = False
         # A cp_type takes effect only with context parallelism on.
         if "cp_type" in self.mapping.cp_config and self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config["cp_type"]
@@ -3210,6 +3212,10 @@ class DecoderInputPreparer:
             for request in scheduled_requests.context_requests
         }
         remote_tail_modes.discard(None)
+        host.is_prefix_only = (
+            remote_tail_modes == {"source"}
+            and scheduled_requests.context_requests[0].py_is_disagg_prefix_only
+        )
         if remote_tail_modes:
             from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderCheckpoint, EncoderReplay
 
@@ -3222,7 +3228,7 @@ class DecoderInputPreparer:
                 )
             ):
                 raise ValueError("CSA2 remote-tail source context batches must be homogeneous")
-            attn_metadata.csa2_remote_tail_mode = remote_tail_mode
+            attn_metadata.csa2_remote_tail_mode = None if host.is_prefix_only else remote_tail_mode
             context_starts = []
             for request in scheduled_requests.context_requests:
                 mode = getattr(request, "py_csa2_remote_tail_mode", None)
@@ -3520,6 +3526,7 @@ class DecoderInputPreparer:
             inputs["lora_params"] = lora_params
 
         if spec_metadata is not None:
+            spec_metadata.is_prefix_only = host.is_prefix_only
             total_draft_lens = sum(host.lists.draft_lens)
             spec_metadata.draft_tokens = self._buffers.draft_tokens_cuda[:total_draft_lens]
             spec_metadata.request_ids = host.lists.request_ids

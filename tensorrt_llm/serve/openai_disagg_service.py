@@ -524,6 +524,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 disagg_request_id=disagg_request_id,
                 schedule_style=self._schedule_style,
                 return_prompt_token_ids_b64=self._tokids_ctxbytes,
+                remote_tail_start=getattr(request, "context_token_count", None),
             ),
             "stream": False,
             "stream_options": None,
@@ -550,6 +551,11 @@ class OpenAIDisaggregatedService(OpenAIService):
     ) -> UCompletionRequest:
         if ctx_response:
             request.disaggregated_params = _ctx_handoff_slots(ctx_response)[0].disaggregated_params
+            count = getattr(request, "context_token_count", None)
+            if count is not None and request.disaggregated_params.remote_tail_start != count:
+                raise HTTPException(
+                    status_code=502, detail="Context worker returned a different prompt boundary"
+                )
             request.disaggregated_params.request_type = "generation_only"
             request.disaggregated_params.schedule_style = self._schedule_style
             request.disaggregated_params.ctx_usage = _ctx_usage_info(ctx_response)
@@ -605,7 +611,11 @@ class OpenAIDisaggregatedService(OpenAIService):
         request.disaggregated_params.disagg_request_id = disagg_request_id
         return request
 
-    async def _check_conditional_disagg(self, request: UCompletionRequest, req_id: int) -> bool:
+    async def _check_conditional_disagg(
+        self, request: UCompletionRequest, req_id: int
+    ) -> tuple[str | None, bool]:
+        if getattr(request, "context_token_count", None) is not None:
+            return None, True
         if self.conditional_disagg_config:
             local_gen_router = (
                 self._gen_router._local
@@ -718,6 +728,10 @@ class OpenAIDisaggregatedService(OpenAIService):
     ) -> UCompletionResponseOrGenerator:
         if hooks:
             hooks.on_req_begin(request)
+        if getattr(request, "context_token_count", None) is not None:
+            raise HTTPException(
+                status_code=400, detail="Prompt split requires context-first scheduling"
+            )
         # empty server means client decides which server to use
         need_ctx = not (await self._check_gen_only_disagg(request))
         ctx_server, gen_server = None, None

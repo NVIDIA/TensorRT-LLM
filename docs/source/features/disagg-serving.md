@@ -301,6 +301,40 @@ curl http://localhost:8000/v1/completions \
     }' -w "\n"
 ```
 
+#### Splitting a Qwen3.5 prompt across workers
+
+On the context-first OpenAI proxy, set `context_token_count` on an individual
+`/v1/completions` or `/v1/chat/completions` request to prefill a prefix on the
+context worker. For example, this request sends three tokens to context and
+leaves two prompt tokens for generation.
+
+```json
+{"model":"qwen","prompt":[101,102,103,104,105],"context_token_count":3,"max_tokens":16}
+```
+
+Count tokens **after** applying the chat template and expanding all media.
+For video captioning, count through the final `<|vision_end|>` token, including
+the marker. Check the rendered order. Some Qwen templates place media before
+all text in a user message. Put fixed instructions in a system message when
+they must precede the video. Leave at least one text token for generation.
+The suffix must fit the generation worker's prefill token budget. Omitting
+the field preserves the ordinary full-prompt handoff.
+
+Use Qwen3.5 VLM workers with KV cache manager V2, NIXL, block reuse disabled,
+beam width one, and no pipelined transfer, PP, CP or attention DP. Context logits
+and prompt embeddings are unsupported. Use matching architecture, tokenizer,
+KV dtype, scales, layout and MTP settings on both workers. The weights can
+differ, for example NVFP4 on context and MXFP8 on generation with FP8 KV.
+The context worker transfers attention KV, recurrent and convolution state,
+and, with one-model MTP, the draft layer KV. Its final MTP input uses the
+first known suffix token. Only the generation worker samples output tokens.
+
+For direct worker calls, send the **full** prompt to context with
+`disaggregated_params.remote_tail_start` set to the prefix count. Relay the
+full returned token IDs and handoff parameters to generation, including the
+multimodal decode state for chat. Change `request_type` from `context_only`
+to `generation_only`. Use the same request ID for both calls.
+
 #### Responses API
 
 The disaggregated server also serves `/v1/responses`, with both `context_first` and `generation_first` scheduling, and `/v1/models`, which it answers from a context worker. A streamed response carries the generation worker's events unchanged. Unlike a single `trtllm-serve` instance, the disaggregated server keeps no response history:

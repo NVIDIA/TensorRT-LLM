@@ -497,6 +497,41 @@ def test_remote_tail_generation_first_derives_destination_boundary(
     assert request.py_csa2_remote_tail_start == expected_start
 
 
+def test_explicit_prompt_split_checks_boundary_and_transfers_all_layers() -> None:
+    executor, request = _make_remote_tail_executor_and_request(prompt_len=5)
+    executor.model_engine.model = types.SimpleNamespace(
+        disagg_prefix_token_ids=(10, 11, 12),
+    )
+    executor.model_engine.spec_config = None
+    executor._is_kv_manager_v2 = True
+    executor.enable_kv_cache_reuse = False
+    executor.dist = types.SimpleNamespace(pp_size=1, cp_size=1)
+    executor.enable_attention_dp = False
+    request.get_tokens_range = lambda beam, start, end: [1, 11, 12, 3, 4][start:end]
+    request.is_context_only_request = True
+    request.is_generation_only_request = False
+    for invalid in (0, 2, 5):
+        with pytest.raises(ValueError, match="remote_tail_start|vision end"):
+            PyExecutor._configure_prompt_split(executor, request, invalid)
+    PyExecutor._configure_prompt_split(executor, request, 3)
+    assert request.py_csa2_remote_tail_mode == "source"
+    assert request.py_csa2_remote_tail_start == 3
+    assert request.py_is_disagg_prefix_only
+    assert request.py_csa2_remote_tail_split is None
+
+    request.is_context_only_request = False
+    request.is_generation_only_request = True
+    request.py_disaggregated_params.first_gen_tokens = []
+    request.py_disaggregated_params.draft_tokens = []
+    PyExecutor._configure_prompt_split(executor, request, 3)
+    assert request.py_csa2_remote_tail_mode == "destination"
+    assert request.py_csa2_remote_tail_start == 3
+    assert not request.py_is_disagg_prefix_only
+    executor.max_num_tokens = 1
+    with pytest.raises(ValueError, match="prefill budget"):
+        PyExecutor._configure_prompt_split(executor, request, 3)
+
+
 @pytest.mark.parametrize("tail_start", [0, 128])
 def test_completed_remote_tail_receive_restarts_local_context(tail_start: int) -> None:
     class TailRequest(types.SimpleNamespace):

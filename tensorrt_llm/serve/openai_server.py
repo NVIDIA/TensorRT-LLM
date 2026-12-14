@@ -52,7 +52,8 @@ from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
                                           log_allowed_local_media_path)
-from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            MultimodalServerConfig,
                                             _validate_media_io_kwargs)
 from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
 from tensorrt_llm.inputs.prompt_embeds import prebuild_prompt_embeds
@@ -215,6 +216,18 @@ def _preprocess_in_conversation(
     """Run ``preprocess_fn`` with its prompt tagged as conversation ``routing_id``."""
     with tokenization_routing_key(routing_id):
         return preprocess_fn()
+
+
+def _preprocess_split_media(
+    processor: BaseMultimodalInputProcessor,
+    preprocess: Callable[[], PreprocessedInputs],
+) -> tuple[PreprocessedInputs, dict]:
+    """Capture portable positions in the same thread as media preprocessing."""
+    with processor.capture_decode_state() as capture:
+        inputs = preprocess()
+    if "state" not in capture:
+        raise ValueError("Model did not provide multimodal decode state")
+    return inputs, capture["state"]
 
 
 def _is_visual_gen_instance(obj) -> bool:
@@ -3188,6 +3201,8 @@ class OpenAIServer(_VideoRoutesMixin):
             scheduling_params = self._get_scheduling_params(
                 request, raw_request)
 
+            decode_state = None
+            wire_params = request.disaggregated_params
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
             # LLM.preprocess does not take prompt_embeds; generate_async
@@ -3203,7 +3218,39 @@ class OpenAIServer(_VideoRoutesMixin):
                         _preprocess_in_conversation,
                         scheduling_params.subagent_affinity_id
                         or get_request_conversation_id(request), preprocess)
-                generate_inputs = await self._run_input_processor(preprocess)
+                if (wire_params is not None
+                        and wire_params.multimodal_decode_state is not None):
+                    if (not isinstance(self.generator, LLM)
+                            or not isinstance(self.generator.input_processor,
+                                              BaseMultimodalInputProcessor)
+                            or wire_params.request_type != "generation_only"
+                            or wire_params.remote_tail_start is None
+                            or request.prompt_token_ids is None):
+                        raise ValueError("Unexpected multimodal decode state")
+                    tokens = request.prompt_token_ids
+                    restored = self.generator.input_processor.restore_decode_state(
+                        wire_params.multimodal_decode_state,
+                        len(tokens),
+                        max_length=self.generator.args.max_seq_len)
+                    params = MultimodalParams(multimodal_data=restored)
+                    params.to_handle("multimodal_data")
+                    generate_inputs = PreprocessedInputs(
+                        prompt_token_ids=tokens, multimodal_params=params)
+                elif (wire_params is not None
+                      and wire_params.remote_tail_start is not None
+                      and wire_params.request_type == "context_only"
+                      and (mm_data or mm_embeddings)):
+                    if not isinstance(self.generator, LLM) or not isinstance(
+                            self.generator.input_processor,
+                            BaseMultimodalInputProcessor):
+                        raise ValueError("Expected a multimodal LLM")
+                    generate_inputs, decode_state = await self._run_input_processor(
+                        functools.partial(_preprocess_split_media,
+                                          self.generator.input_processor,
+                                          preprocess))
+                else:
+                    generate_inputs = await self._run_input_processor(preprocess
+                                                                      )
 
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
@@ -3245,6 +3292,9 @@ class OpenAIServer(_VideoRoutesMixin):
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, raw_request, disaggregated_params)
+                if decode_state is not None:
+                    response.choices[
+                        0].disaggregated_params.multimodal_decode_state = decode_state
                 # Context-only: optionally return prompt_token_ids as a base64
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode

@@ -815,6 +815,13 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
+        # The VLM wrapper switches to the text config during initialization.
+        config = model_config.pretrained_config
+        self.disagg_prefix_token_ids = (
+            config.image_token_id,
+            config.video_token_id,
+            config.vision_end_token_id,
+        )
         kwargs["vision_model_class"] = Qwen3VisionModel
         kwargs["disable_fuse_rope"] = kwargs.get("disable_fuse_rope", False)
         super().__init__(model_config, *args, **kwargs)

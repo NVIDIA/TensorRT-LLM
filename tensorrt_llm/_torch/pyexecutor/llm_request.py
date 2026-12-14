@@ -1430,6 +1430,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_csa2_remote_tail_mode = None
         self.py_csa2_remote_tail_start = None
         self.py_csa2_remote_tail_split = None
+        self.py_is_disagg_prefix_only = False
         self._cached_tokens = 0
         self._cached_tokens_set = False
 

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Stability reference for the `trtllm-serve` HTTP request/response schemas.
 #
 # This YAML is the *single source of truth* for the stability status of every
@@ -301,6 +303,12 @@ models:
         type: Optional[ResponseFormat]
         default: null
         status: stable
+        required: false
+      context_token_count:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
         required: false
       disaggregated_params:
         kind: extension
@@ -860,6 +868,12 @@ models:
       media_io_kwargs:
         kind: extension
         type: Optional[Dict[MediaModality, Dict[str, Any]]]
+        default: null
+        status: prototype
+        required: false
+      context_token_count:
+        kind: extension
+        type: Optional[int]
         default: null
         status: prototype
         required: false

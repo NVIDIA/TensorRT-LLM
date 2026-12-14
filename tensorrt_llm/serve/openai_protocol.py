@@ -47,7 +47,7 @@ from openai.types.responses.response import IncompleteDetails, ToolChoice
 from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import ReasoningEffort
-from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
+from pydantic import (AliasChoices, BaseModel, ConfigDict, Field, JsonValue,
                       NonNegativeInt, PositiveInt, PrivateAttr, field_validator,
                       model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
@@ -330,6 +330,9 @@ class DisaggregatedParams(OpenAIBaseModel):
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None
     ctx_usage: Optional[UsageInfo] = None
+    multimodal_decode_state: Optional[Dict[str, JsonValue]] = Field(
+        default=None,
+        description="Portable position metadata for split multimodal prompts.")
     remote_tail_start: Optional[NonNegativeInt] = Field(
         default=None,
         description=
@@ -355,6 +358,11 @@ class DisaggregatedParams(OpenAIBaseModel):
 
     @model_validator(mode="after")
     def validate_multimodal_spans(self) -> "DisaggregatedParams":
+        if self.multimodal_decode_state is not None and (
+                not self.multimodal_decode_state
+                or self.remote_tail_start is None or self.request_type
+                not in ("context_only", "generation_only")):
+            raise ValueError("Unexpected multimodal decode state")
         if (self.multimodal_positions is None) != (self.multimodal_lengths
                                                    is None):
             raise ValueError(
@@ -879,6 +887,13 @@ class CompletionRequest(OpenAIBaseModel):
          "{'type': 'ebnf'}, {'type': 'structural_tag'} are supported."),
     )
 
+    context_token_count: Optional[int] = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        description="Disaggregated proxy only. Number of expanded prompt "
+        "tokens to prefill on the context worker. Leave a nonempty text suffix."
+    )
     disaggregated_params: Optional[DisaggregatedParams] = Field(
         default=None,
         description=("Parameters for disaggregated serving"),
@@ -1518,6 +1533,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Example: `{\"video\": {\"num_frames\": 32}}`."),
     )
 
+    context_token_count: Optional[int] = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        description="Disaggregated proxy only. Number of expanded prompt "
+        "tokens to prefill on the context worker. Leave a nonempty text suffix."
+    )
     disaggregated_params: Optional[DisaggregatedParams] = Field(
         default=None,
         description=("Parameters for disaggregated serving"),
