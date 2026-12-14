@@ -544,6 +544,7 @@ def test_large_indexer_block_tables_skip_per_step_pin_memory_under_copy_plan(mon
     decode steps, and must still match eager bitwise on cold overflow."""
     from tensorrt_llm._torch.pyexecutor import device_copy
     from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite
+    from tensorrt_llm._utils import prefer_pinned
 
     monkeypatch.setattr(device_copy, "CHECK_MODE", True)
     num_seqs, width = 8, 2048  # 64 KiB > 48 KiB threshold
@@ -604,7 +605,8 @@ def test_large_indexer_block_tables_skip_per_step_pin_memory_under_copy_plan(mon
             md_staged.indexer_k_cache_block_offsets, md_eager.indexer_k_cache_block_offsets
         )
         assert not [c for c in pin_calls if c[0] in ("pin_memory", "empty_pinned")]
-        assert len([c for c in pin_calls if c[0] == "empty_like_pinned"]) == 2
+        expected_cold_pins = 2 if prefer_pinned() else 0
+        assert len([c for c in pin_calls if c[0] == "empty_like_pinned"]) == expected_cold_pins
 
         # Step 2: unchanged steady step -> zero pinned allocations and zero staged descriptors.
         pin_calls.clear()
@@ -627,7 +629,7 @@ def test_large_indexer_block_tables_skip_per_step_pin_memory_under_copy_plan(mon
         assert staged_sizes == [4, 4]
 
         # Step 4: changed_span overflow across both tables -> eager fallback receives pinned snapshot
-        # via DeviceCopyBuffer._stage (empty_like_pinned), never synchronous pageable H2D.
+        # via DeviceCopyBuffer._stage (empty_like_pinned) when prefer_pinned() is True.
         pool[:, :1024] += (
             1  # 8 rows * 4 KiB = 32 KiB per table -> 64 KiB total overflows 64 KiB pack
         )
@@ -636,7 +638,10 @@ def test_large_indexer_block_tables_skip_per_step_pin_memory_under_copy_plan(mon
         md_staged.prepare_for_indexer_k_cache()
         copier.flush()
         torch.cuda.synchronize()
-        assert [c for c in pin_calls if c[0] == "empty_like_pinned"]
+        if prefer_pinned():
+            assert [c for c in pin_calls if c[0] == "empty_like_pinned"]
+        else:
+            assert pin_calls == []
 
     md_eager.prepare_for_indexer_k_cache()
     torch.cuda.synchronize()
@@ -644,3 +649,85 @@ def test_large_indexer_block_tables_skip_per_step_pin_memory_under_copy_plan(mon
     assert torch.equal(
         md_staged.indexer_k_cache_block_offsets, md_eager.indexer_k_cache_block_offsets
     )
+
+
+def test_upload_kv_lens_h2d_pins_only_on_overflow_fallback(monkeypatch):
+    """Production ``TrtllmAttentionMetadata._upload_kv_lens_h2d`` skips pinning when staging
+    fits in the open pack and keeps the eager fallback source pinned (when ``prefer_pinned()``
+    is True) when the pack overflows, publishing identical device lengths on both paths."""
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.pyexecutor import device_copy
+    from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite
+    from tensorrt_llm._utils import prefer_pinned
+
+    monkeypatch.setattr(device_copy, "CHECK_MODE", True)
+    num_seqs = 8
+    kv_lens = torch.tensor([11, 22, 33, 44, 55, 66, 77, 88], dtype=torch.int32)
+    assert not kv_lens.is_pinned()
+
+    md = object.__new__(TrtllmAttentionMetadata)
+    md.seq_lens = torch.ones((num_seqs,), dtype=torch.int32)
+    md.kv_lens_cuda = torch.full((num_seqs,), -1, dtype=torch.int32, device=DEV)
+
+    plan = CopyPlan(
+        merge={CopySite.ATTN_KV_LENS, CopySite.DSA_BLOCK_TABLE},
+        parallel_scatter=True,
+    )
+    copier = device_copy.DeviceCopier(plan, torch.device(DEV))
+
+    pin_calls = []
+    eager_copy_srcs = []
+    orig_pin = torch.Tensor.pin_memory
+    orig_copy_ = torch.Tensor.copy_
+
+    def _track_pin(self, *args, **kwargs):
+        pin_calls.append(tuple(self.shape))
+        return orig_pin(self, *args, **kwargs)
+
+    def _track_copy_(self, src, *args, **kwargs):
+        if self.data_ptr() == md.kv_lens_cuda.data_ptr():
+            eager_copy_srcs.append(src.is_pinned())
+        return orig_copy_(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", _track_pin)
+    monkeypatch.setattr(torch.Tensor, "copy_", _track_copy_)
+
+    with device_copy.active(copier):
+        # Fitting path: staged into the open pack with zero pin_memory calls.
+        md.kv_lens_cuda.fill_(-1)
+        pin_calls.clear()
+        eager_copy_srcs.clear()
+        copier.begin()
+        md._upload_kv_lens_h2d(kv_lens)
+        assert len(copier._pack.h2d) == 1
+        assert pin_calls == []
+        assert eager_copy_srcs == []
+        copier.flush()
+        torch.cuda.synchronize()
+        fitting_result = md.kv_lens_cuda.clone()
+
+        # Overflow fallback: fill pack to CAPACITY so ATTN_KV_LENS cannot stage and falls back
+        # to eager copy_; the fallback source must be pinned when prefer_pinned() is True.
+        md.kv_lens_cuda.fill_(-1)
+        pin_calls.clear()
+        eager_copy_srcs.clear()
+        copier.begin()
+        pack = copier._pack
+        first_offset = (pack.used + pack.ALIGN - 1) // pack.ALIGN * pack.ALIGN
+        filler_numel = (pack.CAPACITY - first_offset) // 4
+        filler_dst = torch.empty(filler_numel, dtype=torch.int32, device=DEV)
+        filler_src = torch.zeros(filler_numel, dtype=torch.int32)
+        device_copy.copy(CopySite.DSA_BLOCK_TABLE, filler_dst, filler_src)
+        assert len(pack.h2d) == 1
+        md._upload_kv_lens_h2d(kv_lens)
+        copier.flush()
+        torch.cuda.synchronize()
+        overflow_result = md.kv_lens_cuda.clone()
+
+    assert torch.equal(fitting_result.cpu(), kv_lens)
+    assert torch.equal(overflow_result, fitting_result)
+    assert eager_copy_srcs == [prefer_pinned()]
+    if prefer_pinned():
+        assert pin_calls == [(num_seqs,)]
+    else:
+        assert pin_calls == []
