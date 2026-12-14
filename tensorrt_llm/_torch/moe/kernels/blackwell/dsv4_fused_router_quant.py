@@ -642,7 +642,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         has_drop_rows: bool = False,
         use_pdl: bool = True,
     ) -> None:
-        # Retain the constructor option for callers that share launch parameters.
+        # The constructor accepts use_pdl for compatibility. V4 launches in stream order.
         self.use_pdl = False
         self.hidden_size = hidden_size
         self.num_experts = num_experts

@@ -809,32 +809,20 @@ void runLowMRouteQuant(LowMRouteQuantParams const& params, cudaStream_t stream)
         TLLM_CHECK_WITH_INFO(params.numExperts == kHighExperts && params.hiddenSize == kHighHidden
                 && params.topK == kHighTopK && params.rowStride % 4 == 0 && params.splitStride % 4 == 0
                 && reinterpret_cast<uintptr_t>(params.parts) % 16 == 0
-                && reinterpret_cast<uintptr_t>(params.bias) % 16 == 0,
-            "SM103 high-M RouteQuant requires aligned logits, E=384, H=5120 and topK=6");
-        auto launch = [&](auto splits, auto pdl, auto mx)
-        {
-            launchRouteQuantImpl<decltype(splits)::value, 12, decltype(pdl)::value, true, decltype(mx)::value>(
-                params, rqFlags, gridX, stream);
-        };
+                && reinterpret_cast<uintptr_t>(params.bias) % 16 == 0 && (params.splits == 1 || params.splits == 2),
+            "SM103 high-M RouteQuant requires aligned logits, 1 or 2 splits, E=384, H=5120 and topK=6");
         auto dispatch = [&](auto splits, auto pdl)
         {
-            if (params.xMx != nullptr)
-            {
-                launch(splits, pdl, std::true_type{});
-            }
-            else
-            {
-                launch(splits, pdl, std::false_type{});
-            }
+            constexpr int kSplits = decltype(splits)::value;
+            constexpr bool kUsePdl = decltype(pdl)::value;
+            auto launch = params.xMx != nullptr ? &launchRouteQuantImpl<kSplits, 12, kUsePdl, true, true>
+                                                : &launchRouteQuantImpl<kSplits, 12, kUsePdl, true, false>;
+            launch(params, rqFlags, gridX, stream);
         };
         auto dispatchSplits = [&](auto pdl)
         {
-            switch (params.splits)
-            {
-            case 2: dispatch(std::integral_constant<int, 2>{}, pdl); break;
-            case 1: dispatch(std::integral_constant<int, 1>{}, pdl); break;
-            default: TLLM_THROW("SM103 high-M RouteQuant: unsupported splits=%d", params.splits);
-            }
+            params.splits == 2 ? dispatch(std::integral_constant<int, 2>{}, pdl)
+                               : dispatch(std::integral_constant<int, 1>{}, pdl);
         };
         if (params.enablePdl)
         {
