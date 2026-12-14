@@ -126,21 +126,16 @@ DEFAULT_MIN_GROUP = 2
 MIN_SHARED_ENV = "TLLM_SAMPLING_SHARED_PREFIX_MIN_SHARED_TOKENS"
 """Fixed smallest shared prefix (tokens) of a sharing group; replaces the cost model. 0 keeps
 every group, a very large value none."""
-BACKEND_ENV = "TLLM_SAMPLING_SHARED_PREFIX_BACKEND"
-"""Kernels of the shared and private pages: ``fa4`` (FlashAttention-4, SM90 and SM100), ``triton``
-(paged attention in Triton, any GPU with bf16 tensor cores, no split-KV), or ``auto`` (the default):
-FlashAttention-4 where it runs, Triton otherwise."""
-BACKENDS = ("auto", "fa4", "triton")
 
 
 def _kernel_backend(head_dim: int, dtype: torch.dtype, device) -> Optional[str]:
-    """The kernel backend of this GPU and attention shape, or None when none can run."""
-    choice = os.environ.get(BACKEND_ENV, "auto").strip().lower() or "auto"
-    if choice not in BACKENDS:
-        raise ValueError(f"{BACKEND_ENV}={choice!r}: expected one of {BACKENDS}.")
-    if choice in ("auto", "fa4") and fa4_supported(head_dim, dtype, device):
+    """The kernel backend of this GPU and attention shape, or None when none can run.
+
+    FlashAttention-4 (SM90 and SM100) where it runs; otherwise Triton paged attention (any GPU with
+    bf16 tensor cores, no split-KV)."""
+    if fa4_supported(head_dim, dtype, device):
         return "fa4"
-    if choice in ("auto", "triton") and triton_supported(head_dim, dtype, device):
+    if triton_supported(head_dim, dtype, device):
         return "triton"
     return None
 

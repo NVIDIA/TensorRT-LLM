@@ -42,6 +42,8 @@ l0_rtx_pro_6000:
   - unittest/_torch/attention/test_attention_mla.py
   - unittest/_torch/attention/test_pixtral_head104_attention.py
   - unittest/_torch/attention/test_flashinfer_attention.py
+  # SM120 shared-prefix attention (Triton paged kernel; FlashAttention-4 has no SM120 paged forward).
+  - unittest/_torch/attention/test_sampling_shared_prefix_fmha.py
   # SM120 W4A16 mixed-dtype GEMM coverage (paired with FinegrainedMixedDtypeGemm
   # MAX_SUPPORTED_SM_VERSION_W4A* gates and cutlass_heuristic.cpp SM120 routing).
   - unittest/_torch/kernels/parallel/test_w4a16_linear.py

@@ -399,25 +399,14 @@ def _eligible_meta(manager, beam_width=1):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_kernel_backend_follows_the_env(monkeypatch):
-    """``auto`` takes FlashAttention-4 where it runs and Triton otherwise; ``fa4`` and ``triton`` force
-    one (None when it cannot run); a dtype or head size neither runs gets no backend."""
+def test_kernel_backend_is_detected_from_the_gpu():
+    """FlashAttention-4 where it runs and Triton otherwise; a dtype or head size neither runs gets
+    no backend."""
     fa4, triton = _fa4_available(), _triton_available()
-    expected = {
-        "auto": "fa4" if fa4 else ("triton" if triton else None),
-        "fa4": "fa4" if fa4 else None,
-        "triton": "triton" if triton else None,
-    }
-    for choice, backend in expected.items():
-        monkeypatch.setenv(lib.BACKEND_ENV, choice)
-        assert lib._kernel_backend(128, torch.bfloat16, None) == backend, choice
-    monkeypatch.delenv(lib.BACKEND_ENV)
-    assert lib._kernel_backend(128, torch.bfloat16, None) == expected["auto"]
+    expected = "fa4" if fa4 else ("triton" if triton else None)
+    assert lib._kernel_backend(128, torch.bfloat16, None) == expected
     assert lib._kernel_backend(128, torch.float16, None) is None
     assert lib._kernel_backend(96, torch.bfloat16, None) is None
-    monkeypatch.setenv(lib.BACKEND_ENV, "flashinfer")
-    with pytest.raises(ValueError, match=lib.BACKEND_ENV):
-        lib._kernel_backend(128, torch.bfloat16, None)
 
 
 def test_beam_search_batches_and_a_v1_manager_are_declined():
