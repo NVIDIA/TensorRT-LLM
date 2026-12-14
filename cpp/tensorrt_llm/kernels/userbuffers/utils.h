@@ -627,22 +627,22 @@ __inline__ __device__ T warpReduceSumV2(T* val)
     return (T) (0.0f);
 }
 
-// Requires 1 <= warp_size < 32 (1u << 32 is undefined behavior).
+// Requires 1 <= active_lanes < 32 (1u << 32 is undefined behavior).
 // Only lane 0 is guaranteed to hold the reduced warp sum.
 template <typename T, int NUM>
-__inline__ __device__ void warpReduceSumPartialV2(T* val, int const warp_size)
+__inline__ __device__ void warpReduceSumPartialV2(T* val, int const active_lanes)
 {
-    if (warp_size <= 1)
+    if (active_lanes <= 1)
     {
         return;
     }
-    unsigned const active_mask = (1u << warp_size) - 1u;
+    unsigned const active_mask = (1u << active_lanes) - 1u;
     int const lane = threadIdx.x & 0x1f;
 #pragma unroll
     for (int i = 0; i < NUM; i++)
     {
         T sum = val[i];
-        for (int offset = 1; offset < warp_size; ++offset)
+        for (int offset = 1; offset < active_lanes; ++offset)
         {
             T const peer = __shfl_sync(active_mask, val[i], offset);
             if (lane == 0)
@@ -665,21 +665,21 @@ __inline__ __device__ T blockReduceSumV2(T* val)
     static __shared__ T shared[NUM][33];
     int const lane = threadIdx.x & 0x1f;
     int const wid = threadIdx.x >> 5;
-    int const warp_size = min(32, static_cast<int>(blockDim.x) - (wid << 5));
+    int const active_lanes = min(32, static_cast<int>(blockDim.x) - (wid << 5));
 
-    if (warp_size == 32)
+    if (active_lanes == 32)
     {
         warpReduceSumV2<T, NUM>(val);
     }
     else
     {
-        warpReduceSumPartialV2<T, NUM>(val, warp_size);
+        warpReduceSumPartialV2<T, NUM>(val, active_lanes);
     }
 
     int const num_warps = (static_cast<int>(blockDim.x) + 31) >> 5;
     if (num_warps == 1)
     {
-        return (T) 0.0f;
+        return static_cast<T>(0.0f);
     }
 
     if (lane == 0)

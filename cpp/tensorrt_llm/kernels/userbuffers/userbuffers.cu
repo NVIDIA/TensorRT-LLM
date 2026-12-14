@@ -66,14 +66,32 @@ __forceinline__ __device__ void multi_gpu_block_barrier(int reduce_id, int* flag
     }
 }
 
+// Orders prior multimem (alias-proxy) accesses before subsequent generic-proxy peer/unicast accesses.
+__device__ __forceinline__ void fence_proxy_alias()
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("fence.proxy.alias;" ::: "memory");
+#endif
+}
+
 // Region-0 barrier layout: block b owns RANKS flag slots at baseptr + RANKS * b (slot r written by TP rank r),
 // and its per-block reduce id at baseptr - MAX_OPS + b (updated by thread 0 after exit sync).
 // compute_launch_sms caps gridDim.x so RANKS * gridDim.x <= 2 * MAX_NVLINK * MAX_SMS and gridDim.x <= MAX_SMS <=
 // MAX_OPS.
+// Precondition when kAliasFence is true: caller must have completed __syncthreads() after all CTA multimem
+// accesses so each releasing thread's fence_proxy_alias() orders the block's alias-proxy ops before its release store.
+template <bool kAliasFence = false>
 __forceinline__ __device__ void multi_gpu_block_sync(int const reduce_id, int const myrank, int const firstrank,
     int const gpustep, int const flagoffset, int const blockflagoffset, int const RANKS, void** const commbuff,
     int* const myptr)
 {
+    if constexpr (kAliasFence)
+    {
+        if (threadIdx.x < RANKS)
+        {
+            fence_proxy_alias();
+        }
+    }
     for (int target = threadIdx.x; target < RANKS; target += blockDim.x)
     {
         int const targetgpu = target * gpustep + firstrank;
@@ -268,11 +286,6 @@ __global__ void __launch_bounds__(MAX_THREADS)
 } // fp16 inplace reduce kernel (Ampere)
 
 #if __CUDA_ARCH__ >= 900
-__device__ __forceinline__ void fence_proxy_alias()
-{
-    asm volatile("fence.proxy.alias;" ::: "memory");
-}
-
 template <typename ValType, typename PtrType>
 __device__ __forceinline__ void MULTIMEM_ST(ValType val, PtrType ptr)
 {
@@ -374,10 +387,9 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
         MULTIMEM_LD<DType, DISABLE_FP32_ACC>(val, mc_ptr + (lineoffset + line));
         MULTIMEM_ST(val, mc_ptr + (lineoffset + line));
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -499,8 +511,9 @@ __inline__ __device__ float compute_rmsnorm2(float val, float s_variance, DType 
     }
 
 // Quantizes the provided PackedVec into the uint32_t output
-template <class Type, int SF_VEC_SIZE, bool UE8M0_SF = false>
-__device__ uint32_t cvt_warp_fp16_to_fp4_mc(PackedVec<Type>& vec, float SFScaleVal, uint8_t* SFout, bool valid)
+// Every thread in the block must call this helper (full-warp scale packing synchronizes all 16 even lanes).
+template <class Type, int SF_VEC_SIZE, bool UE8M0_SF = false, bool kHasTail = false>
+__device__ uint32_t cvt_warp_fp16_to_fp4_mc(PackedVec<Type>& vec, float SFScaleVal, uint8_t* SFout, bool valid = true)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     // Get absolute maximum values among the local 8 values.
@@ -513,19 +526,8 @@ __device__ uint32_t cvt_warp_fp16_to_fp4_mc(PackedVec<Type>& vec, float SFScaleV
         localMax = __hmax2(localMax, __habs2(vec.elts[i]));
     }
 
-    unsigned const lane_id = threadIdx.x & 31u;
-    unsigned const warp_size = min(32u, blockDim.x - (threadIdx.x & ~31u));
-
     // Get the absolute maximum among all 16 values (two threads; blockDim.x is always even).
-    if (warp_size == 32u)
-    {
-        localMax = __hmax2(__shfl_xor_sync(0xffffffffu, localMax, 1), localMax);
-    }
-    else
-    {
-        unsigned const warp_mask = (1u << warp_size) - 1u;
-        localMax = __hmax2(__shfl_xor_sync(warp_mask, localMax, 1), localMax);
-    }
+    localMax = __hmax2(__shfl_xor_sync(cvt_sf_group_shfl_mask<2>(), localMax, 1), localMax);
     // Get the final absolute maximum values.
     float vecMax = float(__hmax(localMax.x, localMax.y));
 
@@ -560,26 +562,28 @@ __device__ uint32_t cvt_warp_fp16_to_fp4_mc(PackedVec<Type>& vec, float SFScaleV
 
     if (threadIdx.x % 2 == 0)
     {
+        unsigned const lane_id = threadIdx.x & 31u;
+        unsigned const active_lanes = min(32u, blockDim.x - (threadIdx.x & ~31u));
         uint32_t SFValVec4 = 0;
-        if (valid)
+        if (!kHasTail || valid)
         {
             uint8_t* SFPtr = reinterpret_cast<uint8_t*>(&SFValVec4);
             SFPtr[(threadIdx.x % 8) / 2] = fp8SFVal;
         }
-        if (warp_size == 32u)
+        if (active_lanes == 32u)
         {
             SFValVec4 |= __shfl_xor_sync(0x55555555u, SFValVec4, 2);
             SFValVec4 |= __shfl_xor_sync(0x55555555u, SFValVec4, 4);
         }
         else
         {
-            unsigned const even_mask = ((1u << warp_size) - 1u) & 0x55555555u;
+            unsigned const even_mask = ((1u << active_lanes) - 1u) & 0x55555555u;
             unsigned const peer2 = lane_id ^ 2u;
-            SFValVec4 |= __shfl_sync(even_mask, SFValVec4, peer2 < warp_size ? peer2 : lane_id);
+            SFValVec4 |= __shfl_sync(even_mask, SFValVec4, peer2 < active_lanes ? peer2 : lane_id);
             unsigned const peer4 = lane_id ^ 4u;
-            SFValVec4 |= __shfl_sync(even_mask, SFValVec4, peer4 < warp_size ? peer4 : lane_id);
+            SFValVec4 |= __shfl_sync(even_mask, SFValVec4, peer4 < active_lanes ? peer4 : lane_id);
         }
-        if (valid && (threadIdx.x % 8 == 0))
+        if ((!kHasTail || valid) && (threadIdx.x % 8 == 0))
         {
             MULTIMEM_ST(SFValVec4, reinterpret_cast<uint32_t*>(SFout));
         }
@@ -613,7 +617,7 @@ __device__ uint32_t cvt_warp_fp16_to_fp4_mc(PackedVec<Type>& vec, float SFScaleV
 #endif
 }
 
-template <typename DType, int UNROLL_NLINES, bool DISABLE_FP32_ACC>
+template <typename DType, int UNROLL_NLINES, bool DISABLE_FP32_ACC, bool kHasTail = false>
 __global__ void __launch_bounds__(MAX_THREADS)
     userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4(int const op, int const flagoffset, int const firstrank,
         int const myrank, int const gpustep, size_t const lineoffset, int const numlines, void** commbuff,
@@ -634,6 +638,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
     int* const myptr = baseptr + blockflagoffset;
     int* const reduceidptr = baseptr - MAX_OPS + blockIdx.x;
     cudaGridDependencySynchronize();
+    // Must stay after cudaGridDependencySynchronize() so PDL predecessors have published *scale.
     float const sf = *scale;
     int reduce_id = next_flag(*reduceidptr);
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
@@ -652,7 +657,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int i = 0; i < UNROLL_NLINES; i++)
         {
             int const col_line = threadIdx.x + i * loop_step0;
-            if (col_line < hidden_lines)
+            if (!kHasTail || col_line < hidden_lines)
             {
                 MULTIMEM_LD<DType, DISABLE_FP32_ACC>(val[i], mc_ptr + (lineoffset + token_line_base + col_line));
             }
@@ -664,7 +669,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
             for (int i = 0; i < UNROLL_NLINES; i++)
             {
                 int const col_line = threadIdx.x + i * loop_step0;
-                if (col_line < hidden_lines)
+                if (!kHasTail || col_line < hidden_lines)
                 {
                     uint4 resval = residual_in[res_offset + token_line_base + col_line];
                     DType* y = reinterpret_cast<DType*>(&resval);
@@ -683,7 +688,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int i = 0; i < UNROLL_NLINES; i++)
         {
             int const col_line = threadIdx.x + i * loop_step0;
-            if (col_line < hidden_lines)
+            if (!kHasTail || col_line < hidden_lines)
             {
 #pragma unroll
                 for (int j = 0; j < kEltsPerLine; j++)
@@ -709,8 +714,12 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int g = 0; g < UNROLL_NLINES; g++)
         {
             int const col_line = threadIdx.x + g * loop_step0;
-            bool const valid = col_line < hidden_lines;
-            PackedVec valout{};
+            bool const valid = !kHasTail || (col_line < hidden_lines);
+            PackedVec valout;
+            if constexpr (kHasTail)
+            {
+                valout = PackedVec{};
+            }
             DType* y = reinterpret_cast<DType*>(&valout);
             if (valid)
             {
@@ -724,20 +733,21 @@ __global__ void __launch_bounds__(MAX_THREADS)
             uint8_t* sf_out = nullptr;
             if (valid && (threadIdx.x % 8 == 0))
             {
-                sf_out = cvt_quant_get_sf_out_offset<uint32_t, 2>(std::nullopt /* batchIdx */, token_idx, col_line,
-                    std::nullopt /* numRows */, hidden_dim / SF_VEC_SIZE, scale_out + scale_out_offset,
+                sf_out = cvt_quant_get_sf_out_offset<uint32_t, 2>(std::nullopt /*batchIdx=*/, token_idx, col_line,
+                    std::nullopt /*numRows=*/, hidden_dim / SF_VEC_SIZE, scale_out + scale_out_offset,
                     QuantizationSFLayout::SWIZZLED);
             }
-            uint32_t out_val = cvt_warp_fp16_to_fp4_mc<DType, SF_VEC_SIZE>(valout, sf, sf_out, valid);
+            uint32_t const out_val
+                = cvt_warp_fp16_to_fp4_mc<DType, SF_VEC_SIZE, false, kHasTail>(valout, sf, sf_out, valid);
             if (valid)
             {
                 MULTIMEM_ST(out_val, mc_ptr_out + (out_lineoffset + token_line_base + col_line));
             }
         }
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -746,7 +756,9 @@ __global__ void __launch_bounds__(MAX_THREADS)
 #endif
 }
 
-template <typename DType, int UNROLL_NLINES, bool DISABLE_FP32_ACC>
+// Note: matching main and other fused NVFP4 kernels, only the two-shot 4-byte multicast scale store zeroes
+// trailing 4-column scale padding; this one-shot path writes only valid scale columns via cvt_warp_fp16_to_fp4.
+template <typename DType, int UNROLL_NLINES, bool DISABLE_FP32_ACC, bool kHasTail = false>
 __global__ void __launch_bounds__(MAX_THREADS)
     userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4_oneshot(int const op, int const flagoffset,
         int const firstrank, int const myrank, int const gpustep, size_t const lineoffset, int const numlines,
@@ -767,6 +779,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
     int* const myptr = baseptr + blockflagoffset;
     int* const reduceidptr = baseptr - MAX_OPS + blockIdx.x;
     cudaGridDependencySynchronize();
+    // Must stay after cudaGridDependencySynchronize() so PDL predecessors have published *scale.
     float const sf = *scale;
     int reduce_id = next_flag(*reduceidptr);
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
@@ -784,7 +797,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int i = 0; i < UNROLL_NLINES; i++)
         {
             int const col_line = threadIdx.x + i * loop_step0;
-            if (col_line < hidden_lines)
+            if (!kHasTail || col_line < hidden_lines)
             {
                 MULTIMEM_LD<DType, DISABLE_FP32_ACC>(val[i], mc_ptr + (lineoffset + token_line_base + col_line));
             }
@@ -796,7 +809,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
             for (int i = 0; i < UNROLL_NLINES; i++)
             {
                 int const col_line = threadIdx.x + i * loop_step0;
-                if (col_line < hidden_lines)
+                if (!kHasTail || col_line < hidden_lines)
                 {
                     uint4 resval = residual_in[res_offset + token_line_base + col_line];
                     DType* y = reinterpret_cast<DType*>(&resval);
@@ -815,7 +828,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int i = 0; i < UNROLL_NLINES; i++)
         {
             int const col_line = threadIdx.x + i * loop_step0;
-            if (col_line < hidden_lines)
+            if (!kHasTail || col_line < hidden_lines)
             {
 #pragma unroll
                 for (int j = 0; j < kEltsPerLine; j++)
@@ -841,8 +854,12 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int g = 0; g < UNROLL_NLINES; g++)
         {
             int const col_line = threadIdx.x + g * loop_step0;
-            bool const valid = col_line < hidden_lines;
-            PackedVec valout{};
+            bool const valid = !kHasTail || (col_line < hidden_lines);
+            PackedVec valout;
+            if constexpr (kHasTail)
+            {
+                valout = PackedVec{};
+            }
             DType* y = reinterpret_cast<DType*>(&valout);
             if (valid)
             {
@@ -856,8 +873,8 @@ __global__ void __launch_bounds__(MAX_THREADS)
             uint8_t* sf_out = nullptr;
             if (valid)
             {
-                sf_out = cvt_quant_get_sf_out_offset<uint32_t, 2>(std::nullopt /* batchIdx */, token_idx, col_line,
-                    std::nullopt /* numRows */, hidden_dim / SF_VEC_SIZE, scale_out + scale_out_offset,
+                sf_out = cvt_quant_get_sf_out_offset<uint32_t, 2>(std::nullopt /*batchIdx=*/, token_idx, col_line,
+                    std::nullopt /*numRows=*/, hidden_dim / SF_VEC_SIZE, scale_out + scale_out_offset,
                     QuantizationSFLayout::SWIZZLED);
             }
             uint32_t const out_val = cvt_warp_fp16_to_fp4<DType, SF_VEC_SIZE, false>(valout, sf, sf_out);
@@ -867,9 +884,9 @@ __global__ void __launch_bounds__(MAX_THREADS)
             }
         }
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -956,9 +973,9 @@ __global__ void __launch_bounds__(MAX_THREADS)
             MULTIMEM_ST(val[g], mc_ptr_out + (out_lineoffset + line + g * loop_step0));
         }
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -1042,9 +1059,9 @@ __global__ void __launch_bounds__(MAX_THREADS)
             uc_ptr_out[out_lineoffset + line + g * loop_step0] = val[g];
         }
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -1133,9 +1150,9 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
             MULTIMEM_ST2(valout, mc_ptr_out + (out_lineoffset + line + g * loop_step0));
         }
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -1225,9 +1242,9 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
             mc_ptr_out[out_lineoffset + line + g * loop_step0] = valout;
         }
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -1269,9 +1286,9 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int i = 0; i < UNROLL_NLINES; i++)
             MULTIMEM_ST(val[i], mc_ptr + (lineoffset + line + i * loop_step0));
     }
-    fence_proxy_alias();
     __syncthreads();
-    multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
+    multi_gpu_block_sync<true>(
+        reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     if (threadIdx.x == 0)
     {
         *reduceidptr = reduce_id;
@@ -1432,8 +1449,19 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
                 reinterpret_cast<void*>(&arg16), reinterpret_cast<void*>(&arg17), reinterpret_cast<void*>(&arg18),     \
                 reinterpret_cast<void*>(&arg19), reinterpret_cast<void*>(&arg20), reinterpret_cast<void*>(&arg21),     \
                 reinterpret_cast<void*>(&arg22), reinterpret_cast<void*>(&arg23), reinterpret_cast<void*>(&arg24)};    \
-        TLLM_CUDA_CHECK(cudaLaunchKernelExC(&cfg,                                                                      \
-            (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4<DType, x, DISABLE_FP32_ACC>), kernelArgs)); \
+        if constexpr (x > 1)                                                                                           \
+        {                                                                                                              \
+            void* const fn = has_tail                                                                                  \
+                ? (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4<DType, x, DISABLE_FP32_ACC, true>)    \
+                : (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4<DType, x, DISABLE_FP32_ACC, false>);  \
+            TLLM_CUDA_CHECK(cudaLaunchKernelExC(&cfg, fn, kernelArgs));                                                \
+        }                                                                                                              \
+        else                                                                                                           \
+        {                                                                                                              \
+            TLLM_CUDA_CHECK(cudaLaunchKernelExC(&cfg,                                                                  \
+                (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4<DType, x, DISABLE_FP32_ACC, false>),    \
+                kernelArgs));                                                                                          \
+        }                                                                                                              \
     }
 
 #define callranksMC_RMSNORM_QUANT_FP4_ONESHOT(x)                                                                       \
@@ -1468,9 +1496,21 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
             reinterpret_cast<void*>(&arg15), reinterpret_cast<void*>(&arg16), reinterpret_cast<void*>(&arg17),         \
             reinterpret_cast<void*>(&arg18), reinterpret_cast<void*>(&arg19), reinterpret_cast<void*>(&arg20),         \
             reinterpret_cast<void*>(&arg21), reinterpret_cast<void*>(&arg22), reinterpret_cast<void*>(&arg23)};        \
-        TLLM_CUDA_CHECK(cudaLaunchKernelExC(&cfg,                                                                      \
-            (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4_oneshot<DType, x, DISABLE_FP32_ACC>),       \
-            kernelArgs));                                                                                              \
+        if constexpr (x > 1)                                                                                           \
+        {                                                                                                              \
+            void* const fn = has_tail ? (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4_oneshot<DType,  \
+                                 x, DISABLE_FP32_ACC, true>)                                                           \
+                                      : (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4_oneshot<DType,  \
+                                          x, DISABLE_FP32_ACC, false>);                                                \
+            TLLM_CUDA_CHECK(cudaLaunchKernelExC(&cfg, fn, kernelArgs));                                                \
+        }                                                                                                              \
+        else                                                                                                           \
+        {                                                                                                              \
+            TLLM_CUDA_CHECK(cudaLaunchKernelExC(&cfg,                                                                  \
+                (void*) (userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_fp4_oneshot<DType, x, DISABLE_FP32_ACC,     \
+                    false>),                                                                                           \
+                kernelArgs));                                                                                          \
+        }                                                                                                              \
     }
 #define callranksMC_RES_AG(x)                                                                                          \
     if (nlines == x)                                                                                                   \
@@ -1769,8 +1809,11 @@ int allreduce2_userbuff_inplace_rmsnorm_quant_fp4(int const handler, size_t cons
     // without retiling already-aligned widths.
     if (nlines > 1)
     {
-        nthreads = ((nthreads + 7) / 8) * 8;
+        nthreads = tensorrt_llm::common::roundUp(nthreads, 8);
     }
+    TLLM_CHECK(nthreads * nlines >= hidden_lines);
+    bool const has_tail = (nthreads * nlines != hidden_lines);
+    TLLM_CHECK(nlines > 1 || !has_tail);
 
     LaunchConfig launch_config(comm, sms, nthreads, stream);
     auto& cfg = launch_config.get();

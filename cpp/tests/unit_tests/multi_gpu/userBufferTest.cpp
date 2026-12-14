@@ -17,10 +17,10 @@
 #include "tensorrt_llm/kernels/userbuffers/ub_interface.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #if ENABLE_MULTI_DEVICE
-#include <algorithm>
 #include <cmath>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -29,6 +29,29 @@
 
 namespace mpi = tensorrt_llm::mpi;
 namespace tr = tensorrt_llm::runtime;
+
+namespace
+{
+struct ProcessLifetimeUbBuffers
+{
+    tr::ub::UBBuffer first;
+    tr::ub::UBBuffer second;
+    size_t capacityBytes{0};
+};
+
+ProcessLifetimeUbBuffers& getSharedTestUbBuffers(size_t requiredBytes)
+{
+    static ProcessLifetimeUbBuffers shared;
+    if (shared.first.invalid() || shared.second.invalid() || shared.capacityBytes < requiredBytes)
+    {
+        size_t const allocBytes = std::max<size_t>(requiredBytes, 256 * 1024);
+        shared.first = tr::ub::ub_allocate(allocBytes);
+        shared.second = tr::ub::ub_allocate(allocBytes);
+        shared.capacityBytes = allocBytes;
+    }
+    return shared;
+}
+} // namespace
 
 TEST(UserBuffer, basic)
 {
@@ -44,8 +67,9 @@ TEST(UserBuffer, basic)
     tr::ub::ub_initialize(world_size);
     EXPECT_EQ(tr::ub::ub_is_initialized(), true);
     EXPECT_NE(tr::ub::ub_comm(), nullptr);
-    void* p0 = tr::ub::ub_allocate(1024).addr;
-    void* p1 = tr::ub::ub_allocate(1024).addr;
+    auto& sharedBuffers = getSharedTestUbBuffers(1024);
+    void* p0 = sharedBuffers.first.addr;
+    void* p1 = sharedBuffers.second.addr;
     EXPECT_NE(p0, nullptr);
     EXPECT_NE(p1, nullptr);
     EXPECT_EQ(tr::ub::ub_get(0).invalid(), false);
@@ -295,8 +319,9 @@ TEST(UserBuffer, narrowHiddenStridedBarrier)
     constexpr int kHiddenSize = 8;
     constexpr int kMixedWarpHiddenSize = 272;
     constexpr size_t kBytes = static_cast<size_t>(kNumTokens) * kMixedWarpHiddenSize * sizeof(half);
-    auto ubIn = tr::ub::ub_allocate(kBytes);
-    auto ubOut = tr::ub::ub_allocate(kBytes);
+    auto& sharedBuffers = getSharedTestUbBuffers(kBytes);
+    auto const& ubIn = sharedBuffers.first;
+    auto const& ubOut = sharedBuffers.second;
     ASSERT_FALSE(ubIn.invalid());
     ASSERT_FALSE(ubOut.invalid());
 
@@ -310,8 +335,6 @@ TEST(UserBuffer, narrowHiddenStridedBarrier)
         = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kMixedWarpHiddenSize, 1);
     int const mixedWarpTwoshotMismatches
         = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kMixedWarpHiddenSize, 0);
-    tr::ub::ub_deallocate(ubOut.addr);
-    tr::ub::ub_deallocate(ubIn.addr);
 
     EXPECT_EQ(narrowOneshotMismatches, 0);
     EXPECT_EQ(narrowTwoshotMismatches, 0);
@@ -342,7 +365,8 @@ TEST(UserBuffer, nonMulticastInplaceRwAndRr)
     size_t const totalElements = std::max<size_t>(32768, tileLines * static_cast<size_t>(worldSize) * 8);
     size_t const partialTileElements = (tileLines + tileLines / 2 + 1) * 8;
     size_t const bytes = totalElements * sizeof(half);
-    auto ubBuf = tr::ub::ub_allocate(bytes);
+    auto& sharedBuffers = getSharedTestUbBuffers(bytes);
+    auto const& ubBuf = sharedBuffers.first;
     ASSERT_FALSE(ubBuf.invalid());
 
     std::vector<half> hostRank0(totalElements);
@@ -409,7 +433,6 @@ TEST(UserBuffer, nonMulticastInplaceRwAndRr)
 
     comm->use_mc = origUseMc;
     comm->use_rr_kernel = origUseRr;
-    tr::ub::ub_deallocate(ubBuf.addr);
     EXPECT_EQ(mismatches, 0);
 }
 #endif
