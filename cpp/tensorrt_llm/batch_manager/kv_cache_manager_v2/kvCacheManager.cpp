@@ -1473,7 +1473,7 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> KvCacheManager::poolGroupDescs() const
 
 IKvCacheColdPageCodec& KvCacheManager::coldPageCodec() noexcept
 {
-    return *mStorage->mColdPageCodec;
+    return mStorage->primaryColdPageCodec();
 }
 
 // ---- Query / info ---------------------------------------------------------
