@@ -48,6 +48,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rop
 from tensorrt_llm._torch.visual_gen.parallel import _ulysses_peer_write_kernels as kernels
 from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_write_module
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
+from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import SymmMemAllocationError
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
 
 # ---------------------------------------------------------------------------------------------
@@ -170,6 +171,12 @@ class World:
 
     ``events`` lists, in order, every emulated store (``("store", "qkv" | "output")``) and
     every barrier (``("barrier", rank, channel)``) of the exchanges built on this world.
+
+    ``failures`` names the steps at which the group's next allocations fail, oldest first
+    (``"symm_mem.empty"`` is the one a ``reserve`` may be retried after). The ranks agree on
+    such a failure, so every rank's pool meets each of them once, at its own call.
+    ``fail_reserve`` makes every ``reserve`` raise an error that is not such an agreed failure,
+    whatever its text. ``reserves`` lists how every ``reserve`` ended, as ``(rank, outcome)``.
     """
 
     def __init__(self, size: int, events: list[tuple]) -> None:
@@ -178,6 +185,8 @@ class World:
         self.buffers: list[torch.Tensor] = []
         self.events = events
         self.fail_reserve = False
+        self.failures: list[str] = []
+        self.reserves: list = []
 
     def reserve(self, slot_nbytes: int) -> None:
         self.slot_nbytes = -(-slot_nbytes // (256 * self.size)) * 256 * self.size
@@ -197,6 +206,7 @@ class Pool:
     def __init__(self, world: World, rank: int) -> None:
         self.world, self.rank = world, rank
         self.slot_nbytes = 0
+        self.failures_met = 0
 
     @property
     def reserved(self) -> bool:
@@ -205,12 +215,23 @@ class Pool:
     def reserve(self, slot_nbytes: int, slots: int = 2, min_channels: int = 1) -> bool:
         assert slots == 1 and not torch.is_inference_mode_enabled()
         if self.world.fail_reserve:
+            self.world.reserves.append((self.rank, "raised"))
             raise RuntimeError("SymmMemPool.reserve: rank 0: symm_mem.empty failed")
         if self.slot_nbytes >= slot_nbytes:
             return False
+        if self.failures_met < len(self.world.failures):
+            # An agreed failure leaves the pool unreserved, also one that was growing.
+            step = self.world.failures[self.failures_met]
+            self.failures_met += 1
+            self.slot_nbytes = 0
+            self.world.reserves.append((self.rank, step))
+            raise SymmMemAllocationError(
+                f"SymmMemPool.reserve: rank 0: {step} failed", retryable=step == "symm_mem.empty"
+            )
         if self.world.slot_nbytes < slot_nbytes:
             self.world.reserve(slot_nbytes)
         self.slot_nbytes = self.world.slot_nbytes
+        self.world.reserves.append((self.rank, "reserved"))
         return True
 
     def peer_slot(self, peer: int, slot: int) -> torch.Tensor:

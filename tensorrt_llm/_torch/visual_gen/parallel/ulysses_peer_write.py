@@ -135,10 +135,14 @@ the exchange (2, 4 or 8 ranks that are all ranks of the default group, on one no
 every rank, peer access, native peer atomics, symmetric memory). The first exchange of a shape
 that does not fit reserves the pool collectively (every rank reaches it at the same call,
 because the shape is the same on every rank), with headroom so that a slightly longer prompt
-does not reallocate. A reservation that fails raises on every rank at that call, before any
-store, and leaves the exchange unavailable on every rank: ``decline_reason`` then names the
-failure. ``release`` frees the buffers collectively and returns the exchange to the state before
-``prepare``, which may be called again.
+does not reallocate. So the pool grows at the first exchange of every sequence that is longer
+than all before it by more than that headroom. The driver allocates the block and cannot hand
+out the memory that PyTorch's allocator keeps cached: when the ranks agree that the driver
+refused, every rank frees its cached blocks and the group reserves once more. A reservation
+that fails raises on every rank at that call, before any store, and leaves the exchange
+unavailable on every rank: ``decline_reason`` then names the failure. ``release`` frees the
+buffers collectively and returns the exchange to the state before ``prepare``, which may be
+called again.
 
 CUDA graphs are not supported, and the exchange does not check for capture itself: the pool
 refuses to reserve under capture. Prepare an exchange only for a model that runs without CUDA
@@ -169,7 +173,12 @@ from ._ulysses_peer_write_kernels import (
     word_dtype,
 )
 from .ce_transport import _peer_atomics_error
-from .symm_mem_pool import DEFAULT_TIMEOUT_MS, SymmMemPool, probe_symmetric_memory
+from .symm_mem_pool import (
+    DEFAULT_TIMEOUT_MS,
+    SymmMemAllocationError,
+    SymmMemPool,
+    probe_symmetric_memory,
+)
 
 __all__ = ["UlyssesPeerWrite"]
 
@@ -1077,7 +1086,7 @@ class UlyssesPeerWrite:
         quarter_nbytes = -(-plane_nbytes // _QUARTER_ALIGN) * _QUARTER_ALIGN
         try:
             with torch.inference_mode(False):
-                pool.reserve(4 * quarter_nbytes, slots=1, min_channels=_CHANNELS)
+                self._reserve_slot(pool, 4 * quarter_nbytes)
         except RuntimeError as exc:
             self._pool = None
             self.unavailable_reason = (
@@ -1094,6 +1103,40 @@ class UlyssesPeerWrite:
                 f"Ulysses peer write: the pool holds {pool.slot_nbytes} bytes per slot after "
                 f"reserving {4 * quarter_nbytes}"
             )
+
+    def _reserve_slot(self, pool: SymmMemPool, slot_nbytes: int) -> None:
+        """``pool.reserve``, once more when the ranks agreed that the driver refused the block.
+
+        ``symm_mem.empty`` asks the driver for the block. The driver cannot hand out the memory
+        that PyTorch's allocator keeps cached, which an ordinary allocation frees by itself
+        before it reports out of memory. The pool agrees on that failure before any rank
+        raises and is then unreserved on every rank, so every rank is here: each frees its
+        cached blocks, and the second ``reserve`` is the same collective on all of them. No
+        rank may leave in between.
+        """
+        try:
+            pool.reserve(slot_nbytes, slots=1, min_channels=_CHANNELS)
+            return
+        except SymmMemAllocationError as exc:
+            if not exc.retryable:
+                raise
+            reason = str(exc)
+        if self.rank == 0:
+            logger.warning(
+                f"Ulysses peer-write exchange for {self.group.group_name}: {reason}. Every "
+                "rank frees the GPU memory PyTorch keeps cached and the group reserves the "
+                "receive buffers once more."
+            )
+        try:
+            torch.cuda.empty_cache()
+        except RuntimeError as exc:
+            # A rank that left here would leave its peers alone in the collective below, where
+            # its own allocation fails again and the ranks agree on that.
+            logger.warning(
+                f"Ulysses peer-write exchange for {self.group.group_name}: rank {self.rank} "
+                f"could not free its cached GPU memory: {exc}"
+            )
+        pool.reserve(slot_nbytes, slots=1, min_channels=_CHANNELS)
 
     @torch.inference_mode(False)
     def _plan(self, rows: int, heads: int, dim: int) -> _Plan:

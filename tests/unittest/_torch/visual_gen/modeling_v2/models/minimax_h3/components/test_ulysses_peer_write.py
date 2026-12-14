@@ -49,6 +49,7 @@ from tensorrt_llm.logger import logger
 from .._peer_write_fixtures import (
     Memory,
     Pointer,
+    Pool,
     SumAttention,
     bits,
     build_cpu_exchanges,
@@ -201,6 +202,30 @@ def test_peer_write_programs_store_where_the_all_to_all_exchange_does(
 # ---------------------------------------------------------------------------------------------
 
 
+def _attention(q, k, v):
+    return (q.float() + 2 * k.float() - v.float()).to(torch.bfloat16)
+
+
+def _exchange_and_compare(exchanges: list[UlyssesPeerWrite], per_rank: list[tuple]) -> None:
+    """One attention call of every rank, both exchanges held to the all-to-all exchange's bits."""
+    with torch.inference_mode():
+        planes = [exchange.exchange_qkv(*per_rank[rank]) for rank, exchange in enumerate(exchanges)]
+        for rank, received in enumerate(planes):
+            all_to_all = ulysses_qkv_all_to_all.reference(per_rank, rank, False)
+            assert received.is_contiguous()
+            for part in range(3):
+                assert torch.equal(bits(received[part]), bits(all_to_all[part]))
+        outputs = [_attention(*received.unbind(0)) for received in planes]
+        # On GPUs the barrier orders a rank's read after every peer's store; here every
+        # rank stores before any result is read.
+        returned = [
+            exchange.exchange_output(outputs[rank]) for rank, exchange in enumerate(exchanges)
+        ]
+        for rank, result in enumerate(returned):
+            assert result.shape == per_rank[rank][0].shape and result.is_contiguous()
+            assert torch.equal(bits(result), bits(_all_to_all_output(outputs, rank)))
+
+
 @pytest.mark.parametrize("size", [8])
 def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
     """Planning, slot carving, word selection, regrowth, call order and release."""
@@ -210,28 +235,8 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
     # A small bound on the cached launches, so that the calls below also run past it.
     monkeypatch.setattr(peer_write_module, "_MAX_LAUNCHES", 2)
 
-    def attention(q, k, v):
-        return (q.float() + 2 * k.float() - v.float()).to(torch.bfloat16)
-
     def run(per_rank):
-        with torch.inference_mode():
-            planes = [
-                exchange.exchange_qkv(*per_rank[rank]) for rank, exchange in enumerate(exchanges)
-            ]
-            for rank, received in enumerate(planes):
-                all_to_all = ulysses_qkv_all_to_all.reference(per_rank, rank, False)
-                assert received.is_contiguous()
-                for part in range(3):
-                    assert torch.equal(bits(received[part]), bits(all_to_all[part]))
-            outputs = [attention(*received.unbind(0)) for received in planes]
-            # On GPUs the barrier orders a rank's read after every peer's store; here every
-            # rank stores before any result is read.
-            returned = [
-                exchange.exchange_output(outputs[rank]) for rank, exchange in enumerate(exchanges)
-            ]
-            for rank, result in enumerate(returned):
-                assert result.shape == per_rank[rank][0].shape and result.is_contiguous()
-                assert torch.equal(bits(result), bits(_all_to_all_output(outputs, rank)))
+        _exchange_and_compare(exchanges, per_rank)
 
     # A short call, a longer one, a slightly longer one, a V at an odd offset, a much longer
     # sequence (the pool regrows) and the first shape again.
@@ -319,6 +324,106 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
         lone.release()
         other.arm(lone)
         assert lone.exchange_qkv(q, k, v).shape == (3, 1, 2 * 3, q.shape[2] // 2, 16)
+
+
+def test_reservation_the_driver_refused_is_retried_once_by_every_rank(monkeypatch) -> None:
+    """The driver allocates the receive buffers and cannot use what PyTorch's allocator keeps
+    cached. When the ranks agree that ``symm_mem.empty`` failed, every rank frees its cached
+    blocks and the group reserves once more. Any other failure, and a second refusal, leave
+    the exchange unavailable on every rank."""
+    build = build_cpu_exchanges(monkeypatch)
+    generator = torch.Generator().manual_seed(29)
+    size, heads, dim = 2, 2 * 7, 128
+    steps: list = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: steps.append("empty_cache"))
+
+    def grown_world(failures: list[str]) -> tuple:
+        """A group that holds a small reservation and whose next allocations fail."""
+        world, exchanges = build(size)
+        _exchange_and_compare(exchanges, _cpu_inputs(size, 3, heads, dim, generator))
+        world.reserves = steps
+        del steps[:]
+        world.failures = failures
+        return world, exchanges
+
+    # A group without a reservation retries as well, and asks for the same bytes again.
+    world, exchanges = build(size)
+    world.reserves, world.failures = steps, ["symm_mem.empty"]
+    asked: list = []
+    reserve = Pool.reserve
+
+    def recording_reserve(self, slot_nbytes, slots=2, min_channels=1):
+        asked.append((self.rank, slot_nbytes))
+        return reserve(self, slot_nbytes, slots, min_channels)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Pool, "reserve", recording_reserve)
+        _exchange_and_compare(exchanges, _cpu_inputs(size, 3, heads, dim, generator))
+    assert steps == [
+        step
+        for rank in range(size)
+        for step in ((rank, "symm_mem.empty"), "empty_cache", (rank, "reserved"))
+    ]
+    assert all(exchange.available and exchange.reallocations == 1 for exchange in exchanges)
+    # Two attempts a rank, the second for the bytes of the first.
+    assert asked == [(rank, asked[0][1]) for rank in range(size) for _ in range(2)]
+
+    # The growing reservation is refused once: every rank frees its cache between its two
+    # attempts, the call is served with the all-to-all exchange's bits, nothing is turned off.
+    world, exchanges = grown_world(["symm_mem.empty"])
+    _exchange_and_compare(exchanges, _cpu_inputs(size, 150, heads, dim, generator))
+    assert steps == [
+        step
+        for rank in range(size)
+        for step in ((rank, "symm_mem.empty"), "empty_cache", (rank, "reserved"))
+    ]
+    assert all(exchange.available and exchange.reallocations == 2 for exchange in exchanges)
+    # The buffers hold the longer sequence: a call of that length does not reserve again.
+    del steps[:]
+    _exchange_and_compare(exchanges, _cpu_inputs(size, 150, heads, dim, generator))
+    assert steps == []
+
+    # A rank that cannot free its cache still joins the second reservation: its peers are in it.
+    def broken_empty_cache() -> None:
+        steps.append("empty_cache")
+        raise RuntimeError("injected: CUDA error")
+
+    world, exchanges = grown_world(["symm_mem.empty"])
+    with monkeypatch.context() as patched:
+        patched.setattr(torch.cuda, "empty_cache", broken_empty_cache)
+        _exchange_and_compare(exchanges, _cpu_inputs(size, 150, heads, dim, generator))
+    assert steps.count("empty_cache") == size and steps.count((1, "reserved")) == 1
+    assert all(exchange.available for exchange in exchanges)
+
+    long = _cpu_inputs(size, 150, heads, dim, generator)
+    refused = "could not reserve its symmetric receive buffers"
+    for failures, attempts in (
+        # Refused again after the cache was freed: one retry, not a loop.
+        (["symm_mem.empty"] * 3, ["symm_mem.empty", "empty_cache", "symm_mem.empty"]),
+        # A failure the pool does not offer to retry.
+        (["rendezvous"], ["rendezvous"]),
+    ):
+        world, exchanges = grown_world(failures)
+        stored = len(world.events)
+        for rank, exchange in enumerate(exchanges):
+            with torch.inference_mode(), pytest.raises(RuntimeError, match=refused):
+                exchange.exchange_qkv(*long[rank])
+            assert "could not be reserved" in exchange.decline_reason(*long[rank])
+        # Every rank made the same attempts and none stored or waited.
+        assert steps == [
+            step if step == "empty_cache" else (rank, step)
+            for rank in range(size)
+            for step in attempts
+        ]
+        assert len(world.events) == stored and not any(e.available for e in exchanges)
+
+    # An error that is not the pool's agreed failure, whatever its text, may be one rank's
+    # alone: retrying would send that rank into a collective by itself.
+    world, exchanges = grown_world([])
+    world.fail_reserve = True
+    with torch.inference_mode(), pytest.raises(RuntimeError, match=refused):
+        exchanges[1].exchange_qkv(*long[1])
+    assert steps == [(1, "raised")] and not exchanges[1].available
 
 
 # ---------------------------------------------------------------------------------------------

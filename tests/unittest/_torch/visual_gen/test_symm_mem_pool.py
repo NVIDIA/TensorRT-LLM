@@ -41,6 +41,7 @@ from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import (
     DEFAULT_ALIGN,
     DEFAULT_TIMEOUT_MS,
     PoolLayout,
+    SymmMemAllocationError,
     SymmMemPool,
     probe_symmetric_memory,
 )
@@ -697,9 +698,12 @@ def _one_rank_fails_locally(rank: int, group, root: str) -> None:
                 _inject(fake, step)
             pool = SymmMemPool(group, "cpu")
             if via == "reserve":
-                with pytest.raises(RuntimeError) as info:
+                with pytest.raises(SymmMemAllocationError) as info:
                     pool.reserve(4096, slots=2, min_channels=2)
                 reason = str(info.value)
+                # Only a failed ``symm_mem.empty`` may be retried, and the rank that did not
+                # fail knows it as well.
+                assert info.value.retryable is (step == "empty"), where
                 assert not pool.reserved and pool.layout is None and pool.nbytes == 0, where
             else:
                 ok, reason = probe_symmetric_memory(group, "cpu", min_channels=2)
@@ -731,6 +735,8 @@ def _one_rank_fails_locally(rank: int, group, root: str) -> None:
     shortfall = "the signal pad offers 1 channels for 2 ranks; need 2"
     assert f"rank 0: {shortfall}" in str(info.value) and f"rank 1: {shortfall}" in str(info.value)
     assert pool.reserved and pool.generation == 1
+    # No allocation failed and the pool keeps its own: not the error a caller may retry after.
+    assert not isinstance(info.value, SymmMemAllocationError)
     _lift(fake)
 
     # Pad sizes that differ inside one of torch's 128-byte steps (its rendezvous compares the
@@ -752,9 +758,9 @@ def _one_rank_fails_locally(rank: int, group, root: str) -> None:
     # is gone on both ranks, the count of agreed allocations stands, and a retry is a fresh one.
     if rank == 1:
         _inject(fake, "empty")
-    with pytest.raises(RuntimeError, match=re.escape(_LOCAL_FAILURES["empty"])):
+    with pytest.raises(SymmMemAllocationError, match=re.escape(_LOCAL_FAILURES["empty"])) as info:
         pool.reserve(8192, slots=2)
-    assert not pool.reserved and pool.generation == 1
+    assert info.value.retryable and not pool.reserved and pool.generation == 1
     assert len(fake.handles) == 0 and len(fake.buffers) == 0
     _lift(fake)
     assert pool.reserve(8192, slots=2) is True
