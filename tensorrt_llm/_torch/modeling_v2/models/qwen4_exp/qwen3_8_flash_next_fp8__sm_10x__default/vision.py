@@ -11,6 +11,7 @@ on every rank). The math is HuggingFace's `Qwen3_5VisionModel`.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import NamedTuple
 
@@ -267,6 +268,28 @@ def _rope_tables(
     return angles.cos().contiguous(), angles.sin().contiguous()
 
 
+#: Grids whose rotary tables `_cached_rope_tables` keeps; an entry is at most 9 MiB (`cos` and
+#: `sin` of `VISION_CALL_MAX_PATCHES` rows).
+_ROPE_TABLES_CACHE_SIZE = 16
+
+
+@functools.lru_cache(maxsize=_ROPE_TABLES_CACHE_SIZE)
+def _cached_rope_tables(
+    grid: tuple[tuple[int, int, int], ...],
+    merge: int,
+    theta: float,
+    head_dim: int,
+    device: torch.device,
+    stream: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_rope_tables` of the most recent grids, which repeat across requests; the tower only
+    reads them.
+
+    `stream` only keys the cache: each table is read on the stream it was allocated on, so the
+    caching allocator reuses its memory after eviction only behind those reads."""
+    return _rope_tables(grid, merge, theta, head_dim, device)
+
+
 class VisionTower:
     """One request's images or videos through the 27-block ViT and its patch merger.
 
@@ -362,7 +385,14 @@ class VisionTower:
         dev_lens = host_lens.to(dev)
         if self._ws is None:
             self._ws = torch.empty([0], dtype=torch.int8, device=dev)
-        cos, sin = _rope_tables(grid, self.merge, VISION_ROPE_THETA, self.head_dim, dev)
+        cos, sin = _cached_rope_tables(
+            tuple(grid),
+            self.merge,
+            VISION_ROPE_THETA,
+            self.head_dim,
+            dev,
+            torch.cuda.current_stream(dev),
+        )
 
         V = self._w
         pos = [

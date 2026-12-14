@@ -894,6 +894,7 @@ def _check_dp_encoder_replay_case(
 
     def global_bytes(metadata: CSA2TrtllmMetadata, end: int) -> dict:
         manager = metadata.kv_cache_manager
+        assert isinstance(manager, CSA2CacheManager)
         result = {}
         logical = torch.arange(end, device="cuda")
         for layer in layout.kv_source_layer_ids:
@@ -1173,13 +1174,14 @@ def _run_dp_decoder_replay(scratch: bool = False) -> None:
 @skip_pre_blackwell
 @pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
 def test_attention_dp_decoder_bounded_replay(
-    parallel_moe_executor: MPIPoolExecutor | None,
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None,
 ) -> None:
     """Encoder recovery and decoder compaction preserve CSA2 and sharded MoE results."""
     if parallel_moe_executor is None:
         _run_dp_decoder_replay(scratch=True)
         return
-    results = [parallel_moe_executor.submit(_run_dp_decoder_replay, True) for _ in range(2)]
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_dp_decoder_replay, True) for _ in range(world_size)]
     assert all(result.result() is None for result in results)
 
 
@@ -1439,14 +1441,15 @@ def _run_decoder_pass_graph(provider: str) -> None:
 @pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
 @pytest.mark.parametrize("provider", ["trtllm", "prims_ts"])
 def test_attention_dp_decoder_pass_graph(
-    parallel_moe_executor: MPIPoolExecutor | None, provider: str
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None, provider: str
 ) -> None:
     """The decoder-pass CUDA graph of each CSA2 attention provider reproduces the eager decoder
     pass on every DEP2 rank."""
     if parallel_moe_executor is None:
         _run_decoder_pass_graph(provider)
         return
-    results = [parallel_moe_executor.submit(_run_decoder_pass_graph, provider) for _ in range(2)]
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_decoder_pass_graph, provider) for _ in range(world_size)]
     assert all(result.result() is None for result in results)
 
 
@@ -1643,11 +1646,14 @@ def _run_encoder_pass_graph() -> None:
 
 @skip_pre_blackwell
 @pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
-def test_attention_dp_encoder_pass_graph(parallel_moe_executor: MPIPoolExecutor | None) -> None:
+def test_attention_dp_encoder_pass_graph(
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None,
+) -> None:
     """The encoder-pass CUDA graph reproduces the eager encoder layers on every DEP2 rank,
     with Engram's overlapped context path in its eager breaks."""
     if parallel_moe_executor is None:
         _run_encoder_pass_graph()
         return
-    results = [parallel_moe_executor.submit(_run_encoder_pass_graph) for _ in range(2)]
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_encoder_pass_graph) for _ in range(world_size)]
     assert all(result.result() is None for result in results)

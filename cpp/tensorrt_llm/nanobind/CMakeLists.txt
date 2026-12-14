@@ -39,6 +39,7 @@ set(SRCS
     runtime/bindings.cpp
     runtime/hostfunc.cpp
     runtime/moeBindings.cpp
+    specHost/specHost.cpp
     suffixAutomaton/bindings.cpp
     testing/kvCacheManagerTestUtilBinding.cpp
     userbuffers/bindings.cpp
@@ -114,6 +115,14 @@ if(ENABLE_NANOBIND_PROFILING)
   # links the shared core; profilerTest links tllm::common_profiler_metadata.
   target_link_libraries(${TRTLLM_NB_PROFILING_RUNTIME}
                         PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB})
+endif()
+
+# Override nanobind's default -Os with -O3 for host hot-loop bindings in
+# non-Debug builds.
+if(NOT MSVC)
+  set_source_files_properties(
+    specHost/specHost.cpp PROPERTIES COMPILE_OPTIONS
+                                     "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 endif()
 
 # SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its

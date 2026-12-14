@@ -3,6 +3,7 @@
 
 """Unit tests for the OpenEngine Control service."""
 
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +12,7 @@ grpc = pytest.importorskip(  # noqa: E402
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")'
 )
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     generation_pb2,
@@ -70,6 +71,8 @@ def test_image_routing_capability_requires_streaming_v2_and_validated_model(
 
 
 class _FakeHandle:
+    aresult: Callable[[], Awaitable[None]]
+
     def __init__(self, fail: bool = False) -> None:
         self.aborted = False
         self._fail = fail
