@@ -227,6 +227,11 @@ def test_phi4mm_vision_encoder_skips_padded_crops_and_preserves_order(
     )
 
     assert module.recorded_crop_counts == [expected_crops]
+    expected_mask = torch.cat(
+        [attn_mask[i, : 1 + h * w] for i, (h, w) in enumerate(grids)], dim=0
+    ).to(torch.bool)
+    assert module.recorded_masks[0].dtype == torch.bool
+    assert torch.equal(module.recorded_masks[0], expected_mask)
     assert torch.equal(actual_out, ref_out)
 
 
