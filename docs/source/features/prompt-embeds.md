@@ -47,7 +47,7 @@ On Qwen2-VL, Qwen2.5-VL and Qwen3-VL the same keys combine with `multi_modal_dat
 
 ## Precomputed image and video embeddings
 
-Vision-language models that accept attached embeddings (Qwen2.5-VL, Qwen3-VL, Qwen3.5, LLaVA-NeXT and others that support multimodal disaggregated serving) take them as `multi_modal_embeddings`, one item per placeholder in prompt order. The prompt keeps one image or video placeholder per item, as the chat template renders it. Each item is a dict holding the encoder rows as `mm_embeddings` plus the grid and timing the encoder saw:
+Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, LLaVA-NeXT and Llama 4 accept attached encoder output as `multi_modal_embeddings`, one item per placeholder in prompt order; other models reject it. The prompt keeps one image or video placeholder per item, as the chat template renders it. Each item is a dict holding the encoder rows as `mm_embeddings` plus, on the Qwen models, the grid and timing the encoder saw:
 
 ```python
 item = {
@@ -61,7 +61,7 @@ out = llm.generate({"prompt": prompt, "multi_modal_embeddings": {"video": [item]
 
 Images take `{"image": [{"mm_embeddings": rows, "image_grid_thw": [1, h, w]}]}`. Qwen2.5-VL video items take `second_per_grid_ts` instead of `fps` and `frames_indices`; Qwen3-VL and Qwen3.5 also accept `video_timestamps` (one per temporal patch). The row width is the text model's `hidden_size` for Qwen2.5-VL and Qwen3.5, and `hidden_size * (1 + len(deepstack_visual_indexes))` for Qwen3-VL.
 
-The rows must come from the vision encoder of the same checkpoint; nothing checks this, and rows from another model only change the output. With rows from TensorRT-LLM's encoder and the grid and timing of the raw-media request, the output matches the raw-media request; rows from another implementation of the same encoder are numerically close but not bit-identical. Attached embeddings work with `LLM.preprocess`, chunked prefill, KV cache reuse (keyed on the rows and their metadata) and speculative decoding. `trtllm-serve` takes the same items as `image_embeds` and `video_embeds` chat parts.
+The rows must come from the vision encoder of the same checkpoint; nothing checks this, and rows from another model only change the output. With rows from TensorRT-LLM's encoder and the grid and timing of the raw-media request, the model sees the same inputs as for the raw-media request, and greedy output typically matches it; chunked prefill and KV cache reuse can still change a token where two candidates are nearly tied. Rows from another implementation of the same encoder are numerically close but not bit-identical. Attached embeddings work with `LLM.preprocess`, chunked prefill, KV cache reuse (keyed on the rows and their metadata) and speculative decoding. `trtllm-serve` takes the same metadata keys in `image_embeds` and `video_embeds` chat parts, with the rows sent as a base64-encoded `torch.save` tensor in `data` instead of `mm_embeddings` (see [trtllm-serve](../commands/trtllm-serve/trtllm-serve.rst)).
 
 ## Supported models
 
