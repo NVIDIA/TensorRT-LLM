@@ -279,8 +279,11 @@ Use `is_valid` to reject inputs that would silently produce wrong results.
 ### Loading establishes what a later call may reuse
 
 - **V1 parameters:** read registered `nn.Parameter`s directly. A second cache can
-  go stale after `_apply`, `load_state_dict(assign=True)` or rebinding. Rebuild
-  necessary views such as `NvFp4WeightView` after load, refit and DWDP fixup.
+  go stale after `_apply`, `load_state_dict(assign=True)` or rebinding.
+  Refresh references to parameters replaced during load or refit. For example,
+  [DWDP fixup](../../modules/dwdp/setup.py) rebuilds `quant_scales` after
+  replacing `fc31_alpha` and `fc2_alpha`. [CuTeDSL NVFP4](cutedsl/grouped_gemm/nvfp4.py)
+  builds `NvFp4WeightView` from the current weights and scales on each `run_moe` call.
 - **GPU Memory Service (`LoadFormat.GMS`):** the writer transforms weights.
   A [read-only receiver](../../models/checkpoints/gms/model_loading.py) must
   verify the writer's `SourceIdentity` before mapping. A missing or mismatched
@@ -364,9 +367,14 @@ Control / shutdown    → invalidate_prefetch() on weight update / sleep; collec
 ```
 
 [`ExpertPartition`](../../modules/dwdp/specs.py) defines each rank's slot range.
-Expert DWDP requires NVFP4 CuTeDSL, TP=1 per context worker, MPI launch, eager
-execution, no overlap scheduling and no MoE EPLB. SM107 also requires
-`use_fused_finalize`. Dense DWDP runs outside `ConfigurableMoE`.
+Expert DWDP requires a complete model replica per rank: TP=1 per disaggregated
+context worker or attention DP across the full TP group in aggregated serving.
+Ranks rendezvous via MPI by default. Independently launched context workers
+can use a [`TCPStore`](../../modules/dwdp/rendezvous.py) instead.
+
+Expert DWDP requires NVFP4 CuTeDSL, eager execution, no overlap scheduling
+and no MoE EPLB. SM107 also requires `use_fused_finalize`. Dense DWDP runs
+outside `ConfigurableMoE` and requires TP=1 when paired with expert DWDP.
 
 ### Communication timeouts and checkpointing
 
