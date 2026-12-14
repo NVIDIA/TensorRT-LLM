@@ -3022,6 +3022,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # need snapshotted (request_prefix_snapshot); kept apart from the request's
     # own expect_snapshot_points, which other code rewrites. Created on first use.
     _waiter_snapshot_points: Optional[Dict[int, set[int]]] = None
+    # A subclass opts in, and its own subclasses inherit that; the base class always supports it.
+    _supports_defer_decode_resize: bool = False
     # Opt-in deferred decode resize and disaggregated preallocation state;
     # declared on the class so stubs built without __init__ read safe defaults.
     # __init__ replaces every map with a fresh per-instance dict.
@@ -8381,7 +8383,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._defer_decode_resize_flag = False
                 return False
             ineligible_reason: Optional[str] = None
-            if type(self) is not KVCacheManagerV2:
+            if type(self) is not KVCacheManagerV2 and not self._supports_defer_decode_resize:
                 ineligible_reason = f"subclass {type(self).__name__}"
             elif self.kv_cache_type not in (CacheTypeCpp.SELF, CacheTypeCpp.SELFKONLY):
                 ineligible_reason = f"kv_cache_type={self.kv_cache_type}"
@@ -8409,6 +8411,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 ineligible_reason = "sparse KV offload enabled"
             elif self._enable_kv_pool_rebalance:
                 ineligible_reason = "enable_kv_pool_rebalance=True"
+            elif self.enable_swa_scratch_reuse:
+                ineligible_reason = "enable_swa_scratch_reuse=True"
             self._defer_decode_resize_flag = ineligible_reason is None
             if self.mapping.rank == 0:
                 if self._defer_decode_resize_flag:

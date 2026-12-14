@@ -7795,10 +7795,12 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "Round decode KV cache capacity growth to block boundaries and defer "
         "per-step history synchronization until the next block growth or exact "
         "per-lifecycle SWA stale-block boundary (works for both full-attention "
-        "and SWA models). Only used by base KV cache manager v2 "
-        "(SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, "
-        "non-Batch-seated) when enable_block_reuse=False, host_cache_size=0, "
-        "and enable_kv_pool_rebalance=False; ignored with a warning otherwise.")
+        "and SWA models). Only used by base KV cache manager v2 and opted-in "
+        "subclasses such as CSA2CacheManager (SELF/SELFKONLY, non-draft, "
+        "max_beam_width=1, tokens_per_block>1, non-Batch-seated) when "
+        "enable_block_reuse=False, host_cache_size=0, "
+        "enable_kv_pool_rebalance=False, and enable_swa_scratch_reuse=False; "
+        "ignored with a warning otherwise.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     disagg_gen_prealloc_tokens: _StrictNonNegativeInt = Field(
