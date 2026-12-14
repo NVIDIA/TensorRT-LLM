@@ -266,6 +266,7 @@ def _chunk_scan_fwd_kernel(
     initstates_ptr,
     chunk_indices_ptr,
     chunk_offsets_ptr,
+    output_positions_ptr,
     chunk_meta_num,
     # Matrix dimensions
     chunk_size,
@@ -341,7 +342,11 @@ def _chunk_scan_fwd_kernel(
 
     pid_h = tl.program_id(axis=2)
     num_pid_n = tl.cdiv(hdim, BLOCK_SIZE_N)
-    pid_m = tl.program_id(axis=0) // num_pid_n
+    if output_positions_ptr is not None:
+        # Keep the canonical tile and its reduction order for the emitted row.
+        pid_m = tl.load(output_positions_ptr + pid_b) // BLOCK_SIZE_M
+    else:
+        pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
     cb_ptr += (pid_b * stride_cb_batch + c_idx * stride_cb_chunk +
                (pid_h // nheads_ngroups_ratio) * stride_cb_head)
@@ -635,6 +640,7 @@ def _chunk_scan_fwd(
     chunk_offsets=None,
     initial_states=None,
     out=None,
+    output_positions=None,
 ):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -642,6 +648,9 @@ def _chunk_scan_fwd(
     assert nheads % ngroups == 0
     assert C.shape == (batch, seqlen, ngroups, dstate)
     assert cb.shape == (batch, nchunks, ngroups, chunk_size, chunk_size)
+    if output_positions is not None:
+        assert nchunks == 1 and seq_idx is None
+        assert output_positions.shape == (batch,) and output_positions.is_contiguous()
     if z is not None:
         assert z.shape == x.shape
     if D is not None:
@@ -673,7 +682,7 @@ def _chunk_scan_fwd(
         out_x = None
 
     grid = lambda META: (
-        triton.cdiv(chunk_size, META["BLOCK_SIZE_M"]) * triton.cdiv(
+        (triton.cdiv(chunk_size, META["BLOCK_SIZE_M"]) if output_positions is None else 1) * triton.cdiv(
             headdim, META["BLOCK_SIZE_N"]),
         batch * nchunks if chunk_offsets is None else len(chunk_offsets),
         nheads,
@@ -695,6 +704,7 @@ def _chunk_scan_fwd(
         initial_states,
         chunk_indices,
         chunk_offsets,
+        output_positions,
         len(chunk_indices) if chunk_indices is not None else 0,
         chunk_size,
         headdim,

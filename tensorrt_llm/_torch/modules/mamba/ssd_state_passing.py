@@ -42,6 +42,7 @@ def _state_passing_fwd_kernel(
     initstates_ptr,
     seq_idx_ptr,
     chunk_offsets_ptr,
+    decode_positions_ptr,
     chunk_meta_num,
     # Matrix dimensions
     dim,
@@ -76,6 +77,9 @@ def _state_passing_fwd_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid_b = tl.program_id(axis=1)
+    if decode_positions_ptr is not None:
+        if tl.load(decode_positions_ptr + pid_b) != chunk_size - 1:
+            return
     pid_h = tl.program_id(axis=2)
     pid_m = tl.program_id(axis=0)
     states_ptr += pid_b * stride_states_batch + pid_h * stride_states_head
@@ -107,7 +111,8 @@ def _state_passing_fwd_kernel(
         #   init state
         states = tl.load(initstates_ptrs, mask=offs_m < dim,
                          other=0.0).to(tl.float32)
-    tl.store(out_ptrs, states, mask=offs_m < dim)
+    if decode_positions_ptr is None:
+        tl.store(out_ptrs, states, mask=offs_m < dim)
     out_ptrs += stride_out_chunk
     prev_seq_idx_chunk_end = 0
     logical_chunk_idx = 0
@@ -185,6 +190,7 @@ def _state_passing_fwd(
     out_dtype=None,
     is_cont_batched=False,
     chunk_offsets=None,
+    decode_positions=None,
 ):
     batch, nchunks, nheads, dim = states.shape
     if chunk_size is None:
@@ -211,9 +217,16 @@ def _state_passing_fwd(
         seqlen = seq_idx.shape[-1]
         assert seq_idx.shape == (batch, seqlen)
     out_dtype = states.dtype if out_dtype is None else out_dtype
-    out = torch.empty((batch, nchunks, nheads, dim),
-                      device=states.device,
-                      dtype=out_dtype)
+    if decode_positions is None:
+        out = torch.empty((batch, nchunks, nheads, dim),
+                          device=states.device,
+                          dtype=out_dtype)
+    else:
+        # For a single chunk the input state is already the scan's boundary.
+        assert nchunks == 1 and not is_cont_batched and seq_idx is None
+        assert initial_states is not None and initial_states.dtype == out_dtype
+        assert decode_positions.shape == (batch,) and decode_positions.is_contiguous()
+        out = initial_states.unsqueeze(1)
     final_states = torch.empty((batch, nheads, dim),
                                device=states.device,
                                dtype=torch.float32)
@@ -227,6 +240,7 @@ def _state_passing_fwd(
             initial_states,
             seq_idx,
             chunk_offsets,
+            decode_positions,
             len(chunk_offsets) if chunk_offsets is not None else 0,
             dim,
             nchunks,
