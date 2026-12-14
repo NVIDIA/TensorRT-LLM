@@ -6826,13 +6826,6 @@ class KVCacheManagerV2(BaseResourceManager):
         internal = sorted({lid for group in layer_groups(self) for lid in group})
         return _layer_ids(self, internal)
 
-    def _declared_read_windows(self) -> Dict[int, int]:
-        """Global layer id -> how many tokens of the prompt the layer's attention reads,
-        where the engine walked it off the model's attention modules; empty where the engine
-        did not."""
-        declared = self._attention_module_windows
-        return dict(declared) if declared else {}
-
     def _mixed_precision_layer_ids(self) -> Optional[Dict[int, Tuple[int, int]]]:
         """Internal layer id -> (global layer id, model layer) under mixed-precision KV, as
         ``_mixed_precision_global_layer_ids`` and ``_mixed_precision_model_layer_ids`` name each
@@ -6848,51 +6841,6 @@ class KVCacheManagerV2(BaseResourceManager):
             for layer, (global_layer, model_layer) in zip(layers, names):
                 layer_ids[int(layer)] = (int(global_layer), int(model_layer))
         return layer_ids
-
-    def _kv_layout_explicit_layer_specs(self) -> Dict[int, Any]:
-        """The layer specs the manager was handed, as ``build_manager_kv_layout`` reads them
-        for a buffer's KV heads."""
-        return explicit_layer_specs(self)
-
-    def _page_table_kv_heads(
-        self, model_layer: int, explicit: Dict[int, Any], tp_ranks: int
-    ) -> Tuple[int, Optional[int]]:
-        """(KV heads on this rank, KV heads over all tensor ranks or None if unknown) of a
-        model layer. A layer whose storage the manager was given (``explicit``) has heads of
-        its own: their total is the rank's where the ``tp_ranks`` ranks of an attention group
-        do not split heads (one, as under attention data parallelism), else the model's
-        (``num_kv_heads``) where the layer stores what the manager's own layers store
-        (``kv_factor``), one for a K-only layer of one head -- a latent every rank holds
-        whole -- and unknown for any other, such as a drafter's K and V beside a K-only
-        target's latent."""
-        pp_layers = [int(layer) for layer in self.pp_layers]
-        per_layer = list(self.num_kv_heads_per_layer or ())
-        index = pp_layers.index(model_layer) if model_layer in pp_layers else len(per_layer)
-        per_rank = int(per_layer[index] or 0) if index < len(per_layer) else 0
-        own = explicit.get(model_layer)
-        if own is not None and per_rank > 0:
-            if tp_ranks == 1:
-                return per_rank, per_rank
-            # Storage the manager was handed states heads on this rank only, so the model's
-            # ``num_kv_heads`` is no total for it; nor is it for a layer whose factor is not
-            # the manager's -- one, only where a one-head K-only latent is every rank's.
-            if self.layer_specs is not None or int(own.kv_factor) != int(self.kv_factor):
-                return per_rank, 1 if int(own.kv_factor) == 1 and per_rank == 1 else None
-        total = self.num_kv_heads
-        if isinstance(total, int):
-            return per_rank, int(total)
-        if total is None or model_layer >= len(total) or total[model_layer] is None:
-            return per_rank, None
-        return per_rank, int(total[model_layer])
-
-    def _can_rebuild_derived(self) -> bool:
-        """Whether this manager implements ``rebuild_disagg_imported_cache`` beyond a no-op
-        the base may declare."""
-        rebuild = getattr(self, "rebuild_disagg_imported_cache", None)
-        if not callable(rebuild):
-            return False
-        base = getattr(KVCacheManagerV2, "rebuild_disagg_imported_cache", None)
-        return base is None or getattr(rebuild, "__func__", rebuild) is not base
 
     def paged_kv_arrangement(self, role: str) -> Optional[Arrangement]:
         """The order the attention backend this manager caches for writes the elements of one

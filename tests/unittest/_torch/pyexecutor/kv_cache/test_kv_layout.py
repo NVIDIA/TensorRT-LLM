@@ -1022,6 +1022,64 @@ def test_derived_roles_need_a_manager_that_rebuilds_them() -> None:
     assert layout.derived_roles == ("key",)
 
 
+def test_a_kv_cache_manager_v2_subclass_rebuilds_derived_roles() -> None:
+    """A ``KVCacheManagerV2`` whose subclass overrides
+    ``rebuild_disagg_imported_cache`` rebuilds its derived roles; the base's
+    own method -- a no-op it may not even declare -- does not."""
+    attrs = vars(
+        _mgr(
+            [_pool_group(*_kv_buffers())],
+            layer_names=lambda: {0: (0, 0)},
+            buffer_mappings={(0, "key"): derived()},
+        )
+    )
+
+    class KVCacheManagerV2(SimpleNamespace):
+        def rebuild_disagg_imported_cache(self, requests):
+            raise AssertionError("the layout checks the method, it never calls it")
+
+    with pytest.raises(LayoutError, match=Refusal.DERIVED_NOT_REBUILT):
+        build_manager_kv_layout(KVCacheManagerV2(**attrs))
+
+    class RebuildingManager(KVCacheManagerV2):
+        def rebuild_disagg_imported_cache(self, requests):
+            for request in requests:
+                request.rebuild()
+
+    layout = build_manager_kv_layout(RebuildingManager(**attrs))
+    assert layout.derived_roles == ("key",)
+
+
+def test_the_attention_module_windows_read_as_read_windows() -> None:
+    """``_attention_module_windows`` the engine walked off the model read like
+    a ``_declared_read_windows`` method's answer."""
+    windowed = _buffer(0, "key", PAGE * EB, kv_heads_local=1, kv_heads_total=1, window_size=4)
+    manager = _mgr(
+        [_pool_group(windowed)],
+        layer_names=lambda: {0: (0, 0)},
+    )
+    manager._attention_module_windows = {0: 8}
+    with pytest.raises(LayoutError, match="reads 8 tokens beyond"):
+        build_manager_kv_layout(manager)
+
+
+def test_a_layer_spec_layer_states_no_stale_head_total() -> None:
+    """A manager handed ``layer_specs`` knows heads on its rank only: never
+    the model's stale ``num_kv_heads`` total."""
+    manager = _mgr(
+        [_pool_group(*_kv_buffers(heads_local=4))],
+        tp_size=2,
+        layer_names=lambda: {0: (0, 0)},
+        caps=dict(
+            num_kv_heads_per_layer=[4],
+            num_kv_heads=8,
+            layer_specs=[SimpleNamespace(global_layer_id=0, kv_factor=2)],
+        ),
+    )
+    with pytest.raises(LayoutError, match=Refusal.NOT_TOTAL):
+        build_manager_kv_layout(manager)
+
+
 def test_request_rebuilt_roles_are_refused() -> None:
     manager = _mgr(
         [_pool_group(*_kv_buffers())],

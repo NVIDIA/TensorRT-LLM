@@ -2089,6 +2089,96 @@ def explicit_layer_specs(manager: Any) -> dict[int, Any]:
     return {int(spec.global_layer_id): spec for spec in specs}
 
 
+def _explicit_layer_specs_of(manager: Any) -> dict[int, Any]:
+    """The layer specs the manager was handed: its ``_kv_layout_explicit_layer_specs``
+    where it still declares one, else ``explicit_layer_specs`` read off it."""
+    declared = getattr(manager, "_kv_layout_explicit_layer_specs", None)
+    if callable(declared):
+        return dict(declared())
+    return explicit_layer_specs(manager)
+
+
+def _read_windows_of(manager: Any) -> dict[int, int]:
+    """Global layer id -> how many tokens of the prompt the layer's attention
+    reads: the manager's ``_declared_read_windows`` where it still declares
+    one, else its ``_attention_module_windows`` as the engine walked them."""
+    declared = getattr(manager, "_declared_read_windows", None)
+    if callable(declared):
+        return dict(declared() or {})
+    windows = getattr(manager, "_attention_module_windows", None)
+    return dict(windows) if windows else {}
+
+
+def _can_rebuild_derived(manager: Any) -> bool:
+    """Whether the manager rebuilds the cache state a generation worker derives
+    from imported KV: its ``_can_rebuild_derived`` or ``can_rebuild_derived``
+    where it declares one, else whether ``rebuild_disagg_imported_cache`` is
+    more than the no-op a ``KVCacheManagerV2`` base may declare."""
+    declared = getattr(manager, "_can_rebuild_derived", None)
+    if callable(declared):
+        return bool(declared())
+    if hasattr(manager, "can_rebuild_derived"):
+        return bool(getattr(manager, "can_rebuild_derived"))
+    rebuild = getattr(manager, "rebuild_disagg_imported_cache", None)
+    if not callable(rebuild):
+        return False
+    base_cls = next(
+        (cls for cls in type(manager).__mro__ if cls.__name__ == "KVCacheManagerV2"),
+        None,
+    )
+    base = getattr(base_cls, "rebuild_disagg_imported_cache", None) if base_cls else None
+    return base is None or getattr(rebuild, "__func__", rebuild) is not base
+
+
+def _kv_heads_of(
+    manager: Any, model_layer: int, explicit: dict[int, Any], tp_ranks: int
+) -> tuple[int, int | None] | None:
+    """(KV heads on this rank, KV heads over all tensor ranks or None if
+    unknown) of a model layer: the manager's ``_page_table_kv_heads`` where it
+    still declares one, else the same read off ``pp_layers``,
+    ``num_kv_heads_per_layer``, ``layer_specs``, ``kv_factor`` and
+    ``num_kv_heads``; None of a manager stating neither, where a buffer's own
+    head counts answer.
+
+    A layer whose storage the manager was given (``explicit``) has heads of
+    its own: their total is the rank's where the ``tp_ranks`` ranks of an
+    attention group do not split heads (one, as under attention data
+    parallelism), else the model's (``num_kv_heads``) where the layer stores
+    what the manager's own layers store (``kv_factor``), one for a K-only
+    layer of one head -- a latent every rank holds whole -- and unknown for
+    any other, such as a drafter's K and V beside a K-only target's latent.
+    """
+    declared = getattr(manager, "_page_table_kv_heads", None)
+    if callable(declared):
+        return declared(model_layer, explicit, tp_ranks)
+    if (
+        getattr(manager, "pp_layers", None) is None
+        or getattr(manager, "num_kv_heads_per_layer", None) is None
+    ):
+        return None
+    pp_layers = [int(layer) for layer in manager.pp_layers]
+    per_layer = list(manager.num_kv_heads_per_layer or ())
+    index = pp_layers.index(model_layer) if model_layer in pp_layers else len(per_layer)
+    per_rank = int(per_layer[index] or 0) if index < len(per_layer) else 0
+    own = explicit.get(model_layer)
+    if own is not None and per_rank > 0:
+        if tp_ranks == 1:
+            return per_rank, per_rank
+        # Storage the manager was handed states heads on this rank only, so the model's
+        # ``num_kv_heads`` is no total for it; nor is it for a layer whose factor is not
+        # the manager's -- one, only where a one-head K-only latent is every rank's.
+        if getattr(manager, "layer_specs", None) is not None or int(own.kv_factor) != int(
+            getattr(manager, "kv_factor", 2)
+        ):
+            return per_rank, 1 if int(own.kv_factor) == 1 and per_rank == 1 else None
+    total = getattr(manager, "num_kv_heads", None)
+    if isinstance(total, int):
+        return per_rank, int(total)
+    if total is None or model_layer >= len(total) or total[model_layer] is None:
+        return per_rank, None
+    return per_rank, int(total[model_layer])
+
+
 # -- reading the manager once, into a KVLayout ------------------------------------------------------------
 
 
@@ -2126,12 +2216,7 @@ def _check_gates(
         _refuse(refusals, Refusal.UNSUPPORTED_CP, "context parallelism other than Helix")
     if bool(getattr(manager, "has_unmanaged_kv_state", False)):
         _refuse(refusals, Refusal.UNMANAGED_STATE, "KV state the layout does not name")
-    rebuild = getattr(manager, "_can_rebuild_derived", None)
-    can_rebuild = (
-        bool(rebuild())
-        if callable(rebuild)
-        else bool(getattr(manager, "can_rebuild_derived", False))
-    )
+    can_rebuild = _can_rebuild_derived(manager)
     if derived_roles and not can_rebuild:
         _refuse(
             refusals,
@@ -2197,14 +2282,12 @@ def _buffer_info_of(
         or type(layer_config).__name__.lstrip("_") == "SsmLayerConfig"
         or bool(getattr(buffer, "is_state", False))
     )
-    heads_fn = getattr(manager, "_page_table_kv_heads", None)
-    if callable(heads_fn):
-        try:
-            kv_heads = heads_fn(model_layer, explicit, tp_ranks)
-        except Exception as error:  # noqa: BLE001 -- reported in the layout's refusals
-            _refuse(errors, Refusal.SPEC_ERROR, f"KV heads of layer {lid}: {error}")
-            kv_heads = (0, None)
-    else:
+    try:
+        kv_heads = _kv_heads_of(manager, model_layer, explicit, tp_ranks)
+    except Exception as error:  # noqa: BLE001 -- reported in the layout's refusals
+        _refuse(errors, Refusal.SPEC_ERROR, f"KV heads of layer {lid}: {error}")
+        kv_heads = (0, None)
+    if kv_heads is None:
         kv_heads = (
             getattr(buffer, "kv_heads_local", 0) or 0,
             getattr(buffer, "kv_heads_total", None),
@@ -2412,9 +2495,8 @@ def build_manager_kv_layout(
         except Exception as error:  # noqa: BLE001
             _refuse(errors, Refusal.SPEC_ERROR, f"layer ids could not be read: {error!r}")
             names = {}
-    explicit_fn = getattr(manager, "_kv_layout_explicit_layer_specs", None)
     try:
-        explicit = dict(explicit_fn()) if callable(explicit_fn) else explicit_layer_specs(manager)
+        explicit = dict(_explicit_layer_specs_of(manager))
     except Exception as error:  # noqa: BLE001
         _refuse(errors, Refusal.SPEC_ERROR, f"explicit layer specs could not be read: {error!r}")
         explicit = {}
@@ -2424,8 +2506,7 @@ def build_manager_kv_layout(
         for layer in getattr(getattr(impl, "init_config", None), "layers", ()) or ()
     }
     tokens_per_block = int(getattr(manager, "tokens_per_block", 0) or 0)
-    read_fn = getattr(manager, "_declared_read_windows", None)
-    read_windows = dict(read_fn() or {}) if callable(read_fn) else {}
+    read_windows = _read_windows_of(manager)
     margins = getattr(manager, "kv_retention_margins", False)
     retention_margins = bool(margins() if callable(margins) else margins)
     # The mappings the buffers declared at registration, keyed (internal
