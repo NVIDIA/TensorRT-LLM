@@ -28,6 +28,7 @@
 #include "niql_internal.h"
 #include "niql_remote.h"
 
+#include <errno.h>
 #include <stdint.h>
 
 #ifndef NIQL_REMOTE_HAVE_VERBS
@@ -179,12 +180,23 @@ niqlr_sys_dev_numa(const char *root, const char *dev);
  * card it should choose. */
 NIQL_HIDDEN int
 niqlr_sys_devices(const char *root, char (**out)[64]);
-/* Port state: 1 ACTIVE, 0 not, -errno. *link: 1 IB, 2 Ethernet, 0 unknown. */
+/* Port state: 1 ACTIVE, 0 not, -errno (rc8.34's re-review, entry 100: -ENOMEM also where its link
+ * layer could not be read for want of memory). *link: 1 IB, 2 Ethernet, 0 unknown. */
 NIQL_HIDDEN int
 niqlr_sys_port_active(const char *root, const char *dev, int port, int *link);
 /* Number of ports listed under the device, or -errno. */
 NIQL_HIDDEN int
 niqlr_sys_ports(const char *root, const char *dev);
+
+/* rc8.34: the errnos of a device's ports listing or a port's state read that mean "not there", the
+ * same at every reader (the domain's pick, the topology, the team's far card): ENOENT and ENOTDIR
+ * (no ports directory, a gap in the port numbers) and ENODEV (kernfs's answer for a device being
+ * unregistered). Any other error is a failed scan. */
+static inline int
+niqlr_sys_absent(int r) {
+    return r == -ENOENT || r == -ENOTDIR || r == -ENODEV;
+}
+
 /* RoCE v2 GID index whose IPv4-mapped (or IPv6) address equals local_ip; with
  * local_ip NULL, the first RoCE v2 IPv4 GID. -ENOENT when none. */
 NIQL_HIDDEN int
@@ -219,10 +231,22 @@ niqlr_sys_park_pick(const char *root,
 /* The calling thread's single CPU (affinity of exactly one CPU), else -1. */
 NIQL_HIDDEN int
 niqlr_sys_pinned_cpu(void);
-/* The master device (a VRF, on hosts that keep a rail's address in a per-plane VRF) of an
- * interface that carries addr (family 4 or 6), the first such interface by name: 0 with both names,
- * -ENOENT when no interface that carries addr has a master, -errno from getifaddrs, or -ENOTSUP off
- * Linux. The interfaces are the host's; the master links are read under root. */
+/* The VRF (on hosts that keep a rail's address in a per-plane VRF) of the netdevs that hold addr
+ * (family 4 or 6), when every one of them is in a VRF: 0 with the first holder by name and its VRF
+ * (two holders in different VRFs: the first by name's); -ENOENT when none holds addr, or one in no
+ * VRF does (the main local table has the address); else -errno, unknown: the holders could not be
+ * listed (getifaddrs), or a holder's VRF could not be read (its master link, its sysfs directory,
+ * or the kernel's answer for a kind); -ENOTSUP off Linux. The holders are the host's (with a
+ * sys_root, <root>/niql-ifaddrs when it exists), an IPv4 label naming its netdev ("dev:label"); the
+ * master links are read under root. A holder's VRF is the holder itself when it is a VRF device,
+ * else its master when that is one: a netdev whose IFLA_INFO_KIND is "vrf" (rtnetlink). rc8.34:
+ * rc8.33 took any master link (a bond's, a bridge's) of the first holder that had one; after
+ * rc8.34's review it tells an unreadable master from none, resolves labels and addresses on
+ * the VRF device, and takes the kind from the kernel. rc8.34's re-review (entry 48): an unknown
+ * answer also names, in ifname and master, the first holder by name whose VRF was read, or whose
+ * master link was read with a kind the kernel could not give (both "" when none was): where a bind
+ * may try once the main table proves not to have the address. -ENOENT leaves both "", and a
+ * capacity of 0 is -EINVAL. */
 NIQL_HIDDEN int
 niqlr_sys_addr_master(const char *root,
                       int family,
@@ -231,8 +255,25 @@ niqlr_sys_addr_master(const char *root,
                       size_t ifcap,
                       char *master,
                       size_t mcap);
-/* niql_remote_topology's work (t->size already checked); numa: the caller's node or -1. 0 or
- * -ENOMEM. Off Linux: no GPUs, no cards. */
+/* net.ipv{4,6}.ip_nonlocal_bind under root (family 4 or 6): 0 off, 1 on, -1 unknown. Off, a plain
+ * bind that succeeds proves its address is in the main local table (NIQL sets no IP_FREEBIND or
+ * IP_TRANSPARENT). */
+NIQL_HIDDEN int
+niqlr_sys_nonlocal_bind(const char *root, int family);
+/* niql_remote_topology's work (t->size already checked); numa: the caller's node or -1. 0,
+ * -ENOMEM, or (rc8.32) the -errno of a listing of the GPUs or the RDMA devices that failed.
+ * rc8.34 (review entry 30): a device's ports listing or a port's state that could not be read
+ * keeps that card, why NIQL_REMOTE_X_SCAN, never chosen; t->why is NIQL_REMOTE_X_SCAN when such a
+ * card could have been the caller's choice, and *scan_err (NULL: not wanted) its -errno, else 0.
+ * rc8.34's re-review (entry 59): scan_tier (NULL: not wanted; NIQL_REMOTE_TOPO_CARDS entries) gets,
+ * for each card that could not be read, the tier it would have had for the caller (1 or 2), else 0,
+ * for the pair's affinity tie-break (niqlr_topology); entry 71: and for each readable card whose
+ * only fabric evidence is a pairing such a card would take, its own tier. Entries 84 and 91:
+ * *nomem (NULL: not wanted) 1 when there is no choice for a storage check the scan could not finish
+ * (storage-unchecked) and out of memory was its only cause, else 0; *scan_err is ENOMEM only where
+ * every card that could not be read and could have been the choice failed for want of memory (one
+ * whose own facts ran out of memory is such a card: entry 93). describe_card and the fabric pick
+ * read those as resources; any other answer stands. Off Linux: no GPUs, no cards. */
 NIQL_HIDDEN int
 niqlr_sys_topology(const char *root,
                    int numa,
@@ -241,7 +282,19 @@ niqlr_sys_topology(const char *root,
                    const char *devices,
                    const char *job_devices,
                    uint32_t rule,
-                   niql_remote_topo *t);
+                   niql_remote_topo *t,
+                   int *scan_err,
+                   int8_t *scan_tier,
+                   int *nomem);
+/* niql_remote_topology's work with the options checked as it checks them, and scan_tier, scan_err
+ * and nomem as niqlr_sys_topology's (NULL: not wanted): rc8.34's re-review (entries 59, 84 and 88),
+ * for describe_card. */
+NIQL_HIDDEN int
+niqlr_topology(const niql_remote_topo_opts *opts,
+               niql_remote_topo *out,
+               int8_t *scan_tier,
+               int *scan_err,
+               int *nomem);
 /* niql_remote_path_rules' work for an IPv4 address (network order): the netdev that holds
  * it (the first by name), else the main table's route for it; its never rules in out->flags.
  * Under NIQL_REMOTE_RULE_STORAGE, the storage checks too (niql_remote_path_check). 0,
@@ -291,8 +344,10 @@ NIQL_HIDDEN int
 niqlr_sys_netdev_by_index(const char *root, long ifx, char *name, size_t cap);
 /* The first IPv4 address (text; cap >= INET_ADDRSTRLEN) that netdev holds, read as the
  * storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists), and the
- * netdev's L3 master (its VRF; "" none). 0, -ENOENT when netdev holds no IPv4 address, -EINVAL,
- * -ENOSPC or -ENOMEM; -ENOTSUP off Linux. */
+ * netdev's L3 master (its VRF; "" none), read as the topology reads a GID's (rc8.34's re-review,
+ * entry 103). 0; 1 (entry 107) where its VRF could not be read (its master link, or its kind for
+ * want of memory): the address given, master "" unknown; -ENOENT when netdev holds no IPv4 address,
+ * -EINVAL, -ENOSPC or -ENOMEM; -ENOTSUP off Linux. */
 NIQL_HIDDEN int
 niqlr_sys_netdev_ipv4(const char *root,
                       const char *netdev,
@@ -303,9 +358,10 @@ niqlr_sys_netdev_ipv4(const char *root,
 /* Whether netdev, one of a card function's netdevs, is the socket device of the card's port: 1 when
  * its port (dev_port, or dev_id where dev_port is 0 or unreadable) is port - 1 or unknown, it is no
  * child (an IPoIB pkey interface: its iflink is not its ifindex) and no switchdev representor (its
- * phys_port_name names a VF or SF); else 0 (0 off Linux). upper (cap bytes) gets the bond it is
- * enslaved to (a master with bonding/), "" none: another master (a bridge, a VRF) is not followed,
- * the netdev keeps its own address. */
+ * phys_port_name names a VF or SF); else 0 (0 off Linux); or (rc8.34's re-review, entry 103) -errno
+ * where its master link could not be read, the bond it may be in unknown. upper (cap bytes) gets
+ * the bond it is enslaved to (a master with bonding/), "" none: another master (a bridge, a VRF) is
+ * not followed, the netdev keeps its own address. */
 NIQL_HIDDEN int
 niqlr_sys_port_netdev(const char *root, const char *netdev, int port, char *upper, size_t cap);
 /* rc8.31 (#23525 16): the netdevs of RDMA device dev's function, read as the topology reads them
@@ -405,7 +461,8 @@ niqlr_tcp_team_addr(const char *sys_root, const char *tcp_if, uint32_t *ip);
  * that address's screen), for a caller that knows its CPU rather than its thread's affinity (the
  * remote team). 0, or -EINVAL, -ENOMEM; out->why says why there is no card, and *addr_err (NULL:
  * not asked) why it has no address: 0 it has one, -ENOENT none, -ENOTUNIQ several netdevs of its
- * port hold one. */
+ * port hold one. A port netdev's bond or VRF that could not be read leaves its address in place
+ * (rc8.34's re-review, entry 107), as rc8.33 read it. */
 NIQL_HIDDEN int
 niqlr_pair_card(const char *sys_root, int32_t cpu, niql_pair_card *out, int *addr_err);
 /* The pair's address screen: the NIQL_REMOTE_CF_* never and storage rules ipv4's path meets under
@@ -464,7 +521,34 @@ niqlr_tcp_thub_stats(const niqlr_tcp_thub *h,
 /* The process's totals of those three, over every hub. */
 NIQL_HIDDEN void
 niqlr_tcp_totals(uint64_t *handoffs, uint64_t *stalls, uint64_t *stall_ns);
+/* rc8.33, zero-copy. A frame of at least bytes goes by MSG_ZEROCOPY on each link whose socket took
+ * SO_ZEROCOPY, until a completion of that link's comes back copied (0: none; set before the first
+ * frame). */
+NIQL_HIDDEN void
+niqlr_tcp_thub_set_zc_from(niqlr_tcp_thub *h, uint64_t bytes);
+/* The writer, before it fills a slot: on each live zero-copy link at most slots - 1 data frames
+ * not yet released (written, and their zero-copy sends back from the kernel), so the slot's last
+ * message no longer reaches its pages; parked on the hub's condition variable until deadline_ns
+ * (absolute CLOCK_MONOTONIC). The team sends each message to every live link, so a link's data
+ * frames follow its slots in turn. Returns at once on a hub without zero-copy (zc_from 0). 0,
+ * -ETIMEDOUT or -EINVAL. Waits are counted. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_zc_gate(niqlr_tcp_thub *h, uint32_t slots, uint64_t deadline_ns);
+/* The zero-copy counts, in this order: frames and their bytes sent by MSG_ZEROCOPY, completions the
+ * kernel copied, links turned to copying, sends ENOBUFS refused, the gate's waits and their ns. */
+#define NIQLR_TCP_ZC_STATS 7u
+NIQL_HIDDEN void
+niqlr_tcp_thub_zc_stats(const niqlr_tcp_thub *h, uint64_t v[NIQLR_TCP_ZC_STATS]);
+/* The process's totals of those, over every hub. */
+NIQL_HIDDEN void
+niqlr_tcp_zc_totals(uint64_t v[NIQLR_TCP_ZC_STATS]);
+/* The links whose socket took SO_ZEROCOPY; *on (NULL: not asked), those still sending zero-copy. */
+NIQL_HIDDEN uint32_t
+niqlr_tcp_thub_zc_links(const niqlr_tcp_thub *h, uint32_t *on);
 #if NIQL_TEST_HOOKS
+/* rc8.33: link's head ring (its own mapping), NULL without one. */
+NIQL_HIDDEN const void *
+niqlr_tcp_thub_zc_ring(const niqlr_tcp_thub *h, uint32_t link);
 /* A test's dead link: marked failed and its socket shut, as one that failed. */
 NIQL_HIDDEN void
 niqlr_tcp_thub_test_kill(niqlr_tcp_thub *h, uint32_t link);

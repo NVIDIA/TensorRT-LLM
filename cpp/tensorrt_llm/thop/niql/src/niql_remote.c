@@ -355,8 +355,9 @@ niql_remote_reason_name(int32_t r) {
         [NIQL_REMOTE_R_SIZE] = "size",
         [NIQL_REMOTE_R_NO_ADDRESS] = "no-address",
         [NIQL_REMOTE_R_NOT_FABRIC] = "not-fabric",
+        [NIQL_REMOTE_R_SCAN] = "scan",
     };
-    _Static_assert(sizeof n / sizeof n[0] == NIQL_REMOTE_R_NOT_FABRIC + 1, "one name per reason");
+    _Static_assert(sizeof n / sizeof n[0] == NIQL_REMOTE_R_SCAN + 1, "one name per reason");
     const char *s = r >= 0 && r < (int32_t)(sizeof n / sizeof n[0]) ? n[r] : NULL;
     return s ? s : "?"; /* 14 is no reason */
 }
@@ -396,8 +397,10 @@ niql_remote_why_name(int32_t why) {
         [NIQL_REMOTE_X_NOT_RULED_OUT] = "storage-not-ruled-out",
         [NIQL_REMOTE_X_ALL_STORAGE] = "all-storage",
         [NIQL_REMOTE_X_NAMES_FULL] = "names-full",
+        [NIQL_REMOTE_X_SCAN] = "scan",
+        [NIQL_REMOTE_X_RESOURCES] = "resources",
     };
-    _Static_assert(sizeof n / sizeof n[0] == NIQL_REMOTE_X_NAMES_FULL + 1, "one name per reason");
+    _Static_assert(sizeof n / sizeof n[0] == NIQL_REMOTE_X_RESOURCES + 1, "one name per reason");
     return why >= 0 && why < (int32_t)(sizeof n / sizeof n[0]) ? n[why] : "?";
 }
 
@@ -413,6 +416,21 @@ niqlr_pin(uint32_t pin) {
 
 int32_t
 niql_remote_topology(const niql_remote_topo_opts *opts, niql_remote_topo *out) {
+    return niqlr_topology(opts, out, NULL, NULL, NULL);
+}
+
+int
+niqlr_topology(const niql_remote_topo_opts *opts,
+               niql_remote_topo *out,
+               int8_t *scan_tier,
+               int *scan_err,
+               int *nomem) {
+    if (scan_err) {
+        *scan_err = 0;
+    }
+    if (nomem) {
+        *nomem = 0;
+    }
     if (!out || out->size != sizeof *out) {
         return -EINVAL;
     }
@@ -446,8 +464,17 @@ niql_remote_topology(const niql_remote_topo_opts *opts, niql_remote_topo *out) {
         }
     }
     uint32_t rule = niqlr_rule(o.rule);
-    return niqlr_sys_topology(
-        o.sys_root, numa, o.gpu_pci, o.local_ip, o.devices, o.job_devices, rule, out);
+    return niqlr_sys_topology(o.sys_root,
+                              numa,
+                              o.gpu_pci,
+                              o.local_ip,
+                              o.devices,
+                              o.job_devices,
+                              rule,
+                              out,
+                              scan_err,
+                              scan_tier,
+                              nomem);
 }
 
 /* A card's endpoint address: "IB <gid>" or "RoCE <ip> (<netdev>, vrf <master>)". */
@@ -547,7 +574,7 @@ niql_remote_topology_describe(const niql_remote_topo *t, char *buf, size_t cap) 
 static int32_t
 topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
     const int srule = t->rule == NIQL_REMOTE_RULE_STORAGE;
-    size_t lcap = 1024 + (size_t)t->ncards * (srule ? 768 : 448) + (size_t)t->ngpus * 64;
+    size_t lcap = 1024 + (size_t)t->ncards * 768 + (size_t)t->ngpus * 64;
     char *line = calloc(1, lcap);
     if (!line) {
         return -ENOMEM;
@@ -572,7 +599,7 @@ topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
                  a);
     } else if (t->why == NIQL_REMOTE_X_NOT_FABRIC) { /* In an operator's words */
         TOPO_OUT("chose none (%s: no fabric evidence found)", niql_remote_why_name(t->why));
-    } else if (srule && t->why_text[0]) {
+    } else if ((srule || t->why == NIQL_REMOTE_X_SCAN) && t->why_text[0]) {
         TOPO_OUT("chose none (%s)", t->why_text);
     } else {
         TOPO_OUT("chose none (%s)", niql_remote_why_name(t->why));
@@ -625,8 +652,9 @@ topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
         }
         char tier[16], tags[448];
         snprintf(tier, sizeof tier, "t%d", C->tier);
-        if (srule) {
-            /* What the storage rule found, then the netdevs. */
+        if (srule || C->why == NIQL_REMOTE_X_SCAN) {
+            /* What the storage rule found (or, rc8.34, what could not be read), then the
+             * netdevs. */
             snprintf(tags,
                      sizeof tags,
                      "%s%s%s",
@@ -635,6 +663,10 @@ topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
                      C->netdevs);
         } else {
             topo_tags(C, tags, sizeof tags);
+            if (C->reason[0]) { /* rc8.34's re-review (entry 64's reason) */
+                const size_t n2 = strlen(tags);
+                snprintf(tags + n2, sizeof tags - n2, "%s%s", n2 ? "; " : "", C->reason);
+            }
         }
         TOPO_OUT("%s %s:%d node %d %s %s %s%s%s%s%s",
                  c ? "," : "",
@@ -1514,16 +1546,26 @@ tcp_bind_once(int fd, const struct sockaddr *sa, socklen_t sl, int attempt) {
     return bind(fd, sa, sl) < 0 ? -errno : 0;
 }
 
-/* Bind a TCP-tier socket to (addr, port 0). A plain bind first, as before. Only when it
- * fails with EADDRNOTAVAIL and an interface that carries the address has a master device (a VRF:
- * some hosts keep each rail's address in a per-plane VRF, local only in that VRF's routing table),
- * the socket is bound to the master (SO_BINDTODEVICE, no privilege needed since Linux 5.7) and
- * bound again, so its traffic routes by the VRF's table. An address that a plain bind takes is
- * bound exactly as before; without a master, the plain bind's error stands.
- * With pin (the TCP pin's netdev), the socket is bound to that netdev first, then to the
- * address; a refusal is returned as is, for the caller's fallback (a pinned card has no VRF, so
- * there is no VRF retry). *bound gets the device the socket ended up bound to: the pin, the VRF
- * master, or "" for the address alone. */
+/* Bind a TCP-tier socket to (addr, port 0). An address that only VRF ports hold (some hosts keep
+ * each rail's address in a per-plane VRF, local only in that VRF's routing table) is bound inside
+ * its VRF: the socket is bound to the VRF (SO_BINDTODEVICE, no privilege needed since Linux 5.7),
+ * then to the address, so its traffic routes by the VRF's table. rc8.34 (#23525 round 5's items 6
+ * and 14): rc8.33 bound plainly first and entered the VRF only when that failed with
+ * EADDRNOTAVAIL, but under net.ipv4.ip_nonlocal_bind=1 the plain bind succeeds, and the socket,
+ * bound to no device, routed by the main table, outside the VRF its caller screened. A failed VRF
+ * bind is returned, never replaced by a plain one. Any other address (an interface outside every
+ * VRF holds it, or none does) is bound plainly, as before. Where the holders' VRFs are unknown (a
+ * lookup failed: niqlr_sys_addr_master), it binds plainly only where
+ * a plain bind cannot escape a VRF, ip_nonlocal_bind 0: one that succeeds proves the address is in
+ * the main local table (rc8.33's plain-first rule); else it fails closed with the lookup's error
+ * and a warning. When that plain bind fails with EADDRNOTAVAIL (the address is local only in some
+ * VRF), it binds inside the first holder's VRF or master that NIQL read, as rc8.33 entered a
+ * holder's master, and fails closed when there is none or that bind fails too (rc8.34's re-review,
+ * entry 48: before, a master whose kind the kernel could not give failed the socket closed there).
+ * With pin (the TCP pin's netdev), the socket is bound to that
+ * netdev first, then to the address; a refusal is returned as is, for the caller's fallback (a
+ * pinned card has no VRF). *bound gets the device the socket ended up bound to: the pin, the VRF,
+ * or "" for the address alone. */
 static int
 tcp_bind_local(const niql_remote_domain *d,
                int fd,
@@ -1546,18 +1588,64 @@ tcp_bind_local(const niql_remote_domain *d,
         snprintf(bound, bcap, "%s", pin);
         return 0;
     }
-    int r = tcp_bind_once(fd, sa, sl, 0);
-    if (r != -EADDRNOTAVAIL) {
-        return r;
-    }
     /* Linux only: Darwin's SO_BINDTODEVICE is another option. */
 #if defined(__linux__) && defined(SO_BINDTODEVICE)
-    char ifname[IFNAMSIZ], vrf[IFNAMSIZ];
+    char ifname[IFNAMSIZ] = "", vrf[IFNAMSIZ] = "";
     const char *root = d->o.sys_root;
-    if (niqlr_sys_addr_master(root, family, addr, ifname, sizeof ifname, vrf, sizeof vrf) < 0) {
-        return r;
+    int m = niqlr_sys_addr_master(root, family, addr, ifname, sizeof ifname, vrf, sizeof vrf);
+    if (m == -ENOENT) {
+        return tcp_bind_once(fd, sa, sl, 0);
     }
     const char *ip = d->o.local_ip ? d->o.local_ip : "?";
+    if (m < 0) {
+        const int nonlocal = niqlr_sys_nonlocal_bind(root, family);
+        if (nonlocal == 0) {
+            int b = tcp_bind_once(fd, sa, sl, 0);
+            if (b != -EADDRNOTAVAIL) {
+                return b; /* bound (in the main local table), or another error */
+            }
+            /* rc8.34's re-review (entry 48): the main table does not have the address, so only a
+             * VRF does. The first holder's VRF or master that NIQL read is tried, as rc8.33 tried
+             * a holder's master: a bind inside it succeeds only where its own table has the
+             * address, which only a VRF's can (a master of any other kind binds by the main
+             * table, which just refused it). Before, a master whose kind the kernel could not give
+             * failed the socket closed here. */
+            if (vrf[0]) {
+                if ((b = niql_remote_pin_socket(fd, vrf)) == 0 &&
+                    (b = tcp_bind_once(fd, sa, sl, 1)) == 0) {
+                    niql__log(NIQL_LOG_INFO,
+                              "niql_remote: tcp: %s: its interfaces' VRFs could not be read (%s), "
+                              "and the main table does not have the address; the socket binds "
+                              "inside %s (interface %s), which has it",
+                              ip,
+                              niqlr_errno_name(m),
+                              vrf,
+                              ifname);
+                    snprintf(bound, bcap, "%s", vrf);
+                    return 0;
+                }
+                niql__log(NIQL_LOG_WARN,
+                          "niql_remote: tcp: %s: its interfaces' VRFs could not be read (%s), and "
+                          "the main table does not have the address; binding inside %s (interface "
+                          "%s) failed too (%s); the socket is not bound",
+                          ip,
+                          niqlr_errno_name(m),
+                          vrf,
+                          ifname,
+                          niqlr_errno_name(b));
+                return m;
+            }
+        }
+        niql__log(NIQL_LOG_WARN,
+                  "niql_remote: tcp: %s: its interfaces' VRFs could not be read (%s)%s; the socket "
+                  "is not bound",
+                  ip,
+                  niqlr_errno_name(m),
+                  nonlocal == 0    ? ", and the main table does not have the address" :
+                      nonlocal > 0 ? ", and ip_nonlocal_bind is on" :
+                                     ", nor ip_nonlocal_bind");
+        return m;
+    }
     int b = niql_remote_pin_socket(fd, vrf);
     if (b < 0) {
         niql__log(NIQL_LOG_WARN,
@@ -1580,7 +1668,7 @@ tcp_bind_local(const niql_remote_domain *d,
     return 0;
 #else
     (void)d, (void)family, (void)addr;
-    return r;
+    return tcp_bind_once(fd, sa, sl, 0);
 #endif
 }
 
@@ -2129,16 +2217,19 @@ out:
     return r;
 }
 
-/* The pinned connect's own share of the deadline. A pinned path that works connects within
- * a round trip; one that does not (another port answered ARP for the peer's address) leaves the
- * rest of the deadline to the plain listener. */
+/* The pinned connect's own share of the deadline, when the plain listener's dial follows it. A
+ * pinned path that works connects within a round trip; one that does not (another port answered
+ * ARP for the peer's address) leaves the rest of the deadline to the plain listener. A dial that
+ * no plain one follows (a strict end) takes the whole deadline (rc8.34). */
 #define NIQLR_PIN_DIAL_NS 500000000ull
 
 /* Connect to the peer's address at port and present the token, before the deadline. pin:
  * bind the socket to that netdev first. bind_src 0: bind no source address, so the connection takes
  * the main table's route. need_dev: the socket must be bound to a device (the pin, or the VRF its
- * address bind entered) before it connects, else -ENODEV. *stage: 0 when the local bind failed, 1
- * after it; *bound: the device the socket was bound to (the pin, a VRF master, or ""). */
+ * address bind entered) before it connects, else -ENODEV. *stage: 0 when the local bind failed, 2
+ * when it bound to no device where need_dev asks for one (the address is in no VRF; rc8.34's
+ * re-review, entry 47: before, 0 as for a failed bind), 1 after both; *bound: the device the socket
+ * was bound to (the pin, a VRF master, or ""). */
 static int
 tcp_dial_port(niql_remote *ep,
               const niqlr_blob *peer,
@@ -2184,6 +2275,7 @@ tcp_dial_port(niql_remote *ep,
         snprintf(bound, bcap, "%s", pin);
     }
     if (need_dev && !bound[0]) {
+        *stage = 2;
         return -ENODEV;
     }
     *stage = 1;
@@ -2220,9 +2312,11 @@ tcp_dial_port(niql_remote *ep,
 /* With a pin, the peer's pinned listener first, within NIQLR_PIN_DIAL_NS (at most half
  * of what is left of the deadline); then, whatever made it fail, the plain listener with the rest,
  * so a failed pin never fails the pair: tcp_pin -1 and its reason. A strict end
- * (NIQL_REMOTE_EP_PIN_STRICT) never dials the plain listener: it returns the pinned dial's error,
- * or -ECONNREFUSED when the peer offers no pinned listener, so nothing of it (its admission token
- * first) goes out by a route its caller refused. A plain dial of an end that
+ * (NIQL_REMOTE_EP_PIN_STRICT) never dials the plain listener: its pinned dial takes the whole
+ * deadline (rc8.34: rc8.33 gave it the same 500 ms, so one lost SYN or ARP request, each resent
+ * after a second, failed the pair with the rest of the deadline unused), and it returns that
+ * dial's error, or -ECONNREFUSED when the peer offers no pinned listener, so nothing of it (its
+ * admission token first) goes out by a route its caller refused. A plain dial of an end that
  * asked for the pin binds no source address: it takes the main table's route, the one an engine
  * screens for the pair, not one a policy rule could pick by the card's address. A VRF end that
  * asked for the pin (NIQL_REMOTE_EP_PIN, no bind_device) dials the pinned listener with its
@@ -2240,8 +2334,8 @@ tcp_dial(niql_remote *ep, const niqlr_blob *peer, uint64_t deadline) {
     const char *dev = ep->bind_dev[0] ? ep->bind_dev : "its VRF";
     if (asked && peer->pin_port) {
         uint64_t now = niql__monotonic_ns(), sub = now + NIQLR_PIN_DIAL_NS;
-        if (deadline != NIQL_FOREVER && deadline <= now) {
-            sub = deadline;
+        if (!fallback || (deadline != NIQL_FOREVER && deadline <= now)) {
+            sub = deadline; /* no plain dial follows, or no time is left */
         } else if (deadline != NIQL_FOREVER && deadline - now < 2 * NIQLR_PIN_DIAL_NS) {
             sub = now + (deadline - now) / 2;
         }
@@ -2262,14 +2356,18 @@ tcp_dial(niql_remote *ep, const niqlr_blob *peer, uint64_t deadline) {
             return 0;
         }
         ep->tcp_pin = -1;
-        ep->tcp_pin_why = ep->pin_vrf && r == -ENODEV && stage == 0 ? NIQL_PAIR_PIN_NO_BIND :
-            stage == 0                                              ? NIQL_PAIR_PIN_EPERM :
-                                                                      NIQL_PAIR_PIN_CONNECT;
+        /* rc8.34's re-review (entry 47): NO_BIND ("not in a VRF") only where the socket bound in no
+         * VRF (stage 2); a bind that failed is EPERM, whatever its errno. Before, any -ENODEV
+         * before the connect was NO_BIND, so a VRF end whose address's holder could not be read
+         * (its sysfs directory absent, -ENODEV: the bind failing closed) said "not in a VRF". */
+        ep->tcp_pin_why = stage == 2 ? NIQL_PAIR_PIN_NO_BIND :
+            stage == 0               ? NIQL_PAIR_PIN_EPERM :
+                                       NIQL_PAIR_PIN_CONNECT;
         niql__log(NIQL_LOG_INFO,
                   "niql_remote: tcp: %s on %s: the pinned %s failed (%s); %s",
                   ep->d->o.local_ip ? ep->d->o.local_ip : "?",
                   dev,
-                  stage == 0 ? "bind" : "connect",
+                  stage == 1 ? "connect" : "bind",
                   niqlr_errno_name(r),
                   fallback           ? "the pair takes the unpinned path" :
                       ep->pin_strict ? "strict: no unpinned dial" :
@@ -3449,24 +3547,6 @@ typedef struct mq_leg {
     int fd; /* the socket, or the TCP endpoint's own */
 } mq_leg;
 
-/* A frame on an endpoint, by the call's deadline. An endpoint that cannot take it by then (TCP: a
- * reader that stalled, its buffer full) fails with -ETIMEDOUT, a frame it took in part included,
- * so the call returns at its deadline. */
-static int
-mq_send(niql_remote *ep, const uint8_t *f, uint64_t deadline) {
-    int64_t r = send_one(ep, f, MQ_FRAME, 0, deadline);
-    if (r == -ETIMEDOUT || r > 0) {
-        niqlr_fail(ep, -ETIMEDOUT);
-        return ep->failure;
-    }
-    return (int)r;
-}
-
-static int
-mq_leg_send(const mq_leg *l, const uint8_t *f, uint64_t deadline) {
-    return l->tcp ? mq_send(l->tcp, f, deadline) : write_full(l->fd, f, MQ_FRAME, deadline);
-}
-
 /* One message from an endpoint into f, waiting in niql_remote_recv: 0, -EPROTO for a message
  * that is not one frame, or the receive's -errno. buf holds cap bytes, at least its max_msg. */
 static int
@@ -3524,6 +3604,20 @@ void
 niql_test_set_measure_delay(uint64_t ep_ns, uint64_t fd_ns) {
     mq_delay[NIQL_REMOTE_MEASURE_EP] = ep_ns;
     mq_delay[NIQL_REMOTE_MEASURE_FD] = fd_ns;
+}
+
+/* The timing side's hold (rc8.34): frames of kind mq_hold_kind (0 none),
+ * at step mq_hold_step (any when < 0), find no room for mq_hold_ns after their first try, and
+ * block meanwhile as on a full socket: their leg is out of the call's poll, which sleeps to the
+ * hold's end (mq_time). */
+static int mq_hold_kind, mq_hold_step;
+static uint64_t mq_hold_ns;
+
+void
+niql_test_set_measure_hold(int kind, int step, uint64_t ns) {
+    mq_hold_kind = kind;
+    mq_hold_step = step;
+    mq_hold_ns = ns;
 }
 
 static void
@@ -3621,13 +3715,29 @@ niql_remote_two_way(uint64_t ep_fwd_ns,
 typedef struct mq_pair {
     uint64_t nonce, t0, due; /* due: when its next probe goes out (MQ_GAP) */
     uint32_t step, got;
-    int state; /* MQ_GAP, MQ_WAIT, MQ_DONE */
+    int state; /* MQ_GAP, MQ_SEND, MQ_WAIT, MQ_DONE */
     mq_leg leg;
     uint8_t in[MQ_FRAME];
+    /* rc8.34: the frame being sent (MQ_SEND): its kind and its leg's side; to, its endpoint (NULL:
+     * the socket leg); off, the socket's bytes written, or 1 once an endpoint holds a torn rest;
+     * waited, 1 when it did not go at once. */
+    uint8_t out[MQ_FRAME];
+    uint32_t off;
+    int kind, side, waited;
+    /* room: try the frame (just queued, or its leg's POLLOUT fired); 0 after a try found no room,
+     * so a blocked pair is not tried, and counted full, on every other pair's event (rc8.34's
+     * review). */
+    int room;
+    /* Tests (niql_test_set_measure_hold): when its hold ends (UINT64_MAX never); held, while it
+     * runs, so its leg is not polled. rc8.34's re-review (entry 49): any hold, not only one that
+     * never ends. */
+    uint64_t hold_until;
+    int held;
+    niql_remote *to;
     uint64_t rtt[3][NIQL_REMOTE_MEASURE_MAX_ROUNDS];
 } mq_pair;
 
-enum { MQ_GAP = 1, MQ_WAIT = 2, MQ_DONE = 3 };
+enum { MQ_GAP = 1, MQ_SEND = 2, MQ_WAIT = 3, MQ_DONE = 4 };
 
 static void
 mq_fail(niql_remote_measure *m, mq_pair *p, int err, int side) {
@@ -3638,24 +3748,138 @@ mq_fail(niql_remote_measure *m, mq_pair *p, int err, int side) {
     p->state = MQ_DONE;
 }
 
-/* A pair's last reply: its medians, its choice, and the verdict on its second leg. */
+/* x's next frame (f in x->out already), to go on to (NULL: the socket leg) without blocking. */
 static void
-mq_verdict(niql_remote_measure *m, mq_pair *p, uint32_t k, uint64_t deadline) {
-    uint8_t f[MQ_FRAME];
+mq_queue(mq_pair *x, int kind, int side, niql_remote *to) {
+    x->kind = kind;
+    x->side = side;
+    x->to = to;
+    x->off = 0;
+    x->waited = 0;
+    x->room = 1;
+    x->hold_until = 0;
+    x->held = 0;
+    x->state = MQ_SEND;
+}
+
+/* A frame onto a caller's socket from *off without blocking (either side's socket leg): 1 it went
+ * whole, 0 the socket has no room for the rest yet, or -errno (a peer that closed: -ECONNRESET, as
+ * an endpoint reports it; rc8.33 gave -EPIPE). */
+static int
+mq_sock_push(int fd, const uint8_t *f, uint32_t *off) {
+    while (*off < MQ_FRAME) {
+        ssize_t k = send(fd, f + *off, MQ_FRAME - *off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (k > 0) {
+            *off += (uint32_t)k;
+            continue;
+        }
+        if (k < 0 && errno == EINTR) {
+            continue;
+        }
+        return k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 :
+            k < 0 && errno == EPIPE                               ? -ECONNRESET :
+            k < 0                                                 ? -errno :
+                                                                    -EIO;
+    }
+    return 1;
+}
+
+/* rc8.34 (#23525 round 5's item 10): x's frame without blocking: 1 it went whole, 0 its leg has no
+ * room yet (the frame, or its rest, waits for POLLOUT in the call's one poll), or -errno. A socket
+ * leg's frame goes by mq_sock_push from its offset; an endpoint's by niqlr_send_nowait,
+ * whose torn rest the endpoint holds and sends first (tcp_finish_tail, not waiting). VERBS never
+ * waits for room: its -EAGAIN fails the pair, as before. rc8.33 sent every frame by the call's
+ * deadline, one pair after another, so one leg without room held the timing thread to the
+ * deadline, and every other pair lost its verdict. */
+static int
+mq_push(mq_pair *x) {
+    int r;
+#if NIQL_TEST_HOOKS
+    if (mq_hold_kind && x->kind == mq_hold_kind &&
+        (mq_hold_step < 0 || (uint32_t)mq_hold_step == x->step)) {
+        const uint64_t now = niql_now_ns();
+        if (!x->hold_until) {
+            x->hold_until = mq_hold_ns == UINT64_MAX ? UINT64_MAX : now + mq_hold_ns;
+        }
+        if (now < x->hold_until) {
+            /* rc8.34's re-review (entry 49): a hold blocks, as a full socket does: held keeps the
+             * leg out of the poll, which wakes at the hold's end (mq_time). Before, only a hold
+             * that never ended was held: a finite one polled the leg's real fd, which reported
+             * room at once, so the call retried until the hold ended. */
+            x->held = 1;
+            x->waited = 1;
+            x->room = 0;
+            return 0;
+        }
+    }
+#endif
+    if (!x->to) {
+        r = mq_sock_push(x->leg.fd, x->out, &x->off);
+    } else if (x->to->connected <= 0) {
+        /* rc8.34's review: as send_one, the endpoint untouched. A send went on with
+         * an unconnected one (a connect that timed out), and its error failed the endpoint, which
+         * a retried connect could then not use. */
+        r = x->to->connected < 0 ? x->to->failure : -ENOTCONN;
+    } else if (x->off) { /* torn: the endpoint holds the rest */
+        r = tcp_finish_tail(x->to, NIQL_NO_WAIT);
+        r = r == 0 ? 1 : r == -ETIMEDOUT ? 0 : r;
+    } else if (!niqlr_sends(x->to)) {
+        r = -EOPNOTSUPP; /* as niql_remote_send: an endpoint without the SEND role */
+    } else {
+        int64_t k = niqlr_send_nowait(x->to, x->out, MQ_FRAME, 0);
+        if (k > 0) {
+            x->off = 1;
+        }
+        r = k == 0                                                         ? 1 :
+            k > 0 || (k == -EAGAIN && x->to->transport == NIQL_REMOTE_TCP) ? 0 :
+                                                                             (int)k;
+    }
+    x->waited |= r == 0;
+    x->room = r != 0;
+    return r;
+}
+
+/* x's frame went whole: a start's pair waits for its first probe's time, a probe's for its reply
+ * (its clock from now when its send waited: the probe left now), a verdict's pair is done. */
+static void
+mq_sent(niql_remote_measure *m, mq_pair *x) {
+    if (x->kind == MQ_START) {
+        x->state = MQ_GAP;
+    } else if (x->kind == MQ_PROBE) {
+        if (x->waited) {
+            x->t0 = niql_now_ns();
+        }
+        x->state = MQ_WAIT;
+    } else {
+        m->elapsed_ns = niql_now_ns();
+        x->state = MQ_DONE;
+    }
+}
+
+/* x's frame failed (err): its pair has no verdict (a verdict's choice is withdrawn). */
+static void
+mq_send_failed(niql_remote_measure *m, mq_pair *x, int err) {
+    if (x->kind == MQ_VERDICT) {
+        m->choice = 0;
+    }
+    mq_fail(m, x, err, x->side);
+}
+
+/* A pair's last reply: its medians, its choice, and the verdict on its second leg, queued. */
+static void
+mq_verdict(niql_remote_measure *m, mq_pair *p, uint32_t k) {
     m->ep_ns = mq_median(p->rtt[NIQL_REMOTE_MEASURE_EP], k, &m->ep_min_ns, &m->ep_max_ns);
     m->fd_ns = mq_median(p->rtt[NIQL_REMOTE_MEASURE_FD], k, &m->fd_min_ns, &m->fd_max_ns);
     m->choice = mq_choose(m->ep_ns, m->fd_ns, &m->why);
-    mq_put(f, MQ_VERDICT, m->choice, (uint32_t)m->why, p->nonce, m->ep_ns, m->fd_ns);
-    int r = mq_leg_send(&p->leg, f, deadline);
-    if (r < 0) {
-        m->choice = 0;
-        mq_fail(m, p, r, NIQL_REMOTE_MEASURE_FD);
-    }
-    m->elapsed_ns = niql_now_ns();
-    p->state = MQ_DONE;
+    mq_put(p->out, MQ_VERDICT, m->choice, (uint32_t)m->why, p->nonce, m->ep_ns, m->fd_ns);
+    mq_queue(p, MQ_VERDICT, NIQL_REMOTE_MEASURE_FD, p->leg.tcp);
 }
 
-/* The timing side of n pairs, each with its socket (fds) or its TCP endpoint (tcp_eps). */
+/* The timing side of n pairs, each with its socket (fds) or its TCP endpoint (tcp_eps). rc8.34:
+ * every frame goes without blocking (mq_push), one pending per pair, whose room the call's one
+ * poll waits for beside the other pairs' replies; a pair whose frame is still pending at the
+ * deadline fails alone (-ETIMEDOUT; an endpoint's stream is failed too, as a frame of it may be
+ * torn), and the others keep their verdicts. */
 static int32_t
 mq_time(niql_remote *const *eps,
         const int *fds,
@@ -3684,7 +3908,6 @@ mq_time(niql_remote *const *eps,
         return -ENOMEM;
     }
     const uint64_t start = niql_now_ns();
-    uint8_t f[MQ_FRAME];
     for (uint32_t i = 0; i < n; ++i) {
         niql_remote_measure *m = &out[i];
         memset(m, 0, sizeof *m);
@@ -3702,13 +3925,8 @@ mq_time(niql_remote *const *eps,
             continue;
         }
         niqlr_random(&p[i].nonce, sizeof p[i].nonce);
-        mq_put(f, MQ_START, 0, k + 1, p[i].nonce, k, 0);
-        int r = mq_leg_send(&p[i].leg, f, deadline);
-        if (r < 0) {
-            mq_fail(m, &p[i], r, NIQL_REMOTE_MEASURE_FD);
-            continue;
-        }
-        p[i].state = MQ_GAP;
+        mq_put(p[i].out, MQ_START, 0, k + 1, p[i].nonce, k, 0);
+        mq_queue(&p[i], MQ_START, NIQL_REMOTE_MEASURE_FD, p[i].leg.tcp);
         p[i].due = start;
     }
     /* Each pair on its own schedule: its probe (endpoint, second leg, endpoint, ...), its reply on
@@ -3720,18 +3938,37 @@ mq_time(niql_remote *const *eps,
             mq_pair *x = &p[i];
             if (x->state == MQ_GAP && x->due <= now) {
                 const int side = x->step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP;
-                mq_put(f, MQ_PROBE, side, x->step, x->nonce, 0, 0);
+                mq_put(x->out, MQ_PROBE, side, x->step, x->nonce, 0, 0);
                 x->got = 0;
                 x->t0 = niql_now_ns();
-                int r = side == NIQL_REMOTE_MEASURE_EP ? mq_send(eps[i], f, deadline) :
-                                                         mq_leg_send(&x->leg, f, deadline);
-                if (r < 0) {
-                    mq_fail(&out[i], x, r, side);
-                    continue;
-                }
-                x->state = MQ_WAIT;
+                mq_queue(x, MQ_PROBE, side, side == NIQL_REMOTE_MEASURE_EP ? eps[i] : x->leg.tcp);
             }
-            if (x->state == MQ_WAIT) {
+#if NIQL_TEST_HOOKS
+            if (x->state == MQ_SEND && x->held && x->hold_until <= now) {
+                x->held = 0; /* its hold ended: the frame is tried again now */
+                x->room = 1;
+            }
+#endif
+            if (x->state == MQ_SEND && x->room) {
+                int r = mq_push(x);
+                if (r < 0) {
+                    mq_send_failed(&out[i], x, r);
+                } else if (r > 0) {
+                    mq_sent(&out[i], x);
+                }
+            }
+            if (x->state == MQ_SEND) {
+                pf[m] = (struct pollfd){.fd = x->held ? -1 :
+                                            x->to     ? x->to->fd :
+                                                        x->leg.fd,
+                                        .events = POLLOUT};
+                at[m++] = i;
+#if NIQL_TEST_HOOKS
+                if (x->held && x->hold_until < wake) {
+                    wake = x->hold_until; /* a held frame: the poll wakes at its hold's end */
+                }
+#endif
+            } else if (x->state == MQ_WAIT) {
                 pf[m] = (struct pollfd){.fd = x->leg.fd, .events = POLLIN};
                 at[m++] = i;
             } else if (x->state == MQ_GAP && x->due < wake) {
@@ -3748,20 +3985,31 @@ mq_time(niql_remote *const *eps,
         }
         if (r < 0 || (r == 0 && wake == deadline && niql_now_ns() >= deadline)) {
             for (uint32_t i = 0; i < n; ++i) {
-                if (p[i].state != MQ_DONE) {
+                mq_pair *x = &p[i];
+                if (x->state == MQ_SEND) {
+                    int e = r < 0 ? r : -ETIMEDOUT;
+                    if (x->to && r == 0) { /* a frame it may hold torn: its stream is lost */
+                        niqlr_fail(x->to, -ETIMEDOUT);
+                        e = x->to->failure;
+                    }
+                    mq_send_failed(&out[i], x, e);
+                } else if (x->state != MQ_DONE) {
                     mq_fail(&out[i],
-                            &p[i],
+                            x,
                             r < 0 ? r : -ETIMEDOUT,
-                            p[i].step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP);
+                            x->step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP);
                 }
             }
             break;
         }
         for (uint32_t q = 0; q < m && r > 0; ++q) {
-            if (!pf[q].revents) {
+            mq_pair *x = &p[at[q]];
+            if (pf[q].revents && x->state == MQ_SEND) {
+                x->room = 1; /* its leg's room (or its error): the next round pushes it */
+            }
+            if (!pf[q].revents || x->state != MQ_WAIT) {
                 continue;
             }
-            mq_pair *x = &p[at[q]];
             ssize_t got = recv(pf[q].fd, x->in + x->got, MQ_FRAME - x->got, MSG_DONTWAIT);
             const int side = x->step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP;
             if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
@@ -3784,7 +4032,7 @@ mq_time(niql_remote *const *eps,
                 x->rtt[side][x->step / 2 - 1] = t1 - x->t0;
             }
             if (++x->step == steps) {
-                mq_verdict(&out[at[q]], x, k, deadline);
+                mq_verdict(&out[at[q]], x, k);
             } else {
                 x->state = MQ_GAP;
                 x->due = niql__add_sat(t1, gap); /* rc8.32 (#23525 N9): a huge gap_ns, no wrap */
@@ -3868,6 +4116,7 @@ mq_answer_recv(niql_remote *ep, const mq_leg *leg, uint64_t deadline_ns, niql_re
         f[4] = MQ_REPLY;
         side = NIQL_REMOTE_MEASURE_FD;
         r = write_full(leg->fd, f, MQ_FRAME, deadline_ns);
+        r = r == -EPIPE ? -ECONNRESET : r; /* as mq_sock_push: a peer that closed */
     }
     if (r == 0) {
         side = NIQL_REMOTE_MEASURE_FD;
@@ -3928,6 +4177,10 @@ typedef struct mq_ans {
     uint32_t step, k, got;
     uint64_t nonce, start;
     uint8_t in[MQ_FRAME];
+    /* rc8.34's review: the reply being sent (sending 1), off its bytes written. */
+    uint8_t out[MQ_FRAME];
+    uint32_t off;
+    int sending;
 } mq_ans;
 
 static void
@@ -3939,10 +4192,29 @@ ma_fail(niql_remote_measure *m, mq_ans *a, int err, int side) {
     a->stage = MA_DONE;
 }
 
-/* A whole frame for pair a, from its socket (MA_START, the socket's probes, MA_VERDICT) or from its
- * endpoint. 0, or -errno (the side's failure, set on the pair). */
+/* Pair a's pending reply onto its socket fd, without blocking: once whole, the pair's next step;
+ * while the socket has no room, the reply waits for POLLOUT in the loop's one poll (the pair reads
+ * nothing more meanwhile: its timing side waits for this reply). 0, or -errno (the pair failed). */
 static int
-ma_frame(niql_remote_measure *m, mq_ans *a, const uint8_t *f, int fd, uint64_t deadline) {
+ma_reply(niql_remote_measure *m, mq_ans *a, int fd) {
+    int r = mq_sock_push(fd, a->out, &a->off);
+    if (r < 0) {
+        ma_fail(m, a, r, NIQL_REMOTE_MEASURE_FD);
+        return r;
+    }
+    if (r > 0) {
+        a->sending = 0;
+        if (++a->step == 2 * (a->k + 1)) {
+            a->stage = MA_VERDICT;
+        }
+    }
+    return 0;
+}
+
+/* A whole frame for pair a, from its socket (MA_START, the socket's probes, MA_VERDICT) or from its
+ * endpoint; a probe's reply goes by ma_reply. 0, or -errno (the failure, set on the pair). */
+static int
+ma_frame(niql_remote_measure *m, mq_ans *a, const uint8_t *f, int fd) {
     if (a->stage == MA_START) {
         uint64_t k = get64(f + 16);
         a->nonce = get64(f + 8);
@@ -3981,24 +4253,20 @@ ma_frame(niql_remote_measure *m, mq_ans *a, const uint8_t *f, int fd, uint64_t d
         mq_sleep(mq_delay[side]);
     }
 #endif
-    uint8_t reply[MQ_FRAME];
-    memcpy(reply, f, MQ_FRAME);
-    reply[4] = MQ_REPLY;
-    int r = write_full(fd, reply, MQ_FRAME, deadline);
-    if (r < 0) {
-        ma_fail(m, a, r, NIQL_REMOTE_MEASURE_FD);
-        return r;
-    }
-    if (++a->step == 2 * (a->k + 1)) {
-        a->stage = MA_VERDICT;
-    }
-    return 0;
+    /* rc8.33 wrote the reply with write_full by the call's deadline: one pair whose socket had no
+     * room held the thread, and every other pair lost its verdict. */
+    memcpy(a->out, f, MQ_FRAME);
+    a->out[4] = MQ_REPLY;
+    a->off = 0;
+    a->sending = 1;
+    return ma_reply(m, a, fd);
 }
 
 /* n pairs from one thread, waiting as a caller's own poll loop does
  * (NIQL_REMOTE_MEASURE_WAIT_POLL): an endpoint's probe by niql_remote_arm, then poll on its wait
- * fd, then niql_remote_recv(NIQL_NO_WAIT); a socket's frames by poll and MSG_DONTWAIT reads. Never
- * pinned. */
+ * fd, then niql_remote_recv(NIQL_NO_WAIT); a socket's frames by poll and MSG_DONTWAIT reads; each
+ * reply by MSG_DONTWAIT, its rest waiting for POLLOUT in the same poll (rc8.34, ma_reply), so a
+ * pair whose socket has no room holds up no other pair. Never pinned. */
 static int32_t
 mq_answer_poll(niql_remote *const *eps,
                const int *fds,
@@ -4042,7 +4310,9 @@ mq_answer_poll(niql_remote *const *eps,
             }
             open++;
             x->ready = 0;
-            if (x->stage == MA_STEP && x->step % 2 == 0) {
+            if (x->sending) {
+                pf[m] = (struct pollfd){.fd = fds[i], .events = POLLOUT};
+            } else if (x->stage == MA_STEP && x->step % 2 == 0) {
                 /* The endpoint's probe: arm, then sleep on its wait fd (a caller's poll loop). */
                 if (!x->armed) {
                     int r = niql_remote_arm(eps[i]);
@@ -4074,7 +4344,7 @@ mq_answer_poll(niql_remote *const *eps,
         if (r < 0 || (!ready && r == 0)) {
             for (uint32_t i = 0; i < n; ++i) {
                 if (a[i].stage != MA_DONE) {
-                    int side = a[i].stage == MA_STEP && a[i].step % 2 == 0 ?
+                    int side = a[i].stage == MA_STEP && a[i].step % 2 == 0 && !a[i].sending ?
                         NIQL_REMOTE_MEASURE_EP :
                         NIQL_REMOTE_MEASURE_FD;
                     ma_fail(&out[i], &a[i], r < 0 ? r : -ETIMEDOUT, side);
@@ -4095,6 +4365,10 @@ mq_answer_poll(niql_remote *const *eps,
             if (!pf[q].revents || x->stage == MA_DONE) {
                 continue;
             }
+            if (x->sending) {
+                ma_reply(&out[i], x, fds[i]);
+                continue;
+            }
             if (x->stage == MA_STEP && x->step % 2 == 0) {
                 uint32_t len = 0;
                 int rr = niql_remote_recv(eps[i], buf, cap, &len, NIQL_NO_WAIT);
@@ -4110,7 +4384,7 @@ mq_answer_poll(niql_remote *const *eps,
                     ma_fail(&out[i], x, -EPROTO, NIQL_REMOTE_MEASURE_EP);
                     continue;
                 }
-                ma_frame(&out[i], x, buf, fds[i], deadline);
+                ma_frame(&out[i], x, buf, fds[i]);
                 continue;
             }
             ssize_t got = recv(fds[i], x->in + x->got, MQ_FRAME - x->got, MSG_DONTWAIT);
@@ -4125,7 +4399,7 @@ mq_answer_poll(niql_remote *const *eps,
                 continue;
             }
             x->got = 0;
-            ma_frame(&out[i], x, x->in, fds[i], deadline);
+            ma_frame(&out[i], x, x->in, fds[i]);
         }
     }
     int32_t failed = 0;

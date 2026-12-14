@@ -416,8 +416,8 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
  * and the caller ignores it). */
 static int
 card_vectors(const char *root, const char *dev, uint64_t *bm) {
-    int *irq = calloc(NIQLR_MAX_VECTORS, sizeof *irq),
-        *cpu = calloc(NIQLR_MAX_VECTORS, sizeof *cpu);
+    int *irq = niql__calloc(NIQLR_MAX_VECTORS, sizeof *irq),
+        *cpu = niql__calloc(NIQLR_MAX_VECTORS, sizeof *cpu);
     if (!irq || !cpu) {
         free(irq);
         free(cpu);
@@ -460,11 +460,21 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
  * representor, or the bond it is in), from its function's whole netdev list as the rules read it.
  * Two such netdevs holding addresses are ambiguous: none is taken (logged), and so is a list too
  * long to hold (more than NIQLR_CARD_NETDEVS). *err (NULL: not asked): 0, -ENOENT no address,
- * -ENOTUNIQ ambiguous. */
+ * -ENOTUNIQ ambiguous. rc8.34's re-review (entries 103 and 107): a port netdev whose bond, or whose
+ * address's VRF, could not be read keeps its own address, as rc8.33 read it, for the team's TCP,
+ * which binds by address; *unsure (NULL: not asked) is then 1, so the pair's pin refuses it
+ * (describe_pin). d83ae598 took no address there. */
 static void
-card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, int *err) {
+card_address(const char *root,
+             const niql_remote_card *c,
+             niql_pair_card *out,
+             int *err,
+             int *unsure) {
     if (err) {
         *err = -ENOENT;
+    }
+    if (unsure) {
+        *unsure = 0;
     }
     for (int k = 0; k < c->ngids && k < NIQL_REMOTE_TOPO_GIDS; ++k) {
         const niql_remote_gid *g = &c->gids[k];
@@ -489,6 +499,7 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, i
     /* rc8.31 (#23525 16): never c->netdevs, the names that fit its 64 bytes for printing, which can
      * drop a second addressed netdev or the port's own one. */
     char names[NIQLR_CARD_NETDEVS][32];
+    int doubt = 0;
     const int nn = niqlr_sys_card_netdevs(root, c->device, names, NIQLR_CARD_NETDEVS);
     if (nn == -ENOSPC) {
         niql__log(NIQL_LOG_INFO,
@@ -503,16 +514,24 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, i
     for (int k = 0; k < nn; ++k) {
         const char *nd = names[k];
         char ip[16], vrf[32], up[32];
-        if (!niqlr_sys_port_netdev(root, nd, c->port, up, sizeof up)) {
+        const int pn = niqlr_sys_port_netdev(root, nd, c->port, up, sizeof up);
+        if (!pn) {
             continue;
         }
-        const char *use = nd; /* its own address, else its bond's */
-        if (niqlr_sys_netdev_ipv4(root, use, ip, sizeof ip, vrf, sizeof vrf) != 0) {
-            if (!up[0] || niqlr_sys_netdev_ipv4(root, up, ip, sizeof ip, vrf, sizeof vrf) != 0) {
-                continue;
-            }
-            use = up;
+        if (pn < 0) { /* entry 107: its bond unknown, its own address as rc8.33 read it */
+            up[0] = 0;
+            doubt = 1;
         }
+        const char *use = nd; /* its own address, else its bond's */
+        int ar = niqlr_sys_netdev_ipv4(root, use, ip, sizeof ip, vrf, sizeof vrf);
+        if (ar == -ENOENT && up[0]) {
+            use = up;
+            ar = niqlr_sys_netdev_ipv4(root, use, ip, sizeof ip, vrf, sizeof vrf);
+        }
+        if (ar < 0) {
+            continue;
+        }
+        doubt |= ar == 1; /* its VRF unknown (entry 107) */
         if (!out->ipv4[0]) {
             copy_str(out->ipv4, sizeof out->ipv4, ip);
             copy_str(out->netdev, sizeof out->netdev, use);
@@ -533,6 +552,9 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, i
     }
     if (err && out->ipv4[0]) {
         *err = 0;
+    }
+    if (unsure && out->ipv4[0]) {
+        *unsure = doubt;
     }
 }
 
@@ -564,18 +586,19 @@ screen(const char *root, uint32_t rule, const char *ipv4) {
     return screen_at(root, rule, ipv4, NULL, 0);
 }
 
-/* d's card (card_address's *addr_err too; NULL: not asked). */
+/* d's card (card_address's *addr_err and *unsure too; NULL: not asked). */
 static void
 describe_card(const niql_remote_topo_opts *opts,
               const char *root,
               niql_endpoint_desc *d,
-              int *addr_err) {
+              int *addr_err,
+              int *unsure) {
     niql_pair_card *card = &d->card;
     card->nvectors = -ENOENT;
     card->affine = -1;
-    niql_remote_topo *t = calloc(1, sizeof *t);
+    niql_remote_topo *t = niql__calloc(1, sizeof *t);
     if (!t) {
-        card->why = NIQL_REMOTE_X_NO_CARD;
+        card->why = NIQL_REMOTE_X_RESOURCES; /* rc8.34's re-review (entry 69): no-card before */
         return;
     }
     niql_remote_topo_opts o = {.size = sizeof o, .cpu = -1, .numa = -1};
@@ -589,34 +612,80 @@ describe_card(const niql_remote_topo_opts *opts,
         o.numa = __builtin_ctzll(d->numa);
     }
     t->size = sizeof *t;
-    int rc = niql_remote_topology(&o, t);
+    int8_t st[NIQL_REMOTE_TOPO_CARDS]; /* the would-be tiers of cards that could not be read */
+    int serr = 0, nomem = 0; /* the scan card's errno; out of memory alone (entries 84, 88, 91) */
+    int rc = niqlr_topology(&o, t, st, &serr, &nomem);
     card->rule = t->rule;
     if (rc < 0) {
-        card->why = NIQL_REMOTE_X_NO_CARD;
+        card->why = rc == -ENOMEM ? NIQL_REMOTE_X_RESOURCES : NIQL_REMOTE_X_NO_CARD;
         free(t);
         return;
     }
     if (t->choice < 0 || t->choice >= t->ncards) {
-        card->why = t->why ? t->why : NIQL_REMOTE_X_NO_CARD;
+        /* rc8.34's re-review (entries 73, 84, 88 and 91): out of memory reads resources, as at the
+         * picks (round 5's item 1), where it alone left the answer: a storage check the scan could
+         * not finish, out of memory its only cause (storage-unchecked; nomem), or the card that
+         * could not be read and could have been the choice (scan; its errno, ENOMEM only where
+         * every such card failed so). Any other reason stands, whatever else ran out of memory. */
+        const int why = t->why ? t->why : NIQL_REMOTE_X_NO_CARD;
+        const int oom = (why == NIQL_REMOTE_X_STORAGE_UNCHECKED && nomem) ||
+            (why == NIQL_REMOTE_X_SCAN && serr == -ENOMEM);
+        card->why = oom ? NIQL_REMOTE_X_RESOURCES : why;
         free(t);
         return;
     }
     /* The tie-break: keep the topology's choice when its completion vectors reach the allowed CPUs
      * (or nobody knows); else the first card of its tier, in the topology's order, whose vectors
-     * do. An operator's list (opts.devices) keeps its own order. */
+     * do. An operator's list (opts.devices) keeps its own order. rc8.34's re-review (entry 59): a
+     * card that could not be read, of that tier as if it could, reached before any readable card
+     * whose vectors do, fails the call (NIQL_REMOTE_X_SCAN) when its own vectors reach the allowed
+     * CPUs or cannot be read: the tie-break could have taken it. The topology already failed the
+     * call for such a card before its choice. rc8.34's re-review (entry 71): so does a readable
+     * card of that tier, reached first, whose only fabric evidence is a pairing such a card would
+     * take, when its vectors reach them. */
     int pick = t->choice, tier = t->cards[t->choice].tier;
     uint64_t vec[NIQL_PAIR_CPU_WORDS] = {0};
     int nvec = card_vectors(root, t->cards[t->choice].device, vec);
+    if (nvec == -ENOMEM) { /* rc8.34's re-review (entry 70): resources, as everywhere in describe */
+        card->why = NIQL_REMOTE_X_RESOURCES;
+        free(t);
+        return;
+    }
     int known = bm_any(d->allowed_cpus);
     int affine = nvec > 0 && known ? bm_first_and(vec, d->allowed_cpus) >= 0 : -1;
     if (affine == 0 && !(opts && opts->devices && *opts->devices)) {
         for (int k = 0; k < t->ncards; ++k) {
             const niql_remote_card *c = &t->cards[k];
+            if (k != t->choice && c->why == NIQL_REMOTE_X_SCAN && st[k] == tier) {
+                uint64_t v[NIQL_PAIR_CPU_WORDS] = {0};
+                const int n = card_vectors(root, c->device, v);
+                if (n <= 0 || bm_first_and(v, d->allowed_cpus) >= 0) {
+                    /* rc8.34's re-review (entry 69): out of memory is resources, as at the picks */
+                    card->why = n == -ENOMEM ? NIQL_REMOTE_X_RESOURCES : NIQL_REMOTE_X_SCAN;
+                    free(t);
+                    return;
+                }
+                continue;
+            }
             if (k == t->choice || c->tier != tier || c->why != NIQL_REMOTE_X_OK) {
                 continue;
             }
             uint64_t v[NIQL_PAIR_CPU_WORDS] = {0};
             int n = card_vectors(root, c->device, v);
+            if (n == -ENOMEM) { /* rc8.34's re-review (entry 70) */
+                card->why = NIQL_REMOTE_X_RESOURCES;
+                free(t);
+                return;
+            }
+            if (st[k] == tier && n > 0 && bm_first_and(v, d->allowed_cpus) >= 0) {
+                /* rc8.34's re-review (entry 71): a card whose only fabric evidence is a pairing
+                 * that a card that could not be read would take (the topology marks it with its
+                 * tier): the tie-break would take it where the host read whole would not, so scan,
+                 * as for that card itself */
+                card->why = NIQL_REMOTE_X_SCAN;
+                free(t);
+                return;
+            }
             if (n > 0 && bm_first_and(v, d->allowed_cpus) >= 0) {
                 pick = k;
                 memcpy(vec, v, sizeof vec);
@@ -641,29 +710,32 @@ describe_card(const niql_remote_topo_opts *opts,
         memset(card->vector_cpus, 0, sizeof card->vector_cpus);
     }
     /* Where the domain would park an unpinned receiver of this thread: its own rule
-     * (niqlr_sys_park_pick) with this thread's allowed CPUs and this process's pid. */
+     * (niqlr_sys_park_pick) with this thread's allowed CPUs and this process's pid. rc8.34 (#23525
+     * round 5's item 16): -1 when the rule ran and found no vector it parks on (it takes single-CPU
+     * vectors on the device's node only), so the selector names none; rc8.33 left 0 there, and the
+     * selector's fallback for an rc8.17 descriptor named the lowest vector CPU in the mask. */
     card->park_cpu_plus1 = 0;
     if (nvec > 0 && known) {
-        int *virq = calloc(NIQLR_MAX_VECTORS, sizeof *virq),
-            *vcpu = calloc(NIQLR_MAX_VECTORS, sizeof *vcpu);
+        /* rc8.34's re-review (entry 74): out of memory leaves it 0, unknown */
+        int *virq = niql__calloc(NIQLR_MAX_VECTORS, sizeof *virq),
+            *vcpu = niql__calloc(NIQLR_MAX_VECTORS, sizeof *vcpu);
         int pc = -1;
         int n =
             virq && vcpu ? niqlr_sys_vectors(root, c->device, virq, vcpu, NIQLR_MAX_VECTORS) : -1;
-        if (n > 0 &&
-            niqlr_sys_park_pick(root,
-                                vcpu,
-                                n,
-                                niqlr_sys_dev_numa(root, c->device),
-                                d->allowed_cpus,
-                                NIQL_PAIR_CPU_WORDS,
-                                (unsigned)d->pid,
-                                &pc) >= 0) {
-            card->park_cpu_plus1 = pc + 1;
-        }
+        const int pr = n > 0 ? niqlr_sys_park_pick(root,
+                                                   vcpu,
+                                                   n,
+                                                   niqlr_sys_dev_numa(root, c->device),
+                                                   d->allowed_cpus,
+                                                   NIQL_PAIR_CPU_WORDS,
+                                                   (unsigned)d->pid,
+                                                   &pc) :
+                               -EIO;
+        card->park_cpu_plus1 = pr >= 0 ? pc + 1 : pr == -ENOENT ? -1 : 0;
         free(virq);
         free(vcpu);
     }
-    card_address(root, c, card, addr_err);
+    card_address(root, c, card, addr_err, unsure);
     if (card->ipv4[0]) {
         card->screen = screen(root, t->rule, card->ipv4);
     }
@@ -671,9 +743,14 @@ describe_card(const niql_remote_topo_opts *opts,
 }
 
 /* The card's socket facts for the TCP pin. bind_ok comes from a probe socket bound to the
- * card's netdev the way a pinned endpoint's would be (niql_remote_pin_socket). */
+ * card's netdev the way a pinned endpoint's would be (niql_remote_pin_socket); rc8.34's re-review
+ * (entry 107): -1 where the address's bond or VRF could not be read (unsure), so the pin refuses
+ * it, never binding outside a VRF it could not see. */
 static void
-describe_pin(const niql_remote_topo_opts *opts, const char *root, niql_endpoint_desc *d) {
+describe_pin(const niql_remote_topo_opts *opts,
+             const char *root,
+             niql_endpoint_desc *d,
+             int unsure) {
     niql_pair_pin *p = &d->pin;
     memset(p, 0, sizeof *p);
     uint32_t pin = NIQL_REMOTE_PIN_DEFAULT;
@@ -686,7 +763,7 @@ describe_pin(const niql_remote_topo_opts *opts, const char *root, niql_endpoint_
         return;
     }
     niqlr_sys_pin_facts(root, d->card.netdev, d->card.ipv4, p);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = unsure ? -1 : socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
         p->bind_ok = niql_remote_pin_socket(fd, d->card.netdev) == 0;
         close(fd);
@@ -767,8 +844,9 @@ niql_endpoint_describe(const niql_remote_topo_opts *opts,
     if (rack_id) {
         memcpy(out->rack_id, rack_id, sizeof out->rack_id);
     }
-    describe_card(opts, root, out, NULL);
-    describe_pin(opts, root, out);
+    int unsure = 0;
+    describe_card(opts, root, out, NULL, &unsure);
+    describe_pin(opts, root, out, unsure);
     niql__copy_out(out_, out, sizeof *out);
     free(out);
     return 0;
@@ -784,9 +862,9 @@ niqlr_pair_card(const char *sys_root, int32_t cpu, niql_pair_card *out, int *add
         return -EINVAL;
     }
     memset(out, 0, sizeof *out);
-    niql_endpoint_desc *d = calloc(1, sizeof *d);
+    niql_endpoint_desc *d = niql__calloc(1, sizeof *d);
     if (!d) {
-        out->why = NIQL_REMOTE_X_NO_CARD;
+        out->why = NIQL_REMOTE_X_RESOURCES; /* rc8.34's re-review (entry 74): no-card before */
         return -ENOMEM;
     }
     const char *root = sys_root ? sys_root : "";
@@ -800,7 +878,7 @@ niqlr_pair_card(const char *sys_root, int32_t cpu, niql_pair_card *out, int *add
         }
     }
     niql_remote_topo_opts o = {.size = sizeof o, .cpu = -1, .numa = -1, .sys_root = sys_root};
-    describe_card(&o, root, d, addr_err);
+    describe_card(&o, root, d, addr_err, NULL);
     *out = d->card;
     free(d);
     return 0;
@@ -994,9 +1072,9 @@ remote_choice(const niql_endpoint_desc *s,
         !memcmp(s->rack_id, d->rack_id, sizeof s->rack_id);
     if (first == NIQL_PAIR_RDMA) {
         if (!(o->flags & NIQL_PAIR_F_POLLS) && d->card.nvectors > 0) {
-            out->park_cpu = d->card.park_cpu_plus1 > 0 ?
-                d->card.park_cpu_plus1 - 1 :
-                bm_first_and(d->card.vector_cpus, d->allowed_cpus);
+            out->park_cpu = d->card.park_cpu_plus1 > 0 ? d->card.park_cpu_plus1 - 1 :
+                d->card.park_cpu_plus1 < 0             ? -1 :
+                                             bm_first_and(d->card.vector_cpus, d->allowed_cpus);
         }
         snprintf(out->reason,
                  sizeof out->reason,
@@ -1111,10 +1189,12 @@ pin_verdict(const niql_endpoint_desc *s, const niql_endpoint_desc *d, niql_pair_
                x->card.netdev,
                x->pin.route_dev[0] ? x->pin.route_dev : "no");
     } else if (x && why == NIQL_PAIR_PIN_ARP && x->pin.arp_dev[0]) {
+        /* rc8.34's re-review (entry 66): -1 is a port whose L2 cannot be read, or one whose
+         * addresses lie past the 256 NIQL lists (on a host with more) */
         append(out->tcp_pin_note,
                sizeof out->tcp_pin_note,
                x->pin.arp_ok == 0 ? " (%s can answer for %s)" :
-                                    " (%s may answer for %s: its L2 is unknown)",
+                                    " (%s may answer for %s: its L2 or addresses are unknown)",
                x->pin.arp_dev,
                x->card.ipv4);
     }
@@ -1328,10 +1408,19 @@ niql_pair_describe(const niql_pair_choice *c, char *buf, size_t cap) {
     append(line, sizeof line, ": %s", niql_pair_transport_name(c->transport));
     if (c->transport == NIQL_PAIR_RDMA) {
         card_text(line, sizeof line, &c->dst_card, 1);
+        /* No park CPU: the rule found none, or the destination polls (NIQL_PAIR_F_POLLS, which
+         * the choice does not keep). The line says only what is true either way, and names the poll
+         * where only it gives the case: a CPU the domain would park on, but none chosen
+         * (rc8.34's review). */
         if (c->park_cpu >= 0) {
             append(line, sizeof line, ", park cpu %d", c->park_cpu);
+        } else if (c->dst_card.park_cpu_plus1 > 0) {
+            append(line, sizeof line, ", the destination polls: no park cpu");
+        } else if (c->dst_card.park_cpu_plus1 < 0) {
+            append(line, sizeof line, ", no vector the domain would park on");
         } else if (c->dst_card.nvectors > 0) {
-            append(line, sizeof line, ", no vector cpu in the destination's mask");
+            append(
+                line, sizeof line, ", no park cpu (none in the destination's mask, or it polls)");
         }
     } else if (c->transport == NIQL_PAIR_TCP) {
         card_text(line, sizeof line, &c->dst_card, 0);

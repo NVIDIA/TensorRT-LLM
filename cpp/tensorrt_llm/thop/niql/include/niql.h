@@ -63,13 +63,18 @@ extern "C" {
 /* The ABI version. Within a major the header is append-only: a minor adds calls, and fields at the
  * end of size-versioned structs, and never removes; removing anything takes a new major. */
 #define NIQL_ABI_MAJOR 2
-/* rc8.32: the egress route of a socket bound to a source (niql_remote_egress_route_from); rc8.30:
- * niql_gpu's per-transfer choice (niql_gpu_use, niql_gpu_plan, niql_gpu_row_stats_get); the TCP
- * egress query's output device (niql_remote_egress_route), a netdev's never rules by name
+/* rc8.34: new values, no new calls or fields: the reason NIQL_REMOTE_R_SCAN, the card reasons
+ * NIQL_REMOTE_X_SCAN (a card that could not be read; port 0 when its ports could not be listed) and
+ * NIQL_REMOTE_X_RESOURCES (describe's card: out of memory), niql_pair_card.park_cpu_plus1's -1 (the
+ * rule found no vector) and NIQL_TEAM_R_NO_CARD's lb_errno (a far card's scan that failed); rc8.33:
+ * the team's zero-copy TCP frames (niql_remote_team_info's and _stats' tails); rc8.32: the egress
+ * route of a socket bound to a source (niql_remote_egress_route_from); rc8.30: niql_gpu's
+ * per-transfer choice (niql_gpu_use, niql_gpu_plan, niql_gpu_row_stats_get); the TCP egress query's
+ * output device (niql_remote_egress_route), a netdev's never rules by name
  * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load; rc8.28: the team's
  * TCP links; rc8.27: niql_remote_team */
-#define NIQL_ABI_MINOR 7
-#define NIQL_VERSION "1.0.0-rc8.32"
+#define NIQL_ABI_MINOR 9
+#define NIQL_VERSION "1.0.0-rc8.34.1"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
@@ -588,7 +593,11 @@ niql_slice_repark(niql_slice *s);
  * when it is read (fs/timerfd.c), and nobody runs to read it, so "every
  * slice" is a train of one-shots, at most NIQL_TIMER_MAX per thread. The fds
  * are created on first use and closed when the thread exits (or by
- * niql_timer_release). Darwin test backend: one kqueue per thread.
+ * niql_timer_release). They are the thread's own: a forked child starts with
+ * no timers, and its arms and disarms never touch its parent's (rc8.34). The
+ * child's copies of the parent's timerfds (every thread's) stay open, unused,
+ * until exec closes them (TFD_CLOEXEC) or the child exits.
+ * Darwin test backend: one kqueue per thread.
  * Arm calls return the number of timers armed, -EBUSY if this thread already
  * has timers armed, -EINVAL, -E2BIG (more than NIQL_TIMER_MAX), or -errno
  * (nothing is left armed). Disarm returns how many of them had fired.

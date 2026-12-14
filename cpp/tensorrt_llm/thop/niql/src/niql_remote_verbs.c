@@ -181,30 +181,58 @@ free_dom(struct niqlr_verbs_dom *v) {
 }
 
 static int
-pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], int n);
+pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], int n, int *err);
 
-/* Pick device, port and GID from sysfs: ACTIVE ports only; Ethernet needs a
- * RoCE v2 GID for local_ip; prefer the receiver's NUMA node, then the name
- * order. Returns a NIQL_REMOTE_R_* code. */
+/* A failed read's reason: RESOURCES for ENOMEM, as for the devices' listing, else SCAN. */
+static int
+scan_reason(int r) {
+    return r == -ENOMEM ? NIQL_REMOTE_R_RESOURCES : NIQL_REMOTE_R_SCAN;
+}
+
 /* NIQL_REMOTE_F_FABRIC with no device: niql_remote_topology's choice for the domain's GPU
  * and NUMA node. */
 static int
-pick_fabric(niql_remote_domain *d, struct niqlr_verbs_dom *v) {
+pick_fabric(niql_remote_domain *d, struct niqlr_verbs_dom *v, int *err) {
     niql_remote_topo *t = calloc(1, sizeof *t);
     if (!t) {
+        *err = ENOMEM;
         return NIQL_REMOTE_R_RESOURCES;
     }
     t->size = sizeof *t;
-    int why = NIQL_REMOTE_R_RESOURCES;
-    if (niqlr_sys_topology(d->o.sys_root,
-                           d->cpu_numa,
-                           d->o.gpu_pci,
-                           d->o.local_ip,
-                           d->o.devices,
-                           NULL,
-                           d->o.rule,
-                           t) == 0) {
-        if (t->choice < 0) {
+    int why = NIQL_REMOTE_R_RESOURCES, serr = 0, nomem = 0;
+    const int r = niqlr_sys_topology(d->o.sys_root,
+                                     d->cpu_numa,
+                                     d->o.gpu_pci,
+                                     d->o.local_ip,
+                                     d->o.devices,
+                                     NULL,
+                                     d->o.rule,
+                                     t,
+                                     &serr,
+                                     NULL,
+                                     &nomem);
+    if (r < 0) { /* rc8.33: "resources", errno 0, for a sysfs EIO too (the topology's listings: the
+                    GPUs' and the RDMA devices') */
+        *err = -r;
+        why = scan_reason(r);
+    } else {
+        if (t->choice < 0 && t->why == NIQL_REMOTE_X_STORAGE_UNCHECKED && nomem) {
+            /* rc8.34's re-review (entries 85, 88 and 91): a storage check the scan could not
+             * finish, out of memory its only cause: resources, ENOMEM, as describe says;
+             * storage-unchecked stays in fabric_why. A card that could not be read goes by its own
+             * errno below (ENOMEM only where every such card failed so), and any other reason
+             * without a choice stands, whatever else ran out of memory. */
+            d->info.fabric_why = t->why;
+            *err = ENOMEM;
+            why = NIQL_REMOTE_R_RESOURCES;
+        } else if (t->choice < 0 && t->why == NIQL_REMOTE_X_SCAN) {
+            /* rc8.34 (review entry 30): a card whose port state or ports could not be read could
+             * have been the choice: scan with its errno (scan_reason), as the other picks; one
+             * that could not have been changes nothing */
+            d->info.fabric_why = t->why;
+            *err = -serr;
+            why = scan_reason(serr);
+        } else if (t->choice < 0) {
             d->info.fabric_why = t->why;
             why = t->ncards ? NIQL_REMOTE_R_NOT_FABRIC : NIQL_REMOTE_R_NO_DEVICE;
         } else {
@@ -222,41 +250,79 @@ pick_fabric(niql_remote_domain *d, struct niqlr_verbs_dom *v) {
     return why;
 }
 
+/* Pick device, port and GID from sysfs: ACTIVE ports only; Ethernet needs a
+ * RoCE v2 GID for local_ip; prefer the receiver's NUMA node, then the name
+ * order. Returns a NIQL_REMOTE_R_* code, and in *err the errno behind it (0 none). rc8.34 (#21362
+ * round 5's items 1 and 2): a listing of the devices that failed is NIQL_REMOTE_R_SCAN with its
+ * errno, and so is a device's ports listing or a port's state that failed when that port could
+ * have been the choice (pick_from; the fabric pick: niqlr_sys_topology's rule); scan_reason gives
+ * RESOURCES for ENOMEM, at every pick. rc8.33 read them as an empty class (NO_DEVICE), a device
+ * without ports (NO_PORT, or another device picked), errno 0. */
 static int
-pick(niql_remote_domain *d, struct niqlr_verbs_dom *v) {
+pick(niql_remote_domain *d, struct niqlr_verbs_dom *v, int *err) {
+    *err = 0;
     if ((d->o.flags & NIQL_REMOTE_F_FABRIC) && !d->o.device) {
-        return pick_fabric(d, v);
+        return pick_fabric(d, v, err);
     }
     char(*names)[64] = NULL;
     const int n = niqlr_sys_devices(d->o.sys_root, &names); /* rc8.32: every device, sorted */
-    if (n == -ENOMEM) {
-        return NIQL_REMOTE_R_RESOURCES;
+    if (n < 0) {
+        *err = -n;
+        return scan_reason(n);
     }
-    int why = pick_from(d, v, names, n);
+    int why = pick_from(d, v, names, n, err);
     free(names);
     return why;
 }
 
+/* The choice among the devices (and opts.device, opts.port): the first ACTIVE port, by name and
+ * port, with the best NUMA score. A ports listing or a port's state that could not be read
+ * (niqlr_sys_absent's errnos aside) counts as a port that would qualify, with that device's
+ * score: if it would have been the choice, the pick fails with its errno (scan_reason); if a port
+ * read earlier already outranks it, or one read later does, it changes nothing (rc8.34 review:
+ * rc8.34's first candidate failed the whole auto pick for any device, even one that could not
+ * win). */
 static int
-pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], int n) {
+pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], int n, int *err) {
     const char *root = d->o.sys_root;
     if (n <= 0) {
         return NIQL_REMOTE_R_NO_DEVICE;
     }
     int best = -1, best_score = -1, seen_dev = 0, seen_active = 0, best_port = 0, best_gid = -1,
-        best_link = 0;
+        best_link = 0, best_err = 0;
     for (int i = 0; i < n; ++i) {
         if (d->o.device && strcmp(d->o.device, names[i]) != 0) {
             continue;
         }
         seen_dev = 1;
+        const int numa = niqlr_sys_dev_numa(root, names[i]);
+        const int score = (d->cpu_numa >= 0 && numa == d->cpu_numa) ? 2 :
+            (numa < 0 || d->cpu_numa < 0)                           ? 1 :
+                                                                      0;
         int ports = niqlr_sys_ports(root, names[i]);
+        if (ports < 0 && !niqlr_sys_absent(ports)) { /* not a device without ports */
+            if (score > best_score) {
+                best = -1;
+                best_score = score;
+                best_err = -ports;
+            }
+            continue;
+        }
         for (int p = 1; p <= ports; ++p) {
             if (d->o.port > 0 && p != d->o.port) {
                 continue;
             }
             int link;
-            if (niqlr_sys_port_active(root, names[i], p, &link) != 1) {
+            const int act = niqlr_sys_port_active(root, names[i], p, &link);
+            if (act < 0 && !niqlr_sys_absent(act)) { /* not a port that is not there */
+                if (score > best_score) {
+                    best = -1;
+                    best_score = score;
+                    best_err = -act;
+                }
+                continue;
+            }
+            if (act != 1) {
                 continue;
             }
             seen_active = 1;
@@ -271,18 +337,19 @@ pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], i
             } else if (gid < 0) {
                 gid = 0;
             }
-            int numa = niqlr_sys_dev_numa(root, names[i]);
-            int score = (d->cpu_numa >= 0 && numa == d->cpu_numa) ? 2 :
-                (numa < 0 || d->cpu_numa < 0)                     ? 1 :
-                                                                    0;
             if (score > best_score) {
                 best = i;
                 best_score = score;
                 best_port = p;
                 best_gid = gid;
                 best_link = link;
+                best_err = 0;
             }
         }
+    }
+    if (best_err) { /* the choice would have been a port that could not be read */
+        *err = best_err;
+        return scan_reason(-best_err);
     }
     if (!seen_dev) {
         return NIQL_REMOTE_R_NO_DEVICE;
@@ -330,9 +397,10 @@ niqlr_verbs_domain_open(niql_remote_domain *d) {
         free_dom(v);
         return;
     }
-    int why = pick(d, v);
+    int err = 0;
+    int why = pick(d, v, &err);
     if (why != NIQL_REMOTE_R_OK) {
-        reason(d, why, 0);
+        reason(d, why, err);
         free_dom(v);
         return;
     }
