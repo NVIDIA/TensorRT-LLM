@@ -48,16 +48,16 @@ def _check_split_long_context(llm: LLM) -> None:
     body = head + _FILLER * 55
     sp = SamplingParams(max_tokens=16, temperature=0.0)
 
-    # Turn 0: fresh split prefill.
+    # Turn 0: fresh chunked split prefill (> max_num_tokens=2048 forces multi-step continuation + CP split).
     p0 = (
         body
         + "\nQuestion: what is the archive reference number for Ledger 47? Reply with the digits only.\nAnswer:"
     )
     o0 = llm.generate([p0], sp)[0]
-    assert len(o0.prompt_token_ids) >= 2048, len(o0.prompt_token_ids)
+    assert len(o0.prompt_token_ids) > 2048, len(o0.prompt_token_ids)
     assert first in o0.outputs[0].text, f"turn 0 expected {first!r}, got {o0.outputs[0].text!r}"
 
-    # Turn 1: extends Turn 0 past the decoder replay window (prefix reuse).
+    # Turn 1: extends Turn 0 past the decoder replay window (verifies prefix reuse).
     p1 = (
         p0
         + f" {first}\n"
@@ -65,15 +65,21 @@ def _check_split_long_context(llm: LLM) -> None:
         + "\nQuestion: what is the archive reference number for Ledger 91? Reply with the digits only.\nAnswer:"
     )
     o1 = llm.generate([p1], sp)[0]
+    assert o1.cached_tokens >= 2048, (
+        f"turn 1 expected prefix reuse, got cached_tokens={o1.cached_tokens}"
+    )
     assert second in o1.outputs[0].text, f"turn 1 expected {second!r}, got {o1.outputs[0].text!r}"
 
-    # Turn 2: compacted prefix ending inside Turn 0's cached prompt (exercises Encoder recovery).
+    # Turn 2: compacted prefix ending inside Turn 0's cached prompt (verifies prefix reuse + Encoder recovery).
     p2 = (
         head
         + _FILLER * 27
         + "\nQuestion: what is the archive reference number for Ledger 91? Reply with the digits only.\nAnswer:"
     )
     o2 = llm.generate([p2], sp)[0]
+    assert o2.cached_tokens >= 1024, (
+        f"turn 2 expected prefix reuse, got cached_tokens={o2.cached_tokens}"
+    )
     assert second in o2.outputs[0].text, f"turn 2 expected {second!r}, got {o2.outputs[0].text!r}"
 
 
@@ -102,7 +108,7 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Cep2(_DeepseekV41Gate):
                 moe_config=MoeConfig(backend="CUTEDSL"),
                 disable_overlap_scheduler=True,
                 max_batch_size=16,
-                max_num_tokens=8192,
+                max_num_tokens=2048,
                 max_seq_len=8192,
                 kv_cache_config=KvCacheConfig(
                     dtype="fp8",

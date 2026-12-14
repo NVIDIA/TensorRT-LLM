@@ -192,11 +192,14 @@ class CuteDslMoeNvfp4(OpWrapper):
         num_experts: int,
         local_offset: int,
         out=None,
-        tile_size: int = TILE,
+        tile_size: int | None = TILE,
+        tile256_min_rows: int = 12288,
     ) -> torch.Tensor:
         from tensorrt_llm._torch.autotuner import AutoTuner
 
         t, top_k = ids.shape
+        if tile_size is None:
+            tile_size = 256 if t >= tile256_min_rows else 128
         if AutoTuner.get().is_tuning_mode and t:
             # Warm-up tuning (stock's `prime_inner_tactics`): the FC1 / FC2 tactics are tuned per tile size, so the
             # other tile size is tuned on these rows too, whichever one this step runs.
@@ -291,11 +294,13 @@ class CuteDslMoeNvfp4(OpWrapper):
         num_experts: int,
         local_offset: int,
         out=None,
-        tile_size: int = TILE,
+        tile_size: int | None = TILE,
+        tile256_min_rows: int = 12288,
     ) -> None:
-        assert tile_size in (128, 256), (
+        assert tile_size is None or tile_size in (128, 256), (
             "the Blackwell grouped GEMMs take 128-row (1-CTA) or 256-row (2-CTA) tiles"
         )
+        assert tile256_min_rows > 0
         t, h2 = x_fp4.shape
         e_local, n2, k2 = fc1_w.shape
         assert x_fp4.dtype == torch.uint8 and x_sf.shape == (t, 2 * h2 // SF_VEC) and k2 == h2

@@ -7,10 +7,10 @@ Covers the context-parallel KV publication across two SM103 ranks (`_Attention.f
 
 * a split long prompt chunk paired with an unsplit odd-length chunk (which leaves an unpaired
   ratio-2 compressor-state row) across SWA-only (layer 0), ratio-2 KV/index owner (layer 2),
-  ratio-2 reuse (layer 3) and ratio-1 KV/index/candidate owner (layer 20);
-* a mixed step where one rank holds zero context rows (only replicated generation rows) and the
-  other holds a single-row or short context chunk (regression coverage for empty remote scatter,
-  collective ordering and one-row packed slice strides).
+  ratio-2 reuse (layer 3) and ratio-1 KV/index/candidate owner (layer 20), plus `publish_global`;
+* a chained multi-layer context step (with a 1-row chunk on one rank to cover the one-row packed
+  slice stride) followed by a pure decode step, plus verifying mixed context+generation steps fall
+  back to replicated execution so generation KV replicas cannot diverge across ranks.
 
 Asserts both ranks hold bit-identical SWA, GLOBAL, INDEX and ratio-2 compressor-state pools after
 every layer, and that their outputs match a single-rank unsplit run of the same layers.
@@ -297,30 +297,37 @@ def _rank_body(case: str) -> bool:
             # Req 0: 2048 rows split across both ranks on a 128-token boundary.
             # Req 1: 257 rows from pos 128 -> unsplit, ends at even pos 384 (unpaired ratio-2 state).
             ctx_starts, ctx_lens, ctx_keys = [0, 128], [2048, 257], [10, 11]
-            gen_starts, gen_lens, gen_keys = [], [], []
             layers = [0, 2, 3, 20]
         else:
-            assert case == "mixed_single_row_context"
-            # One 1-row context chunk on one rank (0 context rows on the peer) + 1 gen row:
-            # covers both the empty-remote scatter / collective-order edge and one-row packed stride.
-            ctx_starts, ctx_lens, ctx_keys = [128], [1], [31]
-            gen_starts, gen_lens, gen_keys = [256], [1], [32]
-            layers = [0, 2, 20]
+            assert case == "chained_layers_and_decode_followup"
+            # Mixed context+generation steps must run replicated (`_cp_plan` returns None) so
+            # generation rows execute identical attention/GEMM kernels on every KV replica.
+            mixed_core = NS(mapping=mapping)
+            mixed_md = NS(
+                num_contexts=1,
+                kv_cache_params=NS(num_cached_tokens_per_seq=[0, 2048]),
+                request_ids=[10, 31],
+            )
+            assert mod.ModelingV2Core._cp_plan(mixed_core, mixed_md, [128, 1]) is None
+            # Pure-context step with a 1-row chunk on one rank (one-row packed stride edge) +
+            # 128-row chunk on the peer, chained across layers and followed by a pure decode step.
+            ctx_starts, ctx_lens, ctx_keys = [0, 128], [128, 1], [10, 31]
+            layers = [0, 2, 3]
 
         plan = cp_plan.build_attention_cp_plan(
             ctx_starts,
             ctx_lens,
             ctx_keys,
-            gen_starts,
-            gen_lens,
-            gen_keys,
+            [],
+            [],
+            [],
             cp_size=2,
             cp_rank=rank,
             min_split_tokens=1024,
             alignment=128,
         )
-        starts = ctx_starts + gen_starts
-        lengths = ctx_lens + gen_lens
+        starts = ctx_starts
+        lengths = ctx_lens
         nreq = len(lengths)
         total = sum(lengths)
 
@@ -355,20 +362,73 @@ def _rank_body(case: str) -> bool:
         built_layers = {L: _build_layer(att, L, mapping, device) for L in layers}
         x_by_layer = {}
         cp_outputs = {}
+        chained = case == "chained_layers_and_decode_followup"
+        g0 = torch.Generator(device=device).manual_seed(500)
+        h_local = (
+            torch.randn(
+                total, _CFG.hidden_size, device=device, dtype=torch.bfloat16, generator=g0
+            ).index_select(0, cp_rows)
+            if chained
+            else None
+        )
         for L in layers:
             layer = built_layers[L]
-            g_in = torch.Generator(device=device).manual_seed(500 + L)
-            x_group = torch.randn(
-                total, _CFG.hidden_size, device=device, dtype=torch.bfloat16, generator=g_in
-            )
-            x_by_layer[L] = x_group
-            out_cp = layer(x_group.index_select(0, cp_rows), ctx_cp)
+            if chained:
+                out_cp = layer(h_local, ctx_cp)
+                h_local = (h_local + 0.1 * out_cp).contiguous()
+            else:
+                g_in = torch.Generator(device=device).manual_seed(500 + L)
+                x_group = torch.randn(
+                    total, _CFG.hidden_size, device=device, dtype=torch.bfloat16, generator=g_in
+                )
+                x_by_layer[L] = x_group
+                out_cp = layer(x_group.index_select(0, cp_rows), ctx_cp)
 
             checks = [(L, "SWA")]
             if layer.is_owner:
                 checks += [(L, "GLOBAL"), (L, "INDEX")]
             _assert_replicas_equal(kvm_cp, checks, rank)
             cp_outputs[L] = comm.gather((cp_rows.cpu(), out_cp.cpu()), root=0)
+
+        if chained:
+            # Follow immediately with a replicated pure-decode step on the same KV pools and assert
+            # both KV replicas and decode outputs remain bit-for-bit identical across ranks.
+            dec_pos = torch.tensor(
+                [s + L for s, L in zip(starts, lengths)], dtype=torch.int32, device=device
+            )
+            dec_rid = torch.arange(nreq, dtype=torch.int64, device=device)
+            ctx_dec = att.StepCtx(
+                pos=dec_pos,
+                rid=dec_rid,
+                cs=dec_pos,
+                ce=dec_pos + 1,
+                segs=[],
+                kvm=kvm_cp,
+                rope=rope,
+                nreq=nreq,
+                paged=True,
+            )
+            g_dec = torch.Generator(device=device).manual_seed(777)
+            h_dec = torch.randn(
+                nreq, _CFG.hidden_size, device=device, dtype=torch.bfloat16, generator=g_dec
+            )
+            for L in layers:
+                layer = built_layers[L]
+                out_dec = layer(h_dec, ctx_dec)
+                h_dec = (h_dec + 0.1 * out_dec).contiguous()
+                checks = [(L, "SWA")]
+                if layer.is_owner:
+                    checks += [(L, "GLOBAL"), (L, "INDEX")]
+                _assert_replicas_equal(kvm_cp, checks, rank)
+            torch.cuda.synchronize()
+            mine_dec = h_dec.cpu()
+            ref_dec = comm.bcast(mine_dec if rank == 0 else None, root=0)
+            dec_err = (
+                None if torch.equal(mine_dec, ref_dec) else "decode output diverged across ranks"
+            )
+            all_dec_errs = [e for e in comm.allgather(dec_err) if e is not None]
+            assert not all_dec_errs, "\n".join(all_dec_errs)
+            return True
 
         parity_err = None
         if rank == 0:
@@ -384,15 +444,16 @@ def _rank_body(case: str) -> bool:
                         _assert_close(
                             got_r, out_ref_cpu.index_select(0, rows_r), f"{case} L{L} r{r}", tol
                         )
-            except AssertionError as exc:
-                parity_err = str(exc)
+            except Exception as exc:
+                parity_err = f"{type(exc).__name__}: {exc}"
         parity_err = comm.bcast(parity_err, root=0)
         assert parity_err is None, parity_err
         for L in layers:
             if built_layers[L].is_owner and built_layers[L].ratio == 2:
                 _assert_unpaired_state_equal(kvm_cp, kvm_ref, L, unpaired_ctx, rank)
 
-        # Also verify `publish_global` on the replay-boundary owner layer (layer 20) on fresh pools.
+        # Also verify `publish_global` on the replay-boundary owner layer (layer 20) on fresh pools:
+        # both ranks hold bit-identical GLOBAL/INDEX replicas, and the written bytes match single-rank.
         layer20 = _build_layer(att, 20, mapping, device)
         g_pg = torch.Generator(device=device).manual_seed(920)
         x_pg = torch.randn(
@@ -402,6 +463,56 @@ def _rank_body(case: str) -> bool:
         ctx_pg, pg_rows = _cp_ctx(att, mod, plan, mapping, kvm_pg, rope, device)
         layer20.publish_global(x_pg.index_select(0, pg_rows), ctx_pg)
         _assert_replicas_equal(kvm_pg, [(20, "GLOBAL"), (20, "INDEX")], rank)
+        pg_err = None
+        if rank == 0:
+            try:
+                kvm_pg_ref = _Kvm(nreq, device, seed=19)
+                pos_g, rid_g, cs_g, ce_g, segs_g = _group_tensors(starts, lengths, device)
+                ctx_pg_ref = att.StepCtx(
+                    pos=pos_g,
+                    rid=rid_g,
+                    cs=cs_g,
+                    ce=ce_g,
+                    segs=segs_g,
+                    kvm=kvm_pg_ref,
+                    rope=rope,
+                    nreq=nreq,
+                    paged=False,
+                )
+                from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (
+                    csa2_unpack_rows,
+                )
+                from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows_io import (
+                    csa2_gather_rows,
+                    csa2_gather_rows_footer,
+                    csa2_row_addr,
+                )
+
+                layer20.publish_global(x_pg, ctx_pg_ref)
+                torch.cuda.synchronize()
+                addr = csa2_row_addr(kvm_pg.step_table(20, "GLOBAL", nreq), rid_g, pos_g, 128)
+                got_g = csa2_unpack_rows(
+                    csa2_gather_rows(kvm_pg.pool(20, "GLOBAL"), addr), "main", torch.bfloat16
+                )
+                ref_g = csa2_unpack_rows(
+                    csa2_gather_rows(kvm_pg_ref.pool(20, "GLOBAL"), addr), "main", torch.bfloat16
+                )
+                _assert_close(got_g, ref_g, "publish_global GLOBAL", max_rel=0.05)
+                got_i = csa2_unpack_rows(
+                    csa2_gather_rows_footer(kvm_pg.pool(20, "INDEX"), addr),
+                    "index",
+                    torch.bfloat16,
+                )
+                ref_i = csa2_unpack_rows(
+                    csa2_gather_rows_footer(kvm_pg_ref.pool(20, "INDEX"), addr),
+                    "index",
+                    torch.bfloat16,
+                )
+                _assert_close(got_i, ref_i, "publish_global INDEX", max_rel=0.05)
+            except Exception as exc:
+                pg_err = f"{type(exc).__name__}: {exc}"
+        pg_err = comm.bcast(pg_err, root=0)
+        assert pg_err is None, pg_err
         torch.cuda.synchronize()
     except Exception:
         traceback.print_exc()
@@ -413,7 +524,7 @@ def _rank_body(case: str) -> bool:
     "case",
     [
         "split_and_unpaired_state",
-        "mixed_single_row_context",
+        "chained_layers_and_decode_followup",
     ],
 )
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)

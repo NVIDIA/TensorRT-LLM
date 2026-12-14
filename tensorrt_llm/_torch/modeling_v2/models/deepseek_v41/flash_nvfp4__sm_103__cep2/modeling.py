@@ -18,14 +18,16 @@ reference does.
 the engine as `tensor_parallel_size: 2`, `moe_expert_parallel_size: 2` and
 `enable_attention_dp: false`. Both ranks hold the whole attention block and a
 full replica of the KV cache; only the experts and the engram tables are
-sharded. On each context step (except when full context logits are requested or
+sharded. On each pure-context step (except when full context logits are requested or
 a rank would receive zero rows), chunks of at least `_CP_MIN_SPLIT_TOKENS` rows
 are split across the two ranks on `_CP_ALIGNMENT`-token boundaries (`cp_plan.py`),
-shorter chunks run whole on one rank, and generation rows run replicated on both
-ranks. After each attention layer writes its local rows, the two ranks exchange
-their context rows (SWA, and for KV owners GLOBAL / INDEX plus unpaired ratio-2
-compressor state) so every replica holds the full KV cache before attention and
-the indexer read it.
+and shorter chunks run whole on one rank. Generation-only and mixed
+context+generation steps run replicated on both ranks so generation rows always
+execute identical attention and GEMM kernels on every KV replica. After each
+attention layer writes its local rows, the two ranks exchange their context rows
+(SWA, and for KV owners GLOBAL / INDEX plus unpaired ratio-2 compressor state)
+so every replica holds the full KV cache before attention and the indexer read
+it.
 
 Composition. Attention (`attention.py`), the routed experts, the shared expert, the Hyper-Connection mixes and the
 engram gate are built from entries: the family's own (`models/deepseek_v41/ops/{attention,residual,moe,engram,comm}`:
@@ -140,7 +142,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quant
     nvfp4_fp8_quantize,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.engram_gate import (
-    engram_gate,
     engram_gate_kv,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
@@ -301,18 +302,9 @@ class _Engram(nn.Module):
         return self._gate(x, cublas_mm(emb.flatten(-2), self.wkv.t()))
 
     def _gate(self, x: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
-        """x + gate * value from the fused k | v projection (stock's gate kernel when the stream is contiguous)."""
-        if x.is_contiguous() and kv.is_contiguous():
-            return engram_gate_kv(x, kv, self.q_weight, self.k_weight, self.qk_weight, self.eps)
-        key, value = torch.split(kv, [self.hc * self.dim, self.dim], dim=-1)
-        return engram_gate(
-            x,
-            key.unflatten(-1, (self.hc, self.dim)),
-            value,
-            self.q_weight,
-            self.k_weight,
-            self.eps,
-            None,
+        """x + gate * value from the fused k | v projection."""
+        return engram_gate_kv(
+            x.contiguous(), kv.contiguous(), self.q_weight, self.k_weight, self.qk_weight, self.eps
         )
 
 
@@ -395,7 +387,7 @@ class _Moe(nn.Module):
         return cute_dsl_moe_nvfp4(
             xq, xsf, ids, w, self.fc1_w, self.fc1_s, self.fc2_w, self.fc2_s, self.o1_gate, self.fc2_alpha,
             self.fc2_global, self.cfg.swiglu_limit, self.cfg.n_routed_experts, self.offset, out,
-            256 if ids.shape[0] >= _MOE_TILE256_MIN_ROWS else 128,
+            None, _MOE_TILE256_MIN_ROWS,
         )  # fmt: skip
 
     def _fork_shared(self, x: torch.Tensor, shared):
@@ -1208,10 +1200,11 @@ class ModelingV2Core(DecoderModel):
         return x, pre_mix, dctx, rows
 
     def _cp_plan(self, attn_metadata, seq_lens, requests=None) -> Optional[AttentionCpPlan]:
-        """Place the step's context chunks over the group: each long chunk is split into one slice per rank, a short
-        one runs whole on one rank; generation rows stay on every rank. None for a step without context rows."""
+        """Place a pure-context step's chunks over the group: each long chunk is split into one slice per rank, a short
+        one runs whole on one rank. Generation-only and mixed context+generation steps return None and run replicated
+        on both ranks so generation rows execute the same attention and GEMM kernels on every KV replica."""
         num_contexts = int(getattr(attn_metadata, "num_contexts", 0) or 0)
-        if num_contexts == 0:
+        if num_contexts == 0 or num_contexts < len(seq_lens):
             return None
         starts = [
             int(v) for v in attn_metadata.kv_cache_params.num_cached_tokens_per_seq[: len(seq_lens)]

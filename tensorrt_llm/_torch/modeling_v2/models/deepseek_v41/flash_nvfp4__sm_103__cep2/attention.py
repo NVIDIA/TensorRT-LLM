@@ -369,11 +369,10 @@ def _per_rows(ctx: StepCtx, key, make):
     return hit[1]
 
 
-def _prefill_tile(width: int) -> int:
-    """Rows per indexer tile of a context chunk: as many as the engine's MQA-logits budget (fp32 elements of one
-    `[rows, width]` logits tile, `TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET`, capped at 1 GiB of logits) allows, and never
-    fewer than 1024."""
-    return max(1024, min(get_indexer_mqa_logits_elem_budget(), _TILE_ELEMS_CAP) // max(1, width))
+def _prefill_tile(width: int, budget: int) -> int:
+    """Rows per indexer tile of a context chunk: as many as the load-time MQA-logits budget (fp32 elements of one
+    `[rows, width]` logits tile, capped at 1 GiB of logits) allows, and never fewer than 1024."""
+    return max(1024, min(budget, _TILE_ELEMS_CAP) // max(1, width))
 
 
 def _chunk_consts(ctx: StepCtx, window: int, n: int):
@@ -512,6 +511,8 @@ class _Attention(nn.Module):
             cfg.index_n_heads,
             cfg.index_head_dim,
         )
+        # Fixed at load so per-step code does not re-read TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET.
+        self.indexer_mqa_budget = get_indexer_mqa_logits_elem_budget()
         # attention context parallelism (routing's cep2 layout): the block is replicated on both ranks, every rank runs
         # all the heads (64: `cep2_refused` declines another count)
         self.tp, self.tp_rank = 1, 0
@@ -645,7 +646,7 @@ class _Attention(nn.Module):
                     ctx.segs,
                     self.ratio,
                     ctx.kvm.kvm.max_seq_len // self.ratio,
-                    get_indexer_mqa_logits_elem_budget(),
+                    self.indexer_mqa_budget,
                     ctx.pos.device,
                 ),
                 {},
@@ -715,7 +716,7 @@ class _Attention(nn.Module):
                 width,
                 ctx.cands if self.uses_cands else None,
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
-                tile=_prefill_tile(width),
+                tile=_prefill_tile(width, self.indexer_mqa_budget),
                 desc=desc,
                 heuristic=self.prefill_self_sampling,
             )

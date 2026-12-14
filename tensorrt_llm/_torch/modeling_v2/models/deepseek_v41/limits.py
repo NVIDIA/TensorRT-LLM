@@ -27,6 +27,8 @@ TOKENS_PER_BLOCK = 128
 # Positions of Engram look-back history per request (the targets' ring, `engram_hash` re-exports it; kept here so
 # routing imports no modeling code).
 ENGRAM_RING = 16
+# Capacity of cep2's Engram request-slot map (`req_slot` in `flash_nvfp4__sm_103__cep2/modeling.py`).
+_CEP2_MAX_REQS = 4096
 # Environment switches the built-in model honors and the targets do not implement.
 _DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC")
 _ONE_SIDED_A2A_ENV = (
@@ -367,6 +369,45 @@ def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
             "a checkpoint with a vision tower served with its image encoder (cep2 has no image "
             "class; set disable_mm_encoder=True to run it on text requests)"
         )
+    if getattr(llm_args, "enable_return_routed_experts", False) or getattr(
+        model_config, "enable_return_routed_experts", False
+    ):
+        refused.append(
+            "enable_return_routed_experts (cep2's MoE path does not populate RouteCapture)"
+        )
+    beam_width = getattr(llm_args, "max_beam_width", None)
+    if beam_width is None:
+        beam_width = getattr(model_config, "max_beam_width", 1)
+    if beam_width is not None and int(beam_width) > 1:
+        refused.append(f"max_beam_width {beam_width} (CSA2 and cep2 support beam width 1 only)")
+    max_batch_size = getattr(llm_args, "max_batch_size", None)
+    if max_batch_size is None:
+        max_batch_size = getattr(model_config, "max_batch_size", None)
+    if max_batch_size is not None and int(max_batch_size) > _CEP2_MAX_REQS:
+        refused.append(
+            f"max_batch_size {max_batch_size} (cep2's Engram request-slot map holds at most "
+            f"{_CEP2_MAX_REQS} requests)"
+        )
+    kv_cfg = getattr(llm_args, "kv_cache_config", None)
+    if kv_cfg is not None and bool(getattr(kv_cfg, "enable_block_reuse", True)):
+        from tensorrt_llm._torch.configs.deepseek_v41 import (
+            decoder_bounded_replay_enabled,
+            encoder_replay_enabled,
+        )
+
+        # With block reuse on and Encoder replay off, an odd partial-prefix hit (e.g. 255 -> 253)
+        # reads raw ratio-2 compressor state at an interior even position that only the writer rank
+        # computed (`_cp_state` publishes chunk endpoints only). Encoder replay adjusts odd hits to
+        # replay that partner row instead.
+        max_num_tokens = getattr(llm_args, "max_num_tokens", None)
+        if not decoder_bounded_replay_enabled() or not encoder_replay_enabled(
+            max_num_tokens=max_num_tokens, replay_window=140
+        ):
+            refused.append(
+                "kv_cache_config.enable_block_reuse without Encoder replay "
+                "(TRTLLM_V41_ENCODER_REPLAY=0 or TRTLLM_V41_DECODER_BOUNDED_REPLAY=0; odd "
+                "partial-prefix hits would read unpublished ratio-2 compressor state on the peer)"
+            )
     spec_config = getattr(model_config, "spec_config", None)
     if spec_config is not None:
         refused.append(
@@ -390,9 +431,16 @@ def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
         )
     # The attention block is replicated on both ranks (attention context parallelism), so every rank runs all the
     # query heads: the sparse decode and shared-bank context kernels serve 64.
-    heads = getattr(_text_config(model_config), "num_attention_heads", None)
+    text = _text_config(model_config)
+    heads = getattr(text, "num_attention_heads", None)
     if heads is not None and heads != 64:
         refused.append(f"num_attention_heads {heads} (cep2's attention kernels run 64 query heads)")
+    window = getattr(text, "sliding_window", None)
+    if window is not None and int(window) != TOKENS_PER_BLOCK:
+        refused.append(
+            f"sliding_window {window} (cep2's SWA kernels and paged window plan run a "
+            f"{TOKENS_PER_BLOCK}-token window)"
+        )
     return refused
 
 
