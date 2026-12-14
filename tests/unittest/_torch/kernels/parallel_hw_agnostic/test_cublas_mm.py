@@ -127,6 +127,35 @@ def test_cublas_mm_tactic_zero_matches_cublas_mm(m, use_bias):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+# (4096, 4096) has an SM121 table entry for M <= 8, so tactic 0 there is the table algorithm.
+# K = 14336 is where cuBLASLt offers split-K candidates.
+@pytest.mark.parametrize("n,k", [(384, 256), (4096, 4096), (4096, 14336)])
+@pytest.mark.parametrize("m", [1, 8, 16])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_cublas_mm_every_tactic(m, n, k, use_bias):
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("BF16 tactics are only used on SM121")
+    torch.manual_seed(31)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
+    bias = torch.randn(n, device="cuda", dtype=x.dtype) if use_bias else None
+    ref = F.linear(x.float(), w.float(), bias.float() if use_bias else None)
+    num_tactics = torch.ops.trtllm.cublas_mm_num_tactics(x, w.t(), bias)
+    assert num_tactics >= 1
+    for tactic in range(num_tactics):
+        output = torch.ops.trtllm.cublas_mm_tactic(x, w.t(), bias, None, 0, None, tactic)
+        torch.testing.assert_close(
+            output.float(),
+            ref,
+            atol=1e-2,
+            rtol=1e-2,
+            msg=lambda msg, t=tactic: f"tactic {t}: {msg}",
+        )
+    expected = torch.ops.trtllm.cublas_mm(x, w.t(), bias, None)
+    actual = torch.ops.trtllm.cublas_mm_tactic(x, w.t(), bias, None, 0, None, 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("case", ["unaligned", "m17"])
 def test_cublas_mm_tuned_fallback(case):
     from tensorrt_llm._torch.autotuner import autotune
@@ -142,6 +171,31 @@ def test_cublas_mm_tuned_fallback(case):
     with autotune():
         actual = torch.ops.trtllm.cublas_mm_tuned(x, w.t(), None, None)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_cublas_mm_tuned_tunes_small_m_from_large_m():
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import CublasLtBF16GemmRunner
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("BF16 tactic tuning requires SM121")
+    torch.manual_seed(37)
+    # A shape no other test tunes, so a warmup batch of M = 64 must tune M = 1..16 by itself.
+    x = torch.randn(64, 320, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(448, 320, device="cuda", dtype=torch.bfloat16)
+    expected = torch.ops.trtllm.cublas_mm(x, w.t(), None, None)
+    with autotune():
+        actual = torch.ops.trtllm.cublas_mm_tuned(x, w.t(), None, None)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    runner = CublasLtBF16GemmRunner(0, None, False)
+    for m in range(1, 17):
+        hit, *_ = AutoTuner.get().profiling_cache.search_cache(
+            "trtllm::cublas_mm_tuned::bf16",
+            [runner],
+            (torch.Size([m, 320]), w.t().shape),
+            runner.tuning_config,
+        )
+        assert hit, f"M = {m} was not tuned"
 
 
 if __name__ == "__main__":

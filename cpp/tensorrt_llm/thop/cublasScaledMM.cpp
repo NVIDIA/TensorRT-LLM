@@ -279,6 +279,18 @@ bool useBF16Tactics(torch::Tensor const& out, torch::Tensor const& a, torch::Ten
         && b.stride(1) == b.size(0) && out.stride(0) == out.size(1) && aligned(a) && aligned(b) && aligned(out);
 }
 
+// Split-K partials are summed in FP32 only by the COMPUTE_TYPE reduction; INPLACE and OUTPUT_TYPE sum them in BF16.
+bool reducesInComputeType(cublasLtMatmulAlgo_t const& algo)
+{
+    int32_t splitK = 1;
+    uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
+    check_cuda_error(
+        cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitK, sizeof(splitK), nullptr));
+    check_cuda_error(cublasLtMatmulAlgoConfigGetAttribute(
+        &algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &reduction, sizeof(reduction), nullptr));
+    return splitK <= 1 || reduction == CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+}
+
 // Tactic 0 is today's choice, the rest are cuBLASLt's distinct heuristic answers that fit the workspace.
 // Built on first use from the wrapper's descriptors for this GEMM.
 BF16Tactics const& getBF16Tactics(
@@ -300,7 +312,8 @@ BF16Tactics const& getBF16Tactics(
             = std::any_of(tactics.algorithms.begin() + (tactics.hasLegacy ? 0 : 1), tactics.algorithms.end(),
                 [&](cublasLtMatmulAlgo_t const& candidate)
                 { return std::memcmp(&candidate, &heuristic.algo, sizeof(candidate)) == 0; });
-        if (heuristic.state == CUBLAS_STATUS_SUCCESS && heuristic.workspaceSize <= CUBLAS_WORKSPACE_SIZE && !duplicate)
+        if (heuristic.state == CUBLAS_STATUS_SUCCESS && heuristic.workspaceSize <= CUBLAS_WORKSPACE_SIZE && !duplicate
+            && reducesInComputeType(heuristic.algo))
         {
             tactics.algorithms.push_back(heuristic.algo);
         }

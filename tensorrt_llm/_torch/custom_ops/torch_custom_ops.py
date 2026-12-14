@@ -1073,6 +1073,7 @@ class CublasLtBF16GemmRunner(TunableRunner):
     """CublasLt-based BF16 GEMM runner that tunes the algorithm for M <= 16 on SM121."""
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, tuple(range(1, 17)), lambda m: m), ),
+                                 tune_max_num_tokens=16,
                                  use_cold_l2_cache=True)
 
     def __init__(self, output_buffer_kind, group, has_bias):
@@ -1095,7 +1096,7 @@ class CublasLtBF16GemmRunner(TunableRunner):
                                                  self.group, tactic)
 
 
-@torch.library.custom_op("trtllm::cublas_mm_tuned", mutates_args=())
+@fast_custom_op("trtllm::cublas_mm_tuned", mutates_args=())
 def cublas_mm_tuned(
     mat_a: torch.Tensor,
     mat_b: torch.Tensor,
@@ -1106,9 +1107,12 @@ def cublas_mm_tuned(
 ) -> torch.Tensor:
     """cublas_mm that autotunes the cuBLASLt algorithm for small-M BF16 GEMMs on SM121."""
     capability = torch.cuda.get_device_capability(mat_a.device)
+    # While tuning, a larger M still tunes M = 1..16, since a warmup may have no
+    # batch that small.
     if (capability != (12, 1) or mat_a.dtype != torch.bfloat16
             or mat_b.dtype != torch.bfloat16
-            or out_dtype not in (None, torch.bfloat16) or mat_a.shape[0] > 16
+            or out_dtype not in (None, torch.bfloat16)
+            or (mat_a.shape[0] > 16 and not AutoTuner.get().is_tuning_mode)
             or mat_a.stride() != (mat_a.shape[1], 1)
             or mat_b.stride() != (1, mat_b.shape[0])
             or mat_a.data_ptr() % 256 != 0 or mat_b.data_ptr() % 256 != 0):
