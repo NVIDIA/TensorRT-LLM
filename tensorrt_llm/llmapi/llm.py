@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import atexit
+import copy
 import json
 import os
 import socket
@@ -28,6 +29,7 @@ from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
 
 import torch
 import transformers
+from pydantic import TypeAdapter
 from tqdm import tqdm
 from transformers import PreTrainedTokenizerBase
 
@@ -523,8 +525,15 @@ class BaseLLM:
             if self._is_remote_engine_frontend:
                 from .engine_client.grpc_proxy import validate_engine_endpoint
 
-                # Reject a malformed endpoint before any tokenizer or model download.
+                # Validate remote settings before any tokenizer or model download.
                 validate_engine_endpoint(endpoint_env)
+                if "mm_encoder_only" in kwargs and TypeAdapter(
+                        bool).validate_python(kwargs["mm_encoder_only"]):
+                    raise ValueError("mm_encoder_only=True is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
+                if kwargs.get("post_processor_hook"):
+                    raise ValueError("post_processor_hook is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
                 # Always set it to the whole parallel world so validation never probes
@@ -1980,8 +1989,17 @@ class BaseLLM:
         if sampling_params is None:
             sampling_params = SamplingParams()
         if isinstance(sampling_params, SamplingParams):
+            # An earlier result may still need its model's stop tokens for
+            # detokenization. Refresh defaults on a copy when reusing parameters.
+            if sampling_params._model_eos is not None:
+                sampling_params = copy.copy(sampling_params)
             self._apply_generation_config_sampling_defaults(sampling_params)
-            if sampling_params.end_id is None:
+            use_model_eos = sampling_params._uses_model_eos
+            if not use_model_eos:
+                # An override on a reused request also replaces its old extra EOS.
+                sampling_params._reset_model_eos()
+            if sampling_params.end_id is None or (use_model_eos and
+                                                  self.tokenizer is not None):
                 if self.tokenizer is None:
                     raise ValueError(
                         "tokenizer is required to reset end_id if it is None, or you can explicitly specify the end_id for sampling_params"
@@ -2753,6 +2771,12 @@ class _TorchLLM(BaseLLM):
         # Create the standard executor for generate()/generate_async()
         # TODO: revisit gather_context_logits
         return_logits = self.args.gather_generation_logits
+        remote_kwargs: dict[str, tuple[int, ...]] = {}
+        if self._is_remote_engine_frontend and self._generation_config is not None:
+            eos = self._generation_config.eos_token_id
+            if eos is not None:
+                eos_ids = (eos, ) if isinstance(eos, int) else tuple(eos)
+                remote_kwargs["generation_eos_token_ids"] = eos_ids
         self._executor = self._executor_cls.create(
             model_world_size=self.args.parallel_config.world_size,
             mpi_session=self.mpi_session,
@@ -2768,7 +2792,8 @@ class _TorchLLM(BaseLLM):
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
             tokenizer_dir=self._tokenizer_dir,
-            llm_args=self.args)
+            llm_args=self.args,
+            **remote_kwargs)
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:
         """Validate that only arguments supported by the PyTorch backend are passed.
