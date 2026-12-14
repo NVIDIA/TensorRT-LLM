@@ -247,7 +247,7 @@ public:
     std::vector<int64_t> allGather(std::vector<int64_t> const& values) const override
     {
         auto options = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
-        auto input = at::from_blob(const_cast<int64_t*>(values.data()), {static_cast<int64_t>(values.size())}, options);
+        auto input = at::tensor(at::ArrayRef<int64_t>(values), options);
         std::vector<int64_t> result(values.size() * size());
         std::vector<at::Tensor> outputs;
         for (int peer = 0; peer < size(); ++peer)
