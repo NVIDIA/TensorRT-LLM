@@ -520,6 +520,71 @@ def test_worker_failure_propagates_to_external_launcher() -> None:
     print_exc.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("rank", "in_client_process", "error_type", "failure_stage", "expected_exit"),
+    [
+        (0, True, executor_module.CeTransportUnrecoverableError, "serve", True),
+        (0, True, executor_module.CeTransportUnrecoverableError, "setup", True),
+        (0, False, executor_module.CeTransportUnrecoverableError, "serve", False),
+        (1, False, executor_module.CeTransportUnrecoverableError, "serve", False),
+        (0, True, RuntimeError, "serve", False),
+    ],
+)
+def test_external_rank_zero_ce_failure_terminates_process(
+    rank: int,
+    in_client_process: bool,
+    error_type: type[Exception],
+    failure_stage: str,
+    expected_exit: bool,
+) -> None:
+    events = []
+    failure = error_type("inference failed")
+    worker = SimpleNamespace(
+        serve_forever=MagicMock(side_effect=failure),
+        memory_monitor=SimpleNamespace(release=lambda: events.append("release")),
+    )
+    executor_factory = (
+        MagicMock(side_effect=failure) if failure_stage == "setup" else lambda **_: worker
+    )
+
+    def exit_process(code: int) -> None:
+        assert code == 1
+        events.append("exit")
+        raise SystemExit(code)
+
+    with (
+        patch.object(executor_module.logger, "set_level"),
+        patch.object(executor_module.logger, "error", side_effect=lambda _: events.append("log")),
+        patch.object(
+            executor_module.traceback,
+            "print_exc",
+            side_effect=lambda: events.append("traceback"),
+        ),
+        patch.object(executor_module.torch.cuda, "is_available", return_value=False),
+        patch.object(executor_module, "init_torch_distributed"),
+        patch.object(executor_module.os, "_exit", side_effect=exit_process) as exit_mock,
+        pytest.raises(SystemExit if expected_exit else error_type),
+    ):
+        run_diffusion_worker(
+            rank=rank,
+            world_size=2,
+            master_addr="127.0.0.1",
+            master_port=29500,
+            request_queue_addr=None,
+            response_queue_addr=None,
+            visual_gen_args=MagicMock(),
+            in_client_process=in_client_process,
+            executor_factory=executor_factory,
+        )
+
+    if expected_exit:
+        assert events == ["log", "traceback", "exit"]
+        exit_mock.assert_called_once_with(1)
+    else:
+        assert events == ["release", "log", "traceback"]
+        exit_mock.assert_not_called()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="native parent monitoring is Linux-specific")
 def test_worker_is_killed_when_coordinator_is_sigkilled() -> None:
     worker_pid = None
