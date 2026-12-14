@@ -23,6 +23,7 @@ def _codes(rows: int, offset: int) -> torch.Tensor:
 
 def test_kda_panel_aliases_survive_repeat_finalize_and_partial_refit(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(mx, "is_full_sm103", lambda ordinal: True)
     monkeypatch.setattr(mx, "_RECORDED_PANELS", set())
     cfg = SimpleNamespace(
@@ -91,6 +92,7 @@ def test_kda_panel_aliases_survive_repeat_finalize_and_partial_refit(monkeypatch
 
 def test_shared_verify_and_kda_oproj_panels_refit(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(mx, "is_full_sm103", lambda ordinal: True)
     monkeypatch.setattr(mx, "_RECORDED_PANELS", set())
 
