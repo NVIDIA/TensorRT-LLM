@@ -25,7 +25,7 @@ max_seq_len: 9236
 enable_chunked_prefill: true
 stream_interval: 100
 num_postprocess_workers: 4
-print_iter_log: true
+print_iter_log: false
 enable_attention_dp: false
 moe_expert_parallel_size: 1
 moe_config:
