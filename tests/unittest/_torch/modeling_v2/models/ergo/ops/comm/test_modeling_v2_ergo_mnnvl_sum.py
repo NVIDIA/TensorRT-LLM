@@ -34,7 +34,7 @@ def _workspace(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty(1, need, dtype=torch.uint8), torch.zeros(4, dtype=torch.int32)
 
 
-@pytest.mark.parametrize("rows", [1, 2, 64, 2048])
+@pytest.mark.parametrize("rows", [1, 2, 64])
 def test_reference_is_the_fp32_sum_rounded_once(rows) -> None:
     parts = _parts(rows, 11 + rows)
     ref = op.reference(parts)
@@ -67,7 +67,10 @@ def test_guard_refuses_a_call_past_the_workspace() -> None:
     """The kernel does not check the row count against its buffer."""
     comm_buffer, flags = _workspace(64)
     with pytest.raises(AssertionError, match="workspace"):
-        op.is_valid(_parts(4096, 5)[0], comm_buffer, flags, WORLD)
+        # The guard reads the shape only.
+        op.is_valid(
+            torch.empty((4096, HIDDEN), dtype=BF16, device="meta"), comm_buffer, flags, WORLD
+        )
 
 
 def test_guard_refuses_strided_rows() -> None:

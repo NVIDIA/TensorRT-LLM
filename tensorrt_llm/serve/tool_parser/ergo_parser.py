@@ -15,6 +15,7 @@
 """Tool parser for the Ergo control-token chat format."""
 
 import json
+import math
 import re
 from typing import Any, List, NoReturn, Optional
 
@@ -28,6 +29,14 @@ from .core_types import StreamingParseResult, StructureInfo, _GetInfoFunc
 def _reject_constant(name: str) -> NoReturn:
     """`json.loads` accepts NaN and the infinities, which JSON does not have."""
     raise ValueError(f"{name} is not a JSON value")
+
+
+def _finite_float(text: str) -> float:
+    """A JSON number past the float range reads as infinity, which JSON cannot write back."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is out of range")
+    return value
 
 
 class ErgoToolParser(BaseToolParser):
@@ -93,7 +102,7 @@ class ErgoToolParser(BaseToolParser):
     def _load_call(payload: str) -> Optional[dict[str, Any]]:
         """The JSON object of a call, or None for a payload that is content."""
         try:
-            call = json.loads(payload, parse_constant=_reject_constant)
+            call = json.loads(payload, parse_constant=_reject_constant, parse_float=_finite_float)
         except ValueError:  # json.JSONDecodeError is one
             return None
         if not isinstance(call, dict) or not isinstance(call.get("name"), str):

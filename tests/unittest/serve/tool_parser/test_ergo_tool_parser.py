@@ -178,7 +178,7 @@ def test_a_payload_that_is_not_a_call_is_content(tools, payload) -> None:
         assert _streamed([text[:cut], text[cut:]], tools) == expected, cut
 
 
-@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e400"])
 def test_a_payload_with_a_constant_that_is_not_json_is_content(tools, constant) -> None:
     payload = '{"name":"get_weather","arguments":{"city":"Paris","limit":' + constant + "}}"
     text = "Checking." + BOT + payload + EOT + SEARCH

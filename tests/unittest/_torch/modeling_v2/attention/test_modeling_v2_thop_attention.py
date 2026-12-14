@@ -7771,9 +7771,9 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             ),
         ),
         Cell(
-            why="ergo tp4 fp8 pool windowed decode: window 64, a 96-token history past it and "
-            "a 48-token one inside it",
-            spec=_ergo_step(_ERGO_TP4, 64, (96, 48), (1, 1), 0, **_ERGO_FP8),
+            why="ergo tp4 fp8 pool, window 64: a 33-token paged prefill behind 48 cached tokens, "
+            "and decode on a 96-token history past the window and a 48-token one inside it",
+            spec=_ergo_step(_ERGO_TP4, 64, (48, 96, 48), (33, 1, 1), 1, **_ERGO_FP8),
         ),
         Cell(
             why="ergo tp8 fp8 pool global verify P=9: two DSpark blocks over histories 70 and 35",
