@@ -2435,10 +2435,22 @@ def test_input_schemas_come_from_runtime_validators(schemas: dict[str, dict]) ->
     assert TorchLlmArgs.infer_cuda_graph_config_mode({"num_tokens": [8]})["mode"] == "encode"
 
 
-@pytest.mark.parametrize("layouts", [[[32, 16]], None], ids=["ordered", "null"])
+@pytest.mark.parametrize(
+    ("layouts", "valid"),
+    [
+        ([[65535, 4]], True),
+        (None, True),
+        ([], False),
+        ([[]], False),
+        ([[3]], False),
+        ([[65536]], False),
+    ],
+)
 def test_multi_item_cuda_graph_schema_matches_runtime(
-    schemas: dict[str, dict], tmp_path: Path, layouts: list[list[int]] | None
+    schemas: dict[str, dict], tmp_path: Path, layouts: list[list[int]] | None, valid: bool
 ) -> None:
+    from pydantic import ValidationError
+
     from tensorrt_llm.llmapi.llm_args import EncodeCudaGraphConfig, TorchLlmArgs
 
     values = {
@@ -2446,7 +2458,11 @@ def test_multi_item_cuda_graph_schema_matches_runtime(
         "cuda_graph_config": {"multi_item_seq_lens": copy.deepcopy(layouts)},
     }
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
-        Draft202012Validator(schemas[filename]).validate(values)
+        assert Draft202012Validator(schemas[filename]).is_valid(values) == valid, filename
+    if not valid:
+        with pytest.raises(ValidationError, match="multi_item_seq_lens"):
+            TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values)
+        return
     config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values).cuda_graph_config
     assert isinstance(config, EncodeCudaGraphConfig)
     assert config.multi_item_seq_lens == layouts
