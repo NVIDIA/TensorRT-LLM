@@ -277,6 +277,9 @@ def test_ce_copies_and_partial_stores_fill_the_output_like_the_plain_store(
 # The exchange, with the copies performed at their real addresses
 # ---------------------------------------------------------------------------------------------
 
+# The exchange's own stream join, taken before a fixture replaces it on the class.
+_JOIN_STREAM = UlyssesPeerWrite._join_stream
+
 
 class _Stream:
     """What the exchange uses of a CUDA stream; every operation goes to one ordered log."""
@@ -291,6 +294,9 @@ class _Stream:
 
     def wait_event(self, event) -> None:
         self._log.append(("wait", self.name, event))
+
+    def wait_stream(self, stream) -> None:
+        self._log.append(("join", self.name, stream.name))
 
 
 @pytest.fixture
@@ -558,12 +564,16 @@ def test_ce_output_refuses_misuse_and_latches_on_a_failure(ce_exchanges, monkeyp
 
 
 @pytest.mark.parametrize("size", [4])
+@pytest.mark.parametrize(
+    "first_rank_idle", [False, True], ids=["every-rank-copies", "first-rank-has-no-copy"]
+)
 def test_recover_waits_for_the_copies_of_an_abandoned_call(
-    size: int, ce_exchanges, monkeypatch
+    size: int, first_rank_idle: bool, ce_exchanges, monkeypatch
 ) -> None:
     """Every rank abandons a call behind ``start_ce_output``: its copies are queued on the side
     stream and read their source. ``recover`` makes the stream of the abandoned call wait for
-    them, queues the output barrier behind that wait and lets go of the source. The
+    them, queues the output barrier behind that wait and lets go of the source. A rank that
+    queued no copy has no event and queues the same barrier without a wait. The
     next call, with a tail, returns the bits of the plain exchange and the barriers stay those
     of whole calls."""
     rows, local_heads, dim, tail_rows = 8, 7, 16, 5
@@ -577,24 +587,26 @@ def test_recover_waits_for_the_copies_of_an_abandoned_call(
         events = []
         for rank, exchange in enumerate(exchanges):
             exchange.exchange_qkv(*qkv[rank])
-            first, _, _ = _split_output(outputs[rank], 0)
+            # In front of a tail of all rows but the first owner's, rank 0 has no row to copy.
+            first, _, _ = _split_output(outputs[rank], sequence - rows if first_rank_idle else 0)
             ce_exchanges.sources.append(first)
             exchange.start_ce_output(first)
             # Here the attention of the last head raises, on every rank.
             assert exchange._ce_output.source is first
             events.append(exchange._ce_output.event)
+        assert [event is None for event in events] == [first_rank_idle] + [False] * (size - 1)
 
-        # The request that recovers runs on another stream than the abandoned call did.
-        def join_request_stream(self):
-            previous, self._stream = self._stream, _Stream("request", ce_exchanges.log)
-            ce_exchanges.log.append(("join", "request", previous and previous.name))
-
-        monkeypatch.setattr(UlyssesPeerWrite, "_join_stream", join_request_stream)
+        # The request that recovers runs on another stream than the abandoned call did, and
+        # the exchange's own join makes that stream wait for the abandoned one.
+        request = _Stream("request", ce_exchanges.log)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda device: request)
+        monkeypatch.setattr(UlyssesPeerWrite, "_join_stream", _JOIN_STREAM)
         ce_exchanges.log.clear()
         with gathered_recovery_states(exchanges):
             assert [exchange.recover() for exchange in exchanges] == [True] * size
-        # Rank by rank: the stream of the abandoned call waits for that rank's copies, the
-        # request's stream joins it, and the output barrier follows on the request's stream.
+        # Rank by rank: the stream of the abandoned call waits for that rank's copies, if it
+        # queued any, the request's stream joins it, and the output barrier follows on the
+        # request's stream.
         assert ce_exchanges.log == [
             entry
             for event in events
@@ -603,6 +615,7 @@ def test_recover_waits_for_the_copies_of_an_abandoned_call(
                 ("join", "request", "compute"),
                 ("barrier", 1),
             )
+            if entry != ("wait", "compute", None)
         ]
         assert all(e._ce_output is None and e._active is None for e in exchanges)
 
