@@ -3,6 +3,9 @@
 
 """Real NCCL coverage of H3 TP, Ulysses padding and distributed spatial VAE tiles."""
 
+import sys
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,9 +13,6 @@ import pytest
 import torch
 import torch.distributed as dist
 from diffusers import AutoencoderKLMiniMaxH3
-
-__extra_import_path__ = ["../../../.."]
-from multi_gpu._worker_pool import run_distributed
 
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
@@ -32,10 +32,23 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig, ParallelConfig
 
+__extra_import_path__ = ["../../../.."]
+
 
 @pytest.fixture
-def run_h3_ranks():
-    def launch(world_size, check, *args, **kwargs):
+def run_h3_ranks(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    # Restore the scoped import after pytest collection before exposing its
+    # package root to spawn. This keeps the pool shared with the pytest hooks.
+    from multi_gpu._worker_pool import run_distributed
+
+    # Spawn unpickles the pool entry point and the H3 task by module name.
+    # In importlib mode pytest leaves both package roots off sys.path.
+    parents = Path(__file__).resolve().parents
+    for root in (parents[4], parents[2]):  # multi_gpu and minimax_h3
+        if str(root) not in sys.path:
+            monkeypatch.syspath_prepend(str(root))
+
+    def launch(world_size: int, check: Callable, *args, **kwargs) -> None:
         run_distributed(
             world_size,
             check,

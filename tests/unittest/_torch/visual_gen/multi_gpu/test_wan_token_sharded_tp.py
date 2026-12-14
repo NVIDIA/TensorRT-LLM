@@ -779,9 +779,8 @@ _BLOCK_CASES = pytest.mark.parametrize(
     [
         (3, 2, (3, 5, 7)),
         (4, 2, (3, 5, 7)),
-        pytest.param(8, 2, (4, 15, 16), marks=pytest.mark.gpu8),
     ],
-    ids=["tp3_S105", "tp4_S105_padded", "tp8_S960"],
+    ids=["tp3_S105", "tp4_S105_padded"],
 )
 
 
@@ -789,6 +788,10 @@ class TestWanTokenShardedTPNVFP4Block:
     @pytest.mark.gpu2
     def test_static_nvfp4_block_tp2_s256(self) -> None:
         self.test_static_nvfp4_block(2, 2, (1, 16, 16))
+
+    @pytest.mark.gpu8
+    def test_static_nvfp4_block_tp8_s960(self) -> None:
+        self.test_static_nvfp4_block(8, 2, (4, 15, 16))
 
     @_BLOCK_CASES
     def test_static_nvfp4_block(self, world_size, batch, thw):
@@ -896,6 +899,10 @@ class TestWanTokenShardedTPFP8BlockScalesBlock:
     @pytest.mark.gpu2
     def test_fp8_block_scales_block_tp2_s256(self) -> None:
         self.test_fp8_block_scales_block(2, 2, (1, 16, 16))
+
+    @pytest.mark.gpu8
+    def test_fp8_block_scales_block_tp8_s960(self) -> None:
+        self.test_fp8_block_scales_block(8, 2, (4, 15, 16))
 
     @_BLOCK_CASES
     def test_fp8_block_scales_block(self, world_size, batch, thw):
