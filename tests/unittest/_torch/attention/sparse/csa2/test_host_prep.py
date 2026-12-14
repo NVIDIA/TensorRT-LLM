@@ -18,6 +18,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     CSA2CacheRole,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.metadata import KVCacheParams
 
@@ -302,10 +303,9 @@ def test_ctx_shared_tables_bitwise_in_mixed_batch(
     manager.tokens_per_block = 128
     manager.max_seq_len = 509
     owners = tuple(range(owner_count))
-    manager.layout = SimpleNamespace(
-        window_size=128, kv_source_layer_ids=owners, compress_ratios=(1,) * owner_count
-    )
-    # The target owners share a physical pool. The final batch row is generation.
+    ratios = (1,) * (owner_count - 1) + (2,)
+    manager.layout = CSA2Layout(ratios, owners, owners)
+    # The GLOBAL owners share a physical pool. The final batch row is generation.
     pages = torch.tensor([[1, -1, -1, -1], [2, 3, 4, 5], [6, 7, 8, 9]], dtype=torch.int32)
     host = torch.full((1, 3, 2, 4), BAD_PAGE_INDEX, dtype=torch.int32)
     host[0, :, 0] = pages
@@ -313,11 +313,18 @@ def test_ctx_shared_tables_bitwise_in_mixed_batch(
     manager._batch_rows = np.array([2, 0, 1], dtype=np.int32)
     manager._scratch_pools = np.zeros(1, dtype=np.int32)
     manager._batch_scratch = None
-    manager._batch_page_index = {(owner, CSA2CacheRole.GLOBAL): owner for owner in owners}
-    manager._batch_page_params = np.zeros((owner_count, 5), dtype=np.int32)
+    specs = [(owner, CSA2CacheRole.GLOBAL) for owner in owners]
+    specs.extend(
+        [(owners[-1], CSA2CacheRole.COMPRESSOR_KV), (owners[-1], CSA2CacheRole.COMPRESSOR_SCORE)]
+    )
+    manager._batch_page_index = {spec: index for index, spec in enumerate(specs)}
+    manager._batch_page_params = np.zeros((len(specs), 5), dtype=np.int32)
     manager._batch_page_pools = {}
-    manager._batch_page_tables = pages[manager._batch_rows].repeat(owner_count, 1, 1)
+    manager._batch_page_tables = pages[manager._batch_rows].repeat(len(specs), 1, 1)
     manager._table_live = np.array([4, 1, 4], dtype=np.int64)
+    # Only the compressor page tables are used when resolving write slots.
+    state_pool = torch.empty(0)
+    manager.get_buffers = lambda *_: state_pool
 
     meta = object.__new__(CSA2TrtllmMetadata)
     meta.kv_cache_manager = manager
@@ -355,11 +362,23 @@ def test_ctx_shared_tables_bitwise_in_mixed_batch(
     np.testing.assert_array_equal(scan.call_args.args[3], [2, 0])
     assert scan.call_args.args[-1] is None
     meta._resolve_owner_slots(torch.from_numpy(ends))
-    for owner in owners:
-        np.testing.assert_array_equal(meta._csa2_main_domain_counts[owner], [509, 128])
+    # The first context reaches a partial final page. The second has one mapped page.
+    expected_counts = [
+        [
+            min(last_page * (manager.tokens_per_block // ratio), manager.max_seq_len // ratio)
+            for last_page in (4, 1)
+        ]
+        for ratio in ratios
+    ]
+    for owner, expected in zip(owners, expected_counts, strict=True):
+        counts = meta._csa2_main_domain_counts[owner]
+        if owner_count == 16:
+            assert isinstance(counts, np.ndarray)
+        np.testing.assert_array_equal(counts, expected)
         assert torch.equal(meta.csa2_global_page_tables[owner][-1], pages[1])
         assert meta.csa2_main_write_slots[owner].shape == (sum(lengths),)
-        assert meta.csa2_main_write_slots[owner][-1].item() == 256
+        # The single generation token cannot complete a ratio-two output group.
+        assert meta.csa2_main_write_slots[owner][-1].item() == (256 if ratios[owner] == 1 else -1)
 
     dispatched = []
 
@@ -367,7 +386,7 @@ def test_ctx_shared_tables_bitwise_in_mixed_batch(
         ctx_lengths: np.ndarray, counts: np.ndarray, window: int
     ) -> tuple[np.ndarray, int, list[int]]:
         assert ctx_lengths.tolist() == [5, 9]
-        assert counts.tolist() == [[509, 128]] * owner_count
+        assert counts.tolist() == expected_counts
         result = native.shared_tables(ctx_lengths, counts, window)
         assert result is not None
         dispatched.append(True)
