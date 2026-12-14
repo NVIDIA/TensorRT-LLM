@@ -142,6 +142,7 @@ class Attention(nn.Module):
         is_cross_attention_layer = (
             self.qkv_mode != QKVMode.FUSE_QKV and not separate_qkv_is_self_attention
         )
+        self._is_cross_attention_layer = is_cross_attention_layer
         quant_attention_config = getattr(config.attention, "quant_attention_config", None)
         is_deco = (
             base_backend == "CUTEDSL"
@@ -395,6 +396,21 @@ class Attention(nn.Module):
     ) -> tuple[AttentionBackend, AttentionBackend | None]:
         """Build native backend stacks with fixed recipes and independent plan caches."""
 
+        head_plan = config.parallel.ulysses_head_plan
+        if (
+            head_plan is not None
+            and getattr(self, "_is_cross_attention_layer", False)
+            and parallel_kwargs.get("use_ulysses")
+        ):
+            # This CE exchange requires equal Q/K/V sequence lengths. Cross-attention
+            # still needs Ulysses, but its K/V sequence may differ from Q.
+            logger.warning_once(
+                f"Ulysses CE head plan {head_plan!r} applies to self-attention; "
+                f"cross-attention {self.module_name} uses the existing NCCL all-to-all.",
+                key=(type(self).__name__, "ulysses_ce_cross_attention", head_plan),
+            )
+            head_plan = None
+
         def build(attention_config, metadata_state):
             inner = create_attention(
                 backend=backend or self.attn_backend,
@@ -411,7 +427,7 @@ class Attention(nn.Module):
             return wrap_parallel_attention(
                 inner,
                 visual_gen_mapping=config.visual_gen_mapping,
-                ulysses_head_plan=config.parallel.ulysses_head_plan,
+                ulysses_head_plan=head_plan,
                 ulysses_ce_context=(config.attention_metadata_state or {}).get(
                     "_ulysses_ce_context"
                 ),
