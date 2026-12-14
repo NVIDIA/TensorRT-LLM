@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Large CSA2 decode batches select from the scorer's block maxima with the masked TopK's results."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -186,6 +188,8 @@ def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publis
     monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     assert block_select.sm103_block_select_supported(rows, width, 512, publish_k, device)
+    native_op = Mock(wraps=torch.ops.trtllm.csa2_block_select_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", native_op)
 
     padded = -(-width // 128) * 128
     columns = torch.arange(padded, dtype=torch.int32, device=device)
@@ -218,14 +222,19 @@ def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publis
         )
     results = (output, *publication) if publication is not None else (output,)
 
-    def launch():
+    def launch(*, expect_native=True):
+        native_op.reset_mock()
         block_select.block_select_(logits, maxima, valid, visible, output, publication, publish_k)
+        if expect_native:
+            native_op.assert_called_once()
+        else:
+            native_op.assert_not_called()
 
     def check_exact():
         native = [t.clone() for t in results]
         with monkeypatch.context() as patch:
             patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
-            launch()  # A fallback layer overwrites the same buffers.
+            launch(expect_native=False)  # A fallback layer overwrites the same buffers.
         for actual, expected in zip(results, native):
             assert torch.equal(actual, expected)
         launch()  # A native layer can immediately reuse the fallback buffers.
@@ -253,6 +262,77 @@ def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publis
         maxima.copy_(updated_maxima)
         graph.replay()
         check_exact()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Native CSA2 BlockSelect requires SM103",
+)
+@torch.inference_mode()
+def test_sm103_block_select_coarse_visible_tail():
+    device = "cuda"
+    width = (1 << 18) + 1  # The last visible position starts a new 128-position group.
+    storage = torch.full((1, width + 127), -torch.inf, dtype=torch.float32, device=device)
+    logits = storage[:, :width]
+    logits.zero_()
+    logits[0, -1] = 1.0
+    maxima = storage.view(1, -1, 32).amax(-1)
+    valid = torch.ones((1, -(-width // 64)), dtype=torch.bool, device=device)
+    visible = torch.full((1,), width, dtype=torch.int32, device=device)
+    output = torch.empty((1, 512), dtype=torch.int32, device=device)
+    positions = torch.empty((1, 2048 * 8), dtype=torch.int32, device=device)
+    ids = torch.empty((1, 2048), dtype=torch.int32, device=device)
+    counts = torch.empty_like(visible)
+
+    torch.ops.trtllm.csa2_block_select_sm103(
+        logits, maxima, valid, visible, output, positions, ids, counts, False
+    )
+
+    # The last position wins outright. Ties fill the remaining slots from the front.
+    expected = torch.arange(512, dtype=torch.int32, device=device)
+    expected[-1] = width - 1
+    assert torch.equal(output[0], expected)
+    expected_ids = torch.arange(2048, dtype=torch.int32, device=device)
+    expected_ids[-1] = (width - 1) // 8
+    assert torch.equal(ids[0], expected_ids)
+    expected_positions = torch.arange(2048 * 8, dtype=torch.int32, device=device)
+    expected_positions[-8] = width - 1
+    expected_positions[-7:] = -1
+    assert torch.equal(positions[0], expected_positions)
+    assert counts.item() == 2048 * 8 - 7
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Native CSA2 BlockSelect requires SM103",
+)
+@torch.inference_mode()
+def test_sm103_block_select_zero_publication_budget(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+        DISABLE_SM103_INDEXER_ENV,
+    )
+
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    native_op = Mock(wraps=torch.ops.trtllm.csa2_block_select_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", native_op)
+    rows, width, device = 64, 512, "cuda"
+    logits = torch.zeros((rows, width), dtype=torch.float32, device=device)
+    maxima = logits.view(rows, -1, 32).amax(-1)
+    valid = torch.ones((rows, width // 64), dtype=torch.bool, device=device)
+    visible = torch.full((rows,), width, dtype=torch.int32, device=device)
+    output = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    publication = (
+        torch.full((rows, width), -7, dtype=torch.int32, device=device),
+        torch.full((rows, width // 8), -7, dtype=torch.int32, device=device),
+        torch.full((rows,), -7, dtype=torch.int32, device=device),
+    )
+
+    block_select.block_select_(
+        logits, maxima, valid, visible, output, publication, publish_blocks=0
+    )
+
+    native_op.assert_called_once()
+    assert all(torch.all(tensor == -7) for tensor in publication)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA tensor validation")
@@ -284,7 +364,7 @@ def test_sm103_block_select_rejects_overlapping_output_rows():
 )
 @pytest.mark.parametrize("rows", [512, 513])
 @torch.inference_mode()
-def test_sm103_stagecd_late_pdl(rows):
+def test_sm103_stagecd_pdl_preserves_staging_bytes(rows):
     assert torch.ops.trtllm.csa2_indexer_sm103_supported()
     device = torch.device("cuda")
     capacity = 160

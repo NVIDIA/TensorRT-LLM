@@ -1120,7 +1120,9 @@ def block_select_(
     if publication is not None:
         _check_publication(publication, rows, width, publish_k)
     if native:
-        positions, ids, counts = publication if publication is not None else (None, None, None)
+        positions, ids, counts = (
+            publication if publication is not None and publish_k > 0 else (None, None, None)
+        )
         torch.ops.trtllm.csa2_block_select_sm103(
             logits,
             block_max32,
