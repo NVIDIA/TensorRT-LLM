@@ -7,19 +7,6 @@ import torch
 from ..autotuner import OptimizationProfile, TunableRunner
 
 
-def supports_cublaslt_qb(act: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Whether these matrices have the supported SM103 Q-B geometry."""
-    return (
-        act.is_cuda
-        and act.ndim == 2
-        and weight.shape == (32768, 1280)
-        and act.shape[1] == 1280
-        and 4096 <= act.shape[0] <= 16384
-        and act.shape[0] % 128 == 0
-        and torch.cuda.get_device_capability(act.device) == (10, 3)
-    )
-
-
 class CuBLASLtMXFP8GemmRunner(TunableRunner):
     """Expose PyTorch's VEC32 cuBLASLt path as a persistent AutoTuner tactic."""
 
@@ -30,17 +17,23 @@ class CuBLASLtMXFP8GemmRunner(TunableRunner):
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:
         act, act_scale, weight, weight_scale = inputs
-        if (
+        supported = (
             self.output_dtype == torch.bfloat16
-            and supports_cublaslt_qb(act, weight)
+            and act.is_cuda
+            and act.ndim == 2
+            and weight.shape == (32768, 1280)
+            and act.shape[1] == 1280
+            and 4096 <= act.shape[0] <= 16384
+            and act.shape[0] % 128 == 0
+            and torch.cuda.get_device_capability(act.device) == (10, 3)
             and act.dtype == weight.dtype == torch.float8_e4m3fn
             and act_scale.dtype == weight_scale.dtype == torch.uint8
             and act_scale.numel() == act.numel() // 32
             and weight_scale.numel() == weight.numel() // 32
+            and act_scale.data_ptr() % 16 == weight_scale.data_ptr() % 16 == 0
             and all(t.device == act.device and t.is_contiguous() for t in inputs)
-        ):
-            return [0]
-        return []
+        )
+        return [0] if supported else []
 
     def forward(self, inputs: list[torch.Tensor], tactic: int = -1) -> torch.Tensor:
         act, act_scale, weight, weight_scale = inputs

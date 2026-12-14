@@ -99,9 +99,7 @@ def _load_rope(
 
 
 @cute.jit
-def _make_s2t_sf_1cta(
-    sSF: cute.Tensor, tSF: cute.Tensor
-) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+def _copy_s2t_sf_1cta(sSF: cute.Tensor, tSF: cute.Tensor, stage_idx: cutlass.Int32) -> None:
     sf_dt = cutlass.Float8E8M0FNU
     tCs = cute.filter_zeros(sSF)
     tCt = cute.filter_zeros(tSF)
@@ -117,13 +115,7 @@ def _make_s2t_sf_1cta(
     tCs_b = cute.make_tensor(tCs.iterator, l2)
     src = tcgen05.get_s2t_smem_desc_tensor(tc, thr.partition_S(tCs_b))
     dst = thr.partition_D(tCt)
-    return tc, src, dst
-
-
-@cute.jit
-def _copy_s2t_sf_1cta(sSF: cute.Tensor, tSF: cute.Tensor, stage_idx: cutlass.Int32) -> None:
-    c_sf, src_sf, dst_sf = _make_s2t_sf_1cta(sSF, tSF)
-    cute.copy(c_sf, src_sf[(None, None, None, None, stage_idx)], dst_sf)
+    cute.copy(tc, src[(None, None, None, None, stage_idx)], dst)
 
 
 def _partition_tma(
@@ -721,15 +713,9 @@ def run_qb_tmem_a_sm103(
     if key not in _COMPILED:
         if torch.cuda.is_current_stream_capturing():
             return False
-        dtypes = (
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E8M0FNU,
-            cutlass.Float8E8M0FNU,
-            cutlass.Float8E4M3FN,
-            cutlass.Int32 if positions.dtype == torch.int32 else cutlass.Int64,
-            cutlass.Float32,
-        )
+        fp8, scale = cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU
+        position = cutlass.Int32 if positions.dtype == torch.int32 else cutlass.Int64
+        dtypes = (fp8, fp8, scale, scale, fp8, position, cutlass.Float32)
         pointers = [
             blackwell_utils.make_ptr(
                 dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align

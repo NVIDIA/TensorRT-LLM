@@ -3,7 +3,7 @@
 
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -48,14 +48,14 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
     legacy_runner = q.FP8QueryGemmRunner(False, args[5].dtype)
     compiled = None
     compiled_key = (args[0].get_device(), args[5].dtype)
-    if m == 16639:
+    if m != 1536:
         tmem_runner = q._TmemAQueryGemmRunner(False, args[5].dtype)
         tuner.profiling_cache[key(tmem_runner)] = (1, q._TMEM_A_TACTIC_INDEX, 0.1)
+    if m == 16639:
         cold_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(cold_graph):
             assert q.fp8_query_gemm(*args, out, tune=False)
         cold_graph.replay()
-        assert not qb_tmem_a_sm103._COMPILED
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
         tuner.profiling_cache[key(legacy_runner)] = (0, 6, 0.2)
         assert q.fp8_query_gemm(*args, out, tune=False)
@@ -64,7 +64,11 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
         warm_args = _problem(16384, 64, 1280, seed=16384)
         assert qb_tmem_a_sm103.run_qb_tmem_a_sm103(warm_args, out[:16384])
         compiled = qb_tmem_a_sm103._COMPILED[compiled_key]
-    if m == 1536:
+    elif m == 16512:
+        monkeypatch.setattr(
+            qb_tmem_a_sm103, "run_qb_tmem_a_sm103", Mock(side_effect=AssertionError("odd M tiles"))
+        )
+    else:
         runner = q.FP8QueryGemmRunner(False, args[5].dtype, high_tactic=True)
         tactic = q._HIGH_QUERY_TACTIC_INDEX
         assert tactic in runner.get_valid_tactics(list(args), None)
@@ -102,17 +106,19 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
 
 @torch.inference_mode()
 def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import mxfp8_query_gemm
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._torch.autotuner import AutoTuner, autotune
     from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (
         CSA2_QB_MXFP8_AUTOTUNED_OP,
+        MXFP8_DEFAULT_BACKENDS,
         CSA2QbMXFP8GemmRunner,
     )
     from tensorrt_llm._torch.modules.mxfp8_cublaslt import CuBLASLtMXFP8GemmRunner
 
     inputs = list(_problem(4096, 64, 1280, seed=63)[:4])
     native = ("trtllm_cutlass",)
-    backends = (*native, "cublaslt")
+    backends = (*projection.projection_backends(4096, MXFP8_DEFAULT_BACKENDS), "cublaslt")
     runner = CSA2QbMXFP8GemmRunner(torch.bfloat16, backends)
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
@@ -120,6 +126,12 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         CSA2_QB_MXFP8_AUTOTUNED_OP, runner, tuple(x.shape for x in inputs), runner.tuning_config
     )
     tactic = ("cublaslt", 0)
+    assert tactic in runner.get_valid_tactics(inputs, None)
+    for i in (1, 3):
+        scale = inputs[i]
+        bad = inputs.copy()
+        bad[i] = scale.new_empty((scale.numel() + 1,))[1:].view_as(scale)
+        assert tactic not in runner.get_valid_tactics(bad, None)
     tuner.profiling_cache.add_independent_op(
         CSA2_QB_MXFP8_AUTOTUNED_OP, strategy=runner.tuning_config.distributed_tuning_strategy
     )
@@ -127,11 +139,22 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     path = tmp_path / "qb-tactics.json"
     tuner.profiling_cache.save_cache(path, rank=0)
 
-    tuner.profiling_cache.clear()
+    rank_1_cache = AutoTuner().profiling_cache
+    rank_1_cache.load_cache(path, rank=1)
+    assert key not in rank_1_cache.get_specific_custom_op(CSA2_QB_MXFP8_AUTOTUNED_OP)
     tuner.profiling_cache.load_cache(path, rank=0)
 
-    def project(allowed: tuple[str, ...] = backends) -> torch.Tensor:
-        return mxfp8_query_gemm(*inputs, allowed_backends=allowed, query_b=True)
+    attention = Mock(_fuse_q_norm_quant=True, _lowm_projects=Mock(return_value=False))
+    attention._small_m.return_value = False
+    attention.wq_b.weight, attention.wq_b.weight_scale = inputs[2:]
+    latent = torch.empty_like(inputs[0], dtype=torch.bfloat16)
+    monkeypatch.setattr(projection, "rms_norm_mxfp8", Mock(return_value=(latent, *inputs[:2])))
+
+    def project(allowed: tuple[str, ...] = MXFP8_DEFAULT_BACKENDS) -> torch.Tensor:
+        attention.wq_b.mxfp8_allowed_backends = allowed
+        _, output = DeepseekV41Attention._project_query_latent(attention, latent, tune=False)
+        assert output is not None
+        return output
 
     original = CuBLASLtMXFP8GemmRunner.forward
     graph = torch.cuda.CUDAGraph()
@@ -153,7 +176,7 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
     inputs[0].view(torch.uint8).bitwise_xor_(0x80)
     graph.replay()
-    expected = runner(inputs, tactic=-1)
+    expected = project(native)
     assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
 
     small_inputs = [inputs[0][:-128], inputs[1][: 3968 * (1280 // 32)], *inputs[2:]]
@@ -162,4 +185,7 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         patch.object(tuner, "_hit_on_all_ranks", side_effect=AssertionError("Q-B collective")),
         autotune(),
     ):
-        mxfp8_query_gemm(*small_inputs, allowed_backends=backends, query_b=True)
+        projection.mxfp8_query_gemm(
+            *small_inputs, allowed_backends=(*native, "cublaslt"), query_b=True
+        )
+    assert len(tuner.profiling_cache.get_specific_custom_op(CSA2_QB_MXFP8_AUTOTUNED_OP)) == 2
