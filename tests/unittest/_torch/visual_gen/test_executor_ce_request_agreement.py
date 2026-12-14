@@ -29,7 +29,9 @@ from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnre
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("failure_stage", ["none", "before_ce", "after_ce"])
+@pytest.mark.parametrize(
+    "failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce"]
+)
 def test_request_waits_for_peer_completion_before_publishing(
     monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
@@ -92,9 +94,11 @@ def test_request_waits_for_peer_completion_before_publishing(
         def run_inference(_):
             if rank == 1:
                 assert rank_one_may_finish.wait(timeout=10)
-            if failure_stage != "before_ce":
+            if failure_stage not in ("before_ce", "before_ce_fatal"):
                 pipeline.ulysses_ce_use_count += 1
             if rank == 1 and failure_stage != "none":
+                if failure_stage == "before_ce_fatal":
+                    raise CeTransportUnrecoverableError("peer transport failed")
                 raise RuntimeError("peer inference failed")
 
             def to_handle(*, local: bool) -> None:
@@ -136,9 +140,10 @@ def test_request_waits_for_peer_completion_before_publishing(
     assert len(group_creations) == 2
     assert all(call["backend"] == "gloo" for call in group_creations)
     assert all(call["timeout"] == executor_module.default_pg_timeout for call in group_creations)
-    ce_used = int(failure_stage != "before_ce")
+    ce_used = int(failure_stage in ("none", "after_ce"))
     assert statuses["rank0"].tolist() == [0, ce_used]
-    assert statuses["rank1"].tolist() == [int(failure_stage != "none"), ce_used]
+    retire = int(ce_used or failure_stage == "before_ce_fatal")
+    assert statuses["rank1"].tolist() == [int(failure_stage != "none"), retire]
     response = executors[0].response_queue.get_nowait()
     assert executors[0].response_queue.empty()
     if failure_stage != "none":
@@ -148,7 +153,7 @@ def test_request_waits_for_peer_completion_before_publishing(
         ]
         assert response.output is None
         assert "another rank" in response.error_msg
-        if failure_stage == "after_ce":
+        if failure_stage in ("after_ce", "before_ce_fatal"):
             assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
         else:
             assert errors == {}

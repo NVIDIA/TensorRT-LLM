@@ -92,11 +92,11 @@ def _request_completion_rendezvous(
                 "Could not create the Ulysses CE request status group; restart the process group."
             ) from e
 
-    def agree(failed: bool) -> None:
+    def agree(failed: bool, *, fatal: bool = False) -> None:
         # A prepared auto plan can still take NCCL for this request. A peer
-        # failure retires the group only when some rank actually began CE.
+        # failure retires the group only if CE began or a rank is already fatal.
         ce_used = getattr(executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
-        status = torch.tensor([int(failed), int(ce_used)], dtype=torch.int32)
+        status = torch.tensor([int(failed), int(ce_used or fatal)], dtype=torch.int32)
         try:
             if failed:
                 dist.set_timeout(timedelta(seconds=REQUEST_FAILURE_TIMEOUT), group)
@@ -109,9 +109,9 @@ def _request_completion_rendezvous(
             raise CeTransportUnrecoverableError(
                 "Ulysses CE request completion agreement failed; restart the process group."
             ) from e
-        failed_ranks, ce_uses = status.tolist()
+        failed_ranks, retire = status.tolist()
         if failed_ranks:
-            if ce_uses:
+            if retire:
                 raise CeTransportUnrecoverableError(
                     "Ulysses CE request failed on this or another rank; restart the process group."
                 )
@@ -120,8 +120,8 @@ def _request_completion_rendezvous(
 
     try:
         yield
-    except Exception:
-        agree(failed=True)
+    except Exception as exc:
+        agree(failed=True, fatal=isinstance(exc, CeTransportUnrecoverableError))
         raise
     else:
         agree(failed=False)
