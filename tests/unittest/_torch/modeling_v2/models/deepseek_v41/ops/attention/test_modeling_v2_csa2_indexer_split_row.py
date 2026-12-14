@@ -94,6 +94,25 @@ def test_block_select_cells(cell, certifying):  # noqa: F811
     )
 
 
+def test_block_select_validates_native_only_shape(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+        DISABLE_SM103_INDEXER_ENV,
+    )
+
+    rows, width = 512, 786440
+    padded = -(-width // 256) * 256
+    logits = torch.empty((rows, padded), dtype=torch.float32, device=DEV)[:, :width]
+    bm = torch.empty((rows, padded // 32), dtype=torch.float32, device=DEV)
+    valid = torch.empty((rows, -(-width // 64)), dtype=torch.bool, device=DEV)
+    visible = torch.empty((rows,), dtype=torch.int32, device=DEV)
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    csa2_block_select.is_valid(logits, bm, valid, visible, TOPK)
+
+    monkeypatch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+    with pytest.raises(AssertionError, match="unsupported CSA2 BlockSelect"):
+        csa2_block_select.is_valid(logits, bm, valid, visible, TOPK)
+
+
 @pytest.mark.parametrize(
     "cell", csa2_sparse_logits_topk.CELLS, ids=[c.why[:40] for c in csa2_sparse_logits_topk.CELLS]
 )

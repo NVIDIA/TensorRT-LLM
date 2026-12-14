@@ -4,6 +4,7 @@
 top_k 8-position blocks within them, then positions; lowest-index ties at each level give the flat Top-K."""
 
 import functools
+from typing import Literal
 
 import torch
 
@@ -66,6 +67,15 @@ def sm103_block_select_supported(
         and hasattr(torch.ops.trtllm, "csa2_block_select_sm103")
         and sm103_indexer_supported(device)
     )
+
+
+def block_select_backend(
+    rows: int, width: int, top_k: int, publish_k: int, device: torch.device
+) -> Literal["sm103", "cute"] | None:
+    """Select the implementation used by both dispatch and shape validation."""
+    if sm103_block_select_supported(rows, width, top_k, publish_k, device):
+        return "sm103"
+    return "cute" if block_select_supported(width, top_k, publish_k) else None
 
 
 @functools.lru_cache(maxsize=1)
@@ -1110,8 +1120,8 @@ def block_select_(
     rows, width = logits.shape
     top_k = output.shape[1]
     publish_k = publish_blocks if publication is not None else 0
-    native = sm103_block_select_supported(rows, width, top_k, publish_k, logits.device)
-    if not native and not block_select_supported(width, top_k, publish_k):
+    backend = block_select_backend(rows, width, top_k, publish_k, logits.device)
+    if backend is None:
         raise ValueError("CSA2 block selection: unsupported logits width or selection size")
     _check_logits(logits, rows, -(-width // 32) * 32)
     _check_maxima(block_max32, valid, visible, rows, width)
@@ -1119,7 +1129,7 @@ def block_select_(
         raise ValueError("CSA2 block selection: unsupported output geometry")
     if publication is not None:
         _check_publication(publication, rows, width, publish_k)
-    if native:
+    if backend == "sm103":
         positions, ids, counts = (
             publication if publication is not None and publish_k > 0 else (None, None, None)
         )

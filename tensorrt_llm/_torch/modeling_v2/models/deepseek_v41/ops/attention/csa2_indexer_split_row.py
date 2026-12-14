@@ -152,13 +152,13 @@ class Csa2BlockSelect(OpWrapper):
         publish_blocks: int = 0,
     ) -> None:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.block_select import (
-            block_select_supported,
+            block_select_backend,
         )
 
-        assert block_select_supported(
-            logits.shape[1], top_k, publish_blocks if publication is not None else 0
-        ), (
-            "the engine's block selection serves 512 picks (256 without a publication) up to 2^20 columns"
+        rows, width = logits.shape
+        publish_k = publish_blocks if publication is not None else 0
+        assert block_select_backend(rows, width, top_k, publish_k, logits.device) is not None, (
+            "unsupported CSA2 BlockSelect shape or selection size"
         )
         assert logits.dtype == torch.float32 and logits.stride(1) == 1
         assert (
