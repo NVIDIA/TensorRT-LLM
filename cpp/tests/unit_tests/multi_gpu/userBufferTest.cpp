@@ -191,6 +191,7 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
     auto prepareInput = [&]()
     {
         TLLM_CUDA_CHECK(cudaMemsetAsync(ubOut.addr, 0x5a, bytes, nullptr));
+        TLLM_CUDA_CHECK(cudaMemsetAsync(devResidualOut, 0x5a, bytes, nullptr));
         if (rank == 1)
         {
             TLLM_CUDA_CHECK(cudaMemcpy(ubIn.addr, hostPoison.data(), bytes, cudaMemcpyHostToDevice));

@@ -1091,6 +1091,12 @@ def run_single_rank_oneshot_finalize_reuse(tensor_parallel_size, lhs_input,
                          if rank == 1 else None)
         torch.cuda.synchronize()
 
+        m_rows, n_cols = residual_input.shape
+        sf_cols = n_cols // 16
+        ref_sf = (_unswizzle_fp4_scale(ref_outputs[1], m_rows)
+                  if is_nvfp4 else None)
+        ref_nvfp4_decoded = (_dequant_nvfp4(ref_outputs[0], ref_outputs[1],
+                                            scale) if is_nvfp4 else None)
         first_error = None
         for _ in range(150):
             if rank == 1:
@@ -1111,16 +1117,20 @@ def run_single_rank_oneshot_finalize_reuse(tensor_parallel_size, lhs_input,
                                                atol=5e-1,
                                                rtol=1e-2)
                     if is_nvfp4:
-                        m_rows, n_cols = residual_input.shape
-                        sf_cols = n_cols // 16
+                        assert ref_sf is not None and ref_nvfp4_decoded is not None
                         cap_sf = _unswizzle_fp4_scale(captured_outputs[1],
                                                       m_rows)
-                        ref_sf = _unswizzle_fp4_scale(ref_outputs[1], m_rows)
                         sf_diff = (cap_sf[:, :sf_cols].to(torch.int16) -
                                    ref_sf[:, :sf_cols].to(torch.int16)).abs()
                         assert int(sf_diff.max()) <= 1, (
                             f"Rank {rank}: NVFP4 scale mismatch "
                             f"max_ulp_diff={int(sf_diff.max())}")
+                        cap_nvfp4_decoded = _dequant_nvfp4(
+                            captured_outputs[0], captured_outputs[1], scale)
+                        torch.testing.assert_close(cap_nvfp4_decoded,
+                                                   ref_nvfp4_decoded,
+                                                   atol=1.5,
+                                                   rtol=1e-2)
                     else:
                         torch.testing.assert_close(captured_outputs[0],
                                                    ref_outputs[0],
@@ -1199,6 +1209,16 @@ def _unswizzle_fp4_scale(scale: torch.Tensor, rows: int) -> torch.Tensor:
     padded_rows = fp4_utils.pad_up(rows, 128)
     return _torch.ops.trtllm.block_scale_interleave_reverse(scale.cpu().view(
         padded_rows, -1))[:rows]
+
+
+def _dequant_nvfp4(e2m1_tensor: torch.Tensor, ufp8_scale_tensor: torch.Tensor,
+                   global_scale_tensor: torch.Tensor) -> torch.Tensor:
+    # Local import avoids cloudpickle.register_pickle_by_value attempting to pickle torch.ops._Ops.
+    import torch as _torch
+
+    return _torch.ops.tensorrt_llm.e2m1_and_ufp8sf_scale_to_float_v2(
+        e2m1_tensor.cpu(), ufp8_scale_tensor.cpu(),
+        1 / global_scale_tensor.cpu(), 16, 1, True)
 
 
 def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size,
@@ -1298,16 +1318,6 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size,
                 f"rank {rank} expected oneshot NVFP4 kernel, "
                 f"got {ub_kernels}")
 
-        def e2m1_and_ufp8sf_scale_to_float_v2(e2m1_tensor,
-                                              ufp8_scale_tensor,
-                                              global_scale_tensor,
-                                              sf_vec_size,
-                                              ufp8_type,
-                                              is_sf_swizzled_layout=True):
-            return torch.ops.tensorrt_llm.e2m1_and_ufp8sf_scale_to_float_v2(
-                e2m1_tensor, ufp8_scale_tensor, global_scale_tensor,
-                sf_vec_size, ufp8_type, is_sf_swizzled_layout)
-
         def quant_fp4(x, sf):
             return torch.ops.trtllm.fp4_quantize(x, sf, 16, False)
 
@@ -1324,12 +1334,8 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size,
             assert torch.equal(ub_sf[:, sf_cols:],
                                torch.zeros_like(ub_sf[:, sf_cols:]))
 
-        t1 = e2m1_and_ufp8sf_scale_to_float_v2(q_internal.cpu(), scale_ub.cpu(),
-                                               1 / internal_global_sf.cpu(), 16,
-                                               1)
-        t2 = e2m1_and_ufp8sf_scale_to_float_v2(ref.cpu(), ref_sf.cpu(),
-                                               1 / internal_global_sf.cpu(), 16,
-                                               1)
+        t1 = _dequant_nvfp4(q_internal, scale_ub, internal_global_sf)
+        t2 = _dequant_nvfp4(ref, ref_sf, internal_global_sf)
         # FP4 is very sensitive to the value difference. On blackwell, the multimem.ld_reduce
         # instruction generates slight difference.
         torch.testing.assert_close(t1, t2, atol=1.5, rtol=1e-2)
