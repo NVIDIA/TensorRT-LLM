@@ -302,15 +302,6 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             count,
         )
 
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: Sequence[Any],
-        video_metadata: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> int:
-        return self._video_layout(video, video_metadata)[-1]
-
     def _prepare_videos(
         self, prompt: str, videos: Sequence[Any], sampling_params: SamplingParams
     ) -> tuple[list[int], ExtraProcessedInputs]:
@@ -449,10 +440,6 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             "image": ([[]], [end]),
             "video": ([[]], [[] if self.video_pruning_rate else end]),
         }
-
-    def get_num_tokens_per_image(self, *, image: ImageInput, **kwargs: Any) -> int:
-        h, w = self._resized(image)
-        return h // self.unit * (w // self.unit + 1)
 
     def _payload(
         self,

@@ -429,7 +429,7 @@ def test_uint8_patches_require_vision_normalization() -> None:
 def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
     frames = [Image.new("RGB", (4, 4))] * 65
     with pytest.raises(ValueError, match="at most 64 frames"):
-        processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 2})
+        processor._video_layout(frames, {"fps": 2})
 
 
 def test_pruning_rate_changes_the_cache_fingerprint(processor: ShortcutInputProcessor) -> None:
