@@ -23,11 +23,16 @@ from pathlib import Path
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    MODEL_TYPE_TO_REASONING_PARSER, AutoReasoningParserResult,
-    DeepSeekV41ReasoningParser, MuseSparkReasoningParser,
-    NemotronV3ReasoningParser, ReasoningParserFactory,
-    detect_auto_reasoning_parser, resolve_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning import (AutoReasoningParserResult,
+                                           ReasoningParserFactory,
+                                           detect_auto_reasoning_parser,
+                                           resolve_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning.deepseek_v41 import \
+    DeepSeekV41ReasoningParser
+from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
+from tensorrt_llm.llmapi.reasoning.nemotron_v3 import NemotronV3ReasoningParser
+from tensorrt_llm.llmapi.reasoning.registry import \
+    MODEL_TYPE_TO_REASONING_PARSER
 
 pytestmark = pytest.mark.cpu_only
 
@@ -1694,10 +1699,6 @@ def test_inkling_reasoning_parser_registered_needs_raw_special_tokens():
     delimiters in the decoded text.
     """
     from tensorrt_llm.llmapi.reasoning.inkling import InklingReasoningParser
-    from tensorrt_llm.llmapi.reasoning_parser import \
-        InklingReasoningParser as reexported
-
-    assert reexported is InklingReasoningParser
     parser = ReasoningParserFactory.create_reasoning_parser("inkling")
     assert isinstance(parser, InklingReasoningParser)
     assert ReasoningParserFactory.needs_raw_special_tokens("inkling")
@@ -1711,7 +1712,9 @@ def test_inkling_structured_output_constrains_the_answer_block():
         ResponseFormat, _response_format_to_guided_decoding_params)
 
     params = _response_format_to_guided_decoding_params(
-        ResponseFormat(type="json_object"), reasoning_parser="inkling")
+        ResponseFormat(type="json_object"),
+        structured_output_format=ReasoningParserFactory.
+        structured_output_format('inkling'))
     assert params is not None
     reasoning, answer = json.loads(params.structural_tag)["format"]["elements"]
     assert (reasoning["begin"],

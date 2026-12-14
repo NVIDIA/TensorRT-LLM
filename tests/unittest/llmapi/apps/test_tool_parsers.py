@@ -5556,17 +5556,17 @@ class TestInterleavedThinkingReasoningParsers:
 
     def test_minimax_m2_reasoning_parser_registered(self):
         """Test that minimax_m2 reasoning parser is registered."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         assert "minimax_m2" in ReasoningParserFactory.keys()
 
     def test_minimax_m2_append_think_reasoning_parser_registered(self):
         """Test that minimax_m2_append_think reasoning parser is registered."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         assert "minimax_m2_append_think" in ReasoningParserFactory.keys()
 
     def test_minimax_m2_parser_handles_think_tags(self):
         """Test MiniMax-M2 reasoning parser correctly extracts thinking content."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         parser = ReasoningParserFactory.create_reasoning_parser("minimax_m2")
 
         text = "Let me reason about this...</think>Here is the answer."
@@ -5577,7 +5577,7 @@ class TestInterleavedThinkingReasoningParsers:
 
     def test_interleaved_thinking_minimax_with_tool_call(self):
         """Test MiniMax-M2 reasoning + tool parsing pipeline."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         parser = ReasoningParserFactory.create_reasoning_parser(
             "minimax_m2_append_think")
@@ -6866,7 +6866,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         The reasoning parser preserves the tools section verbatim for this
         parser.
         """
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         completion = (
             "Need the weather.<|close|>think<|sep|>"
@@ -7067,7 +7067,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         Asserts that the stream, split every way, reads like the whole text, and
         returns the whole-text reading: (text, [(tool_index, name, arguments)]).
         """
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         def reading(text, calls):
             return text, [(call.tool_index, call.name,

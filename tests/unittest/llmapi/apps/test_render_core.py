@@ -43,7 +43,7 @@ from tensorrt_llm.serve.render import (
     render_conversation,
     worker_resolves_thinking,
 )
-from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
+from tensorrt_llm.serve.serving_extensions import ServingExtension
 
 from .render_helpers import (
     KIMI_K3,
@@ -448,7 +448,6 @@ class TestExtensions:
         key = "render-core-test-model"
         mode = request.param
 
-        @register_serving_extension(model_types=(key,))
         class TestExtension(ServingExtension):
             def apply_chat_extensions(self, request) -> None:
                 request.chat_template_kwargs = {**(request.chat_template_kwargs or {}), "ran": 1}
@@ -464,10 +463,8 @@ class TestExtensions:
             def serialize_tool(self, tool) -> dict:
                 return {"type": "function", "function": {"name": "renamed_" + tool.function.name}}
 
-        try:
+        with serving_extensions.SERVING_EXTENSIONS.isolated({key: TestExtension()}):
             yield key
-        finally:
-            serving_extensions._BY_MODEL_TYPE.pop(key, None)
 
     def test_required_tool_choice_is_rejected_without_extension_support(self, tokenizer) -> None:
         request = chat_request(tools=[WEATHER_TOOL], tool_choice="required")

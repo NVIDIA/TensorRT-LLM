@@ -20,7 +20,8 @@ import pytest
 import xgrammar
 from openai.types.responses import ResponseFormatTextJSONSchemaConfig
 
-from tensorrt_llm.llmapi.reasoning_parser import BeamHarmonyTextParser
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning.beam_harmony_text import BeamHarmonyTextParser
 from tensorrt_llm.serve.openai_protocol import (
     ResponseFormat,
     _response_format_text_config_to_guided_decoding_params,
@@ -87,7 +88,10 @@ def test_tool_validation_is_scoped_to_beam_parser() -> None:
 )
 def test_chat_constraint_starts_at_final_channel(response_format: dict, content: dict) -> None:
     params = _response_format_to_guided_decoding_params(
-        ResponseFormat(**response_format), reasoning_parser="beam_harmony_text"
+        ResponseFormat(**response_format),
+        structured_output_format=ReasoningParserFactory.structured_output_format(
+            "beam_harmony_text"
+        ),
     )
     fmt = json.loads(params.structural_tag)["format"]
     assert fmt["type"] == "triggered_tags"
@@ -104,11 +108,15 @@ def test_chat_constraint_starts_at_final_channel(response_format: dict, content:
 def test_responses_schema_uses_same_constraint() -> None:
     params = _response_format_text_config_to_guided_decoding_params(
         ResponseFormatTextJSONSchemaConfig(type="json_schema", name="answer", schema=SCHEMA),
-        reasoning_parser="beam_harmony_text",
+        structured_output_format=ReasoningParserFactory.structured_output_format(
+            "beam_harmony_text"
+        ),
     )
     chat_params = _response_format_to_guided_decoding_params(
         ResponseFormat(type="json_schema", json_schema={"schema": SCHEMA}),
-        reasoning_parser="beam_harmony_text",
+        structured_output_format=ReasoningParserFactory.structured_output_format(
+            "beam_harmony_text"
+        ),
     )
     assert json.loads(params.structural_tag) == json.loads(chat_params.structural_tag)
     extension = get_serving_extension("beam")
@@ -131,7 +139,10 @@ def test_constrained_answer_survives_whole_and_streamed_parsing(
     prefix: str, reasoning: str
 ) -> None:
     params = _response_format_to_guided_decoding_params(
-        ResponseFormat(type="json_object"), reasoning_parser="beam_harmony_text"
+        ResponseFormat(type="json_object"),
+        structured_output_format=ReasoningParserFactory.structured_output_format(
+            "beam_harmony_text"
+        ),
     )
     compiler = xgrammar.GrammarCompiler(
         xgrammar.TokenizerInfo([bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256])

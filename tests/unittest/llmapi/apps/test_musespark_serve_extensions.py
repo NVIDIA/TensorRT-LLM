@@ -30,6 +30,7 @@ import pytest
 from pydantic import ValidationError
 
 from tensorrt_llm.inputs.chat_template_guard import validate_chat_template_kwargs
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.serve import responses_utils
 from tensorrt_llm.serve.anthropic_adapter import convert_anthropic_request
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
@@ -41,10 +42,7 @@ from tensorrt_llm.serve.openai_protocol import (
     _response_format_to_guided_decoding_params,
 )
 from tensorrt_llm.serve.responses_utils import reasoning_chat_template_kwargs
-from tensorrt_llm.serve.serving_extensions import (
-    apply_model_chat_extensions,
-    structured_output_format_for,
-)
+from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
 
 from .render_helpers import byte_level_tokenizer, responses_prompt
 
@@ -487,8 +485,14 @@ class TestStructuredOutputPlacement:
     every reasoning effort.
     """
 
-    def test_no_parser_keyed_hook(self) -> None:
-        assert structured_output_format_for("musespark") is None
+    def test_uses_default_placement(self) -> None:
+        from tensorrt_llm.llmapi.reasoning import BaseReasoningParser
+        from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
+
+        assert (
+            MuseSparkReasoningParser.structured_output_format
+            is BaseReasoningParser.structured_output_format
+        )
 
     @pytest.mark.parametrize("chat_template_kwargs", [None, {"reasoning_effort": "low"}])
     @pytest.mark.parametrize(
@@ -509,7 +513,7 @@ class TestStructuredOutputPlacement:
     ) -> None:
         params = _response_format_to_guided_decoding_params(
             response_format,
-            reasoning_parser="musespark",
+            structured_output_format=ReasoningParserFactory.structured_output_format("musespark"),
             chat_template_kwargs=chat_template_kwargs,
         )
         # Key-wise: the structural-tag model adds defaulted fields on dump.

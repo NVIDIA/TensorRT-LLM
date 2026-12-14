@@ -19,7 +19,7 @@ import base64
 import math
 import time
 import uuid
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
 import torch
 import xgrammar
@@ -60,15 +60,11 @@ from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import DisaggScheduleStyle, GuidedDecodingParams
-from tensorrt_llm.llmapi.reasoning_parser import (IdentityReasoningParser,
-                                                  ReasoningParserFactory)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
                                           check_logprobs_limit,
                                           validate_thinking_token_budget)
 from tensorrt_llm.scheduling_params import AgentHierarchy
-from tensorrt_llm.serve.serving_extensions import (structured_output_format_for,
-                                                   validate_tools_for)
 from tensorrt_llm.visual_gen.params import MediaRole
 
 _LOGIT_BIAS_MIN = -100.0
@@ -666,9 +662,13 @@ class RerankV2Response(OpenAIBaseModel):
                                description="Response metadata.")
 
 
+StructuredOutputFormat: TypeAlias = Callable[
+    [Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]
+
+
 def _response_format_to_guided_decoding_params(
     response_format: Optional[ResponseFormat],
-    reasoning_parser: Optional[str] = None,
+    structured_output_format: Optional[StructuredOutputFormat] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if response_format is None:
@@ -716,7 +716,7 @@ def _response_format_to_guided_decoding_params(
     else:
         raise ValueError(f"Unsupported response format: {response_format.type}")
 
-    if guided_decoding_params is None or reasoning_parser is None:
+    if guided_decoding_params is None or structured_output_format is None:
         return guided_decoding_params
 
     if guided_decoding_params.structural_tag is not None:
@@ -734,44 +734,12 @@ def _response_format_to_guided_decoding_params(
         content = {"type": "regex", "pattern": guided_decoding_params.regex}
     elif guided_decoding_params.grammar is not None:
         content = {"type": "grammar", "grammar": guided_decoding_params.grammar}
-
-    extension_format = structured_output_format_for(reasoning_parser)
-    if extension_format is not None:
-        # A registered per-model serving extension owns the placement of the
-        # constraint relative to this model's reasoning markup.
-        stag_format = extension_format(content, chat_template_kwargs)
-        if stag_format is None:
-            return guided_decoding_params
     else:
-        kwargs = chat_template_kwargs if isinstance(chat_template_kwargs,
-                                                    dict) else None
-        parser = ReasoningParserFactory.create_reasoning_parser(
-            reasoning_parser, chat_template_kwargs=kwargs)
-        vals = ((kwargs or {}).get("thinking"), (kwargs
-                                                 or {}).get("enable_thinking"))
-        starts_in_reasoning = getattr(parser, "reasoning_at_start", True)
-        if isinstance(getattr(parser, "_parser", None),
-                      IdentityReasoningParser):
-            starts_in_reasoning = False
-        if (any(v is False for v in vals) and not any(v is True for v in vals)
-                and not starts_in_reasoning):
-            return guided_decoding_params
-        # Force thinking and then trigger user constraint
-        stag_format = {
-            "type":
-            "sequence",
-            "elements": [
-                {
-                    "type": "tag",
-                    "begin": parser.reasoning_start,
-                    "content": {
-                        "type": "any_text"
-                    },
-                    "end": parser.reasoning_end,
-                },
-                content,
-            ],
-        }
+        return guided_decoding_params
+
+    stag_format = structured_output_format(content, chat_template_kwargs)
+    if stag_format is None:
+        return guided_decoding_params
 
     stag_format = ResponseFormat(type="structural_tag", format=stag_format)
     return GuidedDecodingParams(structural_tag=stag_format.model_dump_json(
@@ -780,7 +748,7 @@ def _response_format_to_guided_decoding_params(
 
 def _response_format_text_config_to_guided_decoding_params(
     text_format: Optional[ResponseFormatTextConfig],
-    reasoning_parser: Optional[str] = None,
+    structured_output_format: Optional[StructuredOutputFormat] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if text_format is None:
@@ -791,7 +759,7 @@ def _response_format_text_config_to_guided_decoding_params(
                                                      None))
     return _response_format_to_guided_decoding_params(
         resp_format,
-        reasoning_parser=reasoning_parser,
+        structured_output_format=structured_output_format,
         chat_template_kwargs=chat_template_kwargs)
 
 
@@ -1558,10 +1526,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
             self,
             vocab_size: Optional[int] = None,
             gather_generation_logits: bool = False,
-            reasoning_parser: Optional[str] = None,
+            *,
+            structured_output_format: Optional[StructuredOutputFormat] = None,
             backend: Optional[str] = None,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
-        validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
             logprobs = 1 if not self.top_logprobs else self.top_logprobs
@@ -1611,7 +1579,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             truncate_prompt_tokens=self.truncate_prompt_tokens,
             guided_decoding=_response_format_to_guided_decoding_params(
                 self.response_format,
-                reasoning_parser=reasoning_parser,
+                structured_output_format=structured_output_format,
                 chat_template_kwargs=self.chat_template_kwargs),
             thinking_token_budget=self.thinking_token_budget,
             watermarking=self.watermarking,
@@ -2043,10 +2011,10 @@ class ResponsesRequest(OpenAIBaseModel):
     def to_sampling_params(
         self,
         default_sampling_params: Optional[dict] = None,
-        reasoning_parser: Optional[str] = None,
+        *,
+        structured_output_format: Optional[StructuredOutputFormat] = None,
         chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> SamplingParams:
-        validate_tools_for(reasoning_parser, self.tools)
         max_tokens = None
         if self.max_output_tokens is not None:
             max_tokens = self.max_output_tokens
@@ -2065,7 +2033,7 @@ class ResponsesRequest(OpenAIBaseModel):
         if self.text is not None and self.text.format is not None:
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
                 self.text.format,
-                reasoning_parser=reasoning_parser,
+                structured_output_format=structured_output_format,
                 chat_template_kwargs=chat_template_kwargs)
 
         # Responses output carries no logprobs: leave them unset unless the

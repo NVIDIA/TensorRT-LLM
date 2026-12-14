@@ -18,14 +18,12 @@ import re
 from typing import Any, Optional
 
 from tensorrt_llm import logger
-from tensorrt_llm.llmapi.reasoning_parser import (
-    BaseReasoningParser,
-    ReasoningParserResult,
-    register_reasoning_parser,
-)
+
+from .base import BaseReasoningParser, ReasoningParserResult
+from .registry import register_reasoning_parser
 
 
-@register_reasoning_parser("musespark")
+@register_reasoning_parser("musespark", model_types=("muse_spark",))
 class MuseSparkReasoningParser(BaseReasoningParser):
     """Reasoning parser for the MuseSpark header/message stream.
 

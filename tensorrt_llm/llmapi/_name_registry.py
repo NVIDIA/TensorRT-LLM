@@ -5,14 +5,25 @@
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib import import_module
+from threading import RLock
 from types import ModuleType
 from typing import Generic, TypeVar
 
 from tensorrt_llm.logger import logger
 
 T = TypeVar("T")
-Resolver = Callable[[str], str | None]
+
+
+@dataclass(frozen=True)
+class ParserSelection:
+    """A resolver can attach additional information to its selection."""
+
+    parser: str | None
+
+
+Resolver = Callable[[str], str | ParserSelection | None]
 
 
 class NameRegistry(Generic[T]):
@@ -27,6 +38,7 @@ class NameRegistry(Generic[T]):
         self._origins: dict[str, str] = {}
         self._model_origins: dict[str, str] = {}
         self._resolvers: dict[str, Resolver] = {}
+        self._load_lock = RLock()
         self._loaded = self._loading = False
 
     def _builtin(self, origin: str) -> bool:
@@ -87,15 +99,33 @@ class NameRegistry(Generic[T]):
                 self._resolvers[key] = resolver
 
     def load_builtins(self) -> None:
-        if self._loaded or self._loading:
+        if self._loaded:
             return
-        self._loading = True
-        try:
-            for module in self.builtin_modules:
-                import_module(module)
-            self._loaded = True
-        finally:
-            self._loading = False
+        # Other threads must wait for all decorators, even when a built-in
+        # queries the registry recursively during its own import.
+        with self._load_lock:
+            if self._loaded or self._loading:
+                return
+            self._loading = True
+            try:
+                preloaded = any(self._builtin(origin) for origin in self._origins.values())
+                for module in self.builtin_modules:
+                    import_module(module)
+                if preloaded:
+                    # Direct imports (e.g. Inkling's shared grammar) can run a
+                    # decorator before discovery. Keep CLI order independent
+                    # of which parser a caller imported first.
+                    order = {module: i for i, module in enumerate(self.builtin_modules)}
+
+                    def position(name: str) -> int:
+                        module = self._origins.get(name, "").rpartition(".")[0]
+                        return order.get(module, len(order))
+
+                    for name in sorted(self.table, key=position):
+                        self.table[name] = self.table.pop(name)
+                self._loaded = True
+            finally:
+                self._loading = False
 
     def get(self, name: str) -> T | None:
         self.load_builtins()
@@ -114,9 +144,13 @@ class NameRegistry(Generic[T]):
         return model_type in self._resolvers
 
     def resolve(self, model_type: str, model_path: str) -> str | None:
+        return self.resolve_selection(model_type, model_path).parser
+
+    def resolve_selection(self, model_type: str, model_path: str) -> ParserSelection:
         self.load_builtins()
         resolver = self._resolvers.get(model_type)
-        return self.model_type_names.get(model_type) if resolver is None else resolver(model_path)
+        value = self.model_type_names.get(model_type) if resolver is None else resolver(model_path)
+        return value if isinstance(value, ParserSelection) else ParserSelection(value)
 
     def origin(self, name: str) -> str:
         self.load_builtins()
@@ -130,6 +164,9 @@ class NameRegistry(Generic[T]):
         self, entries: Mapping[str, T] | None = None, *, fresh: bool = False
     ) -> Iterator["NameRegistry[T]"]:
         """Temporarily register test entries, optionally replaying built-in imports."""
+        # Do not leave newly imported modules cached with their entries removed.
+        if not fresh:
+            self.load_builtins()
         tables = (
             self.table,
             self.model_type_names,

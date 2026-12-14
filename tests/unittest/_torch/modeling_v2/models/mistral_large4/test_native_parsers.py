@@ -19,10 +19,8 @@ import re
 import pytest
 from test_common.mistral_tekken import load_tekken
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    MistralLarge4ReasoningParser,
-    ReasoningParserFactory,
-)
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning.mistral_large_4 import MistralLarge4ReasoningParser
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.chat_utils import make_tool_call_id
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam

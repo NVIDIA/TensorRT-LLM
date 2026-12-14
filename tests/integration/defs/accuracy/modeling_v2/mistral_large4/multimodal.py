@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw
 
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import SchedulingParams
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.sampling_params import GuidedDecodingParams
 
 # Output tokens per question: room for the reasoning block that precedes every answer at

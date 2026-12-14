@@ -434,7 +434,7 @@ def _call_tag(tool: Tool) -> st.TagFormat:
     )
 
 
-@register_serving_extension(model_types=("kimi_k31",), reasoning_parsers=("kimi_k31",))
+@register_serving_extension(model_types=("kimi_k31",))
 class K31ServingExtension(KimiK3ServingExtension):
     """Kimi K3's serving semantics for kimi_k31 chat requests, with a grammar for required tool calls."""
 

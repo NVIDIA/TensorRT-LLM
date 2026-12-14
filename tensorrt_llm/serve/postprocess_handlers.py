@@ -17,6 +17,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, List, Literal, Optional, Set, Tuple, Union
 
+from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
+                                           ReasoningParserFactory,
+                                           ReasoningParserResult)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.responses_utils import ResponsesStreamingProcessor
 from tensorrt_llm.serve.responses_utils import \
@@ -32,9 +35,6 @@ from ..llmapi.disagg_utils import (get_usage_tokens_from_ctx,
                                    rewrite_usage_response_from_ctx)
 from ..llmapi.engine_client.result import (CompletionOutput, Logprob,
                                            TokenLogprobs)
-from ..llmapi.reasoning_parser import (BaseReasoningParser,
-                                       ReasoningParserFactory,
-                                       ReasoningParserResult)
 from ..llmapi.tokenizer import TransformersTokenizer
 # yapf: disable
 from .chat_utils import make_tool_call_id

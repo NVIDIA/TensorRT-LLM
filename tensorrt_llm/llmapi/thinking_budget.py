@@ -147,7 +147,7 @@ def add_thinking_budget_logits_processor(
     if sampling_params.thinking_token_budget is None:
         return
 
-    from .reasoning_parser import ReasoningParserFactory
+    from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
     # Reused sampling parameters may already carry a processor for a different parser.
     parser = (

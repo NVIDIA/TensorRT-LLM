@@ -89,6 +89,46 @@ SHIM_ROWS = tuple(
 )
 
 
+_REASONING_EXPORTS = {
+    "base": ("ReasoningParserResult", "BaseReasoningParser", "IdentityReasoningParser"),
+    "deepseek_r1": ("DeepSeekR1Parser",),
+    "glm": ("GlmReasoningParser",),
+    "qwen4": ("Qwen4ReasoningParser",),
+    "qwen3_5": ("Qwen35ReasoningParser",),
+    "deepseek_v4": ("DeepSeekV4ReasoningParser",),
+    "deepseek_v41": ("DeepSeekV41ReasoningParser",),
+    "poolside_v1": ("PoolsideV1ReasoningParser",),
+    "minimax_m3": ("MiniMaxM3ReasoningParser",),
+    "nemotron_v3": ("NemotronV3ReasoningParser",),
+    "gemma4": ("Gemma4ReasoningParser",),
+    "kimi_k2": ("KimiK2ReasoningParser",),
+    "kimi_k3": ("KimiK3ReasoningParser",),
+    "beam_harmony_text": ("BeamHarmonyTextParser",),
+    "kimi_k31": ("KimiK31ReasoningParser",),
+    "mistral_large_4": ("MistralLarge4ReasoningParser",),
+    "musespark": ("MuseSparkReasoningParser",),
+    "inkling": ("InklingReasoningParser",),
+    "resolvers": ("DEEPSEEK_R1_ONLY_MODEL_TYPES", "AutoReasoningParserResult"),
+    "registry": (
+        "register_reasoning_parser",
+        "ReasoningParserFactory",
+        "MODEL_TYPE_TO_REASONING_PARSER",
+        "detect_auto_reasoning_parser",
+        "resolve_auto_reasoning_parser",
+    ),
+}
+SHIM_ROWS += tuple(
+    ShimRow(
+        "tensorrt_llm.llmapi.reasoning_parser",
+        name,
+        f"tensorrt_llm.llmapi.reasoning.{module}",
+        "a future release",
+    )
+    for module, names in _REASONING_EXPORTS.items()
+    for name in names
+)
+
+
 def test_pure_shims() -> None:
     modules = {row.old_module for row in SHIM_ROWS}
     root = REPO_ROOT / "tensorrt_llm/serve/tool_parser"

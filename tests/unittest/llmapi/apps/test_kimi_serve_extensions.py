@@ -26,6 +26,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.serve.extensions.kimi_k3 import (
     dynamic_tool_dicts,
     enforce_kimi_param_policy,
@@ -494,7 +495,7 @@ class TestKimiGenericThinkingKwargs:
         ]
 
     def test_thinking_off_is_parsed_as_an_answer_from_the_start(self) -> None:
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         req = self.apply(chat_template_kwargs={"enable_thinking": False})
         parser = ReasoningParserFactory.create_reasoning_parser("kimi_k3", req.chat_template_kwargs)
@@ -604,7 +605,7 @@ class TestKimiResponseFormatGuidedDecoding:
 
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="kimi_k3",
+            structured_output_format=ReasoningParserFactory.structured_output_format("kimi_k3"),
             chat_template_kwargs={"thinking": True},
         )
         stag = json.loads(params.structural_tag)
@@ -620,7 +621,7 @@ class TestKimiResponseFormatGuidedDecoding:
 
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="kimi_k3",
+            structured_output_format=ReasoningParserFactory.structured_output_format("kimi_k3"),
             chat_template_kwargs={"thinking": False},
         )
         assert params.structural_tag is None

@@ -14,7 +14,7 @@
 # limitations under the License.
 """Serving extension for Qwen3.8 checkpoints (``qwen3_5_moe_text`` and Jinja ``qwen4_exp``)."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
@@ -72,26 +72,12 @@ def apply_qwen38_chat_extensions(request: ChatCompletionRequest) -> None:
 
 @register_serving_extension(
     model_types=("qwen3_5_moe_text",),
-    reasoning_parsers=("qwen3_5",),
 )
 class Qwen38ServingExtension(ServingExtension):
-    """Reasoning-effort forwarding and structured-output placement for Qwen3.8."""
+    """Reasoning-effort forwarding for Qwen3.8."""
 
     def normalize_reasoning_effort(self, effort: str) -> Optional[str]:
         return normalize_qwen38_effort(effort)
-
-    def structured_output_format(
-        self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
-    ) -> Optional[Dict[str, Any]]:
-        if (chat_template_kwargs or {}).get("enable_thinking") is False:
-            return None
-        return {
-            "type": "sequence",
-            "elements": [
-                {"type": "tag", "begin": "", "content": {"type": "any_text"}, "end": "</think>"},
-                content,
-            ],
-        }
 
     def apply_chat_extensions(self, request: ChatCompletionRequest) -> None:
         apply_qwen38_chat_extensions(request)

@@ -16,11 +16,11 @@
 
 import importlib
 import random
-import sys
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import MuseSparkReasoningParser, ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
 
 pytestmark = pytest.mark.cpu_only
 
@@ -479,27 +479,15 @@ def test_musespark_registry_and_flag():
     assert isinstance(musespark_make_parser(), MuseSparkReasoningParser)
 
 
-def test_importing_the_model_module_first_registers_the_parser(monkeypatch):
-    """Importing the parser's own module first still registers it.
+def test_importing_the_model_module_first_registers_the_parser():
+    from tensorrt_llm.llmapi.reasoning import REASONING_PARSERS
 
-    The registry imports the model module and the model module imports the
-    registry, so whichever is imported second sees the other half-initialized.
-    """
-    import tensorrt_llm.llmapi
-    import tensorrt_llm.llmapi.reasoning
+    with REASONING_PARSERS.isolated(fresh=True):
+        expected_order = list(ReasoningParserFactory.keys())
 
-    for name in ("tensorrt_llm.llmapi.reasoning_parser", "tensorrt_llm.llmapi.reasoning.musespark"):
-        monkeypatch.delitem(sys.modules, name)
-    # The parent packages cache the submodules as attributes; restore those too.
-    monkeypatch.setattr(
-        tensorrt_llm.llmapi, "reasoning_parser", tensorrt_llm.llmapi.reasoning_parser
-    )
-    monkeypatch.setattr(
-        tensorrt_llm.llmapi.reasoning, "musespark", tensorrt_llm.llmapi.reasoning.musespark
-    )
-
-    model_module = importlib.import_module("tensorrt_llm.llmapi.reasoning.musespark")
-    registry = sys.modules["tensorrt_llm.llmapi.reasoning_parser"]
-    parser_cls = model_module.MuseSparkReasoningParser
-    assert registry.ReasoningParserFactory._parsers["musespark"][0] is parser_cls
-    assert registry.MuseSparkReasoningParser is parser_cls
+    with REASONING_PARSERS.isolated(fresh=True):
+        model_module = importlib.import_module("tensorrt_llm.llmapi.reasoning.musespark")
+        parser_cls = model_module.MuseSparkReasoningParser
+        assert ReasoningParserFactory._parsers["musespark"][0] is parser_cls
+        assert isinstance(ReasoningParserFactory.create_reasoning_parser("musespark"), parser_cls)
+        assert list(ReasoningParserFactory.keys()) == expected_order
