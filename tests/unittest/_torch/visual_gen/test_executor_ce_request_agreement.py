@@ -30,9 +30,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnre
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize(
-    "failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce"]
-)
+@pytest.mark.parametrize("failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce"])
 def test_request_waits_for_peer_completion_before_publishing(
     monkeypatch: pytest.MonkeyPatch, failure_stage: str
 ) -> None:
