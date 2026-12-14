@@ -46,7 +46,8 @@ def test_mtp_greedy_matches_ordinary_decode(
             sampling = SamplingParams(
                 temperature=0,
                 top_k=1,
-                max_tokens=12,
+                max_tokens=48,
+                ignore_eos=True,
                 return_perf_metrics=speculative_config is not None,
             )
             output = llm.generate(tokens, sampling).outputs[0]
@@ -63,5 +64,5 @@ def test_mtp_greedy_matches_ordinary_decode(
     mtp = generate(MTPDecodingConfig(max_draft_len=2))
     assert mtp.request_perf_metrics is not None
     assert mtp.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens > 0
-    assert len(ordinary.token_ids) >= 8
+    assert len(ordinary.token_ids) == 48
     assert mtp.token_ids == ordinary.token_ids

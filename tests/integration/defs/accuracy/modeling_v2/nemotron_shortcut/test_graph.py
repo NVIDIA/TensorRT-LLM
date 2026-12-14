@@ -11,11 +11,14 @@ import torch
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import BF16_MEMORY_MIB, shortcut_text_engine
 
 # Reuse the probability-ratio bound from the Nano prefill-graph test and
 # ray_orchestrator/multi_gpu/test_accuracy_with_allreduce_strategy.py.
 _LOGPROB_TOLERANCE = 2.30
+# A greedy-token flip on a captured decode step is only excused when both runs
+# rate the competing tokens within 1.0 nat (~2.7x probability ratio).
+_NEAR_TIE_LOGPROB_GAP = 1.0
 
 
 def _compare_decode_outputs(
@@ -24,16 +27,19 @@ def _compare_decode_outputs(
     actual_ids: list[int],
     actual_logits: torch.Tensor,
 ) -> dict[str, float]:
+    assert len(expected_ids) > 0
     assert len(actual_ids) == len(expected_ids)
     assert actual_logits.shape == expected_logits.shape
     assert actual_logits.shape[0] == len(actual_ids)
     assert actual_logits.dtype == expected_logits.dtype
     assert torch.equal(torch.isfinite(actual_logits), torch.isfinite(expected_logits))
+    # Step 0 comes from eager prefill in both engines; CUDA graph replay begins at step 1.
+    assert actual_ids[0] == expected_ids[0]
     expected_all = expected_logits.float().log_softmax(-1)
     actual_all = actual_logits.float().log_softmax(-1)
     # Native attention may select different reduction geometry during capture, so a
-    # greedy step may pick the other of two near-tied tokens. Steps up to the first
-    # differing token share their prefix and are compared; later steps are not.
+    # captured decode step may pick the other of two near-tied tokens. Steps up to
+    # the first differing token share their prefix and are compared; later steps are not.
     first_diff = next(
         (step for step, (e, a) in enumerate(zip(expected_ids, actual_ids)) if e != a),
         len(expected_ids),
@@ -41,8 +47,8 @@ def _compare_decode_outputs(
     if first_diff < len(expected_ids):
         eager, replay = expected_ids[first_diff], actual_ids[first_diff]
         eager_step, replay_step = expected_all[first_diff], actual_all[first_diff]
-        assert eager_step[eager] - eager_step[replay] < _LOGPROB_TOLERANCE
-        assert replay_step[replay] - replay_step[eager] < _LOGPROB_TOLERANCE
+        assert (eager_step[eager] - eager_step[replay]).abs() < _NEAR_TIE_LOGPROB_GAP
+        assert (replay_step[replay] - replay_step[eager]).abs() < _NEAR_TIE_LOGPROB_GAP
     steps = min(first_diff + 1, len(expected_ids))
     rows = torch.arange(steps)
     tokens = torch.tensor(expected_ids[:steps])
@@ -66,7 +72,14 @@ def _compare_decode_outputs(
 
 
 @pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param("bf16", marks=pytest.mark.skip_less_device_memory(BF16_MEMORY_MIB)),
+        "mxfp8",
+        "nvfp4",
+    ],
+)
 def test_decode_graph_replay_matches_eager(
     model_root: Path,
     precision: str,

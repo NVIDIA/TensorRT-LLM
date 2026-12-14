@@ -1,14 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import math
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import rms_norm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import routing_weights
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 
 
 @pytest.mark.cpu_only
@@ -32,7 +39,7 @@ def test_branch_norm_rounds_before_applying_weight():
     torch.testing.assert_close(rms_norm(x, weight, 1e-6), expected, atol=0, rtol=0)
 
 
-def _text_config(**overrides):
+def _text_config(**overrides: object) -> NemotronShortcutTextConfig:
     from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 
     settings = dict(
@@ -63,12 +70,45 @@ def _text_config(**overrides):
     return NemotronShortcutTextConfig(**settings)
 
 
+@pytest.mark.cpu_only
+def test_graph_decode_comparator_guards_near_tie_flips(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    from pathlib import Path
+
+    defs_root = Path(__file__).resolve().parents[5] / "integration/defs"
+    monkeypatch.syspath_prepend(str(defs_root))
+    graph_mod = importlib.import_module("accuracy.modeling_v2.nemotron_shortcut.test_graph")
+    compare = graph_mod._compare_decode_outputs
+
+    # Step 0 agrees, step 1 flips between genuinely near-tied tokens (gap 0.2 < 1.0).
+    eager_logits = torch.tensor(
+        [[5.0, 0.0, 0.0], [1.2, 1.0, -5.0], [0.0, 0.0, 5.0]], dtype=torch.bfloat16
+    )
+    replay_logits = torch.tensor(
+        [[5.0, 0.0, 0.0], [1.0, 1.2, -5.0], [5.0, 0.0, 0.0]], dtype=torch.bfloat16
+    )
+    metrics = compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits)
+    assert metrics["matching_tokens"] == 1
+
+    # A full preference reversal ([2, 0] vs [0, 2]) must fail even though its
+    # log-probability gap (2.0) is below the broader cross-run _LOGPROB_TOLERANCE (2.30).
+    reversal_eager = torch.tensor([[5.0, 0.0], [2.0, 0.0]], dtype=torch.bfloat16)
+    reversal_replay = torch.tensor([[5.0, 0.0], [0.0, 2.0]], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        compare([0, 0], reversal_eager, [0, 1], reversal_replay)
+
+    # Step 0 comes from eager prefill in both runs, so a near-tie flip there must fail.
+    step0_eager = torch.tensor([[1.1, 1.0], [5.0, 0.0]], dtype=torch.bfloat16)
+    step0_replay = torch.tensor([[1.0, 1.1], [5.0, 0.0]], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        compare([0, 0], step0_eager, [1, 0], step0_replay)
+
+
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="requires SM100, SM103 or SM107",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()}",
 )
-def test_deterministic_stream_reads_ignore_cobatched_rows(monkeypatch):
+def test_deterministic_stream_reads_ignore_cobatched_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
     from tensorrt_llm.mapping import Mapping
@@ -85,17 +125,18 @@ def test_deterministic_stream_reads_ignore_cobatched_rows(monkeypatch):
     factors = torch.sigmoid(torch.randn(core.streams, device="cuda", generator=gen))
     weight = torch.randn(width, device="cuda", generator=gen).bfloat16()
     batched = core._read_streams(streams, factors, weight)
+    expected = rms_norm(torch.matmul(factors, streams).to(weight.dtype), weight, core.eps)
+    torch.testing.assert_close(batched, expected, rtol=2e-2, atol=2e-2)
     for row in range(streams.shape[0]):
         single = core._read_streams(streams[row : row + 1], factors, weight)
         assert torch.equal(batched[row : row + 1], single)
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="requires SM100, SM103 or SM107",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()}",
 )
-def test_fixed_rows_logits_ignore_cobatched_rows():
+def test_fixed_rows_logits_ignore_cobatched_rows() -> None:
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
         FixedRowsLogitsProcessor,
     )
@@ -104,12 +145,16 @@ def test_fixed_rows_logits_ignore_cobatched_rows():
     head = torch.nn.Linear(4096, 32768, bias=False, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         head.weight.copy_(torch.randn(head.weight.shape, device="cuda", generator=gen) * 0.02)
-        hidden = torch.randn(16, 4096, device="cuda", generator=gen).bfloat16()
+        # More than 128 rows exercises both multi-chunk concatenation and tail padding.
+        hidden = torch.randn(135, 4096, device="cuda", generator=gen).bfloat16()
         processor = FixedRowsLogitsProcessor()
         batched = processor(hidden, head, None, True)
-        for row in range(hidden.shape[0]):
+        torch.testing.assert_close(batched, head(hidden).float(), rtol=2e-2, atol=2e-2)
+        for row in (0, 1, 15, 127, 128, 134):
             single = processor(hidden[row : row + 1], head, None, True)
             assert torch.equal(batched[row : row + 1], single)
+            single_1d = processor(hidden[: row + 1], head, None, False)
+            assert torch.equal(batched[row], single_1d)
 
 
 @pytest.mark.cpu_only
@@ -171,7 +216,6 @@ def test_build_manifest_reassembles_every_rank_shard(monkeypatch, tmp_path):
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
@@ -180,30 +224,7 @@ def test_build_manifest_reassembles_every_rank_shard(monkeypatch, tmp_path):
     )
     from tensorrt_llm.mapping import Mapping
 
-    cfg = NemotronShortcutTextConfig(
-        dtype=torch.bfloat16,
-        vocab_size=128,
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=1,
-        head_dim=64,
-        index_topk=16,
-        index_head_dim=64,
-        gdp_num_heads=4,
-        gdp_num_groups=4,
-        gdp_head_dim=32,
-        gdp_key_head_dim=128,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        moe_intermediate_size=64,
-        moe_shared_expert_intermediate_size=64,
-        moe_latent_size=32,
-        block_types=["shortcut_moe_attn", "shortcut_moe_gdp"],
-        residual_in_fp32=True,
-        moe_router_bias_space="logit",
-        gdp_g_clamp_value=20.0,
-    )
+    cfg = _text_config(block_types=["shortcut_moe_attn", "shortcut_moe_gdp"])
     monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
     monkeypatch.setattr(
         torch.cuda,
@@ -328,9 +349,8 @@ def test_prefill_retains_the_clamped_state():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="requires SM100, SM103 or SM107 NVFP4 paged attention",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()} NVFP4 paged attention",
 )
 def test_native_nvfp4_kv_continuation_across_pages():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan

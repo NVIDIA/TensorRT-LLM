@@ -22,6 +22,7 @@ from ..._router_index import (
     recurrent_state_specs,
     routes,
 )
+from . import archs
 from .deployment import check_vision_config
 from .expert_placement import placement_slots
 
@@ -43,13 +44,14 @@ _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
 }
 
 
-_FULL_HBM_GIB = 256
-
-
-def _device_memory_gib() -> float | None:
-    if not torch.cuda.is_available():
-        return None
+def _device_memory_gib() -> float:
     return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
+
+
+def _fits_full_layouts(capability: tuple[int, int]) -> bool:
+    return capability != archs.SM_100 and (
+        capability != archs.SM_107 or _device_memory_gib() >= archs.MIN_FULL_LAYOUT_GIB
+    )
 
 
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
@@ -58,8 +60,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
 
     cfg = model_config.pretrained_config
     mapping = model_config.mapping
-    if compute_capability not in ((10, 0), (10, 3), (10, 7)):
-        raise NoTarget("The text decoder requires SM100, SM103 or SM107.")
+    if not archs.served(compute_capability):
+        raise NoTarget(f"The text decoder requires {archs.served_names()}.")
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget("Nemotron Shortcut requires attn_backend='TRTLLM'.")
     if llm_args.torch_compile_config is not None:
@@ -96,24 +98,24 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if model_config.torch_dtype != torch.bfloat16:
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
-    memory = _device_memory_gib() if compute_capability == (10, 7) else None
-    if compute_capability == (10, 0) or (memory is not None and memory < _FULL_HBM_GIB):
-        # With GB200 HBM, or on SM107 parts with less than 256 GiB, the checkpoint weights
-        # need two ranks for NVFP4 and four for MXFP8.
+    if not _fits_full_layouts(compute_capability):
+        # With GB200 HBM, or on SM107 parts with less than MIN_FULL_LAYOUT_GIB, the
+        # checkpoint weights need two ranks for NVFP4 and four for MXFP8.
+        min_gib = archs.MIN_FULL_LAYOUT_GIB
         if quant is None:
             raise NoTarget(
-                "The BF16 Nemotron Shortcut checkpoint requires four SM103 or SM107 GPUs "
-                "with at least 256 GiB of memory each."
+                f"The BF16 Nemotron Shortcut checkpoint requires four SM103 or SM107 GPUs "
+                f"with at least {min_gib} GiB of memory each."
             )
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
             raise NoTarget(
-                "The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100 or on "
-                "SM107 parts with less than 256 GiB of memory."
+                f"The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100 or on "
+                f"SM107 parts with less than {min_gib} GiB of memory."
             )
         if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 2:
             raise NoTarget(
-                "The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100 or "
-                "on SM107 parts with less than 256 GiB of memory."
+                f"The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100 or "
+                f"on SM107 parts with less than {min_gib} GiB of memory."
             )
     kv_quant = engine_kv_cache_quant_algo(model_config, llm_args)
     if kv_quant is not None and (

@@ -10,6 +10,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextCo
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing as routing_module
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
@@ -308,25 +309,31 @@ def test_rejects_unsupported_cache_layout(kwargs, requirement) -> None:
 
 
 @pytest.mark.parametrize(
-    "quant,world,moe_tp,admitted",
+    "quant,world,moe_tp,expected_dir,match",
     [
-        (None, 4, 2, False),
-        (QuantAlgo.MXFP8, 2, 2, False),
-        (QuantAlgo.MXFP8, 4, 2, True),
-        (QuantAlgo.MIXED_PRECISION, 1, 1, False),
-        (QuantAlgo.MIXED_PRECISION, 2, 2, True),
+        (None, 4, 2, None, "BF16 Nemotron Shortcut checkpoint requires"),
+        (QuantAlgo.MXFP8, 2, 2, None, "MXFP8 Nemotron Shortcut checkpoint requires"),
+        (QuantAlgo.MXFP8, 4, 2, "mxfp8__sm_10x__default", None),
+        (QuantAlgo.MIXED_PRECISION, 1, 1, None, "NVFP4 Nemotron Shortcut checkpoint requires"),
+        (QuantAlgo.MIXED_PRECISION, 2, 2, "nvfp4__sm_10x__default", None),
     ],
 )
 def test_sm107_parts_under_256gib_take_gb200_layouts(
-    monkeypatch: pytest.MonkeyPatch, quant, world, moe_tp, admitted
+    monkeypatch: pytest.MonkeyPatch,
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    expected_dir: str | None,
+    match: str | None,
 ) -> None:
     monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: 165.0)
     kv = QuantAlgo.NVFP4 if quant == QuantAlgo.MIXED_PRECISION else None
     options = dict(state="float32" if kv else "auto", kv_cache_quant_algo=kv, capability=(10, 7))
-    if admitted:
-        _route(quant, world, moe_tp, **options)
+    if expected_dir is not None:
+        target = _route(quant, world, moe_tp, **options)
+        assert target.__module__.split(".")[-2] == expected_dir
     else:
-        with pytest.raises(NoTarget, match="checkpoint requires"):
+        with pytest.raises(NoTarget, match=match):
             _route(quant, world, moe_tp, **options)
 
 
@@ -477,3 +484,11 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
+
+
+def test_served_archs_sets_agree() -> None:
+    assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {arch.value for arch in archs.SERVED_ARCHS}
+    assert archs.SERVED_SMS == tuple(a * 10 + b for a, b in sorted(archs.SERVED))
+    assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SERVED_SMS)
+    assert archs.served(archs.SM_107) and not archs.served((9, 0))
+    assert archs.served_names() == "SM100, SM103 or SM107"

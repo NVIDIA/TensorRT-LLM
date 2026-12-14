@@ -8,10 +8,13 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends import AttentionMetadata
 
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
@@ -32,6 +35,8 @@ from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
+
+_FIXED_LAUNCH_ROWS = 128
 
 _CALL_CONSTANTS = dict(
     output_sf=None,
@@ -163,10 +168,17 @@ class ShortcutDecoder(DecoderModel):
         self.tp_group = list(mapping.tp_group)
         self.deterministic_allreduce = force_all_reduce_deterministic()
         # A request's output is independent of the requests batched with it only under
-        # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput.
+        # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput, and
+        # FixedRowsLogitsProcessor disables the engine's bounded context-logits workspace so
+        # prompt_logprobs and return_context_logits project all prompt rows at once in FP32.
         # Off by default; enable it when exact independence from co-batched requests is required.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
         self._apply_rows = self._fixed_rows if self.batch_invariant else self._direct_rows
+        # Batched torch.matmul changes its kernel and reduction order with row count on SM107;
+        # the ordered FP32 sum keeps each row independent of its co-batched rows.
+        self._blend_streams = (
+            self._blend_streams_ordered if self.batch_invariant else self._blend_streams_matmul
+        )
         self.tp_reduce = (
             self._identity_reduce
             if self.tp_size == 1
@@ -503,7 +515,7 @@ class ShortcutDecoder(DecoderModel):
             return op(x, *args, **kwargs)
         # GEMM and RMS reductions both change their reduction tree with M.
         # Keep their launch shape identical for single and co-batched tokens.
-        rows_per_launch = 128
+        rows_per_launch = _FIXED_LAUNCH_ROWS
         outputs = []
         for chunk in x.split(rows_per_launch):
             count = chunk.shape[0]
@@ -692,16 +704,20 @@ class ShortcutDecoder(DecoderModel):
         routed = self.mm(self._norm(mixed.to(latent.dtype), p["fc2_norm"]), p["fc2_latent"])
         return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
 
+    @staticmethod
+    def _blend_streams_matmul(streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(factors, streams)
+
+    def _blend_streams_ordered(self, streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        blended = streams[:, 0] * factors[0]
+        for idx in range(1, self.streams):
+            blended = blended + streams[:, idx] * factors[idx]
+        return blended
+
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        if self.batch_invariant:
-            blended = streams[:, 0] * factors[0]
-            for idx in range(1, self.streams):
-                blended = blended + streams[:, idx] * factors[idx]
-        else:
-            blended = torch.matmul(factors, streams)
-        return self._norm(blended.to(weight.dtype), weight)
+        return self._norm(self._blend_streams(streams, factors).to(weight.dtype), weight)
 
     def _norm_reads(
         self,
@@ -872,7 +888,16 @@ class DecodeTarget(_DecoderTarget):
 
 
 class FixedRowsLogitsProcessor(LogitsProcessor):
-    """Project logits in fixed 128-row output-head launches under FORCE_DETERMINISTIC=1."""
+    """Project logits in fixed-row output-head launches under FORCE_DETERMINISTIC=1.
+
+    Pads 1-D and 2-D inputs to ``_FIXED_LAUNCH_ROWS`` rows per launch so the
+    output-head GEMM keeps the same reduction tree regardless of batch size
+    (higher-rank inputs call ``lm_head`` directly). Because variable chunk sizes
+    would break batch invariance, this disables ``ContextLogitsPlan``; steps
+    serving ``prompt_logprobs`` or ``return_context_logits`` materialize all
+    prompt rows in FP32 at once without the bounded workspace or cross-rank OOM
+    coordination.
+    """
 
     def __init__(self) -> None:
         super().__init__(allow_context_logits_plan=False)
@@ -880,14 +905,18 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        lm_head: Any,
-        attn_metadata: Any,
+        lm_head: Callable[[torch.Tensor], torch.Tensor],
+        attn_metadata: AttentionMetadata | None,
         return_context_logits: bool = False,
         *,
         keep_lm_head_dtype: bool = False,
     ) -> torch.Tensor:
         def head(rows: torch.Tensor) -> torch.Tensor:
-            return ShortcutDecoder._fixed_rows(lm_head, rows) if rows.ndim == 2 else lm_head(rows)
+            if rows.ndim == 2:
+                return ShortcutDecoder._fixed_rows(lm_head, rows)
+            if rows.ndim == 1:
+                return ShortcutDecoder._fixed_rows(lm_head, rows.unsqueeze(0)).squeeze(0)
+            return lm_head(rows)
 
         return super().forward(
             hidden_states,
@@ -920,6 +949,17 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         )
         if self.model.batch_invariant:
             self.logits_processor = FixedRowsLogitsProcessor()
+            if (
+                not self.model.mtp_enabled
+                and not model_config.mapping.enable_attention_dp
+                and not self.lm_head.has_any_quant
+            ):
+                logger.warning_once(
+                    "FORCE_DETERMINISTIC=1: Nemotron Shortcut projects the context logits of "
+                    "a step's prompt rows at once, in FP32, without the bounded context-logits "
+                    "workspace; leave room for them with kv_cache_config.free_gpu_memory_fraction.",
+                    key="shortcut_deterministic_context_logits",
+                )
         self.lora_owner = ShortcutLoraOwner(
             module_path="model",
             head_size=self.model.head_dim,

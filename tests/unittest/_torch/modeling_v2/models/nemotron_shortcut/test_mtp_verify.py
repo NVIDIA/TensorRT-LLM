@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import gdp_mixer
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
@@ -151,9 +152,8 @@ def test_gdp_verify_promotes_each_requests_accepted_prefix():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="requires SM100, SM103 or SM107 token-sparse index kernels",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()} token-sparse index kernels",
 )
 @pytest.mark.parametrize("case", ["over_topk", "short", "short_mixed"])
 def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
