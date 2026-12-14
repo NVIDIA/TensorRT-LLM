@@ -39,7 +39,7 @@ def _sa_common_config(disable_overlap_scheduler: bool, use_cuda_graph: bool) -> 
 
 @pytest.fixture(scope="module")
 def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
-    """Compute greedy reference outputs once for (overlap, cuda_graph) combinations."""
+    """Compute greedy reference outputs once for (disable_overlap, use_cuda_graph) combinations."""
     total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     if total_mem_gb < 20:
         pytest.skip("Not enough memory to load target model")
@@ -49,6 +49,7 @@ def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
         patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         for disable_overlap in (False, True):
             llm_ref = LLM(**_sa_common_config(disable_overlap, use_cuda_graph=True))
+            graphs = None
             try:
                 graphs = llm_ref._executor.engine.model_engine._runner._graphs
                 refs[(disable_overlap, True)] = [
@@ -58,8 +59,8 @@ def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
                     refs[(disable_overlap, False)] = [
                         r.outputs[0].text for r in llm_ref.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
                     ]
-                graphs = None
             finally:
+                graphs = None
                 llm_ref.shutdown()
                 del llm_ref
                 gc.collect(2)
@@ -67,19 +68,11 @@ def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
     return refs
 
 
-def _collect_iter_stats(llm: LLM) -> list[dict]:
-    """Drain iteration stats as dicts in single-process mode (via fetch_stats)."""
-    return [
-        entry.to_dict() if hasattr(entry, "to_dict") else entry
-        for entry in llm._executor.fetch_stats()
-    ]
-
-
 def _verify_sa_outputs(
-    generated_text_spec: list[str],
+    results_spec: list,
     generated_text_ref: list[str],
-    stats: list[dict],
 ) -> None:
+    generated_text_spec = [r.outputs[0].text for r in results_spec]
     for i, (text_spec, text_ref) in enumerate(
         zip(generated_text_spec, generated_text_ref, strict=True)
     ):
@@ -88,39 +81,34 @@ def _verify_sa_outputs(
             f"Spec: {text_spec}\nRef: {text_ref}"
         )
 
-    iterations_with_spec = [
-        stat["specDecodingStats"]
-        for stat in stats
-        if "specDecodingStats" in stat and stat["specDecodingStats"].get("numDraftTokens", 0) > 0
-    ]
-    assert len(iterations_with_spec) > 0, (
-        f"SA should have iterations with specDecodingStats. "
-        f"Got {len(stats)} total stats but 0 with draft tokens."
-    )
+    total_draft = 0
+    total_accepted = 0
+    for r in results_spec:
+        perf = r.outputs[0].request_perf_metrics
+        assert perf is not None and perf.speculative_decoding is not None, (
+            "Expected per-request speculative_decoding perf metrics with return_perf_metrics=True"
+        )
+        total_draft += perf.speculative_decoding.total_draft_tokens
+        total_accepted += perf.speculative_decoding.total_accepted_draft_tokens
 
-    total_draft = sum(s["numDraftTokens"] for s in iterations_with_spec)
-    total_accepted = sum(s["numAcceptedTokens"] for s in iterations_with_spec)
     assert total_draft > 0, "SA should produce draft tokens"
     assert total_accepted > 0, (
         f"SA should accept some draft tokens. "
         f"Got {total_accepted} accepted out of {total_draft} drafted"
-    )
-    assert any(s["acceptanceLength"] > 1.0 for s in iterations_with_spec), (
-        "Expected at least one iteration with acceptanceLength > 1 for repetitive pattern"
     )
 
 
 # Test parameter combinations:
 # - disable_overlap_scheduler: Controls scheduler mode (False=overlap enabled)
 # - max_matching_ngram_size: SA matching mode (2=fixed size, -1=longest match)
-# - exercise_cuda_graph: True tests both CUDA graph and eager via no_cuda_graph() on one engine
+# - use_cuda_graph: True tests both CUDA graph and eager via no_cuda_graph() on one engine
 #
 # NOTE: FLASHINFER target decode supports multiple queries per request, but
 # non-shared one-engine modes still require a separate draft KV cache. The
 # draft KV metadata/manager swap is currently implemented only for TRTLLM
 # attention. Shared-target-KV modes use a separate FlashInfer metadata view.
 @pytest.mark.parametrize(
-    "disable_overlap_scheduler,max_matching_ngram_size,exercise_cuda_graph",
+    "disable_overlap_scheduler,max_matching_ngram_size,use_cuda_graph",
     [
         (False, 2, True),
         (True, 2, True),
@@ -132,14 +120,14 @@ def test_llama_sa(
     llama_sa_ref_outputs: dict[tuple[bool, bool], list[str]],
     disable_overlap_scheduler: bool,
     max_matching_ngram_size: int,
-    exercise_cuda_graph: bool,
-):
+    use_cuda_graph: bool,
+) -> None:
     """Test SA (Suffix Automaton) speculative decoding correctness and acceptance rate.
 
     Verifies:
     1. Speculative decoding produces identical results to baseline
     2. SA drafting produces draft tokens that get accepted
-    3. Multi-token acceptance occurs (acceptanceLength > 1)
+    3. Per-pass acceptance holds in both CUDA-graph and eager modes
     """
     spec_config = SADecodingConfig(
         max_draft_len=4,
@@ -149,41 +137,30 @@ def test_llama_sa(
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         llm_spec = LLM(
-            **_sa_common_config(disable_overlap_scheduler, use_cuda_graph=exercise_cuda_graph),
+            **_sa_common_config(disable_overlap_scheduler, use_cuda_graph=use_cuda_graph),
             speculative_config=spec_config,
         )
+        graphs = None
         try:
-            if exercise_cuda_graph:
+            if use_cuda_graph:
                 graphs = llm_spec._executor.engine.model_engine._runner._graphs
                 results_graph = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
-                text_graph = [r.outputs[0].text for r in results_graph]
-                stats_graph = _collect_iter_stats(llm_spec)
                 with graphs.no_cuda_graph():
                     results_eager = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
-                    text_eager = [r.outputs[0].text for r in results_eager]
-                    stats_eager = _collect_iter_stats(llm_spec)
-                graphs = None
             else:
-                text_graph = None
-                stats_graph = []
+                results_graph = None
                 results_eager = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
-                text_eager = [r.outputs[0].text for r in results_eager]
-                stats_eager = _collect_iter_stats(llm_spec)
         finally:
+            graphs = None
             llm_spec.shutdown()
             del llm_spec
             gc.collect(2)
             torch.cuda.empty_cache()
 
-    if exercise_cuda_graph:
-        _verify_sa_outputs(
-            text_graph, llama_sa_ref_outputs[(disable_overlap_scheduler, True)], stats_graph
-        )
-    _verify_sa_outputs(
-        text_eager, llama_sa_ref_outputs[(disable_overlap_scheduler, False)], stats_eager
-    )
-
-    torch.cuda.synchronize()
+    if use_cuda_graph:
+        assert results_graph is not None
+        _verify_sa_outputs(results_graph, llama_sa_ref_outputs[(disable_overlap_scheduler, True)])
+    _verify_sa_outputs(results_eager, llama_sa_ref_outputs[(disable_overlap_scheduler, False)])
 
 
 @pytest.mark.cpu_only

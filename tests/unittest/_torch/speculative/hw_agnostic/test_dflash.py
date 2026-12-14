@@ -93,7 +93,7 @@ def test_dflash_qwen3_8b(disable_overlap_scheduler: bool):
     _run_and_check(llm_config)
 
 
-def test_dflash_qwen3_5_4b():
+def test_dflash_qwen3_5_4b() -> None:
     """Test DFlash with Qwen3.5-4B BF16 (overlap scheduler + CUDA graphs + padding)."""
     total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     if total_mem_gb < 20:

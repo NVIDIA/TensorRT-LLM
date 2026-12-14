@@ -36,9 +36,9 @@ PROMPTS = [
 SAMPLING_PARAMS = SamplingParams(max_tokens=32)
 
 
-# TODO: add disable_overlap_scheduler=False
+# User-provided drafters do not support overlap scheduling (support_overlap_scheduler() excludes them).
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
-def test_llama_user_provided(attn_backend: str):
+def test_llama_user_provided(attn_backend: str) -> None:
     """Verify user-provided drafter parity (eager + CUDA graph for TRTLLM, eager for FLASHINFER)."""
     total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     if total_mem_gb < 20:
@@ -48,7 +48,7 @@ def test_llama_user_provided(attn_backend: str):
     max_draft_len = 4
     use_cuda_graph = attn_backend == "TRTLLM"
     kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_tokens=2048)
-    cuda_graph_config = CudaGraphConfig(batch_sizes=[1]) if use_cuda_graph else None
+    cuda_graph_config = CudaGraphConfig(batch_sizes=[1, len(PROMPTS)]) if use_cuda_graph else None
 
     llm_common_config = dict(
         model=llm_models_root() / "llama-3.1-model" / "Meta-Llama-3.1-8B",
@@ -84,32 +84,40 @@ def test_llama_user_provided(attn_backend: str):
         drafter=drafter,
     )
 
+    # Keep the default worker path for FLASHINFER so UserProvidedDecodingConfig drafter pickling
+    # across the worker boundary remains exercised; only TRTLLM uses single-process mode to toggle
+    # no_cuda_graph() on the shared engine.
     with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        if use_cuda_graph:
+            patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
+        graphs = None
         try:
             if use_cuda_graph:
                 graphs = llm_spec._executor.engine.model_engine._runner._graphs
                 spec_graph = [
                     r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
                 ]
+                # Clear the public n-gram pool so the eager pass starts cold like a fresh engine.
+                ngram_pool_manager.pool.clear()
                 with graphs.no_cuda_graph():
                     spec_eager = [
                         r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
                     ]
-                graphs = None
             else:
                 spec_graph = None
                 spec_eager = [
                     r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
                 ]
         finally:
+            graphs = None
             llm_spec.shutdown()
             del llm_spec
             gc.collect(2)
             torch.cuda.empty_cache()
 
         llm_ref = LLM(**llm_common_config)
+        graphs = None
         try:
             if use_cuda_graph:
                 graphs = llm_ref._executor.engine.model_engine._runner._graphs
@@ -118,11 +126,11 @@ def test_llama_user_provided(attn_backend: str):
                     ref_eager = [
                         r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)
                     ]
-                graphs = None
             else:
                 ref_graph = None
                 ref_eager = [r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)]
         finally:
+            graphs = None
             llm_ref.shutdown()
             del llm_ref
             gc.collect(2)
