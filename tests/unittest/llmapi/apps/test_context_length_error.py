@@ -347,6 +347,7 @@ async def test_other_rejections_of_a_streamed_request_are_unchanged(
         assert response.status_code == HTTPStatus.BAD_REQUEST
         assert _body(response)["code"] == 400
         return
+    assert isinstance(response, StreamingResponse)
     frames = []
     with pytest.raises(RequestError):
         async for frame in response.body_iterator:
@@ -355,7 +356,7 @@ async def test_other_rejections_of_a_streamed_request_are_unchanged(
 
 
 def _context_worker_rejection() -> aiohttp.ClientResponseError:
-    return _upstream_error(OpenAIServer.create_error_response(_MSG).body.decode())
+    return _upstream_error(bytes(OpenAIServer.create_error_response(_MSG).body).decode())
 
 
 async def _rejected_by_the_context_worker(req, hooks):
@@ -418,6 +419,8 @@ async def test_disagg_route_keeps_the_400_for_other_requests(request_):
 class _Adaptor(OpenAIDisaggServer):
     """Overrides the handler with one argument, as NeMo-RL's OpenAIDisaggServerAdaptor does."""
 
+    handled: list[Exception]
+
     def _handle_exception(self, exception):
         self.handled.append(exception)
         return super()._handle_exception(exception)
@@ -425,6 +428,7 @@ class _Adaptor(OpenAIDisaggServer):
 
 def _adaptor() -> _Adaptor:
     server = _disagg_server(_Adaptor)
+    assert isinstance(server, _Adaptor)
     server.handled = []
     return server
 
