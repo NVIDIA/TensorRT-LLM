@@ -19,10 +19,12 @@ pytest -sv disaggregated/test_server_start_timeout.py
 
 import asyncio
 import os
+import select
 import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from unittest.mock import MagicMock
 
 import disagg_test_utils
@@ -187,25 +189,47 @@ def test_terminate_reaps_workers_when_session_lookup_fails(monkeypatch) -> None:
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux session cleanup")
 def test_stop_session_children_across_process_groups() -> None:
     """A worker in a separate process group still belongs to the launcher's session."""
-    child = "import os, time; os.setpgrp(); print(os.getpid(), flush=True); time.sleep(10)"
+    child = """
+import os
+os.setpgrp()
+print(os.getpid(), flush=True)
+os.read(0, 1)
+"""
     leader = """
 import subprocess
 import sys
 result = subprocess.run([sys.executable, "-c", sys.argv[1]])
 print(result.returncode, flush=True)
 """
-    with subprocess.Popen(
+    proc = subprocess.Popen(
         [sys.executable, "-c", leader, child],
         start_new_session=True,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
-    ) as proc:
-        assert proc.stdout is not None
-        child_pid = int(proc.stdout.readline())
-        assert os.getpgid(child_pid) == child_pid
-        assert os.getsid(child_pid) == proc.pid
-        disagg_test_utils._stop_session_children({proc.pid})
-        assert proc.wait(timeout=5) == 0
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    child_pid = None
+    with proc.stdout:
+        try:
+            assert select.select([proc.stdout], [], [], 5)[0], "Child did not report its PID"
+            child_pid = int(proc.stdout.readline())
+            assert os.getpgid(child_pid) == child_pid
+            assert os.getsid(child_pid) == proc.pid
+            disagg_test_utils._stop_session_children({proc.pid})
+        finally:
+            # EOF releases the child if the test fails before the launcher reaps it.
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    if child_pid is not None and os.getsid(child_pid) == proc.pid:
+                        os.kill(child_pid, signal.SIGKILL)
+                proc.kill()
+                proc.wait(timeout=5)
+                raise
+        assert proc.returncode == 0
         assert int(proc.stdout.readline()) == -signal.SIGKILL
 
 
