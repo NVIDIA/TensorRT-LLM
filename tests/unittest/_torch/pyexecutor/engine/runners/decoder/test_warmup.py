@@ -30,6 +30,7 @@ from _torch.pyexecutor.engine_test_utils import (
     DummyModel,
     _agreement,
     _capture_tllm_logs,
+    _create_request,
     kv_cache_manager,
 )
 from test_common.interface_checks import mock_target
@@ -1013,7 +1014,7 @@ def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
         (7, 32, [(24, 1), (9, 1), (25, 3)], [1, 0, 0, 0, 1, 1, 0]),
     ],
 )
-def test_gdn_warmup_covers_prefill_specializations_across_ranks(
+def test_gdn_warmup_proposes_shapes_in_order_across_ranks(
     draft_len: int, budget: int, extra: list[tuple[int, int]], budget_votes: list[int]
 ) -> None:
     """A pipeline stage with no local state still participates in the model's warmup."""
@@ -1038,6 +1039,36 @@ def test_gdn_warmup_covers_prefill_specializations_across_ranks(
     assert [c.args[1:] for c in create.call_args_list] == shapes
     assert initial_states == [False, True] + [False] * (len(shapes) - 2)
     assert [c.args[0] for c in gather.call_args_list] == [1, 1, *budget_votes] + [1] * len(shapes)
+
+
+@pytest.mark.cpu_only
+def test_gdn_warmup_builds_mixed_batch_with_seven_drafts() -> None:
+    config = decoder_config(
+        max_batch_size=32, max_num_tokens=144, spec_config=MTPDecodingConfig(max_draft_len=7)
+    )
+    factory = decoder_warmup(config)._dummy_requests
+    cache = SimpleNamespace(
+        is_context_only_cache=False,
+        tokens_per_block=16,
+        get_num_available_tokens=lambda **_: config.max_num_tokens,
+        get_num_free_blocks=lambda: config.max_batch_size,
+        add_dummy_requests=lambda ids, token_nums, **_: [
+            _create_request(n, i) for i, n in zip(ids, token_nums, strict=True)
+        ],
+    )
+    resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache})
+    shapes = GDNMambaMetadata.extra_warmup_shapes(
+        config.max_num_tokens, config.max_total_draft_tokens
+    )
+    mixed = next(shape for shape in shapes if shape.num_gen_requests == 16)
+    batch = factory.create_warmup_request(
+        resources, mixed.num_tokens, mixed.num_gen_requests, least_requests=False
+    )
+
+    assert batch is not None
+    assert len(batch.generation_requests) == 16
+    assert all(len(req.py_draft_tokens) == 7 for req in batch.generation_requests)
+    assert sum(req.py_prompt_len for req in batch.context_requests) == 16
 
 
 @pytest.mark.cpu_only

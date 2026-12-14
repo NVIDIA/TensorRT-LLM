@@ -243,7 +243,15 @@ class Mamba2Metadata:
     def extra_warmup_shapes(
             cls, num_tokens: int,
             max_total_draft_tokens: int) -> list[MambaWarmupShape]:
-        """Return prefill candidates in the same order on all participating ranks."""
+        """Return extra prefill shapes for warmup.
+
+        Args:
+            num_tokens: Capped token budget on this rank.
+            max_total_draft_tokens: Draft token limit per generation request.
+
+        Nonempty lists must have the same length, order and ``check_budget``
+        positions across ranks so budget votes stay aligned.
+        """
         return []
 
     @classmethod
