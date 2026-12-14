@@ -140,6 +140,7 @@ __all__ = [
     "install_oom_reporter",
     "is_device_oom",
     "notify_error",
+    "notify_recovered_oom",
     "release_oom_reporter",
     "report_now",
     "report_log_message",
@@ -1254,6 +1255,53 @@ def notify_error(
     unrelated. With ``background`` the report is built on its own thread;
     see :func:`_report_oom`.
     """
+    _notify_oom(
+        message=message,
+        error=error,
+        owner=owner,
+        background=background,
+        prefix="OUT OF MEMORY",
+    )
+
+
+def notify_recovered_oom(
+    error: BaseException,
+    *,
+    site: str = "",
+    recovery: str = "",
+    owner: object | None = None,
+    background: bool = True,
+) -> None:
+    """Record a device OOM that triggered runtime recovery, using the standard OOM report format.
+
+    Never raises. Emits the same ``out_of_memory`` report, fault-time snapshot,
+    rate limit, and ``TLLM_MEM_MONITOR_DIR`` artifact as :func:`notify_error`,
+    while annotating the headline with the recovery site and action so operators
+    can see both the OOM root cause and that KV-cache borrowing handled it.
+    """
+    details: list[str] = []
+    if site:
+        details.append(f"site={site}")
+    if recovery:
+        details.append(recovery)
+    suffix = f" ({'; '.join(details)})" if details else ""
+    _notify_oom(
+        message=None,
+        error=error,
+        owner=owner,
+        background=background,
+        prefix=f"OUT OF MEMORY [RECOVERED{suffix}]",
+    )
+
+
+def _notify_oom(
+    *,
+    message: str | None,
+    error: BaseException | None,
+    owner: object | None,
+    background: bool,
+    prefix: str,
+) -> None:
     try:
         armed = _armed
         if armed is None or _suspended or (owner is not None and owner is not armed.owner):
@@ -1268,9 +1316,9 @@ def notify_error(
             armed, *_allocation_messages(error if error is not None else text)
         )
         if failed is not None:
-            headline = f"OUT OF MEMORY: {failed.describe()}. Error: {first_line}"
+            headline = f"{prefix}: {failed.describe()}. Error: {first_line}"
         else:
-            headline = f"OUT OF MEMORY: {first_line}"
+            headline = f"{prefix}: {first_line}"
         _report_oom(
             headline,
             armed=armed,
