@@ -186,7 +186,7 @@ def resolve_media_capabilities(
 
     A live registered processor prevents registry-only false positives.
     """
-    # A frontend may load a VLM processor even though engine.v1 accepts only tokens.
+    # The engine.v1 client rejects multimodal input even if the frontend loads a VLM processor.
     if remote_engine_capabilities(llm) is not None:
         return MediaCapabilities({})
     input_processor = getattr(llm, "input_processor", None)

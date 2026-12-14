@@ -259,7 +259,15 @@ def sampling_params_from_request(
     *,
     allowed_guides: frozenset[str] | None = None,
 ) -> SamplingParams:
-    """Translate OpenEngine options, using remote guides when supplied, even if empty."""
+    """Translate OpenEngine generation options into TensorRT-LLM sampling parameters.
+
+    Args:
+        request: The OpenEngine request to translate.
+        guided_backend: Local grammar backend used when allowed_guides is None.
+        allowed_guides: Guide kinds accepted by the remote engine and the adapter.
+            When provided, this set overrides guided_backend. An empty set rejects
+            requests that specify a guide.
+    """
     kwargs: dict[str, Any] = {}
     num_sequences = 1
     provided_fields: set[str] = set()

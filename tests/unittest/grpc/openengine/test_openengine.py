@@ -16,6 +16,7 @@
 
 import asyncio
 import gc
+import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -790,7 +791,10 @@ def test_cli_dispatches_remote_engine_to_openengine(
     import tensorrt_llm.commands.serve as serve_mod
     import tensorrt_llm.grpc.openengine.server as oe_server
 
-    launch_server = Mock()
+    launch_endpoints: list[str | None] = []
+    launch_server = Mock(
+        side_effect=lambda **_: launch_endpoints.append(os.getenv("TLLM_ENGINE_ENDPOINT"))
+    )
     provision = Mock(wraps=serve_mod._provision_kv_cache_pool)
     monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
@@ -817,7 +821,7 @@ def test_cli_dispatches_remote_engine_to_openengine(
         launch_server.assert_not_called()
         return
     assert result.exit_code == 0, result.exception or result.output
-    launch_server.assert_called_once()
+    assert launch_endpoints == [endpoint]
     llm_args = launch_server.call_args.kwargs["llm_args"]
     provision.assert_called_once()
     assert provision.call_args.kwargs["owns_engine"] is False
