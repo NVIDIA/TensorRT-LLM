@@ -15,8 +15,7 @@
 """Collective tests for TokenShardedTP and the token-sharded adapters.
 
 The ``*_gloo`` tests run on CPU (``-m cpu_only``), the ``*_nccl`` tests on GPUs; each test
-runs several checks in one spawn. The file keeps its own spawn harness (``_worker``) so a
-failing rank cannot leave its peers hanging in a collective.
+runs several checks. Gloo uses fresh processes and NCCL uses the shared rank pool.
 
 Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -v
@@ -29,6 +28,7 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 import functools
 import sys
 import traceback
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -90,11 +90,7 @@ def _worker(rank, world_size, backend, test_fn, port):
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
-    if backend == "nccl":
-        torch.cuda.set_device(rank % torch.cuda.device_count())
-        device = torch.device("cuda", torch.cuda.current_device())
-    else:
-        device = torch.device("cpu")
+    device = torch.device("cpu")
     dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
     try:
         test_fn(rank, world_size, device)
@@ -114,10 +110,11 @@ def _worker(rank, world_size, backend, test_fn, port):
     dist.destroy_process_group()
 
 
-def _pool_worker(rank, world_size, test_fn):
+def _pool_worker(
+    rank: int, world_size: int, test_fn: Callable[[int, int, torch.device], None]
+) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     test_fn(rank, world_size, device)
-    dist.barrier()
 
 
 def _run(world_size, test_fn, backend):

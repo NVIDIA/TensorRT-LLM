@@ -3,7 +3,6 @@
 """Shared pytest configuration for the VisualGen unit tests."""
 
 import os
-import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -11,12 +10,9 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-_VISUAL_GEN_DIR = str(Path(__file__).resolve().parent)
-if _VISUAL_GEN_DIR not in sys.path:
-    sys.path.insert(0, _VISUAL_GEN_DIR)
+__extra_import_path__ = ["."]
 
-from multi_gpu._worker_pool import set_test_deadline, shutdown_all  # noqa: E402
-from multi_gpu.conftest import end_of_module  # noqa: E402
+from multi_gpu._worker_pool import end_of_module, reset_cudnn_plans, set_test_deadline, shutdown_all
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
@@ -40,33 +36,13 @@ def disable_cosmos3_guardrails() -> Iterator[None]:
     patcher.undo()
 
 
-@pytest.fixture(scope="session")
-def _visual_gen_cudnn_cache_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Session-stable private XDG cache dir so VisualGen tests never touch the user's
-    cache while keeping ``os.environ["XDG_CACHE_HOME"]`` invariant for worker-pool reuse."""
-    return tmp_path_factory.mktemp("visual_gen_xdg_cache")
-
-
 @pytest.fixture(autouse=True)
-def isolated_cudnn_plans(
-    monkeypatch: pytest.MonkeyPatch, _visual_gen_cudnn_cache_dir: Path
-) -> Iterator[None]:
-    """An empty, private cuDNN plan cache for every test, so each process runs the plan
-    search itself (no stale plan restored from the user's cache without the finite-output
-    check) and the user's on-disk cache is left alone."""
-    cache_file = _visual_gen_cudnn_cache_dir / "tensorrt_llm" / "vae_cudnn_plans_v2.json"
-
-    def reset() -> None:
-        cache_file.unlink(missing_ok=True)
-        cudnn_conv = sys.modules.get("tensorrt_llm._torch.visual_gen.models.wan.cudnn_conv")
-        if cudnn_conv is not None:
-            cudnn_conv._plan_choices = None
-            cudnn_conv._convs.clear()
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(_visual_gen_cudnn_cache_dir))
-    reset()
+def isolated_cudnn_plans(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """Keep each test's on-disk and in-memory cuDNN plans private."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    reset_cudnn_plans()
     yield
-    reset()
+    reset_cudnn_plans()
 
 
 @pytest.fixture
@@ -117,7 +93,11 @@ def require_deco_kernels() -> Callable[..., torch.device]:
     return require
 
 
-def pytest_sessionstart(session):
+# Share the pool across VisualGen subdirectories. Bound each task by the
+# test timeout (marker, CLI, environment, then ini). Drain at module teardown
+# for module lifetime, and always at session end. A parent assertion or fixture
+# can fail after all ranks reported success, so also drain after a failed item.
+def pytest_sessionstart(session: pytest.Session) -> None:
     if os.environ.get("PYTEST_XDIST_WORKER"):
         print("[visualgen-pool] pytest-xdist worker: pool lifetime forced to test", flush=True)
 
@@ -125,7 +105,7 @@ def pytest_sessionstart(session):
 _FAILED_ITEMS: set[str] = set()
 
 
-def _effective_pytest_timeout(item) -> float | None:
+def _effective_pytest_timeout(item: pytest.Item) -> float | None:
     marker = item.get_closest_marker("timeout")
     if marker is not None:
         value = marker.kwargs.get("timeout", marker.args[0] if marker.args else None)
@@ -142,26 +122,26 @@ def _effective_pytest_timeout(item) -> float | None:
     return float(value) if value is not None else None
 
 
-def pytest_runtest_setup(item):
+def pytest_runtest_setup(item: pytest.Item) -> None:
     set_test_deadline(_effective_pytest_timeout(item))
 
 
 @pytest.fixture(autouse=True, scope="module")
-def _pool_module_lifetime():
+def _pool_module_lifetime() -> Iterator[None]:
     yield
     end_of_module()
 
 
-def pytest_runtest_logreport(report):
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     if report.failed:
         _FAILED_ITEMS.add(report.nodeid)
 
 
-def pytest_runtest_logfinish(nodeid, location):
+def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str]) -> None:
     if nodeid in _FAILED_ITEMS:
         _FAILED_ITEMS.discard(nodeid)
         shutdown_all()
 
 
-def pytest_sessionfinish(session, exitstatus):
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     shutdown_all()

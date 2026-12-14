@@ -774,17 +774,23 @@ def _logic_nvfp4_block(rank, world_size, *, batch, thw):
     )
 
 
+_BLOCK_CASES = pytest.mark.parametrize(
+    "world_size,batch,thw",
+    [
+        (3, 2, (3, 5, 7)),
+        (4, 2, (3, 5, 7)),
+        pytest.param(8, 2, (4, 15, 16), marks=pytest.mark.gpu8),
+    ],
+    ids=["tp3_S105", "tp4_S105_padded", "tp8_S960"],
+)
+
+
 class TestWanTokenShardedTPNVFP4Block:
-    @pytest.mark.parametrize(
-        "world_size,batch,thw",
-        [
-            pytest.param(2, 2, (1, 16, 16), marks=pytest.mark.gpu2),
-            (3, 2, (3, 5, 7)),
-            (4, 2, (3, 5, 7)),
-            pytest.param(8, 2, (4, 15, 16), marks=pytest.mark.gpu8),
-        ],
-        ids=["tp2_S256", "tp3_S105", "tp4_S105_padded", "tp8_S960"],
-    )
+    @pytest.mark.gpu2
+    def test_static_nvfp4_block_tp2_s256(self) -> None:
+        self.test_static_nvfp4_block(2, 2, (1, 16, 16))
+
+    @_BLOCK_CASES
     def test_static_nvfp4_block(self, world_size, batch, thw):
         """D=5120 static-NVFP4 WanBlock: bitwise vs the emulated all-reduce block, close to the
         plain one, and within 1.5x of its error vs an fp32-exact all-reduce."""
@@ -887,16 +893,11 @@ def _logic_fp8_block_scales_block(rank, world_size, *, batch, thw):
 
 
 class TestWanTokenShardedTPFP8BlockScalesBlock:
-    @pytest.mark.parametrize(
-        "world_size,batch,thw",
-        [
-            pytest.param(2, 2, (1, 16, 16), marks=pytest.mark.gpu2),
-            (3, 2, (3, 5, 7)),
-            (4, 2, (3, 5, 7)),
-            pytest.param(8, 2, (4, 15, 16), marks=pytest.mark.gpu8),
-        ],
-        ids=["tp2_S256", "tp3_S105", "tp4_S105_padded", "tp8_S960"],
-    )
+    @pytest.mark.gpu2
+    def test_fp8_block_scales_block_tp2_s256(self) -> None:
+        self.test_fp8_block_scales_block(2, 2, (1, 16, 16))
+
+    @_BLOCK_CASES
     def test_fp8_block_scales_block(self, world_size, batch, thw):
         """D=5120 FP8 block-scale WanBlock (FP8 + scales all-gathers into DeepGEMM): bitwise vs
         the emulated all-reduce block, close to the plain one, and within 1.5x of its error vs

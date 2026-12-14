@@ -14,7 +14,6 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 
 import pytest
 import torch
-import torch.distributed as dist
 
 # Reuse the single-GPU component helpers; spawned ranks inherit this import path.
 __extra_import_path__ = [".."]
@@ -94,7 +93,14 @@ def _run_cases(model, cases) -> dict[str, torch.Tensor]:
     return {case["name"]: _run_trtllm(model, case).float().cpu() for case in cases}
 
 
-def _parallel_worker(rank, world_size, result_path, cases, parallel, block_kwargs):
+def _parallel_worker(
+    rank: int,
+    world_size: int,
+    result_path: str,
+    cases: tuple[dict, ...],
+    parallel: ParallelConfig,
+    block_kwargs: dict,
+) -> None:
     checkpoint = get_checkpoint(CHECKPOINT)
     model = _trtllm_block(
         checkpoint, EXPERT, _block_weights(checkpoint, EXPERT), parallel, **block_kwargs
@@ -119,20 +125,21 @@ def _parallel_worker(rank, world_size, result_path, cases, parallel, block_kwarg
             },
             result_path,
         )
-    dist.barrier()
 
 
-def _single_gpu(checkpoint: str, **block_kwargs) -> dict[str, torch.Tensor]:
-    attn = block_kwargs.get("attention_config")
+def _single_gpu(
+    checkpoint: str, *, attention_config: AttentionConfig | None = None
+) -> dict[str, torch.Tensor]:
+    attn = attention_config
     cache_key = (checkpoint, attn.model_dump_json() if attn is not None else None)
-    if not set(block_kwargs) - {"attention_config"} and cache_key in _SINGLE_GPU_CACHE:
+    if cache_key in _SINGLE_GPU_CACHE:
         return _SINGLE_GPU_CACHE[cache_key]
+    block_kwargs = {"attention_config": attn} if attn is not None else {}
     model = _trtllm_block(checkpoint, EXPERT, _block_weights(checkpoint, EXPERT), **block_kwargs)
     outputs = _run_cases(model, _dit_inputs())
     del model
     torch.cuda.empty_cache()
-    if not set(block_kwargs) - {"attention_config"}:
-        _SINGLE_GPU_CACHE[cache_key] = outputs
+    _SINGLE_GPU_CACHE[cache_key] = outputs
     return outputs
 
 
@@ -199,7 +206,7 @@ def _cfg_pairs(cases) -> dict[str, dict[str, dict]]:
     return pairs
 
 
-def _cfg_worker(rank, world_size, result_path, cases):
+def _cfg_worker(rank: int, world_size: int, result_path: str, cases: tuple[dict, ...]) -> None:
     """Each rank runs one CFG branch through the pipeline's CFG-parallel step."""
     checkpoint = get_checkpoint(CHECKPOINT)
     model = _trtllm_block(
@@ -247,7 +254,6 @@ def _cfg_worker(rank, world_size, result_path, cases):
         outputs[slot] = guided.float().cpu()
     if rank == 0:
         torch.save({"cfg_size": mapping.cfg_size, "outputs": outputs}, result_path)
-    dist.barrier()
 
 
 def test_cfg_parallel_lossless(tmp_path):

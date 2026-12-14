@@ -362,7 +362,7 @@ def _logic_through_the_attention_module(rank, world_size, backend):
 
 
 def _logic_all(rank, world_size, backend):
-    """Every scenario in one process group per backend: spawning costs more than the tests."""
+    """Run all scenarios for this backend in one pool task."""
     _logic_rollout(rank, world_size, backend)
     _logic_causal_blocks(rank, world_size, backend, chunk=40, num_causal_blocks=4)
     _logic_padded_first_chunk(rank, world_size, backend)

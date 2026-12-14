@@ -15,7 +15,7 @@ import os
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
 from contextlib import contextmanager
-from typing import Callable
+from typing import Callable, Iterator
 
 import pytest
 import torch
@@ -78,26 +78,27 @@ def _run(world_size: int, test_fn: Callable, *args):
     )
 
 
-@contextmanager
-def _isolated_worker_state(cache_root: str, rank: int, spatial: bool):
-    """Isolate per-rank cuDNN plan cache and restore patched conv selection for pool reuse."""
-    from tensorrt_llm._torch.visual_gen.models.wan import cudnn_conv
+def _fence() -> None:
+    # Symmetric memory is unmapped on release, not stream-ordered. Fence all
+    # ranks before dropping buffers and again before reusing the workers.
+    torch.cuda.synchronize()
+    dist.barrier()
 
+
+@contextmanager
+def _isolated_worker_state(cache_root: str, rank: int, spatial: bool) -> Iterator[None]:
+    """Isolate per-rank cuDNN plan cache and restore patched conv selection for pool reuse."""
     prev_xdg = os.environ.get("XDG_CACHE_HOME")
     orig_spatial = WinoVaeCausalConv3d._spatial_selected
     rank_cache = os.path.join(cache_root, f"rank-{rank}")
     os.makedirs(rank_cache, exist_ok=True)
     os.environ["XDG_CACHE_HOME"] = rank_cache
-    cudnn_conv._plan_choices = None
-    cudnn_conv._convs.clear()
     if spatial:
         WinoVaeCausalConv3d._spatial_selected = lambda *args: True
     try:
         yield
     finally:
         WinoVaeCausalConv3d._spatial_selected = orig_spatial
-        cudnn_conv._plan_choices = None
-        cudnn_conv._convs.clear()
         if prev_xdg is None:
             os.environ.pop("XDG_CACHE_HOME", None)
         else:
@@ -198,11 +199,9 @@ def _logic_decode(
             f"rank {rank}: decode {split_dim} {option_set}",
             latent_hw[0 if split_dim == "height" else 1],
         )
-        torch.cuda.synchronize()
-        dist.barrier()
+        _fence()
         del parallel, model, native, got, single, ref32, latent
-        torch.cuda.synchronize()
-        dist.barrier()
+        _fence()
 
 
 def _logic_encode(
@@ -236,11 +235,9 @@ def _logic_encode(
             pixel_hw[0 if split_dim == "height" else 1],
             SMALL_CONFIG["scale_factor_spatial"],
         )
-        torch.cuda.synchronize()
-        dist.barrier()
+        _fence()
         del parallel, model, native, got, single, ref32, pixels
-        torch.cuda.synchronize()
-        dist.barrier()
+        _fence()
 
 
 class TestParallelWinoVaeDecode:
