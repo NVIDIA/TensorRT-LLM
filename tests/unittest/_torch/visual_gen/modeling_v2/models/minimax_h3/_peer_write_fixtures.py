@@ -296,6 +296,29 @@ def build_cpu_exchanges(
     return build
 
 
+@contextmanager
+def gathered_recovery_states(exchanges: list[UlyssesPeerWrite]) -> Iterator[list[int]]:
+    """Stand in for the collective of ``UlyssesPeerWrite.recover`` on simulated ranks.
+
+    Inside the block, the all-gather of every rank returns the states that all ranks held
+    when the block was entered. Real ranks get exactly that, because none of them acts before
+    all have contributed; the simulated ranks recover one after another, so the states are
+    taken first. A rank must contribute its own state. Yields the ranks that entered the
+    collective, in call order.
+    """
+    states = [exchange._recovery_state() for exchange in exchanges]
+    callers: list[int] = []
+
+    def gather(out, mine, group):
+        rank = next(r for r, exchange in enumerate(exchanges) if exchange.group is group)
+        assert mine == states[rank], "a rank contributes its own state"
+        callers.append(rank)
+        out[:] = states
+
+    with patch.object(dist, "all_gather_object", gather):
+        yield callers
+
+
 class SumAttention:
     """A rows-first stand-in for an attention adapter that depends on every operand.
 

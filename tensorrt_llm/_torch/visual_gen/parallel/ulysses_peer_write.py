@@ -60,9 +60,10 @@ follows either. Rank 0 logs the first producer-side store.
 
 Every rank must issue the same sequence of exchanges with the same shapes: decide eligibility
 only from facts all ranks share (``decline_reason``). A barrier whose peer never arrives (a rank
-that raised or died between two barriers) traps on the device after ``timeout_ms`` with PyTorch's
-``SymmetricMemory::barrier`` message; no rank reads or overwrites a buffer in the meantime. The
-rank that raised refuses further exchanges. Treat the process group as lost.
+that raised or died between two barriers while a peer went on) traps on the device after
+``timeout_ms`` with PyTorch's ``SymmetricMemory::barrier`` message; no rank reads or overwrites
+a buffer in the meantime. The rank that raised refuses further exchanges; ``recover`` decides
+whether the group can go on (see Recovery).
 
 Lifetime of the returned views
 ------------------------------
@@ -127,6 +128,30 @@ the host.
 The source of the copies is the caller's tensor. The exchange keeps a reference until the
 compute stream waits for the copies, so the allocator cannot hand its memory to a later tensor
 of that stream while the side stream still reads it.
+
+Recovery
+--------
+When the attention between the two exchanges raises on every rank (an allocation fails, a
+kernel cannot be built for a length first seen), no rank waits for another: each has queued
+``barrier(0)`` of the call and none its ``barrier(1)``. ``recover`` closes such a call. Every
+rank calls it at the same point outside an attention call. The ranks gather how many calls
+each has completed, whether it holds an open call and whether one of its launches raised, and
+all of them read the same answer:
+
+* Every rank is idle after the same number of calls: nothing to do.
+* Every rank holds the same open call and no launch raised: each rank makes its compute stream
+  wait for the copy-engine copies it had queued, queues the ``barrier(1)`` it skipped and
+  forgets the call. Both ordering arguments above then hold for the next call: what the
+  abandoned call still reads or writes on a rank lies before that rank's barrier, and the next
+  stores lie behind it on every rank. The receive buffers keep what the abandoned call stored;
+  nothing reads them before the next call has stored every element again.
+* Anything else (a rank failed alone or at another call than its peers, or a launch raised, so
+  that nobody knows whether its stores and its barrier were queued): the ranks cannot be
+  realigned. ``recover`` raises on every rank alike, at every call. Restart the worker
+  processes.
+
+The collective is one all-gather of a small object on the group. Like every collective of the
+group it waits for a rank that does not arrive, for as long as the group's timeout allows.
 
 Lifecycle and allocation
 ------------------------
@@ -295,9 +320,10 @@ class UlyssesPeerWrite:
         """Whether ``prepare`` found the group eligible, until ``release`` or a failed reservation.
 
         The same on every rank, as a choice between this exchange and the all-to-all exchange
-        must be. A rank whose exchange raised between two barriers still answers True and
-        raises at its next exchange: declining alone would send it into a collective that its
-        peers, waiting in a barrier, never join.
+        must be. A rank that stopped between two barriers still answers True and raises at its
+        next exchange: declining alone would send it into a collective that its peers, waiting
+        in a barrier, never join. ``recover`` closes a call that every rank abandoned between
+        its two exchanges; a rank whose launch raised keeps refusing.
         """
         return self._pool is not None
 
@@ -525,7 +551,8 @@ class UlyssesPeerWrite:
         if self._active is not None:
             raise RuntimeError(
                 "Ulysses peer write: push_qkv was called without exchange_output for the "
-                f"previous Q/K/V exchange on rank {self.rank}. Restart the process group."
+                f"previous Q/K/V exchange on rank {self.rank}. recover() on every rank closes "
+                "an attention call that all ranks abandoned."
             )
         reason = self.push_decline_reason(1, rows, heads, dim)
         if reason is not None:
@@ -583,7 +610,8 @@ class UlyssesPeerWrite:
         if self._active is not None:
             raise RuntimeError(
                 "Ulysses peer write: exchange_qkv was called twice without exchange_output "
-                f"on rank {self.rank}. Restart the process group."
+                f"on rank {self.rank}. recover() on every rank closes an attention call that "
+                "all ranks abandoned."
             )
         reason = self.decline_reason(q, k, v)
         if reason is not None:
@@ -1235,14 +1263,90 @@ class UlyssesPeerWrite:
             last_output_word_bytes=self.last_output_word_bytes,
         )
 
+    def _recovery_state(self) -> tuple[int, bool, str]:
+        """What ``recover`` compares between ranks: (completed calls, open call, failed launch)."""
+        return self.completed, self._active is not None, self._in_flight
+
+    @torch.inference_mode(False)
+    def recover(self) -> bool:
+        """Collectively close an attention call that every rank abandoned between its exchanges.
+
+        Every rank of the group calls it at the same point, eagerly and outside an attention
+        call (never between the two halves of one): the H3 pipeline does so at the start of
+        every request. An exception that the attention raised on every rank behind the Q/K/V
+        exchange leaves the same open call on every rank and no rank waiting in a barrier.
+        This closes it, and the exchange serves the next call. See Recovery in the module
+        docstring.
+
+        One object collective of the group on an available exchange and none on another. The
+        exchange itself queues nothing on the device unless a call is closed.
+
+        Returns:
+            Whether an abandoned call was closed.
+
+        Raises:
+            RuntimeError: On every rank alike, and again at every later call, when the ranks
+                cannot be realigned: they completed different numbers of calls or only some of
+                them hold an open call (a rank failed alone, or at another call than its
+                peers), or a launch raised on a rank (a store, or the barrier of an earlier
+                ``recover``), where nobody knows whether its stores and its barrier were
+                queued. Restart the worker processes.
+        """
+        pool = self._pool
+        if pool is None:
+            # Agreed by every rank (prepare, a failed reservation, release): no collective.
+            return False
+        states = [self._recovery_state()] * self.size
+        dist.all_gather_object(states, states[self.rank], group=self.group)
+        open_calls = {is_open for _, is_open, _ in states}
+        if (
+            len({completed for completed, _, _ in states}) != 1
+            or len(open_calls) != 1
+            or any(stage for _, _, stage in states)
+        ):
+            # Every rank holds the same list, so every rank raises here, with the same text.
+            raise RuntimeError(
+                f"Ulysses peer write cannot go on for {self.group.group_name}: its ranks did not "
+                "stop at the same attention call, or a store launch raised on one of them. "
+                f"(completed calls, open call, failed launch) by rank: {states}. Restart the "
+                "worker processes."
+            )
+        if open_calls == {False}:
+            return False
+        # Every rank queued barrier(0) of the same call and none its barrier(1).
+        pending = self._ce_output
+        # Like every other barrier of the exchange: a rank on which this raises cannot tell
+        # whether its barrier was queued, and refuses from then on.
+        with self._critical("closing an abandoned attention call"):
+            if pending is not None and pending.event is not None:
+                # On the stream of the abandoned call: its allocator holds the source of the
+                # copies, and the join below orders the current stream behind it.
+                previous = self._stream
+                assert previous is not None
+                previous.wait_event(pending.event)
+            self._join_stream()
+            # The barrier(1) every rank skipped. A peer's barrier completes after this rank's
+            # has started, which is after everything the abandoned call queued here.
+            pool.barrier(_OUTPUT_CHANNEL)
+        self._active = None
+        self._ce_output = None
+        if self.rank == 0:
+            logger.warning(
+                f"Ulysses peer-write exchange for {self.group.group_name}: every rank abandoned "
+                f"an attention call between its two exchanges (after {self.completed} "
+                "completed calls). The group closed it and keeps the exchange."
+            )
+        return True
+
     def release(self) -> None:
         """Collectively free the receive buffers and return to the unprepared state.
 
         Call on every rank at the same point, before the group is destroyed. Cached views go
         first: they alias the peers' mappings. ``prepare`` arms the exchange again; the
-        identifier stays registered, so compiled graphs keep naming this exchange. A rank whose
-        exchange raised between two barriers keeps refusing exchanges after ``prepare`` too:
-        its process group is lost.
+        identifier stays registered, so compiled graphs keep naming this exchange. An open
+        attention call is forgotten with the buffers. A rank whose launch raised keeps
+        refusing exchanges after ``prepare`` too, and ``recover`` keeps raising for its group:
+        restart the worker processes.
         """
         self._drop_views()
         self._active = None

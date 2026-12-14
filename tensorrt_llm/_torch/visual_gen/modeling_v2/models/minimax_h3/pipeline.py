@@ -907,6 +907,13 @@ class H3PipelineBase(BasePipeline):
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
     ) -> PipelineOutput:
+        # Collective: every rank starts a request here, also after a request that failed. An
+        # attention call that the last request abandoned on every rank is closed now, so that
+        # request does not cost this one; ranks that cannot be realigned raise here alike.
+        for runtime in self._iter_attention_runtimes():
+            exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
+            if exchanges is not None:
+                exchanges.recover()
         manager = getattr(self, "_sleep_manager", None)
         with manager.generation() if manager is not None else nullcontext():
             return self._forward(

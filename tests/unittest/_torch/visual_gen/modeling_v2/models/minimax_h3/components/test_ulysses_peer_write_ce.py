@@ -64,6 +64,7 @@ from .._peer_write_fixtures import (
     bits,
     build_cpu_exchanges,
     emulate,
+    gathered_recovery_states,
     one_cpu_thread,
     projection_inputs,
     push_kernel,
@@ -556,6 +557,77 @@ def test_ce_output_refuses_misuse_and_latches_on_a_failure(ce_exchanges, monkeyp
         assert exchange._ce_output.source is first
         with pytest.raises(RuntimeError, match="failed while returning the attention output"):
             exchange.finish_ce_output(last, tail)
+
+
+@pytest.mark.parametrize("size", [4])
+def test_recover_waits_for_the_copies_of_an_abandoned_call(
+    size: int, ce_exchanges, monkeypatch
+) -> None:
+    """Every rank abandons a call behind ``start_ce_output``: its copies are queued on the side
+    stream and read their source. ``recover`` makes the stream of the abandoned call wait for
+    them, queues the output barrier behind that wait and lets go of the source. The
+    next call, with a tail, returns the bits of the plain exchange and the barriers stay those
+    of whole calls."""
+    rows, local_heads, dim, tail_rows = 8, 7, 16, 5
+    heads, sequence = size * local_heads, size * rows
+    world, exchanges = ce_exchanges.build(size)
+    _, plain = ce_exchanges.build(size)
+    generator = torch.Generator().manual_seed(7)
+    with torch.inference_mode():
+        qkv = _qkv(size, rows, heads, dim, generator)
+        outputs = [_exact((1, sequence, local_heads, dim), generator) for _ in range(size)]
+        events = []
+        for rank, exchange in enumerate(exchanges):
+            exchange.exchange_qkv(*qkv[rank])
+            first, _, _ = _split_output(outputs[rank], 0)
+            ce_exchanges.sources.append(first)
+            exchange.start_ce_output(first)
+            # Here the attention of the last head raises, on every rank.
+            assert exchange._ce_output.source is first
+            events.append(exchange._ce_output.event)
+
+        # The request that recovers runs on another stream than the abandoned call did.
+        def join_request_stream(self):
+            previous, self._stream = self._stream, _Stream("request", ce_exchanges.log)
+            ce_exchanges.log.append(("join", "request", previous and previous.name))
+
+        monkeypatch.setattr(UlyssesPeerWrite, "_join_stream", join_request_stream)
+        ce_exchanges.log.clear()
+        with gathered_recovery_states(exchanges):
+            assert [exchange.recover() for exchange in exchanges] == [True] * size
+        # Rank by rank: the stream of the abandoned call waits for that rank's copies, the
+        # request's stream joins it, and the output barrier follows on the request's stream.
+        assert ce_exchanges.log == [
+            entry
+            for event in events
+            for entry in (
+                ("wait", "compute", event),
+                ("join", "request", "compute"),
+                ("barrier", 1),
+            )
+        ]
+        assert all(e._ce_output is None and e._active is None for e in exchanges)
+
+        # The output buffers still hold what the abandoned copies wrote: a store or a copy
+        # that the next call left out would show as those values.
+        qkv = _qkv(size, rows, heads, dim, generator)
+        outputs = [_exact((1, sequence, local_heads, dim), generator) for _ in range(size)]
+        for group in (exchanges, plain):
+            for rank, exchange in enumerate(group):
+                exchange.exchange_qkv(*qkv[rank])
+        expected = [exchange.exchange_output(outputs[r]) for r, exchange in enumerate(plain)]
+        returned = []
+        for rank, exchange in enumerate(exchanges):
+            first, last, tail = _split_output(outputs[rank], tail_rows)
+            ce_exchanges.sources.append(first)
+            exchange.start_ce_output(first)
+            returned.append(exchange.finish_ce_output(last, tail))
+        for rank in range(size):
+            assert torch.equal(bits(returned[rank]), bits(expected[rank])), rank
+    for rank, exchange in enumerate(exchanges):
+        channels = [channel for _, owner, channel in world.events if owner == rank]
+        assert channels == [0, 1] * 2
+        assert exchange.completed == exchange.ce_outputs == 1
 
 
 # ---------------------------------------------------------------------------------------------

@@ -447,6 +447,18 @@ def test_attention_layer_with_push_matches_the_all_to_all_exchange(
 # ---------------------------------------------------------------------------------------------
 
 
+class _FailsBehindItsCopies(H3FA4Attention):
+    """FA4 whose last head fails once the copies of the first heads are queued, as an
+    allocation for it would."""
+
+    def forward_last_head_apart(self, *, between, **inputs):
+        def then_fail(first: torch.Tensor) -> None:
+            between(first)
+            raise RuntimeError("stand-in: the attention of the last head failed")
+
+        return super().forward_last_head_apart(between=then_fail, **inputs)
+
+
 def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
     """The wrapper that returns the output of its first heads by copy engine, bit for bit
     against the all-to-all exchange, as is the wrapper that returns its whole output with the
@@ -463,8 +475,16 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         candidate = H3UlyssesPeerWriteAttention(
             inner, group, exchange, peer_push=push, ce_output=True
         )
+        failing = H3UlyssesPeerWriteAttention(
+            _FailsBehindItsCopies(num_heads=local_heads, head_dim=HEAD_DIM),
+            group,
+            exchange,
+            peer_push=push,
+            ce_output=True,
+        )
         plain_forward = plain.forward_push if push else plain.forward
         candidate_forward = candidate.forward_push if push else candidate.forward
+        failing_forward = failing.forward_push if push else failing.forward
         compiled = torch.compile(candidate_forward)
         if push:
             # As a layer does when it is built: the kernel is compiled before the first exchange.
@@ -522,6 +542,14 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
                     # A borrowed view: compare before the next exchange.
                     actual = call(plain_forward, kwargs)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    if sequence > boundary and kwargs:
+                        # Once, at the longest call: every rank abandons it between its two
+                        # exchanges, behind its queued copies, and the group recovers. The
+                        # calls below return the bits of the all-to-all exchange again.
+                        assert not declined
+                        with pytest.raises(RuntimeError, match="stand-in"):
+                            call(failing_forward, kwargs)
+                        assert exchange.recover(), exchange.facts()
                     for forward in (candidate_forward, compiled, compiled):
                         poison(exchange)
                         before, pushed = exchange.ce_outputs, exchange.pushed

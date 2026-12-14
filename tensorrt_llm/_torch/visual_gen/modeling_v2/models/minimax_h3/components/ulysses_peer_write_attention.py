@@ -33,7 +33,9 @@ not qualify attends all heads in one call and returns the whole output with the 
 
 Only a pipeline prepares the exchange (``H3PipelineBase.post_load_weights``), so a model built
 without one keeps the all-to-all exchange. There is no CUDA-graph check for the same reason:
-MiniMax-H3 pipelines refuse CUDA graphs.
+MiniMax-H3 pipelines refuse CUDA graphs. The pipeline also lets the exchanges recover at the
+start of every request (``H3PipelineBase.forward``): an attention call that raised on every
+rank between its two exchanges is closed there, so the request that follows is served.
 """
 
 from __future__ import annotations
@@ -114,6 +116,18 @@ class H3UlyssesPeerWriteExchanges:
         """
         for exchange in self.exchanges.values():
             exchange.prepare()
+
+    def recover(self) -> None:
+        """Collectively close, per group, an attention call that every rank abandoned.
+
+        Every rank calls it at the same point, outside compiled code and outside an attention
+        call: the pipeline does so at the start of every request, so that a request whose
+        attention raised on every rank does not cost the next one. One object collective per
+        available exchange. Raises on every rank alike when the ranks of a group cannot be
+        realigned (``UlyssesPeerWrite.recover``).
+        """
+        for exchange in self.exchanges.values():
+            exchange.recover()
 
     def cleanup(self) -> None:
         """Collectively release the receive buffers; ``prepare()`` arms the exchanges again."""

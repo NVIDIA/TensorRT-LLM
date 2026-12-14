@@ -54,7 +54,9 @@ from .._peer_write_fixtures import (
     bits,
     build_cpu_exchanges,
     emulate,
+    gathered_recovery_states,
     one_cpu_thread,
+    push_wrapper,
     words,
 )
 
@@ -426,9 +428,201 @@ def test_reservation_the_driver_refused_is_retried_once_by_every_rank(monkeypatc
     assert steps == [(1, "raised")] and not exchanges[1].available
 
 
+def test_recover_raises_on_every_rank_unless_all_ranks_stopped_alike(monkeypatch) -> None:
+    """``recover`` closes nothing unless every rank abandoned the same call outside a launch.
+    Ranks that completed different numbers of calls, ranks of which only some hold an open
+    call, and a rank whose launch raised make it raise on every rank, at every call, with the
+    states of all ranks, and leave every rank as it was. Idle ranks cost one collective and no
+    barrier; an exchange that is not available costs no collective."""
+    build = build_cpu_exchanges(monkeypatch)
+    size, heads, dim, rows = 2, 4, 16, 3
+    per_rank = _cpu_inputs(size, rows, heads, dim, torch.Generator().manual_seed(29))
+    output = torch.zeros(1, size * rows, heads // size, dim, dtype=torch.bfloat16)
+
+    def idle(exchange, rank):
+        pass
+
+    def open_call(exchange, rank):
+        exchange.exchange_qkv(*per_rank[rank])
+
+    def whole_call(exchange, rank):
+        exchange.exchange_qkv(*per_rank[rank])
+        exchange.exchange_output(output)
+
+    def failed_launch(exchange, rank):
+        exchange.exchange_qkv(*per_rank[rank])
+        with pytest.raises(ValueError, match="expects a BF16 attention output"):
+            exchange.exchange_output(output[:, :-1])
+
+    def open_call_one_later(exchange, rank):
+        whole_call(exchange, rank)
+        open_call(exchange, rank)
+
+    cases = (
+        # What rank 0 and rank 1 did after a whole call of both.
+        ("a rank abandoned the call that its peer completed", open_call, whole_call),
+        ("a rank ran one call more, and neither holds one", idle, whole_call),
+        ("a rank stopped in front of the exchange, its peer behind it", idle, open_call),
+        ("both ranks hold an open call, one call apart", open_call, open_call_one_later),
+        ("a launch raised on one rank", failed_launch, open_call),
+        ("a launch raised on every rank", failed_launch, failed_launch),
+    )
+    with torch.inference_mode():
+        for why, *did in cases:
+            world, exchanges = build(size)
+            for rank, exchange in enumerate(exchanges):
+                whole_call(exchange, rank)
+            for rank, exchange in enumerate(exchanges):
+                did[rank](exchange, rank)
+            states = [exchange._recovery_state() for exchange in exchanges]
+            issued = len(world.events)
+            for _ in range(2):
+                with gathered_recovery_states(exchanges) as callers:
+                    for exchange in exchanges:
+                        with pytest.raises(RuntimeError, match="cannot go on") as refused:
+                            exchange.recover()
+                        assert str(states) in str(refused.value), why
+                assert callers == [0, 1], why
+            # Nothing was queued and nothing forgotten: a rank whose launch raised still
+            # refuses on its own.
+            assert len(world.events) == issued, why
+            assert [exchange._recovery_state() for exchange in exchanges] == states, why
+            if did[0] is failed_launch:
+                with pytest.raises(RuntimeError, match="failed while exchanging the attention"):
+                    exchanges[0].exchange_qkv(*per_rank[0])
+
+        # The barrier of ``recover`` itself raises on every rank. As with a store launch,
+        # nobody knows whether it was queued: no rank tries again, and every rank refuses.
+        world, exchanges = build(size)
+        for rank, exchange in enumerate(exchanges):
+            open_call(exchange, rank)
+
+        def failing_barrier(self, channel):
+            raise RuntimeError("stand-in: the barrier launch failed")
+
+        with monkeypatch.context() as patched, gathered_recovery_states(exchanges):
+            patched.setattr(Pool, "barrier", failing_barrier)
+            for exchange in exchanges:
+                with pytest.raises(RuntimeError, match="barrier launch failed"):
+                    exchange.recover()
+        issued = len(world.events)
+        with gathered_recovery_states(exchanges):
+            for exchange in exchanges:
+                with pytest.raises(RuntimeError, match="cannot go on"):
+                    exchange.recover()
+        assert len(world.events) == issued
+        with pytest.raises(RuntimeError, match="failed while closing an abandoned attention"):
+            exchanges[0].exchange_qkv(*per_rank[0])
+
+        # Idle ranks behind the same number of calls: one collective, nothing queued.
+        world, exchanges = build(size)
+        for rank, exchange in enumerate(exchanges):
+            whole_call(exchange, rank)
+        issued = len(world.events)
+        with gathered_recovery_states(exchanges) as callers:
+            assert [exchange.recover() for exchange in exchanges] == [False, False]
+        assert callers == [0, 1] and len(world.events) == issued
+        # Every rank knows that the exchange is not available: no rank enters a collective.
+        for exchange in exchanges:
+            exchange.release()
+        with gathered_recovery_states(exchanges) as callers:
+            assert [exchange.recover() for exchange in exchanges] == [False, False]
+        assert callers == []
+
+
 # ---------------------------------------------------------------------------------------------
 # The H3 wrapper
 # ---------------------------------------------------------------------------------------------
+
+
+class _FailingAttention(SumAttention):
+    """``SumAttention`` that raises while ``fail`` is set, as an attention kernel does whose
+    output cannot be allocated."""
+
+    fail = False
+
+    def forward(self, q, k, v, **kwargs):
+        if self.fail:
+            raise RuntimeError("stand-in: the attention output could not be allocated")
+        return super().forward(q, k, v, **kwargs)
+
+
+def test_recover_closes_an_attention_call_that_every_rank_abandoned(monkeypatch) -> None:
+    """The inner attention raises on every rank behind the Q/K/V exchange. The exchange then
+    refuses the next call, until the owners of the exchange recover on every rank: the next
+    call, of another shape, returns the bits of the all-to-all exchange on every rank, and
+    every rank has issued the barriers of whole calls."""
+    size, local_heads, dim = 2, 7, 16
+    world, exchanges = build_cpu_exchanges(monkeypatch)(size)
+    inner = _FailingAttention(local_heads, dim)
+    wrappers = [push_wrapper(exchange, inner) for exchange in exchanges]
+    # What a pipeline calls: the owner of every rank's exchange (keyed by the group in a model).
+    owners = []
+    for rank, exchange in enumerate(exchanges):
+        owner = H3UlyssesPeerWriteExchanges()
+        owner.exchanges[rank] = exchange
+        owners.append(owner)
+    generator = torch.Generator().manual_seed(23)
+
+    def attend(per_rank, kwargs):
+        """One call of both ranks against the all-to-all exchange: rank 1 stores its rows,
+        rank 0 runs its whole call through the wrapper, rank 1 attends and returns its heads."""
+        sequence = size * per_rank[0][0].shape[1]
+        padding = dict(batch_size=1, seq_len=sequence, seq_len_kv=sequence, **kwargs)
+        planes = exchanges[1].exchange_qkv(*per_rank[1])
+        first = wrappers[0].forward(*per_rank[0], **dict(kwargs))
+        output = inner.forward(*planes.unbind(0), **padding)
+        returned = [first, exchanges[1].exchange_output(output)]
+        outputs = [
+            inner.forward(*ulysses_qkv_all_to_all.reference(per_rank, rank, False), **padding)
+            for rank in range(size)
+        ]
+        for rank in range(size):
+            assert torch.equal(bits(returned[rank]), bits(_all_to_all_output(outputs, rank))), rank
+
+    with torch.inference_mode():
+        attend(_cpu_inputs(size, 5, size * local_heads, dim, generator), {})
+
+        abandoned = _cpu_inputs(size, 5, size * local_heads, dim, generator)
+        inner.fail = True
+        for rank, wrapper in enumerate(wrappers):
+            with pytest.raises(RuntimeError, match="could not be allocated"):
+                wrapper.forward(*abandoned[rank])
+        inner.fail = False
+        # Without a recovery the exchange refuses every later call of every rank.
+        for rank, wrapper in enumerate(wrappers):
+            with pytest.raises(RuntimeError, match="twice without exchange_output"):
+                wrapper.forward(*abandoned[rank])
+
+        with (
+            patch.object(logger, "log", wraps=logger.log) as emitted,
+            gathered_recovery_states(exchanges) as callers,
+        ):
+            for owner in owners:
+                owner.recover()
+        assert callers == [0, 1]
+        # Rank 0 alone says that a call was abandoned and closed.
+        (line,) = [call.args for call in emitted.call_args_list]
+        assert line[0] == logger.WARNING and "every rank abandoned an attention call" in line[1]
+
+        # The receive buffers still hold what the abandoned call stored: a store that the
+        # next call left out would show as those values.
+        rows = 9
+        mask = torch.ones(1, size * rows, dtype=torch.bool)
+        mask[:, -1] = False
+        attend(
+            _cpu_inputs(size, rows, size * local_heads, dim, generator, wide_v=True),
+            {"key_padding_mask": mask},
+        )
+        # A group with nothing to close stays as it is.
+        with gathered_recovery_states(exchanges):
+            assert [exchange.recover() for exchange in exchanges] == [False, False]
+
+    # One whole call, the abandoned one that recover() closed, one whole call.
+    for rank in range(size):
+        channels = [event[2] for event in world.events if event[:2] == ("barrier", rank)]
+        assert channels == [0, 1] * 3
+    assert [exchange.completed for exchange in exchanges] == [2, 2]
 
 
 def test_peer_write_wrapper_compiles_into_one_graph(monkeypatch) -> None:
@@ -730,3 +924,34 @@ def test_h3_pipeline_prepares_the_exchanges_after_load() -> None:
     exchange.release.assert_not_called()
     pipeline._release_attention_runtimes()
     exchange.release.assert_called_once_with()
+
+
+def test_h3_pipeline_recovers_the_exchanges_before_every_request() -> None:
+    """``forward`` lets the exchanges of the pipeline's attention runtime recover before
+    anything else of the request runs, and a group that cannot be realigned fails the request
+    there, on every rank alike."""
+    from .._pipeline_fixtures import SyntheticH3Pipeline
+
+    pipeline = SyntheticH3Pipeline()
+    pipeline.attention_runtime = H3AttentionRuntime()
+    exchange = Mock(spec=UlyssesPeerWrite)
+    resource = pipeline.attention_runtime.get_resource(H3UlyssesPeerWriteExchanges)
+    resource.exchanges["group"] = exchange
+    request = dict(
+        prompt="a prompt",
+        seed=0,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=1,
+    )
+    order = Mock()
+    order.attach_mock(exchange.recover, "recover")
+    with patch.object(SyntheticH3Pipeline, "_forward", order.request):
+        pipeline.forward(**request)
+        assert [name for name, _, _ in order.mock_calls] == ["recover", "request"]
+        exchange.recover.side_effect = RuntimeError("cannot go on")
+        with pytest.raises(RuntimeError, match="cannot go on"):
+            pipeline.forward(**request)
+    assert order.request.call_count == 1
