@@ -31,10 +31,6 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 
-namespace
-{
-} // namespace
-
 void promoteHostLibraryToGlobalScope()
 {
     static std::once_flag once;
@@ -152,11 +148,10 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     // A count or length that the record cuts short is incomplete, so it is refused without being used.
     auto const readSize = [&](char const* field)
     {
-        auto const size = su::deserialize<size_t>(is);
-        TLLM_CHECK_WITH_INFO(!is.fail(),
+        TLLM_CHECK_WITH_INFO(remainingBytes() >= sizeof(size_t),
             "AgentDesc::deserialize failed: the record ends before the size of the %s (data size=%zu)", field,
             data.size());
-        return size;
+        return su::deserialize<size_t>(is);
     };
     auto const readBytes = [&](char const* field)
     {
@@ -178,7 +173,6 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     std::vector<VramRegionMeta> regions;
     try
     {
-        TLLM_CHECK_WITH_INFO(numRegions <= regions.max_size(), "Invalid serialized VRAM region count");
         for (size_t i = 0; i < numRegions; ++i)
         {
             auto const baseAddr = su::deserialize<uintptr_t>(is);

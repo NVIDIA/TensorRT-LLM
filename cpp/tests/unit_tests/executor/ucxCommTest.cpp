@@ -40,6 +40,7 @@
 #include "tensorrt_llm/executor/cache_transmission/mpi_utils/connection.h"
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/executor.h"
+#include "tensorrt_llm/executor/serializeUtils.h"
 #include "tensorrt_llm/runtime/common.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "gtest/gtest.h"
@@ -224,17 +225,52 @@ TEST_F(UcxCommTest, malformedMultipartRequestDoesNotStopListener)
         zmq::socket_t requestSocket(context, zmq::socket_type::req);
         requestSocket.set(zmq::sockopt::rcvtimeo, 5000);
         requestSocket.set(zmq::sockopt::sndtimeo, 5000);
+        requestSocket.set(zmq::sockopt::linger, 0);
         requestSocket.connect(endpoint);
 
-        ASSERT_TRUE(requestSocket.send(zmq::buffer("malformed"), zmq::send_flags::sndmore).has_value());
-        ASSERT_TRUE(requestSocket.send(zmq::buffer("trailing-frame"), zmq::send_flags::none).has_value());
-        zmq::message_t errorReply;
-        ASSERT_TRUE(requestSocket.recv(errorReply).has_value());
-        EXPECT_EQ(errorReply.size(), 0);
+        auto const expectRejected = [&](std::string const& payload, bool multipart)
+        {
+            auto const flags = multipart ? zmq::send_flags::sndmore : zmq::send_flags::none;
+            ASSERT_TRUE(requestSocket.send(zmq::buffer(payload), flags).has_value());
+            if (multipart)
+            {
+                ASSERT_TRUE(requestSocket.send(zmq::buffer("trailing-frame"), zmq::send_flags::none).has_value());
+            }
+            zmq::message_t errorReply;
+            ASSERT_TRUE(requestSocket.recv(errorReply).has_value());
+            EXPECT_EQ(errorReply.size(), 0);
+        };
+        ASSERT_NO_FATAL_FAILURE(expectRejected("malformed", false));
+        ASSERT_NO_FATAL_FAILURE(expectRejected("malformed", true));
+
+        // Pin the GET_WORKER_ADDRESS wire tag and an absent/empty optional address.
+        // UcxCmMessage is private to the wrapper implementation.
+        namespace su = tensorrt_llm::executor::serialize_utils;
+        constexpr int kGetWorkerAddress = 1;
+        for (auto const& address : {std::optional<std::string>{}, std::optional<std::string>{""}})
+        {
+            std::ostringstream request;
+            su::serialize(kGetWorkerAddress, request);
+            su::serialize(address, request);
+            ASSERT_NO_FATAL_FAILURE(expectRejected(request.str(), false));
+        }
 
         auto peerConnectionManager = makeOneUcxConnectionManager();
         auto connections = peerConnectionManager->getConnections(commState);
-        EXPECT_EQ(connections.size(), 1);
+        ASSERT_EQ(connections.size(), 1);
+        auto const connection = connections.front();
+        auto id = TransceiverTag::Id::REQUEST_SEND;
+        connection->send(DataContext{TransceiverTag::kID_TAG}, &id, sizeof(id));
+        TransceiverTag::Id receivedId{};
+        auto const peer
+            = connectionManager->recvConnect(DataContext{TransceiverTag::kID_TAG}, &receivedId, sizeof(receivedId));
+        ASSERT_NE(peer, nullptr);
+        ASSERT_EQ(receivedId, id);
+        std::string const payload = "UCX host transfer after malformed requests";
+        connection->send(DataContext{0x74}, payload.data(), payload.size());
+        std::string received(payload.size(), '\0');
+        peer->recv(DataContext{0x74}, received.data(), received.size());
+        EXPECT_EQ(received, payload);
     }
     catch (std::exception const& e)
     {

@@ -157,6 +157,11 @@ if(UCX_TEST_ZMQ_FOUND AND EXISTS ${CMAKE_BINARY_DIR}/_deps/cppzmq-src)
     ucxCommTest PRIVATE ${CMAKE_BINARY_DIR}/_deps/cppzmq-src
                         ${UCX_TEST_ZMQ_INCLUDE_DIRS})
   target_link_libraries(ucxCommTest PRIVATE ${UCX_TEST_ZMQ_LIBRARIES})
+else()
+  message(
+    STATUS
+      "UCX malformed-message recovery test disabled: libzmq or cppzmq headers unavailable"
+  )
 endif()
 
 # NIXL bounce-buffer v2 KV-cache transfer tests live in their own subdirectory

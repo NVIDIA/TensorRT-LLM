@@ -93,6 +93,19 @@ void logDroppedNotification(char const* category, std::exception const& e, std::
     }
 }
 
+std::optional<NotificationInfo> parseNotification(std::string const& payload, std::string const& sender)
+{
+    try
+    {
+        return detail::deserializeNotification(payload);
+    }
+    catch (std::exception const& e)
+    {
+        logDroppedNotification("malformed agent notification", e, sender, payload.size());
+        return std::nullopt;
+    }
+}
+
 bool isValidBufferKind(uint8_t kind)
 {
     switch (static_cast<batch_manager::BufferKind>(kind))
@@ -526,17 +539,9 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
             auto notifIt = notifs.begin();
             while (notifIt != notifs.end())
             {
-                std::optional<NotificationInfo> notificationStorage;
-                try
+                auto notificationStorage = parseNotification(*notifIt, agent);
+                if (!notificationStorage)
                 {
-                    TLLM_CHECK_WITH_INFO(notifIt->size() <= kMaxSerializedAgentNotificationBytes,
-                        "Serialized agent notification exceeds the maximum size");
-                    std::stringstream ss(*notifIt);
-                    notificationStorage.emplace(NotificationInfo::deserialize(ss));
-                }
-                catch (std::exception const& e)
-                {
-                    logDroppedNotification("malformed agent notification", e, agent, notifIt->size());
                     notifIt = notifs.erase(notifIt);
                     continue;
                 }
@@ -919,17 +924,9 @@ bool AgentConnectionManager::waitForNotification(
             auto notifIt = notifs.begin();
             while (notifIt != notifs.end())
             {
-                std::optional<NotificationInfo> notificationStorage;
-                try
+                auto notificationStorage = parseNotification(*notifIt, agent);
+                if (!notificationStorage)
                 {
-                    TLLM_CHECK_WITH_INFO(notifIt->size() <= kMaxSerializedAgentNotificationBytes,
-                        "Serialized agent notification exceeds the maximum size");
-                    std::stringstream ss(*notifIt);
-                    notificationStorage.emplace(NotificationInfo::deserialize(ss));
-                }
-                catch (std::exception const& e)
-                {
-                    logDroppedNotification("malformed agent notification", e, agent, notifIt->size());
                     notifIt = notifs.erase(notifIt);
                     return false;
                 }

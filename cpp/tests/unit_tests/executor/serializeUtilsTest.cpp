@@ -83,19 +83,23 @@ TEST(SerializeUtilsTest, RejectTruncatedDiscriminators)
 TEST(SerializeUtilsTest, ZeroSizeArrayRoundtrip)
 {
     using EmptyArray = std::array<int, 0>;
-    using EmptyPair = std::pair<EmptyArray, EmptyArray>;
     std::istringstream empty;
     EXPECT_EQ(su::deserialize<EmptyArray>(empty), EmptyArray{});
     std::vector<EmptyArray> const original(3);
-    std::ostringstream malformed;
-    su::serialize(su::kMaxZeroWidthContainerElements + 1, malformed);
-    std::istringstream malformedInput(malformed.str());
-    EXPECT_THROW(su::deserialize<std::vector<EmptyPair>>(malformedInput), tensorrt_llm::common::TllmException);
-
     std::ostringstream os;
     su::serialize(original, os);
     std::istringstream is(os.str());
     EXPECT_EQ(su::deserialize<std::vector<EmptyArray>>(is), original);
+}
+
+TEST(SerializeUtilsTest, RejectOversizedZeroWidthContainer)
+{
+    using EmptyArray = std::array<int, 0>;
+    using EmptyPair = std::pair<EmptyArray, EmptyArray>;
+    std::ostringstream malformed;
+    su::serialize(su::detail::kMaxZeroWidthContainerElements + 1, malformed);
+    std::istringstream input(malformed.str());
+    EXPECT_THROW(su::deserialize<std::vector<EmptyPair>>(input), tensorrt_llm::common::TllmException);
 }
 
 TEST(SerializeUtilsTest, RejectMalformedAgentDescLengths)
@@ -117,7 +121,7 @@ TEST(SerializeUtilsTest, RejectMalformedAgentDescLengths)
         su::serialize(count, os);
         EXPECT_THROW(AgentDesc::deserialize(os.str()), tensorrt_llm::common::TllmException);
     }
-    AgentDesc const original{"backend", {{0, 1024, 256}}, "handshake"};
+    AgentDesc const original{"backend", {{0, 1024, 4096}}, "handshake"};
     auto const bytes = original.serialize();
     auto const restored = AgentDesc::deserialize(bytes);
     EXPECT_EQ(restored.getBackendAgentDesc(), original.getBackendAgentDesc());
@@ -143,12 +147,31 @@ TEST(SerializeUtilsTest, RejectMalformedAgentDescLengths)
     }
     catch (tensorrt_llm::common::TllmException const& e)
     {
-        EXPECT_NE(std::string(e.what()).find("after reading 0/1 regions"), std::string::npos);
+        EXPECT_NE(std::string(e.what()).find("regions declared in region table"), std::string::npos);
     }
     auto const empty = AgentDesc::deserialize(AgentDesc{""}.serialize());
     EXPECT_TRUE(empty.getBackendAgentDesc().empty());
     EXPECT_TRUE(empty.getVramRegions().empty());
     EXPECT_TRUE(empty.getBounceHandshake().empty());
+}
+
+TEST(SerializeUtilsTest, AgentNotificationPayloadBounds)
+{
+    namespace kv = texec::kv_cache;
+    kv::NotificationInfo const original{kv::NotificationSyncInfo{"sender", kv::DataContext{7}}};
+    std::ostringstream output;
+    kv::NotificationInfo::serialize(original, output);
+    auto const payload = output.str();
+    EXPECT_TRUE(std::holds_alternative<kv::NotificationSyncInfo>(kv::detail::deserializeNotification(payload).mInfo));
+    for (size_t length = 0; length < payload.size(); ++length)
+    {
+        EXPECT_THROW(
+            kv::detail::deserializeNotification(payload.substr(0, length)), tensorrt_llm::common::TllmException)
+            << length;
+    }
+    auto oversized = payload;
+    oversized.resize(kv::kMaxSerializedAgentNotificationBytes + 1, '\0');
+    EXPECT_THROW(kv::detail::deserializeNotification(oversized), tensorrt_llm::common::TllmException);
 }
 
 TEST(SerializeUtilsTest, RejectMalformedRequestAndBufferInfo)
@@ -159,6 +182,17 @@ TEST(SerializeUtilsTest, RejectMalformedRequestAndBufferInfo)
     std::ostringstream os;
     kv::RequestAndBufferInfo::serialize(original, os);
     auto const bytes = os.str();
+    EXPECT_EQ(bytes.size(), kv::RequestAndBufferInfo::serializedSize(original));
+    std::istringstream complete(bytes);
+    EXPECT_EQ(kv::RequestAndBufferInfo::deserialize(complete).mBufferKinds, original.mBufferKinds);
+    // Pin the legacy size_t count followed by one byte per kind.
+    std::ostringstream legacyKinds;
+    su::serialize(original.mBufferKinds.size(), legacyKinds);
+    for (auto const kind : original.mBufferKinds)
+    {
+        su::serialize(kind, legacyKinds);
+    }
+    EXPECT_EQ(bytes.substr(bytes.size() - legacyKinds.str().size()), legacyKinds.str());
     for (size_t length = 0; length < bytes.size(); ++length)
     {
         std::istringstream truncated(bytes.substr(0, length));
