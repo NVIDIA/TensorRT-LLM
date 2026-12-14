@@ -28,7 +28,8 @@ from _rubin_kda_verify_inputs import (  # noqa: E402 — needs the path declared
 )
 from _validating import validating  # noqa: E402 — needs the path declared above
 
-assert torch.cuda.is_available(), "kda_mtp_verify requires a CUDA device"
+_HAS_CUDA = torch.cuda.is_available()
+_IS_SM103 = _HAS_CUDA and torch.cuda.get_device_capability() == (10, 3)
 
 # The target's fused verify is the only caller; its shapes are the entry's own cells.
 TARGET_CELLS: dict = {}
@@ -41,6 +42,7 @@ _WIDE_K5_CELL = next(
 )
 
 
+@pytest.mark.skipif(not _HAS_CUDA, reason="kda_mtp_verify requires a CUDA device")
 @pytest.mark.parametrize(
     "cell",
     [
@@ -48,9 +50,7 @@ _WIDE_K5_CELL = next(
         pytest.param(
             _WIDE_K5_CELL,
             id="SM103-streamed-k5-N36",
-            marks=pytest.mark.skipif(
-                torch.cuda.get_device_capability() != (10, 3), reason="SM103 streamed k5"
-            ),
+            marks=pytest.mark.skipif(not _IS_SM103, reason="SM103 streamed k5"),
         ),
     ],
 )
@@ -83,7 +83,7 @@ def test_certified_cells(cell) -> None:
     check_writes(op_args, ref_args, untouched, before)
 
 
-@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="SM103 DEP24 verify")
+@pytest.mark.skipif(not _IS_SM103, reason="SM103 DEP24 verify")
 @pytest.mark.parametrize(
     ("batch", "use_pdl", "state_offset"),
     [
@@ -177,7 +177,7 @@ def test_dep24_verify_eager_and_graph(
         compare(out, ref)
 
 
-@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="SM103 verify layout")
+@pytest.mark.skipif(not _IS_SM103, reason="SM103 verify layout")
 @pytest.mark.parametrize("stream_wide", [False, True], ids=["automatic", "explicit-streaming"])
 def test_verify_cache_shares_batch_sizes_and_distinguishes_row_pitches(
     monkeypatch: pytest.MonkeyPatch, stream_wide: bool
