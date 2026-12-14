@@ -53,7 +53,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     Mapping,
 )
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig as KvCacheConfigV2
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, LayerId, SsmLayerConfig
 
 
 class DummyRankInfo:
@@ -1014,7 +1014,11 @@ def _make_fake_v2_mamba_manager(*, ple_on_layer=1):
         ),
         init_config=SimpleNamespace(
             tokens_per_block=16,
-            layers=[SimpleNamespace(window_size=None) for _ in range(3)],
+            layers=[
+                SsmLayerConfig(layer_id=LayerId(0), buffers=[]),
+                SsmLayerConfig(layer_id=LayerId(1), buffers=[]),
+                SimpleNamespace(window_size=None),
+            ],
         ),
         pool_group_descs=[recurrent_pg, attention_pg],
     )
@@ -1132,6 +1136,81 @@ def test_v2_builder_rejects_section_bytes_that_do_not_cover_the_layer():
     manager.conv_section_dims = [2, 2, 2]  # 48 bytes, but the conv buffer is 64
     with pytest.raises(ValueError, match="do not sum to bytes_per_layer"):
         build_page_table_from_manager(manager)
+
+
+def test_v2_builder_identifies_state_groups_from_ssm_layer_config() -> None:
+    """STATE classification follows SsmLayerConfig without checking manager class."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.disaggregation.resource.page import MambaLayerGroup
+
+    attrs = {
+        (0, MambaRole.SSM_STATE): SimpleNamespace(pool_index=0, offset=0, size=64),
+        (1, MambaRole.SSM_STATE): SimpleNamespace(pool_index=0, offset=64, size=64),
+    }
+    manager = _make_fake_v2_manager(
+        attrs,
+        {Role.ALL: MapperKind.INDEXED},
+        slot_bytes_list=(128,),
+    )
+    manager.impl.init_config.layers = [
+        SsmLayerConfig(layer_id=LayerId(0), buffers=[]),
+        SsmLayerConfig(layer_id=LayerId(1), buffers=[]),
+    ]
+    page_table = build_page_table_from_manager(manager)
+    assert isinstance(page_table.layer_groups[0], MambaLayerGroup)
+
+    manager.impl.init_config.layers = [
+        SsmLayerConfig(layer_id=LayerId(0), buffers=[]),
+        SimpleNamespace(window_size=None),
+    ]
+    with pytest.raises(ValueError, match="mixes recurrent and attention layers"):
+        build_page_table_from_manager(manager)
+
+
+def test_describe_local_reads_state_slot_through_manager_api() -> None:
+    """Transceiver queries get_request_state_slot with the group index and rejects missing slots."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable, MambaLayerGroup
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+    recorded: list[tuple[int, int]] = []
+
+    class _Manager:
+        def __init__(self, slot: int | None) -> None:
+            self._slot = slot
+
+        def get_request_state_slot(self, request_id: int, layer_group_id: int) -> int | None:
+            recorded.append((request_id, layer_group_id))
+            return self._slot if layer_group_id == 1 else None
+
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._kv_cache_manager = _Manager(7)
+    transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=16)
+    transceiver._page_table = KVCachePageTable(
+        tokens_per_block=16,
+        layer_groups=[
+            MambaLayerGroup(pool_group_idx=0, local_layers=[], pool_views=[]),
+            MambaLayerGroup(pool_group_idx=1, local_layers=[], pool_views=[SimpleNamespace()]),
+        ],
+        pool_groups=[],
+    )
+    req = SimpleNamespace(py_request_id=42, prompt_len=32, is_generation_only_request=False)
+
+    chunk = KvCacheTransceiverV2._describe_local(transceiver, req)
+
+    assert recorded == [(42, 1)]
+    assert chunk.block_ids_per_layer_groups[0].tolist() == []
+    assert chunk.block_ids_per_layer_groups[1].tolist() == [7]
+
+    # A viewed STATE group with no active slot must raise rather than silently skip transfer.
+    transceiver._kv_cache_manager = _Manager(None)
+    with pytest.raises(
+        RuntimeError,
+        match="request 42 has no active recurrent-state slot in layer group 1",
+    ):
+        KvCacheTransceiverV2._describe_local(transceiver, req)
 
 
 def test_v2_mamba_registration_uses_coalesced_physical_pool():

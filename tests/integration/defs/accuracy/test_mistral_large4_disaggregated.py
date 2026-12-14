@@ -29,11 +29,11 @@ from defs.accuracy.test_disaggregated_serving import (
 from defs.conftest import llm_models_root
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm._utils import get_free_port, get_sm_version
+from tensorrt_llm.executor.mpi_session import get_mpi_world_size, split_mpi_env
 from tensorrt_llm.executor.utils import LlmLauncherEnvs, create_mpi_comm_session
 from tensorrt_llm.llmapi import CompletionOutput, RequestOutput, SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.llmapi.llm_args import LlmArgs
-from tensorrt_llm.llmapi.mpi_session import get_mpi_world_size, split_mpi_env
 from tensorrt_llm.llmapi.tokenizer import load_hf_tokenizer
 
 

@@ -664,6 +664,7 @@ def _rx_session(receiver: transfer_mod.Receiver) -> transfer_mod.RxSession:
         receiver=receiver,
         timeout_s=5.0,
         retirement_watchdog=receiver._retirement_watchdog,
+        prompt_embeds_digest=None,
     )
 
 
@@ -696,7 +697,12 @@ def _tx_session(watchdog: RetirementWatchdog, *, need_aux: bool = True) -> trans
     if need_aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     return transfer_mod.TxSession(
-        4, params, sender, overall_timeout_s=5.0, retirement_watchdog=watchdog
+        4,
+        params,
+        sender,
+        overall_timeout_s=5.0,
+        retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
 
 
@@ -858,7 +864,9 @@ def test_timeout_progress_keeps_legacy_resource_evidence_unavailable(side: str) 
         _enforce_physical_ownership=False, setup_session=Mock(), clear_session=Mock()
     )
     session_type = transfer_mod.TxSession if side == "tx" else transfer_mod.RxSession
-    session = session_type(4, DisaggregatedParams(disagg_request_id=4), peer)
+    session = session_type(
+        4, DisaggregatedParams(disagg_request_id=4), peer, prompt_embeds_digest=None
+    )
     description = session._timeout_progress_description()
     assert "unavailable(ownership_disabled)" in description
     assert "pre_submission=" not in description
@@ -1091,6 +1099,7 @@ def test_finished_nonfinal_piece_does_not_complete_session(direction: str, block
             receiver,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
         task = session.prepare_receive(chunk)
         task.expected_transfers = 1
@@ -1170,7 +1179,7 @@ def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> Non
     if need_aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     session = transfer_mod.RxSession(
-        4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog
+        4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog, prompt_embeds_digest=None
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), False))
     task.expected_transfers = 1
@@ -1219,6 +1228,7 @@ def _settled_rx_session(
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None
@@ -1477,6 +1487,7 @@ def test_shutdown_retires_unpublished_generation_first_session(
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True)) if prepared else None
     if already_failed:
@@ -1627,6 +1638,7 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
             aux_buffer=aux,
             overall_timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
     else:
         owner = _receiver(watchdog)
@@ -1640,6 +1652,7 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
             aux_buffer=aux,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
     with pytest.raises(RuntimeError):
         construct()
@@ -1664,6 +1677,7 @@ def test_receiver_timeout_during_blocking_wait_cannot_report_delivery() -> None:
         receiver,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None

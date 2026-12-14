@@ -423,7 +423,7 @@ def test_a_streamed_chat_reply_reports_its_call_and_no_stop_the_server_added():
 def test_streaming_n2_single_call_stop_finishes_only_the_matching_choice():
     """With n=2 streaming, stopping choice 0 on a DSML stop leaves choice 1 running."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     vocab = {
         1: "Checking.\n\n<｜DSML｜ calls>\n",
@@ -571,7 +571,7 @@ def _make_llm_response(
 def test_streaming_n2_incremental_decoder_does_not_refeed_other_choice():
     """Incremental detokenization only feeds token_ids_diff for the responding sequence_index."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     vocab = {
         1: "Alpha ",
@@ -633,7 +633,7 @@ def test_streaming_n2_incremental_decoder_does_not_refeed_other_choice():
 def test_request_output_from_generation_result_aborts_when_all_choices_string_stop():
     """RequestOutput constructed via _from_generation_result (__new__) handles per-choice string stops."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.llmapi.llm import RequestOutput
 
     vocab = {1: "ok" + V41_STOPS[0], 2: "more"}
@@ -685,7 +685,7 @@ def test_request_output_from_generation_result_aborts_when_all_choices_string_st
 def test_best_of_greater_than_n_waits_for_all_underlying_candidates():
     """With best_of > n, provisional candidates are buffered until all best_of finish."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     vocab = {
         1: "Checking.\n\n<｜DSML｜ calls>\n" + WEATHER_INVOKE + "\n",
@@ -752,7 +752,7 @@ def test_best_of_greater_than_n_waits_for_all_underlying_candidates():
 def test_streaming_best_of_preserves_spec_decode_stats_on_late_stopped_response():
     """A late engine response for a string-stopped winner keeps its stop-time spec-decode stats."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     vocab = {
         1: "Checking.\n\n<｜DSML｜ calls>\n" + WEATHER_INVOKE + "\n",
@@ -840,7 +840,7 @@ def test_streaming_best_of_preserves_spec_decode_stats_on_late_stopped_response(
 def test_beam_search_hidden_beam_does_not_terminate_visible_answer():
     """With multi-beam search (n=1, best_of=2), a hidden beam matching a stop string must not end the request."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     vocab = {1: "beam0", 2: "beam1" + V41_STOPS[0]}
 
@@ -877,7 +877,7 @@ def test_beam_search_hidden_beam_does_not_terminate_visible_answer():
 def test_completion_stream_n2_emits_finish_reason_once_per_choice():
     """On /v1/completions with n=2, a string-stopped choice does not repeat its finish chunk."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
     from tensorrt_llm.serve.postprocess_handlers import (
         CompletionPostprocArgs,
         completion_stream_post_processor,
@@ -923,7 +923,7 @@ def test_completion_stream_n2_emits_finish_reason_once_per_choice():
 def test_postproc_worker_discards_late_inflight_responses_after_local_stop():
     """After a local string stop pops a PostprocWorker record, late engine responses are discarded."""
     from tensorrt_llm.bindings import executor as tllm
-    from tensorrt_llm.executor.postproc_worker import PostprocWorker
+    from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 
     vocab = {1: "ok" + V41_STOPS[0], 2: "late"}
 

@@ -181,7 +181,8 @@ def _coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
                 parsed = json.loads(value)
             except (json.JSONDecodeError, ValueError, TypeError):
                 continue
-            if _is_json_finite(parsed):
+            expected_type = dict if candidate == "object" else list
+            if isinstance(parsed, expected_type) and _is_json_finite(parsed):
                 return parsed
 
     try:
@@ -213,10 +214,6 @@ class Qwen3CoderToolParser(BaseToolParser):
         super().__init__()
         self.tool_call_start_token: str = "<tool_call>"
         self.tool_call_end_token: str = "</tool_call>"
-        self.tool_call_prefix: str = "<function="
-        self.tool_call_regex = re.compile(
-            r"<tool_call>(.*?)</tool_call>|<tool_call>(.*?)$", re.DOTALL
-        )
         # A parameter ends at its closing tag or, when the model leaves that
         # out, at the next parameter tag.
         self.tool_call_parameter_regex = re.compile(
@@ -228,9 +225,6 @@ class Qwen3CoderToolParser(BaseToolParser):
         # Streaming state variables
         self._current_function_name: str = ""
         self._current_parameters: dict[str, Any] = {}
-        self._streamed_parameters: dict[
-            str, str
-        ] = {}  # Track what parameter content we've streamed
         self._in_tool_call: bool = False
         self._function_name_sent: bool = False
 
@@ -345,10 +339,6 @@ class Qwen3CoderToolParser(BaseToolParser):
         normal = ""
         calls: list[ToolCallItem] = []
 
-        # Build tool indices for validation
-        if not hasattr(self, "_tool_indices"):
-            self._tool_indices = self._get_tool_indices(tools)
-
         while True:
             # If we're not in a tool call and don't see a start token, return normal text
             if not self._in_tool_call and self.tool_call_start_token not in self._buf:
@@ -376,7 +366,6 @@ class Qwen3CoderToolParser(BaseToolParser):
                 self._function_name_sent = False
                 self._current_function_name = ""
                 self._current_parameters = {}
-                self._streamed_parameters = {}
 
                 # Remove the start token
                 self._buf = self._buf[len(self.tool_call_start_token) :]
@@ -386,6 +375,14 @@ class Qwen3CoderToolParser(BaseToolParser):
             if not self._function_name_sent:
                 # Look for function name pattern: <function=name>
                 function_match = re.search(r"<function=([^<>]*)>", self._buf)
+                end_pos = self._find_closing_tag(
+                    self._buf, self.tool_call_end_token, complete=complete
+                )
+                if end_pos != -1 and (function_match is None or end_pos < function_match.start()):
+                    # Drop malformed <tool_call>...</tool_call> without <function=...>.
+                    self._buf = self._buf[end_pos + len(self.tool_call_end_token) :]
+                    self._reset_streaming_state()
+                    continue
                 if function_match:
                     function_name = function_match.group(1).strip()
 
@@ -566,7 +563,6 @@ class Qwen3CoderToolParser(BaseToolParser):
         self._function_name_sent = False
         self._current_function_name = ""
         self._current_parameters = {}
-        self._streamed_parameters = {}
         self.current_tool_name_sent = False
 
     def _find_closing_tag(
@@ -678,7 +674,9 @@ class Qwen3CoderToolParser(BaseToolParser):
         values = {}
         end = 0
         for match in self.tool_call_parameter_regex.finditer(body):
-            values[match.group(1)] = _trim_wrapping_newlines(match.group(2))
+            name = match.group(1).strip()
+            if name:
+                values[name] = _trim_wrapping_newlines(match.group(2))
             end = match.end()
         if not final:
             return values
@@ -686,12 +684,13 @@ class Qwen3CoderToolParser(BaseToolParser):
         tail = body[end:]
         opening = _PARAMETER_OPENING_TAG.search(tail)
         if opening:
-            name = opening.group(1)
-            values[name] = _trim_wrapping_newlines(tail[opening.end() :])
-            logger.warning(
-                f"Parameter '{name}' of tool '{func_name}' has no closing </parameter> tag; "
-                "its value runs to the end of the function."
-            )
+            name = opening.group(1).strip()
+            if name:
+                values[name] = _trim_wrapping_newlines(tail[opening.end() :])
+                logger.warning(
+                    f"Parameter '{name}' of tool '{func_name}' has no closing </parameter> tag; "
+                    "its value runs to the end of the function."
+                )
         elif _PARAMETER_TAG_START.search(tail):
             logger.warning(
                 f"Dropping a parameter of tool '{func_name}' whose opening tag is incomplete."

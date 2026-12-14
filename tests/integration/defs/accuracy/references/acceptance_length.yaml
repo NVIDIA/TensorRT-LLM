@@ -114,9 +114,6 @@ disagg::TestDeepSeekV3Lite::test_symmetric:
 disagg::TestDeepSeekV3Lite::test_gen_first:
   ref_al: 2.58277081324333
   min_al: 2.4536322725811632
-disagg::TestNemotron3Super120B::test_auto_dtype:
-  ref_al: 3.542334313074808
-  min_al: 3.3652175974210676
 # Shared by both legs of TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::
 # test_mtp3_acceptance, at every layout it runs. Keyed by target and variant
 # rather than by test function or layout, because that is what the number is a
@@ -364,6 +361,12 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   ref_al: 3.3897
   min_al: 3.2202
 
+# Nemotron Shortcut NVFP4, four ranks, dense TP4 / MoE TP2 x EP2, MTP2 greedy smoke.
+# Minimum is 95% of the measured reference.
+ModelingV2NemotronShortcutNvfp4::mtp2_greedy:
+  ref_al: 2.75
+  min_al: 2.6125
+
 # Read by the DSpark rows of the deepseek_v41 modeling_v2 gates (TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
 # and TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k), in the same run as their GSM8K. Keyed by target and
 # variant for the same reason as the ModelingV2DeepseekR10528Nvfp4Sm10xDefault::mtp3 entry above.
@@ -377,3 +380,8 @@ ModelingV2DeepseekV41FlashNvfp4Sm103Dep::dep8-dspark3:
   # (modeling_v2="off") 2.8847, modeling_v2 2.9110. ref_al is the STOCK reading; min_al is 95% of it.
   ref_al: 2.8847
   min_al: 2.7405
+
+# Read by TestQwen4_35B_A3B::test_fp8_mtp3 (greedy GSM8K with MTP3; min_al is 95% of ref_al).
+TestQwen4_35B_A3B::test_fp8_mtp3:
+  ref_al: 2.711
+  min_al: 2.575

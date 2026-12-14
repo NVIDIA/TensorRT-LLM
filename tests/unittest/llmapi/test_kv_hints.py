@@ -409,7 +409,7 @@ def test_no_hint_and_legacy_request_state_default_to_none() -> None:
 
 def test_executor_admits_hint_snapshot() -> None:
     """Executor admission passes hints into the real GenerationRequest."""
-    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
     executor = MagicMock()
     GenerationExecutor.generate_async(
@@ -732,9 +732,9 @@ def test_http_ingress_policy_before_nested_validation(
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
     from tensorrt_llm.serve.kv_hints import KvHintsRoute
     from tensorrt_llm.serve.openai_protocol import CompletionRequest, ResponsesRequest
-    from tensorrt_llm.serve.openai_server import _MsgspecRoute
 
     hints = _wire()
     if hint_kind == "unknown":
@@ -825,9 +825,9 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
     from tensorrt_llm.serve.kv_hints import KvHintsRoute
     from tensorrt_llm.serve.openai_protocol import CompletionRequest
-    from tensorrt_llm.serve.openai_server import _MsgspecRoute
 
     app = FastAPI()
     app.state.trust_kv_hints = True
@@ -846,10 +846,11 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     }
     if invalid_field == "prompt":
         body.pop("prompt")
-        error_location = ["body", "prompt"]
+        # prompt_embeds can stand in for prompt, so the model validator reports the pair at the body.
+        error_location, error_text = ["body"], "prompt"
     else:
         body["disaggregated_params"].pop("request_type")
-        error_location = ["body", "disaggregated_params", "request_type"]
+        error_location, error_text = ["body", "disaggregated_params", "request_type"], ""
 
     with (
         TestClient(app) as client,
@@ -866,5 +867,5 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     count.assert_called_once_with("malformed")
     assert response.status_code == 422
     errors = response.json()["detail"]
-    assert any(error["loc"] == error_location for error in errors)
+    assert any(error["loc"] == error_location and error_text in error["msg"] for error in errors)
     assert all("kv_hints" not in error["loc"] for error in errors)

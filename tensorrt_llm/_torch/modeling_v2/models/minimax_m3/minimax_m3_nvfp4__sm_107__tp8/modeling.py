@@ -5243,6 +5243,17 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
             self._m3_capture_norm = (fc_norm_w[1], draft_model.rms_eps)
             _log_engaged(CAPTURE_NORM.path, self.mapping)
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Sampled verify rows take the fused op, which passes no target logits, whenever the deploy's
+        advanced_sampling_mode is no_topk (see ``_m3_sampled_verify_ok``), so nothing can score them."""
+        mode = getattr(self.spec_config, "advanced_sampling_mode", None)
+        if mode is not None and mode.skips_top_k and not mode.skips_top_p:
+            return (
+                "Target logprobs are not supported with advanced_sampling_mode=no_topk on this model: its fused "
+                "sampled verify does not materialise the target logits. Use another advanced_sampling_mode."
+            )
+        return None
+
     @staticmethod
     def _m3_sampled_verify_ok(spec_metadata) -> bool:
         """Whether sampled verify rows can use the fused sampled op: only under advanced_sampling_mode=no_topk, the
@@ -5844,7 +5855,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp8(
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
-        # The fused all-reduces run the family library's fixed copies: an installation without the library
+        # The fused all-reduces run the family library's kernels: an installation without the library
         # refuses here (NoTarget), and modeling_v2='auto' keeps the built-in model.
         family_ops()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.

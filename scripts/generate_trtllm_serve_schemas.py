@@ -319,6 +319,51 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    donor = definitions["StoreHostDonorConfig"]
+    donor.setdefault("allOf", []).extend(
+        [
+            when(
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                _is_set_to("late_auto", {"type": "object"}),
+            ),
+            when(
+                _is_set_to("late_auto", {"type": "object"}),
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+            ),
+        ]
+    )
+    for branch in donor["properties"]["numa_nodes"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # Integer sizes, from the _check_size() validators of both donor models;
+    # string sizes are parsed at runtime.
+    size_minima = {
+        "StoreHostDonorConfig": {
+            "startup_size_per_node": 0,
+            "late_size_per_node": 0,
+            "local_buffer_size": 1,
+        },
+        "StoreHostDonorLateAutoConfig": {
+            "host_budget_per_gpu": 1,
+            "store_per_gpu": 0,
+            "process_peak_per_gpu": 0,
+            "head_process_peak_per_gpu": 0,
+            "margin_per_gpu": 0,
+            "granularity": 1,
+            "job_memory_limit": 1,
+        },
+    }
+    for model, fields in size_minima.items():
+        for name, minimum in fields.items():
+            for branch in definitions[model]["properties"][name]["anyOf"]:
+                if branch.get("type") == "integer":
+                    branch["minimum"] = minimum
+    # StoreHostDonorLateAutoConfig._check_head_hosts().
+    late_auto = definitions["StoreHostDonorLateAutoConfig"]
+    for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(
@@ -454,6 +499,7 @@ def _serve_schema() -> dict:
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
+        MoeAdaptiveLoadBalancerConfig,
         MoeLoadBalancerConfig,
         MoePerLayerDynamicLoadBalancerConfig,
         TorchLlmArgs,
@@ -475,17 +521,31 @@ def _serve_schema() -> dict:
     # Serving treats null as unset before constructing the non-optional telemetry model.
     properties["telemetry_config"] = _nullable(properties["telemetry_config"])
     # Keep accepted forms aligned with TorchLlmArgs.validate_load_balancer(): a mapping
-    # without mode is standard EPLB, so only the per-layer dynamic form requires it.
-    standard, per_layer_dynamic = (
+    # without mode is standard EPLB, so only the other forms require it.
+    standard, per_layer_dynamic, adaptive = (
         {"$ref": f"#/$defs/{model.__name__}"}
-        for model in (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)
+        for model in (
+            MoeLoadBalancerConfig,
+            MoePerLayerDynamicLoadBalancerConfig,
+            MoeAdaptiveLoadBalancerConfig,
+        )
     )
     inline_dynamic = {**per_layer_dynamic, "required": ["mode"]}
     schema["$defs"]["MoeConfig"]["properties"]["load_balancer"]["anyOf"] = [
         standard,
         inline_dynamic,
+        {**adaptive, "required": ["mode"]},
         {"type": ["string", "null"]},
     ]
+    # Mirror MoeConfig._check_adaptive_backend(): an inline adaptive balancer needs the backend that
+    # supports it, or AUTO (which selects it); a tactic is left to the runtime.
+    inline_adaptive = _required_property("mode", {"const": "adaptive"})
+    schema["$defs"]["MoeConfig"].update(
+        {
+            "if": _required_property("load_balancer", inline_adaptive),
+            "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
+        }
+    )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
     # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
@@ -716,8 +776,8 @@ def _router_schema(router_type: dict) -> dict:
 
 def generate_disagg_schema() -> dict:
     """Describe orchestrator options and the inherited per-role worker options."""
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
     from tensorrt_llm.llmapi.disagg_utils import (
-        DISAGG_NODE_ID_BITS,
         ConditionalDisaggConfig,
         OtlpConfig,
         RouterConfig,

@@ -207,13 +207,9 @@ def test_fasth3_manifest_metadata_controls_pipeline_defaults(
     assert config.attention.sparse_attention_config.algorithm == "vsa"
     assert config.attention.sparse_attention_config.vsa_sparsity == expected_sparsity
     assert config.primary_model_config.attention == config.attention
-    if expected_backend == "TRTLLM":
-        assert config.attention_metadata_state == {"metadata_cache": {}}
-        assert config.primary_model_config.attention_metadata_state == {"metadata_cache": {}}
-        assert (
-            config.primary_model_config.attention_metadata_state
-            is not config.attention_metadata_state
-        )
+    assert config.attention_metadata_state is None
+    assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
+    assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
 
     assert "fastvideo_inference" not in config.extra_attrs
     pipeline = SyntheticFastH3Pipeline()
@@ -224,10 +220,83 @@ def test_fasth3_manifest_metadata_controls_pipeline_defaults(
     assert pipeline.default_generation_params["num_inference_steps"] == 9
 
     config.attention = AttentionConfig(backend="VANILLA")
-    with pytest.raises(ValueError, match="FastH3 requires VSA"):
+    with pytest.raises(ValueError, match="algorithm='vsa' requires backend"):
         route(config, str(tmp_path))
 
     (tmp_path / "fastvideo_inference.json").unlink()
     assert route(config, str(tmp_path)) is MiniMaxH3Pipeline
     assert config.attention.backend == "VANILLA"
     assert config.attention.sparse_attention_config is None
+
+
+@pytest.mark.parametrize(
+    "recipe_kwargs,expected_type",
+    [
+        ({"qk_dtype": "fp8", "v_dtype": "fp8"}, "QuantAttentionConfig"),
+        (
+            {
+                "algorithm": "sage_attention",
+                "qk_dtype": "fp8",
+                "v_dtype": "fp8",
+                "q_block_size": 1,
+                "k_block_size": 16,
+                "smooth_k": True,
+            },
+            "SageQuantAttentionConfig",
+        ),
+        (
+            {
+                "algorithm": "sage_attention",
+                "qk_dtype": "fp8",
+                "v_dtype": "fp8",
+                "q_block_size": 1,
+                "k_block_size": 16,
+                "smooth_v": True,
+            },
+            "SageQuantAttentionConfig",
+        ),
+    ],
+)
+def test_fasth3_configure_checkpoint_accepts_quantized_trtllm_vsa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recipe_kwargs: dict, expected_type: str
+) -> None:
+    import tensorrt_llm.visual_gen.args as vg_args
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3PrimsRoutedAttention,
+        resolve_h3_attention_cls,
+    )
+
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text(
+        json.dumps({"hidden_size": 32}), encoding="utf-8"
+    )
+    (tmp_path / "modular_model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MiniMaxH3ModularPipeline",
+                "transformer": ["diffusers", "MiniMaxH3Transformer3DModel"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "fastvideo_inference.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_id": "FastVideo/FastVideo-FastH3-8-Step-V2",
+                "num_inference_steps": 9,
+                "vsa_sparsity": 0.8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+    config.device = "cpu"
+    config.attention = AttentionConfig(backend="TRTLLM", quant_attention_config=recipe_kwargs)
+    assert route(config, str(tmp_path)) is FastH3Pipeline
+    assert type(config.attention.quant_attention_config).__name__ == expected_type
+    assert resolve_h3_attention_cls(config.attention) is H3PrimsRoutedAttention
+    assert config.attention_metadata_state is None
+    assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
+    assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
