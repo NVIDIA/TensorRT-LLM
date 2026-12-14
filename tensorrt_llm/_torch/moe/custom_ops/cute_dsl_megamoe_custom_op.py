@@ -19,9 +19,9 @@ standard TRT-LLM CuteDSL op pattern used by
   custom op that the ``MegaMoECuteDsl`` backend calls from
   ``run_moe``. ``tactic_autotune=True`` (bench-only, enabled via the
   ``MEGAMOE_TACTIC_AUTOTUNE=1`` env var read by the backend) runs
-  ``AutoTuner.choose_one`` per call; the default bypasses the AutoTuner
-  and uses a shape-tuned tactic when available, otherwise the deterministic
-  token-bucket heuristic tactic.
+  a full tactic sweep. Distributed warmup also compares the two lossless
+  return paths for eligible SM103 buckets. Other launches use the default
+  tables or the deterministic token-bucket heuristic.
 
 The backend never instantiates :class:`Sm100MegaMoENvfp4Runner`
 directly; this mirrors how ``CuteDslFusedMoE`` only consumes
@@ -249,8 +249,7 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 #    flag_batch,          # int >= 1 (standalone_warps requires == 1)
 #    epi_flag_batch,      # (int, int) fc1/fc2 done-counter publish batch
 #    token_back_ready_granularity,  # "expert" | "token_tile"
-#    combine_dedup)       # bool: one reduced FC2 row per destination rank
-#                         # (SM107 generic kernel only; never a gen-phase bucket)
+#    combine_dedup)       # bool: one combine task per token and destination rank
 #
 # Derived / out-of-tuple:
 #   use_2cta_instrs      = (mma_tiler_mnk[0] == 256), derived in _build_kernel.
@@ -659,11 +658,30 @@ def _sm107_default_combine_dedup(problem_key: Tuple) -> bool:
     )
 
 
+def _sm103_flash(key: Optional[Tuple]) -> bool:
+    """Match measured Flash configurations without extra expert slots."""
+    return (
+        key is not None
+        and key[0] == 103
+        and key[1] in (4, 16, 32)
+        and key[1] * key[3] == 384
+        and key[:7] + key[8:] in _SM103_DSV41_FLASH_DEFAULT_TACTICS
+    )
+
+
+def _sm103_combine_dedup_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    if _sm103_flash(problem_key) and 512 <= problem_key[7] <= 1536:
+        base = _shape_tuned_megamoe_tactic(problem_key)
+        if base is not None:
+            return _with_combine_dedup(base)
+    return None
+
+
 def _with_combine_dedup(tactic: Tuple) -> Tuple:
     """Return ``tactic`` with combine dedup and the token-back settings it needs.
 
-    Dedup pushes the reduced rows from the dispatch warps, which need the N256
-    tile and a bulk FC2 store; the remaining fields keep the shape default.
+    Dispatch warps return the BF16 slots on SM103 or reduced rows on SM107.
+    Both paths need the N256 tile and a bulk FC2 store.
     """
     tactic = list(_unpack_tactic(tactic))
     tactic[0] = [tactic[0][0], 256, tactic[0][2]]
@@ -1729,13 +1747,23 @@ def _construct_megamoe_kernel(
             sm_version, int(common["world_size"])
         )
         impl_values["sm_arch"] = f"sm_{sm_version}"
+        impl_values["sm103_flash"] = common.get("sm103_flash", False)
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
     genphase = bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
     if common.get("combine_dedup", False):
-        # TensorRT-LLM enables dedup on the SM107 generic kernel only. ImplDesc drops undeclared
-        # keys, so the generation-phase kernel, which lacks the option, would build without it.
-        if sm_version != 107 or genphase:
-            raise ValueError("combine_dedup applies to the SM107 generic MegaMoE kernel only.")
+        if sm_version not in (103, 107) or genphase:
+            raise ValueError("combine_dedup requires the SM103 or SM107 generic MegaMoE kernel.")
+        if sm_version == 103:
+            if common.get("shared_intermediate_size") is not None or common.get(
+                "adaptive_route_experts"
+            ):
+                raise ValueError(
+                    "SM103 combine_dedup cannot fuse shared experts or adaptive routing."
+                )
+            if common.get("helper_expert_count") or common["in_kernel_fc2_reduce"]:
+                raise ValueError(
+                    "SM103 combine_dedup requires a separate reduction and no helpers."
+                )
         impl_values["combine_dedup"] = True
     ugpu_kernel_cls = None
     if ugpu_weight_layout != "none":
@@ -1937,6 +1965,8 @@ class MegaMoeKernelProperties:
     routes_adaptive: bool = False
     # The actual sizing kernel, including any build fallback, for pre-launch calibration.
     resolved_tactic: Optional[Tuple] = None
+    sm103_flash: bool = False
+    supports_sm103_combine_tuning: bool = False
 
 
 def megamoe_activation_sf_bytes_per_row(hidden_size: int) -> int:
@@ -2207,8 +2237,8 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         # Tactic-local half of the kernel's combine_dedup guard; the problem-level
         # half (top-k at FC1, BF16 combine, world size <= 32) raises at construction.
         unmet = []
-        if sm_version != 107:
-            unmet.append(f"SM{sm_version} (need the SM107 generic kernel)")
+        if sm_version not in (103, 107):
+            unmet.append(f"SM{sm_version} (need the SM103 or SM107 generic kernel)")
         if token_back_mode == "epi_warps":  # nosec B105 -- token-back mode name, not a credential
             unmet.append(
                 "token_back_mode='epi_warps' (need 'standalone_warps' or 'reuse_dispatch_warps')"
@@ -2765,6 +2795,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
         rank: int
         world_size: int
 
+    class _ReturnProfileError(RuntimeError):
+        """All ranks stopped before a peer operation."""
+
+    def _agree_return_profile(stage: str) -> None:
+        code = 0 if stage == "failed" else _megamoe_protocol_tag_code(stage)
+        votes = AutoTuner.get().profile_votes(code)
+        if not code or any(v != code for v in votes):
+            failed = [r for r, v in enumerate(votes) if not v]
+            raise _ReturnProfileError(f"MegaMoE profile mismatch at {stage}, failed ranks {failed}")
+
     class MegaMoeSymmMemProvider:
         """Allocate + carve symmetric-memory regions for MegaMoE multi-rank
         execution.
@@ -2801,6 +2841,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             num_topk: int,
             output_dtype: torch.dtype,
             shared_workspace_bytes: int,
+            coordinate_profile: bool = False,
         ) -> None:
             if not (dist.is_available() and dist.is_initialized()):
                 raise RuntimeError("MegaMoeSymmMemProvider requires torch.distributed initialized.")
@@ -2866,19 +2907,21 @@ if IS_MEGAMOE_OP_AVAILABLE:
             torch_symm_mem.enable_symm_mem_for_group(self.group_name)
 
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
-            _verify_megamoe_barrier_protocol_consensus(
-                dist,
-                self.world_size,
-                f"symm-{total_bytes}-{_megamoe_nvlink_barrier_mode(get_sm_version(), self.world_size)}",
-                device=device,
-                group=self.process_group,
-            )
+            protocol = f"symm-{total_bytes}-{_megamoe_nvlink_barrier_mode(get_sm_version(), self.world_size)}"
+            if not coordinate_profile:
+                _verify_megamoe_barrier_protocol_consensus(
+                    dist, self.world_size, protocol, device=device, group=self.process_group
+                )
             self._buf = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
             # Zero the symmetric buffer once at construction so peers
             # read deterministic 0 in the TMA OOB-fill region (the
             # padded per-row tail). Without this, peers see whatever
             # cuMem mapped, producing silently non-deterministic runs.
             self._buf.zero_()
+            if coordinate_profile:
+                # Confirm allocation and layout before any peer starts the rendezvous.
+                torch.cuda.current_stream().synchronize()
+                _agree_return_profile(protocol)
             # Collective: every rank in the group must call rendezvous
             # in lockstep. Safe at construction because the backend
             # resolves the EP PG before the first run_moe.
@@ -3067,6 +3110,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         output_dtype: torch.dtype,
         combine_format: str,
         shared_workspace_bytes: int,
+        coordinate_profile: bool = False,
     ):
         """Return a cached, transient symmetric scratch provider used ONLY for
         AutoTuner profiling; ``None`` for single-rank."""
@@ -3099,6 +3143,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             num_topk=num_topk,
             output_dtype=output_dtype,
             shared_workspace_bytes=shared_workspace_bytes,
+            coordinate_profile=coordinate_profile,
         )
         _MEGAMOE_PROFILING_SCRATCH_CACHE[cache_key] = provider
         return provider
@@ -3266,6 +3311,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
         ugpu_weight_layout: str = "none",
+        helper_expert_count: int = 0,
     ) -> MegaMoeKernelProperties:
         """Probe the default kernel: its shared workspace bytes, whether it reads its inputs in
         place (direct inputs), whether its top-k reduce masks routes with an invalid expert
@@ -3299,6 +3345,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 situ_linear_beta=situ_linear_beta,
                 in_kernel_fc2_reduce=in_kernel_fc2_reduce,
                 combine_format=combine_format,
+                helper_expert_count=helper_expert_count,
             )
             problem_key = _megamoe_problem_key(sm_version=sm_version, **problem_kwargs)
             runner_class = _active_megamoe_runner_class()
@@ -3371,6 +3418,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 world_size=int(world_size),
                 num_topk=int(num_topk),
                 max_tokens_per_rank=int(max_tokens_per_rank),
+                helper_expert_count=helper_expert_count,
+                sm103_flash=_sm103_flash(problem_key),
                 hidden=int(hidden_size),
                 fc2_output_dtype=cutlass.BFloat16,
                 in_kernel_fc2_reduce=bool(in_kernel_fc2_reduce),
@@ -3407,9 +3456,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
         _, shared_bytes = probe.get_workspace_sizes()
+        # Size the rank-symmetric provider before capture for both alternatives.
+        dedup = _sm103_combine_dedup_tactic(problem_key) if problem_key is not None else None
+        if dedup is not None:
+            try:
+                shared_bytes = max(shared_bytes, build(dedup).get_workspace_sizes()[1])
+            except ValueError as exc:
+                logger.warning_once(f"Skipping SM103 combine dedup: {exc}", key="sm103_dedup_probe")
+                dedup = None
         if problem_key is not None and _unpack_tactic(resolved)[11]:
-            # A dedup default's combine region holds world_size rows per token, the
-            # non-dedup one top-k rows; autotuned tactics never dedup, so fit both.
+            # The SM107 default uses one slot per rank. Alternatives can need one slot per pick.
             plain, _ = _resolve_megamoe_kernel_tactic(
                 _default_megamoe_tactic_for_key(
                     problem_key, num_tokens=max_tokens_per_rank, combine_dedup=False
@@ -3424,6 +3480,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             masks_invalid_routes=bool(getattr(probe, "masks_invalid_combine_slots", False)),
             routes_adaptive=megamoe_kernel_routes_adaptive(probe),
             resolved_tactic=_unpack_tactic(resolved),
+            sm103_flash=_sm103_flash(problem_key),
+            supports_sm103_combine_tuning=dedup is not None,
         )
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
@@ -3573,6 +3631,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self.adaptive_route_experts = int(adaptive_route_experts)
             # Per-launch adaptive route bundle (tensors, token rows, first call); set by the op per call.
             self._adaptive_route = None
+            self.return_candidate = (
+                None if self.tactic_autotune else _sm103_combine_dedup_tactic(self.unique_id())
+            )
 
         def unique_id(self):
             # local_rank is intentionally excluded: every EP rank must run the
@@ -3637,6 +3698,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ready_generation_from_device=include_helpers and self.ready_generation_from_device,
             )
 
+        def tactic_space_key(self) -> Optional[Tuple]:
+            if self.return_candidate is not None:
+                return ("sm103_bf16_return_v2",)
+            return None
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -3645,6 +3711,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ) -> List[Tuple]:
             del profile, kwargs
             num_tokens = int(inputs[0].shape[0])
+            if self.return_candidate is not None:
+                return [self._default_tactic(num_tokens), self.return_candidate]
             candidates = enumerate_megamoe_candidate_tactics(
                 num_tokens,
                 sm_version=self.sm_version,
@@ -3694,20 +3762,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
             return [t for t in candidates if _unpack_tactic(t)[10] in choices]
 
-        def _autotuner_inputs_pre_hook(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
-            """Sanitize ONLY the autotuner-regenerated fake inputs.
+        def _prepare_return_profile(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+            """Agree on local setup before the first collective kernel launch."""
+            prepared = inputs
+            try:
+                prepared = self._autotuner_inputs_pre_hook(inputs)
+                torch.cuda.current_stream().synchronize()
+            except _ReturnProfileError:
+                # The allocation vote already stopped every peer.
+                raise
+            except Exception as exc:
+                logger.warning(f"MegaMoE scratch setup failed on rank {self.local_rank}: {exc}")
+                _agree_return_profile("failed")
+            _agree_return_profile("ready")
+            return prepared
 
-            AutoTuner rebuilds inputs 0-3 and 11; the static inputs (4-10) are
-            the caller's REAL weights/scales, passed by reference -- filling
-            those would clobber them. ON topk_idx uses rank-balanced power-law
-            physical routes; OFF keeps round-robin. SF / weights use 1.0, NOT 0
-            (SF==0 degenerates the GEMMs and skews tactic timing).
-            """
-            # Runs ONLY on a real profiling MISS (a tuning-mode cache HIT
-            # early-returns in choose_one), so materializing the DEFERRED
-            # scratch here keeps cache-hitting forwards allocation-free. The
-            # factory's collective rendezvous is safe: MERGE lockstep tuning
-            # gets every EP rank to this pre-hook before any coupled launch.
+        def _autotuner_inputs_pre_hook(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+            """Prepare synthetic routes and symmetric inputs only on a profiling miss."""
             if self._profiling_scratch is None and self._profiling_scratch_factory is not None:
                 self._profiling_scratch = self._profiling_scratch_factory()
             if self._profiling_scratch is None and self.world_size > 1:
@@ -3723,22 +3794,33 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if total_experts <= 0:
                 return inputs
 
-            # topk_idx is consumed LOCALLY (not peer-mapped), so the
-            # regenerated tensor stays; just make the fake ids in-range.
+            # The fixed profile borrows live tensors. Replace its local IDs
+            # and use the symmetric scratch for all other mutable inputs.
             topk_idx = inputs[2]
             if isinstance(topk_idx, torch.Tensor) and topk_idx.dim() == 2:
                 T, K = topk_idx.shape
                 alpha = _autotune_pl_alpha(self.helper_expert_count)
-                valid = synthesize_profiling_topk(
-                    num_tokens=T,
-                    num_topk=K,
-                    num_experts_per_rank=self.num_experts_per_rank,
-                    world_size=self.world_size,
-                    source_rank=self.local_rank,
-                    alpha=alpha,
-                    device=topk_idx.device,
-                )
-                topk_idx.copy_(valid.to(topk_idx.dtype))
+                if self.return_candidate is not None:
+                    # Adjacent expert IDs group every token's returns onto one
+                    # peer and bias the comparison toward dedup. Draw distinct
+                    # picks independently per rank without advancing model RNG.
+                    generator = torch.Generator(device=topk_idx.device)
+                    generator.manual_seed(_AUTOTUNE_PL_SEED + self.local_rank)
+                    scores = torch.rand(
+                        (T, total_experts), generator=generator, device=topk_idx.device
+                    )
+                    valid = scores.topk(K, dim=1).indices
+                else:
+                    valid = synthesize_profiling_topk(
+                        num_tokens=T,
+                        num_topk=K,
+                        num_experts_per_rank=self.num_experts_per_rank,
+                        world_size=self.world_size,
+                        source_rank=self.local_rank,
+                        alpha=alpha,
+                        device=topk_idx.device,
+                    )
+                inputs[2] = valid.to(topk_idx.dtype)
                 if self.local_rank == 0 and alpha > 0:
                     logger.debug("[MegaMoE] helper-bearing autotune workload prepared")
 
@@ -3781,7 +3863,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             return inputs
 
         def get_tuning_config(self) -> TuningConfig:
-            """Tuning config: only the activation token-axis is dynamic.
+            """SM103 compares fixed buckets. The full sweep varies the activation token axis.
 
             Constraints chain activation_sf / topk_idx / topk_weights /
             combine_output to the activation token count, so the
@@ -3796,7 +3878,17 @@ if IS_MEGAMOE_OP_AVAILABLE:
             config = self.__dict__.get("_tuning_config")
             if config is not None:
                 return config
-            # A replica plan always launches the padded capacity of its bucket.
+            if self.return_candidate is not None:
+                # The backend already pads every input to this bucket. Static
+                # shapes keep device allocations inside the coordinated hook.
+                config = self._tuning_config = TuningConfig(
+                    inputs_pre_hook=self._prepare_return_profile,
+                    collective_graph=True,
+                    use_cuda_graph=True,
+                    use_cold_l2_cache=False,
+                    distributed_tuning_strategy=DistributedTuningStrategy.MERGE,
+                )
+                return config
             token_axis = (
                 DynamicTensorSpec(0, 0)
                 if self.helper_expert_count > 0
@@ -3824,11 +3916,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # of whatever (KV-clamped, possibly non-pow2) num_tokens the
                 # warmup forward fed. Mirrors trtllm-gen's tune_max_num_tokens.
                 tune_max_num_tokens=self.max_tokens_per_rank,
-                # CUDA Graph capture cannot reproduce MegaMoE's runtime
-                # peer-pointer table / dispatch-counter view and would
-                # spin inside the captured barrier when the autotuner's
-                # L2-cache buffers rotate. Plain repeat-loop profiling
-                # is correct and only marginally slower.
                 use_cuda_graph=False,
                 # Ranks couple inside the fused kernel, so every EP rank must
                 # profile the SAME tactic in lockstep with identical launch
@@ -3900,6 +3987,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 world_size=self.world_size,
                 num_topk=self.num_topk,
                 max_tokens_per_rank=self.max_tokens_per_rank,
+                sm103_flash=_sm103_flash(self._tactic_lookup_key()),
                 hidden=self.hidden_size,
                 fc2_output_dtype=cutlass.BFloat16,
                 in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
@@ -3978,7 +4066,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 bool(combine_dedup),
                 launch_config,
                 self.weight_evict_first,
-                _megamoe_nvlink_barrier_mode(self.sm_version, self.world_size),
+                "standard"
+                if combine_dedup
+                else _megamoe_nvlink_barrier_mode(self.sm_version, self.world_size),
                 # The SM-to-die mask is per device, so it stays out of the rank-identical
                 # unique_id() but must split these process-wide caches.
                 _megamoe_ugpu_die_smid_mask() if self.ugpu_weight_layout != "none" else None,
@@ -4006,6 +4096,26 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
                 self.__class__._kernel_descriptor_cache[key] = cached
             return cached
+
+        def __call__(
+            self, inputs: List[torch.Tensor], *, coordinate: bool = False, **kwargs
+        ) -> None:
+            if not coordinate or torch.cuda.is_current_stream_capturing():
+                return self.forward(inputs, **kwargs)
+            # Allocation and JIT precede this hook. The first fence collective follows it.
+            reached = False
+
+            def ready() -> None:
+                nonlocal reached
+                reached = True
+                _agree_return_profile("enqueue")
+
+            with megamoe_before_enqueue(ready):
+                try:
+                    self.forward(inputs, **kwargs)
+                finally:
+                    if not reached:
+                        _agree_return_profile("failed")
 
         def forward(
             self,
@@ -4094,7 +4204,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 kernel,
                 cache_key=workspace_key,
                 device=activation.device,
-                latch_in_tuning_mode=self.tactic_autotune,
+                latch_in_tuning_mode=self.tactic_autotune or self._profiling_scratch is not None,
             )
             # ``shared_workspace`` is peer-mapped (symmetric heap) for
             # multi-rank or local CUDA for the single-rank degenerate
@@ -4165,10 +4275,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         "unfenced (local, shared) workspace pairing; the "
                         "barrier-reset fence cannot run during capture."
                     )
-                # A later EAGER fence must never zero this captured shared side.
-                _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
-                global _MEGAMOE_GRAPH_CAPTURE_SEEN
-                _MEGAMOE_GRAPH_CAPTURE_SEEN = True
+                # A serving graph owns this pairing across later launches.
+                # AutoTuner synchronizes and resets each transient graph before
+                # the next tactic can re-fence its dedicated profiling scratch.
+                if self._profiling_scratch is None:
+                    _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
+                    global _MEGAMOE_GRAPH_CAPTURE_SEEN
+                    _MEGAMOE_GRAPH_CAPTURE_SEEN = True
             _fence = (not _fkey_live) and not _capturing
             _have_dist = False
             if _fence:
@@ -4735,14 +4848,15 @@ if IS_MEGAMOE_OP_AVAILABLE:
         adaptive_route_live_word: Optional[torch.Tensor] = None,
         adaptive_route_stats_tokens: int = 0,
         adaptive_route_stats_first: bool = True,
+        tune_sm103_combine: bool = False,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
         Inputs are pre-staged by the caller (the ``MegaMoECuteDsl``
         backend in ``mega_moe_cute_dsl.py``). ``tactic_autotune=True``
         (``MEGAMOE_TACTIC_AUTOTUNE=1`` bench opt-in) picks the tactic via
-        AutoTuner per call; the default selects an architecture- and
-        problem-specific tactic without profiling. Pass ``precomputed_tactic``
+        the full AutoTuner search. The backend requests a bounded comparison
+        for eligible SM103 buckets during native distributed tuning. Pass ``precomputed_tactic``
         as ``repr(tactic)`` to use the same explicit tactic supplied when sizing
         the workspace. An explicit tactic and autotuning are mutually exclusive.
 
@@ -4786,6 +4900,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 f"MegaMoE NVFP4 requires SM100, SM103, or SM107; got SM{sm_version}."
             )
 
+        bucket_output = combine_output
         # Live-token trim: TopkReduce sizes its grid from THIS tensor's dim0,
         # so slicing to the live count skips dead reduce rows. Negative or
         # oversized num_tokens keeps the full bucket; so does
@@ -4889,12 +5004,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if any(tensor is None for tensor in shared_inputs):
                 raise ValueError("The fused shared expert needs all six shared tensors.")
             inputs.extend(shared_inputs)
-        if not tactic_autotune:
-            # Opt-OUT (default; serving never opts in): skip the AutoTuner.
-            # ``choose_one`` is NOT a safe no-op -- in tuning mode a cache miss
-            # materializes the multi-GiB scratch and MERGE-sweeps every
-            # candidates. Use the precomputed tactic or deterministic default
-            # with no tuning collectives, even inside a global autotune().
+        if tune_sm103_combine and (
+            bucket_output.shape[0] != max_tokens_per_rank
+            or precomputed_tactic is not None
+            or runner.return_candidate is None
+        ):
+            raise ValueError("SM103 combine tuning requires an eligible plain Flash bucket")
+        if not tactic_autotune and not tune_sm103_combine:
+            # Unrelated launches must not enter a collective sweep during warmup.
             try:
                 runner(
                     inputs,
@@ -4913,7 +5030,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 runner._shared_live_row_word = None
             return
         tuner = AutoTuner.get()
-        # Opt-IN: in tuning mode the MERGE lockstep sweep runs (made safe by
+        # In tuning mode the MERGE lockstep sweep runs (made safe by
         # the tactic-change fence in forward); outside it choose_one is a pure
         # cache lookup (tuned tactic, or -1 -> deterministic default selection).
         # Profiling must use SYMMETRIC cross-rank buffers (the transient
@@ -4954,11 +5071,19 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and torch.cuda.is_current_stream_capturing()
             ):
                 raise RuntimeError("Parent MegaMoE graph must select its tactic before capture")
+            # Key the bounded comparison by the bucket even on partially
+            # filled ranks. The real TopkReduce still uses the live view.
+            tuning_inputs = inputs
+            if tune_sm103_combine:
+                tuning_inputs = inputs.copy()
+                tuning_inputs[11] = bucket_output
             _, best_tactic = tuner.choose_one(
                 _megamoe_tuning_op_name(runner.helper_expert_count),
                 [runner],
                 runner.get_tuning_config(),
-                inputs,
+                tuning_inputs,
+                lookup_only=tune_sm103_combine and _MEGAMOE_GRAPH_CAPTURE_SEEN,
+                coordinate=tune_sm103_combine,
                 peer_offsets=prof_peer_offsets,
                 shared_workspace=prof_shared_workspace,
                 shared_num_tokens=shared_num_tokens,
@@ -4966,6 +5091,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
         finally:
             runner._profiling_scratch = None
             runner._profiling_scratch_factory = None
+        if tune_sm103_combine and tuner.is_tuning_mode and local_rank == 0:
+            dedup = best_tactic != -1 and _unpack_tactic(best_tactic)[11]
+            logger.info_once(
+                f"MegaMoE SM103 bucket {max_tokens_per_rank} selected dedup={dedup}",
+                key=("sm103_return", max_tokens_per_rank, dedup),
+            )
         # Real run always uses the caller's staging buffer + peer_offsets.
         try:
             if ready_generation_from_device and best_tactic == -1:
@@ -4978,6 +5109,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             runner(
                 inputs,
                 tactic=best_tactic,
+                coordinate=tune_sm103_combine and tuner.is_tuning_mode,
                 peer_offsets=peer_offsets,
                 shared_workspace=shared_workspace,
                 shared_num_tokens=shared_num_tokens,
@@ -5066,5 +5198,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
         adaptive_route_live_word: Optional[torch.Tensor] = None,
         adaptive_route_stats_tokens: int = 0,
         adaptive_route_stats_first: bool = True,
+        tune_sm103_combine: bool = False,
     ) -> None:
         return None

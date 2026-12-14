@@ -22,6 +22,40 @@ pytestmark = pytest.mark.cpu_only
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
 
 
+@pytest.mark.parametrize("world", [8, 16])
+def test_megamoe_reserves_both_helper_layouts(monkeypatch: pytest.MonkeyPatch, world: int) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    def probe(
+        *, num_experts_per_rank: int, helper_expert_count: int = 0, **kwargs
+    ) -> op.MegaMoeKernelProperties:
+        assert num_experts_per_rank == 384 // world + 1
+        size = 2048 if bool(helper_expert_count) == (world == 16) else 1024
+        return op.MegaMoeKernelProperties(
+            shared_workspace_bytes=size, supports_direct_inputs=False, masks_invalid_routes=False
+        )
+
+    monkeypatch.setattr(op, "query_megamoe_kernel_properties", probe)
+    layer = SimpleNamespace(
+        apply_topk_in_fc1=True,
+        compute_slot_count=384 // world + 1,
+        expert_size_per_partition=384 // world,
+        routing_method=SimpleNamespace(experts_per_token=6),
+        hidden_size=5120,
+        intermediate_size_per_partition=2304,
+        expand_intermediate_size_per_partition=4608,
+        act_clamp=10.0,
+        activation_type=None,
+        _use_in_kernel_fc2_reduce=lambda _: False,
+        combine_format="bf16",
+        _ugpu_weight_layout="none",
+    )
+    assert IMPL._kernel_properties(layer, 256, world).shared_workspace_bytes == 2048
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    assert sum(IMPL._resolve_maxt_buckets(4096, flash_decode=True)) == 6368
+    assert IMPL._resolve_maxt_buckets(4096) == [256, 1024, 4096]
+
+
 def test_clock_uses_the_visible_devices_uuid(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(

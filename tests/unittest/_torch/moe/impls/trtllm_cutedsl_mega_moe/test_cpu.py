@@ -335,8 +335,8 @@ def test_dedup_never_reaches_a_kernel_without_the_option(
     op: types.ModuleType, sm_version: int, capacity: int
 ) -> None:
     common = _kernel_common(capacity, combine_dedup=True)
-    # A gen-phase bucket and the Blackwell kernel would drop the undeclared option.
-    with pytest.raises(ValueError, match="SM107 generic MegaMoE kernel only"):
+    # A gen-phase bucket and SM100 do not support the undeclared option.
+    with pytest.raises(ValueError, match="SM103 or SM107 generic MegaMoE kernel"):
         op._construct_megamoe_kernel(sm_version=sm_version, common=common, combine_format="bf16")
 
 
@@ -583,6 +583,60 @@ def test_large_prefill_preserves_measured_and_out_of_range_defaults(op: types.Mo
     assert op._default_megamoe_tactic_for_key(
         key, num_tokens=12288, combine_dedup=False
     ) == op.default_megamoe_tactic(12288)
+
+
+@pytest.mark.cpu_only
+def test_sm103_flash_dedup_candidate_and_workspace(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(op, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 148 // size)
+    problem = _problem(
+        hidden_size=5120,
+        intermediate_size_per_partition=2304,
+        expand_intermediate_size_per_partition=4608,
+        max_tokens_per_rank=768,
+        gate_up_clamp=10.0,
+    )
+    inputs = [SimpleNamespace(shape=(768, 5120))]
+    runner = op.Sm100MegaMoENvfp4Runner(**problem)
+    candidates = runner.get_valid_tactics(inputs, None)
+    (dedup,) = [t for t in candidates if op._unpack_tactic(t)[11]]
+    assert candidates == [runner._default_tactic(768), dedup]
+    sweep = op.Sm100MegaMoENvfp4Runner(**problem, tactic_autotune=True)
+    assert sweep.tactic_space_key() != runner.tactic_space_key()
+    assert dedup not in sweep.get_valid_tactics(inputs, None)
+    op.validate_megamoe_tactic(dedup, sm_version=103)
+    assert not op._unpack_tactic(runner._default_tactic(768))[11]
+    kernel = runner._build_kernel_once(dedup)
+    assert kernel.implementation["combine_dedup"]
+    assert kernel.implementation["sm103_flash"]
+    query = {k: v for k, v in problem.items() if k not in {"local_rank", "output_dtype"}}
+    props = op.query_megamoe_kernel_properties(**query)
+    assert props.supports_sm103_combine_tuning and props.shared_workspace_bytes == 1024
+    for rows in (512, 1536):
+        assert op._sm103_combine_dedup_tactic(
+            runner.unique_id()[:7] + (rows,) + runner.unique_id()[8:]
+        )
+    for option in (
+        dict(num_experts_per_rank=97),
+        dict(shared_intermediate_size=2304),
+        dict(adaptive_route_experts=384),
+        dict(helper_expert_count=1),
+        dict(max_tokens_per_rank=256),
+        dict(max_tokens_per_rank=2048),
+    ):
+        other = op.Sm100MegaMoENvfp4Runner(**(problem | option))
+        assert not any(op._unpack_tactic(t)[11] for t in other.get_valid_tactics(inputs, None))
+
+    for option in (dict(helper_expert_count=1), dict(in_kernel_fc2_reduce=True)):
+        with pytest.raises(ValueError, match="separate reduction and no helpers"):
+            op.Sm100MegaMoENvfp4Runner(**problem, **option)._build_kernel_once(dedup)
+
+    # A stale or externally selected tactic must also fail at construction.
+    for conflict in (dict(shared_intermediate_size=2304), dict(adaptive_route_experts=384)):
+        with pytest.raises(ValueError, match="cannot fuse shared experts or adaptive routing"):
+            op.Sm100MegaMoENvfp4Runner(**problem, **conflict)._build_kernel_once(dedup)
 
 
 # Staging and launch order

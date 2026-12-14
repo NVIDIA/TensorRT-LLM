@@ -9,7 +9,7 @@ Against the reference: the routed experts' per-expert NVFP4 math, the fused shar
 one's error against FP32, the partials' ordered sum against the router GEMM, and the draft layer against FP32 math on
 the same quantization. Bit for bit: the other scheduler with separate staging and no evict-first hint, a repeat and
 an epoch-shifted pass, one CUDA graph of the whole schedule, and the one-round push dispatch (its EP16 gate lowered)
-against the metadata push.
+against the SM103 packed pull or the metadata push.
 """
 
 import pickle
@@ -325,6 +325,7 @@ def _run(one_round: bool) -> list:
     if one_round:
         # The one-round router engages from EP16 (the mid case's DEP32); lower its gate so EP4 takes it.
         kernel_module._ONE_ROUND_MIN_WORLD_SIZE = 1
+        kernel_module._ONE_ROUND_PULL_MIN_TOKENS = 257
         init = one_round_router._OneRoundRouter.__init__
 
         def counted_init(self, *args, **kwargs):
@@ -482,6 +483,94 @@ def _run(one_round: bool) -> list:
             separate.gate.e_score_correction_bias.copy_(bias)
             separate_out = separate(x, all_rank_num_tokens=counts).clone()
             routed = separate.compute_routed_output(x, None, None, counts, True).clone()
+            if tuned_defaults and label.startswith("hi"):
+                bits = routed.view(torch.int16)
+                # Use normal distributed warmup with no benchmark sweep. Limit this
+                # check to the live bucket so CI need not compile the whole ladder.
+                from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+                from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl
+
+                tuner = AutoTuner.get()
+                tuner.setup_distributed_state(mapping)
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(mega_moe_cute_dsl, "_MEGAMOE_PRIME_LADDER", False)
+
+                    # A failed local allocation must stop every peer before
+                    # rendezvous. Retrying the same cold bucket must succeed.
+                    def fail_allocation(*args, **kwargs):
+                        raise torch.cuda.OutOfMemoryError("injected profiling allocation failure")
+
+                    with pytest.MonkeyPatch.context() as fault:
+                        if rank == 0:
+                            fault.setattr(op.torch_symm_mem, "empty", fail_allocation)
+                        with pytest.raises(op._ReturnProfileError), autotune():
+                            separate.compute_routed_output(x, None, None, counts, True)
+                    failed = False
+                    allocate = op._get_or_alloc_local_workspace
+
+                    def fail_dedup(kernel, *args, **kwargs):
+                        nonlocal failed
+                        if rank == 0 and kernel.combine_dedup:
+                            failed = True
+                            fail_allocation()
+                        return allocate(kernel, *args, **kwargs)
+
+                    def winner() -> bool:
+                        entries = [
+                            v[1]
+                            for k, v in tuner.profiling_cache.cache.items()
+                            if k[0].startswith(op.MEGAMOE_TUNING_OP_PREFIX)
+                        ]
+                        assert len(set(mpi_allgather(repr(entries)))) == 1 and len(entries) == 1
+                        return op._unpack_tactic(entries[0])[-1]
+
+                    with pytest.MonkeyPatch.context() as fault, autotune():
+                        fault.setattr(op, "_get_or_alloc_local_workspace", fail_dedup)
+                        separate.compute_routed_output(x, None, None, counts, True)
+                    assert sum(mpi_allgather(failed)) == 1 and not winner()
+                    tuner.clear_cache()
+                    # Reject the first (plain) tactic on rank zero during
+                    # capture. Every peer must skip it before graph replay.
+                    failed = False
+
+                    def fail_once(self, *args, **kwargs):
+                        nonlocal failed
+                        if rank == 0 and not failed and torch.cuda.is_current_stream_capturing():
+                            failed = True
+                            raise RuntimeError("injected graph capture failure")
+                        return resolve(self, *args, **kwargs)
+
+                    with pytest.MonkeyPatch.context() as fault, autotune():
+                        fault.setattr(
+                            op.Sm100MegaMoENvfp4Runner, "_resolve_kernel_descriptor", fail_once
+                        )
+                        cold = separate.compute_routed_output(x, None, None, counts, True).clone()
+                    assert sum(mpi_allgather(failed)) == 1
+                    assert winner()
+                    hot = separate.compute_routed_output(x, None, None, counts, True).clone()
+                    for result in (cold, hot):
+                        _assert_on_all_ranks(
+                            None
+                            if torch.equal(result.view(torch.int16), bits)
+                            else "tuned return differs"
+                        )
+                    # Different live counts within this bucket must all hit dedup.
+                    short = [counts[0], counts[0] - 7, 0, counts[0] - 1]
+                    patch.setattr(
+                        op.Sm100MegaMoENvfp4Runner, "_resolve_kernel_descriptor", recording
+                    )
+                    kernels.clear()
+                    partial = separate.compute_routed_output(
+                        x[: short[rank]], None, None, short, True
+                    )
+                    _assert_on_all_ranks(
+                        None
+                        if torch.equal(partial.view(torch.int16), bits[: short[rank]])
+                        else "partial output differs"
+                    )
+                    _assert_on_all_ranks(
+                        None if kernels and kernels[-1].combine_dedup else "partial bucket missed"
+                    )
             fused_out = run(call).clone()
             partials = moe.gate(x, partials=True)
             if not isinstance(partials, RouterLogitPartials):
@@ -528,7 +617,12 @@ def _run(one_round: bool) -> list:
 
         def recording(self, *args, **kwargs):
             resolved = resolve(self, *args, **kwargs)
-            kernels.append(resolved[0])
+            kernel = resolved[0]
+            if get_sm_version() == 103 and 96 <= kernel.max_tokens_per_rank <= 256:
+                assert kernel.one_round_pull
+                router = kernel.token_comm._router
+                assert router.mid_packed_sort and not router.or_early_launch_dep
+            kernels.append(kernel)
             return resolved
 
         def launched():
@@ -827,6 +921,6 @@ def test_megamoe_e2e() -> None:
     for rank, (pushed, one_round) in enumerate(zip(outputs[False], outputs[True])):
         assert len(pushed) == len(one_round) > 0
         for i, (expected, got) in enumerate(zip(pushed, one_round)):
-            assert torch.equal(got, expected), (
-                f"rank {rank}, mid call {i}: one-round output differs"
+            assert torch.equal(got.view(torch.int16), expected.view(torch.int16)), (
+                f"rank {rank}, call {i}: router outputs differ"
             )

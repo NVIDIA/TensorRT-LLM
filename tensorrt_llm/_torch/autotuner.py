@@ -59,6 +59,10 @@ from tensorrt_llm.mapping import Mapping
 PP_COMM_TAG_AUTOTUNING = 30000
 
 
+class _CollectiveReplayError(RuntimeError):
+    """A peer may have submitted a collective graph. Do not synchronize or retry."""
+
+
 class DistributedTuningStrategy(enum.Enum):
     """
     Strategy for distributed tuning.
@@ -158,6 +162,7 @@ class TuningConfig:
             This flag is to create circular buffer of input tensors to avoid L2 cache hits to simulate cold L2 cache.
             Notice that not all tuning processes can benefit from this feature.
         use_cuda_graph (bool): Whether to use CUDA graph for the tuning process.
+        collective_graph: Coordinate capture, replay submission and timing for peer kernels.
         distributed_tuning_strategy (DistributedTuningStrategy): Strategy for distributed tuning.
         exclude_from_cache (bool): Skip disk persistence of tuning results for this op.
             Use for JIT-driven ops where caching the tactic across processes would skip
@@ -192,6 +197,7 @@ class TuningConfig:
     inputs_pre_hook: Callable = None
     use_cold_l2_cache: bool = False
     use_cuda_graph: bool = True
+    collective_graph: bool = False
     distributed_tuning_strategy: DistributedTuningStrategy = DistributedTuningStrategy.INDEPENDENT
     exclude_from_cache: bool = False
     parallel_jit_warmup: int = 0
@@ -1492,6 +1498,8 @@ class AutoTuner:
         runners: List[TunableRunner],
         tuning_config: TuningConfig,
         inputs: List[torch.Tensor],
+        *,
+        lookup_only: bool = False,
         **kwargs,
     ) -> Tuple:
         """Choose the best runner and tactic combination through performance profiling.
@@ -1501,6 +1509,7 @@ class AutoTuner:
             runners (List[TunableRunner]): List of candidate implementations to profile
             tuning_config (TuningConfig): Configuration for the tuning process
             inputs (List[torch.Tensor]): Input tensors for profiling
+            lookup_only: Keep captured workspaces intact even in a later tuning pass.
             **kwargs: Arbitrary keyword arguments, will be passed to get_valid_tactics and forward method of each runner
 
         Returns:
@@ -1600,7 +1609,7 @@ class AutoTuner:
                 self.profiling_cache.fallback_entry())
 
         # Early return if it's not tuning, use cache found one or fallback one
-        if not self.is_tuning_mode:
+        if lookup_only or not self.is_tuning_mode:
             best_runner = runners[best_runner_id]
             # TODO: check the stored runner and tactic can implement this shape here
             # Log the cache miss. Expect no cache miss in inference.
@@ -2348,6 +2357,8 @@ class AutoTuner:
                                 use_cuda_graph=tuning_config.use_cuda_graph,
                                 **kwargs,
                             )
+                    except _CollectiveReplayError:
+                        raise
                     except Exception as e:
                         # Synchronize to clear any pending CUDA errors left by the
                         # failed tactic.  Without this, the stale error propagates
@@ -2625,6 +2636,30 @@ class AutoTuner:
         avg_time = float('inf')
 
         def pure_profile(stream: torch.cuda.Stream, repeat: int):
+            if not tuning_config.collective_graph:
+                return measure(stream, repeat)
+            # On a local error, join the same host vote as successful peers.
+            with contextlib.ExitStack() as pending:
+
+                def checkpoint(stage: int, ok: bool = True) -> None:
+                    pending.pop_all()
+                    votes = self.profile_votes(stage if ok else 0)
+                    if not ok or any(v != stage for v in votes):
+                        if stage == 2:
+                            raise _CollectiveReplayError(
+                                "Collective graph submission failed")
+                        raise RuntimeError(
+                            f"Collective graph profiling failed at stage {stage}"
+                        )
+                    if stage < 3:
+                        pending.callback(checkpoint, stage + 1, False)
+
+                pending.callback(checkpoint, 1, False)
+                result = measure(stream, repeat, checkpoint)
+                checkpoint(3)
+                return result
+
+        def measure(stream, repeat, checkpoint=None):
             graph = torch.cuda.CUDAGraph()
 
             @contextlib.contextmanager
@@ -2690,6 +2725,8 @@ class AutoTuner:
                             )
 
                 stream.synchronize()
+                if checkpoint is not None:
+                    checkpoint(1)
                 if tuning_config.distributed_tuning_strategy == DistributedTuningStrategy.MERGE:
                     # Currently only AllReduce will use this strategy, and only MPI parallel will enable tuning.
                     self._dist.tp_barrier()
@@ -2714,6 +2751,9 @@ class AutoTuner:
                         )
 
                 record_end()
+                if checkpoint is not None:
+                    # Do not wait on a graph that a peer failed to submit.
+                    checkpoint(2)
                 stream.synchronize()
 
                 return elapsed_time() / repeat
@@ -3231,6 +3271,22 @@ class AutoTuner:
             size *= self.mapping.cp_size
             index = index * self.mapping.cp_size + self.mapping.cp_rank
         return size, index
+
+    def tuning_group_size(self) -> int:
+        return self._tuning_group()[0] if self._dist is not None else 1
+
+    def profile_votes(self, code: int) -> List[int]:
+        """Gather a host status even when one worker cannot allocate CUDA memory."""
+        group = self._dist
+        assert group is not None
+        codes = [code]
+        if group.cp_size > 1:
+            local = torch.tensor(codes, dtype=torch.int64, device="cpu")
+            codes = [
+                int(row.item())
+                for row in group.cp_allgather(local, small_payload=True)
+            ]
+        return group.tp_allgather_int64(codes, prefer_cpu=True).ravel().tolist()
 
     def _is_distributed(self) -> bool:
         """Check if we're in a distributed environment."""

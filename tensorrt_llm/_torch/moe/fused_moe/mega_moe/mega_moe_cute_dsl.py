@@ -76,7 +76,7 @@ import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -395,6 +395,7 @@ class _ProfilingScratchKwargs(TypedDict):
     output_dtype: torch.dtype
     combine_format: str
     shared_workspace_bytes: int
+    coordinate_profile: bool
 
 
 class _QuantizedRows(NamedTuple):
@@ -873,6 +874,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if _engine_max > 0:
             per_rank_cap = min(per_rank_cap, _engine_max)
         self._maxt_buckets = self._resolve_maxt_buckets(per_rank_cap)
+        self._sm103_combine_buckets: set[int] = set()
         # Per-bucket symmetric providers (bucket -> MegaMoeSymmMemProvider);
         # filled in ``create_weights`` on the multi-rank EP path.
         self._symm_providers = {}
@@ -999,22 +1001,24 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # Topology
     # ------------------------------------------------------------------
     @staticmethod
-    def _resolve_maxt_buckets(max_num_tokens: int) -> List[int]:
+    def _resolve_maxt_buckets(max_num_tokens: int, *, flash_decode: bool = False) -> List[int]:
         """Resolve the adaptive ``max_tokens_per_rank`` bucket ladder.
 
         Every EP rank derives the same architecture-specific ladder (divergence
         breaks the cross-rank NVLink barrier). Rubin adds generation-phase
-        rungs through 1024; Blackwell keeps the existing 256/1024/4096 ladder.
+        rungs through 1024. SM103 Flash uses fine decode buckets up to a 4096 token cap.
         Kept small -- each rung multiplies the compile/capture/memory surface.
         """
         full = int(max_num_tokens)
         if full <= 0:
             full = 4096
-        rungs = (
-            (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
-            if get_sm_version() == 107
-            else (256, 1024, 4096)
-        )
+        sm = get_sm_version()
+        if sm == 103 and flash_decode and full <= 4096:
+            rungs = (64, 96, 128, 192, 256, 512, 1024)
+        elif sm == 107:
+            rungs = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
+        else:
+            rungs = (256, 1024, 4096)
         cand = {b for b in rungs if b < full}
         cand.add(full)
         return sorted(cand)
@@ -1908,7 +1912,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             query_megamoe_kernel_properties,
         )
 
-        return query_megamoe_kernel_properties(
+        query = functools.partial(
+            query_megamoe_kernel_properties,
             world_size=world_size,
             num_topk=self.routing_method.experts_per_token,
             num_experts_per_rank=self.compute_slot_count if slots is None else int(slots),
@@ -1931,6 +1936,16 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
             combine_format=self.combine_format,
             ugpu_weight_layout=self._ugpu_weight_layout,
+        )
+
+        # Priming and steps without a replica plan use the same slots with zero helpers.
+        plain = query()
+        if slots is not None or self.compute_slot_count == self.expert_size_per_partition:
+            return plain
+        helper = query(helper_expert_count=self.compute_slot_count - self.expert_size_per_partition)
+        return replace(
+            helper,
+            shared_workspace_bytes=max(plain.shared_workspace_bytes, helper.shared_workspace_bytes),
         )
 
     def serve_home_slots(self) -> None:
@@ -2007,8 +2022,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
         top_k = self.routing_method.experts_per_token
         full_T = self._maxt_buckets[-1]
+        # ConfigurableMoE attaches the balancer after construction. Keep its calibration ladder.
+        if self.layer_load_balancer is None and get_sm_version() == 103 and full_T <= 4096:
+            probe = self._kernel_properties(self._maxt_buckets[0], self.ep_size)
+            self._maxt_buckets = self._resolve_maxt_buckets(full_T, flash_decode=probe.sm103_flash)
         has_helpers = self.compute_slot_count > self.expert_size_per_partition
         scratch_shared_workspace_bytes = 0
+        self._sm103_combine_buckets = set()
+        self._profiling_scratch_kwargs = None
         self._profiling_scratch_provider_ref = None
         self._launch_buffers.clear()
         # A layer whose balancer serves its home slots alone (adaptive EPLB at balance off) only
@@ -2043,22 +2064,31 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 adaptive_route=getattr(self.layer_load_balancer, "router_route", None) is not None,
             )
             self._symm_providers[max_T] = provider
-            if has_helpers or max_T == full_T:
+            if (
+                getattr(properties, "supports_sm103_combine_tuning", False)
+                and self.layer_load_balancer is None
+                and not self.tactic_autotune
+            ):
+                self._sm103_combine_buckets.add(max_T)
+            if max_T in self._sm103_combine_buckets or (
+                self.tactic_autotune and (has_helpers or max_T == full_T)
+            ):
                 scratch_shared_workspace_bytes = max(
                     scratch_shared_workspace_bytes, shared_workspace_bytes
                 )
-        if self.tactic_autotune:
+        if self.tactic_autotune or self._sm103_combine_buckets:
             # A single deferred scratch provider covers all tuned buckets.
             self._profiling_scratch_kwargs = _ProfilingScratchKwargs(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
                 rank=self.ep_rank,
                 hidden_size=self.hidden_size,
-                max_tokens_per_rank=full_T,
+                max_tokens_per_rank=max(self._sm103_combine_buckets, default=full_T),
                 num_topk=top_k,
                 output_dtype=self.dtype or torch.bfloat16,
                 combine_format=self.combine_format,
                 shared_workspace_bytes=scratch_shared_workspace_bytes,
+                coordinate_profile=bool(self._sm103_combine_buckets),
             )
         if len(self._maxt_buckets) > 1 and self.ep_rank == 0:
             logger.info(
@@ -3185,6 +3215,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 hot_expert_weight_ready_generation_tensor=generation_tensor,
                 **adaptive_kwargs,
             )
+            if (
+                launch_max_T in getattr(self, "_sm103_combine_buckets", ())
+                and self._shared_expert is None
+            ):
+                # Only a complete DEP group can measure peer kernels in lockstep.
+                tuner = AutoTuner.get()
+                if tuner.tuning_group_size() == world_size:
+                    op_kwargs["tune_sm103_combine"] = True
             if can_capture_unreduced:
                 with capture_megamoe_unreduced_bf16() as captured:
                     megamoe_op(**op_kwargs)

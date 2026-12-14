@@ -2052,7 +2052,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     runner_cls = _extract_class(
         _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
         "Sm100MegaMoENvfp4Runner",
-        {"get_tuning_config", "_autotuner_inputs_pre_hook"},
+        {"get_tuning_config", "_autotuner_inputs_pre_hook", "_prepare_return_profile"},
         {
             "TuningConfig": tuning_config,
             "DynamicTensorSpec": lambda *args: args,
@@ -2066,6 +2066,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     first, scalar, graph = runner_cls(), runner_cls(), runner_cls()
     first.max_tokens_per_rank = 8192
     first.helper_expert_count = 0
+    first.return_candidate = scalar.return_candidate = graph.return_candidate = None
     scalar.max_tokens_per_rank = 1024
     scalar.helper_expert_count = 3
     graph.max_tokens_per_rank = 8192
@@ -2081,7 +2082,14 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
         assert halo_config.inputs_pre_hook.__self__ is runner
         assert halo_config.dynamic_tensor_specs == ((0, 0),)
         assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
-    assert len(configs) == 3
+    combine = runner_cls()
+    combine.return_candidate = object()
+    bounded = combine.get_tuning_config()
+    assert not getattr(bounded, "dynamic_tensor_specs", ())
+    assert bounded.inputs_pre_hook == combine._prepare_return_profile
+    assert bounded.collective_graph and bounded.use_cuda_graph and not bounded.use_cold_l2_cache
+    assert not config.use_cuda_graph
+    assert len(configs) == 4
 
 
 def test_megamoe_runner_identity_is_built_once():
@@ -2122,6 +2130,8 @@ def _autotune_helpers(torch):
         "_megamoe_weight_evict_first",
         "_sm107_dsv4_pro_problem_key",
         "_sm107_default_combine_dedup",
+        "_sm103_flash",
+        "_sm103_combine_dedup_tactic",
         "_with_combine_dedup",
         "_sm107_tactic_bucket",
         "_sm107_glm52_problem_key",
