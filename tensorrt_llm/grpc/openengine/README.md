@@ -26,6 +26,32 @@ trtllm-serve <model> \
 
 Existing `--grpc` invocations continue to select SMG. OpenEngine and VisualGen cannot be enabled together.
 
+## Remote engine (`TLLM_ENGINE_ENDPOINT`)
+
+Start a `trtllm.engine.v1` engine separately. Point the frontend at that engine
+and supply the matching model metadata and tokenizer.
+
+```bash
+TLLM_ENGINE_ENDPOINT=127.0.0.1:50051 trtllm-serve /models/my-model \
+  --grpc --grpc-protocol openengine --host 127.0.0.1 --port 30001
+```
+
+Leave `TLLM_ENGINE_ENDPOINT` unset to run a local engine. Remote startup waits
+up to `TLLM_ENGINE_READY_TIMEOUT` (default 1800 seconds) for readiness.
+`TLLM_ENGINE_CONTROL_TIMEOUT` defaults to 5 seconds per control RPC.
+
+- `GetServerInfo` reports the engine's parallelism, batch and token limits,
+  KV block size and rank-targeting support. When the engine owns placement,
+  a known DP group appears as one routable worker. Unknown sizes stay unset.
+- `GetModelInfo` uses the engine's context window, logprob limits, cache salt
+  support and supported OpenEngine guided modes. The remote engine compiles
+  grammars. No local grammar backend is required.
+- Use one frontend and aggregated text or token requests. Remote serving
+  disables multimodal input (even with VLM metadata), encoder handoff, LoRA,
+  separate prefill and decode, subagent affinity and routing load metrics.
+  Omit local KV connectors, cache transceivers and KV event publishing.
+  The frontend does not provision an engine KV cache pool.
+
 ## Health checks
 
 OpenEngine serves the standard `grpc.health.v1.Health` service on the same gRPC port as Inference and Control.
@@ -281,6 +307,11 @@ terminates TLS and authenticates, with direct access to the backend listener
 restricted to the proxy. These requirements also apply when OpenEngine connects
 to an external engine. The server logs a warning when it binds to a non-loopback
 address.
+
+The separate frontend-to-engine connection uses plaintext
+`grpc.aio.insecure_channel`. Restrict `TLLM_ENGINE_ENDPOINT` to a protected
+`unix:` socket, loopback or an isolated private network. TLS termination at
+the OpenEngine listener does not protect this connection.
 
 ## Multiple frontend processes
 

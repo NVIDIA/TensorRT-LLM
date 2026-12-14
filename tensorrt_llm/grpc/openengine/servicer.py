@@ -23,7 +23,7 @@ from tensorrt_llm.scheduling_params import SchedulingParams
 
 from .affinity import validate_parent_affinity
 from .bindings import error_pb2, generation_pb2, openengine_pb2_grpc
-from .capabilities import MediaCapabilities, remote_engine_capabilities
+from .capabilities import MediaCapabilities, remote_engine_capabilities, resolve_engine_facts
 from .coordinator import (
     CoordinationError,
     DuplicateRequestError,
@@ -48,7 +48,6 @@ from .errors import (
     UnsupportedFeatureError,
 )
 from .formatting import _engine_error_response, _stop_texts
-from .kv_events import data_parallel_size
 from .metrics import OpenEngineMetrics, RequestMetrics
 from .preparation import _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
@@ -217,6 +216,10 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         elif cache_directory:
             self._encoder_cache = EncoderCache(cache_directory)
         self.encoder_role = encoder_role(llm, self._encoder_cache)
+        if self.encoder_role and remote_engine_capabilities(llm) is not None:
+            if native_cache is not None:
+                native_cache.close()
+            raise ValueError("Remote OpenEngine does not support multimodal encoder roles")
         if native_cache is not None and (
             not self.encoder_role or (self.encoder_role == "encode" and not native_cache.endpoint)
         ):
@@ -225,8 +228,8 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 "NIXL encoder serving requires a supported role and a producer endpoint"
             )
         if getattr(llm.args, "mm_encoder_only", False) and self.encoder_role != "encode":
-            if self._encoder_cache is not None:
-                self._encoder_cache.close()
+            if native_cache is not None:
+                native_cache.close()
             raise ValueError(
                 "encoder-only serving requires a shared cache, native MM disaggregation, and TP1"
             )
@@ -235,7 +238,6 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         # a generation worker/orchestrator can see which KV transfer backend the
         # context worker uses. The actual transfer is driven by opaque_state.
         self._kv_transfer_backend = kv_transfer_backend
-        self._guided_backend = llm.args.guided_decoding_backend
         capabilities = media_capabilities_for_model(llm, encoder_handoff=bool(self.encoder_role))
         self._media_capabilities = MediaCapabilities(
             {
@@ -424,19 +426,23 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             prepared_input = _prepare_input_from_request(
                 request, self._llm, self._media_capabilities
             )
-            sampling_params = sampling_params_from_request(request, self._guided_backend)
+            facts = resolve_engine_facts(self._llm)
+            sampling_params = sampling_params_from_request(
+                request,
+                self._llm.args.guided_decoding_backend,
+                allowed_guides=facts.guided_modes if facts.remote is not None else None,
+            )
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(request)
-            remote_caps = remote_engine_capabilities(self._llm)
-            if remote_caps is not None:
+            if facts.remote is not None:
                 if disaggregated_params is not None:
                     if disaggregated_params.request_type != "context_and_generation":
                         raise UnsupportedFeatureError(
                             "Remote OpenEngine supports aggregated requests only"
                         )
                     disaggregated_params = None
-                if not remote_caps.supports_conversation_id:
+                if not facts.remote.supports_conversation_id:
                     conversation_params = None
             if encoder_action and disaggregated_params is not None:
                 if encoder_action != "consume" or disaggregated_params.request_type not in (
@@ -461,7 +467,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 None if disaggregated_params is None else disaggregated_params.request_type,
                 affinity_headers,
             )
-            local_conversation_affinity = remote_caps is None and conversation_affinity_enabled(
+            local_conversation_affinity = facts.remote is None and conversation_affinity_enabled(
                 self._llm
             )
             if parent_affinity_id is not None and not local_conversation_affinity:
@@ -480,21 +486,17 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     raise ValueError(
                         "openengine-target-dp-rank does not support multiple output sequences"
                     )
-                if remote_caps is None:
-                    dp_size = data_parallel_size(self._llm)
-                else:
-                    topology = remote_caps.parallelism
-                    if not (
-                        topology.supports_dp_targeting
-                        or (target_dp_rank == 0 and topology.omit_dp_hints)
-                    ):
-                        raise UnsupportedFeatureError(
-                            "openengine-target-dp-rank is not supported by this engine"
-                        )
-                    dp_size = topology.attention_dp_size
-                if dp_size is not None and target_dp_rank >= dp_size:
+                if not facts.dp_targeting and not (target_dp_rank == 0 and facts.omit_dp_hints):
+                    raise UnsupportedFeatureError(
+                        "openengine-target-dp-rank is not supported by this engine"
+                    )
+                if facts.dp_size is None:
+                    raise UnsupportedFeatureError(
+                        "Remote engine did not report attention_dp_size for DP rank targeting"
+                    )
+                if target_dp_rank >= facts.dp_size:
                     raise ValueError(
-                        f"openengine-target-dp-rank must be in [0, {dp_size}), got {target_dp_rank}"
+                        f"openengine-target-dp-rank must be in [0, {facts.dp_size}), got {target_dp_rank}"
                     )
             scheduling_params = (
                 SchedulingParams(

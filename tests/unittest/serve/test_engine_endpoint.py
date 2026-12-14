@@ -41,6 +41,54 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    ("openengine", "option", "use_override"),
+    [
+        (False, "kv_connector_config", False),
+        (True, "kv_connector_config", False),
+        (False, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", True),
+    ],
+)
+def test_remote_frontend_rejects_local_kv_config_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    openengine: bool,
+    option: str,
+    use_override: bool,
+) -> None:
+    """Reject engine-only settings before either frontend can wait for a connection."""
+    config = tmp_path / "frontend.yaml"
+    args = [str(tmp_path), "--config", str(config)]
+    launch = Mock()
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    if openengine:
+        from tensorrt_llm.grpc.openengine import server as oe_server
+
+        monkeypatch.setattr(oe_server, "launch_server", launch)
+        args.extend(["--grpc", "--grpc-protocol", "openengine"])
+    else:
+        monkeypatch.setattr(serve_mod, "launch_server", launch)
+    if option == "kv_connector_config":
+        config.write_text("kv_connector_config: {connector: mooncake-store}\n", encoding="utf-8")
+    else:
+        config.write_text(
+            "kv_cache_config:\n  kv_events_config:\n    enable_kv_cache_events: true\n",
+            encoding="utf-8",
+        )
+        if use_override:
+            # A nested override turns the validated KvCacheConfig back into a mapping.
+            args.extend(["--set", "kv_cache_config.kv_events_config.hwm=100"])
+    result = CliRunner().invoke(
+        serve_mod.serve, args, env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"}
+    )
+    assert result.exit_code == 2, result.exception or result.output
+    assert "TLLM_ENGINE_ENDPOINT does not support" in result.output
+    assert option in result.output
+    launch.assert_not_called()
+
+
 def test_serve_env_endpoint_validation_and_dispatch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
