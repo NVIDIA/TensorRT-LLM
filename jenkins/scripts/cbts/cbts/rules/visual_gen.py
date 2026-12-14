@@ -68,6 +68,7 @@ _VG_SRC_PREFIXES: tuple[str, ...] = (
 
 _VG_SCHEMA_PATH = "tensorrt_llm/schemas/trtllm-serve-visual-gen-config.schema.json"
 _CATALOG = "tensorrt_llm/_torch/modeling_v2/catalog/"
+_VG_V1_PACKAGE = "tensorrt_llm._torch.visual_gen"
 _VG_V2 = "tensorrt_llm/_torch/visual_gen/modeling_v2"
 _VG_V2_PACKAGE = _VG_V2.replace("/", ".")
 _MODELS = f"{_VG_V2}/models/"
@@ -76,8 +77,8 @@ _VG_QUALITY = "visual_gen/modeling_v2"
 _VG_CATALOG = f"{_VG_V2}/catalog/"
 _VG_CATALOG_PACKAGE = f"{_VG_V2_PACKAGE}.catalog"
 _VG_CATALOG_UNIT = f"{_VG_UNIT}/catalog"
-_VG_CE_CATALOG_ENTRY = f"{_VG_CATALOG}comm/ulysses_ce_exchange.py"
-# The Ulysses service and primitive serve V1 and the V2 catalog wrapper.
+# The Ulysses service and primitive serve V1 and V2. Keep their V1 tests
+# explicit; trace V2 consumers through imports of the real V1 modules.
 # Generic CE transport and memory sources keep the broader VisualGen selection.
 _VG_CE_SOURCE_EXTRA_TESTS = {
     "tensorrt_llm/_torch/visual_gen/ulysses_ce_context.py": {"test_warmup.py"},
@@ -108,7 +109,7 @@ _LOW_M_RUNNER_SOURCES = {
     "tensorrt_llm/_torch/kernels/blackwell/low_m_mma_gemm.py",
 }
 _BLACKWELL_UTILS = "tensorrt_llm/_torch/kernels/blackwell/utils.py"
-_SHARED_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER)
+_IMPORT_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER, _VG_V1_PACKAGE)
 _SHARED_VG_KERNELS = "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/"
 _SOL_PREDICTOR_KERNEL = "tensorrt_llm/_torch/visual_gen/attention/backends/sparse/sol/kernels.py"
 _H3_GEMM_PROVIDERS = frozenset(
@@ -221,7 +222,7 @@ def _vg_entries(block) -> list[str]:
     return [t for t in block.tests if _entry_is_vg(t)]
 
 
-def _catalog_module(path: str) -> str:
+def _source_module(path: str) -> str:
     return _module_name(PurePosixPath(path).relative_to("tensorrt_llm"), "tensorrt_llm")
 
 
@@ -268,7 +269,7 @@ class VisualGenFamilyScope:
             _parse,
             package=self.package,
             catalog_roots=self.catalog_roots,
-            provider_packages=_SHARED_PROVIDERS,
+            provider_packages=_IMPORT_PROVIDERS,
         )
 
     def _target_tests(self, target: str) -> set[str]:
@@ -286,7 +287,7 @@ class VisualGenFamilyScope:
             elif category:
                 module = f"{_VG_CATALOG_PACKAGE}.{category}"
             elif path.endswith(".py"):
-                module = _catalog_module(path)
+                module = _source_module(path)
             else:
                 return whole
             prefixes = set()
@@ -342,7 +343,7 @@ class VisualGenRule(Rule):
             _parse,
             package=_VG_CATALOG_PACKAGE,
             catalog_roots={f"{PACKAGE}.catalog": self.root / _CATALOG},
-            provider_packages=_SHARED_PROVIDERS,
+            provider_packages=_IMPORT_PROVIDERS,
         )
 
     def _catalog_tests(self, path: str, provider: Optional[str] = None) -> set[str]:
@@ -354,7 +355,7 @@ class VisualGenRule(Rule):
         if category:
             _, tests = self.catalog_graph.importers(f"{_VG_CATALOG_PACKAGE}.{category}")
             return {f"{_VG_CATALOG_UNIT}/{test}" for test in tests | {PurePosixPath(category)}}
-        _, tests = self.catalog_graph.importers(provider or _catalog_module(path))
+        _, tests = self.catalog_graph.importers(provider or _source_module(path))
         if path.startswith(_VG_CATALOG):
             rel = PurePosixPath(path.removeprefix(_VG_CATALOG))
             if len(rel.parts) == 2 and not rel.name.startswith("_"):
@@ -389,7 +390,7 @@ class VisualGenRule(Rule):
     def apply(self, pr: PRInputs) -> Optional[RuleResult]:
         claimed: set[str] = set()
         selected: set[str] = set()
-        ce_catalog_consumers: set[str] = set()
+        ce_provider_consumers: set[str] = set()
         all_vg = False
         shared: set[str] = set()
         for path in pr.changed_files:
@@ -443,12 +444,13 @@ class VisualGenRule(Rule):
                 if self.root is None:
                     all_vg = True
                 else:
-                    selected |= self._catalog_tests(_VG_CE_CATALOG_ENTRY)
+                    module = _source_module(path)
+                    selected |= self._catalog_tests(path, module)
                     for prefix, scope in self.families.items():
-                        consumers = scope.select(_VG_CE_CATALOG_ENTRY)
+                        consumers = scope.select(path, module)
                         selected |= consumers
                         if consumers:
-                            ce_catalog_consumers.add(prefix)
+                            ce_provider_consumers.add(prefix)
             elif _is_vg_claim(path):
                 claimed.add(path)
                 family = next(
@@ -468,7 +470,7 @@ class VisualGenRule(Rule):
 
         for prefix, family in self.families.items():
             if (family.unit_root / "test_dependencies.py").is_file() and (
-                prefix in ce_catalog_consumers
+                prefix in ce_provider_consumers
                 or any(
                     path.endswith(".py") and path.startswith((_VG_CATALOG, prefix))
                     for path in claimed
