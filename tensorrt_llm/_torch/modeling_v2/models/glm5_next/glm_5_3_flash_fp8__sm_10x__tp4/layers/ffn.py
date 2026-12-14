@@ -16,10 +16,10 @@ kernel also takes the shared expert in that layout, so the shared expert is kept
 
 The MoE takes one of three paths by row count:
 
-* at most ``decode_moe.MAX_ROWS`` (4) rows: ``decode_moe``, routing, the routed experts and
-  the shared expert (as a ninth slot) in one persistent launch;
+* up to four rows, or twelve with MTP rejection sampling: ``decode_moe``, routing,
+  the routed experts and the shared expert in persistent launches of up to four rows.
 * more rows in a generation step: the router GEMM, the TRTLLM-gen runner (routing in the
-  kernel) and the shared expert's two GEMMs, summed after the two branches join;
+  kernel) and the shared expert's two GEMMs, summed after the two branches join.
 * sequence-parallel prefill: ``prefill_moe`` on rows the caller quantized and gathered, with
   the shared expert's output as its addend.
 
@@ -41,7 +41,7 @@ from ..ops.activation.silu_and_mul import silu_and_mul
 from ..ops.gemm.dsv3_router_gemm import dsv3_router_gemm
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
 from ..ops.moe.decode_moe import MAX_ROWS as DECODE_MOE_ROWS
-from ..ops.moe.decode_moe import decode_moe
+from ..ops.moe.decode_moe import MAX_SPLIT_ROWS, decode_moe
 from ..ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
 from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
@@ -182,7 +182,16 @@ class DenseMlp:
 
 
 class MoeLayer:
-    def __init__(self, w: MoeWeights, dims: Dims, layer_idx: int, aux: AuxStream) -> None:
+    def __init__(
+        self,
+        w: MoeWeights,
+        dims: Dims,
+        layer_idx: int,
+        aux: AuxStream,
+        *,
+        use_rejection_sampling: bool = False,
+    ) -> None:
+        self._decode_rows = MAX_SPLIT_ROWS if use_rejection_sampling else DECODE_MOE_ROWS
         self.aux = aux
         self.w = w
         self.hidden = dims.hidden
@@ -203,7 +212,7 @@ class MoeLayer:
         w = self.w
         flat = x.reshape(-1, self.hidden)
         logits = self.router_logits(flat)
-        if flat.shape[0] <= DECODE_MOE_ROWS:
+        if flat.shape[0] <= self._decode_rows:
             out = decode_moe(
                 flat.contiguous(),
                 logits,
@@ -268,8 +277,8 @@ class MoeLayer:
         router logits: the routed experts with the shared expert's output as the addend."""
         w = self.w
         if AutoTuner.get().is_tuning_mode:
-            # Generation steps of more than decode_moe's rows run the TRTLLM-gen runner, which
-            # the engine's tuning warmup never reaches (its generation steps fit decode_moe).
+            # The engine's small generation warmup fits decode_moe and does not reach
+            # the TRTLLM-gen runner used by larger batches.
             # One call here tunes the runner for every row bucket up to the step token budget.
             self._runner(logits, x_fp8, x_scale)
         shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)

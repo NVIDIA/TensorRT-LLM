@@ -538,7 +538,9 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
             mlp = (
                 DenseMlp(w.mlp, dims, i)
                 if w.mlp_kind == DENSE_MLP
-                else MoeLayer(w.mlp, dims, i, aux)
+                else MoeLayer(
+                    w.mlp, dims, i, aux, use_rejection_sampling=self.use_rejection_sampling
+                )
             )
             self.layers.append(
                 _Layer(
@@ -558,7 +560,9 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
             self.mtp = _Mtp(
                 m,
                 MlaLayer(m.attention, dims, layer, aux, scratch),
-                MoeLayer(m.mlp, dims, layer, aux),
+                MoeLayer(
+                    m.mlp, dims, layer, aux, use_rejection_sampling=self.use_rejection_sampling
+                ),
             )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
