@@ -532,7 +532,9 @@ def test_bf16_trtllm_gen_fc2_block_major_k_coordinates() -> None:
 
 
 def test_fc1_sm90_modelopt_int4_repacks_nibbles_along_k() -> None:
-    layout = build_moe_weight_layout("WInt4AFP8FusedMoEMethod", sm=90)
+    layout = build_moe_weight_layout(
+        "WInt4AFP8FusedMoEMethod", hidden_size=_H, inter_part=_I, sm=90
+    )
     packed_rows = torch.zeros((_N // 2, _H), dtype=_I8)
     packed_rows[0, 0] = 0x21
     packed_rows[0, 1] = 0x43

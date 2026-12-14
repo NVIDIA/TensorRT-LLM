@@ -381,20 +381,25 @@ def test_w4a8_reference_sm89_swiglu_rounding(
     torch.testing.assert_close(output, torch.full_like(output, expected_value), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("required_pre_quant_scale", [False, True])
+@pytest.mark.parametrize("required_pre_quant_scale", [False, True, None])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.usefixtures("isolated_autotuner")
 def test_cutlass_w4a8_without_pre_quant_scale(
-    required_pre_quant_scale: bool, dtype: torch.dtype
+    required_pre_quant_scale: bool | None, dtype: torch.dtype
 ) -> None:
     with _w4a8_checkpoint(
         dtype=dtype,
         pre_quant_scale=required_pre_quant_scale,
         shape=MoeModelConfig(2, 2, 2048, 768),
     ) as checkpoint:
-        if required_pre_quant_scale:
+        if required_pre_quant_scale is not False:
+            weights = {
+                key: value
+                for key, value in checkpoint.weights.items()
+                if not key.endswith(".pre_quant_scale")
+            }
             with pytest.raises(KeyError, match=r"\.pre_quant_scale"):
-                checkpoint.moe.load_weights([checkpoint.weights])
+                checkpoint.moe.load_weights([weights])
         else:
             _check_w4a8_forward(checkpoint)
 

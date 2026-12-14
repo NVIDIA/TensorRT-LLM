@@ -182,6 +182,8 @@ def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
     """ModelOpt inputs pack N and custom inputs pack K on SM89 and SM90.
 
     ModelOpt bytes may be uint8 or int8; kernel weights remain int8.
+    Each expert's unpacked (N, K) matrix is stored as (N // 2, K) for ModelOpt
+    and (N, K // 2) for custom checkpoints.
     Vanilla scales require a scalar or per-expert divisor in the transform context.
     Use the max of w3 and w1 weight_scale_2 for fc31_weight_scale_2 and the w2
     divisor for fc2_weight_scale_2. Custom checkpoints store the normalized scale.
@@ -195,20 +197,21 @@ def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
         raise ValueError("WInt4 AFP8 reduction dimensions must be divisible by 128")
 
     def weight(rows: int, cols: int) -> wt.WeightTransform:
-        aliases = () if params.wint4_custom else (_U8,)
+        packed_rows, packed_cols = (rows, cols // 2) if params.wint4_custom else (rows // 2, cols)
         if sm == 89:
-            return _transform(
-                _I8,
-                *cutlass_wint4_afp8_sm89_steps(
-                    (params.num_experts, rows, cols),
-                    packed_axis=-1 if params.wint4_custom else -2,
-                ),
-                input_dtype_aliases=aliases,
+            steps = cutlass_wint4_afp8_sm89_steps(
+                (params.num_experts, rows, cols),
+                packed_axis=-1 if params.wint4_custom else -2,
             )
-        if params.wint4_custom:
-            return _transform(_I8, ROW_MAJOR_2D)
+        elif params.wint4_custom:
+            steps = ()
+        else:
+            steps = (wt.BitUnpack(4, axis=-2), wt.BitPack(4, _I8))
         return _transform(
-            _I8, wt.BitUnpack(4, axis=-2), wt.BitPack(4, _I8), input_dtype_aliases=aliases
+            _I8,
+            wt.ReshapePermute(in_factors=((packed_rows,), (packed_cols,)), perm=(0, 1)),
+            *steps,
+            input_dtype_aliases=() if params.wint4_custom else (_U8,),
         )
 
     def scale(cols: int, factor: str) -> wt.WeightTransform:

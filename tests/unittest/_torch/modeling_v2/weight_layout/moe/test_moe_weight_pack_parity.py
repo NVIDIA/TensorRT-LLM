@@ -370,12 +370,18 @@ def test_wint4_packed_axis_and_mixed_gemm_match_legacy(sm: int, custom: bool) ->
 
         logical_fc1 = prepare_logical_fc1(up, gate, half_order=layout.fc1_half_order)
         logical_fc2 = prepare_logical_fc2(down)
-        for actual, expected in (
-            (actual_fc1.unsqueeze(0), layout.apply_fc1(logical_fc1.unsqueeze(0))[0]),
-            (actual_fc2.unsqueeze(0), layout.apply_fc2(logical_fc2.unsqueeze(0))[0]),
+        for actual, logical, apply_weight in (
+            (actual_fc1.unsqueeze(0), logical_fc1.unsqueeze(0), layout.apply_fc1),
+            (actual_fc2.unsqueeze(0), logical_fc2.unsqueeze(0), layout.apply_fc2),
         ):
+            expected = apply_weight(logical)[0]
             _assert_bit_equal(actual, expected)
             assert actual.stride() == expected.stride()
+            rows, cols = logical.shape[-2:]
+            incompatible_shape = (rows // 2, cols * 2) if custom else (rows * 2, cols // 2)
+            incompatible = logical.reshape(*logical.shape[:-2], *incompatible_shape)
+            with pytest.raises(ValueError, match="does not equal factor product"):
+                apply_weight(incompatible)
 
 
 def test_sm90_wint4_vanilla_checkpoint_scales_match_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
