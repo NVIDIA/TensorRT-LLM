@@ -148,17 +148,19 @@ class Buffers:
             # A suitable buffer was found, so reuse it.
             return self._view_as(best_fit_block.buffer, tensor_shape, dtype)
 
-        for block in list(candidate_blocks):
-            if (not block.is_reserved
-                    and (target_device is None
-                         or block.buffer.get_device() == target_device)):
-                # Need to call del BufferBlock.buffer, otherwise memory isn't
-                # released and OOM may happen.
-                buffer_size = block.buffer.numel()
-                del block.buffer
-                if buffer_size >= 1024 * 1024 * 1024:
-                    torch.cuda.empty_cache()
-                candidate_blocks.remove(block)
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        if not is_capturing:
+            for block in list(candidate_blocks):
+                if (not block.is_reserved
+                        and (target_device is None
+                             or block.buffer.get_device() == target_device)):
+                    # Need to call del BufferBlock.buffer, otherwise memory isn't
+                    # released and OOM may happen.
+                    buffer_size = block.buffer.numel()
+                    del block.buffer
+                    if buffer_size >= 1024 * 1024 * 1024:
+                        torch.cuda.empty_cache()
+                    candidate_blocks.remove(block)
 
         # No suitable buffer was found, so allocate a new one.
         # The new buffer is created with uint8 to represent raw bytes.
@@ -168,7 +170,7 @@ class Buffers:
             # Outside stream capture, drop unreserved blocks held for other
             # buffer names on this device and retry once (PyTorch's caching
             # allocator already releases cached blocks on allocation failure).
-            if torch.cuda.is_current_stream_capturing():
+            if is_capturing:
                 raise
             released_bytes = self._evict_unreserved(device_index=target_device)
             if released_bytes == 0:
@@ -221,8 +223,10 @@ def set_shared_pool(shared_pool):
     """Sets the global memory pool for buffer allocation.
 
     Args:
-        shared_pool: A ``torch.cuda.MemPool`` to use for allocations; non-``MemPool``
-            handles (such as raw CUDA graph pool tuples) and ``None`` are ignored.
+        shared_pool: A ``torch.cuda.MemPool`` to use for allocations. Passing
+            ``None`` or a non-``MemPool`` handle (such as a raw CUDA graph pool
+            tuple) replaces the selected pool and disables explicit pool
+            selection so allocations fall back to the default allocator.
     """
     global _shared_pool
     _shared_pool = shared_pool
@@ -239,14 +243,18 @@ def get_shared_pool():
 
 @contextlib.contextmanager
 def with_shared_pool(shared_pool) -> contextlib.AbstractContextManager:
-    """Temporarily sets a preferred memory pool and restores the previous one on exit.
+    """Temporarily sets a preferred memory pool and restores the outer pool on exit.
 
-    This context manager allows temporarily switching to a different ``torch.cuda.MemPool``
-    for buffer allocations, ensuring the original pool is restored even if an exception
-    occurs. Non-``MemPool`` handles (such as raw CUDA graph pool tuples) are ignored.
+    This context manager replaces the selected pool for buffer allocations within
+    the ``with`` block and restores the previously selected outer pool on exit,
+    even if an exception occurs. Passing ``None`` or a non-``MemPool`` handle
+    (such as a raw CUDA graph pool tuple) replaces the outer pool and disables
+    explicit pool selection inside the block.
 
     Args:
-        shared_pool: The ``torch.cuda.MemPool`` to use within the context (or ``None``).
+        shared_pool: The ``torch.cuda.MemPool`` to use within the context, or
+            ``None`` / a non-``MemPool`` handle to disable explicit pool
+            selection until exit.
 
     Yields:
         None
