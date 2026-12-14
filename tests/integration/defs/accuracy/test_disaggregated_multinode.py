@@ -499,7 +499,7 @@ def _check_shortcut_handoff(
 
     _require_two_node_allocation()
     # Each role holds a complete copy of the checkpoint.
-    require_four_rank_platform(precision, tp=tp)
+    require_four_rank_platform(precision)
     tp_size, moe_tp, moe_ep = default_parallel_layout(precision, tp=tp)
     model = str(Path(llm_models_root()) / "nemotron_shortcut" / precision)
     index_topk = json.loads((Path(model) / "config.json").read_text())["text_config"]["index_topk"]

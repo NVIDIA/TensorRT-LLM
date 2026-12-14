@@ -56,8 +56,10 @@ def _route(
     state="auto",
     stochastic=False,
     rebalance=False,
+    tokens_per_block: int = 32,
     max_attention_window: list[int] | None = None,
     enable_locality_domains: bool = False,
+    lm_head_output_dtype: str = "auto",
     attn_dp=False,
     allreduce_strategy="AUTO",
     model_allreduce_strategy=AllReduceStrategy.AUTO,
@@ -144,7 +146,9 @@ def _route(
         allreduce_strategy=allreduce_strategy,
         orchestrator_type=orchestrator_type,
         enable_return_routed_experts=enable_return_routed_experts,
+        lm_head_output_dtype=lm_head_output_dtype,
         kv_cache_config=KvCacheConfig(
+            tokens_per_block=tokens_per_block,
             mamba_ssm_cache_dtype=state,
             mamba_ssm_stochastic_rounding=stochastic,
             enable_kv_pool_rebalance=rebalance,
@@ -441,19 +445,18 @@ def test_requires_qualified_gpu():
 @pytest.mark.parametrize(
     "quant,world", [(None, 4), (QuantAlgo.MXFP8, 2), (QuantAlgo.MIXED_PRECISION, 2)]
 )
-def test_sm90_rejects_weights_that_exceed_hbm(quant, world):
+def test_sm90_rejects_weights_that_exceed_hbm(quant: QuantAlgo | None, world: int) -> None:
     with pytest.raises(NoTarget, match="checkpoint requires"):
         _route(quant, world, 1, capability=(9, 0))
 
 
-@pytest.mark.parametrize("moe_tp", [1, 2, 4, 8])
-def test_sm90_bf16_rejects_attention_dp8(moe_tp):
+def test_sm90_bf16_rejects_attention_dp8() -> None:
     with pytest.raises(NoTarget, match="Unsupported BF16 text decoder mapping"):
-        _route(None, 8, moe_tp, attn_dp=True, capability=(9, 0))
+        _route(None, 8, 2, attn_dp=True, capability=(9, 0))
 
 
 def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
-    """SM90 FP8 projections must be rejected in routing/planning before allocating parameters."""
+    """SM90 FP8 projections and lm_head must be rejected in routing/planning before allocating."""
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.weights import (
         Projection,
     )
@@ -472,6 +475,16 @@ def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
             capability=(9, 0),
             settings={"moe_shared_expert_intermediate_size": 520},
             mutate=_set_shared_fp8,
+        )
+
+    # TP8 with vocab_size=136 yields local lm_head rows 17 (not % 16).
+    with pytest.raises(NoTarget, match="lm_head: local FP8 shape"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            8,
+            2,
+            capability=(9, 0),
+            settings={"vocab_size": 136},
         )
 
     # Aligned local width 64 (512 / 8) is accepted on SM90.
@@ -497,7 +510,7 @@ def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
         assert weights == {}
 
 
-def test_sm90_bf16_accepts_16gpu_pp2_tp8():
+def test_sm90_bf16_accepts_16gpu_pp2_tp8() -> None:
     text = NemotronShortcutTextConfig(
         architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
         dtype=torch.bfloat16,
@@ -506,43 +519,66 @@ def test_sm90_bf16_accepts_16gpu_pp2_tp8():
         residual_in_fp32=True,
         moe_router_bias_space="logit",
         gdp_g_clamp_value=20.0,
-    )
-    model = ModelConfig(
-        pretrained_config=text,
-        mapping=Mapping(
-            world_size=16,
-            tp_size=8,
-            pp_size=2,
-            gpus_per_node=8,
-            moe_tp_size=2,
-            moe_ep_size=4,
-            enable_attention_dp=False,
-        ),
-        quant_config=QuantConfig(quant_algo=None),
+        num_nextn_predict_layers=2,
+        mtp_use_repeated_layer=True,
+        moe_shortcut_disable_mtp=True,
     )
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         modeling_v2="require",
         kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="auto"),
     )
-    cls = route(model, args, (9, 0))
-    assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
 
-    cross_node_tp = ModelConfig(
-        pretrained_config=text,
-        mapping=Mapping(
+    def _pp2_model(
+        *,
+        gpus_per_node: int = 8,
+        pp_partition: object = None,
+        spec: MTPDecodingConfig | None = None,
+        lora_config: LoraConfig | None = None,
+    ) -> ModelConfig:
+        if spec is not None:
+            update_spec_config_from_model_config(spec, text)
+        mapping = Mapping(
             world_size=16,
             tp_size=8,
             pp_size=2,
-            gpus_per_node=4,
+            gpus_per_node=gpus_per_node,
             moe_tp_size=2,
             moe_ep_size=4,
             enable_attention_dp=False,
-        ),
-        quant_config=QuantConfig(quant_algo=None),
-    )
-    with pytest.raises(NoTarget, match="single-node"):
-        route(cross_node_tp, args, (9, 0))
+        )
+        mapping.pp_partition = pp_partition
+        return ModelConfig(
+            pretrained_config=text,
+            mapping=mapping,
+            quant_config=QuantConfig(quant_algo=None),
+            spec_config=spec,
+            lora_config=lora_config,
+        )
+
+    cls = route(_pp2_model(), args, (9, 0))
+    assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
+
+    # Cross-node TP (gpus_per_node not positive multiple of 8) is rejected.
+    for bad_gpus_per_node in (0, 4, 12):
+        with pytest.raises(NoTarget, match="single-node"):
+            route(_pp2_model(gpus_per_node=bad_gpus_per_node), args, (9, 0))
+
+    # PP2 speculative decoding is rejected until non-last-PP recurrent commit & microbatch isolation land.
+    with pytest.raises(NoTarget, match="does not support speculative decoding yet"):
+        route(_pp2_model(spec=MTPDecodingConfig(max_draft_len=2)), args, (9, 0))
+
+    # Malformed or mismatched pp_partition is rejected before decoder construction.
+    for bad_part in ([3.0, 3.0], [True, 5], [-1, 7], [0, 6], [2, 2], [6]):
+        with pytest.raises(NoTarget, match="Invalid pp_partition"):
+            route(_pp2_model(pp_partition=bad_part), args, (9, 0))
+
+    # Non-uniform pp_partition + LoRA is rejected (C++ LoraCache splits evenly); uniform is accepted.
+    lora = LoraConfig(lora_ckpt_source="hf")
+    with pytest.raises(NoTarget, match="uniform pp_partition"):
+        route(_pp2_model(pp_partition=[2, 4], lora_config=lora), args, (9, 0))
+    cls_lora = route(_pp2_model(pp_partition=[3, 3], lora_config=lora), args, (9, 0))
+    assert cls_lora.__module__.split(".")[-2] == "bf16__sm_90__default"
 
 
 @pytest.mark.parametrize(
@@ -936,11 +972,77 @@ def test_force_deterministic_rejects_non_batch_invariant_modes(
             ),
             "Missing ModelOpt projection recipe",
         ),
+        (
+            lambda model: setattr(model, "lm_head_output_dtype", torch.float32),
+            "explicit lm_head_output_dtype",
+        ),
     ],
 )
 def test_rejects_incomplete_mixed_recipe_before_construction(change, match):
     with pytest.raises(NoTarget, match=match):
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, mutate=change)
+
+
+def test_sm90_rejects_unsupported_indexer_dims_and_mixed_mtp_experts() -> None:
+    # Uncompilable index_head_dim (non-power-of-two or < 16) is rejected before Triton compilation.
+    for bad_dim in (8, 96):
+        with pytest.raises(NoTarget, match="index_head_dim >= 16 and a power of two"):
+            _route(None, 8, 2, capability=(9, 0), settings={"index_head_dim": bad_dim})
+    # Unsupported tokens_per_block (< 16 or non-power-of-two) is rejected before IndexScores.
+    for bad_tpb in (8, 24):
+        with pytest.raises(NoTarget, match="tokens_per_block >= 16 and a power of two"):
+            _route(None, 8, 2, capability=(9, 0), tokens_per_block=bad_tpb)
+    # Non-positive index_topk mutated past config construction is rejected at routing time.
+    with pytest.raises(NoTarget, match="positive top-k divisible by four"):
+        _route(
+            None,
+            8,
+            2,
+            capability=(9, 0),
+            mutate=lambda model: setattr(model.pretrained_config, "index_topk", 0),
+        )
+    # SM90 NVFP4 rejects explicit lm_head_output_dtype from either model_config or llm_args.
+    with pytest.raises(NoTarget, match="explicit lm_head_output_dtype"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=(9, 0),
+            mutate=lambda model: setattr(model, "lm_head_output_dtype", torch.float32),
+        )
+    with pytest.raises(NoTarget, match="explicit lm_head_output_dtype"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=(9, 0),
+            lm_head_output_dtype="float32",
+        )
+    # SM90 MXFP8 rejects mismatched MTP up/down expert bank formats.
+    with pytest.raises(NoTarget, match="must use the same format"):
+        _route(
+            QuantAlgo.MXFP8,
+            4,
+            2,
+            capability=(9, 0),
+            spec=MTPDecodingConfig(max_draft_len=2),
+            mutate=lambda model: model.quant_config.exclude_modules.append(
+                "model.language_model.mtp.layers.0.block.moe.experts.down_proj"
+            ),
+        )
+    # SM90 NVFP4 rejects local expert banks whose 64-expert dequant chunk exceeds int32 addressing.
+    with pytest.raises(NoTarget, match="int32 dequant addressing"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            capability=(9, 0),
+            settings={
+                "n_routed_experts": 256,
+                "moe_latent_size": 8192,
+                "moe_intermediate_size": 8192,
+            },
+        )
 
 
 def test_rejects_non_covering_static_expert_placement():

@@ -36,23 +36,31 @@ DATA_FILL, SCALE_FILL = 0xA5, 0x5A
 QUANT_MODE_NVFP4_KV = 8192
 
 
-def _compare(out, ref) -> None:
-    """Bitwise over all four planes: the store is a pure function of the row's
-    bits, and `reference` performs the same rounding steps."""
+def _find_mismatch(out, ref) -> str | None:
     names = ("k_cache", "v_cache", "k_scale_cache", "v_scale_cache")
     for name, got, want in zip(names, out, ref):
-        assert got.dtype == want.dtype and got.shape == want.shape, (
-            name,
-            got.shape,
-            want.shape,
-        )
+        if got.dtype != want.dtype or got.shape != want.shape:
+            return (
+                f"{name}: shape/dtype mismatch ({got.shape}, {got.dtype}) "
+                f"vs ({want.shape}, {want.dtype})"
+            )
         differ = (got != want).nonzero()
         if differ.numel():
             first = tuple(differ[0].tolist())
-            raise AssertionError(
+            return (
                 f"{name}: {differ.shape[0]} bytes differ from the reference, first at "
                 f"{first}: {int(got[first]):#04x} vs {int(want[first]):#04x}"
             )
+    return None
+
+
+def _compare(out, ref) -> None:
+    """Bitwise over all four planes: the store is a pure function of the row's
+    bits, and `reference` performs the same rounding steps."""
+    mismatch = _find_mismatch(out, ref)
+    del out, ref
+    if mismatch is not None:
+        raise AssertionError(mismatch)
 
 
 def _hole(spec, table, allocated_cols):
@@ -100,13 +108,23 @@ def _planes(args):
     return (args["k_cache"], args["v_cache"], args["k_scale_cache"], args["v_scale_cache"])
 
 
-def _assert_other_roles_untouched(spec, pool) -> None:
-    """Every role page of a slot but the call's K and V still holds its sentinel."""
+def _find_role_drift(spec, pool) -> str | None:
     data, scales = pool
     for role in range(spec["slot_pages"]):
         if role // 2 != spec["layer"]:
-            assert bool((data[:, role] == DATA_FILL).all()), f"data role {role} moved"
-            assert bool((scales[:, role] == SCALE_FILL).all()), f"scale role {role} moved"
+            if not bool((data[:, role] == DATA_FILL).all()):
+                return f"data role {role} moved"
+            if not bool((scales[:, role] == SCALE_FILL).all()):
+                return f"scale role {role} moved"
+    return None
+
+
+def _assert_other_roles_untouched(spec, pool) -> None:
+    """Every role page of a slot but the call's K and V still holds its sentinel."""
+    drift = _find_role_drift(spec, pool)
+    del pool
+    if drift is not None:
+        raise AssertionError(drift)
 
 
 def _build(spec, seed: int, pool=None):
@@ -303,7 +321,10 @@ def _assert_straddles(spec, args) -> None:
 
 # A pool sized to a member's measured page count takes 47 GB of device memory.
 _CELL_PARAMS = [
-    pytest.param(c, marks=[pytest.mark.high_cuda_memory, pytest.mark.post_merge])
+    pytest.param(
+        c,
+        marks=[pytest.mark.high_cuda_memory, pytest.mark.no_xdist, pytest.mark.post_merge],
+    )
     if c.spec.get("large")
     else c
     for c in op.CELLS
@@ -311,23 +332,30 @@ _CELL_PARAMS = [
 
 
 @pytest.mark.parametrize("cell", _CELL_PARAMS, ids=[c.why[:44] for c in op.CELLS])
-def test_certified_cells(cell, certifying):  # noqa: F811
+def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     seed = zlib.crc32(cell.why.encode())
     if cell.spec["thop_append"]:
         _thop_equality(cell.spec, seed=seed)
         return
-    args, pool, _ = _build(cell.spec, seed=seed)
-    if cell.spec.get("last_page") is not None:
-        _assert_straddles(cell.spec, args)
-    ref = op.reference(**args)
-    out = op(**args)
-    assert out[0] is args["k_cache"] and out[3] is args["v_scale_cache"]
-    _compare(out, ref)
-    assert _wrote(_planes(args)) == bool(cell.spec["segments"]), (
-        "a cell with rows must write, an empty one must not"
-    )
-    _assert_other_roles_untouched(cell.spec, pool)
+    args = pool = ref = out = None
+    try:
+        args, pool = _build(cell.spec, seed=seed)[:2]
+        if cell.spec.get("last_page") is not None:
+            _assert_straddles(cell.spec, args)
+        ref = op.reference(**args)
+        out = op(**args)
+        assert out[0] is args["k_cache"] and out[3] is args["v_scale_cache"]
+        _compare(out, ref)
+        assert _wrote(_planes(args)) == bool(cell.spec["segments"]), (
+            "a cell with rows must write, an empty one must not"
+        )
+        _assert_other_roles_untouched(cell.spec, pool)
+    finally:
+        # Release 47 GiB cell allocations even when an assertion fails so subsequent cells do not OOM.
+        args = pool = ref = out = None
+        if cell.spec.get("large"):
+            torch.cuda.empty_cache()
 
 
 def _decode_args(seed: int, **overrides):

@@ -132,7 +132,7 @@ def shared_precision_params(
     return params
 
 
-def require_four_rank_platform(precision, *, tp: int | None = None):
+def require_four_rank_platform(precision: str) -> None:
     # Only quantized checkpoints fit on four GB200/H200 GPUs or SM107 parts under 256 GiB;
     # BF16 requires four SM103/SM107 GPUs (>= 256 GiB) or eight SM90 GPUs.
     supported_sms = (90, *archs.BF16_FOUR_RANK_SMS) if precision == "bf16" else archs.SERVED_SMS
@@ -144,7 +144,7 @@ def require_four_rank_platform(precision, *, tp: int | None = None):
 @contextmanager
 def shortcut_text_engine(checkpoint, **options):
     explicit_tp = options.pop("tp", None)
-    require_four_rank_platform(checkpoint.name, tp=explicit_tp)
+    require_four_rank_platform(checkpoint.name)
     if not checkpoint.is_dir():
         pytest.skip(f"Checkpoint unavailable: {checkpoint}")
     tp, moe_tp, moe_ep = default_parallel_layout(checkpoint.name, tp=explicit_tp)

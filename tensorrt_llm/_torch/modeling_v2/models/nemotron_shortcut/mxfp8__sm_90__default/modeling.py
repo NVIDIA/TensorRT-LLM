@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from ..decoder import ShortcutForCausalLM, Sm90ShortcutDecoder, bind_projection
+from ..decoder import ShortcutSm90ForCausalLM, Sm90ShortcutDecoder, bind_projection
 from .ops import Mxfp8W8A16Projection, grouped_mxfp8_w8a16_experts
 from .weights import load, plan_weights
 
@@ -39,20 +39,13 @@ class Mxfp8Sm90Decoder(Sm90ShortcutDecoder):
 
     def _matrix_view(self, name: str) -> Any:
         if name in self.mxfp8_shapes:
-            view = Mxfp8W8A16Projection(
-                self.w[name], self.w[name + "_scale"], self.mxfp8_shapes[name][0]
-            )
+            view = Mxfp8W8A16Projection(self.w[name], self.w[name + "_scale"])
             return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
         return super()._matrix_view(name)
 
     _grouped_experts = staticmethod(grouped_mxfp8_w8a16_experts)
 
 
-class ShortcutMxfp8Sm90ForCausalLM(ShortcutForCausalLM):
+class ShortcutMxfp8Sm90ForCausalLM(ShortcutSm90ForCausalLM):
     decoder_cls = Mxfp8Sm90Decoder
     weight_loader = staticmethod(load)
-
-    @classmethod
-    def get_model_defaults(cls, llm_args) -> dict:
-        # Leave extra HBM headroom beyond MXFP8 weights for W8A16 dequantization scratch buffers.
-        return {"kv_cache_config": {"free_gpu_memory_fraction": 0.6}}

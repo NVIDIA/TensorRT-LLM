@@ -176,9 +176,19 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "Quantized KV requires the mixed-precision checkpoint with sparse attention "
             "and NVFP4 pages."
         )
-    if cfg.index_topk is not None and cfg.index_topk % 4:
-        raise NoTarget("Token-sparse attention requires a positive top-k divisible by four.")
     cache = llm_args.kv_cache_config
+    if cfg.index_topk is not None:
+        if cfg.index_topk <= 0 or cfg.index_topk % 4:
+            raise NoTarget("Token-sparse attention requires a positive top-k divisible by four.")
+        if cfg.index_head_dim < 16 or (cfg.index_head_dim & (cfg.index_head_dim - 1)):
+            raise NoTarget(
+                "Token-sparse attention requires index_head_dim >= 16 and a power of two."
+            )
+        tpb = cache.tokens_per_block
+        if tpb < 16 or (tpb & (tpb - 1)):
+            raise NoTarget(
+                "Token-sparse attention requires kv_cache_config.tokens_per_block >= 16 and a power of two."
+            )
     if cache.max_attention_window is not None:
         raise NoTarget(
             "Nemotron Shortcut requires full-context KV retention; set "
@@ -232,10 +242,15 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         and mapping.pp_size == 2
         and mapping.tp_size == 8
         and mapping.world_size == 16
-        and mapping.tp_size <= mapping.gpus_per_node
+        and mapping.gpus_per_node > 0
+        and mapping.gpus_per_node % mapping.tp_size == 0
         and not mapping.enable_attention_dp
     )
     if sm90_bf16_pp2:
+        if spec is not None:
+            raise NoTarget(
+                "The 16-GPU SM90 BF16 PP2 decoder does not support speculative decoding yet."
+            )
         if (
             mapping.attn_cp_size != 1
             or mapping.moe_tp_size * mapping.moe_ep_size != mapping.tp_size
@@ -271,6 +286,28 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             ):
                 raise NoTarget(
                     "8-GPU BF16 attention-DP MTP does not support acceptance-rate cutoffs."
+                )
+    num_layers = len(cfg.block_types)
+    if num_layers < mapping.pp_size:
+        raise NoTarget("The checkpoint has fewer layers than pipeline stages.")
+    if mapping.pp_partition is not None:
+        part = mapping.pp_partition
+        if (
+            not isinstance(part, (list, tuple))
+            or len(part) != mapping.pp_size
+            or not all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in part)
+            or sum(part) != num_layers
+        ):
+            raise NoTarget(
+                f"Invalid pp_partition {part!r} for {num_layers} layers across "
+                f"{mapping.pp_size} pipeline stages."
+            )
+        if mapping.pp_size > 1 and model_config.lora_config is not None:
+            pp = mapping.pp_size
+            expected = [num_layers // pp + (1 if r < num_layers % pp else 0) for r in range(pp)]
+            if list(part) != expected:
+                raise NoTarget(
+                    f"Pipeline-parallel LoRA requires a uniform pp_partition matching {expected}."
                 )
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
         for raw in (
@@ -459,6 +496,13 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
 
         return ShortcutMxfp8ForCausalLM
     if quant == QuantAlgo.MIXED_PRECISION:
+        if (
+            getattr(model_config, "lm_head_output_dtype", None) is not None
+            or getattr(llm_args, "lm_head_output_dtype", "auto") != "auto"
+        ):
+            raise NoTarget(
+                "The mixed-precision FP8 output head does not support explicit lm_head_output_dtype."
+            )
         if compute_capability == (9, 0):
             if layout not in _SM90_QUANTIZED_LAYOUTS:
                 raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")

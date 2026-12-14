@@ -517,11 +517,13 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
     ])
 
 
+@pytest.mark.timeout(5400)
 @pytest.mark.parametrize(
-    "precision",
+    ("precision", "tp"),
     [
         pytest.param(
             "nvfp4",
+            4,
             id="nvfp4",
             marks=[
                 skip_pre_hopper,
@@ -531,6 +533,7 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
         ),
         pytest.param(
             "nvfp4",
+            8,
             id="nvfp4-sm90-tp8",
             marks=[
                 skip_no_hopper,
@@ -540,16 +543,20 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
         ),
     ],
 )
-def test_nemotron_shortcut_serving(llm_venv, precision, tmp_path):
+def test_nemotron_shortcut_serving(llm_venv, precision: str, tp: int,
+                                   tmp_path) -> None:
     from .test_unittests import _junit_all_tests_skipped
 
     test_file = unittest_path(
     ) / "llmapi" / "apps" / "_test_nemotron_shortcut_serving.py"
     report = tmp_path / "serving.xml"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-sv",
-        str(test_file), "-k", precision, f"--junitxml={report}"
-    ])
+    llm_venv.run_cmd(
+        [
+            "-m", "pytest", "-sv",
+            str(test_file), "-k", precision, f"--junitxml={report}"
+        ],
+        env={"NEMOTRON_SHORTCUT_SERVING_TP": str(tp)},
+    )
     # Propagate a missing checkpoint or unsupported device to the outer QA result.
     if _junit_all_tests_skipped(str(report)):
         pytest.skip(

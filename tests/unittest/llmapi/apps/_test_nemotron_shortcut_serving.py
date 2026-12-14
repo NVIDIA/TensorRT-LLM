@@ -23,6 +23,14 @@ LABEL_PROMPT = 'Return the label "violet" as a compact JSON object with the key 
 
 
 def _serving_layout(precision: str) -> tuple[int, int, int]:
+    explicit_tp = os.environ.get("NEMOTRON_SHORTCUT_SERVING_TP")
+    if explicit_tp is not None:
+        tp = int(explicit_tp)
+        if tp == 8:
+            return 8, 2, 4
+        if tp == 4:
+            return 4, 2, 2
+        raise ValueError(f"Unsupported NEMOTRON_SHORTCUT_SERVING_TP: {tp}")
     if get_sm_version() == 90:
         if precision == "bf16":
             return 8, 2, 4

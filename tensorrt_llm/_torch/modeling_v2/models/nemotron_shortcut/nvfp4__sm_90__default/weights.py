@@ -21,6 +21,7 @@ from ..manifest import (
     load_unquantized,
     output_head_entry,
 )
+from ..ops.gemm.nvfp4_w4a16 import nvfp4_dequant_fits_int32
 from .ops import Fp8Projection, Nvfp4W4A16Projection
 
 
@@ -65,10 +66,16 @@ class Projection:
 
     def check_shape(self) -> None:
         """Validate packing and GEMM alignment dimensions before any parameter allocation."""
-        if self.algorithm == "NVFP4" and self.shape[-1] % 16:
-            raise ValueError(
-                f"{self.source}: local NVFP4 K={self.shape[-1]} must divide into 16-value blocks"
-            )
+        if self.algorithm == "NVFP4":
+            if self.shape[-1] % 16:
+                raise ValueError(
+                    f"{self.source}: local NVFP4 K={self.shape[-1]} must divide into 16-value blocks"
+                )
+            experts = self.shape[0] if self.is_bank else None
+            if not nvfp4_dequant_fits_int32(experts, self.shape[-2], self.shape[-1]):
+                raise ValueError(
+                    f"{self.source}: local NVFP4 shape {self.shape} exceeds int32 dequant addressing"
+                )
         if self.algorithm == "FP8" and (self.shape[-2] % 16 or self.shape[-1] % 16):
             raise ValueError(
                 f"{self.source}: local FP8 shape {self.shape[-2:]} must have rows and cols "
@@ -86,7 +93,6 @@ class Projection:
             w[self.name],
             w[self.name + "_weight_scale"],
             w[self.name + "_weight_scale_2"],
-            self.shape[-2],
         )
 
     def module(self, expert: int | None = None) -> str:
@@ -174,6 +180,12 @@ def plan_weights(model_config: Any) -> tuple[dict, dict, dict[str, list[Projecti
         or model_config.quant_config.is_module_excluded_from_quantization("lm_head")
     ):
         raise ValueError("The mixed-precision decoder requires a calibrated FP8 output head")
+    local_vocab, rem = divmod(model_config.pretrained_config.vocab_size, layout.tp_size)
+    if rem != 0 or local_vocab % 16 != 0 or layout.hidden % 16 != 0:
+        raise ValueError(
+            f"lm_head: local FP8 shape ({local_vocab}, {layout.hidden}) must divide evenly "
+            "across TP and have rows and cols divisible by 16"
+        )
     projections = {}
     used = {"lm_head"}
     for name, shape in shapes.items():

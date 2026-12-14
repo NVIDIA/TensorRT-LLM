@@ -71,16 +71,19 @@ def check_checkpoint_keys(
     expected: set[str],
     *,
     mtp_enabled: bool,
-    partial: bool = False,
+    all_expected: set[str] | None = None,
 ) -> None:
     # MV2-EXCEPTION(routing): the loader first exposes the checkpoint's tensor-name set;
     # compare it with the deployment plan here before reading tensor contents.
     ignored = excluded_prefixes(mtp_enabled)
     provided = {key for key in weights if not key.startswith(ignored)}
-    if partial:
+    if all_expected is not None:
         missing = sorted(expected - provided)
-        if missing:
-            raise ValueError(f"Checkpoint manifest mismatch: missing {missing[:8]}")
+        extra = sorted(provided - all_expected)
+        if missing or extra:
+            raise ValueError(
+                f"Checkpoint manifest mismatch: missing {missing[:8]}, extra {extra[:8]}"
+            )
         return
     if expected != provided:
         missing, extra = sorted(expected - provided), sorted(provided - expected)
@@ -115,7 +118,7 @@ def load_unquantized(
         copy_checked(target if rows is None else target[rows], source, key)
 
 
-def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
+def build_manifest(core: Any, *, full_model: bool = False) -> dict[str, list[tuple[Any, ...]]]:
     """Map parameters to checkpoint keys, source windows, destination rows and transforms."""
     r = core.slices["tp_rank"]
     expert_rank = core.slices["moe_ep_rank"]
@@ -225,11 +228,11 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
         }
 
     out: dict = {}
-    local_layers = getattr(core, "local_layer_ids", None)
+    local_layers = range(len(core.kinds)) if full_model else getattr(core, "local_layer_ids", None)
     if local_layers is None:
         local_layers = range(len(core.kinds))
-    is_first_pp = getattr(core, "is_first_pp", True)
-    is_last_pp = getattr(core, "is_last_pp", True)
+    is_first_pp = True if full_model else getattr(core, "is_first_pp", True)
+    is_last_pp = True if full_model else getattr(core, "is_last_pp", True)
 
     for i in local_layers:
         kind = core.kinds[i]
