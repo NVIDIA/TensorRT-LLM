@@ -849,10 +849,11 @@ def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_s
         sampler_force_async_worker=False,
         disable_overlap_scheduler=False,
         enable_speculative_beam_history_d2h=False,
+        load_format=util_module.LoadFormat.AUTO,
     )
     mapping = Mapping(world_size=pp_size, tp_size=1, pp_size=pp_size)
     with patch.object(util_module.TorchSampler, "__init__", return_value=None) as initialize:
-        util_module.instantiate_sampler(
+        sampler = util_module.instantiate_sampler(
             engine,
             llm_args,
             mapping,
@@ -863,6 +864,7 @@ def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_s
         )
     sampler_args = initialize.call_args.args[0]
     assert sampler_args.share_beam_search_state is share_beam_state
+    assert sampler.fail_nonfinite_logits is True
 
 
 @pytest.mark.parametrize("slot_factor", [1, 2])

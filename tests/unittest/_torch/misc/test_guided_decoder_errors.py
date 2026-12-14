@@ -394,7 +394,7 @@ def test_each_loop_fails_a_nonfinite_logits_request_once_its_batch_is_synchroniz
         PyExecutor._executor_loop(executor)
     else:
         executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
-        executed_batch = SimpleNamespace(
+        executed_batch = BatchStatePP(
             scheduled_requests=batches[0],
             sample_state=sample_async(batches[0], None),
             guided_batch_id=1,
