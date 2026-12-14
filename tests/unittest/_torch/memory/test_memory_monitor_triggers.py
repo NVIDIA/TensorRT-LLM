@@ -1833,7 +1833,7 @@ def test_oom_kv_borrow_records_recovered_oom_and_restores(armed, monkeypatch):
         class _FlakyTensor:
             def __init__(self, inner: torch.Tensor) -> None:
                 self._inner = inner
-                self.device = inner.device
+                self.device = torch.device("cuda:0")
 
             @property
             def shape(self):
@@ -1911,6 +1911,43 @@ def test_oom_kv_borrow_records_recovered_oom_and_restores(armed, monkeypatch):
             tp_size=1, pp_size=1, cp_size=1, enable_attention_dp=False
         )
         assert kv_mgr.can_borrow_gpu_memory_for_oom()
+
+        # Two-executor isolation: scoped borrowing targets only the executor owning the forward
+        # scope, and shutting down / unregistering executor B leaves executor A functional.
+        impl_a = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+        impl_b = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+        kv_a = _make_fake_kv_mgr(impl_a)
+        kv_b = _make_fake_kv_mgr(impl_b)
+        borrower_a = oom_kv_borrow.OomKvCacheBorrower(kv_a, device=0)
+        borrower_b = oom_kv_borrow.register_kv_cache_borrower(kv_b, device=0)
+        try:
+            reset()
+            attempts_a = [0]
+
+            def _alloc_a() -> str:
+                attempts_a[0] += 1
+                if attempts_a[0] == 1:
+                    raise torch.OutOfMemoryError(_TORCH_OOM)
+                return "ok-a"
+
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+            with oom_kv_borrow.use_kv_cache_borrower(borrower_a):
+                assert (
+                    oom_kv_borrow.alloc_with_oom_kv_borrow(
+                        _alloc_a, 1 << 30, site="Buffers.get_buffer:exec_a", device=0
+                    )
+                    == "ok-a"
+                )
+            assert impl_a.quota < 2 * GIB
+            assert impl_b.quota == 2 * GIB
+            assert borrower_a.restore() > 0
+            assert impl_a.quota == 2 * GIB
+        finally:
+            oom_kv_borrow.unregister_kv_cache_borrower(borrower_b)
+        # After B shuts down/unregisters, A's scoped borrowing still works and fallback restores.
+        assert oom_kv_borrow.get_active_kv_borrower() is borrower
+        with oom_kv_borrow.use_kv_cache_borrower(borrower_a):
+            assert oom_kv_borrow.get_active_kv_borrower() is borrower_a
     finally:
         oom_kv_borrow.unregister_kv_cache_borrower(borrower)
     assert oom_kv_borrow.get_active_kv_borrower() is None

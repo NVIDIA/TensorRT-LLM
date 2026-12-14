@@ -15179,7 +15179,15 @@ class PyExecutor:
                 self.execution_stream.wait_event(
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
-            with CudaStreamScope(self.execution_stream):
+            oom_borrower = (getattr(self, "_oom_kv_borrower", None)
+                            if self._is_kv_manager_v2 and not self.is_warmup
+                            else None)
+            if oom_borrower is not None:
+                from ..memory.oom_kv_borrow import use_kv_cache_borrower
+                borrow_scope = use_kv_cache_borrower(oom_borrower)
+            else:
+                borrow_scope = nullcontext()
+            with CudaStreamScope(self.execution_stream), borrow_scope:
                 if custom_region_enabled(
                         "workflow") and torch.autograd._profiler_enabled():
                     # The enclosing forward scope owns batch metadata; the

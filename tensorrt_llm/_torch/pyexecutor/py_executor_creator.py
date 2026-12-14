@@ -67,7 +67,7 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
-from ..memory.oom_kv_borrow import register_kv_cache_borrower
+from ..memory.oom_kv_borrow import OomKvCacheBorrower
 from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
@@ -2394,13 +2394,15 @@ def create_py_executor(
             device=torch.cuda.current_device(),
             owner=monitor_token,
             world_size=llm_args.parallel_config.world_size)
-    # Register KVCacheManagerV2 for runtime OOM tail-memory borrowing only once
-    # startup/warmup is complete, matching the OOM reporter lifecycle.
+    # Attach a per-executor OOM borrower only once startup/warmup is complete,
+    # matching the OOM reporter lifecycle. PyExecutor binds it to its own
+    # serving forward scope via use_kv_cache_borrower so coexisting executors
+    # never borrow from each other's KV cache.
     kv_mgr = getattr(py_executor, "kv_cache_manager", None)
     if (isinstance(py_executor, PyExecutor)
             and isinstance(kv_mgr, KVCacheManagerV2)
             and kv_mgr.can_borrow_gpu_memory_for_oom()):
-        py_executor._oom_kv_borrower = register_kv_cache_borrower(
+        py_executor._oom_kv_borrower = OomKvCacheBorrower(
             kv_mgr,
             device=torch.cuda.current_device()
             if torch.cuda.is_available() else None,
