@@ -70,16 +70,32 @@ class _LocalTensorStore:
 
 
 DTYPE_MAPPING = {
-    'torch.float32': torch.float32,
-    'torch.float64': torch.float64,
-    'torch.int32': torch.int32,
-    'torch.int64': torch.int64,
-    'torch.bool': torch.bool,
-    'torch.uint8': torch.uint8,
-    'torch.int8': torch.int8,
-    'torch.int16': torch.int16,
-    'torch.float16': torch.float16,
-    'torch.bfloat16': torch.bfloat16,
+    'torch.float32':
+    torch.float32,
+    'torch.float64':
+    torch.float64,
+    'torch.int32':
+    torch.int32,
+    'torch.int64':
+    torch.int64,
+    'torch.bool':
+    torch.bool,
+    'torch.uint8':
+    torch.uint8,
+    'torch.int8':
+    torch.int8,
+    'torch.int16':
+    torch.int16,
+    'torch.float16':
+    torch.float16,
+    'torch.bfloat16':
+    torch.bfloat16,
+    **({
+        'torch.float8_e4m3fn': torch.float8_e4m3fn
+    } if hasattr(torch, 'float8_e4m3fn') else {}),
+    **({
+        'torch.float8_e5m2': torch.float8_e5m2
+    } if hasattr(torch, 'float8_e5m2') else {}),
 }
 
 
@@ -478,7 +494,7 @@ class SharedTensorContainer:
             torch.UntypedStorage._release_ipc_counter(
                 base64.b64decode(tensor_info['ref_counter_handle']),
                 tensor_info['ref_counter_offset'],
-                device=_cuda_import_device(tensor_info))
+                device=tensor_info['storage_device'])
         else:
             if "expires_at_unix_ms" in tensor_info:
                 tensor_info = dict(tensor_info)

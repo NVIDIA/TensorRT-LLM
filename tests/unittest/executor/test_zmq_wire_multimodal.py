@@ -1054,3 +1054,207 @@ def test_base_worker_submit_failure_releases_unopened_multimodal_handles(
     with pytest.raises(ValueError, match="max_seq_len"):
         worker.submit(req)
     assert released == [handle]
+
+
+def test_local_handle_in_multimodal_embedding_materializes_by_value() -> None:
+    tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    handle = SharedTensorContainer.from_tensor(tensor, local=True).dump_to_dict()
+    proto_handle = encode_external_tensor_handle(handle)
+    mm = MultimodalParams(
+        multimodal_data={"multimodal_embedding": [handle, dict(handle), proto_handle]}
+    )
+    rebuilt, wire = _round_trip(_request(mm, request_id=602))
+    assert len(wire.mm.embedding_items) == 1
+    assert wire.mm.embedding_items[0].WhichOneof("payload") == "tensor"
+    first, second, third = rebuilt.multimodal_params.embeddings
+    assert first is second is third
+    torch.testing.assert_close(first, tensor)
+
+    # Verify rollback restores the local token when send is declined.
+    class _DecliningSender:
+        def send(self, _frame: object, **_kwargs: object) -> bool:
+            return False
+
+    tensor2 = torch.full((2, 2), 7.0)
+    handle2 = SharedTensorContainer.from_tensor(tensor2, local=True).dump_to_dict()
+    mm2 = MultimodalParams(multimodal_data={"multimodal_embedding": [handle2, dict(handle2)]})
+    queue = _Queue()
+    assert (
+        proxy_send_request(
+            queue, _request(mm2, request_id=604), mode="auto", request_sender=_DecliningSender()
+        )
+        is False
+    )
+    assert SharedTensorContainer.from_dict(handle2).get_local_view() is tensor2
+
+    # Verify async on_drop releases the restored local token instead of leaking it in the store.
+    class _AsyncDropSender:
+        def __init__(self) -> None:
+            self.on_drop = None
+
+        def send(self, _frame: object, *, on_drop=None, **_kwargs: object) -> bool:
+            self.on_drop = on_drop
+            return True
+
+    tensor3 = torch.full((2, 2), 9.0)
+    handle3 = SharedTensorContainer.from_tensor(tensor3, local=True).dump_to_dict()
+    mm3 = MultimodalParams(multimodal_data={"multimodal_embedding": [handle3, dict(handle3)]})
+    async_sender = _AsyncDropSender()
+    assert (
+        proxy_send_request(
+            queue, _request(mm3, request_id=605), mode="auto", request_sender=async_sender
+        )
+        is True
+    )
+    assert async_sender.on_drop is not None
+    async_sender.on_drop()
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(handle3).get_local_view()
+
+    # Verify strict encode failure releases rolled-back local token while auto preserves it.
+    tensor4 = torch.full((2, 2), 11.0)
+    handle4 = SharedTensorContainer.from_tensor(tensor4, local=True).dump_to_dict()
+    bad_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [handle4, object()]})
+    assert proxy_send_request(queue, _request(bad_mm, request_id=606), mode="auto") is False
+    reset_global_wire_stats()
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(queue, _request(bad_mm, request_id=607), mode="strict")
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(handle4).get_local_view()
+
+    # Verify a stale sibling local handle raises StrictProtoWireError and reclaims the valid one.
+    tensor5 = torch.full((2, 2), 13.0)
+    valid5 = SharedTensorContainer.from_tensor(tensor5, local=True).dump_to_dict()
+    stale5 = SharedTensorContainer.from_tensor(torch.ones(2), local=True).dump_to_dict()
+    SharedTensorContainer.release_dict(stale5)
+    stale_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [valid5, stale5]})
+    with pytest.raises(StrictProtoWireError, match="missing from same-process registry"):
+        proxy_send_request(queue, _request(stale_mm, request_id=608), mode="strict")
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(valid5).get_local_view()
+
+    # Verify a malformed local handle (missing producer_pid) does not bypass cleanup or crash off/auto.
+    tensor6 = torch.full((2, 2), 15.0)
+    valid6 = SharedTensorContainer.from_tensor(tensor6, local=True).dump_to_dict()
+    malformed6 = {"method_key": valid6["method_key"], "local_token": valid6["local_token"] + 1}
+    bad_local_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [valid6, malformed6]})
+    assert proxy_send_request(queue, _request(bad_local_mm, request_id=609), mode="off") is False
+    assert proxy_send_request(queue, _request(bad_local_mm, request_id=610), mode="auto") is False
+    reset_global_wire_stats()
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(queue, _request(bad_local_mm, request_id=611), mode="strict")
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(valid6).get_local_view()
+
+    # Verify a malformed local handle missing local_token is rejected (not sent as POD mapping).
+    missing_tok = {"method_key": valid6["method_key"], "producer_pid": valid6["producer_pid"]}
+    missing_tok_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [missing_tok]})
+    assert proxy_send_request(queue, _request(missing_tok_mm, request_id=612), mode="auto") is False
+    reset_global_wire_stats()
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(queue, _request(missing_tok_mm, request_id=613), mode="strict")
+
+    # Verify malformed/expired copies of a valid local handle are validated before dedup
+    # (without shadowing the valid handle during strict cleanup or bypassing auto fallback).
+    tensor7 = torch.full((2, 2), 17.0)
+    valid7 = SharedTensorContainer.from_tensor(tensor7, local=True).dump_to_dict()
+    extra_field7 = {**valid7, "unexpected": 1}
+    shadow_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [valid7, extra_field7]})
+    assert proxy_send_request(queue, _request(shadow_mm, request_id=614), mode="auto") is False
+    reset_global_wire_stats()
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(queue, _request(shadow_mm, request_id=615), mode="strict")
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(valid7).get_local_view()
+
+    tensor8 = torch.full((2, 2), 19.0)
+    valid8 = SharedTensorContainer.from_tensor(tensor8, local=True).dump_to_dict()
+    expired8 = {**valid8, "expires_at_unix_ms": 1}
+    expired_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [valid8, expired8]})
+    assert proxy_send_request(queue, _request(expired_mm, request_id=616), mode="auto") is False
+    reset_global_wire_stats()
+    with pytest.raises(StrictProtoWireError, match="expired"):
+        proxy_send_request(queue, _request(expired_mm, request_id=617), mode="strict")
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(valid8).get_local_view()
+
+    # Verify v1.2 legacy path also validates local handles before consuming them.
+    tensor9 = torch.full((2, 2), 21.0)
+    valid9 = SharedTensorContainer.from_tensor(tensor9, local=True).dump_to_dict()
+    extra_field9 = {**valid9, "unexpected": 1}
+    legacy_bad_mm = MultimodalParams(
+        multimodal_data={"multimodal_embedding": [valid9, extra_field9]}
+    )
+    assert (
+        proxy_send_request(
+            queue, _request(legacy_bad_mm, request_id=618), mode="auto", peer_protocol_minor=2
+        )
+        is False
+    )
+    reset_global_wire_stats()
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(
+            queue, _request(legacy_bad_mm, request_id=619), mode="strict", peer_protocol_minor=2
+        )
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(valid9).get_local_view()
+
+    for bad_local in (
+        {"method_key": valid9["method_key"], "producer_pid": valid9["producer_pid"]},
+        {"method_key": valid9["method_key"], "local_token": valid9["local_token"] + 1},
+    ):
+        direct_bad_mm = MultimodalParams(multimodal_data={"multimodal_embedding": bad_local})
+        assert (
+            proxy_send_request(
+                queue, _request(direct_bad_mm, request_id=620), mode="auto", peer_protocol_minor=2
+            )
+            is False
+        )
+        reset_global_wire_stats()
+        with pytest.raises(StrictProtoWireError):
+            proxy_send_request(
+                queue, _request(direct_bad_mm, request_id=621), mode="strict", peer_protocol_minor=2
+            )
+
+
+def test_cuda_release_dict_succeeds_when_gpu_uuid_not_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released_calls: list[tuple[bytes, int, int]] = []
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(
+        torch.UntypedStorage,
+        "_release_ipc_counter",
+        staticmethod(lambda h, off, device=0: released_calls.append((h, off, device))),
+    )
+    handle = _cuda_handle()
+    handle["device_uuid"] = "GPU-05f9ee39-3a88-4e4a-8938-ac4e4c347419"
+    SharedTensorContainer.release_dict(handle)
+    assert len(released_calls) == 1
+    assert released_calls[0][2] == handle["storage_device"]
+
+
+def test_v1_2_peer_accepts_plain_multimodal_embedding_tensor() -> None:
+    src = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    req = _request(
+        MultimodalParams(multimodal_data={"multimodal_embedding": src.clone()}), request_id=603
+    )
+    queue = _Queue()
+    assert proxy_send_request(queue, req, mode="strict", peer_protocol_minor=2) is True
+    (raw,) = queue.sent
+    _, _, payload = unpack_raw_frame(raw, queue.hmac_key)
+    msg = pb.session_pb2.ClientMessage()
+    msg.ParseFromString(payload)
+    assert msg.submit_batch.requests[0].mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    (rebuilt,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(rebuilt, GenerationRequest)
+    torch.testing.assert_close(rebuilt.multimodal_params.embeddings, src)
+
+
+def test_shared_tensor_dtype_mapping_supports_fp8() -> None:
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
+
+    if hasattr(torch, "float8_e4m3fn"):
+        assert str_to_torch_dtype("torch.float8_e4m3fn") == torch.float8_e4m3fn
+    if hasattr(torch, "float8_e5m2"):
+        assert str_to_torch_dtype("torch.float8_e5m2") == torch.float8_e5m2

@@ -56,6 +56,7 @@ from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     unsupported_request_reason,
 )
 from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+    encode_external_tensor_handle,
     is_external_tensor_handle,
     is_local_tensor_handle,
     release_external_tensor_handle,
@@ -580,6 +581,7 @@ def proxy_send_request(
     StrictProtoWireError.
     """
     handles = []
+    local_handles: list[object] = []
     unmaterializable_handles: list[object] = []
     if isinstance(request, GenerationRequest):
         if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
@@ -598,21 +600,52 @@ def proxy_send_request(
                 if h is not None
             )
         seen_handle_ids: set[int] = set()
+        seen_local_keys: set[tuple[int, int]] = set()
+
+        def _local_key(handle_obj: object) -> tuple[int, int] | None:
+            try:
+                encoded = encode_external_tensor_handle(handle_obj, for_release=True)
+            except (KeyError, TypeError, ValueError):
+                return None
+            if encoded.WhichOneof("transport") == "local":
+                return (int(encoded.local.producer_pid), int(encoded.local.local_token))
+            return None
+
         for h in unmaterializable_handles:
+            if is_local_tensor_handle(h):
+                local_key = _local_key(h)
+                if local_key is not None:
+                    if local_key in seen_local_keys:
+                        continue
+                    seen_local_keys.add(local_key)
             if id(h) not in seen_handle_ids:
                 seen_handle_ids.add(id(h))
                 handles.append(h)
         for h in request_tensor_handles(request):
-            if not is_local_tensor_handle(h) and id(h) not in seen_handle_ids:
+            if is_local_tensor_handle(h):
+                local_key = _local_key(h)
+                if local_key is not None:
+                    if local_key in seen_local_keys:
+                        continue
+                    seen_local_keys.add(local_key)
+                elif id(h) in seen_handle_ids:
+                    continue
+                seen_handle_ids.add(id(h))
+                local_handles.append(h)
+            elif id(h) not in seen_handle_ids:
                 seen_handle_ids.add(id(h))
                 handles.append(h)
-    export_lock = threading.Lock() if handles else None
+    export_lock = threading.Lock() if (handles or local_handles) else None
 
     def _release_exports() -> None:
         if export_lock is not None:
             with export_lock:
                 while handles:
                     handle = handles.pop()
+                    if is_external_tensor_handle(handle):
+                        release_external_tensor_handle(handle)
+                while local_handles:
+                    handle = local_handles.pop()
                     if is_external_tensor_handle(handle):
                         release_external_tensor_handle(handle)
 
@@ -729,7 +762,7 @@ def proxy_send_request(
                     return
                 seen_restored: set[int] = set()
                 for restored in request_tensor_handles(request):
-                    if id(restored) not in seen_restored:
+                    if not is_local_tensor_handle(restored) and id(restored) not in seen_restored:
                         seen_restored.add(id(restored))
                         release_external_tensor_handle(restored)
 

@@ -1414,7 +1414,12 @@ def _encode_model_input(
             from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
 
             token = int(value["local_token"])
-            tensor = SharedTensorContainer.from_dict(dict(value)).get_local_view()
+            try:
+                tensor = SharedTensorContainer.from_dict(dict(value)).get_local_view()
+            except RuntimeError as exc:
+                raise StrictProtoWireError(
+                    f"Cannot resolve local tensor handle on serve_engine.v1 wire: {exc}"
+                ) from exc
 
             def _restore_local(tok: int = token, t: object = tensor) -> None:
                 with _LocalTensorStore._lock:
@@ -1586,13 +1591,10 @@ def _encode_legacy_multimodal_inputs(
     # v1.2 peers cannot receive typed exports. Resolve CPU and local leases by
     # value, leaving them restorable until the containing request has been sent.
     def _is_shared_tensor_dict(obj: object) -> bool:
-        return (
+        return is_local_tensor_handle(obj) or (
             isinstance(obj, Mapping)
             and "method_key" in obj
-            and (
-                ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj))
-                or ("local_token" in obj and "producer_pid" in obj)
-            )
+            and ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj))
         )
 
     restorable_local_handles: list[tuple[int, object]] = []
@@ -1687,6 +1689,8 @@ def _encode_legacy_multimodal_inputs(
                 f"model_input {path!r} holds a REBUILD_CUDA SharedTensorContainer handle that "
                 "cannot be resolved in the exporting process on serve_engine.v1 wire"
             )
+        if obj.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
+            encode_external_tensor_handle(obj)
 
     def _validate_model_inputs(prefix: str, obj: object, depth: int = 0) -> None:
         if depth > _MAX_MODEL_INPUT_DEPTH:
@@ -1970,9 +1974,36 @@ def _encode_multimodal(
             handle=handle,
         )
 
-    embedding_indices: dict[int, int] = {}
+    embedding_indices: dict[object, int] = {}
 
     def add_embedding(value: object) -> int:
+        if is_local_tensor_handle(value):
+            local_dict = decode_external_tensor_handle(encode_external_tensor_handle(value))
+            key: object = ("local", int(local_dict["producer_pid"]), int(local_dict["local_token"]))
+            if key in embedding_indices:
+                return embedding_indices[key]
+            from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+            from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+            token = int(local_dict["local_token"])
+            try:
+                tensor = SharedTensorContainer.from_dict(local_dict).get_local_view()
+            except RuntimeError as exc:
+                raise StrictProtoWireError(
+                    f"Cannot resolve local tensor handle on serve_engine.v1 wire: {exc}"
+                ) from exc
+
+            def _restore_local(tok: int = token, t: object = tensor) -> None:
+                with _LocalTensorStore._lock:
+                    if tok not in _LocalTensorStore._store:
+                        _LocalTensorStore._store[tok] = t
+
+            _record_encode_rollback(_restore_local)
+            index = len(msg.embedding_items)
+            embedding_indices[key] = index
+            emb = msg.embedding_items.add()
+            emb.tensor.CopyFrom(tensor_ref(tensor))
+            return index
         key = id(value)
         if key in embedding_indices:
             return embedding_indices[key]
@@ -2041,6 +2072,8 @@ def _encode_multimodal(
             embeddings = mm_data[_MM_EMBEDDINGS]
         if legacy_multimodal:
             _encode_legacy_multimodal_inputs(mm_data, msg, tensor_ref, encode_handle)
+            if _MM_EMBEDDINGS in mm_data and embeddings is mm_data[_MM_EMBEDDINGS]:
+                embeddings = None
         else:
             flatten_model_inputs("", mm_data)
 
