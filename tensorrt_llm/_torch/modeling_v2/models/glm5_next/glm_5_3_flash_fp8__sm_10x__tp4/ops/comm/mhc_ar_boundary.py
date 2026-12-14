@@ -58,8 +58,8 @@ class MhcArBoundary(OpWrapper):
 
     note = """
     The kernel is compiled for 4 ranks, hc_mult 4 and hidden 4096 and holds at most 8 rows. The model
-    sends it the steps the decode MoE kernel takes (at most 4 rows); larger steps take the library
-    all-reduce and ``mHC.fused_hc``. It reads and rotates the workspace's
+    uses it for at most 4 rows. Larger steps and SM103 MTP-3 verification with rejection sampling
+    use the library all-reduce and ``mHC.fused_hc``. It reads and rotates the workspace's
     Lamport state (receive buffers, flag, counter, clear size), so its calls and the library one-shot
     all-reduce's on that workspace must be ordered on one stream. The mixer products run on TF32
     tensor cores (the BF16 streams are exact in TF32) and the layer input's RMS comes from the 4 x 4

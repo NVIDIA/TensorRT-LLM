@@ -348,13 +348,16 @@ class PrefillTarget:
 
 
 class DecodeTarget:
-    """Generation-only steps under TP: every row is a generation (or verify) row. A step of at
-    most ``_DECODE_MOE_ROWS`` rows ends each sublayer unreduced and fuses the TP all-reduce
-    into the mHC boundary after it."""
+    """Generation-only steps under TP, with optional all-reduce and mHC fusion."""
 
     def __init__(self, core: "Glm53FlashFp8Sm10xTp4Core") -> None:
         self.core = core
         self.comm = core.comm
+        # The four-row MTP-3 check on SM103 is faster with the regular one-shot
+        # all-reduce followed by the independently tuned mHC operation.
+        self._separate_verify = (
+            core.use_rejection_sampling and torch.cuda.get_device_capability() == (10, 3)
+        )
 
     def forward(
         self, step: StepSchedule, input_ids: torch.Tensor, attn_metadata: AttentionMetadata
@@ -368,6 +371,7 @@ class DecodeTarget:
             x.shape[0] <= _DECODE_MOE_ROWS
             and comm.tp_size == _FUSED_BOUNDARY_WORLD
             and comm.peer_access
+            and not (self._separate_verify and step.gen_tokens_per_request == 4)
         )
         residual = _expand_streams(x, core.dims.hc_mult)
         post, comb, x = layers[0].hc_attn.pre_mapping(residual)
