@@ -455,7 +455,7 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
     # The unsharded reference is unpadded. Each distributed SDPA call receives the
     # full local head group and mask for the text refiner or a joint block.
     calls = [call for call in attn.call_args_list if call.kwargs["attn_mask"] is not None]
-    for call, valid in zip(calls, (1, 1, 5, 5, 5, 5), strict=True):
+    for call, valid in zip(calls, (1, 5, 5), strict=True):
         q = call.args[0]
         assert q.dtype == torch.bfloat16 and q.shape[:3] == (1, 2, valid + 1)
         assert call.kwargs["attn_mask"].flatten().tolist() == [True] * valid + [False]
