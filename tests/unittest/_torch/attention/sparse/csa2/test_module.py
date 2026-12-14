@@ -2359,6 +2359,7 @@ def test_checkpoint_owned_config_and_cache_factory():
         "enable_heuristic_topk": False,
         "use_self_sampling_topk": True,
         "use_gvr_emission": False,
+        "enable_mxfp8_splitk": False,
     }
     assert {key: config.model_dump()[key] for key in expected} == expected
     assert not config.needs_separate_short_long_cuda_graphs()
@@ -2366,10 +2367,16 @@ def test_checkpoint_owned_config_and_cache_factory():
     metadata = config.to_sparse_metadata_params(pretrained_config=SimpleNamespace(**text))
     assert lowered.layout == metadata.layout
     assert lowered.use_fp8_staging is None
+    assert not lowered.enable_mxfp8_splitk
     tuned = CSA2SparseAttentionConfig(
-        indexer_max_chunk_size=4096, q_split_threshold=-1, use_cute_dsl_topk=False
+        indexer_max_chunk_size=4096,
+        q_split_threshold=-1,
+        use_cute_dsl_topk=False,
+        enable_mxfp8_splitk=True,
     )
-    assert not tuned.to_sparse_params(pretrained_config={"text_config": text}).use_cute_dsl_topk
+    tuned_params = tuned.to_sparse_params(pretrained_config={"text_config": text})
+    assert not tuned_params.use_cute_dsl_topk
+    assert tuned_params.enable_mxfp8_splitk
     tuned_metadata = tuned.to_sparse_metadata_params(pretrained_config=SimpleNamespace(**text))
     assert (tuned_metadata.indexer_max_chunk_size, tuned_metadata.q_split_threshold) == (4096, -1)
     assert metadata.layout.compress_ratios == (0, 2, 2, 1)
@@ -3367,6 +3374,83 @@ def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
         assert error <= 1e-2, error
 
 
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_prefill_fused_swa_publication(monkeypatch, fused_context_cache):
+    """On SM103 with q_lora_rank=1280 and latent_mxfp8, SWA/REUSE prefill runs fused SWA
+    publication, enters each layer once, skips backend republication, and matches fallback."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    if not projection._sm103_norm_quant_supported():
+        pytest.skip("SM103 norm/quant kernels required")
+
+    manager, requests = fused_context_cache
+    torch.manual_seed(91)
+    layers = []
+    for layer_idx in range(len(manager.layout.compress_ratios)):
+        model, _ = _native_model(
+            layout=manager.layout,
+            layer_idx=layer_idx,
+            attention_heads=64,
+            num_groups=8,
+            grouped_block=128,
+            kv_cache_dtype="fp8",
+            max_positions=4096,
+            hidden_size=256,
+            q_lora_rank=1280,
+        )
+        layers.append(model)
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+
+    entered_layers: list[int] = []
+    orig_enter = CSA2TrtllmMetadata.enter_layer
+
+    def spy_enter(self_meta, layer):
+        entered_layers.append(layer.layer_idx)
+        return orig_enter(self_meta, layer)
+
+    monkeypatch.setattr(CSA2TrtllmMetadata, "enter_layer", spy_enter)
+    backend_published: list[int] = []
+    for model in layers:
+        orig_pub = model.backend.publish_layer_rows
+
+        def spy_pub(state, *args, _orig=orig_pub, _idx=model.layer.layer_idx, **kwargs):
+            backend_published.append(_idx)
+            return _orig(state, *args, **kwargs)
+
+        model.backend.publish_layer_rows = spy_pub
+
+    # Initialize SWA cache pools with a non-zero sentinel before each run so stale bytes cannot
+    # mask missing writes and stray writes to unwritten slots fail exact equality.
+    for idx in (0, 2):
+        manager.get_swa_buffer(idx).fill_(0xA5)
+    fused_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    fused_swa_caches = {idx: manager.get_swa_buffer(idx).clone() for idx in range(len(layers))}
+    for idx in (0, 2):
+        assert (fused_swa_caches[idx] != 0xA5).any()
+    # Layer 0 (SWA-only) and layer 2 (REUSE) publish via fused SM103 scatter; layer 1 (FULL)
+    # publishes via the backend. Every layer must be entered exactly once.
+    assert entered_layers == [0, 1, 2]
+    assert backend_published == [1]
+
+    entered_layers.clear()
+    backend_published.clear()
+    for idx in (0, 2):
+        manager.get_swa_buffer(idx).fill_(0xA5)
+    monkeypatch.setattr(projection, "_sm103_norm_quant_supported", lambda: False)
+    fallback_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    assert entered_layers == [0, 1, 2]
+    assert backend_published == [0, 1, 2]
+    for idx in (0, 2):
+        assert torch.equal(fused_swa_caches[idx], manager.get_swa_buffer(idx))
+    for actual, expected in zip(fused_outputs, fallback_outputs, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _inverse_rope_reference(output, positions, cos_sin):
     """FP64 GPT-J inverse RoPE of each 512-channel head's last 64 channels."""
     rows = output.shape[0]
@@ -3477,7 +3561,7 @@ def test_small_m_rope_matches_cuda_rope(rows, heads, depth, positions_dtype):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("pdl,rows,width", [(True, 6, 5120), (False, 130, 256)])
+@pytest.mark.parametrize("pdl,rows,width", [(True, 6, 5120), (False, 130, 256), (True, 1024, 1280)])
 @torch.inference_mode()
 def test_mxfp8_quantize_rows_and_prefetch(monkeypatch, rows, width, pdl):
     """Row quantization is mxfp8_quantize byte for byte; L2 prefetches change no output."""
@@ -3875,3 +3959,265 @@ def test_inverse_rope_mxfp8_rows_past_int32_offsets():
         full = unswizzle(scales.view(groups, sf_rows, depth // 32)[group])[rows - 2 : rows]
         alone = unswizzle(tail_scales.view(groups, 128, depth // 32)[group])[:2]
         assert torch.equal(full, alone)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [24, 130])
+@torch.inference_mode()
+def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, rows):
+    """AutoTuner-selected grouped O-A MXFP8 tactics with wide_fp8_epi + reclaim_sc match
+    bf16->mxfp8_quantize bit for bit and replay in CUDA graphs."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        GroupedOutputMXFP8Runner,
+        grouped_output_mxfp8,
+        inverse_rope_mxfp8,
+        mxfp8_weight_scale,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+    gen = torch.Generator(device="cuda").manual_seed(rows * 17)
+    groups, heads, rank = 2, 4, 256
+    depth = heads * 512
+    weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    weight_scale = mxfp8_weight_scale(scale)
+    assert weight_scale is not None
+    cos_sin = (torch.rand(256, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    positions = torch.randint(0, 256, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    alpha = torch.ones(1, device="cuda")
+
+    bf16_ref = grouped_output_mxfp8(output, positions, cos_sin, weight, weight_scale, alpha)
+    expected, expected_scale = torch.ops.trtllm.mxfp8_quantize(bf16_ref, True)
+    sf_rows = (rows + 127) // 128 * 128
+    unswizzle = torch.ops.trtllm.block_scale_interleave_reverse
+
+    quantized, scales = inverse_rope_mxfp8(output, positions, cos_sin, groups)
+    bf16_runner = GroupedOutputMXFP8Runner(quantize_output=False)
+    runner = GroupedOutputMXFP8Runner(quantize_output=True)
+    runner_inputs = [quantized, scales, weight, weight_scale, alpha]
+    bf16_tactics = bf16_runner.get_valid_tactics(runner_inputs, None)
+    assert bf16_tactics
+    for tactic in bf16_tactics:
+        bf16_out = bf16_runner(runner_inputs, tactic=tactic)
+        assert torch.equal(bf16_out, bf16_ref), tactic
+    tactics = runner.get_valid_tactics(runner_inputs, None)
+    assert tactics
+    for tactic in tactics:
+        latent, latent_scale = runner(runner_inputs, tactic=tactic)
+        assert torch.equal(latent.view(torch.uint8), expected.view(torch.uint8)), tactic
+        assert torch.equal(
+            unswizzle(latent_scale.view(sf_rows, -1))[:rows],
+            unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+        ), tactic
+
+    # Full AutoTuner selection + CUDA graph replay (assert capture reuses the tuned tactic).
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    tuned_q, tuned_sf = grouped_output_mxfp8(
+        output,
+        positions,
+        cos_sin,
+        weight,
+        weight_scale,
+        alpha,
+        quantize_output=True,
+        prequantized=(quantized, scales),
+        tune=True,
+    )
+    assert torch.equal(tuned_q.view(torch.uint8), expected.view(torch.uint8))
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        dense_mxfp8_gemm,
+    )
+
+    hit, _, tuned_tactic, _ = tuner.profiling_cache.search_cache(
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        [runner],
+        tuple(t.shape for t in runner_inputs),
+        runner.tuning_config,
+        apply_map_to_tuning_buckets=False,
+    )
+    assert hit and tuned_tactic != -1
+    captured_tactics: list[int] = []
+    orig_forward = GroupedOutputMXFP8Runner.forward
+
+    def record_forward(self, inputs, *, tactic=-1):
+        captured_tactics.append(tactic)
+        return orig_forward(self, inputs, tactic=tactic)
+
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "forward", record_forward)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cap_q, cap_sf = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            prequantized=(quantized, scales),
+            tune=False,
+        )
+    assert captured_tactics == [tuned_tactic]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cap_q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(
+        unswizzle(cap_sf.view(sf_rows, -1))[:rows],
+        unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+    )
+
+    # Production call without prequantized must derive matching lookup shapes and hit tuned_tactic.
+    captured_tactics.clear()
+    prod_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(prod_graph):
+        prod_q, prod_sf = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert captured_tactics == [tuned_tactic]
+    prod_graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(prod_q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(
+        unswizzle(prod_sf.view(sf_rows, -1))[:rows],
+        unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+    )
+
+    # Capture-time cache miss must skip inverse_rope_mxfp8 completely instead of recording a
+    # discarded inverse-RoPE kernel into the CUDA graph.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as proj_mod
+
+    empty_cache: dict = {}
+    monkeypatch.setattr(proj_mod, "_COMPILED", empty_cache)
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "kernel_cache", empty_cache)
+    monkeypatch.setattr(
+        proj_mod,
+        "inverse_rope_mxfp8",
+        lambda *args, **kwargs: pytest.fail(
+            "inverse_rope_mxfp8 must not run on capture cache miss"
+        ),
+    )
+    miss_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(miss_graph):
+        missed = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert missed is None
+
+    # Skip-warmup capture fallback: if M=24 compiled a non-default tactic (tid=1) and M=48 enters
+    # graph capture with a profiling cache miss (tactic=-1), capture reuses compiled tid=1 cleanly.
+    if rows == 24:
+        skip_cache: dict = {}
+        monkeypatch.setattr(proj_mod, "_COMPILED", skip_cache)
+        monkeypatch.setattr(GroupedOutputMXFP8Runner, "kernel_cache", skip_cache)
+        monkeypatch.setattr(proj_mod, "inverse_rope_mxfp8", inverse_rope_mxfp8)
+        monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+        runner(runner_inputs, tactic=1)
+        out48 = torch.randn(48, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+        pos48 = torch.randint(0, 256, (48,), device="cuda", dtype=torch.int32, generator=gen)
+        g48 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g48):
+            res48 = grouped_output_mxfp8(
+                out48, pos48, cos_sin, weight, weight_scale, alpha, quantize_output=True, tune=False
+            )
+        assert res48 is not None
+        g48.replay()
+        torch.cuda.synchronize()
+        ref48_bf16 = grouped_output_mxfp8(
+            out48, pos48, cos_sin, weight, weight_scale, alpha, quantize_output=False, tune=False
+        )
+        ref48_q, _ = torch.ops.trtllm.mxfp8_quantize(ref48_bf16, True)
+        assert torch.equal(res48[0].view(torch.uint8), ref48_q.view(torch.uint8))
+
+    # Exercise quantized 2x2 cluster + mode-2 PDL tactic (idx=12) at rank=512.
+    if rows == 130:
+        rank512 = 512
+        w512 = (torch.randn(groups, rank512, depth, device="cuda", generator=gen) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        ws512 = mxfp8_weight_scale(
+            torch.exp2(
+                torch.randint(
+                    -9, -4, (groups, rank512 // 128, depth // 128), device="cuda", generator=gen
+                ).float()
+            )
+        )
+        assert ws512 is not None
+        monkeypatch.setattr(proj_mod, "inverse_rope_mxfp8", inverse_rope_mxfp8)
+        bf16_512 = grouped_output_mxfp8(
+            output, positions, cos_sin, w512, ws512, alpha, quantize_output=False, tune=False
+        )
+        exp512_q, exp512_sf = torch.ops.trtllm.mxfp8_quantize(bf16_512, True)
+        inp512 = [quantized, scales, w512, ws512, alpha]
+        tactics512 = runner.get_valid_tactics(inp512, None)
+        assert 12 in tactics512
+        q512, sf512 = runner(inp512, tactic=12)
+        assert torch.equal(q512.view(torch.uint8), exp512_q.view(torch.uint8))
+        assert torch.equal(
+            unswizzle(sf512.view(sf_rows, -1))[:rows],
+            unswizzle(exp512_sf.view(sf_rows, -1))[:rows],
+        )
+
+    # dense_mxfp8_gemm preserves the 256-column alignment requirement of its (256, 256) tile.
+    w_bad = weight[0, :128].contiguous()
+    ws_bad = weight_scale.reshape(groups, -1)[0, : 128 * depth // 32].contiguous()
+    with pytest.raises(ValueError, match="unsupported input"):
+        dense_mxfp8_gemm(
+            quantized[0].contiguous(),
+            scales.reshape(groups, -1)[0].contiguous(),
+            w_bad,
+            ws_bad,
+            alpha,
+        )
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_csa2_mxfp8_splitk_opt_in_controls_all_projections():
+    """Split-K stays off by default on wq_a/wkv/o_b_proj and opts all three in only when
+    CSA2Params.enable_mxfp8_splitk=True with MXFP8 quantization on SM100/SM103."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SM100/SM103 only")
+
+    default_model, _ = _native_model(projection_quantization="mxfp8")
+    for proj in (default_model.wq_a, default_model.wkv, default_model.o_b_proj):
+        assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends
+
+    optin_model, _ = _native_model(
+        projection_quantization="mxfp8", sparse_options={"enable_mxfp8_splitk": True}
+    )
+    for proj in (optin_model.wq_a, optin_model.wkv, optin_model.o_b_proj):
+        assert "cutedsl_splitk" in proj.mxfp8_allowed_backends
+    assert optin_model.wq_a.mxfp8_allowed_backends == optin_model.wkv.mxfp8_allowed_backends
+
+    bf16_model, _ = _native_model(
+        projection_quantization="bf16", sparse_options={"enable_mxfp8_splitk": True}
+    )
+    for proj in (bf16_model.wq_a, bf16_model.wkv, bf16_model.o_b_proj):
+        assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends

@@ -449,25 +449,6 @@ def check_breakable_prefill_replay(model: torch.nn.Module, extra_attrs: dict,
             runner.clear()
 
 
-def make_hf_hybrid_cache_for_tests(
-    config,
-    *,
-    max_cache_len: int,
-    max_batch_size: Optional[int] = None,
-    device=None,
-    dtype=None,
-):
-    """Build Hugging Face ``past_key_values`` for hybrid / sliding-window models in tests.
-
-    Transformers v5 removed ``HybridCache`` in favor of ``StaticCache`` for fixed-length
-    pre-allocated KV.
-    """
-    del max_batch_size, device, dtype  # StaticCache doesn't accept these kwargs.
-    from transformers.cache_utils import StaticCache
-
-    return StaticCache(config=config, max_cache_len=max_cache_len)
-
-
 def dspark_markov_chain_logits_reference(base_logits: torch.Tensor,
                                          first_prev_tokens: torch.Tensor,
                                          markov_w1: torch.Tensor,

@@ -101,6 +101,8 @@ class FakeRequest:
         self.is_generation_only_request = False
         self.is_context_only_request = False
         self.is_disagg_generation_init_state = False
+        self.py_return_context_logits = False
+        self.py_prompt_logprobs = None
         self.py_num_connector_matched_tokens = 0
         self.py_connector_allocation_reported = False
         self.py_connector_load_failed = False
@@ -822,6 +824,10 @@ class TestExclusions:
             ("is_dummy", True),
             ("is_generation_only_request", True),
             ("is_disagg_generation_init_state", True),
+            ("py_prompt_logprobs", 0),
+            ("py_prompt_logprobs", 2),
+            ("py_prompt_logprobs", True),
+            ("py_prompt_logprobs", False),
         ],
     )
     def test_request_kinds_that_are_never_asked(self, attribute, excluded):
@@ -834,6 +840,20 @@ class TestExclusions:
 
         assert connector.queries == []
         assert connector.commits == []
+
+    @pytest.mark.parametrize("prompt_logprobs", [None, -1])
+    def test_context_logits_without_prompt_logprobs_may_still_use_connector_prefix(
+        self, prompt_logprobs
+    ):
+        connector = FakeConnectorManager(num_matched=64)
+        manager = make_manager(connector)
+        req = FakeRequest()
+        req.py_return_context_logits = True
+        req.py_prompt_logprobs = prompt_logprobs
+
+        assert serve(manager, req, FakeKvCache(committed=0, capacity=PROMPT_LEN))
+        assert connector.queries == [(0, 0)]
+        assert req.context_current_position == 64
 
     def test_no_connector_is_a_no_op(self):
         manager = make_manager(None)
