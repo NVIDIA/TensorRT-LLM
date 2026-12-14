@@ -2987,6 +2987,7 @@ class EncoderCUDAGraphRunner:
         The symbolic axis is sized at its bucket maximum. The pinned host
         shadow stages host-sourced inputs so their upload stays asynchronous.
         """
+        self._extra_input_h2d_events: Dict[str, torch.cuda.Event] = {}
         for spec in self.extra_input_specs:
             max_shape = spec.resolve_shape(num_tokens=max_total_tokens,
                                            batch_size=max_batch_size)
@@ -2998,6 +2999,9 @@ class EncoderCUDAGraphRunner:
                 device="cpu",
                 dtype=torch_dtype,
                 pin_memory=prefer_pinned())
+            if (self.config.multi_item_seq_lens
+                    and self.shared_static_tensors_cpu[spec.name].is_pinned()):
+                self._extra_input_h2d_events[spec.name] = torch.cuda.Event()
 
     @staticmethod
     def _extra_input_symbolic(spec: EncodeExtraInputSpec) -> Tuple[str, int]:
@@ -3641,8 +3645,10 @@ class EncoderCUDAGraphRunner:
                 if pad_len > 0:
                     torch.narrow(device_buf, axis, actual_len, pad_len).zero_()
             else:
-                # retire_staging() has already waited out the previous replay,
-                # so no in-flight upload still reads this shadow.
+                # Multi-item replays only need to retire this shadow's last upload.
+                event = self._extra_input_h2d_events.get(spec.name)
+                if event is not None:
+                    wait_event(event)
                 host_buf = torch.narrow(
                     self.shared_static_tensors_cpu[spec.name], axis, 0,
                     padded_size)
@@ -3650,6 +3656,8 @@ class EncoderCUDAGraphRunner:
                 if pad_len > 0:
                     torch.narrow(host_buf, axis, actual_len, pad_len).zero_()
                 device_buf.copy_(host_buf, non_blocking=True)
+                if event is not None:
+                    event.record()
 
     def _stage_encoder_decoder_inputs(
         self,
@@ -3967,10 +3975,8 @@ class EncoderCUDAGraphRunner:
         """Replay a captured graph with current inputs."""
         if isinstance(key, MultiItemEncoderKey):
             if self.extra_input_specs:
-                self.retire_staging()
                 self._stage_extra_inputs(key.bucket_shape,
                                          inputs["model_inputs"])
-                return self._replay_staged(key)
             self.graphs[key].replay()
             return self.graph_outputs[key]
 
