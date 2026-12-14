@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the baseline otherwise. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -22,9 +22,31 @@ for what it does and does not record.
 Tier 2 is evaluated for every eligible CBTS run (`/bot run` and
 `/bot run --post-merge`). Coverage decisions for authors outside
 `CBTS_COVERAGE_PILOT_USERS` are shadow-only: their candidate scope, stages,
-case counts, and skip rate are reported, and the baseline filter chain remains
-active. The candidate decision and narrowed test DB are saved as an artifact.
+case counts, and skip rate are reported and the candidate is archived.
 Tier 1 decisions continue to apply to all users.
+
+### Modeling V2 pre-merge fallback
+
+For a normal pre-merge run, Jenkins passes `--prune-modeling-v2` on the
+first pass. When Tier 1 defers, the selector can prepare a narrower baseline
+without claiming any residual file. An applied Tier 2 selection takes
+precedence. If Tier 2 declines or runs in shadow mode, Jenkins uses the
+candidate when available. Explicit stage lists, extra stages, post-merge
+runs and `--disable-cbts` bypass this fallback. The dry run includes it.
+
+`ModelingV2Rule` lists the Python components eligible for this optimization.
+For example, a change in the serving frontend keeps every family that
+imports the frontend from Modeling V2 source, unit tests or helpers. A
+mixed PR also keeps every entry selected by a rule. Shared runtime and
+native changes outside Modeling V2, unknown paths, forced fallbacks,
+GPU list changes, waivers and incomplete import graphs keep the baseline.
+
+Only family unit entries under `unittest/_torch/modeling_v2/models/` in
+pre-merge single-GPU PyTorch blocks can be removed. A block always retains
+at least one entry. CPU checks, shared units, accuracy tests, multi-GPU
+coverage and other suites keep their original registrations. All stages
+selected by the command remain eligible. Only groups with fewer entries
+can resize their shards.
 
 ## Consumption layers
 
@@ -72,6 +94,7 @@ See `cbts/rules/README.md` for per-rule logic.
 | `docsonly` | `DocsRule` fired solo: all documentation changes run `CPU-Build_Docs`; changes under `docs/**` also run registered documentation-related CPU tests on matching `CPU-Generic-*` stages. Docs-only orchestration skips the SBSA track, so its resolved ARM stage is not launched. |
 | `testsonly` | Multiple rules from the testsonly family fired (`waiveonly`, `testdefonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
+| `mv2_pruned` | Baseline with unrelated single-GPU Modeling V2 family units removed. No stage allowlist is applied. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
 Actionable rules explicitly select their CPU stages and test entries; the entry
@@ -306,12 +329,11 @@ absent and `renderTestDB` falls back to the source test-db. Layer 2 still
 applies. For applied decisions, the tarball carries only the narrowed YAMLs,
 so no PR diff text travels between jobs.
 
-Shadow coverage decisions use the same `cbts/cbts_test_db.tar.gz` upload path,
-then return `null` to the baseline filter chain. The archive contains the final
+Shadow coverage decisions use `cbts/cbts_test_db.tar.gz`. The archive contains
 `cbts_shadow_decision.json` and, when present, the narrowed `cbts_test_db/`.
-Downstream stages use the archive only when the CBTS result is applied, so
-neither Layer 2 stage filtering nor Layer 3 test-db narrowing affects a shadow
-run.
+The `mv2_pruned` fallback uses a separate directory and artifact,
+`cbts_mv2_test_db/` and `cbts/cbts_mv2_test_db.tar.gz`. Only the applied
+decision supplies an archive to downstream stages.
 OpenSearch records the artifact path in `s_shadow_selection_artifact_path` after
 a successful upload. `s_scope=coverage` with `b_cbts_applied=false` identifies
 a successful shadow candidate.

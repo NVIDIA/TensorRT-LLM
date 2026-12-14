@@ -131,12 +131,19 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
 
-from cbts.blocks import Stage, YAMLIndex, _entry_target, _target_in_filter_subtree
+from cbts.blocks import (
+    Stage,
+    YAMLIndex,
+    _entry_matches_filter,
+    _entry_target,
+    _target_in_filter_subtree,
+)
 
 from ._helpers import resolve_affected_stages, stages_by_yaml_stem
 from .base import PRInputs, Rule, RuleResult
 from .docs import is_docs_path
 from .modeling_v2_source import PACKAGE, imported_names, package_names, routed_targets
+from .out_of_scope import is_out_of_scope
 
 # Source-path prefixes the rule may claim. Tests under tests/** are left
 # to TestsDefRule; the two scopes combine via _TESTSONLY_FAMILY.
@@ -375,6 +382,25 @@ class _ImportGraph:
                 found |= modules
         return found
 
+    def provider_families(self, provider: str) -> set[str] | None:
+        """Protect whole families, including helpers and targets behind lazy routing."""
+        sources, tests = self.importers(provider)
+        # importers() omits shared sources and test helpers from the
+        # result. A direct dependency in either can affect any family.
+        for name in self._direct_importers(provider):
+            if name in self.files:
+                sources.add(self.files[name])
+            else:
+                tests.add(self.tests[name])
+        families = set()
+        for path in sources | tests:
+            if len(path.parts) >= 3 and path.parts[0] == "models":
+                families.add(path.parts[1])
+            elif path in sources or not path.name.startswith("test_"):
+                return None
+            # Standalone checks (e.g. routing) always stay in the DB.
+        return families
+
     def importers(self, module: str) -> tuple[set[PurePosixPath], set[PurePosixPath]]:
         """Source files and unit test files that reach `module` through imports.
 
@@ -440,6 +466,66 @@ def _kept_entries(entries: list[str], prefixes: set[str]) -> list[str]:
     return [e for e in entries if e in kept]
 
 
+# The fallback can exclude single-GPU family units only for reviewed Python
+# components. Treat a component as one dependency, including private modules
+# and sibling entry points. Shared runtime, op registration, native code and
+# build inputs have no such boundary and retain the baseline.
+_FRONTEND = (
+    "tensorrt_llm.serve",
+    "tensorrt_llm.commands.serve",
+    "tensorrt_llm.llmapi.reasoning_parser",
+)
+_CLIENT = (
+    "tensorrt_llm.llmapi.llm",
+    "tensorrt_llm.llmapi.engine_client",
+    "tensorrt_llm.grpc.openengine",
+    "tensorrt_llm.executor",
+)
+_SPARSE = "tensorrt_llm._torch.attention.backends.sparse"
+_PROVIDERS = (
+    _FRONTEND,
+    _CLIENT,
+    ("tensorrt_llm._torch.disaggregation",),
+    (
+        f"{_SPARSE}.qsa",
+        "tensorrt_llm._torch.modules.qwen4_exp",
+        "tensorrt_llm._torch.configs.qwen4_exp",
+        "tensorrt_llm._torch.models.modeling_qwen4_exp",
+    ),
+    ("tensorrt_llm._torch.modules.fla",),
+    (f"{_SPARSE}.csa2",),
+    (f"{_SPARSE}.minimax_m3",),
+    (f"{_SPARSE}.glm_kpool",),
+    ("tensorrt_llm._torch.modules.kimi_kda",),
+    (
+        "tensorrt_llm._torch.models.modeling_llama",
+        "tensorrt_llm._torch.models.modeling_llama_min_latency",
+    ),
+)
+# The public LLM aliases and serving layer both reach the client. Track
+# re-exports even though they live outside the provider's source directory.
+_CLIENT_IMPORTS = (
+    "tensorrt_llm.LLM",
+    "tensorrt_llm.AsyncLLM",
+    "tensorrt_llm.llmapi.LLM",
+    "tensorrt_llm.llmapi.AsyncLLM",
+    "tensorrt_llm._torch.llm",
+)
+
+
+def _fallback_providers(path: str) -> tuple[str, ...] | None:
+    """Return the import roots a change can affect, or None for an unaudited path."""
+    if not path.endswith(".py"):
+        return None
+    module = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+    for group in _PROVIDERS:
+        if any(module == root or module.startswith(root + ".") for root in group):
+            if group == _CLIENT:
+                return _CLIENT + _CLIENT_IMPORTS + _FRONTEND
+            return group
+    return None
+
+
 class ModelingV2Rule(Rule):
     name = "modelingv2"
     needs_diff_for: tuple[str, ...] = ()
@@ -485,19 +571,108 @@ class ModelingV2Rule(Rule):
     def _family_tests(family: str) -> set[str]:
         return {f"{_UNIT_ROOT}/models/{family}", f"{_ACCURACY_ROOT}/{family}"}
 
+    def _import_graph(self) -> _ImportGraph:
+        if self._graph is None:
+            self._graph = _ImportGraph(
+                self._src_root,
+                self._repo_root / "tests" / _UNIT_ROOT,
+                self._parse,
+                provider_packages=("tensorrt_llm",),
+            )
+        return self._graph
+
+    @staticmethod
+    def fallback_providers(pr: PRInputs, contributions: list[RuleResult]) -> set[str]:
+        """Check path eligibility before paying for an import graph."""
+        if any(result.scope is None for result in contributions):
+            return set()
+        handled = {path for result in contributions for path in result.handled_files}
+        providers: set[str] = set()
+        for path in pr.changed_files:
+            if path in handled and (
+                _is_mv2_claim(path)
+                or is_docs_path(path)
+                or is_out_of_scope(path)
+                or path == "tests/integration/test_lists/test-db/l0_cpu.yml"
+                or path in pr.docstring_only_files
+                or path in pr.formatting_only_files
+                or (
+                    path.startswith(("tests/unittest/", "tests/integration/defs/"))
+                    and path != "tests/integration/defs/test_unittests.py"
+                    and PurePosixPath(path).match("test_*.py")
+                )
+            ):
+                continue
+            group = _fallback_providers(path)
+            if not group:
+                return set()
+            providers.update(group)
+        return providers
+
+    def fallback_removals(
+        self, providers: set[str], contributions: list[RuleResult]
+    ) -> dict[tuple[str, int], set[str]]:
+        """Remove unrelated family units without changing the baseline stage set.
+
+        Require a known boundary for every stock change, including files
+        claimed by other rules. A forced fallback or shared test harness is
+        never a negative dependency signal.
+        """
+        graph = self._import_graph()
+        if not providers or not graph.complete or not graph.files or not graph.tests:
+            return {}
+        families: set[str] = set()
+        for provider in providers:
+            consumers = graph.provider_families(provider)
+            if consumers is None:
+                return {}
+            families.update(consumers)
+
+        unrelated = {
+            path.parts[1]
+            for path in graph.tests.values()
+            if len(path.parts) >= 3 and path.parts[0] == "models"
+        } - families
+        removed = {}
+        for block in self.yaml_index.blocks:
+            terms = block.condition.get("terms", {})
+            count = block.condition.get("ranges", {}).get("system_gpu_count", {})
+            if (
+                terms.get("stage") != "pre_merge"
+                or terms.get("backend") != "pytorch"
+                or count.get("lte") != 1
+            ):
+                continue
+            key = (block.yaml_stem, block.block_index)
+            selected = {
+                prefix for result in contributions for prefix in result.block_filters.get(key, {})
+            }
+            drop = set()
+            for entry in block.tests:
+                target = _entry_target(entry)
+                if not target.startswith(f"{_UNIT_ROOT}/models/"):
+                    continue
+                family = target.removeprefix(f"{_UNIT_ROOT}/models/").split("/")[0]
+                if family in unrelated and not any(
+                    _entry_matches_filter(entry, p) for p in selected
+                ):
+                    drop.add(entry)
+            # Leave at least one entry in every block. Neither a missing stage
+            # nor an empty test list can change what the command schedules.
+            if drop and drop != set(block.tests):
+                removed[key] = drop
+        return removed
+
     def _importers(self, rel: PurePosixPath) -> Optional[tuple[set[str], set[str]]]:
         """Test prefixes of every target that imports `rel`, and every unit test file that does.
 
         An importer in a family whose targets are unknown stands for the whole
         family. None if a file did not parse.
         """
-        if self._graph is None:
-            self._graph = _ImportGraph(
-                self._src_root, self._repo_root / "tests" / _UNIT_ROOT, self._parse
-            )
-        if not self._graph.complete:
+        graph = self._import_graph()
+        if not graph.complete:
             return None
-        sources, tests = self._graph.importers(_module_name(rel))
+        sources, tests = graph.importers(_module_name(rel))
         targets = set()
         for importer in sources:
             parts = importer.parts

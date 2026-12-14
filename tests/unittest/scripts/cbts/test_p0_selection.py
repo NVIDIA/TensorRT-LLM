@@ -738,8 +738,13 @@ def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
         not in b200_kept
     )
     assert (
-        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py"
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py"
         not in b200_kept
+    )
+    # The separate dense-attention entry imports FastH3's pipeline, whose VAE uses Quack.
+    assert (
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py"
+        in b200_kept
     )
     assert (
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py"

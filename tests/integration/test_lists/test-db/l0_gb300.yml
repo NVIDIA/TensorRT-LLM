@@ -20,30 +20,6 @@ l0_gb300:
   tests:
   # Exercise the sparse index and quantized weights on the target GPU.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut
-  # MiniMax-M3 target unit tests.
-  - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/attention
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/embedding
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/gemm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/moe
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/norm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/spec
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_capture_boundary.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_dispatch.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_prebuild.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_rank_agreement.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/activation
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/attention
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/embedding
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/gemm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/moe
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/norm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/spec
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_capture_boundary.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_dispatch.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_prebuild.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_rank_agreement.py
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
   - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
@@ -113,16 +89,6 @@ l0_gb300:
   - unittest/_torch/modeling/test_musespark_open_boundary_fusion.py
   - unittest/_torch/modeling/test_musespark_open_cluster_boundary.py
   - unittest/_torch/modeling/test_musespark_open_finalize_local.py
-  # Kimi K3.1 modeling_v2 general target unit tests, with the vision tower against the engine tower and the KDA layer
-  # against the engine KDA mixer. The stage runs -m "not cpu_only"; the cpu_only ones run on l0_cpu.
-  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default
-  # Kimi K3.1 sm_103 perf target unit tests, with the kernels and ops only that target runs. Their multi-rank tests
-  # (gpu2 / gpu4, an MPI pool each) run post-merge on l0_gb300_multi_gpus.
-  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "not gpu2 and not gpu4"
-  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "not gpu2 and not gpu4"
-  # Kimi K3.1 family operations and borrowed kernels; multi-rank ones as above.
-  - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "not gpu2 and not gpu4"
-  - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "not gpu2 and not gpu4"
 - condition:
     ranges:
       system_gpu_count:

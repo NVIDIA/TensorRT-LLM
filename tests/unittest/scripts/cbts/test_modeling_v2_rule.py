@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import shlex
 from pathlib import Path
 
@@ -25,6 +26,7 @@ import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.blocks import Block, Stage, YAMLIndex, block_matches_stage, parse_stages_from_groovy
+from cbts.command import main as main_module
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.modeling_v2 import ModelingV2Rule, _is_mv2_claim, _kept_entries
 
@@ -281,6 +283,155 @@ def repository_rule() -> tuple[ModelingV2Rule, YAMLIndex, dict[str, Stage]]:
     return ModelingV2Rule(index, stages, repo_root=repo), index, stages
 
 
+_SERVE = "tensorrt_llm/serve/openai_server.py"
+_QSA = "tensorrt_llm/_torch/attention/backends/sparse/qsa/kernels.py"
+
+
+def test_fallback_protects_consumers_and_rule_selections(repository_rule):
+    rule, index, _ = repository_rule
+    family = f"{_PY}/models/kimi_k3_vl/routing.py"
+    selected = _apply(rule, family)
+    assert selected and selected.scope == "modelingv2only"
+    cpu_list = "tests/integration/test_lists/test-db/l0_cpu.yml"
+    pr = PRInputs([_SERVE, _QSA, family, cpu_list], {})
+    contributions = [selected, RuleResult({cpu_list}, set(), "testlistonly", "")]
+    providers = rule.fallback_providers(pr, contributions)
+    removed = rule.fallback_removals(providers, contributions)
+    dropped = set().union(*removed.values())
+    assert any("/minimax_m3/" in entry for entry in dropped)
+    assert not dropped & _selected(selected)
+    assert all(entry.startswith("unittest/_torch/modeling_v2/models/") for entry in dropped)
+    for block in index.blocks:
+        key = (block.yaml_stem, block.block_index)
+        if key in removed:
+            assert block.condition["terms"]["stage"] == "pre_merge"
+            assert block.condition["ranges"]["system_gpu_count"]["lte"] == 1
+            assert set(block.tests) - removed[key]
+    for consumer in ("mistral_large4", "qwen4_exp", "nemotron_shortcut", "kimi_k3_vl"):
+        assert not any(f"/{consumer}/" in entry for entry in dropped)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tensorrt_llm/llmapi/llm_args.py",
+        "cpp/tensorrt_llm/kernels/example.cu",
+        "tensorrt_llm/serve_extra/server.py",
+        "tests/integration/test_lists/test-db/l0_b300.yml",
+        "tests/integration/test_lists/waives.txt",
+        "tests/integration/defs/test_unittests.py",
+        "tests/unittest/conftest.py",
+    ],
+)
+def test_fallback_rejects_unknown_and_shared_changes_even_if_claimed(path):
+    claimed = RuleResult({path}, set(), "testsonly", "")
+    assert not ModelingV2Rule.fallback_providers(PRInputs([_SERVE, path], {}), [claimed])
+
+
+def test_forced_fallback_keeps_all_units():
+    forced = RuleResult(set(), set(), None, "unsafe")
+    assert not ModelingV2Rule.fallback_providers(PRInputs([_SERVE], {}), [forced])
+
+
+def test_fallback_main_preserves_baseline_and_resizes_only_narrowed_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+):
+    units = "unittest/_torch/modeling_v2/models"
+    source = tmp_path / _PY / "models/first"
+    source.mkdir(parents=True)
+    (source / "op.py").write_text("from tensorrt_llm.serve import protocol")
+    root = tmp_path / "tests" / units
+    for family in ("first", "second", "third"):
+        (root / family).mkdir(parents=True)
+        (root / family / "test_op.py").touch()
+    (root / "second/test_op.py").write_text(
+        "from tensorrt_llm._torch.modeling_v2.models.first import op"
+    )
+    stage = "DGX_B300-PyTorch-1"
+    stages = {
+        stage: Stage(stage, "l0_b300", "x86_64", 1, 4),
+        "CPU-1": Stage("CPU-1", "l0_cpu", "x86_64", 1, 1),
+    }
+    monkeypatch.setattr(main_module, "parse_stages_from_groovy", lambda *a, **kw: stages)
+    groovy = tmp_path / "test.groovy"
+    groovy.touch()
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps({"changed_files": [_SERVE]}))
+    keep = ["unittest/stock", _TREE, _GPT_OSS_ACCURACY, f"{units}/first", f"{units}/second"]
+    drop = f"{units}/third TIMEOUT (30)"
+    condition = {
+        "terms": {"stage": "pre_merge", "backend": "pytorch"},
+        "ranges": {"system_gpu_count": {"lte": 1}},
+    }
+    blocks = [
+        {"condition": condition, "tests": [*keep, drop]},
+        {"condition": condition, "tests": [drop]},
+    ]
+    (tmp_path / "l0_b300.yml").write_text(json.dumps({"l0_b300": blocks}))
+    args = main_module._Args(
+        input_json=str(input_file),
+        repo_root=str(tmp_path),
+        test_db=str(tmp_path),
+        groovy_file=str(groovy),
+        list_needed_diffs=False,
+        coverage_db=None,
+        coverage_db_meta=None,
+        no_data_policy="file",
+    )
+
+    def run():
+        assert main_module._run(args) == 0
+        return json.loads(capfd.readouterr().out)
+
+    preflight = run()
+    assert preflight["scope"] is None
+    assert not (tmp_path / "cbts_mv2_test_db").exists()
+    args.prune_modeling_v2 = True
+    decision = run()
+    assert decision["scope"] == "mv2_pruned"
+    assert decision["sanity_required"] and decision["perfsanity_required"]
+    assert set(decision["affected_stages"]) == set(stages)
+    assert decision["affected_stage_test_counts"] == {stage: len(keep) + 1}
+    assert decision["affected_stage_split_counts"] == {stage: 1}
+    narrowed = YAMLIndex.load(tmp_path / decision["test_db_dir_override"])
+    assert [block.tests for block in narrowed.blocks] == [keep, [drop]]
+
+    (source.parent.parent / "shared.py").write_text("from tensorrt_llm import serve")
+    assert run()["scope"] is None
+    (source.parent.parent / "shared.py").write_text("invalid !")
+    assert run()["scope"] is None
+
+
+def test_k31_single_and_multi_gpu_registrations_are_complementary(repository_rule):
+    _, index, _ = repository_rule
+    prefix = "unittest/_torch/modeling_v2/models/kimi_k31/"
+    masks = {}
+    for block in index.blocks:
+        if block.yaml_stem not in ("l0_b300", "l0_gb300", "l0_gb300_multi_gpus"):
+            continue
+        stage = block.condition["terms"]["stage"]
+        for entry in block.tests:
+            if not entry.startswith(prefix):
+                continue
+            args = shlex.split(entry)
+            mask = args[args.index("-m") + 1] if "-m" in args else None
+            masks.setdefault(args[0].removeprefix(prefix), []).append(
+                (block.yaml_stem, stage, mask)
+            )
+
+    assert masks["kimi_k31_pro_mxfp4__sm_10x__default"] == [("l0_b300", "pre_merge", None)]
+    for target in (
+        "kimi_k31_pro_mxfp4__sm_103__tep",
+        "kimi_k31_pro_mxfp4__sm_103__dep",
+        "ops",
+        "kernels",
+    ):
+        assert sorted(masks[target]) == [
+            ("l0_b300", "pre_merge", "not gpu2 and not gpu4"),
+            ("l0_gb300_multi_gpus", "post_merge", "gpu2 or gpu4"),
+        ]
+
+
 def _m3_companion_tests() -> tuple[set[str], set[str], set[str]]:
     root = "unittest/_torch/modeling_v2/models/minimax_m3"
     comm = {
@@ -357,7 +508,7 @@ def test_m3_family_sources_keep_companion_configurations(
             path: {f"GB300-4_GPUs-PyTorch-Post-Merge-{i}" for i in (1, 2, 3)} for path in comm
         }
     else:
-        expected = {path: {"GB300-4_GPUs-PyTorch-1"} for path in moe}
+        expected = {path: {"DGX_B300-PyTorch-1"} for path in moe}
         if relative == "moe/m3_router_gemv_fp4.py":
             expected.update({path: {"GR100-PyTorch-Post-Merge-1"} for path in fp4})
     for path, expected_stages in expected.items():

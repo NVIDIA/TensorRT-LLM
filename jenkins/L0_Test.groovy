@@ -3670,7 +3670,10 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     } as Set
     def autoTriggerTags = cbts.scope == "coverage" ? (testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []) : []
     def filtered = parallelJobsFiltered.findAll { key, _ ->
-        return autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
+        // The Modeling V2 fallback only narrows YAML blocks. Keep even
+        // command-selected stages the static stage parser does not know.
+        return cbts.scope == "mv2_pruned" ||
+               autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
                (cbts.sanity_required && key =~ /PackageSanityCheck/) ||
                (cbts.enable_multi_gpu && key =~ /\d+_GPUs/)
     }
@@ -5345,7 +5348,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         ? readProperties(file: ciVersionsPath)
         : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
     sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
-    // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
+    // CBTS Layer 3: read the pre-built test-db tarball that the
     // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
     // through the read helper, or take it from the reads that the caller made
     // earlier (prefetched). This avoids re-running main.py locally and
@@ -5355,8 +5358,10 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
     // renderTestDB falls back to the source test-db. An abort propagates, and
     // so does the expiry of a timeout that encloses the read.
     def cbts = testFilter[(CBTS_RESULT)]
+    def cbtsExtracted = false
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
-        // Always re-fetch: a reused workspace may hold a stale cbts_test_db/ shadowing this build's YAMLs.
+        // A reused workspace may hold a stale selection. Only use YAMLs
+        // from an archive extracted by this build.
         def cbtsArchive = "${pipeline.pwd(tmp: true)}/cbts_test_db-${UUID.randomUUID().toString()}.tar.gz"
         // The read's time limit, and the time at which its timeout step is entered.
         def readMinutes = 10
@@ -5369,7 +5374,8 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
             }
             if (status == 0) {
                 sh "tar xzf '${cbtsArchive}' -C ${llmSrc}"
-                echo "CBTS Layer 3: extracted cbts_test_db from artifact"
+                cbtsExtracted = true
+                echo "CBTS Layer 3: extracted ${cbts.test_db_dir_override} from artifact"
             } else {
                 echo "CBTS Layer 3: artifact read failed (fetch_build_artifact.sh exited ${status}, " +
                      "see its message above); falling back to source test-db"
@@ -5393,7 +5399,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         }
     }
     def testDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
-    if (cbts != null && cbts.test_db_dir_override) {
+    if (cbtsExtracted) {
         def overrideYaml = "${llmSrc}/${cbts.test_db_dir_override}/${testContext}.yml"
         def overrideOk = sh(returnStdout: true, script: "test -s ${overrideYaml} && echo yes || echo no").trim()
         if (overrideOk == "yes") {

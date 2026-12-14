@@ -125,11 +125,10 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
     groovy = tmp_path / "test.groovy"
     groovy.touch()
     input_path = tmp_path / "input.json"
-    input_path.write_text(json.dumps({"changed_files": ["tensorrt_llm/example.py"]}))
+    input_path.write_text(json.dumps({"changed_files": ["tensorrt_llm/serve/openai_server.py"]}))
     meta = tmp_path / "meta.json"
     meta.write_text('{"drift": 0}')
     monkeypatch.setattr(main_module, "parse_stages_from_groovy", lambda *a, **kw: stages)
-    monkeypatch.setattr(main_module, "build_rules", lambda *a: [])
     monkeypatch.setattr(main_module, "open_db", lambda *a: None)
     monkeypatch.setattr(
         main_module,
@@ -147,6 +146,7 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
                 coverage_db_meta=str(meta),
                 list_needed_diffs=False,
                 no_data_policy="file",
+                prune_modeling_v2=True,
             )
         )
         == 0

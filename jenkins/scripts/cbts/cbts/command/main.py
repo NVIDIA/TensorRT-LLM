@@ -434,6 +434,11 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     "(default: <repo-root>/jenkins/L0_Test.groovy).",
 )
 @click.option(
+    "--prune-modeling-v2",
+    is_flag=True,
+    help="On fallback, prune unrelated pre-merge single-GPU Modeling V2 family units.",
+)
+@click.option(
     "--coverage-db",
     default=None,
     help="Path to cbts_touchmap.sqlite. When set, the coverage tier (Tier 2) "
@@ -463,6 +468,7 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
+    prune_modeling_v2,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
     args = _Args(
@@ -474,6 +480,7 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
+        prune_modeling_v2=prune_modeling_v2,
     )
     sys.exit(_run(args))
 
@@ -488,6 +495,7 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
+    prune_modeling_v2: bool = False
 
 
 def _run(args: _Args) -> int:
@@ -556,6 +564,8 @@ def _run(args: _Args) -> int:
         meta.get("coverage_decline_category") or result.coverage_decline_category
     )
 
+    removed = {}
+    narrowing_reason = None
     if args.coverage_db and result.scope is None:
         tier = None
         result.coverage_freshness = "ok" if result.coverage_db_drift is not None else "unknown"
@@ -582,29 +592,9 @@ def _run(args: _Args) -> int:
             result.affected_stages = tier.affected_stages
             result.coverage_dropped_stages = sorted(tier.dropped)
             result.coverage_no_diff_files = int(tier.detail.get("no_diff_files") or 0)
-            if tier.removed:
-                write_coverage_test_db(
-                    src_dir=test_db_dir,
-                    out_dir=repo_root / "cbts_test_db",
-                    removed=tier.removed,
-                )
-                result.test_db_dir_override = "cbts_test_db"
-                durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
-                (
-                    result.affected_stage_test_counts,
-                    result.affected_stage_split_counts,
-                ) = compute_coverage_stage_counts(
-                    affected_stages=set(result.affected_stages),
-                    stages=stages,
-                    yaml_index=yaml_index,
-                    removed=tier.removed,
-                    durations=durations,
-                )
-            cov_reason = dict(tier.detail)
-            cov_reason["narrowed_stages"] = len(result.affected_stage_split_counts)
-            result.reasons = [x for x in result.reasons if x.get("source") != "fallback"] + [
-                cov_reason
-            ]
+            removed = tier.removed
+            narrowing_reason = dict(tier.detail)
+            result.reasons = [x for x in result.reasons if x.get("source") != "fallback"]
         elif note:
             result.coverage_decline_reason = note
             result.coverage_decline_category = _coverage_decline_category(note)
@@ -612,6 +602,46 @@ def _run(args: _Args) -> int:
                 if isinstance(x, dict) and x.get("source") == "fallback":
                     x["coverage_declined"] = note
                     break
+
+    if args.prune_modeling_v2 and result.scope is None:
+        contributions = [r for _, r in selector.pairs]
+        providers = ModelingV2Rule.fallback_providers(pr, contributions)
+        mv2 = next((r for r in rules if isinstance(r, ModelingV2Rule)), None)
+        if providers and mv2:
+            removed = mv2.fallback_removals(providers, contributions)
+            if removed:
+                result.scope = "mv2_pruned"
+                result.scopes = [result.scope]
+                result.affected_stages = set(stages)
+                narrowing_reason = {
+                    "source": result.scope,
+                    "removed_entries": sum(map(len, removed.values())),
+                }
+
+    if removed:
+        # Jenkins may also write a shadow coverage DB for this PR.
+        result.test_db_dir_override = (
+            "cbts_mv2_test_db" if result.scope == "mv2_pruned" else "cbts_test_db"
+        )
+        write_coverage_test_db(
+            src_dir=test_db_dir,
+            out_dir=repo_root / result.test_db_dir_override,
+            removed=removed,
+        )
+        durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
+        (
+            result.affected_stage_test_counts,
+            result.affected_stage_split_counts,
+        ) = compute_coverage_stage_counts(
+            affected_stages=set(result.affected_stages),
+            stages=stages,
+            yaml_index=yaml_index,
+            removed=removed,
+            durations=durations,
+        )
+    if narrowing_reason is not None:
+        narrowing_reason["narrowed_stages"] = len(result.affected_stage_split_counts)
+        result.reasons.append(narrowing_reason)
 
     # Layer 3: write narrowed test-db when any block was filtered.
     if result.scope is not None and result.block_filters:

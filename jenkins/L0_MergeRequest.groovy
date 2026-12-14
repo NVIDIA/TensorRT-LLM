@@ -1476,12 +1476,18 @@ def getCbtsResult(pipeline, testFilter, globalVars)
 
         def mainCmd = "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
                       "python3 -m cbts.command main cbts_input.json"
-        def output = sh(script: mainCmd, returnStdout: true)
+        // Compute a fallback candidate in the first pass. Keep the original
+        // stage requests and the post-merge test DB intact.
+        def allowPruning = !testFilter[(IS_POST_MERGE)] &&
+            testFilter[(TEST_STAGE_LIST)] == null && testFilter[(EXTRA_STAGE_LIST)] == null
+        def output = sh(script: allowPruning ? mainCmd + " --prune-modeling-v2" : mainCmd,
+                        returnStdout: true)
         def result = _cbtsParseSelectionResult(output)
+        def fallbackOutput = result.scope == "mv2_pruned" ? output : null
 
         // Tier 1 owns the definition of handled files. Only prepare a coverage DB when
         // its residual is eligible for Tier 2, and scope the compatibility check to it.
-        if (result.scope == null && result.coverage_residual_files &&
+        if ((result.scope == null || fallbackOutput) && result.coverage_residual_files &&
                 !result.coverage_decline_reason) {
             def residualPath = "${LLM_ROOT}/cbts_coverage_residual.json"
             writeFile file: residualPath,
@@ -1504,46 +1510,13 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             }
         }
 
-        if (result.scope == null) {
-            pipeline.echo("CBTS: deferring — Python returned scope=null. " +
-                          "Reasons: ${result.reasons.join('; ')}")
-            _cbtsReportDecision(pipeline, globalVars, "fallback", "", output,
-                                false, false, false, coveragePilotEligible)
-            return null
-        }
         def runStatus = (testFilter[(IS_POST_MERGE)] ?: false) ? "post_merge" : "pre_merge"
         def multiGpuRequired = (testFilter[(MULTI_GPU_FILE_CHANGED)] ?: false) as boolean
-        def multiGpuLabelGateOpen = multiGpuRequired &&
+        def multiGpuLabelGateOpen = multiGpuRequired && (result.scope != null || fallbackOutput) &&
             _cbtsMultiGpuLabelGateOpen(pipeline, globalVars)
         def coverageShadow = result.scope == "coverage" && !coveragePilotEligible
-        // Applied decisions pass the uploaded test DB to L0_Test. Shadow
-        // decisions save the same artifact but return null below, so L0_Test
-        // keeps using the baseline test DB.
-        if (result.test_db_dir_override || coverageShadow) {
-            try {
-                def archiveFiles = []
-                if (result.test_db_dir_override) {
-                    archiveFiles.add(result.test_db_dir_override)
-                }
-                if (coverageShadow) {
-                    writeFile file: "${LLM_ROOT}/cbts_shadow_decision.json", text: output
-                    archiveFiles.add("cbts_shadow_decision.json")
-                }
-                // Tar/upload from the workspace: rtUpload patterns are workspace-relative; /tmp uploads 0 files.
-                sh "tar czf ${LLM_ROOT}/cbts_test_db.tar.gz -C ${LLM_ROOT} ${archiveFiles.join(' ')}"
-                trtllm_utils.uploadArtifacts("${LLM_ROOT}/cbts_test_db.tar.gz",
-                    trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts/"), "aws")
-                // Set only once the archive is published: the test stages read the archive
-                // by this path, in its legacy form, through the read helper.
-                result.cbts_test_db_artifact_path = "${UPLOAD_PATH}/cbts/cbts_test_db.tar.gz"
-                pipeline.echo("CBTS Layer 3: uploaded cbts_test_db to ${result.cbts_test_db_artifact_path}")
-            } catch (InterruptedException e) {
-                throw e
-            } catch (Exception e) {
-                pipeline.echo("CBTS Layer 3: artifact upload failed (non-fatal): ${e.message}")
-            }
-        }
         if (coverageShadow) {
+            _cbtsUploadSelection(pipeline, result, output, true)
             if (result.cbts_test_db_artifact_path) {
                 try {
                     def reportedDecision = new groovy.json.JsonSlurper().parseText(output)
@@ -1556,11 +1529,32 @@ def getCbtsResult(pipeline, testFilter, globalVars)
                 }
             }
             pipeline.echo("CBTS: shadow coverage decision — scope=${result.scope}, " +
-                          "stages=${result.affected_stages.size()}; baseline remains active")
+                          "stages=${result.affected_stages.size()}; coverage is not applied")
             _cbtsReportDecision(pipeline, globalVars, runStatus, "", output,
                                 multiGpuRequired, multiGpuLabelGateOpen, false,
                                 coveragePilotEligible)
+        }
+
+        // An applied coverage decision takes precedence. A shadow or
+        // declined decision leaves the first pass's baseline in effect.
+        if (fallbackOutput && (coverageShadow || result.scope == null)) {
+            output = coverageShadow ? fallbackOutput : _cbtsWithCoverageAudit(fallbackOutput, output)
+            result = _cbtsParseSelectionResult(output)
+        } else if (coverageShadow) {
             return null
+        }
+        if (result.scope == null) {
+            pipeline.echo("CBTS: deferring — Python returned scope=null. " +
+                          "Reasons: ${result.reasons.join('; ')}")
+            _cbtsReportDecision(pipeline, globalVars, "fallback", "", output,
+                                false, false, false, coveragePilotEligible)
+            return null
+        }
+        if (result.test_db_dir_override) {
+            _cbtsUploadSelection(pipeline, result, output, false)
+            if (result.scope == "mv2_pruned" && !result.cbts_test_db_artifact_path) {
+                return null
+            }
         }
         pipeline.echo("CBTS: scope=${result.scope}, " +
                       "stages=${result.affected_stages.size()}")
@@ -1573,6 +1567,46 @@ def getCbtsResult(pipeline, testFilter, globalVars)
     } catch (Exception e) {
         pipeline.echo("CBTS failed, falling back to command-selected stages: ${e}")
         return null
+    }
+}
+
+// Preserve the DB provenance and decline reason on the applied fallback.
+@NonCPS
+def _cbtsWithCoverageAudit(String fallback, String audit)
+{
+    def decision = new groovy.json.JsonSlurper().parseText(fallback)
+    def coverage = new groovy.json.JsonSlurper().parseText(audit)
+    coverage.each { key, value ->
+        if (key.startsWith("coverage_")) {
+            decision[key] = value
+        }
+    }
+    return groovy.json.JsonOutput.toJson(decision)
+}
+
+def _cbtsUploadSelection(pipeline, result, String output, boolean coverageShadow)
+{
+    try {
+        def archiveFiles = []
+        if (result.test_db_dir_override) {
+            archiveFiles.add(result.test_db_dir_override)
+        }
+        if (coverageShadow) {
+            writeFile file: "${LLM_ROOT}/cbts_shadow_decision.json", text: output
+            archiveFiles.add("cbts_shadow_decision.json")
+        }
+        // The same run may publish a shadow selection and an applied fallback.
+        def archive = result.scope == "mv2_pruned" ? "cbts_mv2_test_db.tar.gz" : "cbts_test_db.tar.gz"
+        // Tar/upload from the workspace: rtUpload patterns are workspace-relative; /tmp uploads 0 files.
+        sh "tar czf ${LLM_ROOT}/${archive} -C ${LLM_ROOT} ${archiveFiles.join(' ')}"
+        trtllm_utils.uploadArtifacts("${LLM_ROOT}/${archive}",
+            trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts/"), "aws")
+        result.cbts_test_db_artifact_path = "${UPLOAD_PATH}/cbts/${archive}"
+        pipeline.echo("CBTS Layer 3: uploaded cbts_test_db to ${result.cbts_test_db_artifact_path}")
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("CBTS Layer 3: artifact upload failed (non-fatal): ${e.message}")
     }
 }
 

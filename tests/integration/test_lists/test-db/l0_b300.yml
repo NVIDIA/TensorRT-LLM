@@ -144,6 +144,14 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default TIMEOUT (30)
   # qwen4_exp FP8 target at tp1, pre-merge: gsm8k without speculation.
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_tp1_gsm8k TIMEOUT (60)
+  # Kimi K3.1 single-GPU checks. The gpu2 and gpu4 cases run in l0_gb300_multi_gpus.
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "not gpu2 and not gpu4" TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "not gpu2 and not gpu4" TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "not gpu2 and not gpu4" TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "not gpu2 and not gpu4" TIMEOUT (30)
+  # MiniMax-M3 SM103 target directories include the non-communication op suites.
+  - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py --import-mode=importlib TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)

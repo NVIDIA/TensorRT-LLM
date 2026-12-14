@@ -153,6 +153,7 @@ def _run_cbts(
         "cbts.command",
         "main",
         path,
+        "--prune-modeling-v2",
         "--repo-root",
         str(repo),
         "--test-db",
@@ -308,10 +309,9 @@ def _cbts_for_snapshot(
         try:
             test_db = wt / TEST_DB_REL
             groovy = wt / GROOVY_REL
-            shared_out = wt / "cbts_test_db"
             result = _run_cbts(payload, test_db, groovy, wt, coverage_db)
-            if shared_out.exists():
-                for yml in shared_out.glob("*.yml"):
+            if override := result.get("test_db_dir_override"):
+                for yml in (wt / override).glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
         finally:
             _git(repo, "worktree", "remove", "--force", str(wt), check=False)
@@ -535,7 +535,7 @@ def _run(
         print(f"coverage tier ON (merged with rules) via {coverage_db}", file=sys.stderr)
     else:
         print(
-            "coverage tier OFF (rules only). To include coverage-based selection, download the "
+            "coverage tier OFF (rules and Modeling V2 fallback). To include coverage-based selection, download the "
             "post-merge cbts_pystart_report.tar.gz (.../L0_PostMerge/cbts-coverage/), extract "
             "cbts_touchmap.sqlite, and pass --coverage-db <path>.",
             file=sys.stderr,
