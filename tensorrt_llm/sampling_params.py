@@ -643,7 +643,8 @@ class SamplingParams:
         """
         if self.end_id is None:
             self.end_id = tokenizer.eos_token_id
-            self.pad_id = tokenizer.pad_token_id
+            if self.pad_id is None:
+                self.pad_id = tokenizer.pad_token_id
 
             if self.end_id is None and not _declares_eos(generation_config):
                 self._set_end_id_from_config(config_eos_token_id)
