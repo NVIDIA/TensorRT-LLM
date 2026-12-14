@@ -3,6 +3,7 @@
 """GDN prefill conv on the channel-last projection view (no extract-transpose, token-major
 output) against the channel-major path."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +51,9 @@ def _make_mixer():
 
 
 class _CacheManager:
+    mamba_layer_cache: Callable[[int], SimpleNamespace]
+    is_speculative: Callable[[], bool]
+
     def __init__(self, slots):
         self.slots = slots
 

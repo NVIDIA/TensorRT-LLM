@@ -657,6 +657,7 @@ class TestExplicitTeaCacheCoefficientsRequired:
                     WanImageToVideoPipeline.post_load_weights(pipe)
 
     def test_wan22_t2v_installs_two_teacache_backends_when_coefficients_provided(self):
+        from tensorrt_llm._torch.visual_gen.cache.teacache_accelerator import TeaCacheAccelerator
         from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan import WanPipeline
 
         pipe = object.__new__(WanPipeline)
@@ -690,7 +691,7 @@ class TestExplicitTeaCacheCoefficientsRequired:
                     BasePipeline._setup_cache_acceleration(pipe)
         assert TB.call_count == 2
         assert mock_enable.call_count == 2
-        assert pipe.cache_accelerator is not None
+        assert isinstance(pipe.cache_accelerator, TeaCacheAccelerator)
         assert len(pipe.cache_accelerator.backends) == 2
 
     def test_wan22_t2v_transformer_gets_coefficients_and_transformer_2_gets_coefficients_2(self):

@@ -279,7 +279,7 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
         description=
         "Sampling variants captured as CUDA graphs with one-engine speculative "
         "decoding. 'greedy' serves decode batches whose requests all decode "
-        "greedily; 'advanced' serves batches with a sampled request, one whose "
+        "greedily and none asks for target logprobs; 'advanced' serves batches with a sampled request, one whose "
         "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
         "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
         "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "
@@ -2530,8 +2530,106 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
                             ep_size=self._ep_size)
 
 
+class MoeAdaptiveLoadBalancerConfig(_MoeLoadBalancerConfigBase):
+    """Configure decode-time adaptive EPLB."""
+
+    mode: Literal["adaptive"] = Field(
+        default="adaptive",
+        description=
+        "EPLB mode. `adaptive` keeps one copy of every expert on its home slot and, while decoding, replicates hot experts into the remaining slots when the MoE backend's time model predicts that the replication repays its measured copy cost. Routing and statistics run inside CUDA graphs. Requires a MoE backend that supports adaptive EPLB (currently `MEGAMOE_CUTEDSL`).",
+        status="prototype")
+    num_slots: PositiveInt = Field(
+        description=
+        "Total number of expert slots across all EP ranks. Must be divisible by `ep_size` and at least the number of experts; the slots beyond one per expert hold replicas. A placement fills at most half of the replica slots (rounded up per rank); the other half stays empty so that every install has free slots to copy new replicas into.",
+        status="prototype")
+    balance: Literal["on", "off"] = Field(
+        default="on",
+        description=
+        "`on` balances the decode steps. `off` runs every balanced MoE layer as without a load balancer, on the home slots that hold one copy of each expert: no replica, route table lookup or statistics, the backend's kernel of the expert count per rank.",
+        status="prototype")
+    rows_per_expert: PositiveInt = Field(
+        default=512,
+        description=
+        "Routed rows a statistics window collects per expert before the policy decides. A window lasts as many forwards as the previous window's rows per forward need to reach it, so the counting noise of the per-expert load it measures is about 1/sqrt(rows_per_expert) (4.4 % at the default) at any batch size or draft length. That is a lower bound: measured on GB300 (DeepSeek-V4-Pro decode, EP16/EP32), a window's per-expert load differed from the next window's by about 6-11 % for varied prompts, and by up to about 30 % for one templated prompt set at large batches. The default is derived from the counting-noise bound, not tuned per model or platform.",
+        status="prototype")
+    time_model: Literal["auto", "off"] = Field(
+        default="auto",
+        description=
+        "Where the MoE backend's decode time model comes from. `auto`: the calibration of this run (GPU, EP group, slots and decode kernels) cached under `calibration_cache_dir`, else one measured during the CUDA graph warmup, before capture, and cached. `off`: none. Adaptive EPLB stays off with a warning when the time model is off or no measured bucket passes its hold-out check; a bucket that fails it has no trusted model, so no layout decision is made while the batch runs in that bucket.",
+        status="prototype")
+    calibration_cache_dir: Optional[str] = Field(
+        default=None,
+        description=
+        "Directory of the calibrations `time_model: auto` measures, one file per run identity, which rank 0 reads and writes; beside each, `<file>.times.json` keeps every bucket's design times to audit or replay its fit. Defaults to `adaptive_eplb` under `TRTLLM_CACHE_DIR`, where the autotuner keeps its cache; without either, or when the directory is not writable, a calibration lives in memory for the run only. After writing one, rank 0 deletes the oldest beyond the 32 newest by write time, each with its `.times.json`; only files that parse as calibrations count or are deleted, so a shared directory keeps everything else.",
+        status="prototype")
+
+    # ``yaml.safe_load`` reads the documented unquoted ``balance: off`` / ``time_model: off`` as
+    # ``False`` (and ``balance: on`` as ``True``), as for ``MemoryMonitorConfig.mode``; ``bool`` is
+    # checked because it is an ``int``. The schema admits the booleans too, so an editor agrees.
+    @field_validator("balance",
+                     mode="before",
+                     json_schema_input_type=Union[Literal["on", "off"], bool])
+    @classmethod
+    def _balance_from_yaml_scalar(cls, value: object) -> object:
+        """Read YAML's unquoted ``on`` and ``off`` as the switch."""
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        return value
+
+    @field_validator("time_model",
+                     mode="before",
+                     json_schema_input_type=Union[Literal["auto", "off"],
+                                                  Literal[False]])
+    @classmethod
+    def _time_model_from_yaml_scalar(cls, value: object) -> object:
+        """Read YAML's unquoted ``off`` as ``off``; ``on`` names no time model, so it stays an error."""
+        if value is False:
+            return "off"
+        return value
+
+    def validate_expert_capacity(self, num_experts: int) -> None:
+        """Validate that every EP rank homes as many experts and every expert has a slot."""
+        if self._ep_size is None:
+            raise ValueError("Call setup() before validating expert capacity.")
+        if num_experts <= 0 or num_experts % self._ep_size != 0:
+            raise ValueError(
+                f"`num_experts` ({num_experts}) must be a positive multiple of "
+                f"`ep_size` ({self._ep_size}) for adaptive EPLB.")
+        if self.num_slots < num_experts:
+            raise ValueError(
+                f"`num_slots` ({self.num_slots}) must be at least `num_experts` "
+                f"({num_experts}) for adaptive EPLB.")
+        if self.balance == "off":  # no install copies a replica: the home slots suffice
+            return
+        least = self.least_slots(num_experts)
+        if self.num_slots < least:
+            raise ValueError(
+                f"`num_slots` ({self.num_slots}) must be at least {least} for adaptive EPLB "
+                f"with {num_experts} experts at `ep_size` {self._ep_size}: a layout leaves "
+                "half of each rank's spare slots free, and with no free slot on a rank no "
+                "install can copy a new replica there, so the layout freezes at its first one."
+            )
+
+    def least_slots(self, num_experts: int) -> int:
+        """The fewest slots with which every planned layout leaves each rank a free slot.
+
+        An install copies new replicas into free slots: the slots ``policy.active_slots`` leaves
+        unfilled, searched one rank's worth of slots at a time.
+        """
+        if self._ep_size is None:
+            raise ValueError("Call setup() before computing the least slots.")
+        from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
+            ExpertGeometry, active_slots)
+        slots = num_experts
+        while active_slots(ExpertGeometry(num_experts, slots,
+                                          self._ep_size)) >= slots:
+            slots += self._ep_size
+        return slots
+
+
 MoeLoadBalancerConfigType = Annotated[
-    Union[MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig],
+    Union[MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig,
+          MoeAdaptiveLoadBalancerConfig],
     PydanticField(discriminator="mode"),
 ]
 _MOE_LOAD_BALANCER_ADAPTER = TypeAdapter(MoeLoadBalancerConfigType)
@@ -2551,9 +2649,7 @@ def _parse_load_balancer_config(value: Any) -> MoeLoadBalancerConfigType:
 
 def _resolve_load_balancer_config(value: Any) -> Any:
     """Resolve inline or YAML-backed EPLB input to its typed config."""
-    if value is None or isinstance(
-            value,
-        (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)):
+    if value is None or isinstance(value, _MoeLoadBalancerConfigBase):
         return value
 
     if isinstance(value, str):
@@ -2591,9 +2687,17 @@ def auto_moe_backend_for_load_balancer(
     """The backend an ``AUTO`` MoE selection runs under ``load_balancer``.
 
     Only MegaMoE CuteDSL consumes per-layer dynamic EPLB plans, so ``AUTO``
-    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise.
-    The target (``MoeConfig``) and drafts registered into the target's
-    balancer resolve ``AUTO`` through this one rule.
+    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise,
+    adaptive EPLB included. The target (``MoeConfig``) and drafts registered
+    into the target's balancer resolve an ``AUTO`` of their own through this
+    one rule, so the promotion it makes is per-layer dynamic EPLB's alone.
+    Adaptive EPLB promotes the target's ``AUTO`` apart
+    (``MoeConfig._check_adaptive_backend``): a draft that inherits the
+    target's backend follows it, but an explicit draft ``AUTO``, or a draft
+    next to a target ``moe_config.tactic``, resolves ``AUTO`` for its own
+    weights and can stay plain EP outside the balancer. Set
+    ``speculative_config.moe_tactic: cutedsl.mega_moe`` to run a compatible
+    NVFP4 draft on MegaMoE.
 
     Args:
         load_balancer: The EPLB config the MoE layers register into, or None.
@@ -2685,7 +2789,8 @@ class MoeConfig(StrictBaseModel):
 
     load_balancer: Optional[Union[MoeLoadBalancerConfigType, str]] = Field(
         default=None,
-        description="Configuration for standard or per-layer dynamic EPLB.")
+        description=
+        "Configuration for standard, per-layer dynamic or adaptive EPLB.")
 
     disable_finalize_fusion: bool = Field(
         default=False,
@@ -2736,7 +2841,12 @@ class MoeConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def resolve_load_balancer_compatibility(self) -> "MoeConfig":
-        """Resolve the backend required by per-layer dynamic EPLB."""
+        """Resolve the backend required by per-layer dynamic EPLB.
+
+        Also refuse a backend or tactic that cannot run adaptive EPLB.
+        """
+        if getattr(self.load_balancer, "mode", None) == "adaptive":
+            self._check_adaptive_backend()
         required_backend = auto_moe_backend_for_load_balancer(
             self.load_balancer)
         if required_backend == "AUTO":
@@ -2762,6 +2872,52 @@ class MoeConfig(StrictBaseModel):
             raise ValueError("per-layer dynamic EPLB requires "
                              f"backend={required_backend!r}")
         return self
+
+    def _check_adaptive_backend(self) -> None:
+        """Refuse a backend or tactic under which no MoE layer can balance.
+
+        The target's ``AUTO`` resolves to ``MEGAMOE_CUTEDSL``, as under
+        per-layer dynamic EPLB: the architecture's own ``AUTO`` choice
+        (``ModelConfig.resolve_moe_backend``) holds no implementation that
+        supports adaptive EPLB. A layer MegaMoE CuteDSL cannot serve (an MTP
+        layer in another format, say) runs as plain EP outside the balancer.
+        A backend or tactic that excludes every such implementation would
+        leave the balancer with no layer, so it is refused here, before the
+        model loads.
+
+        A draft that inherits the target's backend follows it onto MegaMoE.
+        An explicit ``speculative_config.moe_backend: AUTO``, or a target
+        ``moe_config.tactic`` with no draft override, resolves ``AUTO`` for
+        the draft's own weights (``auto_moe_backend_for_load_balancer``), so
+        an eligible NVFP4 draft can stay plain EP outside the balancer. Set
+        ``speculative_config.moe_tactic: cutedsl.mega_moe`` to run it on
+        MegaMoE.
+        """
+        supported = "MEGAMOE_CUTEDSL"
+        fix = (f"Set moe_config.backend to {supported!r} or 'AUTO' (AUTO "
+               f"selects {supported} for every layer it can serve), or drop "
+               "moe_config.load_balancer to run without a load balancer.")
+        why = (f"adaptive EPLB runs only on the {supported} MoE backend "
+               "(NVFP4 experts, SM100 / SM103 / SM107): the balancer installs "
+               "replicas into that backend's expert slots and routes through "
+               "its route table")
+        if self.tactic is not None:
+            request = _moe_tactic_request(self.tactic, "moe_config.tactic")
+            if not any(impl_cls.capabilities.supports_adaptive_eplb
+                       for impl_cls in request.impls):
+                matched = [
+                    impl_cls.descriptor.impl_id for impl_cls in request.impls
+                ]
+                raise ValueError(
+                    f"moe_config.tactic={self.tactic!r} matches {matched}, none "
+                    f"of which supports adaptive EPLB; {why}. Use a tactic "
+                    f"that matches {supported} (e.g. 'cutedsl.mega_moe'), or drop "
+                    "moe_config.load_balancer.")
+        elif self.backend == "AUTO":
+            self.backend = supported
+        elif self.backend != supported:
+            raise ValueError(f"moe_config.backend={self.backend!r} cannot run "
+                             f"adaptive EPLB: {why}. {fix}")
 
 
 Nvfp4Backend = Literal['cutlass', 'cublaslt', 'cutedsl', 'cuda_core', 'marlin']
@@ -6093,6 +6249,20 @@ class GenPreemptionConfig(StrictBaseModel):
         return self.tpot_budget is not None or self.target_output_tps is not None
 
 
+class ContextChunkCapConfig(StrictBaseModel):
+    """Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler."""
+    max_tokens_per_request: PositiveInt = Field(
+        description="Prompt tokens one context request computes at most per "
+        "step while the cap applies. A capped chunk that ends before a forced "
+        "snapshot point or the prompt end is rounded down to the chunk unit.")
+
+    min_waiting_requests: NonNegativeInt = Field(
+        default=24,
+        description="The cap applies only in steps where at least this many "
+        "context requests wait to be scheduled, so a request that runs alone "
+        "still gets the whole step budget. 0 applies it in every step.")
+
+
 @PybindMirror.mirror_pybind_fields(_SchedulerConfig)
 class SchedulerConfig(StrictBaseModel, PybindMirror):
     capacity_scheduler_policy: CapacitySchedulerPolicy = Field(
@@ -6190,6 +6360,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_starvation_iterations requires "
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
+
+    context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
+        default=None,
+        status="prototype",
+        description="Cap the prompt tokens each context request computes per "
+        "step while enough context requests wait. KV cache manager V2 "
+        "scheduler with chunked prefill only; ignored otherwise. Disabled when "
+        "unset.")
 
     def _to_pybind(self) -> _SchedulerConfig:
         return _SchedulerConfig(

@@ -61,6 +61,7 @@ def _fresh_dynamo_cache():
 
 
 class _GdnReplayCacheManager:
+    use_gdn_flashinfer_ring_replay: bool
     use_gdn_cached_replay_all_layer_commit = True
 
     @staticmethod

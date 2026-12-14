@@ -190,6 +190,7 @@ public:
         , mNumEltsPerSageAttnBlkP(numEltsPerSageAttnBlkP)
         , mNumEltsPerSageAttnBlkV(numEltsPerSageAttnBlkV)
     {
+        suppressTrtllmGenVerboseLogging();
     }
 
     void loadKernels()
@@ -327,14 +328,33 @@ public:
         {
             return true;
         }
-        // Dynamic sparse MLA uses cubin as a compiler issue in NVRTC path.
-        // This constraint can be removed when CUDA version upgrades to 13.2 or later.
-        if (isDynamicTokenSparse(options.mSparseType))
-        {
-            return false;
-        }
         return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
             && options.mDtypeKv != tg::Dtype::E2m1;
+    }
+
+    // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
+    // lowers the __launch_bounds__ and __block_size__ attributes of the cluster-size-1 variants to both .maxntid and
+    // .reqntid, which ptxas rejects. Returns why the loaded NVRTC cannot compile the kernel for these options, or
+    // nothing if it can.
+    static std::optional<std::string> nvrtcUnsupportedReason(FmhaOptions const& options)
+    {
+        constexpr int kMinNvrtcVersionForDynamicSparse = 13010;
+        if (!isDynamicTokenSparse(options.mSparseType))
+        {
+            return std::nullopt;
+        }
+        static int const nvrtcVersion = tg::CudaRunner::getNvRtcVersion();
+        if (nvrtcVersion >= kMinNvrtcVersionForDynamicSparse)
+        {
+            return std::nullopt;
+        }
+        std::string const prefix = "TRTLLM-Gen dynamic sparse MLA kernels require NVRTC 13.1 or later, but ";
+        if (nvrtcVersion == 0)
+        {
+            return prefix + "NVRTC could not be loaded or its version could not be queried.";
+        }
+        return prefix + "the loaded NVRTC version is " + std::to_string(nvrtcVersion / 1000) + "."
+            + std::to_string((nvrtcVersion % 1000) / 10) + ".";
     }
 
     std::pair<bool, std::string> checkIfKernelExist(RunnerParams const& params) const
@@ -372,6 +392,10 @@ public:
 
         if (usesNvrtc(params, options))
         {
+            if (auto const reason = nvrtcUnsupportedReason(options))
+            {
+                return std::make_pair(false, *reason);
+            }
             // For the NVRTC path, we return supported as long as autotuner successfully selected a kernel config.
             return std::make_pair(true, "NVRTC path is supported");
         }
@@ -816,6 +840,8 @@ private:
     // The NVRTC config for the selected options; shared by run() and warmupOneKernel() so both produce the same kernel.
     FmhaConfig makeNvrtcConfig(FmhaOptions const& options, int32_t ctaDim, tg::CudaRunner::Grid const& grid) const
     {
+        auto const unsupportedReason = nvrtcUnsupportedReason(options);
+        TLLM_CHECK_WITH_INFO(!unsupportedReason.has_value(), "%s", unsupportedReason.value_or("").c_str());
         FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
         FmhaConfig fmhaConfig;
         fmhaConfig.mOptions = nvrtcOptions;
@@ -1146,6 +1172,20 @@ private:
         static constexpr std::string_view kBuildRelPath = kDefaultBuildRelPath;
 #endif
         return tensorrt_llm::common::getFmhaExecPath(kBuildRelPath, kBuildAbsDir);
+    }
+
+    static void suppressTrtllmGenVerboseLogging()
+    {
+        static std::once_flag sOnce;
+        std::call_once(sOnce,
+            []()
+            {
+                // GenLog in libTrtLlmGen.a defaults to INFO verbosity; silence per-call
+                // FmhaAutoTuner selection messages on cubin paths without resolving NVRTC headers.
+                FmhaInterface interface("/", /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/false);
+                interface.setVerbose(false);
+            });
     }
 
     FmhaInterface& getFmhaInterface() const

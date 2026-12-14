@@ -84,9 +84,9 @@ helpers the model calls live in the family's `ops/<category>/`, next to the oper
 
 **What this target asserts rather than adapts** (`routing.py` raises `NoTarget` with the reason): the K3.1 shape with
 a `dsa_config` and the MXFP4 checkpoint; sm_103 or sm_107; DSA with FP8 index keys; an FP8 or BF16 latent KV cache;
-no pipeline parallelism, and context parallelism only as Helix (TP 1, no attention DP, no block reuse); attention TP
-in {1, 2, 4, 8, 16, 32} with any MoE split `moe_tp x moe_ep = tp` that divides 96 and 896 (under Helix `tp x cp`),
-or attention DP over 2, 4, 8, 16 or 32 ranks with EP-only experts; the TRTLLM MoE backend
+no pipeline parallelism, and context parallelism only as Helix (no attention DP, no block reuse; TP 1 with DFlash2);
+attention TP in {1, 2, 4, 8, 16, 32} with any MoE split `moe_tp x moe_ep = tp` that divides 96 and 896 (under Helix
+`tp x cp`), or attention DP over 2, 4, 8, 16 or 32 ranks with EP-only experts; the TRTLLM MoE backend
 without a load balancer; KV cache manager V2, beam width 1, no KV pool rebalance, 32-, 64- or 128-token pages; the
 Python NIXL transceiver for disaggregated serving; speculative decoding only as below (DFlash2 or DSpark).
 Construction checks the MoE backend the engine resolved.
@@ -101,9 +101,11 @@ and the index keys through KV cache manager V2's Python NIXL transceiver.
 **Helix context parallelism** follows the engine's Helix support (mapping + attention backend), functional only
 (`ops/attention/helix`): the causal LM builds every layer but the MLA attention on the repurposed mapping (CP ranks
 become TP ranks); each MLA layer attends through the engine's DSA attention backend over its CP-owned pages, every
-rank projecting every head's query, and combines the CP partials into its 1/cp of the heads before `o_proj`; the
-DFlash2 drafter's context is page-sharded over the CP ranks in the KV cache manager's unified draft cache, which the
-engine worker manages (`K31HelixDFlashWorker`). Without Helix none of this runs.
+rank projecting the queries of its TP rank's heads (every head's at TP 1), and combines its CP group's partials into
+its 1/cp of those heads before `o_proj`; a drafter's context is page-sharded over the ranks of each CP group in the KV
+cache manager's unified draft cache, which the engine worker manages (`K31HelixDFlashWorker`). The layouts are TP x CP
+over 2, 4, 8, 16 or 32 ranks (TP 1 x CP 8, TP 2 x CP 4, TP 4 x CP 2, ...); the DFlash2 drafter, which shards its
+context over every rank of the layout, takes TP 1 only. Without Helix none of this runs.
 
 **KV dtypes.** The MLA latent cache is FP8 (per-tensor E4M3, scale 1; `kv_cache_config.dtype: fp8`) or BF16 (`auto`
 over a checkpoint without a KV-cache scheme); the index keys are FP8 with a per-128 UE8M0 scale in a V2 extra buffer;
@@ -143,7 +145,8 @@ head policies of `ops/spec/dspark_worker`: the block's slot convention and the M
 this rank's vocab shard for greedy drafts and on the full-vocabulary logits before the block sampler. The block decode
 is torch: the Q / K norm and rotation in FP32 (`rms_norm_rope`), one grouped-query attention per request over its
 gathered window rows (`ops/attention/dspark_window`), and under Helix an eager FP32 decode over each rank's pages
-merged over the CP group. A disaggregated context server runs a context-only drafter (the context projection and
+merged over the CP group, on the query heads of the rank's TP rank (TP x CP layouts, the drafter's KV heads split
+over the TP ranks). A disaggregated context server runs a context-only drafter (the context projection and
 each layer's K and V projections and K norm).
 
 **Out of scope:** the `nvfp4_ds_mla` KV cache and FP4 index keys, sm_100, pipeline parallelism and context
@@ -3440,26 +3443,42 @@ def helix_mapping_for_kv_heads(mapping: Mapping, num_kv_heads: int) -> Mapping:
 def dspark_helix_mapping(draft_config: ModelConfig) -> Optional[Mapping]:
     """The DSpark drafter's Helix mapping, which shards its context rows by page over the CP ranks, or None.
 
-    As the DFlash2 drafter's (``DraftModelBase._shard_context_kv_by_helix``): on a Helix deployment rank ``r`` of
-    the CP group keeps the global pages ``g % cp_size == r`` of the one context row per token, and
-    ``draft_config.mapping`` (shared with the KV cache creator) becomes that mapping.
+    The target's Helix layout, TP x CP: on a Helix deployment the rank with CP rank ``r`` keeps the global pages
+    ``g % cp_size == r`` of the one context row per token, as it keeps the target's pages, so every CP group holds
+    the whole context and its ranks merge their partials among themselves; the query heads split over the TP
+    ranks. ``draft_config.mapping`` (shared with the KV cache creator) becomes that mapping.
     """
     mapping = draft_config.mapping
-    if not (mapping.has_cp_helix() or mapping.helix_repurposed_cp_size > 1):
-        return None
     if mapping.has_cp_helix():
         mapping = mapping.repurpose_helix_cp_to_tp()
-    sharded = helix_mapping_for_kv_heads(mapping, 1)
-    if sharded is mapping:
-        if mapping.helix_repurposed_cp_size > 1:
-            raise ValueError("DSpark Helix requires target TP1 without attention DP.")
+    cp_size = mapping.helix_repurposed_cp_size
+    if cp_size <= 1:
         return None
+    if mapping.enable_attention_dp or mapping.pp_size != 1 or mapping.tp_size % cp_size:
+        raise ValueError(
+            "DSpark Helix requires TP x CP ranks without attention DP or pipeline parallelism, got "
+            f"tp_size {mapping.tp_size} (CP {cp_size} repurposed), pp_size {mapping.pp_size}, "
+            f"attention DP {mapping.enable_attention_dp}."
+        )
+    sharded = Mapping(
+        world_size=mapping.world_size,
+        rank=mapping.rank,
+        gpus_per_node=mapping.gpus_per_node,
+        cp_size=cp_size,
+        cp_config={"cp_type": CpType.HELIX},
+        tp_size=mapping.tp_size // cp_size,
+        pp_size=1,
+        moe_tp_size=mapping.moe_tp_size,
+        moe_ep_size=mapping.moe_ep_size,
+        moe_cluster_size=mapping.moe_cluster_size,
+        enable_lm_head_tp_in_adp=mapping.enable_lm_head_tp_in_adp,
+    )
     frozen, draft_config._frozen = draft_config._frozen, False
     draft_config.mapping = sharded
     draft_config._frozen = frozen
     logger.info(
-        f"DSpark context rows are page-sharded over Helix CP{sharded.cp_size}; "
-        f"rank {sharded.cp_rank} owns global pages g % {sharded.cp_size} == {sharded.cp_rank}"
+        f"DSpark context rows are page-sharded over Helix CP{sharded.cp_size} (TP{sharded.tp_size}); "
+        f"rank {sharded.rank} owns global pages g % {sharded.cp_size} == {sharded.cp_rank}"
     )
     return sharded
 

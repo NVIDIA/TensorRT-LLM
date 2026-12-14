@@ -6867,6 +6867,28 @@ class KVCacheManagerV2(BaseResourceManager):
         layer = layer_specs[int(layer_id)]
         return layer.owner.value, layer.num_kv_heads
 
+    def get_request_state_slot(self, request_id: int, layer_group_id: int) -> int | None:
+        """Return the active SSM state slot index for a request in a V2 layer group.
+
+        Args:
+            request_id: Request identifier in ``kv_cache_map``.
+            layer_group_id: Index into ``self._layer_ids_by_group`` identifying the
+                V2 life-cycle layer group.
+
+        Returns:
+            The non-negative SSM base block index for the request in that layer group,
+            or ``None`` if the request is unknown or suspended, ``layer_group_id`` is out
+            of range, or the layer group carries no SSM state slot.
+        """
+        target_group = int(layer_group_id)
+        kv_cache = self.kv_cache_map.get(request_id)
+        if kv_cache is None or not kv_cache.is_active:
+            return None
+        if not 0 <= target_group < len(self._layer_ids_by_group):
+            return None
+        slot = kv_cache.get_ssm_block_base_index(target_group)
+        return int(slot) if slot >= 0 else None
+
     def get_layer_cache_spec(self, global_layer_id: int) -> KVCacheLayerSpec:
         """Return an explicitly supplied rank-local layer specification."""
         if self.layer_specs is None and not self._appended_draft_layer_specs:

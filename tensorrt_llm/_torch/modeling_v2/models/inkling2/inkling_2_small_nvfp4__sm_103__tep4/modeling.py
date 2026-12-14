@@ -48,7 +48,7 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm.functional import AllReduceFusionOp
 from tensorrt_llm.logger import logger
 
-from ..config import ExpertFormat, InklingDims, read_hf_quant_config
+from ..config import ExpertFormat, InklingDims, read_hf_quant_config, text_config_of
 from ..kernels.paged_attention import block_tokens, tile_plan
 from ..ops.attention.inkling2_attention_prologue import inkling2_attention_prologue, log_scaling
 from ..ops.attention.inkling2_paged_attention import SM_SCALE, inkling2_paged_attention
@@ -65,10 +65,6 @@ from . import weights as _weights
 from .cache import Inkling2KVCacheManager
 
 _NO_FUSION = int(AllReduceFusionOp.NONE)
-
-
-def text_config_of(pretrained_config: PretrainedConfig) -> PretrainedConfig:
-    return getattr(pretrained_config, "text_config", None) or pretrained_config
 
 
 @dataclass
