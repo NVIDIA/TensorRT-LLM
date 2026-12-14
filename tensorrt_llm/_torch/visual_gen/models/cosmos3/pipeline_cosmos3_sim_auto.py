@@ -125,10 +125,10 @@ class Cosmos3SimAutoPipeline(Cosmos3MultiviewPipeline):
                 "'cosmos3_nano_sim_auto' block (a causal multiview checkpoint)."
             )
         vgm = getattr(pipeline_config, "visual_gen_mapping", None)
-        if vgm is not None and (vgm.cfg_size > 1 or vgm.seq_size > 1):
+        if vgm is not None and vgm.cfg_size > 1:
             raise NotImplementedError(
-                "Cosmos3SimAutoPipeline runs on one GPU: set parallel_config cfg_size and "
-                "ulysses_size to 1."
+                "Cosmos3SimAutoPipeline has no unconditional branch to run in parallel: set "
+                "parallel_config cfg_size to 1."
             )
 
     @property
