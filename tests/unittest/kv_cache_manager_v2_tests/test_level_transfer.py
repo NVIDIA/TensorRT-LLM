@@ -1,17 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 """Python binding tests for multi-level page movement, eviction overrides, and incoming pages."""
 
 import numpy as np
@@ -23,7 +11,6 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
     BufferConfig,
-    CacheLevelConfig,
     GpuCacheTierConfig,
     HostCacheTierConfig,
     KVCacheManager,
@@ -37,7 +24,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 TOKENS_PER_BLOCK = 4
 PAGE_BYTES = 1 << 20
-LOW_PAGE_BYTES = 2 * PAGE_BYTES  # native test codec pads a low page to twice the level-0 page
+LOW_PAGE_BYTES = 2 * PAGE_BYTES
 LOCKED, HELD = 0, 1
 
 
@@ -46,7 +33,7 @@ def initialize_cuda_context() -> None:
     torch.empty(1, device="cuda")
 
 
-def _manager(tiers, levels, layers=None) -> KVCacheManager:
+def _manager(tiers, layers=None) -> KVCacheManager:
     if layers is None:
         layers = [
             AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=PAGE_BYTES)])
@@ -54,7 +41,6 @@ def _manager(tiers, levels, layers=None) -> KVCacheManager:
     config = KVCacheManagerConfig(
         tokens_per_block=TOKENS_PER_BLOCK,
         cache_tiers=tiers,
-        levels=levels,
         layers=layers,
         max_util_for_resume=1.0,
     )
@@ -97,24 +83,14 @@ def _tree(manager, prompt, group=0, detailed=False) -> tuple:
     return matched, {name: np.asarray(values)[:blocks] for name, values in info.items()}
 
 
-def _four():
-    """gpu.hi, gpu.lo, host.hi, host.lo."""
-    return [
-        GpuCacheTierConfig(quota=8 << 20),
-        GpuCacheTierConfig(quota=8 << 20),
-        HostCacheTierConfig(quota=8 << 20),
-        HostCacheTierConfig(quota=16 << 20),
-    ]
-
-
 def test_transfer_results_page_info_and_introspection_counters() -> None:
-    levels = [
-        CacheLevelConfig(evict=[2], transfer=[1, 3]),
-        CacheLevelConfig(codec_index=0, evict=[3]),
-        CacheLevelConfig(restore=[0]),
-        CacheLevelConfig(codec_index=0, restore=[1]),
+    tiers = [
+        GpuCacheTierConfig(quota=8 << 20, evict=[2], transfer=[1, 3]),
+        GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[3]),
+        HostCacheTierConfig(quota=8 << 20, restore=[0]),
+        HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
     ]
-    manager = _manager(_four(), levels)
+    manager = _manager(tiers)
     stream = torch.cuda.Stream()
     cache = None
     try:
@@ -123,7 +99,6 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         assert manager.transfer_blocks([cache], [[0, 1, 9]], 1) == [([0, 1], False)]
         assert manager.transfer_blocks([cache], [[0]], 1) == [([], False)]
 
-        # Public get_page_info returns exactly the 5 production fields.
         info = cache.get_page_info(0)
         assert set(info) == {"level", "slot", "num_lockers", "committed", "restore_level"}
         assert info["level"].dtype == np.int8 and info["level"].tolist() == [1, 1, 0, 0]
@@ -132,7 +107,6 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         assert info["slot"][0] == cache.get_level_page_indices(1, 0)[0]
         assert list(cache.get_base_page_indices(0))[:2] == [-1, -1]
 
-        # Detailed diagnostic fields remain available through _introspection.
         detailed = _introspection.get_page_info_detailed(cache, 0)
         assert detailed["status"].tolist() == [LOCKED] * 4 and detailed["full"].all()
         assert detailed["bytes"].tolist() == [
@@ -142,7 +116,6 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
             PAGE_BYTES,
         ]
 
-        # Disallowed transfers move nothing and do not request retry.
         assert manager.transfer_blocks([cache], [[2]], 2) == [([], False)]
         assert manager.transfer_blocks([cache], [[2]], 3) == [([], False)]
         assert manager.transfer_blocks([cache], [[0]], 0) == [([], False)]
@@ -162,7 +135,6 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         counters = _introspection.get_level_counters(manager)
         assert sorted(counters["moved"]) == [(0, 1, 0, "ALGORITHM", 2), (0, 3, 0, "ALGORITHM", 2)]
         assert counters["dropped"] == []
-        assert _introspection.get_conversion_pages(manager, 0)["ENCODE"] == 4
         assert _introspection.get_device_level_moves(manager) == (2, 0)
 
         cache.close()
@@ -172,18 +144,13 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         _close(manager, cache)
 
 
-def test_fallthrough_past_full_gpu_lo_and_retry_flag() -> None:
+def test_fallthrough_past_full_gpu_lo() -> None:
     tiers = [
-        GpuCacheTierConfig(quota=8 << 20),
-        GpuCacheTierConfig(quota=2 * LOW_PAGE_BYTES),
-        HostCacheTierConfig(quota=64 << 20),
+        GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
+        GpuCacheTierConfig(quota=2 * LOW_PAGE_BYTES, codec_index=0, evict=[2], restore=[0]),
+        HostCacheTierConfig(quota=64 << 20, codec_index=0, restore=[1, 0]),
     ]
-    levels = [
-        CacheLevelConfig(evict=[1], transfer=[1]),
-        CacheLevelConfig(codec_index=0, evict=[2], restore=[0]),
-        CacheLevelConfig(codec_index=0, restore=[1, 0]),
-    ]
-    manager = _manager(tiers, levels)
+    manager = _manager(tiers)
     stream = torch.cuda.Stream()
     reader = filler = None
     try:
@@ -199,7 +166,6 @@ def test_fallthrough_past_full_gpu_lo_and_retry_flag() -> None:
         }
         assert moved.get((0, 2, "FALL_THROUGH"), 0) == 4, moved
         assert (0, 2, "PRESSURE") not in moved and moved.get((0, 1, "PRESSURE"), 0) == 0, moved
-        assert _introspection.get_conversion_pages(manager)["ENCODE"] == 2 + 4
         assert _tree(manager, prompt)[1]["level"].tolist() == [2] * 4
     finally:
         _close(manager, reader, filler)
@@ -208,16 +174,11 @@ def test_fallthrough_past_full_gpu_lo_and_retry_flag() -> None:
 def test_marked_pages_go_to_alternate_eviction_target() -> None:
     host_hi, host_lo = 1, 2
     tiers = [
-        GpuCacheTierConfig(quota=8 << 20),
-        HostCacheTierConfig(quota=8 << 20),
-        HostCacheTierConfig(quota=16 << 20),
+        GpuCacheTierConfig(quota=8 << 20, evict=[host_lo, host_hi]),
+        HostCacheTierConfig(quota=8 << 20, restore=[0]),
+        HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[0]),
     ]
-    levels = [
-        CacheLevelConfig(evict=[host_lo, host_hi]),
-        CacheLevelConfig(restore=[0]),
-        CacheLevelConfig(codec_index=0, restore=[0]),
-    ]
-    manager = _manager(tiers, levels)
+    manager = _manager(tiers)
     stream = torch.cuda.Stream()
     first = second = None
     try:
@@ -253,7 +214,6 @@ def test_marked_pages_go_to_alternate_eviction_target() -> None:
         second.close()
         second = None
         assert first.resume(stream.cuda_stream)
-        assert _introspection.get_conversion_pages(manager, 0)["DECODE"] == 4
         first.close()
         first = None
         assert manager.set_matched_reuse_eviction_target(ReuseScope(), prompt, None) == 2
@@ -263,9 +223,11 @@ def test_marked_pages_go_to_alternate_eviction_target() -> None:
 
 
 def test_incoming_pages_reserved_and_beam_expansion_refused() -> None:
-    tiers = [GpuCacheTierConfig(quota=8 << 20), GpuCacheTierConfig(quota=8 << 20)]
-    levels = [CacheLevelConfig(transfer=[1]), CacheLevelConfig(codec_index=0)]
-    manager = _manager(tiers, levels)
+    tiers = [
+        GpuCacheTierConfig(quota=8 << 20, transfer=[1]),
+        GpuCacheTierConfig(quota=8 << 20, codec_index=0),
+    ]
+    manager = _manager(tiers)
     stream = torch.cuda.Stream()
     cache = manager.create_kv_cache(None, [])
     try:
@@ -281,7 +243,6 @@ def test_incoming_pages_reserved_and_beam_expansion_refused() -> None:
         ]
         assert [slot >= 0 for slot in in_place] == [lv == 1 for lv in levels_out]
 
-        # Beam expansion before commit must be rejected cleanly.
         with pytest.raises(LogicError):
             cache.beam_width = 2
 

@@ -47,7 +47,6 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         BufferConfig,
         BufferId,
         CacheLevel,
-        CacheLevelConfig,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -113,7 +112,6 @@ else:
         BufferConfig,
         BufferId,
         CacheLevel,
-        CacheLevelConfig,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -7478,12 +7476,11 @@ class TestNoBatching(TestKVCacheManagerV2):
             max_util_for_resume=1.0,
         )
         if explicit_high:
-            config.levels = [
-                CacheLevelConfig(evict=[1]),
-                CacheLevelConfig(restore=[0]),
+            config.cache_tiers = [
+                GpuCacheTierConfig(quota=8 * page_bytes, evict=[1]),
+                HostCacheTierConfig(quota=8 * page_bytes, restore=[0]),
             ]
         self.manager = KVCacheManager(config)
-        self.assertEqual(bool(self.manager.init_config.levels), explicit_high)
         prompt = list(range(12))
         with TemporaryCudaStream([]) as stream:
             handle = cast(CudaStream, stream.handle)
@@ -7496,18 +7493,10 @@ class TestNoBatching(TestKVCacheManagerV2):
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [1, 1, 1])
                 self.assertTrue(reader.resume(handle))
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [0, 0, 0])
-        self.assertEqual(
-            _introspection.get_conversion_pages(self.manager)["DECODE"], 3 if explicit_high else 0
-        )
-        self.assertEqual(
-            _introspection.get_conversion_pages(self.manager, 0),
-            _introspection.get_conversion_pages(self.manager),
-        )
-        self.assertEqual(
-            bool(_introspection.get_level_counters(self.manager)["moved"]), explicit_high
-        )
-        with self.assertRaises(IndexError):
-            _introspection.get_conversion_pages(self.manager, 1)
+        moved = _introspection.get_level_counters(self.manager)["moved"]
+        self.assertEqual(bool(moved), explicit_high)
+        if explicit_high:
+            self.assertIn((1, 0, 0, "RETURN", 3), moved)
 
     def test_commit_recomputed_suffix_with_full_read_in_place_pool(self) -> None:
         page_bytes = 1 << 20
@@ -7519,14 +7508,9 @@ class TestNoBatching(TestKVCacheManagerV2):
                 )
             ],
             cache_tiers=[
-                GpuCacheTierConfig(quota=8 * page_bytes),
-                GpuCacheTierConfig(quota=4 * page_bytes),
-                HostCacheTierConfig(quota=16 * page_bytes),
-            ],
-            levels=[
-                CacheLevelConfig(evict=[1], transfer=[1, 2]),
-                CacheLevelConfig(codec_index=0, evict=[2]),
-                CacheLevelConfig(codec_index=0, restore=[1]),
+                GpuCacheTierConfig(quota=8 * page_bytes, evict=[1], transfer=[1, 2]),
+                GpuCacheTierConfig(quota=4 * page_bytes, codec_index=0, evict=[2]),
+                HostCacheTierConfig(quota=16 * page_bytes, codec_index=0, restore=[1]),
             ],
             max_util_for_resume=1.0,
         )

@@ -82,7 +82,6 @@ SparseCacheConfig = _cpp.SparseCacheConfig
 BufferId = _cpp.BufferId
 CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
-CacheLevelConfig = _cpp.CacheLevelConfig
 LayerGroupLayout = _cpp.LayerGroupLayout
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
@@ -147,7 +146,6 @@ class _KVCacheManagerConfigFieldSpec:
     host_mem_backing: object = None
     cold_typical_step: object = None
     reuse_match_alignment: int = 1
-    levels: object = None
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -251,7 +249,6 @@ __all__ = [
     "CoalescedBuffer",
     "CacheGroupId",
     "CacheLevel",
-    "CacheLevelConfig",
     "CacheTier",
     "CacheTierConfig",
     "CudaStream",
