@@ -21,6 +21,7 @@ import os
 import signal
 import sys
 
+from . import supervisor as _supervisor
 from .fleet import Fleet, combine_pools, parse_pool_spec, read_pools_file
 from .handover import INFLIGHT, drain, write_pid_file
 from .health import (
@@ -520,6 +521,8 @@ def parse_args(argv):
             parser.error("--slurm-wrapper %s does not exist" % args.slurm_wrapper)
         if not os.access(args.slurm_wrapper, os.X_OK):
             parser.error("--slurm-wrapper %s is not executable" % args.slurm_wrapper)
+    if args.relay_per_instance and not args.fleet_config:
+        parser.error("--relay-per-instance requires --fleet-config")
     if not args.no_relay:
         if not args.yaml:
             parser.error("--yaml is required unless --no-relay is given")
@@ -575,6 +578,7 @@ async def main_async(args):
     # know about one. Set once, at startup, before anything can query.
     global SLURM_WRAPPER
     SLURM_WRAPPER = args.slurm_wrapper
+    _supervisor.SLURM_WRAPPER = args.slurm_wrapper
 
     fleet = Fleet(args)
     os.makedirs(args.fleet_dir, exist_ok=True)

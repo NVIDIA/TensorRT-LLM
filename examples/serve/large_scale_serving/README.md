@@ -27,8 +27,12 @@ conversation has to keep landing on the machine that holds its KV cache.
 
 ```bash
 # 0. Say who may call the gateway, and what the fleet looks like.
-#    gateway.sbatch passes --users "$GW_OWN/users.txt" (defaults to var/gw/users.txt).
-mkdir -p var/gw && $EDITOR var/gw/users.txt   # gitignored; add usernames
+#    gateway.sbatch reads "$GW_OWN/users.txt" (GW_OWN=${GW_DIR:-$GW_VAR/gw}) and
+#    Slurm opens the -o log file before gateway.sbatch runs, so create both paths here.
+export GW_ROOT=/scratch/.../users/$USER
+export GW_DIR="$GW_ROOT/gw"
+mkdir -p "$GW_DIR/log"
+$EDITOR "$GW_DIR/users.txt"             # outside repo (or gitignored var/gw/); add usernames
 cp deployments/fleet.example.yaml deployments/fleet.yaml
 $EDITOR deployments/fleet.yaml          # account, partition, image, model, instances
 
@@ -36,8 +40,8 @@ $EDITOR deployments/fleet.yaml          # account, partition, image, model, inst
 #    GW_ROOT is the only required setting; everything else defaults under it.
 #    sbatch exports the environment into the job, which is also how each
 #    setting reaches the successors.
-GW_ROOT=/scratch/.../users/$USER GW_ACCOUNT=<account> \
-    sbatch -o /scratch/.../users/$USER/gw/log/gateway.%j.out slurm/gateway.sbatch
+GW_ACCOUNT=<account> \
+    sbatch -o "$GW_DIR/log/gateway.%j.out" slurm/gateway.sbatch
 #    -> writes GATEWAY_URL=http://<node>:8333 into its log
 
 # 2. The instances.

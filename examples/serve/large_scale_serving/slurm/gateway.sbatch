@@ -107,7 +107,7 @@
 #   GW_SELF         script the chain resubmits   (default this file in GW_REPO)
 #   GW_PORT         listen port              (default 8333)
 #   GW_FLEET_CONFIG fleet.yaml for preemption recovery (default: off)
-#   GW_RELAY_ARGS   replaces the default --no-relay. For walltime relay:
+#   GW_RELAY_ARGS   replaces the default --no-relay. For walltime relay (also set GW_FLEET_CONFIG):
 #                   "--yaml <fleet.yaml> --relay-per-instance --lead-time 3300"
 #                   (lead must exceed the ~50min cold start)
 #   GW_EXTRA_POOLS  more fleet directories behind the same address,
