@@ -9,11 +9,52 @@ import torch
 from tensorrt_llm._utils import mpi_comm
 from tensorrt_llm.mapping import Mapping
 
+from .moe_comm_timeout_guard import register_moe_comm_timeout_proxy
+
 try:
+    from tensorrt_llm import deep_ep
     from tensorrt_llm.deep_ep import Buffer
     deep_ep_installed = True
-except ImportError:
+except ImportError as e:
+    # An ImportError chained to an AttributeError (from
+    # tensorrt_llm.__getattr__) means deep_ep raised while importing; surface
+    # it instead of silently disabling DeepEP.
+    if isinstance(e.__cause__, AttributeError):
+        raise
     deep_ep_installed = False
+
+
+class _DeepEPTimeoutProxy:
+    """Applies MoE communication timeouts to DeepEP's normal kernels.
+
+    DeepEP keeps the kernel timeout and its CPU-side wait timeout
+    process-wide, so one proxy serves every buffer. Low-latency kernels do not
+    use them.
+    """
+
+    name = "DeepEP"
+
+    def set_timeout_seconds(self, seconds: Optional[int]) -> None:
+        # DeepEP restores its compile-time defaults for 0.
+        deep_ep.set_timeout_seconds(0 if seconds is None else seconds)
+
+
+_TIMEOUT_PROXY = _DeepEPTimeoutProxy()
+
+
+class _DeepEpSizeRecord:
+    """Lightweight weak-referenceable record of a DeepEP buffer's requested sizes.
+
+    Kept on the wrapper and registered with ``DeepEpProvider`` so report threads
+    never hold a strong reference to ``deep_ep.Buffer`` (whose destructor runs a
+    collective intranode barrier).
+    """
+
+    __slots__ = ("__weakref__", "num_nvl_bytes", "num_rdma_bytes")
+
+    def __init__(self, num_nvl_bytes: int, num_rdma_bytes: int) -> None:
+        self.num_nvl_bytes = num_nvl_bytes
+        self.num_rdma_bytes = num_rdma_bytes
 
 
 class VariableLengthBuffer:
@@ -21,8 +62,10 @@ class VariableLengthBuffer:
     """
 
     def __init__(self, mapping: Mapping):
+        register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
         self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
         self.buffer = None
+        self._monitor_record: _DeepEpSizeRecord | None = None
 
     def __del__(self):
         self.comm.Free()
@@ -52,10 +95,22 @@ class VariableLengthBuffer:
                 num_nvl_bytes = max(num_nvl_bytes, self.buffer.num_nvl_bytes)
                 num_rdma_bytes = max(num_rdma_bytes, self.buffer.num_rdma_bytes)
             del self.buffer  # Destruct before Construct
+            self.buffer = None
+            self._monitor_record = None
             self.buffer = Buffer(None,
                                  num_nvl_bytes,
                                  num_rdma_bytes,
                                  comm=self.comm)
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+        elif getattr(self, "_monitor_record", None) is None:
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DeepEpProvider,
+                                     self._monitor_record,
+                                     torch.cuda.current_device())
 
     def dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
                  topk_idx: torch.Tensor, topk_weights: torch.Tensor,
@@ -104,6 +159,7 @@ class VariableLengthLowLatencyBuffer:
         self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
         self.buffer = None
         self.num_experts = None
+        self._monitor_record: _DeepEpSizeRecord | None = None
 
     def __del__(self):
         self.comm.Free()
@@ -129,6 +185,8 @@ class VariableLengthLowLatencyBuffer:
             # NOTES: for best performance, the QP number **must** be equal to the number of the local experts
             assert num_experts % world_size == 0
             del self.buffer  # Destruct before Construct
+            self.buffer = None
+            self._monitor_record = None
             self.buffer = Buffer(None,
                                  0,
                                  num_rdma_bytes,
@@ -138,6 +196,16 @@ class VariableLengthLowLatencyBuffer:
                                  allow_nvlink_for_low_latency_mode,
                                  comm=self.comm)
             self.num_experts = num_experts
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+        elif getattr(self, "_monitor_record", None) is None:
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DeepEpProvider,
+                                     self._monitor_record,
+                                     torch.cuda.current_device())
 
     def low_latency_dispatch(self, hidden_states: torch.Tensor,
                              topk_idx: torch.Tensor,

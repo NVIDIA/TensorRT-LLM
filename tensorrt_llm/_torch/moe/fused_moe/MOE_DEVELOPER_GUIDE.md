@@ -1,4 +1,12 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # MoE Developer Guide
+
+TensorRT-LLM PyTorch MoE has **two execution surfaces** with separate ownership boundaries:
+
+- **Modeling V1 (`tensorrt_llm/_torch/moe/fused_moe/`)**: `ConfigurableMoE` + `MoEImplBase` leaves + `MoEScheduler` + `FusedMoEMethodBase` for dynamic backend selection (`resolve_moe_impl`), `nn.Module` weight lifecycle, two-stage partial refit, external `communication/`, and the V1 fallback leaves.
+- **Modeling V2 (`tensorrt_llm/_torch/modeling_v2/`)**: deployment-specific `ModelCore`s (`models/<family>/<model_core>/`) own their packed expert weights at load time and invoke per-step kernels through stateless `OpWrapper`s (`catalog/moe/` or family/ModelCore `ops/`), never `ConfigurableMoE`, `create_moe`, `MoEImplBase`, or `MoEScheduler` (`modeling_v2/README.md`, `CODE_RULES.md`).
 
 ## Architecture
 
@@ -31,7 +39,21 @@ Input Hidden States
   Final Hidden States
 ```
 
-### ConfigurableMoE: The Orchestrator
+### Modeling V1 vs Modeling V2 Execution Boundaries
+
+| Surface | Location | Owns | Must NOT do |
+|---|---|---|---|
+| **Modeling V1** | `tensorrt_llm/_torch/moe/fused_moe/` | `ConfigurableMoE`, `MoEImplBase` leaves, `MoEScheduler`, `FusedMoEMethodBase`, `moe_resolution`, `communication/` | Reverse-import `modeling_v2.*` |
+| **Modeling V2** | `tensorrt_llm/_torch/modeling_v2/` | Stateless `OpWrapper`s in `catalog/moe/` (or family/ModelCore `ops/`), `ModelCore` load-time weight packing + `post_load_weights` operand binding, flat `Target.forward` | Call `create_moe` / `ConfigurableMoE`, subclass `MoEImplBase` / `MoEScheduler`, or allocate/validate wrapper state on the `forward` hot path |
+| **Legacy Standalone V1** | `fused_moe_triton.py` (`TritonFusedMoE`), `fused_moe_vanilla.py` (`VanillaMoE`) | Compatibility (SM90 GPT-OSS) and numerical reference | Receive new features |
+
+- **One-way dependency rules**: `moe/fused_moe/` never imports `modeling_v2.*`. New `modeling_v2/` code calls stateless `OpWrapper`s on every forward step (`modeling_v2/README.md`, `CODE_RULES.md`), adding no new `moe.fused_moe.*` imports or `nn.Module` shells mimicking `MoEImplBase` (only `_router_index.py` tactic checks and the not-yet-extracted `communication/` and `routing` classes remain as legacy exceptions).
+- **Refit and CUDA-graph pointer stability**: V1 preserves two-stage `allow_partial_loading=True` single-projection refits and captured CUDA graph `data_ptr()` addresses via in-place updates (`copy_`). Any V1 leaf that reshapes, shards (e.g. locality domain), or frees raw parameters in `transform_weights()` must record `replace_parameter_and_save_metadata` and rebuild untouched projections in `pre_reload_weights()` before refreshing shards in place.
+- **`LoadFormat.GMS` read-only safety**: under GPU Memory Service shared pools (`gms/model_loading.py`), the RW writer runs `transform_weights()` inside the pool, while RO readers map read-only pages zero-copy, skip `transform_weights()`, and call `cache_derived_state()` only — `cache_derived_state()` must perform **zero in-place tensor writes** (`copy_`, `div_`).
+- **Parameter ownership vs pre-bound operands**: V1 `MoEImplBase` leaves read `self.w3_w1_weight`, `self.fc31_alpha`, etc. directly rather than maintaining duplicate parameter caches that `_apply`, `load_state_dict(assign=True)`, or `replace_parameter_and_save_metadata` could leave stale (only CuteDSL leaves maintain their existing `NvFp4WeightView`, rebuilt on `cache_derived_state`, DWDP `fixup_moe_backends`, and reload). A V2 `ModelCore` prepares its packed operands and final scales once in `post_load_weights()` (e.g. checkpoint `input_scale = 0.25` gives quant multiplier `4.0 = 1.0 / input_scale`, while `fc1_alpha` uses `0.25 * weight_scale_2`), closing over them across `eager_on_graph` or custom-op breaks.
+- **Modeling V2 MoE op granularity (`modeling_v2/CODE_RULES.md`)**: every per-step GPU kernel runs through a stateless `OpWrapper` (`__call__` reads nothing off `self`; `is_valid` rejects silent-wrong physical layouts such as `2 * gemm1_weights.shape[-1] % 256 != 0` or non-contiguous tensors on `fp4_block_scale_moe_runner`; `reference` runs under `true_fp32_matmul()` over unpacked operands), while one-time load helpers stay plain functions. One op wraps one kernel, or one fixed routed-experts sequence whose intermediates nothing outside reads; keep routing / `moe_sort`, shared input quantization, and post-FC2 reductions / norms outside the op.
+
+### ConfigurableMoE: The Orchestrator (Modeling V1)
 
 `ConfigurableMoE` composes independent components via composition (not inheritance) and **owns module lifecycle** (backend construction, weight loading, comm-strategy creation, `repeat_idx` advancement, DWDP record). Forward-time execution is delegated to a **scheduler**:
 
@@ -40,186 +62,209 @@ ConfigurableMoE
 ├── Backend           (pure computation: routing → quantize → FC1 → act → FC2)
 ├── Communication     (distributed, optional: dispatch tokens → compute → combine)
 ├── EPLB              (optional: dynamic expert migration across GPUs)
+├── DWDP              (optional: bind composite-VA weights; no EP communication)
 └── MoEScheduler      (forward-execution strategy: chunking, EPLB hook ordering,
                        comm orchestration; selected by backend.scheduler_kind)
 ```
 
-`forward_impl` is thin — it resolves `output_dtype`, delegates to `self.scheduler.forward(...)`, then runs wrapper-level bookkeeping that both schedulers share:
+`forward_impl` stays thin — no backend, routing, chunking, communication, or EPLB branches live here:
 
 ```python
 def forward_impl(self, x, router_logits, ...):
+    if self.enable_dwdp:
+        self.dwdp_manager.wait_and_bind(self.backend, self.layer_idx)
     outputs = self.scheduler.forward(x, router_logits, ...)
     if self.enable_dwdp:
-        self.dwdp_manager.record_compute_and_prefetch_next(self.layer_idx)
+        self.dwdp_manager.finish_layer(self.layer_idx)
     self.repeat_idx = (self.repeat_idx + 1) % self.repeat_count
     return outputs
 ```
 
 ### Scheduler Selection (`MoESchedulerKind`)
 
-Each backend declares one of two scheduler kinds via the `scheduler_kind` class attribute (defined on `MoE` base, default `EXTERNAL_COMM`):
+Each V1 backend declares `scheduler_kind` (default `EXTERNAL_COMM` on `MoEExecutionContractMixin`, copied off `MoEImplDescriptor` by `MoEImplBase.__init_subclass__`):
 
 | Kind | Scheduler class | Used by | Cross-rank EP exchange |
 |------|-----------------|---------|------------------------|
-| `EXTERNAL_COMM` | `ExternalCommMoEScheduler` | Cutlass, DeepGemm, CuteDSL, DenseGEMM, TRTLLMGen | Host issues `Communication.dispatch` / `.combine` outside the MoE kernel; supports per-chunk EPLB hooks and multi-stream chunk overlap |
-| `FUSED_COMM` | `FusedCommMoEScheduler` | MegaMoEDeepGemm, MegaMoECuteDsl | Comm is fused into the backend kernel via SymmBuffer / NVSHMEM-equivalent peer-pointer mapping; no host comm; lockstep chunk launches; EPLB stats AllReduced internally |
+| `EXTERNAL_COMM` | `ExternalCommMoEScheduler` | Cutlass, DeepGemm, CuteDSL, CuteDSL-FC12, DenseGEMM, TRTLLMGen, Marlin | Host issues `Communication.dispatch` / `.combine` outside the MoE kernel; supports per-chunk EPLB hooks and multi-stream chunk overlap |
+| `FUSED_COMM` | `FusedCommMoEScheduler` | DeepgemmCudaW4a8Mxfp4Mxfp8Impl, TrtllmCutedslMegaMoeNvfp4Impl | Comm is fused into the backend kernel via SymmBuffer / symmetric peer-pointer mapping; no host comm; lockstep chunk launches; EPLB stats AllReduced by the load balancer and joined before launch |
 
-The two paths have *deliberately opposite* invariants (`use_dp_padding` honored vs ignored, ADP padding kept vs stripped, empty-chunk substituted vs zero-token kernel launch, multi-stream overlap allowed vs forbidden). See `moe_scheduler.py` class docstrings and `MOE_SCHEDULER_DESIGN.md` for the full contract.
+The two paths have *deliberately opposite* invariants (`use_dp_padding` honored vs ignored, ADP padding kept vs stripped, empty-chunk substituted vs zero-token kernel launch, multi-stream overlap allowed vs forbidden). See `moe_scheduler.py` class docstrings.
 
-### External-comm execution flow (most backends)
+### External-comm execution flow (most V1 backends)
 
 `ExternalCommMoEScheduler._forward_chunk_impl` runs per chunk:
 
 ```text
-[EPLB start_wait_gpu] → routing → [EPLB done_wait_gpu + update_statistic + route]
+[EPLB start_wait_gpu] → routing (or backend.try_route_with_sort) → [EPLB done_wait_gpu + update_statistic + route]
   → [comm.prepare_dispatch (NVLink2-sided)] → quantize/dispatch (adaptive order)
-  → backend.run_moe → [EPLB start_set_cpu] → comm.combine → [EPLB done_set_cpu]
+  → backend.run_moe → [EPLB start_set_cpu] → [unfinalized_combine_fn]
+  → comm.combine → [EPLB done_set_cpu]
 
 Adaptive quantize/dispatch order (gated by comm.supports_post_quant_dispatch()):
   Post-quant flow: quantize_input() → comm.dispatch()   (send quantized data)
   Pre-quant flow:  comm.dispatch() → quantize_input()   (send raw, quantize locally)
 ```
 
-EPLB hooks fire only at the first/last chunk of the first/last `repeat_idx`. Multi-stream chunk overlap is enabled when `not enable_alltoall and aux_stream is not None`.
+- **Multi-stream chunk overlap**: enabled when `not enable_alltoall and aux_stream is not None`, unless `input_requirement.run_moe_reuses_buffers` (copies non-final chunks out on one stream; e.g. B12x) or `input_requirement.run_moe_requires_coresident_grid` (runs on one stream without copies to avoid persistent-grid deadlock; e.g. MXFP8 fused FC12).
+- **Pre-sorted / pre-routed hand-offs**: `MoESortTables` (`try_route_with_sort` / `consumes_sort_tables`, checked via `ConfigurableMoE.routes_with_sort_tables`) is backend-side fused routing+sort; `PreroutedRouting` / `EngineRouting` (`supports_prerouted_routing`, `trtllm_gen/decode_moe.py`) is caller-side routing for one unchunked, non-comm `run_moe`. Any V1 path bypassing `routing_method.apply` must honor or explicitly decline `ExpertStatistic`, Router Replay (`route_capture`), `ENABLE_PERFECT_ROUTER`, and `replace_routing_method_ctx`.
+- **Decode FC2 selection**: On eligible unfinalized attention-TP calls, `MoEDecodeOptions.cute_fc2_rows` opts the NVFP4 runner into CuTe FC2 up to that row count without decode tuning, including calls with routing tables. For MXFP4 × MXFP8, the caller passes the same row limit to `mxe4m3_mxe2m1_block_scale_moe_runner_ext`, which runs `moe_lowm_fc2` in `mx` mode when eligible.
+- **SM103 low-M decode**. Models opt in through `MoEDecodeOptions`. On eligible unfinalized attention-TP calls, `sm103_lowm_moe_rows` sets the maximum row count for native tcgen05 FC1/FC2. `sm103_lowm_route_quant` enables native Split-K route+quant for table-less DS-V4 calls. `sm103_fast_shared_fc1` enables swap-AB FP8 shared-expert FC1+SwiGLU for 1–8 rows at hidden size 5120.
+- **Concurrent side-stream SMs**: models running side-stream work (e.g. a shared expert) request `backend.reserve_sms_for_concurrent_kernels(num_sms)` per multi-stream launch (`0` when in-order), honor the returned count (`0` = declined), and confine only cuBLAS (`F.linear`) GEMMs — CuTe DSL GEMMs ignore torch's SM carveout.
+- **Unfinalized combine hook**: `create_moe(..., unfinalized_combine_fn=...)` runs on every `do_finalize=False` forward and requires `supports_unfinalized_output()`, `comm.supports_finalize_before_combine()`, and `not apply_router_weight_on_input`.
 
 ### Fused-comm execution flow (MegaMoE-style)
 
 `FusedCommMoEScheduler._forward_chunk` runs per chunk:
 
 ```text
-[EPLB start_wait_gpu] → routing → [EPLB done_wait_gpu + update_statistic + route]
-  → backend.quantize_input → backend.run_moe (fused dispatch+GEMM+act+GEMM+combine)
+[EPLB start_wait_gpu]
+  → backend.set_adaptive_launch_tokens(max(all_rank_num_tokens), output_dtype=...)
+  → routing (or fused route+quant)
+  → [EPLB done_wait_gpu + update_statistic + route]
+  → backend.quantize_input (skipped after fused route+quant and under supports_fused_prepare)
+  → [EPLB wait_for_statistic_allreduce, when not backend.takes_before_launch]
+  → backend.run_moe (staging → [before_launch EPLB join] → fused dispatch+GEMM+act+GEMM+combine)
   → [EPLB start_set_cpu + done_set_cpu]
 ```
 
-No external `Communication.dispatch` / `.combine`. Zero-token chunks still launch the kernel so peer EP ranks can cross the in-kernel NVLink barrier.
+No external `Communication.dispatch` / `.combine`. Zero-token chunks still launch `quantize_input` and `run_moe` so peer EP ranks cross the in-kernel NVLink barrier. Launches over part of a forward (multi-chunk splits or model sub-batches) must enter `live_rows.part_of_the_forward()` (`moe/live_rows.py`) so device live-row masking does not drop real rows (`TRTLLM_MEGAMOE_KEEP_PADDING_ROWS=1` disables padding-row dropping for debug; `TRTLLM_ENABLE_DUMMY_ALLREDUCE=1` brackets each chunk with NCCL all-reduces for profiling). Standard and per-layer dynamic EPLB statistics still count the dropped rows; adaptive EPLB's route op stages the routes itself under the word the backend hands out with the bucket's staging (`route_staging`) and leaves the dropped rows out of its statistics.
+
+NVLink tail barrier mode (`TRTLLM_MEGAMOE_NVLINK_BARRIER_MODE`): on SM100/SM103 with `world_size <= 32`, MegaMoE CuteDSL defaults to `lockfree_double_buffered` (also accepted as `auto` or `v6`), which uses a lock-free 32-byte-strided per-rank epoch NVLink barrier, one-way CTA-0 grid gather, double-buffered local tail counters, 64 ns grid-sync polling, and relaxed `spin_wait` polling. Accepted values are `auto`/`lockfree_double_buffered`/`v6`, `lockfree`/`v5` (lock-free barrier with CTA-0 local tail reset, also selected automatically when `topk_reduce_persistent=True`), and `standard`/`0`/`off`/`false` (rollback to the sense-reversing `red.add.relaxed.sys` barrier, 0 ns grid-sync polling, and acquire-loop `spin_wait`). SM107 ignores the variable and always uses `standard`; `world_size > 32`, internode, `combine_dedup`, and ring-workspace configurations also fail closed to `standard`. The variable is read at symmetric-memory provider initialization and kernel construction and must match on every rank in the EP group (verified by a fixed-width `int64` `all_reduce` before `torch_symm_mem.empty`/`rendezvous` and at the one-time eager workspace fence). Router memory ordering and 32-byte inbox stride (`world_size <= 32`), FC2 read-only bulk waits, `TopkReduce` fast paths, and DEP32 tactic defaults stay active in all modes; PDL launches follow `TRTLLM_ENABLE_PDL`.
+
+Adaptive EPLB counts the routed experts of a call on one of two paths, never both. On the dispatch path the MegaMoE dispatch router maps the expert ids to slots and counts them in the same launch, after the fused route+quantization (`try_fused_route_quant(adaptive_route=...)`) or on the expert ids that `run_moe` stages into the launch bucket (`set_adaptive_route_launch`): DeepSeek-V4 layers 3 and up take the fused route+quantization, every other route (Kimi K3.1's sigmoid router, the hash layers 0 to 2 of DeepSeek-V4) the staged ids. The scheduler then calls neither `update_statistic` nor the route op. The standalone path (`update_statistic` and the route op) serves a bucket whose kernel has no adaptive route (the combine dedup communication rejects it), a rank without rows and a balancer that does not record routed rows. `MEGAMOE_TACTIC_AUTOTUNE=1` keeps the router path off. What a launch counts has two separate switches: the recording flag (the `enabled` word of the `router_route` bundle: set while a statistics window records and under CUDA graph capture, where it gates every replay) and the live-row word, the padding mask. On a generation server a batch with context requests maps every row on the dispatch path without counting (`router_route(first, records_rows=True)`); the scheduler passes the expert ids to `record_routed_rows` once, right after the stage wait and before `run_moe`, which counts the generation rows apart. On an aggregated server such a batch runs on the installed placement and counts nothing. The Kimi K3.1 SM107 dep16 target, which launches MegaMoE itself, counts in its routing launch instead when that launch has no context request (`1 <= M <= 2048` rows, except `M = 32` where `_MOE_ROUTE_SKIP_M` takes the staged dispatch-router path): the routing kernel maps the expert ids to slots and counts them with the dispatch routers' device code (`route_slot_map`), and the MegaMoE launch takes the slot ids without the adaptive route.
+
+### DWDP execution boundary
+
+DWDP is wrapper-owned lifecycle (`modules/dwdp/`, `pyexecutor/dwdp.py`), not a scheduler or backend variant:
+
+```text
+Executor construction → ConfigurableMoE._decide_dwdp sizes managed layers (CuTeDSL, NVFP4,
+                        no locality domain) to this rank's ExpertPartition [slot_start, slot_end)
+After weight loading  → DwdpManager.setup builds MNNVL VMM composite VA + prefetch ring,
+                        exchanges expert scalars, and runs fixup_moe_backends (ep_size=1, [0, E))
+PyExecutor forward    → start_forward() → wait_and_bind() [per layer] → scheduler.forward()
+                        → finish_layer() [records slot & prefetches ahead]
+Control / shutdown    → invalidate_prefetch() on weight update / sleep; collective release on exit
+```
+
+`ExpertPartition` (`modules/dwdp/specs.py`) is the single source of every rank's `[slot_start, slot_end)` range. Supported expert-DWDP path: NVFP4 + CuTeDSL, TP=1 per context worker, MPI launch, overlap scheduling disabled, eager mode only, and mutually exclusive with MoE EPLB (SM107 also requires `use_fused_finalize`). Dense DWDP (`DenseDwdpManager` in `modules/dwdp/dense/`) runs outside `ConfigurableMoE`.
+
+### Communication timeouts and checkpointing
+
+Kernels that wait for peers inside the device trap on timeout (a sticky CUDA error). `moe_comm_timeout_guard.py` owns the process-wide `MoECommTimeoutGuard`, resolving `TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC` (default 1800 s, active inside `warmup_scope()`) and `TRTLLM_MOE_COMM_TIMEOUT_SEC` (active during serving and `moe_comm_serving_timeouts()` CUDA-graph capture). Each backend registers a `MoECommTimeoutProxy` at construction and keeps a strong reference to it:
+
+| Backend | Proxy applies timeout through | Native serving timeout |
+|---------|-------------------------------|------------------------|
+| NVLinkOneSided | `torch.ops.trtllm.moe_a2a_set_timeout` (launch arg) | 300 s |
+| DeepGEMM MegaMoE | `deep_gemm.set_barrier_timeout_seconds` (kernel arg) | 60 s (`DG_JIT_BARRIER_TIMEOUT_SECONDS`) |
+| DeepEP normal | `deep_ep.set_timeout_seconds` (device variable) | ~100 s |
+| NcclEP | `nccl.ep.Group.set_timeout_ns` (per-group launch arg) | `NCCL_EP_TIMEOUT_MS` / `GroupConfig.timeout_ns` / ~100 s |
+
+A communication strategy whose native workspace must follow executor sleep/wakeup implements `CheckpointableCommunication` (`communication/base.py`, keyed by `checkpoint_resource_key()`) and overrides `checkpoint_blocked_reason()` when a configuration blocks checkpointing. Discover strategies via the protocol, never via concrete class checks.
 
 ### Core Design Principles
 
-1. **Composition over inheritance** — Backend, Communication, EPLB, and Scheduler are independent, composable components
-2. **Any Backend × Any Communication × EPLB On/Off** — All valid combinations should work (subject to `can_implement` and `scheduler_kind`)
-3. **Backend = pure computation** — No communication logic, no EPLB logic inside backends
-4. **Communication is pluggable** — `EXTERNAL_COMM` backends pick a strategy via `CommunicationFactory` based on hardware/workload; `FUSED_COMM` backends bypass external comm entirely
-5. **Backend declares capabilities** — `can_implement(p, d)` is the single source of truth for what a backend supports, and it is a **pure function** of its two arguments (see [Backend Selection](#backend-selection)); the resolver holds no capability knowledge of its own
-6. **Backend declares scheduler** — `scheduler_kind` class attribute selects the forward path; lifecycle code stays generic, forward path stays specialized
-
-## Architecture Transition (IMPORTANT)
-
-The codebase is transitioning between two architectures:
-
-| | Old Path | New Path |
-|---|---|---|
-| Entry | `XXFusedMoE` (e.g., `CutlassFusedMoE`) | `ConfigurableMoE` + `XXBackend` + `MoEScheduler` |
-| Communication | Embedded inside each backend | Separated into `communication/` (or fused into kernel for `FUSED_COMM`) |
-| Forward execution | Inline in backend | `MoEScheduler` (`moe_scheduler.py`) |
-| EPLB | Not supported | Available on EPLB-capable backends |
-| Status | Being replaced | Active development |
-
-ConfigurableMoE currently supports these backends (`create_moe.py`):
-- `CutlassFusedMoE`, `TRTLLMGenFusedMoE`, `DeepGemmFusedMoE`, `CuteDslFusedMoE`,
-  `CuteDslB12xFusedMoE`, `DenseGEMMFusedMoE`, `MegaMoEDeepGemm`,
-  `MegaMoECuteDsl`, `MarlinFusedMoE`
-
-Still on old path (standalone, with embedded communication):
-- `TritonFusedMoE`, `VanillaMoE`
-
-**Rule: All new features should target ConfigurableMoE + Backend + Scheduler architecture.**
+1. **Explicit V1 / V2 separation** — V1 (`ConfigurableMoE`) owns `nn.Module` lifecycle and dynamic scheduling; V2 (`ModelCore` + stateless `OpWrapper`) owns flat per-deployment execution without calling V1 MoE layers.
+2. **Composition over inheritance** — V1 Backend, Communication, EPLB, and `MoEScheduler` compose independently (`Any Backend × Any Communication × EPLB On/Off`, gated by `can_implement` and `scheduler_kind`).
+3. **Backend = pure computation + weight lifecycle** — no host communication or chunking/EPLB policy inside backends; `run_moe` is the sole scheduler compute target.
+4. **Capabilities are pure declarations** — `can_implement(p, d)` and `activation_support` are pure functions/declarations; the resolver holds zero capability knowledge.
+5. **One concrete class per identity** — each registered V1 implementation serves one `provider.technique.kernel_name.quant` ID for the life of the layer.
 
 ## File Map
 
-### Core (`fused_moe/`)
+Bare paths below are under `tensorrt_llm/_torch/moe/fused_moe/`; paths outside `fused_moe/` start at `tensorrt_llm/` or the repository root.
 
-| File | Role |
+| Kind of code | Where it lives |
 |------|------|
-| `configurable_moe.py` | Orchestrator — wires Backend + Communication + EPLB + Scheduler; owns lifecycle and `forward_impl` |
-| `moe_scheduler.py` | Forward-execution strategies (`MoEScheduler` ABC, `ExternalCommMoEScheduler`, `FusedCommMoEScheduler`, `create_moe_scheduler` factory) |
-| `create_moe.py` | Factory — builds the layer once `moe_resolution` has named the class |
-| `moe_resolution.py` | **The one selection entry point** (`resolve_moe_impl`) — orders candidates, asks each one's `can_implement`, returns a `MoEResolutionReport` |
-| `impl_contract.py` | Selection vocabulary — `MoEProblem`, `MoEDeployment`, `MoEEnvironment`, `MoEEligibility`, `MoERejectReason`, `MoEResolutionReport` |
-| `impl_environment.py` | The only place that probes the machine (SM, optional wheels, env flags) and freezes the result |
-| `impl_identity.py` | `MoEImplId` / `MoEImplDescriptor` / registry — the stable one-id-per-leaf-class mechanism used after an implementation migrates |
-| `interface.py` | Complete-layer base `MoE` and enums (`MoEWeightLoadingMode`, `MoESchedulerKind`) |
-| `impl_base.py` | Execution-unit base `MoEImplBase` — weights + `run_moe`, no `forward`; plus `apply_moe_impl_construction_state()`, which every execution unit must call |
-| `activation.py` | Activation vocabulary — the `MoEActivation` carrier a model builds, the `MoEActivationSupport` a backend declares, and `install_activation_params` / `materialize_activation_params`, the only place a semantic constant becomes a kernel register |
-| `impl_blocks.py` | The blocks `MoE` and `MoEImplBase` share — `MoEExecutionContractMixin` (scheduler-facing declarations, `forward_fake`) and `MoEWeightOwnerMixin` (`create_weights` / `load_weights` / `_check_configs`) |
-| `quantization.py` | Quantization method implementations (`FusedMoEMethod` subclasses: weight creation, loading, quant/dequant ops per quant mode) |
-| `routing.py` | Routing methods (`TopKRouting`, etc.) |
-| `moe_load_balancer.py` | EPLB implementation |
-| `moe_op_backend.py` | Op backend registry for TRTLLMGen (flashinfer/trtllm ops) |
+| Selection and identity | `moe_resolution.py` (`resolve_moe_impl`, `moe_impl_request`, `IMPL_PRIORITY`, `BACKEND_FAMILY`), `impl_contract.py` (`MoEProblem`, `MoEDeployment`, `MoEEnvironment`, `MoEEligibility`, `MoERejectReason`, `MoEResolutionReport`), `impl_identity.py` (`MoEImplId`, `MoEImplDescriptor`, `MOE_IMPL_REGISTRY`), `impl_environment.py` (sole host/env prober), `impl_catalog.py` |
+| Building and running a V1 layer | `create_moe.py`, `configurable_moe.py`, `moe_scheduler.py` |
+| V1 implementation building blocks | `interface.py` (`MoE`, `MoEWeightLoadingMode`, `MoESchedulerKind`), `impl_base.py` (`MoEImplBase`, `apply_moe_impl_construction_state`), `impl_blocks.py` (`MoEExecutionContractMixin`, `MoEWeightOwnerMixin`, `MoEEplbWeightLayoutMixin`), `weight_owner.py`, `activation.py`, `quantization.py` (`FusedMoEMethodBase`), `routing.py` |
+| Shared kernel layout & launch | `tensorrt_llm/_torch/moe/core/trtllm_gen/` (NVFP4 weight packing, final scale references, regular launcher; weight ownership, routing, scheduling, and specialized decode dispatch belong to callers) |
+| Modeling V2 MoE ops | `tensorrt_llm/_torch/modeling_v2/catalog/moe/` (`trtllm_gen_nvfp4_moe.py`, `fp4_block_scale_moe_runner.py`, `eplb.py`); family/ModelCore-private ops live under `modeling_v2/models/<family>/` |
+| V1 implementations | Family packages `cutlass/`, `trtllm_gen/`, `cutedsl/`, `marlin/`, `mega_moe/`; standalone modules `fused_moe_deepgemm.py`, `fused_moe_cute_dsl_b12x.py`; legacy `fused_moe_triton.py`, `fused_moe_vanilla.py`. Thin `fused_moe_<family>.py` shims hold only family aliases and re-exports |
+| Communication & EPLB | `communication/` (`base.py`, `communication_factory.py`, strategies), `moe_comm_timeout_guard.py`, `moe_load_balancer.py`, `moe_warmup_placement.py`, `per_layer_dynamic_eplb/` |
+| Python kernels & custom ops | `tensorrt_llm/_torch/moe/kernels/` (upstream copy in `cutedsl_megamoe/kernel_src/` imports nothing from `tensorrt_llm`), `tensorrt_llm/_torch/moe/custom_ops/`, `tensorrt_llm/_torch/custom_ops/`, `tensorrt_llm/_torch/moe/workspace.py` (`CutlassWorkspaceReclaimer`) |
+| `adaptive_eplb/` | Adaptive EPLB, created by `maybe_create_moe_load_balancer`: `balancer` (model-level and per-layer), `policy` (decisions), `runtime` (statistics windows and installs), `transport` (expert weights in MNNVL memory) and `calibrate` (time-model costs measured on the GPUs). A backend opts in with `supports_adaptive_eplb`, the methods of `transport.AdaptiveEplbBackend` (a Modeling V2 target that launches its own MoE kernels subclasses `AdaptiveEplbBackendModule` of `modeling_v2/catalog/moe/eplb.py` instead of `MoEImplBase`) and `decode_time_model`, the structure of its kernels' decode time; usage in the [Adaptive EP Load Balancer](../../../../examples/wide_ep/ep_load_balancer/README.md#adaptive-ep-load-balancer) guide |
 
-### Backends (`fused_moe/`)
+### Inside a family package (`CuteDSL leaves` and siblings)
 
-| File | Backend | Hardware | Scenario | Scheduler |
-|------|---------|----------|----------|-----------|
-| `fused_moe_cutlass.py` | `CutlassFusedMoE` | SM80+ | High throughput, most comprehensive quant support | `EXTERNAL_COMM` |
-| `fused_moe_trtllm_gen.py` | `TRTLLMGenFusedMoE` | SM100/SM103 | Min-latency and high-throughput on Blackwell; also serves unquantized BF16 through FlashInfer's `trtllm_bf16_moe` (gated on `MoEDep.FLASHINFER_BF16_MOE`, not on a quant algo) | `EXTERNAL_COMM` |
-| `fused_moe_deepgemm.py` | `DeepGemmFusedMoE` | SM100/SM103 | FP8 Block Scales on Blackwell | `EXTERNAL_COMM` |
-| `fused_moe_densegemm.py` | `DenseGEMMFusedMoE` | SM100/SM103 | NVFP4 min-latency; CuTe DSL dense GEMM packs all experts into one matrix (vs Cutlass per-expert scatter), efficient for small token counts | `EXTERNAL_COMM` |
-| `fused_moe_cute_dsl.py` | `CuteDslFusedMoE` | SM100/SM103 | High throughput NVFP4, generally faster than Cutlass | `EXTERNAL_COMM` |
-| `fused_moe_cute_dsl_b12x.py` | `CuteDslB12xFusedMoE` | SM120/SM121 | NVFP4 hybrid CUTLASS-prefill / FlashInfer NVFP4 MoE decode — best perf on RTX PRO 6000 (SM120) and DGX Spark (SM121); select via the `CUTEDSL` backend path (it heads that family's candidate list, so it wins on SM120/121 when flashinfer is present and yields to `CuteDslFusedMoE` otherwise); single-GPU-shaped topology only — it rejects both `ep_size > 1` and attention-DP, because it has no dispatch/combine kernel and has never been exercised behind a DP allgather | `EXTERNAL_COMM` |
-| `mega_moe/mega_moe_deepgemm.py` | `MegaMoEDeepGemm` | SM100/SM103 | W4A8_MXFP4_MXFP8 via DeepGEMM `fp8_fp4_mega_moe` fused dispatch+GEMM+act+GEMM+combine kernel; requires `hidden_size % 512 == 0` | `FUSED_COMM` |
-| `mega_moe/mega_moe_cute_dsl.py` | `MegaMoECuteDsl` | SM100/SM103 | NVFP4 via ported CuteDSL `Sm100MegaMoEKernel` fused dispatch+FC1+act+FC2+combine kernel; requires CUDA 13 Cutlass DSL runtime (PR #14354) and NVSHMEM provider (hard gate); threads per-expert `fc31_alpha`/`fc2_alpha`/`fc1_norm_const` through the kernel ABI and takes the SwiGLU clamp as a `UNIFORM_SCALAR` (`gate_up_clamp=self.act_clamp`); default deepgemm graph (topk score folded before fc1-out quant, host `combine_output.sum(dim=1)`) | `FUSED_COMM` |
-| `fused_moe_marlin.py` | `MarlinFusedMoE` | SM89-SM99 | W4A16 NVFP4 on Ada/Hopper (BF16 activations + FP4 weights, fused single-launch `marlin_nvfp4_moe_gemm` kernel); supports attention-DP + EP via external comm (scheduler precomputes routing; dispatch payload is plain BF16, no activation scales); non-NVFP4 layers (e.g. unquantized MTP draft layers) degrade to Cutlass in `resolve_moe_impl`, recorded in the layer's `MoEResolutionReport`; no dynamic EPLB | `EXTERNAL_COMM` |
-| `fused_moe_triton.py` | `TritonFusedMoE` | SM90 only | GPT-OSS on Hopper (requires `swiglu_gptoss_style=True`) | (legacy path) |
-| `fused_moe_vanilla.py` | `VanillaMoE` | All devices | Reference / debugging only | (legacy path) |
+A family package (`cutlass/`, `trtllm_gen/`, `marlin/`, `cutedsl/`) uses one layout:
 
-### Communication (`fused_moe/communication/`)
+- `identity.py`: segment constants, shared contracts, descriptor factory.
+- `base.py`: abstract family root (carries **no** `descriptor`, leaves at least `can_implement` to leaves, and never branches on `self.<quant or provider>` — express leaf differences as leaf attributes or overridable hooks).
+- `eligibility.py`: pure check functions composed by leaves' `can_implement`.
+- One module per registered leaf: by `quant` in `cutlass/` and `marlin/`, `<provider>_<quant>.py` in `trtllm_gen/`, and kernel-first in `cutedsl/` (`trtllm.cutedsl.<kernel>.<quant>` -> `grouped_gemm/`, `fused_fc12/`, `dense_gemm.py`; inheritance stays within a kernel, sharing cross-kernel mixins such as `CuteDslLocalityDomainMixin` at package level).
+- `__init__.py`: imports every leaf module (performing `@register_moe_impl` registration) and exports `<family>_leaf` / `find_<family>_leaf` format lookups. `mega_moe/` holds one module per `FUSED_COMM` implementation instead.
 
-Communication strategies are auto-selected at runtime by `CommunicationFactory` based on hardware and configuration. Skipped for `FUSED_COMM` backends. See `communication_factory.py` for selection logic and `base.py` for the `Communication` ABC.
+### C++ (`cpp/`)
 
-Communication strategies whose native workspace must participate in executor
-sleep/wakeup implement the runtime-checkable `CheckpointableCommunication`
-protocol from `communication/base.py`. The public
-`checkpoint_resource_key()` identifies wrappers that share one underlying
-workspace so the executor invokes `checkpoint_prepare()` and
-`checkpoint_restore()` once per resource. Discovery must use this protocol;
-do not add concrete strategy checks or inspect private workspace attributes.
-The executor request queue owns the persistent admission state around the
-checkpoint operation and reopens admission only after a complete wakeup.
-
-### MegaMoE (`fused_moe/mega_moe/`)
-
-| File | Role |
-|------|------|
-| `mega_moe_deepgemm.py` | `MegaMoEDeepGemm` backend (DeepGEMM `fp8_fp4_mega_moe` wrapper) |
-| `mega_moe_cute_dsl.py` | `MegaMoECuteDsl` backend (CuteDSL `Sm100MegaMoEKernel` wrapper, NVFP4) |
-| `CHUNKING_DESIGN.md` | Chunking design for MegaMoE (sequential multi-chunk, in-kernel barrier semantics) |
-| `COMMUNICATION_COMPARISON.md` | Comparison of fused-comm SymmBuffer vs external comm strategies |
-| `KERNEL_INTERNALS.html` | Reference for the underlying DeepGEMM kernel layout |
-
-The ported CuteDSL kernel sources for `MegaMoECuteDsl` live under
-`tensorrt_llm/_torch/cute_dsl_kernels/mega_moe_nvfp4/` (flattened from the
-upstream `moe_nvfp4_swapab/` + `src/` split). The package is loaded lazily
-by `MegaMoECuteDsl` through `import_kernel()` so the heavyweight kernel
-module only imports when an SM100 GPU with a CUDA 13 Cutlass DSL runtime
-is available.
-
-### Design Documents
-
-| File | Topic |
-|------|-------|
-| `MOE_SCHEDULER_DESIGN.md` | Scheduler refactor design + `MoEScheduler` contract |
-| `mega_moe/CHUNKING_DESIGN.md` | MegaMoE chunking invariants |
+| Path | What lives there | Build target |
+|------|------------------|--------------|
+| `cpp/tensorrt_llm/kernels/moe/cutlass/` | CUTLASS fused-MoE runner (`CutlassMoeFCRunner`), grouped-GEMM launchers, LoRA helpers | `moe_gemm_src` (+ per-arch OBJECT libs in `kernels/cutlass_kernels/CMakeLists.txt`) |
+| `cpp/tensorrt_llm/kernels/moe/trtllmGen/` | TRTLLM-Gen block-scale MoE runner, device kernels, and `routing/` kernels | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
+| `cpp/tensorrt_llm/kernels/moe/cuteDsl/` | Host-side utilities for CuTe DSL MoE backends | `cute_dsl_src` |
+| `cpp/tensorrt_llm/kernels/moe/sm103LowM/` | SM103-only (`103a-real`) low-M tcgen05 FC1/FC2, tile-8 table builder, Split-K route-quant, and swap-AB shared-expert FC1 kernels (placeholder on non-SM103 builds) | `moe_sm103_lowm_src` (in `kernels_src`) |
+| `cpp/tensorrt_llm/kernels/moe/{communication,loadBalance,routing,utils}/` | All-to-all/fused-comm/prepare, EPLB device kernels (`dynamicEplb/`), routing, `moe_align_block_size` | `kernels_src` |
+| `cpp/tensorrt_llm/thop/moe/{cutlass,trtllmGen,cuteDsl,marlin,sm103LowM,communication,loadBalance,routing,utils}/` | `torch.ops.trtllm` MoE ops (`cutlass/moeOp.cpp` holds primary `TORCH_LIBRARY(trtllm)`) | `th_common` |
+| `cpp/tensorrt_llm/runtime/moeLoadBalancer/`, `nanobind/runtime/moeBindings.*` | EPLB host runtime and Python nanobind module | `runtime_src`, nanobind module |
+| `cpp/tests/unit_tests/kernels/moe/` | C++ gtests (`mixtureOfExpertsTest`, `routingKernelsTest`, ...) | per-test executables |
 
 ### Tests
 
-| File | Tests | Status |
-|------|-------|--------|
-| `test_moe_backend.py` | Backend unit tests (`run_moe`, `can_implement`) | Active |
-| `test_moe_module.py` | ConfigurableMoE integration tests (Backend × Comm × EPLB) | Active |
-| `test_fused_moe.py` | Legacy MoE tests | Being replaced, do NOT add new tests here |
-| `test_moe.py` | Legacy TRTLLM backend tests | Being replaced, do NOT add new tests here |
+Place Python MoE tests under `tests/unittest/_torch/moe/` (or `tests/unittest/_torch/modeling_v2/` for Modeling V2):
+
+| Layer | File |
+|-------|------|
+| Selection, identity, and leaf declaration tables | `test_moe_impl_identity.py` (pin each multi-leaf family's declarations once; do not restate declarations across tests) |
+| Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
+| Shared `MoEImplBase` contracts (weight loading, numerical parity) | `test_moe_impl.py` |
+| Single-implementation kernel dispatch or tuning | `impls/test_<provider>_<technique>_<kernel_name>.py` |
+| `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
+| Communication, routing, CuteDSL ops, multi-GPU | `test_moe_comm.py`, `test_moe_routing.py`, `kernels/`, `multi_gpu/` |
+| Load balancer, host expert sharing and EPLB weight migration | `features/test_moe_load_balancer.py` (including W4A16 block scales), `test_bf16_trtllm_gen_eplb_host_copy.py` (TRTLLM-Gen BF16 host and slot weight layouts) |
+
+Place independent feature tests in `features/`, including four-rank tests for per-layer dynamic EPLB, HALO and warmup placement. Keep helpers with their callers, such as `features/halo_r_reference.py` for the HALO planner and relay tests.
+
+`test_mxfp8_moe_partial_refit.py` and `test_trtllm_gen_bf16_moe_inplace_refit.py` cover weight loading and layout conversion during refit. Both stay at the MoE test root until the weight-loading tests are reorganized.
+
+Do **not** add new tests to legacy `tests/unittest/_torch/moe/test_fused_moe.py`; keep shared matrices/skips in `moe_test_utils.py` and `quantize_utils.py` aligned with `can_implement()`. Mark CPU-only tests with `cpu_only`. For `test_moe_module.py` and single-GPU `-k` filters in `l0_b200.yml` / `l0_b300.yml`, keep pre-merge representatives to non-CUTLASS `NVFP4`, `W4A8_NVFP4_FP8`, `W4A8_MXFP4_MXFP8`, or `W4A8_MXFP4_FP8` cases (plus NVBug regressions from the past 3 months); schedule CUTLASS, unquantized, and other formats post-merge. Pre-merge DGX stages run `test_moe_multi_gpu_premerge` from `_MULTI_GPU_PREMERGE_CASES` in `test_moe_module.py`; waiving a listed case must name both `test_configurable_moe_multi_gpu[<id>]` and `test_moe_multi_gpu_premerge[tier=<tier>-<id>]`.
+
+#### ModelingV2 MoE test rules
+
+Paths below are relative to `tests/unittest/_torch/modeling_v2/`. Determine ownership from the call path and assertions, not filenames or imports alone:
+
+- **ST-MOE-01 — Mirror the source layout.** Model-owned tests belong under `models/<family>/` or `models/<family>/<model_core>/`, mirroring the tested component without an extra `moe/`. Keep `ModelCore`-specific matrices with the `ModelCore`.
+- **ST-MOE-02 — Reuse shared-op coverage.** Keep cross-family MoE op contracts in `moe/ops/` (`CELLS` on the `OpWrapper`, `TARGET_CELLS` in the op test, `true_fp32_matmul()` unpacked `reference()` with non-unit scales and asymmetric `w1`/`w3` values, and `is_valid` physical layout rejection cases). Shared-op tests do not replace model-specific usage tests.
+- **ST-MOE-03 — Place helpers and mixed tests by ownership.** Keep cross-family MoE helpers and their CPU tests in `moe/` and family/`ModelCore` setup local.
+- **ST-MOE-04 — Cover changed behavior.** MoE behavior changes need direct unit/op test coverage; whole-model accuracy alone is insufficient.
+- **ST-MOE-05 — Ensure CI execution.** Register new test directories and selectors on the required hardware, GPU count, and execution mode without missed or duplicate runs.
+
+## Implementation Families
+
+A `moe_backend` literal names one family (`BACKEND_FAMILY`); a `tactic` can pin an implementation of any family. Per-leaf IDs, priorities, and shortest tactics are auto-generated into `docs/source/developer-guide/moe-perf-guide.md` (`scripts/generate_moe_impl_catalog.py`).
+
+| Family | Code | Hardware | Scenario | Scheduler |
+|------|------|----------|----------|-----------|
+| `CUTLASS` | `cutlass/` | SM80+ | High throughput, widest quant support, default fallback (`CutlassMoELoraMixin` on `none`/`fp8`; FP8 block scales run DeepGEMM/Triton on SM90 and Triton on SM120/121) | `EXTERNAL_COMM` |
+| `TRTLLM` | `trtllm_gen/` | SM100/SM103/SM107 | Min-latency and high-throughput on Blackwell/Rubin (`fp4_block_scale.py`, `fp8_block_scale.py`, and native BF16 cubins) | `EXTERNAL_COMM` |
+| `DEEPGEMM` | `fused_moe_deepgemm.py` (`DeepgemmCudaFp8BlockScalesImpl`) | SM100/SM103/SM107 | FP8 Block Scales on Blackwell/Rubin | `EXTERNAL_COMM` |
+| `DENSEGEMM` | `cutedsl/dense_gemm.py` | SM100/SM103 | NVFP4 min-latency; packs all experts into one dense GEMM for small token counts | `EXTERNAL_COMM` |
+| `CUTEDSL` | `cutedsl/grouped_gemm/`, `cutedsl/fused_fc12/mxfp8.py`, `fused_moe_cute_dsl_b12x.py` | Grouped GEMM: SM100/103/107 (`NVFP4_PLUS` and BF16 SM107 only). MXFP8 fused FC12: SM100/103/107. B12x: SM120/121 | High-throughput NVFP4; Rubin `NVFP4_PLUS` and BF16 SwiGLU; MXFP8 fused FC1+FC2 (`sm_specs` per SM); FlashInfer B12x on SM120/121 (single-GPU-shaped topology, BF16 activations) | `EXTERNAL_COMM` |
+| `CUTEDSL_FC12` | `cutedsl/fused_fc12/nvfp4.py` | SM107 (Rubin) | NVFP4 fused FC1+FC2 persistent kernel (`cute_dsl_nvfp4_fc12_fused_rubin`, SwiGLU/SiTU) keeping intermediate on-chip; shares grouped-GEMM NVFP4 weight layout | `EXTERNAL_COMM` |
+| `MEGAMOE_DEEPGEMM` | `mega_moe/mega_moe_deepgemm.py` | SM100/SM103/SM107 | `W4A8_MXFP4_MXFP8` fused dispatch+GEMM+act+GEMM+combine (`fp8_fp4_mega_moe`, `hidden_size % 512 == 0`) | `FUSED_COMM` |
+| `MEGAMOE_CUTEDSL` | `mega_moe/mega_moe_cute_dsl.py` | SM100/SM103/SM107 | NVFP4 fused dispatch+FC1+act+FC2+combine (`moe/kernels/cutedsl_megamoe/`, optional DeepSeek-V4 `megamoe_fuse_shared_expert` on SM100/103) | `FUSED_COMM` |
+| `MARLIN` | `marlin/` | SM89-SM99 | W4A16 NVFP4 on Ada/Hopper (`marlin_nvfp4_moe_gemm`, BF16 activations, no dynamic EPLB) | `EXTERNAL_COMM` |
+| `TRITON` | `fused_moe_triton.py` (`TritonFusedMoE`) | SM90 only | GPT-OSS on Hopper (`swiglu_gptoss_style=True`) | (legacy standalone) |
+| `VANILLA` | `fused_moe_vanilla.py` (`VanillaMoE`) | All devices | Reference / debugging only (`NO_FALLBACK_BACKENDS`) | (legacy standalone) |
 
 ## Backend Selection
 
-One function decides which implementation runs: `moe_resolution.resolve_moe_impl`.
-It owns no capability knowledge. It orders candidates, asks each one, and returns
-the first that accepts — so "which impl will run" has a single answer no matter who
-asks, and the factory can no longer admit something a backend rejects.
+One function decides which V1 implementation runs: `moe_resolution.resolve_moe_impl`. It holds no capability knowledge — `moe_impl_request` translates `MoeConfig.backend` or `MoeConfig.tactic` (never both) into a `MoEImplRequest`, orders candidates by `IMPL_PRIORITY`, asks each leaf's `can_implement(p, d)` and `activation_support`, and returns a `MoEResolutionReport`:
 
 ```python
 report = resolve_moe_impl(model_config, layer_idx=layer_idx)
-impl_cls = impl_class_for(report)      # raises, with the full trail, if nothing fits
+impl_cls = impl_class_for(report)      # raises, with the full trail, if winner is None
 ```
 
 ### `can_implement` must be pure
@@ -234,323 +279,89 @@ def can_implement(cls, p: MoEProblem, d: MoEDeployment) -> MoEEligibility:
     return MoEEligibility.ok()
 ```
 
-Read `p` and `d`, nothing else. Specifically: **no** `get_sm_version()`, **no**
-`import` to test whether a wheel exists, **no** `os.environ`. Those probes happen
-once in `impl_environment.collect_moe_environment()` and arrive frozen as
-`d.env`. A gate that probes the host instead answers a different question on
-every machine, which is exactly the irreproducibility the frozen environment
-exists to remove.
+- **Read `p` and `d` only**: **no** `get_sm_version()`, **no** `import` presence tests, **no** `os.environ`, and **no** `self.*` predicates. Host/import/env facts are probed once in `impl_environment.collect_moe_environment()` into closed `MoEDep` / `MoEEnvFlag` enums on `d.env`.
+- **Structured rejections and abstention**: reject with `MoEEligibility.no(MoERejectReason.<CODE>, detail)`. A shape field that is `None` means unknown — abstain (`MoEEligibility.ok()`), never reject.
+- **Cross-rank agreement**: every rank resolves independently; `MoEEnvironment.fingerprint()` is recorded in `MoEResolutionReport` for diagnosis. Never start a world collective inside per-layer `resolve_moe_impl`, because dense-only PP stages never call it.
 
-The same rule is why a gate reads `d.eplb_enabled` and `d.moe_lora_enabled`
-instead of `self._supports_load_balancer()` — a predicate on `self` can only be
-consulted after the object it might have to reject already exists.
+### Pin, auto, and per-layer format rules
 
-Unknown is not false. A shape field can be `None` when the caller does not know
-it yet, and a gate that reads `None` must abstain rather than reject, or a
-missing `pretrained_config` attribute turns into a backend downgrade.
-
-Abstaining has no state of its own: `MoEEligibility` is two-valued, so a gate
-abstains by skipping its check and returning `MoEEligibility.ok()`. Read that
-literally — `resolve_moe_impl` counts the candidate as eligible and may pick it
-without the shape constraint ever having been proven. That is the accepted cost:
-rejecting on absent information downgrades a backend that would have been
-perfectly legal, and a caller who wants the constraint checked has to supply the
-shape.
-
-### Adding a new probe
-
-Add a member to `MoEDep` or `MoEEnvFlag` and a probe function to the table in
-`impl_environment.py`. Both enums are closed on purpose: a name not declared
-there cannot be read during selection, which is what keeps the environment an
-explicit input instead of a growing set of implicit ones.
-
-### Degradation is allowed, silence is not
-
-`moe_backend` is a **preference, not a pin**. A requested backend that cannot
-serve the layer is turned down and a substitute runs — production depends on
-this, because an unquantized MTP draft layer in a MIXED_PRECISION checkpoint
-must not take down a model whose other layers are NVFP4.
-
-What is not allowed is doing it quietly. Every resolution returns a
-`MoEResolutionReport` naming the winner, every rejected candidate, its
-`MoERejectReason`, and the environment fingerprint; a degradation additionally
-logs a warning once per layer. `report.degraded_from` is the answer to "why did
-my `moe_backend` not take effect".
-
-Until the one-class-per-implementation migration is complete, the report is
-diagnostic rather than pinnable: it records the legacy backend class name,
-`problem.quant`, and `deployment.env.env_flags`. Legacy classes deliberately do
-not synthesize a `MoEImplId`, because one class still spans several quantization
-formats. A canonical ID is attached only when a leaf class owns one fixed
-`MoEImplDescriptor.identity`.
-
-Two things fail hard, and they fail in different places. An unknown or retired
-backend literal raises `ValueError` before any candidate is considered, so there
-is no report to inspect — a misspelled backend is a config error to fix, not
-something to route around. Nothing being able to serve the layer is the opposite:
-`resolve_moe_impl` still returns a full report, with `winner is None` and every
-rejection recorded, and `impl_class_for` is what raises. Catch the first, read
-the second.
-
-`NO_FALLBACK_BACKENDS` is the one exception to "degradation is allowed", and
-`VANILLA` is its only member. Vanilla exists to produce reference numerics, so a
-caller comparing a kernel against it is not helped by getting Cutlass back with a
-warning — that silently answers a different question than the one asked. A
-`VANILLA` request whose gates reject therefore takes the `winner is None` path and
-raises with the whole rejection trail.
-
-### Cross-rank agreement
-
-Every rank resolves independently, so a wheel installed on some nodes and not
-others makes ranks pick different impls. The symptom is a hang, not an error:
-the ranks allocate differently shaped expert weights and then wait for each
-other in a collective that no longer matches.
-
-Selection does not police this itself. `MoEEnvironment.fingerprint()` is recorded
-in every `MoEResolutionReport`, so comparing two ranks' reports names the
-divergence immediately — but that is a diagnosis after the fact, not a guard.
-An automatic check has to be a collective, and selection is the wrong place to
-start one: `resolve_moe_impl` runs per MoE layer, so its participants are
-"the ranks that happen to build a MoE layer", which under pipeline parallelism
-is not every rank (a stage holding only dense layers never calls it). A
-collective entered by that set on the world group deadlocks. If such a check is
-added later it belongs at an initialization point every rank reaches
-unconditionally, not here.
+- **Pin (`moe_config.tactic`, `speculative_config.moe_tactic`, or caller `impl_id`)**: never falls back, including on unquantized/excluded `bf16` layers. Because model code and checkpoint parsers still read one `moe_backend` family literal, `ModelConfig.pinned_moe_backend` (`MoEImplRequest.backend_for`) narrows the tactic's matches to `_declared_moe_quants` and requires a single `BACKEND_FAMILY`.
+- **Auto (`backend=AUTO`, no tactic)**: `ModelConfig.resolve_moe_backend` picks a preferred family, tried before `FALLBACK_IMPLS` (`CUTLASS` leaves). Any substitution sets `report.degraded_from` and logs a warning (`VANILLA` is in `NO_FALLBACK_BACKENDS` and never degrades). Non-`AUTO` `moe_backend` literals are legacy and planned for deprecation in favor of tactics (`tests/test_common/moe_tactics.py` helpers keep pinned tests off fallbacks).
+- **A layer's format is fixed at `create_moe`**: models with `quant_config_dict` or `exclude_modules` pass `override_quant_config=moe_experts_quant_config(model_config, experts_prefix)` to `create_moe`; leaves verify the final `quant_config` in `create_weights` via `require_layer_quant_format`. MXFP4 checkpoints resolve their activation format lazily through `moe_resolution.mxfp4_quant_algo(request, sm)`.
+- **Drafts and special layers**: `moe_config.tactic` governs the target model only; drafts/MTP select for their own weights (`modeling_speculative._draft_moe_selection`). Model code that re-points a known special layer (e.g. excluded `bf16` layers) updates `moe_backend` and `moe_tactic` atomically via `ModelConfig.copy_with` and logs a warning.
+- **Modeling V2 routing**: `models/<family>/routing.py` checks `AUTO`, explicit `moe_config.backend`, and topology; `modeling_v2_resolve` checks explicit `tactic` / `speculative_config.moe_tactic` against `moe_impls_honored` / `draft_moe_impls_honored` (`"*"` honors any; undeclared honors none).
+- **Generated files**: run `python3 scripts/generate_moe_impl_catalog.py` whenever an implementation ID or `descriptor.doc` changes (`test_moe_impl_catalog.py`), `python3 scripts/generate_trtllm_serve_schemas.py` when a new ID segment token is introduced, and `python3 scripts/generate_llm_args_golden_manifest.py` on `MoeConfig` changes.
 
 ## Backend Capability Matrix
 
 ### Quantization Support
 
-Each backend's `can_implement(p, d)` classmethod declares what it supports. Source of truth: the `can_implement` classmethod in each backend file.
+Source of truth: each backend's `can_implement(p, d)` classmethod (and the generated per-leaf catalog in `docs/source/developer-guide/moe-perf-guide.md`). Keep this table in sync when changing `can_implement`:
 
-| Quantization | Cutlass | TRTLLMGen | DeepGemm | DenseGEMM | CuteDSL | MegaMoE-DG | MegaMoE-CuteDSL | Triton | Marlin | Vanilla |
-|---|---|---|---|---|---|---|---|---|---|---|
-| Unquantized (BF16/FP16) | Y (SM80+) | Y (SM100/103, BF16, needs FlashInfer `trtllm_bf16_moe`)§ | N | N | Y (SM107, BF16, SwiGLU only)¶ | N | N | Y (SM90, BF16) | N | Y |
-| FP8 QDQ | Y (SM89+) | N | N | N | N | N | N | Y (SM90) | N | Y |
-| FP8 Block Scales | Y (SM90, SM120) | Y (SM100/103) | Y (SM100/103) | N | N‡ | N | N | N | N | Y |
-| NVFP4 | Y (SM100/103/120/121) | Y (SM100/103) | N | Y (SM100/103) | Y (SM100/103/107/120/121)¶ | N | Y (SM100/103, cu13 cutlass-dsl + NVSHMEM provider; per-expert alpha/norm_const + SwiGLU clamp) | N | Y (SM89-SM99) | Y |
-| W4A16 NVFP4 | Y (SM80+, dequant-on-the-fly) | N | N | N | Y (SM120/121 via `CuteDslB12xFusedMoE`, needs flashinfer) | N | N | N | Y (SM89-SM99, BF16) | Y |
-| W4A8 NVFP4 FP8 | N | Y (SM100/103) | N | N | N | N | N | N | N | N |
-| W4A16 MXFP4 | Y (SM90) | Y (SM100/103) | N | N | N | N | N | Y (SM90) | N | N |
-| W4A8 MXFP4 FP8 | Y (SM100/103) | Y (SM100/103) | N | N | N | N | N | Y (SM90) | N | N |
-| W4A8 MXFP4 MXFP8 | Y (SM100/103) | Y (SM100/103) | N | N | N | Y (SM100/103, requires `hidden_size % 512 == 0`) | N | N | N | N |
-| W8A8 MXFP8 MXFP8 | Y (SM100/103) | N | N | N | N | N | N | N | N | N |
-| W4A8 AWQ | Y (SM89/90) | N | N | N | N | N | N | N | N | N |
-| W8A16 | Y (SM80+) | N | N | N | N | N | N | N | N | N |
-| INT4 WoQ (W4AFP8) | N | N | N | N | N | N | N | N | N | N |
+| Quantization | Cutlass | TRTLLMGen | DeepGemm | DenseGEMM | CuteDSL | CuteDSL-FC12 | MegaMoE-DG | MegaMoE-CuteDSL | Triton | Marlin | Vanilla |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Unquantized (BF16/FP16) | Y (SM80+) | Y (SM100/103/107, BF16)§ | N | N | Y (SM107, BF16, SwiGLU)¶ | N | N | N | Y (SM90, BF16) | N | Y |
+| FP8 QDQ | Y (SM89+) | N | N | N | N | N | N | N | Y (SM90) | N | Y |
+| FP8 Block Scales | Y (SM90, SM120/121) | Y (SM100/103/107) | Y (SM100/103/107) | N | N‡ | N | N | N | N | N | Y |
+| NVFP4 | Y (SM100/103/107/120/121) | Y (SM100/103/107) | N | Y (SM100/103) | Y (SM100/103/107/120/121)¶ | Y (SM107)¶ | N | Y (SM100/103/107) | N | Y (SM89-SM99) | Y |
+| NVFP4_PLUS (E2M1, UE5M3/32) | N | N | N | N | Y (SM107, SwiGLU)※ | N | N | N | N | N | N |
+| W4A16 NVFP4 | Y (SM80+, dequant) | N | N | N | Y (SM120/121, BF16, B12x) | N | N | N | N | Y (SM89-SM99, BF16) | Y |
+| W4A8 NVFP4 FP8 | N | Y (SM100/103) | N | N | N | N | N | N | N | N | N |
+| W4A16 MXFP4 | Y (SM90) | Y (SM100/103/107) | N | N | N | N | N | N | Y (SM90) | N | N |
+| W4A8 MXFP4 FP8 | Y (SM100/103/107) | Y (SM100/103/107) | N | N | N | N | N | N | Y (SM90) | N | N |
+| W4A8 MXFP4 MXFP8 | Y (SM100/103/107/120/121) | Y (SM100/103/107) | N | N | N | N | Y (SM100/103/107, `H % 512 == 0`) | N | N | N | N |
+| W8A8 MXFP8 MXFP8 | Y (SM100/103/107) | N | N | N | Y (SM100/103/107, fused FC12, `H % 512 == 0`, `I_part % 128 == 0`, no EPLB) | N | N | N | N | N | N |
+| W4A8 AWQ | Y (SM89/90) | N | N | N | N | N | N | N | N | N | N |
+| W8A16 | Y (SM80+) | N | N | N | N | N | N | N | N | N | N |
+| INT4 WoQ (W4AFP8) | N | N | N | N | N | N | N | N | N | N | N |
 
-§ The unquantized `TRTLLMGenFusedMoE` path is not a TRTLLM-Gen kernel at all: it
-calls FlashInfer's `trtllm_bf16_moe` / `trtllm_bf16_routed_moe`, which is why it
-is gated on `MoEDep.FLASHINFER_BF16_MOE` rather than on a quant algo, and why
-`TRTLLMOpBackend` raises `NotImplementedError` for it. The row reads `Y` because
-`can_implement` really can select it; without the FlashInfer symbols the layer
-degrades to Cutlass with `DEP_MISSING` recorded in `degraded_from`, where the
-pre-resolver code raised `RuntimeError` instead. The same path also requires
-`intermediate_size_per_partition % 128 == 0` (`Bf16MoeLauncher::check_moe`);
-a non-aligned shard is `SHAPE_UNALIGNED` and falls back to Cutlass.
-
-¶ `CuteDslFusedMoE` on SM107 needs `MoEDep.CUTEDSL_RUBIN` (the installed CuTe DSL
-exposes the Rubin helpers) and carries three constraints the other SMs do not:
-
-- **Fused finalize is mandatory.** There is no unfused FC2 — NVFP4 has no plain
-  grouped GEMM there, and the BF16 op fuses finalize unconditionally. Disabling
-  finalize fusion, explicitly or by configuring LoRA, is
-  `FINALIZE_FUSION_REQUIRED` rather than a late `NotImplementedError`.
-- **Unquantized is SwiGLU-only.** `cute_dsl_bf16_gather_grouped_gemm_swiglu_rubin`
-  takes no activation argument, so any other activation is
-  `ACTIVATION_UNSUPPORTED`. NVFP4 forwards `activation_type` and serves Relu2 too.
-- **Locality domain excludes EPLB and DWDP.** Localized weight shards are built
-  once from the loaded weights, so they cannot follow expert migration
-  (`EPLB_UNSUPPORTED`) or parameter rebinding. DWDP is not an error: with
-  `uses_locality_domain` true, `_should_enable_dwdp` simply returns False.
-  Both locality-domain kernels also fuse SwiGLU, so `plan_moe` declines any other
-  activation: an NVFP4 Relu2 layer runs unpartitioned rather than being rejected.
-
-Cutlass covers `W4A16 NVFP4` on a wider SM range than plain `NVFP4` because the
-two run different kernels: `W4A16NVFP4CutlassFusedMoEMethod` dequantizes the FP4
-weights into the activation dtype each forward and then calls the unquantized
-kernel, so it inherits that path's `SM80+` floor instead of needing NVFP4
-tensor cores. This is what makes Cutlass the landing spot when a W4A16 NVFP4
-layer finds no specialized backend — `CuteDslB12xFusedMoE` without flashinfer,
-or any SM outside Marlin's 89-99 and B12x's 120/121.
-
-‡ `CuteDslFusedMoE` has FP8-block-scale *plumbing* but no FP8-block-scale kernel:
-`run_moe_fp8_block_scales` ends in `cute_dsl_fp8_group_blockwise_gemm_ref`, a
-local pure-PyTorch helper that upcasts to fp32, materializes the expanded scales,
-and loops `torch.einsum` per expert. The only CuteDSL runners the file imports
-are the `Sm100BlockScaledContiguous*` NVFP4 ones. `can_implement` therefore
-declines FP8 block scales rather than claiming a reference path as a backend, and
-the algorithm's real owners are `DeepGemmFusedMoE` / `TRTLLMGenFusedMoE` on
-SM100/103 and Cutlass on SM90/SM120. Consequence worth knowing before changing
-this: because a `CUTEDSL` request only ever considers the CuteDSL family plus the
-Cutlass fallback, and Cutlass's FP8-block kernel stops at SM90/SM120, an explicit
-`moe_backend="CUTEDSL"` on an FP8-block checkpoint at SM100 now fails resolution
-instead of silently running the reference GEMM. `test_cute_dsl_fp8_block_scales`
-and `test_cute_dsl_fp8_block_scales_4gpus` in
-`tests/integration/defs/accuracy/test_llm_api_pytorch.py` are exactly that
-configuration and are `pytest.mark.skip`-ed for this reason; they were never
-scheduled in any `tests/integration/test_lists/` entry, so the skip changes no CI
-stage. Point them at `DEEPGEMM` / `TRTLLM` if this checkpoint needs coverage
-again.
+- **§ `TrtllmTrtllmGenBf16Impl`**: BF16 SwiGLU/Relu2 without expert bias or activation constants; requires `hidden_size % 128 == 0`, `intermediate_size_per_partition % 128 == 0`, `num_slots <= 2048`, and `top_k <= 32` (else falls back to Cutlass).
+- **¶ SM107 CuteDSL**: requires `MoEDep.CUTEDSL_RUBIN` and fused finalize (`FINALIZE_FUSION_REQUIRED`); BF16 grouped GEMM is unclamped SwiGLU-only; locality domains exclude EPLB and leave DWDP unmanaged (`TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE=1` opts in Rubin MXFP8 decode locality domains). On SM120/121, `CUTEDSL` NVFP4 / W4A16_NVFP4 resolve to the FlashInfer B12x leaves (`flashinfer` dep, BF16 activations, single-GPU-shaped topology, no dynamic quant).
+- **※ `NVFP4_PLUS`**: selected via `OVERRIDE_QUANT_ALGO=NVFP4_PLUS` on bias-free SwiGLU MXFP4 checkpoints (converts E8M0 scales in `[2^-17, 2^16]` to UE5M3); requires `hidden_size % 512 == 0` and `intermediate_size_per_partition % 128 == 0`.
+- **‡ `FP8 Block Scales`**: owned by `DEEPGEMM` and `TRTLLM` on SM100/103/107 and `CUTLASS` on SM90/SM120/121; an explicit `moe_backend="CUTEDSL"` on SM100 fails resolution because Cutlass has no SM100 FP8-block-scale leaf.
 
 ### Activation Support
 
-Activation is **declared, never inspected**: no factory or selection code asks
-what class a backend is in order to decide whether it can run a checkpoint's
-activation. Three types in `activation.py` carry that instead.
+Activation is **declared, never class-inspected** (`activation.py`):
 
 | Layer | Type | Written by |
 |-------|------|------------|
-| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` | The **model**, passed as `create_moe(activation=...)`; the default `DEFAULT_MOE_ACTIVATION` is plain SwiGLU. One frozen dataclass per kind, so a kind and its constants cannot disagree, and a constant the kind does not have cannot be written down at all |
-| Declaration | `MoEActivationSupport` — `kinds`, plus an `ActivationParamShape` for `alpha_beta` and one for `limit` | The **backend**, as an `activation_support` class attribute. Every backend declares one; `resolve_activation_support` raises if a module does not |
-| Adapter | `install_activation_params` → `materialize_activation_params` | Not the backend: the `apply_moe_impl_construction_state()` every execution unit already calls installs the slots, and `ConfigurableMoE` re-installs after the EPLB sync and inside `create_weights`. A complete layer that owns kernels directly (`TritonFusedMoE`, `VanillaMoE`) calls it itself — `MoE.__init__` deliberately does not, because a wrapper's declaration is the backend's |
+| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU); `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers |
+| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
+| Adapter | `install_activation_params` → `materialize_activation_params` | Installed by `apply_moe_impl_construction_state()` and `ConfigurableMoE.create_weights` into `act_alpha`, `act_beta`, `act_clamp`, `act_clamp_after_silu` (`PER_EXPERT_TENSOR`, `UNIFORM_SCALAR`, or `UNSUPPORTED`) |
 
-The carrier names constants **semantically**, per kind; only the declaration and
-the adapter speak the ABI. `SwigluActivation` has just `clamp`;
-`SwigluBiasActivation` has `gate_sigmoid_scale` / `linear_offset` / `clamp`;
-`SiTuActivation` has `gate_softcap` / `linear_softcap` and no clamp at all;
-`SimpleActivation(kind)` covers the kinds that take no constants. `constants()`
-is the single seam where those become the functor's `alpha` / `beta` / `limit`
-registers — and it has to be a seam, because the registers are borrowed for
-unrelated jobs: `SwigluBias` reads `alpha` as a scale inside the sigmoid and
-`beta` as an additive offset (neutral `0.0`), while `SiTu` reads both as tanh
-soft-cap magnitudes the kernel divides by, so they must be positive (neutral
-`1.0`). A single nullable `beta` has no coherent default without first finding
-the kind, which is exactly the lookup this split removes.
-
-`kinds` is what the kernels **execute**, not what the gate tolerates — several
-backends quietly narrow an accepted kind to SwiGLU or SiLU, and those kinds must
-stay out of the declaration.
-
-The adapter assigns exactly three slots — `act_alpha`, `act_beta`, `act_clamp` —
-and those are the only names a forward path or a quantization method reads. The
-op schemas keep their historical spelling, so a backend passes
-`torch.ops.trtllm.fused_moe(swiglu_alpha=self.act_alpha, ...)`; only the Python
-plumbing was renamed. The slots' *types* come from the backend's declaration,
-never from the checkpoint:
-
-- `PER_EXPERT_TENSOR` → `float32[expert_size_per_partition]`. A scalar is
-  broadcast; a caller tensor of the right length is cloned, because
-  `quantization.py` divides these buffers in place by the FC31 scale.
-- `UNIFORM_SCALAR` → one `float`. A per-expert tensor whose values are not
-  *exactly* equal is rejected rather than averaged: the kernel bakes one value,
-  so a tolerance here would discard the experts that differ instead of
-  approximating them.
-- `UNSUPPORTED` → the candidate is declined during resolution
-  (`MoERejectReason.ACTIVATION_UNSUPPORTED`) whenever the layer's activation
-  fills that register, so a backend that can serve it is still reachable.
-
-Declare `limit_when_absent` only when the ABI has no encoding for "no clamp":
-`CuteDslFusedMoE` passes `float("inf")` because its epilogue always applies the
-clamp functor. It is substituted *before* coercion, so a `PER_EXPERT_TENSOR`
-backend gets it broadcast like any other scalar, and `MoEActivationSupport`
-rejects it outright next to `limit=UNSUPPORTED`.
-
-`TRTLLMGenFusedMoE` is the one instance-level exception: its clamp is a
-per-expert tensor for the FP4 fused-activation cubins but a by-value `double`
-for the FP8 block-scale kernel, which is not a property of the class, so it
-defines `resolve_activation_support` and narrows the shape per instance from
-`quant_config`. That is also why `ConfigurableMoE.create_weights` re-installs
-the slots: `apply_layerwise_quant_config` can move one layer onto that path
-after `__init__` has already run.
-
-Selection keeps both halves of the picture in the tuning key —
-`MoEProblem.activation` (the kind) and `MoEProblem.activation_constants` (which
-registers the carrier actually fills) — because the kind alone does not separate
-a clamped layer from an unclamped one, and those compile to different kernels.
-
-Quantization support (the matrix above) is a separate axis, and a backend can
-execute a kind while still rejecting the quant algorithm it arrives with. The
-gpt-oss SwiGLU package — per-expert bias plus a filled `alpha` / `beta` /
-`limit` triple, summarized for selection as `MoEProblem.swiglu_gptoss_style` —
-is declined by every specialized backend (`CuteDslFusedMoE`,
-`CuteDslB12xFusedMoE`, `DeepGemmFusedMoE`, `DenseGEMMFusedMoE`,
-`MarlinFusedMoE`) for the plain reason that none of them lists `SwigluBias` in
-`kinds`, while `TRTLLMGenFusedMoE` executes it and then accepts only the
-algorithms in its `_GPTOSS_SUPPORTED_ALGOS`.
-
-Cutlass gates gpt-oss / MiniMax SwiGLU on unquantized, MXFP8, NVFP4, and the
-MXFP4 family (`CutlassFusedMoE._GPTOSS_SUPPORTED_ALGOS` = `None`, `MXFP8`,
-`NVFP4`, `W4A16_MXFP4`, `W4A8_MXFP4_FP8`, `W4A8_MXFP4_MXFP8`). The CUDA kernel
-is not the constraint — `torch.ops.trtllm.fused_moe` takes `swiglu_alpha` /
-`swiglu_beta` / `swiglu_limit` on the same call for every path, including
-NVFP4 (`CutlassMoeFCRunner<__nv_fp4_e2m1, __nv_fp4_e2m1>`), and TMA-WS GEMM1
-applies `SwigluBiasAdaptor` in `doActivation`. NVFP4 is eligible only when
-there is no expert bias (`MoEProblem.bias is not True`): MiniMax-M3 NVFP4
-builds a `SwigluBiasActivation` (`gate_sigmoid_scale` / `linear_offset` /
-`clamp`) with `bias=False`.
-gpt-oss 1-D bias still goes through `NVFP4CutlassFusedMoEMethod`'s 2-D
-weight pad and is rejected at selection. Unquantized and the MXFP4 family
-can load that 1-D bias. W8A16 / W4A8_AWQ stay rejected because they inherit
-the base `w3_w1_weight_shape[:2]` default (wrong for transposed layouts).
-Widening the set without that distinction converts a selection-time
-rejection into a weight-loading crash.
-
-Three things make this easy to get wrong in either direction. First, the SM
-asymmetry: `ModelConfig.get_mxfp4_quant_algo` maps a gpt-oss checkpoint to
-`W4A16_MXFP4` below SM100 and to the `W4A8_MXFP4_*` pair at SM100+, so a gate
-keyed on `W4A8_MXFP4_MXFP8` alone excludes Hopper entirely and — because Cutlass
-is `FALLBACK_IMPL` and every other backend abstains — leaves gpt-oss unservable
-there. Second, dropping the gate altogether is equally wrong: it un-skips the
-`test_configurable_moe_single_gpu` gpt-oss × CUTLASS matrix, which then fails
-inside weight loading rather than being rejected up front. Third, omitting
-`None` rejects dummy / unquantized gpt-oss (`test_gpt_oss_trtllmgen[CUTLASS]`)
-even though the kernel path is valid. Fourth, treating MiniMax SwigluBias as
-"gpt-oss bias load" and excluding NVFP4 rejects
-`TestMiniMaxM3::test_nvfp4` (`MoeConfig(backend="CUTLASS")`): MiniMax has no
-expert bias, and the NVFP4 TMA-WS runner already applies `SwigluBiasAdaptor`.
-
-The unquantized `TRTLLMGenFusedMoE` FlashInfer path has a separate shape
-gate: `Bf16MoeLauncher::check_moe` requires
-`intermediate_size % 128 == 0`, and the wrapper passes
-`intermediate_size_per_partition`. Qwen3.5-35B BF16 TP8 shards 512 → 64 and
-must degrade to Cutlass instead of dying in the kernel launcher.
+- **`SwigluBias` / `supports_gptoss_style`**: admitted per format on `TRTLLM` and `CUTLASS` (`NVFP4` sets `rejects_gptoss_expert_bias` for 1-D bias while admitting bias-free MiniMax-M3).
+- **`USING_OSS_CUTLASS_MOE_GEMM=OFF`**: `MoEEnvironment.oss_cutlass_moe` becomes `False`; `cutlass/eligibility.check_oss_cutlass_build` rejects post-SiLU clamp, SiTu, Relu2, routed-expert LoRA, `MXFP8` / `W4A8_MXFP4_MXFP8` / `W4A16_MXFP4` / `W4A8_AWQ`, dynamic FC2 scaling, and sets `supports_alltoall = False`.
 
 ### Scheduler / EPLB Constraints
 
-- `FUSED_COMM` backends (`MegaMoEDeepGemm`, `MegaMoECuteDsl`) **must not** layer host-side `Communication.dispatch` / `.combine` on top of the fused kernel — `ConfigurableMoE._create_comm_strategy_auto` returns `None` for them.
-- `FusedCommMoEScheduler` calls `backend.quantize_input(...)` for every chunk including zero-token chunks (so peer ranks can cross the in-kernel NVLink barrier). Each fused-comm backend therefore MUST make `quantize_input` tolerate `x.shape[0] == 0` and return its own empty tensor layout; the scheduler does NOT synthesize backend-specific empty tensors.
-- Dynamic EPLB requires backend and quantization-method support. Backends gate
-  wrapper-level constraints via `validate_configurable_moe`; `MegaMoEDeepGemm`
-  supports dynamic EPLB by routing to slot IDs and migrating transformed DG
-  weight tensors registered by its quantization method, with the constraint
-  `num_slots % ep_size == 0`. `MegaMoECuteDsl` declares `eplb_support_status = SUPPORTED`: its quantization method registers the four MegaMoE-format derived params (`mega_fc{1,2}_weight{,_sf}`) and the per-expert `fc1_norm_const` with the load balancer alongside the raw NVFP4 family, so per-slot migration stays byte-consistent.
-- `FUSED_COMM` backends use `ignore_allreduce=False` for EPLB statistic update because the fused kernel AllReduces routing stats internally.
+- **Selection vs runtime predicates**: selection gates check `d.eplb_enabled` and `capabilities.supports_eplb`, never instance `_supports_load_balancer()` (which TRTLLM-Gen overrides to indicate separated routing). Quant methods declare explicit `eplb_support_status` (`SUPPORTED`, `NOT_SUPPORTED`, `NOT_VERIFIED`).
+- **`FUSED_COMM` rules**: never attach host `Communication` (`_create_comm_strategy_auto` returns `None`); make `quantize_input` accept `x.shape[0] == 0`; allocate symmetric memory in `create_weights()` (never in `run_moe` or under graph capture); use `DistributedTuningStrategy.MERGE` and JSON/`eval(repr)`-safe primitive-tuple tactics; run EPLB stats with `ignore_allreduce=False` and join `wait_for_statistic_allreduce` (or `MoERunContext.before_launch` when `takes_before_launch=True`) before the fused launch.
+- **Online EPLB host staging**: dynamic expert migration reads host copies registered via `register_all_parameter_slot_and_to_fix_weight_fns`. Every per-expert parameter, block scale, and scalar (`alpha`, `scale_c`, `weight_scale_2`, bias) must have a CPU staging buffer sized and indexed by `layer_load_balancer.get_load_expert_ids()` — on multi-node runs `len(get_load_expert_ids())` can exceed `expert_size_per_partition`, so reconcile/compute helpers must accept explicit destination tensors rather than indexing `module.<param>.data` directly.
+- **Static warmup placement** (`MoeLoadBalancerConfig.warmup_placement`, `moe_warmup_placement.py`): swaps slots in place on GPU during warmup (CUDA-graph safe) for backends implementing `on_expert_placement_changed` (`TrtllmCutedslMegaMoeNvfp4Impl`).
+- **Per-layer dynamic EPLB** (`MoeConfig.load_balancer.mode=per_layer_dynamic`, `per_layer_dynamic_eplb/`, `PER_LAYER_DYNAMIC_PLANNERS`: `halo_q` TMA multicast vs `halo_r` unicast relay): selects `MEGAMOE_CUTEDSL` under `AUTO`; requires `CUDA_SCALE_LAUNCH_QUEUES=4x` before CUDA context init; quant methods allocate the seven live planes via `allocate_arena` (`compute_slot_count = H + S`, while `expert_size_per_partition` stays `H`) and bind via `bind_backend`; concurrent main-stream work runs through `MoE.load_balancer_overlap(fn)`; device spins take bounds from `MoECommTimeoutGuard`; model-scoped resources must release collectively on worker shutdown or construction rollback.
 
 ## Canonical Examples
 
-When adding new components, use these reference implementations:
+| Task | Reference | Key contract |
+|------|-----------|--------------|
+| Modeling V2 MoE `OpWrapper` | `tensorrt_llm/_torch/modeling_v2/catalog/moe/fp4_block_scale_moe_runner.py` | Stateless `OpWrapper`: `__call__` reads nothing off `self`; `is_valid` guards silent-wrong physical layouts and contiguity; `reference` computes FP32 output under `true_fp32_matmul()` over unpacked operands |
+| V1 `EXTERNAL_COMM` Backend | Single format: `fused_moe_deepgemm.py`. Family: `cutlass/base.py` + `cutlass/nvfp4.py` | Subclass `MoEImplBase`; declare `descriptor` + `@register_moe_impl` on the concrete leaf; implement `can_implement`, `_get_quant_method`, `quantize_input`, `run_moe`; add to `IMPL_PRIORITY`, `BACKEND_FAMILY`, and `create_moe_backend` |
+| V1 `FUSED_COMM` Backend | `mega_moe/mega_moe_deepgemm.py`, `mega_moe/mega_moe_cute_dsl.py` | Same as above + `scheduler_kind = MoESchedulerKind.FUSED_COMM`, `validate_configurable_moe`, symmetric memory in `create_weights()`, zero-token `quantize_input` |
+| Quantization Method / Comm / Scheduler | `quantization.py` (`FusedMoEMethodBase`), `communication/nvlink_one_sided.py` (`Communication`), `moe_scheduler.py` (`MoEScheduler`) | Preserve two-layer EPLB shared-weight staging on `FusedMoEMethodBase`; implement `CheckpointableCommunication` when comm owns native workspaces |
 
-| Task | Reference | Key methods to implement |
-|------|-----------|--------------------------|
-| New `EXTERNAL_COMM` Backend | `fused_moe_cutlass.py` (`CutlassFusedMoE`) | Declare `MoEImplBase`; implement `capabilities`, `activation_support`, `can_implement`, `_get_quant_method`, `quantize_input`, `run_moe`; call `apply_moe_impl_construction_state()` in `__init__` (`create_weights` / `load_weights` come from `MoEWeightOwnerMixin` — override only if allocation needs more); then add the class to `moe_resolution.IMPL_PRIORITY` and `BACKEND_FAMILY`, and add a branch in `create_moe_backend`. Add a fixed `descriptor.identity` only for a one-implementation leaf class |
-| New `FUSED_COMM` Backend | `mega_moe/mega_moe_deepgemm.py` (`MegaMoEDeepGemm`), `mega_moe/mega_moe_cute_dsl.py` (`MegaMoECuteDsl`) | Same as above + override `scheduler_kind = MoESchedulerKind.FUSED_COMM` and `validate_configurable_moe` for backend-specific constraints. For NVFP4 CuteDSL specifically, mirror the `MegaMoECuteDsl` pattern: capability probe for the CUDA 13 Cutlass DSL runtime, JSON-friendly tactic dict, lazy kernel import via `cute_dsl_kernels/mega_moe_nvfp4/import_kernel()`, and `quantize_input` that short-circuits zero-token input. |
-| New Quantization Method | `quantization.py` → `FP8QDQFusedMoEMethod` | Subclass `FusedMoEMethod`, implement quant/dequant ops |
-| New Communication Strategy | `communication/nvlink_one_sided.py` (`NVLinkOneSided`) | Subclass `Communication`, implement `prepare_dispatch`, `dispatch`, `combine`; also implement `CheckpointableCommunication` when native workspace mappings must follow executor sleep/wakeup |
-| New Scheduler | `moe_scheduler.py` (`ExternalCommMoEScheduler` / `FusedCommMoEScheduler`) | Subclass `MoEScheduler`, implement `forward`; add new `MoESchedulerKind` value and wire into `create_moe_scheduler` factory |
-| Backend Tests | `test_moe_backend.py` | Follow existing parametrize patterns |
-| Integration Tests | `test_moe_module.py` | Test Backend × Communication × EPLB combinations |
+### Identity, inheritance, and naming rules
 
-**Note on backend inheritance:** New execution-unit backends should inherit from `MoEImplBase` (in `impl_base.py`), NOT from `CutlassFusedMoE` and NOT from `MoE`. `MoE` is the complete-layer type (`ConfigurableMoE`, `TritonFusedMoE`).
-
-`CutlassFusedMoE` is itself an execution unit now: it is no longer a `MoE` and has **no `forward`**, so it can only run as `ConfigurableMoE.backend`. Anything that needs a callable layer must wrap it (see `Llama4MinLatencyFusedMoE`, which extends `ConfigurableMoE` and pins `moe_cls=CutlassFusedMoE`).
-
-Five backends declare `MoEImplBase` directly — `CutlassFusedMoE`, `TRTLLMGenFusedMoE`, `DenseGEMMFusedMoE`, `MegaMoECuteDsl`, `MegaMoEDeepGemm`. The remaining four (`CuteDslFusedMoE`, `CuteDslB12xFusedMoE`, `DeepGemmFusedMoE`, `MarlinFusedMoE`) still reach it through `CutlassFusedMoE` as a historical shortcut; that concrete inheritance is broken in each backend's own follow-up item, not here.
+- **One concrete class per `provider.technique.kernel_name.quant` identity**: the class that runs declares `descriptor` and `@register_moe_impl`. Split an abstract family root (`CutlassFusedMoEBase`, `TrtllmGenFusedMoEBase`, `MarlinFusedMoEBase`, `CuteDslFusedMoEBase`) out only when multiple formats share code; the root carries `descriptor = None` and never branches on format/provider flags.
+- **Inherit `MoEImplBase`, never `MoE` and never another leaf for its constructor**: the sole exception is `FlashinferCutedslNvfp4Impl` (`fused_moe_cute_dsl_b12x.py`), which calls `super().run_moe` on the CUTLASS NVFP4 leaf for prefill and explicitly overrides `descriptor`, format checks, and `d.eplb_enabled` rejection.
+- **Class names and family aliases**: leaf classes follow `<Provider><Technique>[<Kernel>]<Quant>Impl` (spelling `<Kernel>` when siblings differ only in `kernel_name`, e.g. `trtllm.cutedsl.*.nvfp4`). Module-level `XXFusedMoE` names (`CutlassFusedMoE`, `TRTLLMGenFusedMoE`, `MarlinFusedMoE`, `CuteDslFusedMoE`) are aliases, not concrete leaves — **always match them with `issubclass` / `isinstance`, never `==`, `is`, or `in (...)`**.
 
 ## Anti-Patterns
 
-- **Do NOT add communication logic inside backends** — Communication belongs in `communication/`, backends do pure computation (exception: `FUSED_COMM` backends own the SymmBuffer collective inside their fused kernel)
-- **Do NOT add forward-execution policy inside backends** — chunking, EPLB hook ordering, dispatch/combine sequencing belong in `MoEScheduler`
-- **Do NOT modify old `XXFusedMoE` files for new features** — Use ConfigurableMoE + Backend + Scheduler architecture
-- **Do NOT add new tests to `test_fused_moe.py` or `test_moe.py`** — Use `test_moe_backend.py` and `test_moe_module.py`
-- **Do NOT skip `can_implement()` checks** — Every backend must declare what it supports; an unsupported combination returns `MoEEligibility.no(MoERejectReason.<CODE>, detail)`, never a bare `False` and never a free-form string a test would have to pattern-match
-- **Do NOT probe the machine inside `can_implement()`** — No `get_sm_version()`, no `import` as a presence test, no `os.environ`. Read `d.env`; add the probe to `impl_environment.py` if it does not exist yet
-- **Do NOT gate an activation on a class name** — No `isinstance`, no `moe_cls in [...]`, no ad-hoc `swiglu_gptoss_style` branch in a factory. A backend states what its kernels execute in `activation_support`; `_reject_unsupported_activation` reads that one declaration for every candidate, and `materialize_activation_params` enforces it again at construction. A per-class check re-creates the `assert moe_cls in [...]` this replaced, in a place the backend's own author will not find
-- **Do NOT add a second selection entry point** — `resolve_moe_impl` is the only one. A helper that picks a class on the side is how `get_moe_cls` and the old `resolve_moe_cls` drifted apart in the first place
-- **Do NOT substitute a backend without recording it** — A degradation must be visible in the `MoEResolutionReport`, not only in a log line
-- **Do NOT pick `scheduler_kind` opportunistically** — Use `EXTERNAL_COMM` (default) unless your backend's fused kernel genuinely owns cross-rank exchange via SymmBuffer / equivalent in-kernel collective; `FUSED_COMM` brings hard invariants (no host comm, lockstep launches, no multi-stream overlap)
-- **Schedulers MUST NOT write `moe.repeat_idx`** — `repeat_idx` is wrapper state advanced once per `forward_impl` regardless of chunk count
-- **Do NOT allocate symmetric memory from `run_moe` in `FUSED_COMM` backends** — Symmetric-memory rendezvous is a build-time collective and is unsafe under PP / layer-skip or CUDA graph capture; allocate from `create_weights()` after `ConfigurableMoE` has synchronized EPLB-derived attributes. See `mega_moe/mega_moe_deepgemm.py` for the DG pattern and `mega_moe/mega_moe_cute_dsl.py:_alloc_symm_provider` for the NVSHMEM-equivalent provider.
-- **Do NOT add a new `FUSED_COMM` backend without a zero-token `quantize_input` regression test** — `FusedCommMoEScheduler` calls `quantize_input` for every chunk (including zero-token chunks) so each backend must return its own empty-tensor layout. See `tests/unittest/_torch/moe/test_moe_backend.py::test_megamoe_deepgemm_quantize_input_zero_tokens` and `test_megamoe_cutedsl_quantize_input_zero_tokens` for the pattern.
-- **Do NOT use a dataclass for an autotuner tactic without a tested `__repr__` round-trip** — `AutoTuner` serializes tactic values through `json.dumps`/`json.loads` and `eval(repr(tactic))`; a plain dataclass fails the `eval(repr(...))` check. Prefer a JSON-friendly **tuple of primitives or lists of primitives** (lists are JSON-friendly; tuples round-trip via `eval(repr(...))`). See the tactic-representation comment block in `tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py` for the 8-tuple tactic pattern (mma_tiler/cluster_shape as `list[int]`, `epi_flag_batch` as a nested `(int, int)` tuple, the rest as `bool`/`int`/`str`; `_unpack_tactic` is the single source of truth for the field order). The fallback tactic is the token-aware `default_megamoe_tactic(num_tokens)` helper, selected by `Sm100MegaMoENvfp4Runner.forward(tactic=-1)`, not a separate `fallback_tactic()` method.
-- **Use `distributed_tuning_strategy=DistributedTuningStrategy.MERGE` on a multi-rank `FUSED_COMM` backend's `TuningConfig`** — Every EP rank must converge on the same compiled tactic for every chunk, otherwise the in-kernel NVLink dispatch barrier deadlocks. `PARALLEL` can profile different tactics on different ranks and is unsafe for fused collectives. Reference: `Sm100MegaMoENvfp4Runner.get_tuning_config`.
+- **Do NOT reverse-import `modeling_v2.*` from `moe/fused_moe/`, or add new `moe.fused_moe.*` imports in `modeling_v2/`** — V2 `ModelCore`s use stateless `OpWrapper`s (`modeling_v2/CODE_RULES.md`), never `ConfigurableMoE`, `create_moe`, or fake `MoEImplBase` shells.
+- **Do NOT maintain duplicate parameter caches on V1 `MoEImplBase` modules, or break in-place `copy_()` updates on `allow_partial_loading` refits** — preserves `_apply`/`load_state_dict`, CUDA graph `data_ptr()` stability, and zero-write `cache_derived_state()` under `LoadFormat.GMS` RO.
+- **Do NOT construct per-layer operand bundles on the V2 `forward` hot path or pass dataclasses as arguments across `eager_on_graph` / custom-op breaks** — prepare once in `post_load_weights()` and close over them.
+- **Do NOT add host communication or forward chunking/EPLB policy inside backends or `ConfigurableMoE.forward_impl`** — external comm lives in `communication/`; forward policy lives in `MoEScheduler`.
+- **Do NOT modify legacy `TritonFusedMoE` / `VanillaMoE` for new features, or add new tests to `tests/unittest/_torch/moe/test_fused_moe.py`**.
+- **Do NOT probe the machine (`get_sm_version()`, `import`, `os.environ`) inside `can_implement()`, gate activations on class names, add a second selection entry point, branch new V1 model code on the `moe_backend` literal, or degrade silently without `MoEResolutionReport`**.
+- **Do NOT write `moe.repeat_idx` from schedulers, mutate comm timeout env vars at runtime, allocate `FUSED_COMM` symmetric memory in `run_moe`, use non-JSON/`eval(repr)` autotuner tactics, or omit `DistributedTuningStrategy.MERGE` and zero-token `quantize_input` tests on `FUSED_COMM` backends**.

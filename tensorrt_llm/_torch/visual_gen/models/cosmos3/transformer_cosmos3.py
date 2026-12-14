@@ -17,7 +17,7 @@ import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Callable, ContextManager, Optional, Tuple, TypeVar
+from typing import Any, Callable, ContextManager, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -30,35 +30,86 @@ from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import relu2
+from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import get_quant_algorithm
+from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, ForwardPlan
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.models.cosmos3.checkpoint_keys import (
+    remap_cosmos3_checkpoint_key,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.frame_packing import FramePacking
+from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
+    StepPrecisionController,
+    install_step_precision,
+    parse_diffusion_step_policy,
+)
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
-from tensorrt_llm._torch.visual_gen.modules.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._utils import async_tensor_h2d
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
-# Some Cosmos3OmniTransformer checkpoint configs omit these fields; the values
-# match what other conversions carry explicitly.
-PRETRAINED_CONFIG_COMPAT_DEFAULTS = {
-    "position_embedding_type": "unified_3d_mrope",
-    "max_position_embeddings": 262144,
-    "temporal_compression_factor": 4,
-    "temporal_compression_factor_sound": 1,
-}
+from .parameter_resolver import SIM_CONFIG_KEY, fill_pretrained_config
 
 
-_PretrainedConfigT = TypeVar("_PretrainedConfigT")
+def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
+    """Whether this run consumes a statically quantized (calibrated) FP8 checkpoint.
+
+    Such checkpoints store a separate calibrated scale per projection. Fusing
+    q/k/v or gate/up into one Linear forces a single scale on the group and
+    re-quantizes the other members onto it, discarding their calibration, so
+    those groups are kept as separate projections here instead.
+
+    Dynamic quantization derives scales at load or per call, so it has no
+    calibration to preserve and keeps the fused topology.
+    """
+    quant_config = model_config.quant_config
+    if quant_config is None or getattr(quant_config, "layer_quant_mode", None) is None:
+        return False
+    return (
+        quant_config.layer_quant_mode.has_fp8_qdq()
+        and not model_config.force_dynamic_quantization
+        and not model_config.dynamic_weight_quant
+    )
 
 
-def apply_pretrained_config_compat_defaults(
-    pretrained_config: _PretrainedConfigT,
-) -> _PretrainedConfigT:
-    """Fill missing schema fields in place (idempotent); returns the config."""
-    for key, value in PRETRAINED_CONFIG_COMPAT_DEFAULTS.items():
-        if getattr(pretrained_config, key, None) is None:
-            setattr(pretrained_config, key, value)
-    return pretrained_config
+def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
+    """The generation attention runs DeCo-Attention unquantized on VANILLA."""
+    if get_quant_algorithm(quant_attention_config) == "deco_attention":
+        return "VANILLA"
+    return "CUTEDSL"
+
+
+def _resolve_cosmos3_cross_attention_backend(
+    backend: str,
+    visual_gen_mapping: Optional[Any],
+    quant_attention_config: Optional[Any] = None,
+) -> str:
+    """Select a backend that preserves padded cross-attention semantics."""
+    if backend == "TRTLLM":
+        return "VANILLA"
+    if backend != "CUTEDSL":
+        return backend
+    if visual_gen_mapping is None:
+        return _cosmos3_cute_dsl_backend(quant_attention_config)
+
+    attn2d_size = visual_gen_mapping.attn2d_row_size * visual_gen_mapping.attn2d_col_size
+    if attn2d_size > 1:
+        raise ValueError(
+            "Cosmos3 cross-attention with Attention2D cannot use the CUTEDSL "
+            "backend because request prompt lengths may differ. Use attention "
+            "backend FA4."
+        )
+    if visual_gen_mapping.ulysses_size > 1:
+        raise ValueError(
+            "Cosmos3 cross-attention with Ulysses cannot use the CUTEDSL backend "
+            "because request prompt lengths may differ. Use attention backend "
+            "VANILLA or FA4."
+        )
+    return _cosmos3_cute_dsl_backend(quant_attention_config)
 
 
 def _noop_offload_context(_tower_name: str) -> ContextManager:
@@ -244,6 +295,21 @@ class Qwen3VLTextRMSNorm(nn.Module):
         output = self.weight * hidden_states.to(input_dtype)
         return output
 
+    def fused(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The norm of ``[N, D]`` rows as one kernel: a new tensor. The causal Sim
+        forward's norm; a recipe whose norm the fused kernels do not compute overrides
+        this and ``fused_add_``."""
+        return torch.ops.trtllm.flashinfer_rmsnorm(
+            hidden_states, self.weight, self.variance_epsilon
+        )
+
+    def fused_add_(self, hidden_states: torch.Tensor, residual: torch.Tensor) -> None:
+        """One kernel over ``[N, D]`` rows, in place: ``residual += hidden_states``, then
+        ``hidden_states`` becomes the norm of that sum."""
+        torch.ops.trtllm.flashinfer_fused_add_rmsnorm(
+            hidden_states, residual, self.weight, self.variance_epsilon
+        )
+
 
 class NemotronRMSNorm(Qwen3VLTextRMSNorm):
     """RMSNorm with the weight multiply in float32 before downcast.
@@ -390,6 +456,89 @@ def compute_mrope_position_ids_action(
     )
 
 
+def sim_rotary_positions(
+    packing: FramePacking,
+    *,
+    first_frame: int,
+    grid_h: int,
+    grid_w: int,
+    text_len: int,
+    temporal_modality_margin: int,
+    fps: float,
+    action_fps: float,
+    base_fps: float,
+    temporal_compression_factor: int,
+    enable_fps_modulation: bool,
+) -> torch.Tensor:
+    """3-D rotary position ids ``[3, packing.num_tokens]`` of a Sim chunk starting at
+    latent frame ``first_frame``, in the packed token order.
+
+    Time positions count from the start of the rollout: the chunk takes the positions
+    its frames would have in one long clip, so evicting history renumbers nothing. The
+    prompt keeps its own positions before them; its tokens are read from the K/V cache
+    and are not part of the chunk.
+
+    Both streams start at ``text_len + margin`` and keep their own clock:
+
+    - the vision tokens of latent frame ``f`` sit at ``f * base_fps / fps`` with FPS
+      modulation, at ``f`` without;
+    - action row ``j`` (of ``A``) of frame ``f`` stands for source frame
+      ``s = f * tcf - (A - 1) + j``, the rows that lead into ``f``, and sits at
+      ``s * base_fps / (tcf * action_fps)`` with FPS modulation, at ``s`` without
+      (``tcf`` is ``temporal_compression_factor``).
+
+    With FPS modulation, ``fps == action_fps`` and ``A == tcf``, frame ``f``'s last row
+    lands on its vision time, as the bidirectional model's actions for frames ``1 ..``
+    do with ``action_start_frame_offset = 1``. Frame 0's rows are the null action and
+    all sit at frame 0's vision time.
+    """
+    if grid_h * grid_w != packing.vision_tokens:
+        raise ValueError(
+            f"grid {grid_h}x{grid_w} has {grid_h * grid_w} tokens, packing expects "
+            f"{packing.vision_tokens}"
+        )
+    n, a = packing.num_frames, packing.action_tokens
+    if a != temporal_compression_factor:
+        raise ValueError(
+            f"{a} action rows per latent frame with a temporal compression of "
+            f"{temporal_compression_factor}: a row stands for one source frame, so the two "
+            "must be equal"
+        )
+    # The prompt's text positions run 0 .. text_len - 1 on every axis.
+    media_offset = text_len + temporal_modality_margin
+    vision, _ = compute_mrope_position_ids_vision(
+        n,
+        grid_h,
+        grid_w,
+        temporal_offset=media_offset,
+        fps=fps,
+        base_fps=base_fps,
+        temporal_compression_factor=temporal_compression_factor,
+        enable_fps_modulation=enable_fps_modulation,
+        start_frame_offset=first_frame,
+    )
+    # Action rows run at frame rate: row j of frame f is source frame
+    # f*tcf - (tcf - 1 - j), i.e. the tcf rows that lead into f.
+    action, _ = compute_mrope_position_ids_action(
+        n * a,
+        temporal_offset=media_offset,
+        action_fps=action_fps,
+        base_fps=base_fps,
+        base_temporal_compression_factor=temporal_compression_factor,
+        enable_fps_modulation=enable_fps_modulation,
+        start_frame_offset=first_frame * temporal_compression_factor - (a - 1),
+    )
+    dtype = torch.promote_types(vision.dtype, action.dtype)
+    action = action.to(dtype).view(3, n, a)
+    vision = vision.to(dtype).view(3, n, packing.vision_tokens)
+    if first_frame == 0:
+        # Frame 0 has no action before it: its rows are the null action, which the
+        # reference places at frame 0's own time rather than leading into it.
+        action[0, 0] = vision[0, 0, 0]
+    per_frame = torch.cat([action, vision], dim=2)
+    return per_frame.reshape(3, packing.num_tokens)
+
+
 class DomainAwareLinear(nn.Module):
     """Linear projection with one weight/bias pair per action embodiment domain."""
 
@@ -426,6 +575,21 @@ class DomainAwareLinear(nn.Module):
                 f"Cosmos3 action domain_id must be in [0, {self.num_domains}), "
                 f"got {domain_id.tolist()}."
             )
+
+    def project_domain(
+        self, x: torch.Tensor, domain: int, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """``x`` ``[N, input_size]`` through the weight and bias of one domain, read in
+        place from the tables. ``domain`` is a host integer; a value outside
+        ``[0, num_domains)`` raises ``ValueError``. Returns ``[N, output_size]``,
+        written into ``out`` when given, which needs autograd off."""
+        if not 0 <= domain < self.num_domains:
+            raise ValueError(
+                f"Cosmos3 action domain_id must be in [0, {self.num_domains}), got {domain}."
+            )
+        weight = self.fc.weight[domain].view(self.input_size, self.output_size)
+        out = torch.mm(x, weight, out=out)
+        return out.add_(self.bias.weight[domain])
 
     def forward(self, x: torch.Tensor, domain_id: torch.Tensor) -> torch.Tensor:
         if domain_id.ndim == 0:
@@ -541,6 +705,7 @@ class Cosmos3CausalAttention(Attention):
             num_key_value_heads=num_key_value_heads,
             head_dim=head_dim,
             qkv_mode=QKVMode.SEPARATE_QKV,
+            separate_qkv_is_self_attention=True,
             qk_norm=False,
             qk_norm_mode="per_head",
             bias=False,
@@ -640,42 +805,131 @@ class Cosmos3CrossAttention(Attention):
         module_name: Optional[str] = None,
     ):
         original_backend = model_config.attention.backend
-        if model_config.attention.backend == "TRTLLM":
-            # TRTLLM backend is not supported for Cosmos3CrossAttention
-            model_config.attention.backend = "VANILLA"
+        # The Sim path runs this attention over the K/V cache and keeps whatever
+        # backend the config asks for; the bidirectional path needs one that keeps
+        # padded cross-attention semantics.
+        is_sim = getattr(model_config.pretrained_config, SIM_CONFIG_KEY, None) is not None
+        resolved_backend = (
+            original_backend
+            if is_sim
+            else _resolve_cosmos3_cross_attention_backend(
+                original_backend,
+                model_config.visual_gen_mapping,
+                model_config.attention.quant_attention_config,
+            )
+        )
+        if resolved_backend != original_backend:
+            model_config.attention.backend = resolved_backend
             # Warn once per (module class, requested, resolved) triple so the
             # fallback is visible without per-module-instance log spam.
             logger.warning_once(
-                f"{type(self).__name__}: requested attention backend {original_backend} is not "
-                f"supported for Cosmos3 cross-attention; falling back to VANILLA.",
-                key=(type(self).__name__, original_backend, "VANILLA"),
+                f"{type(self).__name__}: requested attention backend {original_backend} "
+                f"is not supported for Cosmos3 cross-attention; "
+                f"falling back to {resolved_backend}.",
+                key=(type(self).__name__, original_backend, resolved_backend),
             )
 
-        super().__init__(
-            hidden_size=hidden_size,
-            num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads,
-            head_dim=head_dim,
-            qkv_mode=QKVMode.FUSE_QKV,
-            qk_norm=False,
-            qk_norm_mode="per_head",
-            bias=False,
-            config=model_config,
-            layer_idx=layer_idx,
-            module_name=module_name,
-            enable_sequence_parallel=True,
-        )
-        model_config.attention.backend = original_backend
+        static_fp8 = uses_static_fp8(model_config)
+
+        try:
+            super().__init__(
+                hidden_size=hidden_size,
+                num_attention_heads=num_attention_heads,
+                num_key_value_heads=num_key_value_heads,
+                head_dim=head_dim,
+                qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
+                qk_norm=False,
+                qk_norm_mode="per_head",
+                bias=False,
+                config=model_config,
+                layer_idx=layer_idx,
+                module_name=module_name,
+                enable_sequence_parallel=True,
+            )
+        finally:
+            model_config.attention.backend = original_backend
+        vgm = model_config.visual_gen_mapping
+        self._sequence_parallel = vgm is not None and vgm.seq_size > 1
 
         # Same flavor note as Cosmos3CausalAttention: attention Q/K norms are
         # fp32-weight-multiply in both recipes.
         eps = model_config.pretrained_config.rms_norm_eps
         self.norm_q = NemotronRMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
         self.norm_k = NemotronRMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
+        # For the fused norm+RoPE kernel: these norms' eps, and rotate-half RoPE.
+        self.eps = eps
+        self.interleave = False
+        # trtllm-gen serves this attention on the causal path only.
+        self._runs_on_trtllm = isinstance(self.attn, TrtllmAttention) or isinstance(
+            getattr(self.attn, "inner_backend", None), TrtllmAttention
+        )
 
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head RMSNorm on 4D tensors [B, S, H, D]."""
         return self.norm_q(q), self.norm_k(k)
+
+    def _forward_with_text_prefixes(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        real_text_lens: list[int],
+        timestep: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Run the unsharded batch with each sample's exact text prefix."""
+        if len(real_text_lens) != q.shape[0]:
+            raise ValueError(
+                f"Expected {q.shape[0]} Cosmos3 text lengths, got {len(real_text_lens)}."
+            )
+        text_lens = [int(length) for length in real_text_lens]
+        if any(not 0 <= length <= k_und.shape[1] for length in text_lens):
+            raise ValueError(
+                f"Cosmos3 text lengths must be in [0, {k_und.shape[1]}], got {text_lens}."
+            )
+
+        if all(length == text_lens[0] for length in text_lens):
+            text_len = text_lens[0]
+            return self._attn_impl(
+                q,
+                torch.cat([k_und[:, :text_len], k], dim=1),
+                torch.cat([v_und[:, :text_len], v], dim=1),
+                attention_mask=PredefinedAttentionMask.FULL,
+                timestep=timestep,
+            )
+
+        outputs = []
+        for batch_idx, text_len in enumerate(text_lens):
+            timestep_batch = (
+                timestep[batch_idx : batch_idx + 1]
+                if torch.is_tensor(timestep)
+                and timestep.ndim > 0
+                and timestep.shape[0] == q.shape[0]
+                else timestep
+            )
+            outputs.append(
+                self._attn_impl(
+                    q[batch_idx : batch_idx + 1],
+                    torch.cat(
+                        [
+                            k_und[batch_idx : batch_idx + 1, :text_len],
+                            k[batch_idx : batch_idx + 1],
+                        ],
+                        dim=1,
+                    ),
+                    torch.cat(
+                        [
+                            v_und[batch_idx : batch_idx + 1, :text_len],
+                            v[batch_idx : batch_idx + 1],
+                        ],
+                        dim=1,
+                    ),
+                    attention_mask=PredefinedAttentionMask.FULL,
+                    timestep=timestep_batch,
+                )
+            )
+        return torch.cat(outputs, dim=0)
 
     def forward(
         self,
@@ -685,7 +939,8 @@ class Cosmos3CrossAttention(Attention):
         freqs_cos: torch.Tensor,
         freqs_sin: torch.Tensor,
         timestep=None,
-        real_text_lens: Optional[list[int]] = None,
+        real_text_lens: Optional[torch.Tensor | list[int]] = None,
+        global_generated_seq_len: Optional[int] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -699,6 +954,11 @@ class Cosmos3CrossAttention(Attention):
             [B, S_gen, hidden_size] cross-attention output
         """
         batch_size, seq_len_gen = hidden_states.shape[:2]
+        if self._runs_on_trtllm:
+            raise NotImplementedError(
+                "Cosmos3 bidirectional cross-attention does not run on the TRTLLM backend; "
+                "a Sim checkpoint keeps it for the causal path (forward_causal) only."
+            )
 
         q, k, v = self.get_qkv(hidden_states)
 
@@ -709,22 +969,33 @@ class Cosmos3CrossAttention(Attention):
         q, k = self.apply_qk_norm(q, k)
         q, k = qwen3_apply_rotary_pos_emb(q, k, freqs_cos, freqs_sin)
 
-        if real_text_lens is not None and batch_size > 1:
-            outs = []
-            for b in range(batch_size):
-                Lb = int(real_text_lens[b])
-                k_all_b = torch.cat([k_und[b : b + 1, :Lb], k[b : b + 1]], dim=1)
-                v_all_b = torch.cat([v_und[b : b + 1, :Lb], v[b : b + 1]], dim=1)
-                outs.append(
-                    self._attn_impl(
-                        q[b : b + 1],
-                        k_all_b,
-                        v_all_b,
-                        attention_mask=PredefinedAttentionMask.FULL,
-                        timestep=timestep,
-                    )
+        if self._sequence_parallel:
+            if global_generated_seq_len is None:
+                raise ValueError(
+                    "Sequence-parallel Cosmos3 cross-attention requires the generated "
+                    "sequence length."
                 )
-            out = torch.cat(outs, dim=0)
+            out = self._attn_impl(
+                q,
+                k,
+                v,
+                attention_mask=PredefinedAttentionMask.FULL,
+                timestep=timestep,
+                replicated_k=k_und,
+                replicated_v=v_und,
+                replicated_k_lengths=real_text_lens,
+                global_generated_seq_len=global_generated_seq_len,
+            )
+        elif real_text_lens is not None and batch_size > 1:
+            out = self._forward_with_text_prefixes(
+                q,
+                k,
+                v,
+                k_und,
+                v_und,
+                real_text_lens,
+                timestep,
+            )
         else:
             k_all = torch.cat([k_und, k], dim=1).contiguous()
             v_all = torch.cat([v_und, v], dim=1).contiguous()
@@ -738,6 +1009,50 @@ class Cosmos3CrossAttention(Attention):
             )
 
         return self.to_out[0](out)
+
+    def attend_causal(
+        self,
+        hidden_states: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        *,
+        kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
+    ) -> torch.Tensor:
+        """Attention over the K/V cache: the prompt and the history are read from it,
+        the chunk's own K/V are written to it. ``hidden_states`` is ``[1, S_rows, D]``,
+        this rank's shard with padding under sequence parallelism; ``kv`` carries the
+        chunk's real token count and its causal blocks. ``null_action_rows``, the
+        chunk's packing and the chunk token ``hidden_states`` starts at, says the
+        chunk's action rows are the null action: they keep their keys and attend, and
+        their values are zero, for this attention and in the cache. Returns the
+        attention output before the output projection."""
+        qkv = self.qkv_proj(hidden_states)  # [1, rows, (H + 2 H_kv) * D]
+        # One kernel: per-head RMSNorm of Q and K and rotate-half RoPE, in place.
+        self.apply_packed_qk_norm_rope(qkv, freqs_cos, freqs_sin)
+        if null_action_rows is not None:
+            packing, first = null_action_rows
+            packing.zero_action_rows(qkv, first, slice(qkv.shape[-1] - self.local_kv_dim, None))
+        # Views of the one projection output: a backend that takes packed QKV
+        # (trtllm-gen) recognizes them and reads that buffer as it is.
+        q, k, v = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)
+        return self._attn_impl(q, k, v, attention_mask=PredefinedAttentionMask.FULL, kv=kv)
+
+    def forward_causal(
+        self,
+        hidden_states: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        *,
+        kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
+    ) -> torch.Tensor:
+        """``attend_causal`` through the output projection."""
+        return self.to_out[0](
+            self.attend_causal(
+                hidden_states, freqs_cos, freqs_sin, kv=kv, null_action_rows=null_action_rows
+            )
+        )
 
 
 def _build_cosmos3_mlp(
@@ -754,6 +1069,7 @@ def _build_cosmos3_mlp(
             config=model_config,
             layer_idx=layer_idx,
             reduce_output=model_config.mapping.tp_size > 1,
+            split_gate_up=uses_static_fp8(model_config),
         )
     return MLP(
         hidden_size=hidden_size,
@@ -876,7 +1192,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
         v_und: torch.Tensor,
         freqs: Tuple[torch.Tensor, torch.Tensor],
         timestep=None,
-        real_text_lens: Optional[list[int]] = None,
+        real_text_lens: Optional[torch.Tensor | list[int]] = None,
+        global_generated_seq_len: Optional[int] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -890,6 +1207,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             freqs_sin=sin,
             timestep=timestep,
             real_text_lens=real_text_lens,
+            global_generated_seq_len=global_generated_seq_len,
         )
         hidden_states = residual + hidden_states
 
@@ -900,6 +1218,43 @@ class Cosmos3GenDecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
 
         return hidden_states
+
+    def forward_causal(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        freqs: Tuple[torch.Tensor, torch.Tensor],
+        *,
+        kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
+    ) -> torch.Tensor:
+        """``hidden_states`` is the layer's input already normalised by
+        ``input_layernorm``; ``residual`` is the residual stream, updated in place.
+        ``null_action_rows`` as in ``Cosmos3CrossAttention.attend_causal``. Returns the
+        MLP output, not yet added: the caller fuses that add with the next norm."""
+        cos, sin = freqs
+        attn = self.cross_attention.forward_causal(
+            hidden_states, cos, sin, kv=kv, null_action_rows=null_action_rows
+        )
+        B, S, D = attn.shape
+        self.post_attention_layernorm.fused_add_(attn.view(-1, D), residual.view(-1, D))
+        return self.mlp(attn.view(-1, D)).view(B, S, D)
+
+    def stage_kv_causal(
+        self,
+        hidden_states: torch.Tensor,
+        freqs: Tuple[torch.Tensor, torch.Tensor],
+        *,
+        kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
+    ) -> None:
+        """Write this layer's K/V of the chunk into the cache, for a forward whose
+        layer output nothing reads: no output projection, no MLP, no residual update.
+        ``hidden_states`` and ``null_action_rows`` as in ``forward_causal``."""
+        cos, sin = freqs
+        self.cross_attention.attend_causal(
+            hidden_states, cos, sin, kv=kv, null_action_rows=null_action_rows
+        )
 
 
 def _compute_default_rope_parameters(
@@ -995,9 +1350,14 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
             .expand(3, position_ids.shape[1], -1, 1)
             .to(x.device)
         )
-        position_ids_expanded = position_ids[:, :, None, :].float()  # shape (3, bs, 1, positions)
+        position_ids_expanded = position_ids[:, :, None, :]  # shape (3, bs, 1, positions)
 
-        freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(2, 3)
+        # The diffusers/transformers reference writes this outer product as
+        # `inv_freq @ position_ids`. That is a K=1 GEMM, and a GEMM may run in
+        # TF32, which cannot represent positions above 2048 and skews the
+        # rotary phase of late tokens. The broadcast multiply is the same
+        # arithmetic with no GEMM dispatch, so no precision mode applies.
+        freqs = (inv_freq_expanded * position_ids_expanded).transpose(2, 3)
         freqs = self.apply_interleaved_mrope(freqs, self.mrope_section)
         emb = torch.cat((freqs, freqs), dim=-1)
         cos = emb.cos() * self.attention_scaling
@@ -1065,11 +1425,11 @@ class Cosmos3LanguageModel(nn.Module):
 class Cosmos3VFMTransformer(BaseDiffusionModel):
     def __init__(self, model_config: DiffusionModelConfig):
         super().__init__(model_config)
-        self.temporal_compression_factor_declared = (
-            getattr(model_config.pretrained_config, "temporal_compression_factor", None) is not None
-        )
-        pretrained_config = apply_pretrained_config_compat_defaults(model_config.pretrained_config)
+        # Some exports omit a few schema fields; the checkpoint resolver's table fills them.
+        pretrained_config = fill_pretrained_config(model_config.pretrained_config)
         self.recipe = resolve_arch_recipe(pretrained_config)
+        # Installed in post_load_weights when the checkpoint is static FP8.
+        self.step_precision_controller: Optional[StepPrecisionController] = None
         self.audio_gen = getattr(pretrained_config, "sound_gen", False)
         self.action_gen = getattr(pretrained_config, "action_gen", False)
         # Config-fact alias kept for callers that predate action support.
@@ -1140,6 +1500,12 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         ulysses_size = vgm.ulysses_size if vgm else 1
         ring_size = vgm.ring_size if vgm else 1
         head_divisibility_factor = tp_size * ulysses_size
+        # K/V heads one rank's attention backend holds: tensor parallelism shards
+        # the projections, Ulysses splits what is left across its ranks.
+        self.cache_kv_heads = self.num_kv_heads // head_divisibility_factor
+        self._sim_rope: Optional[tuple] = None  # (key, (cos, sin)) of the current chunk shape
+        # (key, (cos, sin)) of the prompt tower's positions; the same for every prompt
+        self._prompt_rope: Optional[tuple] = None
 
         if (ulysses_size > 1 or tp_size > 1) and (
             self.num_attention_heads % head_divisibility_factor != 0
@@ -1155,6 +1521,19 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             # Ring parallelism is not compatible with Cosmos3 cross-attention.
             raise NotImplementedError(
                 "Ring parallelism is not supported for Cosmos3 cross-attention."
+            )
+
+        if uses_static_fp8(model_config) and vgm is not None and vgm.cp_size > 1:
+            # Static FP8 puts cross-attention on SEPARATE_QKV. TP, Ulysses,
+            # CFG, and parallel VAE compose with that layout (per-tensor scales
+            # are scalars and replicate across ranks), but the Attention2D
+            # sequence-sharded path has not been validated with separate
+            # projections. cp_size unifies ring and Attention2D; ring is
+            # already rejected above.
+            raise NotImplementedError(
+                "Static FP8 Cosmos3 does not support context parallelism "
+                f"(Attention2D/ring); got cp_size={vgm.cp_size}. Use TP, "
+                "Ulysses, or cfg parallelism, or the BF16 checkpoint."
             )
 
         self.language_model = Cosmos3LanguageModel(model_config, self.recipe)
@@ -1184,6 +1563,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         )
 
         self.cached_kv = None
+        self.cached_real_text_lens = None
+        self.cached_real_text_lens_host = None
+        self.cached_text_lengths_uniform = None
         self.cached_freqs_gen = None
         self.cached_freqs_gen_combined = None
         self.domain_ids_validated = False
@@ -1242,7 +1624,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         return x.reshape(B, T * Hp * Wp, p * p * C)
 
     def unpatchify(self, tokens: torch.Tensor, T: int, H: int, W: int) -> torch.Tensor:
-        """[B, T*Hp*Wp, p*p*C] -> [B, C, T, H, W], cropping padding if needed."""
+        """[B, T*Hp*Wp, p*p*C], or the same tokens one frame per row
+        [B, T, Hp*Wp, p*p*C], -> [B, C, T, H, W], cropping padding if needed."""
         B = tokens.shape[0]
         p = self.latent_patch_size
         C = self.latent_channel_size
@@ -1322,14 +1705,18 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, B, S_text]
         vis_pos_ids = torch.stack(vis_pos_list, dim=1).to(device)  # [3, B, S_vis]
 
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_und, sin_und = rotary_emb(_dummy, position_ids=text_pos_ids)
-        cos_gen, sin_gen = rotary_emb(_dummy, position_ids=vis_pos_ids)
-
-        freqs_und = (cos_und.unsqueeze(2), sin_und.unsqueeze(2))  # (B, S, 1, 128)
-        freqs_gen = (cos_gen.unsqueeze(2), sin_gen.unsqueeze(2))
+        freqs_und = self._rope_tables(text_pos_ids, dtype)  # (B, S, 1, 128)
+        freqs_gen = self._rope_tables(vis_pos_ids, dtype)
         return freqs_und, freqs_gen
+
+    def _rope_tables(
+        self, position_ids: torch.Tensor, dtype: torch.dtype
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Rotary cos/sin ``[B, S, 1, D]`` in ``dtype`` of the positions ``[3, B, S]``
+        (or ``[B, S]``: the same on the three axes), on the positions' device."""
+        like = torch.empty(0, dtype=dtype, device=position_ids.device)
+        cos, sin = self.language_model.rotary_emb(like, position_ids=position_ids)
+        return cos.unsqueeze(2), sin.unsqueeze(2)
 
     # -------------------------------------------------------------------------
     # Audio helpers
@@ -1371,10 +1758,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             audio_pos_list.append(s_pos)
 
         audio_pos_ids = torch.stack(audio_pos_list, dim=1).to(device)  # [3, B, T_audio]
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_a, sin_a = rotary_emb(_dummy, position_ids=audio_pos_ids)
-        return cos_a.unsqueeze(2), sin_a.unsqueeze(2)  # [B, T_audio, 1, head_dim]
+        return self._rope_tables(audio_pos_ids, dtype)  # [B, T_audio, 1, head_dim]
 
     def pack_audio_latents(self, audio_latents: torch.Tensor) -> torch.Tensor:
         """[B, audio_dim, T_audio] → [B, T_audio, audio_dim]."""
@@ -1416,10 +1800,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             action_pos_list.append(a_pos)
 
         action_pos_ids = torch.stack(action_pos_list, dim=1).to(device)
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_a, sin_a = rotary_emb(_dummy, position_ids=action_pos_ids)
-        return cos_a.unsqueeze(2), sin_a.unsqueeze(2)
+        return self._rope_tables(action_pos_ids, dtype)
 
     def pack_action(self, action_latents: torch.Tensor) -> torch.Tensor:
         if action_latents.ndim != 3:
@@ -1438,15 +1819,16 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         return tokens
 
     def register_cuda_graph_extra_key_fns(self, runner) -> None:
-        """Make the position-determining scalars part of the graph key.
+        """Make the scalars that change the computation part of the graph key.
 
-        The base key is tensor shapes only, but the rotary tables are built
-        from Python scalars that leave every shape unchanged: the frame rate,
-        the action clock, and the offset of the first action step. Two requests
-        differing only in these produce different positions at identical
-        shapes, so without them one captured graph would be replayed for both.
+        The base key is tensor shapes only, but some inputs to the computation
+        leave every shape unchanged. The rotary tables are built from Python
+        scalars: the frame rate, the action clock, and the offset of the first
+        action step. The step precision swaps each governed Linear's
+        quantization method between FP8 and 16-bit. Without these in the key,
+        one captured graph would be replayed for all of them.
         Each returns ``None`` when absent, which drops that part of the key --
-        a video-only request keys exactly as it did before.
+        a video-only request without a step policy keys on tensor shapes alone.
         """
         super().register_cuda_graph_extra_key_fns(runner)
 
@@ -1470,11 +1852,355 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             "action_start_frame_offset", _int_key("action_start_frame_offset")
         )
 
+        def _step_precision_key(*args, **kwargs):
+            # Read at call time: the controller is installed after the runner.
+            controller = self.step_precision_controller
+            return None if controller is None else controller.high_precision
+
+        runner.register_extra_key_fn("step_precision_a16", _step_precision_key)
+
     def reset_cache(self):
         self.cached_kv = None
+        self.cached_real_text_lens = None
+        self.cached_real_text_lens_host = None
+        self.cached_text_lengths_uniform = None
         self.cached_freqs_gen = None
         self.cached_freqs_gen_combined = None
+        self._sim_rope = None
         self.domain_ids_validated = False
+
+    def _run_gen_stack(
+        self,
+        hidden_gen: torch.Tensor,
+        freqs_gen: Tuple[torch.Tensor, torch.Tensor],
+        *,
+        timestep: torch.Tensor,
+        layer_text_lens: Any,
+        offload_context: Callable[[str], ContextManager],
+    ) -> torch.Tensor:
+        """Run the generator decoder stack and its final norm on the packed sequence.
+
+        Maps the full generation sequence ``[B, S_gen, D]`` (after the time
+        embedding and any extra-modality tokens) to the normalized sequence of
+        the same shape that the output projections read. Sequence-parallel
+        sharding and gathering happen inside, so input and output are always
+        the full sequence. Step-caching accelerators replace this method on the
+        instance to skip the stack.
+        """
+        S_gen = hidden_gen.shape[1]
+        hidden_gen = self.sharder.shard(hidden_gen, dim=1, pad_to_multiple=True)
+        cos, sin = freqs_gen
+        cos = self.sharder.shard(cos, dim=1, pad_to_multiple=True)
+        sin = self.sharder.shard(sin, dim=1, pad_to_multiple=True)
+        sharded_freqs_gen = (cos, sin)
+
+        with offload_context("generator"):
+            for i, layer in enumerate(self.gen_layers):
+                k_und, v_und = self.cached_kv[i]
+                if not self.sharder.is_active:
+                    hidden_gen = layer(
+                        hidden_gen,
+                        k_und,
+                        v_und,
+                        sharded_freqs_gen,
+                        timestep=timestep,
+                        real_text_lens=layer_text_lens,
+                    )
+                else:
+                    hidden_gen = layer(
+                        hidden_gen,
+                        k_und,
+                        v_und,
+                        sharded_freqs_gen,
+                        timestep=timestep,
+                        real_text_lens=layer_text_lens,
+                        global_generated_seq_len=S_gen,
+                    )
+
+        hidden_gen = self.sharder.gather(hidden_gen, dim=1, unpad_to=S_gen)
+
+        return self.norm_moe_gen(hidden_gen)
+
+    # -------------------------------------------------------------------------
+    # Sim: the chunked causal rollout
+    # -------------------------------------------------------------------------
+
+    @torch.no_grad()
+    def write_prompt_kv(
+        self,
+        kv_cache: BlockCausalKVCacheManager,
+        text_ids: torch.Tensor,
+        text_len: int,
+        tower_len: int,
+        offload_context: Callable[[str], ContextManager] = _noop_offload_context,
+    ) -> None:
+        """Run the reasoner tower and write every layer's K/V of the prompt at the start
+        of ``kv_cache``: this rank's heads. ``text_ids`` ``[1, S]`` holds the prompt's
+        ``text_len`` tokens first. The tower runs over ``tower_len`` positions, the
+        prompt followed by masked padding, so it has one shape for every prompt; it is
+        causal, so the padding does not change the prompt's rows, and only those are
+        written. The caller opens the cache with at least ``text_len`` pinned tokens
+        and commits them afterwards."""
+        if text_ids.shape[0] != 1:
+            raise ValueError("Cosmos3 Sim runs one video at a time.")
+        if not 0 < text_len <= min(text_ids.shape[1], tower_len):
+            raise ValueError(
+                f"prompt length {text_len} is outside the {text_ids.shape[1]} positions given "
+                f"or the {tower_len} the tower runs over"
+            )
+        if text_len > kv_cache.pin_tokens:
+            raise ValueError(
+                f"prompt of {text_len} tokens does not fit the {kv_cache.pin_tokens} pinned "
+                "tokens the cache was opened with"
+            )
+        device, dtype = text_ids.device, self.vae2llm.weight.dtype
+        ids = text_ids.new_zeros((1, tower_len))
+        ids[:, :text_len] = text_ids[:, :text_len]
+        mask = text_ids.new_zeros((1, tower_len))
+        mask[:, :text_len] = 1
+        key = (tower_len, device, dtype)
+        if self._prompt_rope is None or self._prompt_rope[0] != key:
+            # Text tokens count up from 0 on all three rotary axes.
+            position_ids = torch.arange(tower_len, device=device).unsqueeze(0)
+            self._prompt_rope = (key, self._rope_tables(position_ids, dtype))
+        with offload_context("reasoner"):
+            layers_kv = self.language_model(ids, mask, self._prompt_rope[1])
+        # The tower computes every head; this rank's cache holds the ones its attention
+        # keeps after the sequence-parallel exchange.
+        backend = self.gen_layers[0].cross_attention.attn
+        heads = backend.local_kv_heads if isinstance(backend, UlyssesAttention) else slice(None)
+        for layer, (k, v) in enumerate(layers_kv):
+            kv_cache.write_range(layer, 0, k[0, :text_len, heads], v[0, :text_len, heads])
+
+    @torch.no_grad()
+    def embed_action_rows(
+        self, action_latents: torch.Tensor, domain_runs: Sequence[Tuple[int, int]]
+    ) -> torch.Tensor:
+        """Action rows ``[1, N, action_dim]`` as generator tokens ``[1, N, hidden_size]``:
+        each row through the input projection of its embodiment, plus the action
+        modality embedding, without a time embedding. ``domain_runs`` gives the
+        embodiment of consecutive rows as ``(row_count, domain_id)`` pairs, in row
+        order, adding up to ``N``."""
+        if not self.action_gen:
+            raise ValueError("Cosmos3 Sim needs the transformer's action modules.")
+        rows = self.pack_action(action_latents)
+        if rows.shape[0] != 1:
+            raise ValueError("Cosmos3 Sim runs one video at a time.")
+        if rows.dtype != self.action_proj_in.dtype:
+            raise ValueError(
+                "Cosmos3 action latents must match the action projection dtype: "
+                f"latents={rows.dtype}, projection={self.action_proj_in.dtype}."
+            )
+        covered = sum(count for count, _ in domain_runs)
+        if covered != rows.shape[1]:
+            raise ValueError(f"embodiments given for {covered} of {rows.shape[1]} action rows")
+        hidden = torch.empty(
+            1, rows.shape[1], self.hidden_size, device=rows.device, dtype=rows.dtype
+        )
+        start = 0
+        for count, domain in domain_runs:
+            stop = start + count
+            self.action_proj_in.project_domain(
+                rows[0, start:stop], domain, out=hidden[0, start:stop]
+            )
+            start = stop
+        return hidden.add_(self.action_modality_embed)
+
+    def forward_causal(
+        self,
+        hidden_states: torch.Tensor,
+        raw_timestep: Optional[torch.Tensor],
+        *,
+        kv_cache: BlockCausalKVCacheManager,
+        first_frame: int,
+        text_len: int,
+        action_hidden: torch.Tensor,
+        clean_pass: bool = False,
+        null_actions: bool = False,
+        fps: float | None = None,
+        action_fps: float | None = None,
+        offload_context: Callable[[str], ContextManager] = _noop_offload_context,
+    ) -> Optional[TransformerOutput]:
+        """One forward of a chunk over the K/V cache.
+
+        ``hidden_states`` ``[1, C, n, H, W]`` are the chunk's ``n`` latent frames,
+        starting at absolute latent frame ``first_frame``; ``action_hidden``
+        ``[1, n * A, hidden_size]`` their action rows as tokens
+        (``embed_action_rows``), frame-major. Each frame is packed as its ``A``
+        action rows then its vision tokens.
+
+        A denoising forward (``clean_pass=False``) takes the scheduler's
+        ``raw_timestep`` ``[1]``, attends the whole chunk as one causal block over
+        the prompt and the history and returns the video velocity. The clean pass
+        runs the finished chunk without a time embedding (``raw_timestep`` is
+        ``None``) as one causal block per frame, so each frame's stored K/V saw only
+        frames up to itself, and returns ``None``: only the K/V it leaves in the
+        cache matter. The caller commits the chunk afterwards.
+
+        ``null_actions`` says the chunk's action rows are the null action: frame 0,
+        which has no action before it, or any frame of a request without an action
+        stream. In every layer such rows keep their keys and attend, and their values
+        are zero, both for the chunk's own attention and in the cache, whatever
+        ``action_hidden`` holds for them.
+        """
+        if hidden_states.shape[0] != 1:
+            raise ValueError("Cosmos3 Sim runs one video at a time.")
+        if not self.action_gen:
+            raise ValueError("Cosmos3 Sim needs the transformer's action modules.")
+        if clean_pass != (raw_timestep is None):
+            raise ValueError(
+                "Cosmos3 Sim: a denoising forward takes raw_timestep, a clean pass takes None."
+            )
+        T, H, W = hidden_states.shape[2:]
+        Hp, Wp, _, _ = self._pad_to_patch_size(H, W)
+        if action_hidden.shape[1] % T:
+            raise ValueError(
+                f"{action_hidden.shape[1]} action rows do not split over {T} latent frames"
+            )
+        if action_hidden.shape[2] != self.hidden_size or action_hidden.dtype != hidden_states.dtype:
+            raise ValueError(
+                f"Cosmos3 Sim action tokens must be [1, rows, {self.hidden_size}] in "
+                f"{hidden_states.dtype}, got {tuple(action_hidden.shape)} in {action_hidden.dtype}."
+            )
+        packing = FramePacking(T, action_hidden.shape[1] // T, Hp * Wp)
+
+        # fp32 tables: what the fused per-head norm+RoPE kernel reads.
+        cos, sin = self._sim_rope_tables(
+            packing,
+            (Hp, Wp),
+            first_frame,
+            text_len,
+            fps,
+            action_fps,
+            hidden_states.device,
+            torch.float32,
+        )
+        # Denoising attends the chunk as one causal block; the clean pass as one per frame.
+        kv = kv_cache.plan(packing.num_tokens, packing.tokens_per_frame if clean_pass else None)
+        out = self._forward_causal_core(
+            hidden_states,
+            raw_timestep,
+            cos,
+            sin,
+            action_hidden,
+            kv=kv,
+            packing=packing,
+            clean_pass=clean_pass,
+            null_actions=null_actions,
+            offload_context=offload_context,
+        )
+        if out is None:
+            return None
+        return TransformerOutput(video=out, image=out)
+
+    def _forward_causal_core(
+        self,
+        hidden_states: torch.Tensor,
+        raw_timestep: Optional[torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        action_hidden: torch.Tensor,
+        *,
+        kv: ForwardPlan,
+        packing: FramePacking,
+        clean_pass: bool,
+        null_actions: bool = False,
+        offload_context: Callable[[str], ContextManager] = _noop_offload_context,
+    ) -> Optional[torch.Tensor]:
+        """The device work of ``forward_causal``: everything after validation and the
+        rotary tables. Tensors in, the video velocity out (``None`` for the clean
+        pass), no host reads, so the pipeline can run it under a CUDA graph keyed on
+        the tensor shapes, the packing, the pass, ``null_actions`` and
+        ``kv.graph_key``."""
+        T, H, W = hidden_states.shape[2:]
+        hidden_vis = self.vae2llm(self.patchify(hidden_states, T, H, W))
+        if not clean_pass:
+            # Only noised tokens carry the timestep embedding. Action rows are
+            # conditioning on this path and the clean pass holds finished frames,
+            # so neither gets it.
+            with torch.autocast("cuda", enabled=True, dtype=torch.float32):
+                time_embed = self.time_embedder(raw_timestep * self.timestep_scale)
+            hidden_vis.add_(time_embed.to(hidden_vis.dtype).unsqueeze(1))
+        hidden = packing.interleave(hidden_vis, action_hidden)
+
+        num_tokens = packing.num_tokens
+        local = self.sharder.shard(hidden, dim=1, pad_to_multiple=True)
+        cos = self.sharder.shard(cos, dim=1, pad_to_multiple=True)
+        sin = self.sharder.shard(sin, dim=1, pad_to_multiple=True)
+        assert local is not None
+        # This rank's rows are the chunk's tokens from ``rank * rows`` on.
+        null_action_rows = (packing, self.sharder.rank * local.shape[1]) if null_actions else None
+
+        # The residual stream lives in ``residual``; ``x`` is the normalised input of
+        # the next sub-block. Each layer's output add and the following norm are one
+        # kernel, including the final norm.
+        residual = local.contiguous()
+        D = residual.shape[-1]
+        last = len(self.gen_layers) - 1
+        with offload_context("generator"):
+            x = self.gen_layers[0].input_layernorm.fused(residual.view(-1, D)).view_as(residual)
+            for i, layer in enumerate(self.gen_layers):
+                if clean_pass and i == last:
+                    # Nothing reads the last layer's output on a clean pass; the cache
+                    # still needs its K/V.
+                    layer.stage_kv_causal(x, (cos, sin), kv=kv, null_action_rows=null_action_rows)
+                    return None
+                x = layer.forward_causal(
+                    x, residual, (cos, sin), kv=kv, null_action_rows=null_action_rows
+                )
+                next_norm = (
+                    self.gen_layers[i + 1].input_layernorm if i < last else self.norm_moe_gen
+                )
+                next_norm.fused_add_(x.view(-1, D), residual.view(-1, D))
+        hidden = x
+
+        hidden = self.sharder.gather(hidden, dim=1, unpad_to=num_tokens)
+        if packing.num_frames == 1:
+            # One frame's vision rows are contiguous in the packed chunk.
+            tokens = self.llm2vae(packing.vision(hidden).flatten(1, 2))
+        else:
+            # The vision rows of several frames are not: the output projection runs over
+            # the packed chunk, action rows included (A of every A + P rows), and the
+            # vision rows of its output are read as a view, so no hidden row is copied.
+            tokens = packing.vision(self.llm2vae(hidden))
+        return self.unpatchify(tokens, T, H, W)
+
+    def _sim_rope_tables(
+        self,
+        packing: FramePacking,
+        grid: Tuple[int, int],
+        first_frame: int,
+        text_len: int,
+        fps: float | None,
+        action_fps: float | None,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Rotary cos/sin ``[1, S, 1, D]`` of a chunk, built once per chunk shape and
+        position: the denoising forwards and the clean pass share them."""
+        fps = fps if fps is not None else self.base_fps
+        action_fps = action_fps if action_fps is not None else fps
+        key = (packing, grid, first_frame, text_len, fps, action_fps, device, dtype)
+        if self._sim_rope is not None and self._sim_rope[0] == key:
+            return self._sim_rope[1]
+        ids = sim_rotary_positions(
+            packing,
+            first_frame=first_frame,
+            grid_h=grid[0],
+            grid_w=grid[1],
+            text_len=text_len,
+            temporal_modality_margin=self.unified_3d_mrope_temporal_modality_margin,
+            fps=fps,
+            action_fps=action_fps,
+            base_fps=self.base_fps,
+            temporal_compression_factor=self.temporal_compression_factor,
+            enable_fps_modulation=self.enable_fps_modulation,
+        )
+        # Pinned, so the copy is queued behind the previous chunk's work instead of the
+        # host waiting for it.
+        tables = self._rope_tables(async_tensor_h2d(ids.unsqueeze(1), ids.dtype, device), dtype)
+        self._sim_rope = (key, tables)
+        return tables
 
     def forward(
         self,
@@ -1555,8 +2281,6 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             )
         T, H, W = video_shape
         Hp, Wp, _, _ = self._pad_to_patch_size(H, W)
-        max_real_len = text_mask.sum(dim=1).max().item()
-        real_text_lens = text_mask.sum(dim=1).tolist()
 
         hidden_gen = self.vae2llm(self.patchify(hidden_states, T, H, W))
 
@@ -1586,8 +2310,19 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             hidden_gen = hidden_gen + time_embed.unsqueeze(1)
 
         if self.cached_kv is None:
+            self.cached_real_text_lens = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
+            real_text_lens_host = [int(length) for length in self.cached_real_text_lens.tolist()]
+            self.cached_real_text_lens_host = real_text_lens_host
+            self.cached_text_lengths_uniform = bool(real_text_lens_host) and all(
+                length == real_text_lens_host[0] for length in real_text_lens_host
+            )
+            max_real_len = int(self.cached_real_text_lens.max().item())
+            # Trim the tower inputs as views so its per-layer K/V outputs have
+            # the required length without copying every cached K/V tensor.
+            text_ids_for_cache = text_ids[:, :max_real_len]
+            text_mask_for_cache = text_mask[:, :max_real_len]
             freqs_und, freqs_gen = self._compute_rope_freqs(
-                text_mask,
+                text_mask_for_cache,
                 T,
                 Hp,
                 Wp,
@@ -1598,32 +2333,31 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 share_vision_temporal_positions=transfer_share_vision_temporal_positions,
             )
             with offload_context("reasoner"):
-                cached_kv_full = self.language_model(
-                    text_ids,
-                    text_mask,
+                self.cached_kv = self.language_model(
+                    text_ids_for_cache,
+                    text_mask_for_cache,
                     freqs_und,
                     timestep=timestep,
                 )
             self.cached_freqs_gen = freqs_gen
 
-            if self.sharder.is_active:
-                # Round max_real_len up to next multiple of sharder.size.
-                # At most size-1 extra positions, negligible softmax dilution.
-                val = (self.sharder.size - max_real_len % self.sharder.size) % self.sharder.size
-                S_text_shard_total = int(max_real_len) + val
-
-                self.cached_kv = []
-                for k, v in cached_kv_full:
-                    k = k[:, :S_text_shard_total].clone()
-                    v = v[:, :S_text_shard_total].clone()
-                    if val > 0:
-                        k[:, int(max_real_len) :] = 0
-                        v[:, int(max_real_len) :] = 0
-                    self.cached_kv.append(
-                        (self.sharder.shard(k, dim=1), self.sharder.shard(v, dim=1))
-                    )
-            else:
-                self.cached_kv = cached_kv_full
+        if self.cached_real_text_lens is None:
+            raise RuntimeError("Cosmos3 text lengths are missing from the K/V cache.")
+        if self.cached_real_text_lens_host is None:
+            raise RuntimeError("Cosmos3 host text lengths are missing from the K/V cache.")
+        if self.cached_text_lengths_uniform is None:
+            raise RuntimeError("Cosmos3 text-length uniformity is missing from the K/V cache.")
+        real_text_lens = self.cached_real_text_lens
+        # The text cache is already trimmed to this shared length, so both
+        # unsharded and sequence-parallel paths can stay fully compiled.
+        if self.cached_text_lengths_uniform:
+            layer_text_lens = None
+        elif self.sharder.is_active:
+            layer_text_lens = real_text_lens
+        else:
+            # Keep the unsharded per-sample loop traceable under fullgraph=True,
+            # matching the pre-fix behavior without per-step device syncs.
+            layer_text_lens = self.cached_real_text_lens_host
 
         # --- Extra modality token injection (mutually exclusive: action, audio or control) ---
         T_vid_tokens = hidden_gen.shape[1]  # T * Hp * Wp
@@ -1739,39 +2473,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             freqs_gen_combined = self.cached_freqs_gen
         # --------------------------------------------------------------------------
 
-        S_gen = hidden_gen.shape[1]
-        hidden_gen = self.sharder.shard(hidden_gen, dim=1, pad_to_multiple=True)
-        cos, sin = freqs_gen_combined
-        cos = self.sharder.shard(cos, dim=1, pad_to_multiple=True)
-        sin = self.sharder.shard(sin, dim=1, pad_to_multiple=True)
-        freqs_gen = (cos, sin)
-
-        with offload_context("generator"):
-            for i, layer in enumerate(self.gen_layers):
-                k_und, v_und = self.cached_kv[i]
-                if not self.sharder.is_active:
-                    k_und = k_und[:, :max_real_len]
-                    v_und = v_und[:, :max_real_len]
-                    hidden_gen = layer(
-                        hidden_gen,
-                        k_und,
-                        v_und,
-                        freqs_gen,
-                        timestep=timestep,
-                        real_text_lens=real_text_lens,
-                    )
-                else:
-                    hidden_gen = layer(
-                        hidden_gen,
-                        k_und,
-                        v_und,
-                        freqs_gen,
-                        timestep=timestep,
-                    )
-
-        hidden_gen = self.sharder.gather(hidden_gen, dim=1, unpad_to=S_gen)
-
-        hidden_gen = self.norm_moe_gen(hidden_gen)
+        hidden_gen = self._run_gen_stack(
+            hidden_gen,
+            freqs_gen_combined,
+            timestep=timestep,
+            layer_text_lens=layer_text_lens,
+            offload_context=offload_context,
+        )
 
         # --- Decode video velocity ------------------------------------------------
         video_vel = self.unpatchify(
@@ -1805,148 +2513,30 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         )
 
     def load_weights(self, weights: dict) -> None:
-        """Load weights with key remapping from Cosmos3-Nano / Diffusers checkpoints.
+        """Load a Cosmos3 diffusion-transformer checkpoint, including Edge-FP8.
 
         Expects tensor names as in ``diffusion_pytorch_model.safetensors.index.json``
-        (e.g. ``layers.{i}.self_attn.to_q.weight``, ``proj_in.weight``).
-        Maps UND vs GEN blocks into this module's layout (causal self-attn vs cross-attn + MLPs).
+        (e.g. ``layers.{i}.self_attn.to_q.weight``, ``proj_in.weight``). A missing
+        required weight raises ``ValueError``. An unrecognized key is logged and
+        left unloaded.
         """
         remapped = {}
-        skip_prefixes = (
-            "lm_head.",
-            "action_pos_embed.",
-        )
         skipped_keys = []
 
         for key, value in weights.items():
-            k = key
-
-            # Normalize a leading "model." prefix up front so every skip and
-            # remap below matches whether or not the checkpoint namespaces
-            # top-level tensors (e.g. "model.audio_proj_in.weight") under
-            # "model.".
-            if k.startswith("model."):
-                k = k[len("model.") :]
-
-            if k.startswith(skip_prefixes):
-                skipped_keys.append(k)
+            action, mapped = remap_cosmos3_checkpoint_key(key)
+            if action == "quantizer":
                 continue
-
-            if k.startswith("proj_in."):
-                remapped[k.replace("proj_in.", "vae2llm.", 1)] = value
+            if action == "skip":
+                skipped_keys.append(mapped)
                 continue
-
-            if k.startswith("proj_out."):
-                remapped[k.replace("proj_out.", "llm2vae.", 1)] = value
+            if action == "unmatched":
+                if mapped.startswith("layers."):
+                    logger.warning(f"Unmatched layer key: {key}")
+                else:
+                    logger.warning(f"Skipping unknown checkpoint key: {key}")
                 continue
-
-            if k.startswith("audio_proj_in."):
-                remapped[k.replace("audio_proj_in.", "audio2llm.", 1)] = value
-                continue
-
-            if k.startswith("audio_proj_out."):
-                remapped[k.replace("audio_proj_out.", "llm2audio.", 1)] = value
-                continue
-
-            if k.startswith("audio_modality_embed"):
-                remapped[k] = value
-                continue
-
-            if k.startswith("action_modality_embed"):
-                remapped[k] = value
-                continue
-
-            if k.startswith("action_proj_in.") or k.startswith("action_proj_out."):
-                remapped[k] = value
-                continue
-
-            if k.startswith("time_embedder.linear"):
-                k = k.replace("time_embedder.linear_1.", "time_embedder.mlp.linear_1.")
-                k = k.replace("time_embedder.linear_2.", "time_embedder.mlp.linear_2.")
-                remapped[k] = value
-                continue
-
-            # embed_tokens → language_model.*
-            if k.startswith("embed_tokens."):
-                remapped[f"language_model.{k}"] = value
-                continue
-
-            # Und final norm: normalizes the und hidden state consumed only by
-            # lm_head; the generation path uses per-layer und K/V exclusively.
-            if k.startswith("norm."):
-                skipped_keys.append(k)
-                continue
-
-            # norm_moe_gen stays at top level
-            if k.startswith("norm_moe_gen."):
-                remapped[k] = value
-                continue
-
-            if not k.startswith("layers."):
-                logger.warning(f"Skipping unknown checkpoint key: {key}")
-                continue
-
-            parts = k.split(".", 2)  # ['layers', '{i}', '{rest}']
-            layer_idx = parts[1]
-            rest = parts[2]
-
-            # UND (language_model) prefix
-            und_lp = f"language_model.layers.{layer_idx}"
-            # GEN prefix
-            gen_lp = f"gen_layers.{layer_idx}"
-
-            # --- UND attention → language_model.layers.{i}.self_attn.* ---
-            attn_und_map = {
-                "self_attn.to_q.": f"{und_lp}.self_attn.to_q.",
-                "self_attn.to_k.": f"{und_lp}.self_attn.to_k.",
-                "self_attn.to_v.": f"{und_lp}.self_attn.to_v.",
-                "self_attn.to_out.": f"{und_lp}.self_attn.to_out.0.",
-                "self_attn.norm_q.": f"{und_lp}.self_attn.norm_q.",
-                "self_attn.norm_k.": f"{und_lp}.self_attn.norm_k.",
-                "self_attn.k_norm_und_for_gen.": f"{und_lp}.self_attn.k_norm_und_for_gen.",
-            }
-
-            # --- GEN attention → gen_layers.{i}.cross_attention.* ---
-            attn_gen_map = {
-                "self_attn.add_q_proj.": f"{gen_lp}.cross_attention.to_q.",
-                "self_attn.add_k_proj.": f"{gen_lp}.cross_attention.to_k.",
-                "self_attn.add_v_proj.": f"{gen_lp}.cross_attention.to_v.",
-                "self_attn.to_add_out.": f"{gen_lp}.cross_attention.to_out.0.",
-                "self_attn.norm_added_q.": f"{gen_lp}.cross_attention.norm_q.",
-                "self_attn.norm_added_k.": f"{gen_lp}.cross_attention.norm_k.",
-            }
-
-            # --- Norms ---
-            norm_map = {
-                "input_layernorm.": f"{und_lp}.input_layernorm.",
-                "post_attention_layernorm.": f"{und_lp}.post_attention_layernorm.",
-                "input_layernorm_moe_gen.": f"{gen_lp}.input_layernorm.",
-                "post_attention_layernorm_moe_gen.": f"{gen_lp}.post_attention_layernorm.",
-            }
-
-            # --- MLPs ---
-            mlp_map = {
-                "mlp.gate_proj.": f"{und_lp}.mlp.gate_proj.",
-                "mlp.up_proj.": f"{und_lp}.mlp.up_proj.",
-                "mlp.down_proj.": f"{und_lp}.mlp.down_proj.",
-                "mlp_moe_gen.gate_proj.": f"{gen_lp}.mlp.gate_proj.",
-                "mlp_moe_gen.up_proj.": f"{gen_lp}.mlp.up_proj.",
-                "mlp_moe_gen.down_proj.": f"{gen_lp}.mlp.down_proj.",
-            }
-
-            matched = False
-            for mapping in [attn_gen_map, attn_und_map, norm_map, mlp_map]:
-                for pattern, replacement in mapping.items():
-                    if rest.startswith(pattern):
-                        suffix = rest[len(pattern) :]
-                        remapped[replacement + suffix] = value
-                        matched = True
-                        break
-                if matched:
-                    break
-
-            if not matched:
-                logger.warning(f"Unmatched layer key: {key}")
+            remapped[mapped] = value
 
         # --- Load using DynamicLinearWeightLoader (handles QKV/gate_up fusion + quantization) ---
         params_map = {
@@ -2050,3 +2640,78 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         for _, module in self.named_modules():
             if isinstance(module, Linear) or isinstance(module, Qwen3VLTextRMSNorm):
                 module.post_load_weights()
+
+        # Second pass: GatedMLP and Attention validate invariants across their
+        # own projections, so they must run after those projections finalize.
+        # named_modules() yields parents before children, so folding this into
+        # the loop above would check the scales too early.
+        for _, module in self.named_modules():
+            if isinstance(module, (GatedMLP, Attention)):
+                module.post_load_weights()
+
+        self._maybe_install_step_precision()
+
+    def _maybe_install_step_precision(self) -> None:
+        """Honor the checkpoint's ``diffusion_step_policy``, if it declares one.
+
+        Runs last: the wrapper only ever needs to dispatch ``apply``, and the
+        projections must already be finalized. The policy is the checkpoint's
+        to state -- it ships only with the builds whose calibration needs it --
+        so there is no default to apply when it is absent, and no knob here to
+        turn it on for a checkpoint that did not ask.
+
+        Only static FP8 qualifies: under dynamic quantization the scale is
+        derived per call, so there is no calibration mismatch to avoid.
+        """
+        policy = parse_diffusion_step_policy(
+            getattr(self.model_config.pretrained_config, "quantization_config", None)
+        )
+        if policy is None:
+            return
+        if not uses_static_fp8(self.model_config):
+            logger.warning(
+                "Checkpoint declares a diffusion_step_policy but this run is not static "
+                "per-tensor FP8, so the policy does not apply and is ignored."
+            )
+            return
+
+        self.step_precision_controller = StepPrecisionController(
+            first_steps=policy.first_steps,
+            last_steps=policy.last_steps,
+        )
+        # The generation tower follows the step windows. The reasoner's
+        # precision is stated outright: it runs once per request, on whichever
+        # transformer call builds its KV cache, so deriving it from a step index
+        # would match the policy only by coincidence.
+        wrapped = install_step_precision([self.gen_layers], self.step_precision_controller)
+        if policy.reasoner_high_precision:
+            wrapped += install_step_precision(
+                [self.language_model.layers], self.step_precision_controller, always_high=True
+            )
+        if wrapped == 0:
+            logger.warning(
+                "Checkpoint declares a diffusion_step_policy, but no static-FP8 linears "
+                "were found to wrap; every step will run fully quantized."
+            )
+            self.step_precision_controller = None
+            return
+        logger.info(
+            f"Cosmos3 diffusion_step_policy: {wrapped} FP8 linears wrapped; first "
+            f"{policy.first_steps} and last {policy.last_steps} denoising steps run with "
+            f"BF16 activations, reasoner "
+            f"{'always BF16' if policy.reasoner_high_precision else 'native'}."
+        )
+
+    def set_denoising_step(self, step_index: int, num_steps: int) -> None:
+        """Select this step's activation precision, before any transformer call.
+
+        Called once per denoising step so a step's conditional and
+        unconditional CFG branches cannot disagree.
+        """
+        if self.step_precision_controller is not None:
+            self.step_precision_controller.set_step(step_index, num_steps)
+
+    def reset_denoising_step(self) -> None:
+        """Drop per-request precision state so it cannot leak into the next request."""
+        if self.step_precision_controller is not None:
+            self.step_precision_controller.reset()

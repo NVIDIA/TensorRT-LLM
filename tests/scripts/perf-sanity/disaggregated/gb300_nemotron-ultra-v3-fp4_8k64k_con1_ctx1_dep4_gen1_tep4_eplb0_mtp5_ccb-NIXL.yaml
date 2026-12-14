@@ -49,7 +49,7 @@ environment:
   trtllm_repo: ''
   build_wheel: false
   work_dir: <full_path_to_work_dir>
-  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TRTLLM_ENABLE_PDL=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_PURGE_DELAY=0
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TRTLLM_ENABLE_PDL=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_PURGE_DELAY=0 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3 TRTLLM_USE_MAMBA_REPLAY=1
   server_env_var: TRTLLM_SERVER_DISABLE_GC=1
 profiling:
@@ -80,7 +80,6 @@ worker_config:
       backend: TRTLLM
       use_low_precision_moe_combine: true
     cache_transceiver_config:
-      max_tokens_in_buffer: 8448
       kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON
@@ -112,7 +111,6 @@ worker_config:
       backend: CUTEDSL
       max_num_tokens: 65536
     cache_transceiver_config:
-      max_tokens_in_buffer: 8448
       kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON

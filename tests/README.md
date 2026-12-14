@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # How to run TRT-LLM tests
 
 ## 1. Unit test (Python)
@@ -55,7 +60,7 @@ pip install -r requirements-dev.txt
 cd tests/integration/defs
 
 # example 1: run a case
-pytest "accuracy/test_llm_api_pytorch.py::TestLlama3_1_8B::test_auto_dtype"
+pytest "accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_dummy_load_format"
 
 # example 2: run a test list
 pytest --rootdir . --test-list=<a txt file contains on test case per line>
@@ -76,16 +81,26 @@ pytest -k llmapi --co -q
 You can set the output directory for logs/runtime data using the --output-dir flag.
 For more options, refer to pytest --help, paying attention to Custom options added for TRT-LLM.
 
+### Optional media dependencies
+
+Video multimodal and VisualGen tests need optional packages that are not part of
+the default install (OpenCV, and for VisualGen also PyAV / ffmpeg).
+
+If these are already installed, tests proceed without further action. Otherwise
+set the following to auto-install missing packages:
+
+```bash
+export TRTLLM_AUTO_INSTALL_MEDIA_DEPS=1
+```
+
+When set, an autouse session fixture installs `opencv-python-headless` if needed,
+and VisualGen fixtures additionally install `av` and `ffmpeg` if needed. If the
+packages are missing and the flag is unset, those fixtures fail with an install
+hint.
+
 ### Common issues:
 
-1. `trtllm-build: not found`
-
-    Many of the test cases use `trtllm-build` command to build engines.
-    If you meet the error of `trtllm-build: not found`, you should add the `trtllm-build` path into your `PATH` env before launchig pytest. Normally if you install trtllm in the `$HOME/.local` or use `pip install -e ./` to install trtllm in-place, the trtllm-build command should be located in `$HOME/.local/bin`.
-
-    Thus you should do `export PATH=$HOME/.local/bin:$PATH` before running the pytest
-
-2. The `LLM_MODELS_ROOT` is not set correctly
+1. The `LLM_MODELS_ROOT` is not set correctly
 
     ```bash
         AssertionError: ...llm-models/gpt2-medium does not exist, and fail_if_path_is_invalid is True, please check the cache directory
@@ -102,10 +117,9 @@ For more options, refer to pytest --help, paying attention to Custom options add
 
 TRT-LLM C++ runtime tests are using [google-test](https://github.com/google/googletest) framework, and Pytest is used to run sets of these tests.
 
-The C++ runtime relies on TRT-LLM python frontend to generate engines as test data, so there are scripts to generate the engines in the C++ test [resources directory](../cpp/tests/resources/).
-Pytest calls these scripts from fixtures prior to launching the test cases.
-
-Details on usage of the resources scripts can be found in the [C++ Test document](../cpp/tests/README.md).
+The current C++ unit tests exercise shared runtime components and kernels. They are launched by
+[`test_unit_tests.py`](integration/defs/cpp/test_unit_tests.py).
+The targets are defined in [`cpp/tests/CMakeLists.txt`](../cpp/tests/CMakeLists.txt).
 
 ## 4. Performance regression test
 
@@ -133,7 +147,7 @@ The priority is A10 > A30 > L40S > A100 > H100 > B200.
 
 ## 2. Add an integration test
 
-Integrations tests usually run entire workflow, containing checkpoint converting, engine building and evaluating, to check functional and accuracy.
+Integration tests exercise model loading, inference, serving, and evaluation to check functionality and accuracy. Tests requiring model weights need GPU access and a valid `LLM_MODELS_ROOT`.
 
 Integration tests are stored in [`integration/defs`](./integration/defs). In particular, please see [`integration/defs/accuracy`](./integration/defs/accuracy) for more detailed guidance to add accuracy tests.
 
@@ -148,8 +162,8 @@ Mark a unit test that does not require a GPU to run with `@pytest.mark.cpu_only`
 For legacy and case management reason, the CI doesn't run unit tests directly. It uses a bridge to map multiple unit test cases into one integration test case, and manages these bridged cases.
 The bridge is implemented in `integration/defs/test_unittests.py` and `pytest_generate_tests` function in `tests/integration/defs/conftest.py`.
 
-In `integration/test_lists/test-db`, cases with prefix `unittest/` are treated as unit test bridges. Each of them generates an instance of `test_unittests_v2` which executes a `pytest` subprocess in `tests/unittest` directory.
-The entire line will be passed as commandline arguments of `pytest` subprocess.
+In `integration/test_lists/test-db`, cases with prefix `unittest/` are treated as unit test bridges. Each of them generates an instance of `test_unittests_v2` which executes a `pytest` subprocess in the `tests` directory.
+The bridge passes the selected entry's arguments after test-list metadata preprocessing and combines any entry-level `-m` expression with the stage's unit-test marker filter.
 
 For example, `unittest/trt/attention/test_gpt_attention.py -k "partition0"` is equivalent to `cd tests; pytest unittest/trt/attention/test_gpt_attention.py -k "partition0"`.
 
@@ -168,6 +182,10 @@ pytest unittest/an_existing_file.py -m "part0 and gpu2" # run some cases in a fi
 For example, you may want to add `pytest unittest/an_existing_file.py -k "some_keyword or another_keyword"`, but there is already `pytest unittest/an_existing_file.py -k "not third_keyword"` which covers your filter.
 
 3. Choose a suitable CI stage and add a line to the corresponding test list config. For example, adding `unittest/an_existing_file.py -k "some_keyword or another_keyword"` to `tests/integration/test_lists/test-db/l0_a10.yml`.
+
+For CPU and GPU registration or batching changes, follow the
+[test registration and batching guidance](integration/test_lists/AGENTS.md#test-registration-and-batching),
+including effective collection, worker-count, isolation and GPU-memory checks.
 
 ## 4. Run a CI stage locally
 
@@ -242,7 +260,7 @@ To set a timeout for specific long-running test cases, follow these steps:
 
 ## 6. Set isolated execution for cases individually
 
-Some test cases may experience intermittent failures due to resource conflicts, memory leaks, or state pollution when run together with other tests. The `ISOLATION` marker ensures these cases run in a separate pytest process, avoiding such issues.
+Some test cases may experience intermittent failures due to resource conflicts, memory leaks, or state pollution when run together. In CI, `ISOLATION` runs each marked test-list entry in a separate outer pytest process. For a `unittest/` entry, its inner cases still follow the bridge's worker policy and can share worker state; this marker does not isolate every inner case or disable inner parallelism.
 
 ### When to use the `ISOLATION` marker:
 - Tests that modify global state or environment variables
@@ -284,6 +302,6 @@ Multiple markers can be combined for the same test case using commas. Both forma
 
 ### Important Notes:
 - **TIMEOUT**: Ensures the test terminates if it exceeds the specified time limit (in minutes). Useful for preventing stuck tests from blocking the pipeline.
-- **ISOLATION**: Runs the test in a separate pytest process to avoid resource conflicts and state pollution. Use sparingly as it increases execution time.
+- **ISOLATION**: Runs the test-list entry in a separate outer pytest process. Preserve required boundaries, and validate inner worker behavior when batching unit tests. Use sparingly as it increases process startup cost.
 - Ensure there is **at least one space** before and after each marker keyword
 - Both markers are case-sensitive and must be written exactly as `TIMEOUT` and `ISOLATION`

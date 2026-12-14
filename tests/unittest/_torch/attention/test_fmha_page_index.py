@@ -1,12 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import ast
-import inspect
-import textwrap
-from collections.abc import Callable
-from types import SimpleNamespace
-from typing import TypeAlias
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -17,42 +12,23 @@ from tensorrt_llm._torch.attention.backends.fmha import (
 from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
-    _get_multi_ctas_kv_counter_size,
 )
-from tensorrt_llm._torch.attention.backends.fmha.interface import _CuteDslMlaStagingKey
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
+from tensorrt_llm._torch.attention.backends.fmha.utils import get_multi_ctas_kv_counter_size
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 
-class _AttentionStub:
-    def __init__(
-        self,
-        *,
-        is_mla_enable: bool,
-        has_fp8_kv_cache: bool,
-        flashinfer_mla_backend: str | None = None,
-        local_layer_idx: int = 0,
-    ) -> None:
-        self.is_mla_enable = is_mla_enable
-        self.has_fp8_kv_cache = has_fp8_kv_cache
-        self.flashinfer_mla_backend = flashinfer_mla_backend
-        self.kv_lora_rank = 512 if is_mla_enable else None
-        self.head_dim = 576
-        self.v_head_dim = 512 if is_mla_enable else None
-        self.local_layer_idx = local_layer_idx
-
-
-_MlaBackendPolicy: TypeAlias = Callable[[str, SimpleNamespace, int], str]
-
-
-def test_flashinfer_uses_v2_page_index_upper_bound_directly() -> None:
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("per_layer", [False, True])
+@pytest.mark.parametrize("expansion", [1, 2])
+def test_flashinfer_uses_v2_page_index_upper_bound(per_layer: bool, expansion: int) -> None:
     calls: list[tuple[int, object]] = []
     bounds = iter((97, 101))
 
@@ -61,7 +37,11 @@ def test_flashinfer_uses_v2_page_index_upper_bound_directly() -> None:
         return next(bounds)
 
     manager = object.__new__(KVCacheManagerV2)
-    manager.impl = SimpleNamespace(get_page_index_upper_bound=get_page_index_upper_bound)
+    manager._use_per_layer_page_tables = per_layer
+    manager.impl = SimpleNamespace(
+        get_page_index_upper_bound=get_page_index_upper_bound,
+        get_page_index_converter=lambda *_: SimpleNamespace(layer_offset=4, expansion=expansion),
+    )
     fmha = object.__new__(FlashInferTrtllmGenFmha)
     fmha.kv_factor = 2
     fmha._v1_total_num_blocks_cache = None
@@ -72,8 +52,9 @@ def test_flashinfer_uses_v2_page_index_upper_bound_directly() -> None:
         host_kv_cache_pool_mapping=None,
     )
 
-    assert fmha._get_total_num_blocks(metadata) == 97
-    assert fmha._get_total_num_blocks(metadata) == 101
+    offset = 4 * expansion if per_layer else 0
+    assert fmha._get_total_num_blocks(metadata) == 97 + offset
+    assert fmha._get_total_num_blocks(metadata) == 101 + offset
     assert calls == [(7, Role.KEY), (7, Role.KEY)]
 
 
@@ -130,13 +111,13 @@ def test_multi_ctas_kv_counter_size_covers_beam_expanded_batch() -> None:
     # product clears the multi-processor floor, so pick a case that does.
     num_heads, batch, beam, sm_count = 6, 16, 2, 148
     needed = num_heads * batch * beam * torch.int32.itemsize
-    assert _get_multi_ctas_kv_counter_size(num_heads, batch, sm_count) < needed
-    assert _get_multi_ctas_kv_counter_size(num_heads, batch * beam, sm_count) >= needed
+    assert get_multi_ctas_kv_counter_size(num_heads, batch, sm_count) < needed
+    assert get_multi_ctas_kv_counter_size(num_heads, batch * beam, sm_count) >= needed
 
 
 def test_multi_ctas_kv_counter_size_keeps_multi_processor_floor() -> None:
     num_heads, batch, sm_count = 6, 1, 148
-    assert _get_multi_ctas_kv_counter_size(num_heads, batch, sm_count) >= (
+    assert get_multi_ctas_kv_counter_size(num_heads, batch, sm_count) >= (
         sm_count * torch.int32.itemsize
     )
 
@@ -161,7 +142,7 @@ def test_prepare_workspace_sizes_counter_for_max_num_sequences(
 
     monkeypatch.setattr(
         "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen."
-        "_get_multi_ctas_kv_counter_size",
+        "get_multi_ctas_kv_counter_size",
         check_counter_size_args,
     )
 
@@ -259,7 +240,7 @@ def test_flashinfer_generation_uses_phase_batch_size_for_padded_cross_batch(
         fwd=forward_args,
         workspace=torch.empty(0, dtype=torch.uint8),
         qkv_input=torch.empty((batch_size, 2, 4)),
-        context_buf=output,
+        output=output,
         sequence_lengths=torch.ones(batch_size, dtype=torch.int32),
         input_seq_length=1,
         num_tokens=batch_size,
@@ -279,6 +260,10 @@ def test_flashinfer_generation_uses_phase_batch_size_for_padded_cross_batch(
         _use_fp8_context_fmha=lambda _output, _input_type: False,
         _get_multi_ctas_kv_counter_buffer=lambda: None,
     )
+    fmha._run_generation_preprocess = MethodType(
+        FlashInferTrtllmGenFmha._run_generation_preprocess, fmha
+    )
+    fmha._run_generation_decode = MethodType(FlashInferTrtllmGenFmha._run_generation_decode, fmha)
 
     FlashInferTrtllmGenFmha.run_generation(fmha, params)
 
@@ -286,28 +271,91 @@ def test_flashinfer_generation_uses_phase_batch_size_for_padded_cross_batch(
     assert len(decode_calls) == 1
 
 
-def test_flashinfer_cute_dsl_mla_backend_rejects_fp8_kv_cache() -> None:
-    attn = _AttentionStub(
-        is_mla_enable=True,
-        has_fp8_kv_cache=True,
-        flashinfer_mla_backend="cute-dsl",
-    )
-
-    with pytest.raises(ValueError, match="does not support FP8 KV cache"):
-        FlashInferTrtllmGenFmha(attn)
-
-
-@pytest.mark.parametrize("configured_backend", ["cute-dsl", "trtllm-gen"])
-def test_standalone_cute_dsl_mla_defers_to_explicit_flashinfer_backend(
-    configured_backend: str,
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("local_layer_idx", [0, 1])
+def test_cute_dsl_mla_v2_per_layer_indices_read_correct_pages(
+    monkeypatch: pytest.MonkeyPatch, local_layer_idx: int
 ) -> None:
-    attn = _AttentionStub(
-        is_mla_enable=True,
-        has_fp8_kv_cache=False,
-        flashinfer_mla_backend=configured_backend,
+    """Per-layer indices and layer-origin buffers must select the same physical page."""
+    page_size, latent_dim, rope_dim = 2, 2, 2
+    layer_idx = 16 + local_layer_idx
+    physical_pool = (
+        torch.arange(10, dtype=torch.bfloat16)
+        .view(10, 1, 1, 1, 1)
+        .expand(-1, 1, page_size, 1, latent_dim + rope_dim)
+        .contiguous()
     )
+    # Two MLA target layers share a pool. Mixed target/draft layouts use
+    # per-layer tables: slot 3 maps to physical pages 6 and 7 for these layers.
+    block_offsets = torch.tensor(
+        [[[[6, BAD_PAGE_INDEX]]], [[[7, BAD_PAGE_INDEX]]]], dtype=torch.int32
+    )
+    original_offsets = block_offsets.clone()
+    # V2 wraps the shifted raw pointer as storage origin; a slice alone would
+    # retain the full pool's storage and let an incorrect rebase hide the bug.
+    layer_buffer = physical_pool[local_layer_idx:].clone()
 
-    assert not CuteDslMlaFmha.is_available(attn)
+    def get_buffers(requested_layer_idx: int) -> torch.Tensor:
+        assert requested_layer_idx == layer_idx
+        return layer_buffer
+
+    def get_page_index_converter(requested_local_idx: int, role: object) -> SimpleNamespace:
+        assert (requested_local_idx, role) == (local_layer_idx, Role.KEY)
+        return SimpleNamespace(layer_offset=local_layer_idx)
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager._use_per_layer_page_tables = True
+    manager.layer_offsets = {16: 0, 17: 1}
+    manager.get_buffers = get_buffers
+    manager.impl = SimpleNamespace(get_page_index_converter=get_page_index_converter)
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_cache_block_offsets=block_offsets,
+        host_kv_cache_pool_mapping=torch.tensor([[0, 0], [1, 0]], dtype=torch.int32),
+        num_contexts=0,
+        max_num_requests=1,
+        helix_position_offsets=None,
+    )
+    attn = SimpleNamespace(
+        layer_idx=layer_idx,
+        get_local_layer_idx=lambda meta: meta.kv_cache_manager.layer_offsets[layer_idx],
+        num_heads=1,
+        kv_lora_rank=latent_dim,
+        qk_rope_head_dim=rope_dim,
+        qk_nope_head_dim=latent_dim,
+        q_scaling=1.0,
+    )
+    q = torch.zeros((1, 1, latent_dim + rope_dim), dtype=torch.bfloat16)
+    output = torch.empty((1, 1, latent_dim), dtype=torch.bfloat16)
+    params = FmhaParams(
+        attn=attn,
+        meta=metadata,
+        fwd=AttentionForwardArgs(
+            output=output, attention_input_type=AttentionInputType.generation_only
+        ),
+        workspace=torch.empty(0, dtype=torch.uint8),
+        sequence_lengths=torch.tensor([page_size], dtype=torch.int32),
+        tokens_per_block=page_size,
+        num_requests=1,
+    )
+    pages_read: list[torch.Tensor] = []
+
+    def read_page(q_latent, q_rope, c_latent, c_rope, page_table, *args) -> None:
+        assert page_table[1, 0].item() == BAD_PAGE_INDEX
+        page = page_table[0, 0].item()
+        pages_read.append(torch.cat((c_latent[:, :, page], c_rope[:, :, page]), dim=1))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "cute_dsl_mla_decode_fp16_blackwell", read_page, raising=False
+    )
+    monkeypatch.setattr(CuteDslMlaFmha, "_required_workspace_size", staticmethod(lambda *args: 0))
+    monkeypatch.setattr(CuteDslMlaFmha, "_split_kv_plan", staticmethod(lambda *args: None))
+    fmha = object.__new__(CuteDslMlaFmha)
+    fmha._run_mla_decode(q, output, params, torch.bfloat16)
+
+    assert len(pages_read) == 1
+    torch.testing.assert_close(pages_read[0], physical_pool[6 + local_layer_idx, 0, :, 0, :])
+    torch.testing.assert_close(block_offsets, original_offsets)
 
 
 def _cute_dsl_mla_helix_support(
@@ -339,6 +387,10 @@ def _cute_dsl_mla_helix_support(
         is_spec_dec_tree=False,
         is_spec_dec_dynamic_tree=False,
         helix_position_offsets=torch.zeros(batch_size, dtype=torch.int32),
+        # Multi-token decode under helix is admitted only when the speculative
+        # verify-group buffers are armed; unarmed is what this contract test
+        # exercises.
+        _helix_spec_tokens_valid=False,
         kv_cache_manager=SimpleNamespace(
             get_buffers=lambda _layer_idx: torch.empty(0, dtype=torch.bfloat16)
         ),
@@ -362,6 +414,43 @@ def _cute_dsl_mla_helix_support(
     )
     fmha = object.__new__(CuteDslMlaFmha)
     return fmha._is_supported_with_reason(q, attn, metadata, forward_args)
+
+
+def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The generation slice of a mixed H96 batch must decline CuTe DSL."""
+    q = torch.empty((1, 96 * 576), dtype=torch.bfloat16)
+    attn = SimpleNamespace(
+        num_heads=96,
+        has_fp8_kv_cache=False,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        layer_idx=0,
+    )
+    metadata = SimpleNamespace(
+        num_contexts=1,
+        num_generations=1,
+        beam_width=1,
+        helix_position_offsets=None,
+        tokens_per_block=64,
+        kv_cache_manager=SimpleNamespace(
+            get_buffers=lambda _layer_idx: torch.empty(0, dtype=torch.bfloat16)
+        ),
+    )
+    forward_args = AttentionForwardArgs(
+        output=torch.empty((1, 96 * 512), dtype=torch.bfloat16),
+        attention_input_type=AttentionInputType.generation_only,
+    )
+    monkeypatch.setattr(
+        AutoTuner, "get", classmethod(lambda _cls: SimpleNamespace(is_tuning_mode=False))
+    )
+    monkeypatch.setattr(
+        CuteDslMlaFmha, "_kernel_can_implement", staticmethod(lambda *_args: (True, ""))
+    )
+    fmha = object.__new__(CuteDslMlaFmha)
+    supported, reason = fmha._is_supported_with_reason(q, attn, metadata, forward_args)
+
+    assert not supported
+    assert reason == "CuTe DSL MLA FMHA only supports decode-only batches."
 
 
 def test_cute_dsl_mla_accepts_single_token_helix(
@@ -399,112 +488,7 @@ def test_cute_dsl_mla_rejects_invalid_helix_contract(
     assert reason in actual_reason
 
 
-def test_flashinfer_mla_backend_defaults_to_trtllm_gen() -> None:
-    attn = _AttentionStub(
-        is_mla_enable=True,
-        has_fp8_kv_cache=False,
-    )
-
-    assert FlashInferTrtllmGenFmha(attn)._mla_backend == "trtllm-gen"
-
-
-def test_mla_scheduler_invalidation_resets_cute_dsl_staging_key() -> None:
-    metadata = object.__new__(TrtllmAttentionMetadata)
-    metadata._mla_scheduler_buffers_valid = True
-    metadata._mla_ctx_cu_seqlens_valid = True
-    metadata._cute_dsl_mla_staging_key = _CuteDslMlaStagingKey(
-        is_capturing=True,
-        workspace_ptr=1,
-        block_tables_ptr=2,
-        block_tables_shape=(3, 4),
-        sequence_lengths_ptr=5,
-        sequence_lengths_offset=6,
-        batch_beam=7,
-        padded_num_pages=8,
-    )
-
-    metadata._invalidate_mla_scheduler_buffers()
-
-    assert not metadata._mla_scheduler_buffers_valid
-    assert not metadata._mla_ctx_cu_seqlens_valid
-    assert metadata._cute_dsl_mla_staging_key is None
-
-
-def test_flashinfer_mla_backend_rejects_unknown_backend() -> None:
-    attn = _AttentionStub(
-        is_mla_enable=True,
-        has_fp8_kv_cache=False,
-        flashinfer_mla_backend="cutedsl",
-    )
-
-    with pytest.raises(ValueError, match="flashinfer_mla_backend must be one of"):
-        FlashInferTrtllmGenFmha(attn)
-
-
-def _make_fmha(
-    requested_backend: str,
-    mla_backend_policy: _MlaBackendPolicy | None,
-) -> FlashInferTrtllmGenFmha:
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha._mla_backend = requested_backend
-    # ``Fmha.attn`` is a read-only property that dereferences ``_attn_ref``
-    # (normally a weakref to the owning TrtllmAttention). SimpleNamespace is
-    # not weak-referenceable, so stand in with a closure of the same shape.
-    attn = SimpleNamespace(mla_backend_policy=mla_backend_policy)
-    fmha._attn_ref = lambda: attn
-    return fmha
-
-
-@pytest.mark.parametrize("requested_backend", ["cute-dsl", "trtllm-gen"])
-@pytest.mark.parametrize(
-    ("num_contexts", "num_generations", "num_gen_tokens"),
-    [
-        (0, 4, 4),  # generation-only, one token per request
-        (1, 3, 3),  # mixed context/generation batch
-        (0, 4, 8),  # multi-token generation (speculative verification)
-    ],
-)
-def test_flashinfer_mla_backend_default_matches_static_selection(
-    requested_backend: str,
-    num_contexts: int,
-    num_generations: int,
-    num_gen_tokens: int,
-) -> None:
-    """Without an installed policy the static backend is used for every batch
-    composition, matching the behavior before the policy hook existed."""
-    fmha = _make_fmha(requested_backend, mla_backend_policy=None)
-
-    assert (
-        fmha._get_effective_mla_backend(
-            SimpleNamespace(
-                num_contexts=num_contexts,
-                num_generations=num_generations,
-            ),
-            num_gen_tokens,
-        )
-        == requested_backend
-    )
-
-
-def test_flashinfer_mla_backend_policy_hook_is_consulted() -> None:
-    calls: list[tuple[str, SimpleNamespace, int]] = []
-
-    def policy(
-        requested_backend: str,
-        meta: SimpleNamespace,
-        num_gen_tokens: int,
-    ) -> str:
-        calls.append((requested_backend, meta, num_gen_tokens))
-        return "trtllm-gen"
-
-    fmha = _make_fmha("cute-dsl", mla_backend_policy=policy)
-    meta = SimpleNamespace(num_contexts=0, num_generations=4)
-
-    assert fmha._get_effective_mla_backend(meta, 4) == "trtllm-gen"
-    assert calls == [("cute-dsl", meta, 4)]
-
-
-# The six tests below guard the MLA generation perf gate that #15300 removed as
+# The tests below guard the MLA generation perf gate that #15300 removed as
 # refactoring collateral, costing ~3% output token throughput on DeepSeek-V3-family
 # and Kimi-K2 MLA decode at the default tokens_per_block. They deliberately call the
 # checker instead of asserting on SLOWER_MLA_GENERATION_KERNELS itself: a test that
@@ -519,8 +503,8 @@ def test_mla_generation_declines_slower_trtllm_gen_decode_kernel() -> None:
     # backend must decline and let selection fall through.
     supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
         head_size=576,
+        num_heads=128,
         tokens_per_block=32,
-        mla_backend="trtllm-gen",
         kv_lora_rank=512,
         qk_rope_head_dim=64,
     )
@@ -537,8 +521,8 @@ def test_mla_generation_gate_is_scoped_to_one_page_size(tokens_per_block: int) -
     # served by this backend. Real configs run tokens_per_block=64.
     supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
         head_size=576,
+        num_heads=128,
         tokens_per_block=tokens_per_block,
-        mla_backend="trtllm-gen",
         kv_lora_rank=512,
         qk_rope_head_dim=64,
     )
@@ -546,71 +530,42 @@ def test_mla_generation_gate_is_scoped_to_one_page_size(tokens_per_block: int) -
     assert reason == ""
 
 
-def test_mla_generation_gate_is_scoped_to_the_trtllm_gen_backend() -> None:
-    # The gated kernel is the trtllm-gen one; the cute-dsl MLA decode path shares
-    # this class and these head dims, and must stay selectable.
+@pytest.mark.parametrize("tokens_per_block", [32, 64])
+@pytest.mark.parametrize("num_heads", [80, 96])
+def test_mla_generation_declines_unsupported_head_range_for_flashinfer_trtllm_gen(
+    tokens_per_block: int,
+    num_heads: int,
+) -> None:
     supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
         head_size=576,
-        tokens_per_block=32,
-        mla_backend="cute-dsl",
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-    )
-    assert supported, reason
-    assert reason == ""
-
-
-def test_mla_generation_gate_declines_a_policy_downgrade_to_trtllm_gen() -> None:
-    # A cute-dsl config whose per-batch policy downgrades to trtllm-gen (K3 does so
-    # for mixed batches and for speculative verification) still runs the gated
-    # kernel, so the gate must fire on the *effective* backend. Reading the static
-    # self._mla_backend here would let the slower kernel through.
-    fmha = _make_fmha("cute-dsl", mla_backend_policy=lambda *_: "trtllm-gen")
-    meta = SimpleNamespace(num_contexts=1, num_generations=3)
-    effective = fmha._get_effective_mla_backend(meta, 3)
-    assert effective == "trtllm-gen"
-
-    supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
-        head_size=576,
-        tokens_per_block=32,
-        mla_backend=effective,
+        num_heads=num_heads,
+        tokens_per_block=tokens_per_block,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
     )
     assert not supported
-    assert "slower" in reason
+    assert f"num_heads={num_heads}" in reason
 
 
-def test_mla_generation_gate_reads_the_effective_mla_backend() -> None:
-    # The composition above is only load-bearing if the production call site feeds
-    # the gate the effective backend. Assert that structurally: reverting to the
-    # static self._mla_backend is a one-word change, and no behavioural test here
-    # would catch it because driving _is_supported_with_reason needs a full
-    # metadata/forward-args stub.
-    source = textwrap.dedent(inspect.getsource(FlashInferTrtllmGenFmha._is_supported_with_reason))
-    calls = [
-        node
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_check_mla_generation_support"
-    ]
-    assert len(calls) == 1, "expected exactly one MLA generation gate call site"
-    kwargs = {kw.arg: kw.value for kw in calls[0].keywords}
-    passed = kwargs.get("mla_backend")
-    assert passed is not None, "gate call site lost its mla_backend argument"
-    assert (
-        isinstance(passed, ast.Call)
-        and getattr(passed.func, "attr", None) == "_get_effective_mla_backend"
-    ), f"gate must receive the effective backend, got {ast.dump(passed)}"
+@pytest.mark.parametrize("num_heads", [64, 128])
+def test_mla_generation_allows_head_range_boundaries(num_heads: int) -> None:
+    supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
+        head_size=576,
+        num_heads=num_heads,
+        tokens_per_block=64,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    assert supported, reason
+    assert reason == ""
 
 
 def test_mla_generation_allows_other_supported_head_dims() -> None:
     # (320, 256) is unaffected at every page size.
     supported, reason = FlashInferTrtllmGenFmha._check_mla_generation_support(
         head_size=320,
+        num_heads=128,
         tokens_per_block=32,
-        mla_backend="trtllm-gen",
         kv_lora_rank=256,
         qk_rope_head_dim=64,
     )

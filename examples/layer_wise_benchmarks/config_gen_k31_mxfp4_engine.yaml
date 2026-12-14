@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Kimi K3.1 Pro MXFP4 on SM103 (GB300), tep8 over 2 nodes: decode step of the first N layers through the
+# engine backend, DFlash2 w5. Drop speculative_config and set seq_len_q to 1 to run without it.
+layer_indices: [0, 1, 2, 3]  # >= 4: layer 3 is the first MLA layer, which DSA needs
+run_type: GEN
+backend: engine
+load_format: AUTO
+use_cuda_graph: true
+batch_size: [1, 8]
+seq_len_q: 5  # 1 + max_draft_len
+seq_len_kv_cache: [1024, 8192]
+max_seq_len: 8200
+kv_cache_dtype: fp8
+mamba_ssm_cache_dtype: float32
+llm_args:
+  tensor_parallel_size: 8
+  moe_expert_parallel_size: 8
+  enable_attention_dp: false
+  modeling_v2: require
+  trust_remote_code: true
+  disable_overlap_scheduler: true
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    tokens_per_block: 64
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.5
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: /path/to/kimi-k3.1-dflash2-preview  # the DFlash2 drafter checkpoint

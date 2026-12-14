@@ -432,29 +432,32 @@ def get_tokenizer(
                 "Cannot use the fast tokenizer in slow tokenizer mode.")
         kwargs["use_fast"] = False
     if custom_tokenizer:
-        from tensorrt_llm.tokenizer import TOKENIZER_ALIASES
+        from tensorrt_llm.tokenizer import load_custom_tokenizer
 
-        tokenizer_path = TOKENIZER_ALIASES.get(custom_tokenizer,
-                                               custom_tokenizer)
-        from importlib import import_module
-        try:
-            module_path, class_name = tokenizer_path.rsplit('.', 1)
-            module = import_module(module_path)
-            tokenizer_class = getattr(module, class_name)
-            return tokenizer_class.from_pretrained(
-                pretrained_model_name_or_path,
-                trust_remote_code=trust_remote_code,
-                **kwargs,
-            )
-        except (ValueError, ImportError, AttributeError) as e:
-            raise ValueError(
-                f"Failed to load custom_tokenizer '{custom_tokenizer}'. "
-                "Expected alias or 'module.path.ClassName'.") from e
-    return AutoTokenizer.from_pretrained(
+        return load_custom_tokenizer(
+            custom_tokenizer,
+            pretrained_model_name_or_path,
+            trust_remote_code=trust_remote_code,
+            **kwargs,
+        )
+    if tokenizer_mode == "slow":
+        # AutoTokenizer's own result or error: for a checkpoint config that
+        # AutoTokenizer rejects, the server's loader falls back to the fast
+        # tokenizer, which slow mode excludes.
+        return AutoTokenizer.from_pretrained(
+            pretrained_model_name_or_path,
+            trust_remote_code=trust_remote_code,
+            **kwargs,
+        )
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    # The server's loader, so prompts are tokenized as the server tokenizes
+    # them, including checkpoints AutoTokenizer alone cannot load.
+    return TransformersTokenizer.from_pretrained(
         pretrained_model_name_or_path,
         trust_remote_code=trust_remote_code,
         **kwargs,
-    )
+    ).tokenizer
 
 
 ASYNC_REQUEST_FUNCS = {

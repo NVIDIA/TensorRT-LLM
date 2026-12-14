@@ -19,19 +19,18 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention, FakePhasedFmha
 
-from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
+from tensorrt_llm._torch.attention.backends.fmha.combined import (
+    CombinedFmha,
+    generation_rows_uniform,
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
-from tensorrt_llm._torch.attention.backends.fmha.triton_custom_mask import TritonCustomMaskFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from tensorrt_llm.bindings import DataType
-from tensorrt_llm.quantization.mode import QuantMode
+
+pytestmark = pytest.mark.cpu_only
 
 
 def test_combined_fmha_delegates_phases_and_prepares_max_workspace() -> None:
@@ -52,7 +51,17 @@ def test_combined_fmha_delegates_phases_and_prepares_max_workspace() -> None:
         workspace_size=4,
     )
     combined_fmha = CombinedFmha(attn)
-    combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+    assert not combined_fmha.supports_workspace_reclamation
+    for context_support, generation_support, expected in (
+        (False, False, False),
+        (True, False, False),
+        (True, True, True),
+        (False, True, False),
+    ):
+        context_fmha.supports_workspace_reclamation = context_support
+        generation_fmha.supports_workspace_reclamation = generation_support
+        combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+        assert combined_fmha.supports_workspace_reclamation is expected
     metadata = SimpleNamespace(
         kv_cache_block_offsets=object(),
         effective_workspace=torch.empty(0, dtype=torch.uint8),
@@ -97,6 +106,7 @@ def test_combined_fmha_uses_flattened_v2_page_bound() -> None:
         return 23
 
     kv_cache_manager = object.__new__(KVCacheManagerV2)
+    kv_cache_manager._use_per_layer_page_tables = False
     kv_cache_manager.impl = SimpleNamespace(get_page_index_upper_bound=get_page_index_upper_bound)
 
     assert (
@@ -106,178 +116,84 @@ def test_combined_fmha_uses_flattened_v2_page_bound() -> None:
     assert calls == [(3, Role.KEY)]
 
 
-def test_flashinfer_fp8_mode_remains_implementation_local() -> None:
-    attn = FakeAttention()
-    attn.quant_mode = int(QuantMode.from_description(use_fp8_kv_cache=True))
-    fmha = FlashInferTrtllmGenFmha(attn)
-    output = torch.empty(1, dtype=torch.bfloat16)
-
-    assert fmha._use_fp8_context_fmha(output, AttentionInputType.context_only)
-    assert fmha._use_fp8_context_fmha(output, AttentionInputType.mixed)
-    assert not fmha._use_fp8_context_fmha(output, AttentionInputType.generation_only)
-
-
-def test_triton_custom_mask_rejects_whole_request_probe() -> None:
-    fmha = object.__new__(TritonCustomMaskFmha)
-
-    assert not fmha.is_supported(
-        torch.empty((1, 4)),
-        None,
-        None,
-        SimpleNamespace(),
-        AttentionForwardArgs(),
-    )
-
-
-@pytest.mark.parametrize("is_fused_qkv", [True, False], ids=["fused_qkv", "q_only"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("sm_version", [100, 103])
-@pytest.mark.parametrize("tokens_per_block", [32, 64])
-@pytest.mark.parametrize("num_contexts", [1, 4, 5])
-@pytest.mark.parametrize("head_dim", [64, 256, 512])
-def test_flashinfer_context_fallback_scope(
-    monkeypatch: pytest.MonkeyPatch,
-    dtype: torch.dtype,
-    sm_version: int,
-    tokens_per_block: int,
-    num_contexts: int,
-    head_dim: int,
-    is_fused_qkv: bool,
-) -> None:
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen.get_sm_version",
-        lambda: sm_version,
-    )
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha.kv_factor = 2
-    monkeypatch.setattr(fmha, "_get_total_num_blocks", lambda _: 0)
-    attn = FakeAttention()
-    attn.sparse_params = None
-    attn.position_embedding_type = 0
-    attn.head_dim = head_dim
-    q_hidden_size = attn.num_heads * attn.head_dim
-    # Both layouts the trtllm-gen self-attention path accepts, wired the way
-    # TrtllmAttention.forward wires them: fused QKV carries K/V inline and writes
-    # the cache, while a Q-only input only reads an already-populated cache.
-    input_hidden_size = q_hidden_size
-    if is_fused_qkv:
-        input_hidden_size += 2 * attn.num_kv_heads * attn.head_dim
-    q = torch.empty((num_contexts, input_hidden_size), dtype=dtype)
-    kv_cache_dtype = DataType.BF16 if dtype == torch.bfloat16 else DataType.HALF
-    metadata = SimpleNamespace(
-        num_contexts=num_contexts,
-        helix_position_offsets=None,
-        num_sparse_topk=0,
-        use_spec_decoding=False,
-        is_spec_dec_tree=False,
+def _mixed_metadata(gen_lens: list[int], *, max_total_draft_tokens=None) -> SimpleNamespace:
+    ctx_lens = [3, 2]
+    lens = ctx_lens + gen_lens
+    return SimpleNamespace(
         kv_cache_block_offsets=object(),
-        kv_cache_manager=SimpleNamespace(dtype=kv_cache_dtype),
+        effective_workspace=torch.empty(0, dtype=torch.uint8),
+        num_contexts=len(ctx_lens),
+        num_ctx_tokens=sum(ctx_lens),
+        num_generations=len(gen_lens),
+        seq_lens=torch.tensor(lens, dtype=torch.int32),
+        max_total_draft_tokens=max_total_draft_tokens,
+        kv_lens_cuda_runtime=torch.tensor([9] * len(lens), dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([9] * len(lens), dtype=torch.int32),
+        prompt_lens_cuda_runtime=torch.tensor(lens, dtype=torch.int32),
+        prompt_lens_cpu_runtime=torch.tensor(lens, dtype=torch.int32),
+        beam_width=1,
+        cache_indirection=None,
+        tokens_per_block=32,
+        kv_cache_manager=None,
         is_cross=False,
         is_spec_decoding_enabled=False,
-        tokens_per_block=tokens_per_block,
-        beam_width=1,
     )
+
+
+_ATTN = FakeAttention()  # the libraries keep a weak reference to their attention layer
+
+
+def _whole_batch_combined(events):
+    """The pairing the manager builds: a phased whole-batch library (the thop op) and an
+    opted-in generation library."""
+    attn = _ATTN
+    context_fmha = FakePhasedFmha(
+        attn, {None, FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "fallback", events
+    )
+    generation_fmha = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    combined_fmha = CombinedFmha(attn)
+    combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+    return combined_fmha
+
+
+@pytest.mark.parametrize("max_total_draft_tokens", [None, 3])
+def test_combined_fmha_splits_a_mixed_batch_with_a_whole_batch_context_library(
+    max_total_draft_tokens,
+) -> None:
+    """Uniform generation rows: the whole-batch library serves the context phase and the
+    generation library the generation rows."""
+    events: list[tuple] = []
+    combined_fmha = _whole_batch_combined(events)
+    metadata = _mixed_metadata([4, 4, 4], max_total_draft_tokens=max_total_draft_tokens)
     forward_args = AttentionForwardArgs(
-        output=torch.empty((num_contexts, q_hidden_size), dtype=dtype),
+        output=torch.empty((17, 4)),
         attention_input_type=AttentionInputType.mixed,
-        is_fused_qkv=is_fused_qkv,
-        update_kv_cache=is_fused_qkv,
+        attention_window_size=8,
     )
 
-    small_bf16_fallback = (
-        dtype == torch.bfloat16 and num_contexts <= 4 and is_fused_qkv and head_dim != 512
-    )
-    expected_fallback = small_bf16_fallback or sm_version == 103
-    for phase in (None, FmhaPhase.CONTEXT):
-        supported, reason = fmha._is_supported_with_reason(
-            q,
-            None,
-            None,
-            attn,
-            metadata,
-            forward_args,
-            phase=phase,
-        )
-        if expected_fallback:
-            assert not supported
-            assert "fallback FMHA" in reason
-        else:
-            assert supported, reason
-            assert reason == ""
+    combined_fmha.forward(torch.empty((17, 4)), None, None, metadata, forward_args)
 
-    generation_supported, generation_reason = fmha._is_supported_with_reason(
-        q,
-        None,
-        None,
-        attn,
-        metadata,
-        forward_args,
-        phase=FmhaPhase.GENERATION,
-    )
-    assert generation_supported, generation_reason
-    assert generation_reason == ""
+    assert events == [
+        ("prepare", "fallback"),
+        ("prepare", "generation"),
+        ("run", "fallback", FmhaPhase.CONTEXT, 5, 2, 2),
+        ("run", "generation", FmhaPhase.GENERATION, 12, 3, 3),
+    ]
 
 
-@pytest.mark.parametrize("kv_cache_dtype", [DataType.FP8, DataType.NVFP4])
-@pytest.mark.parametrize(
-    "dtype,sm_version",
-    [(torch.bfloat16, 100), (torch.float16, 103)],
-    ids=["small_bf16_batch", "sm103_fp16"],
-)
-def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-    kv_cache_dtype: DataType,
-    dtype: torch.dtype,
-    sm_version: int,
-) -> None:
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen.get_sm_version",
-        lambda: sm_version,
-    )
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha.kv_factor = 2
-    monkeypatch.setattr(fmha, "_get_total_num_blocks", lambda _: 0)
-    attn = SimpleNamespace(
-        is_mla_enable=False,
-        sparse_params=None,
-        position_embedding_type=0,
-        head_dim=256,
-        num_heads=32,
-        num_kv_heads=2,
-    )
-    q_hidden_size = attn.num_heads * attn.head_dim
-    qkv_hidden_size = q_hidden_size + 2 * attn.num_kv_heads * attn.head_dim
-    q = torch.empty((1, qkv_hidden_size), dtype=dtype)
-    metadata = SimpleNamespace(
-        num_contexts=1,
-        helix_position_offsets=None,
-        num_sparse_topk=0,
-        use_spec_decoding=False,
-        is_spec_dec_tree=False,
-        kv_cache_block_offsets=object(),
-        kv_cache_manager=SimpleNamespace(dtype=kv_cache_dtype),
-        is_cross=False,
-        is_spec_decoding_enabled=False,
-        tokens_per_block=64,
-        beam_width=1,
-    )
-    forward_args = AttentionForwardArgs(
-        output=torch.empty((1, q_hidden_size), dtype=dtype),
-        attention_input_type=AttentionInputType.context_only,
-        is_fused_qkv=True,
-        update_kv_cache=True,
-    )
+def test_generation_rows_uniform() -> None:
+    def check(gen_lens, max_total_draft_tokens=None, tokens=None):
+        metadata = _mixed_metadata(gen_lens, max_total_draft_tokens=max_total_draft_tokens)
+        q = torch.empty((tokens if tokens is not None else 5 + sum(gen_lens), 4))
+        return generation_rows_uniform(q, metadata)
 
-    for phase in (None, FmhaPhase.CONTEXT):
-        supported, reason = fmha._is_supported_with_reason(
-            q,
-            None,
-            None,
-            attn,
-            metadata,
-            forward_args,
-            phase=phase,
-        )
-
-        assert supported, reason
-        assert reason == ""
+    assert check([1, 1, 1])
+    assert check([4, 4], max_total_draft_tokens=3)
+    assert check([3, 3, 3])  # from the host lengths
+    assert check([4, 4], max_total_draft_tokens=8)
+    assert not check([4, 2, 3])
+    assert not check([4, 2, 3], max_total_draft_tokens=8)
+    assert not check([4, 4], tokens=12)  # not divisible
+    metadata = _mixed_metadata([3, 3, 3])
+    metadata.seq_lens = None
+    assert not generation_rows_uniform(torch.empty((14, 4)), metadata)

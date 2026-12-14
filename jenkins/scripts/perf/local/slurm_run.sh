@@ -13,6 +13,9 @@ if [[ -z "${DISAGG_SERVING_TYPE:-}" ]]; then
     slurm_install_setup
 fi
 
+# Install media deps in test fixtures
+export TRTLLM_AUTO_INSTALL_MEDIA_DEPS=1
+
 cd $llmSrcNode/tests/integration/defs
 
 # Force PMIx to use the in-memory hash GDS instead of ds12/ds21 shared-memory.
@@ -31,8 +34,11 @@ set +e
 # related to Slurm and MPI. This prevents test processes (e.g., pytest) from
 # incorrectly initializing MPI when running under srun --overlap without
 # --mpi=pmix. (Same fix as jenkins/scripts/slurm_run.sh)
+# A single-node disagg run is one pytest task that starts every worker itself,
+# so its workers must not inherit this one-task step's Slurm/MPI environment.
 if [ "${DISAGG_SERVING_TYPE:-}" == "BENCHMARK" ] || \
-   [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ]; then
+   [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ] || \
+   [ "${DISAGG_SINGLE_NODE:-}" == "1" ]; then
     for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
         if [ "$v" != "SLURM_PROCID" ]; then
             unset "$v"

@@ -1,4 +1,5 @@
 metadata:
+  architecture: DeepseekV4ForCausalLM
   model_name: deepseek_v4_pro_fp4
   precision: fp4
   model_dir_name: DeepSeek-V4-Pro
@@ -36,7 +37,7 @@ environment:
   trtllm_repo: ''
   build_wheel: false
   work_dir: <full_path_to_work_dir>
-  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TRTLLM_ENABLE_PDL=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_PURGE_DELAY=0 "PYTHONWARNINGS=ignore::DeprecationWarning:cutlass.cute.core" TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TRTLLM_ENABLE_PDL=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_PURGE_DELAY=0 "PYTHONWARNINGS=ignore::DeprecationWarning:cutlass.cute.core" TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   ctx_worker_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   server_env_var: TRTLLM_SERVER_DISABLE_GC=1
 profiling:
@@ -66,7 +67,6 @@ worker_config:
       use_low_precision_moe_combine: true
       load_balancer: tests/scripts/perf-sanity/disaggregated/deepseek-v4-pro-eplb/moe_load_balancer_gen_ep16_slots384.yaml
     cache_transceiver_config:
-      max_tokens_in_buffer: 8192
       kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON
@@ -97,7 +97,6 @@ worker_config:
       backend: TRTLLM
       load_balancer: tests/scripts/perf-sanity/disaggregated/deepseek-v4-pro-eplb/moe_load_balancer_ctx_ep4_384.yaml
     cache_transceiver_config:
-      max_tokens_in_buffer: 8192
       kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON

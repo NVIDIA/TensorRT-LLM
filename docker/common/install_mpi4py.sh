@@ -5,7 +5,7 @@ set -ex
 GITHUB_URL="https://github.com"
 if [ -n "${GITHUB_MIRROR}" ]; then
     GITHUB_URL=${GITHUB_MIRROR}
-    export PIP_INDEX_URL="https://urm.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+    export PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
 fi
 
 MPI4PY_VERSION="3.1.5"
@@ -76,10 +76,17 @@ EOF
 
 # Install with pip and clean up cache
 ARCH=$(uname -m)
-if [ "$ARCH" = "aarch64" ]; then
-    pip3 install --no-cache-dir Cython==0.29.37
+if python3 -c 'import sys; sys.exit(sys.version_info < (3, 13))'; then
+    # The Cython that mpi4py selects for its own build generates C code that
+    # Python 3.13 and newer reject, so build against a preinstalled Cython 3.1+.
+    pip3 install --no-cache-dir "cython>=3.1" "setuptools<69" wheel
+    pip3 install --no-cache-dir --no-build-isolation "$TMP_DIR/mpi4py-${MPI4PY_VERSION}"
+else
+    if [ "$ARCH" = "aarch64" ]; then
+        pip3 install --no-cache-dir Cython==0.29.37
+    fi
+    pip3 install --no-cache-dir "$TMP_DIR/mpi4py-${MPI4PY_VERSION}"
 fi
-pip3 install --no-cache-dir "$TMP_DIR/mpi4py-${MPI4PY_VERSION}"
 
 # Clean up
 rm -rf "$TMP_DIR"
