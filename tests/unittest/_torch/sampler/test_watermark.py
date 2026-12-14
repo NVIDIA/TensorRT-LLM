@@ -55,6 +55,7 @@ def _uniform_from_word(word: int) -> float:
     return ((word >> 9) * 2 + 1) / float(1 << 24)
 
 
+@pytest.mark.cpu_only
 class TestPrf:
     def test_philox_known_answer(self):
         # Random123 known-answer test: Philox4x32-10 with counter 0 and key 0 outputs
@@ -80,6 +81,7 @@ class TestPrf:
         assert context_seed(7, [PAD_TOKEN, 1, 2, 3]) != context_seed(7, [0, 1, 2, 3])
 
 
+@pytest.mark.cpu_only
 class TestGammaTail:
     def test_large_shape_normal_limit(self):
         n = 400.0
@@ -122,6 +124,7 @@ def _generate(config, probs, *, num_tokens, prompt, watermark=True, seed=0, alph
     return out
 
 
+@pytest.mark.cpu_only
 class TestDualKeyPValue:
     def test_is_valid_under_the_null_and_keeps_the_power_of_one_key(self):
         rng = np.random.default_rng(0)
@@ -133,6 +136,7 @@ class TestDualKeyPValue:
         assert _dual_key_p_value(1.5 * n, n, n)[0] < 1e-3
 
 
+@pytest.mark.cpu_only
 class TestDetector:
     @staticmethod
     def _zipf(vocab=2000):
@@ -197,6 +201,7 @@ class TestDetector:
         assert detector.detect(routed, prompt_token_ids=prompt).is_watermarked
 
 
+@pytest.mark.cpu_only
 class TestConfig:
     def test_key_is_not_in_repr(self):
         assert "12345" not in repr(WatermarkConfig(key=12345))
@@ -674,6 +679,7 @@ class TestHandler:
         assert torch.equal(spec._count, plain._count)
 
 
+@pytest.mark.cpu_only
 class TestRequestWantsWatermark:
     def test_semantics(self):
         on = WatermarkConfig(key=1)

@@ -13,14 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib
+import importlib.util
 import types
 import warnings
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .executor import CppExecutorError  # noqa: F401
-    from .executor import GenerationExecutor  # noqa: F401
-    from .postproc_worker import PostprocWorker
+    from ..llmapi.engine_client.executor import CppExecutorError  # noqa: F401
+    from ..llmapi.engine_client.executor import GenerationExecutor  # noqa: F401
+    from ..llmapi.engine_client.postproc_worker import PostprocWorker
+    from ..llmapi.engine_client.result import (CompletionOutput,
+                                               DetokenizedGenerationResultBase,
+                                               GenerationResult,
+                                               GenerationResultBase,
+                                               IterationResult)
     from .request import DEFAULT_REQUEST_PRIORITY  # noqa: F401
     from .request import CancellingRequest  # noqa: F401
     from .request import PostprocArgs  # noqa: F401
@@ -29,9 +35,6 @@ if TYPE_CHECKING:
     from .request import StopProfileRequest  # noqa: F401
     from .request import TruncateKVCacheRequest  # noqa: F401
     from .request import GenerationRequest, LoRARequest, PromptAdapterRequest
-    from .result import (CompletionOutput, DetokenizedGenerationResultBase,
-                         GenerationResult, GenerationResultBase,
-                         IterationResult)
     from .utils import EngineDeadError, PostprocWorkerConfig, RequestError
     from .worker import GenerationExecutorWorker
 
@@ -40,9 +43,9 @@ if TYPE_CHECKING:
 # executor/llmapi/_torch stack or trigger circular imports when
 # ``TRT_LLM_NO_LIB_INIT=1`` is set.
 _LAZY_EXPORTS = {
-    "GenerationExecutor": ".executor",
-    "CppExecutorError": ".executor",
-    "PostprocWorker": ".postproc_worker",
+    "GenerationExecutor": "tensorrt_llm.llmapi.engine_client.executor",
+    "CppExecutorError": "tensorrt_llm.llmapi.engine_client.executor",
+    "PostprocWorker": "tensorrt_llm.llmapi.engine_client.postproc_worker",
     "DEFAULT_REQUEST_PRIORITY": ".request",
     "LoRARequest": ".request",
     "PromptAdapterRequest": ".request",
@@ -53,11 +56,12 @@ _LAZY_EXPORTS = {
     "StopProfileRequest": ".request",
     "PostprocArgs": ".request",
     "PostprocParams": ".request",
-    "CompletionOutput": ".result",
-    "GenerationResultBase": ".result",
-    "DetokenizedGenerationResultBase": ".result",
-    "GenerationResult": ".result",
-    "IterationResult": ".result",
+    "CompletionOutput": "tensorrt_llm.llmapi.engine_client.result",
+    "GenerationResultBase": "tensorrt_llm.llmapi.engine_client.result",
+    "DetokenizedGenerationResultBase":
+    "tensorrt_llm.llmapi.engine_client.result",
+    "GenerationResult": "tensorrt_llm.llmapi.engine_client.result",
+    "IterationResult": "tensorrt_llm.llmapi.engine_client.result",
     "EngineDeadError": ".utils",
     "PostprocWorkerConfig": ".utils",
     "RequestError": ".utils",
@@ -67,8 +71,7 @@ _LAZY_EXPORTS = {
 # Submodules that used to be eagerly imported into this package namespace;
 # keep them reachable as package attributes (e.g. ``tensorrt_llm.executor.request``)
 # without eagerly importing them at package load time.
-_LAZY_SUBMODULES = frozenset(
-    {"executor", "postproc_worker", "request", "result", "utils", "worker"})
+_LAZY_SUBMODULES = frozenset({"request", "utils", "worker"})
 
 _LAZY_NAMES = {
     "GenerationExecutorProxy": "tensorrt_llm.llmapi.engine_client.proxy",
@@ -76,8 +79,15 @@ _LAZY_NAMES = {
     "tensorrt_llm.llmapi.engine_client.proxy",
 }
 # Submodules that forward to moved modules, loaded on first attribute access so
-# ``tensorrt_llm.executor.proxy`` keeps working without importing it first.
-_FORWARDING_SUBMODULES = frozenset({"proxy"})
+# legacy submodule lookups (e.g. ``tensorrt_llm.executor.proxy`` or
+# ``tensorrt_llm.executor.result``) keep working without importing them first.
+_FORWARDING_SUBMODULES = frozenset({
+    "executor",
+    "postproc_worker",
+    "postprocessor_hook",
+    "proxy",
+    "result",
+})
 
 
 def _import_lazy_module(module_name: str,
@@ -86,7 +96,8 @@ def _import_lazy_module(module_name: str,
     try:
         return importlib.import_module(module_name, package)
     except AttributeError as e:
-        target = f"{package}{module_name}" if package else module_name
+        target = (importlib.util.resolve_name(module_name, package)
+                  if module_name.startswith(".") else module_name)
         raise ImportError(
             f"cannot import {attr_name!r} from {__name__!r}: importing "
             f"{target} raised {e!r}",

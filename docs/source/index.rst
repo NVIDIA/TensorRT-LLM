@@ -69,6 +69,7 @@ Welcome to TensorRT LLM's Documentation!
    features/attention.md
    features/disagg-serving.md
    features/subagent-routing.md
+   features/decisions.md
    features/embeddings.md
    features/reranking.md
    features/kvcache.md
@@ -114,6 +115,7 @@ Welcome to TensorRT LLM's Documentation!
    developer-guide/perf-analysis.md
    developer-guide/profiler-metadata.md
    developer-guide/workflow-profiler-regions.md
+   developer-guide/nccl-profiler-metadata.md
    developer-guide/perf-benchmarking.md
    developer-guide/moe-perf-guide.md
    developer-guide/ci-overview.md

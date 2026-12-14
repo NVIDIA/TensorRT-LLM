@@ -1,0 +1,127 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Cancelling a context-only request mid-prefill under a KV-moving connector.
+
+The cancellation hands the partly filled pages to the connector, whose save
+moves the request into a context transmission state. ``LlmRequest::createResult``
+reads ``ContextPhaseParams`` in that state, and a request cancelled before its
+KV transfer was set up has none. The cancel-path guard must turn that into a
+CANCELLED response while the pages stay pinned until the save ends.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.perf_metrics_manager import PerfMetricsManager
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+
+pytestmark = pytest.mark.cpu_only
+
+BLOCK_ID = 7
+
+
+def _ctx_only_request():
+    """A real context-only request that has prefilled one of several chunks."""
+    request = LlmRequest(
+        request_id=11,
+        max_new_tokens=8,
+        input_tokens=list(range(64)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+    )
+    request.context_current_position = 16
+    assert request.context_phase_params is None
+    return request
+
+
+def _executor():
+    """A minimal context executor whose connector saves every finished request."""
+    executor = object.__new__(PyExecutor)
+    executor.enable_attention_dp = False
+    executor.dist = SimpleNamespace(
+        rank=0,
+        world_size=1,
+        tp_size=1,
+        pp_size=1,
+        cp_size=1,
+        mapping=SimpleNamespace(tp_rank=0, enable_attention_dp=False),
+    )
+    connector = Mock(spec=KvCacheConnectorManager)
+    connector.capacity_only = False
+    connector.defer_load_termination.return_value = False
+    connector.has_outstanding_save.return_value = False
+    connector.has_pending_transfers.return_value = False
+    connector.request_finished.return_value = True
+    executor.kv_connector_manager = connector
+    kv_cache_manager = Mock()
+    kv_cache_manager.get_cache_indices.return_value = [1, 2, 3]
+    kv_cache_manager.store_blocks_for_reuse.return_value = BLOCK_ID
+    kv_cache_manager.is_preemption_pending.return_value = False
+    executor.kv_cache_manager = kv_cache_manager
+    executor._is_kv_manager_v2 = True
+    executor.kv_cache_transceiver = None
+    resource_manager = SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager,
+            ResourceManagerType.SEQ_SLOT_MANAGER: Mock(),
+        }
+    )
+    executor.async_transfer_manager = AsyncTransferManager(resource_manager)
+    executor.waiting_queue = Mock()
+    executor.canceled_req_ids = []
+    executor.active_requests = []
+    executor._is_preemption_pending = lambda request: False
+    # _handle_responses
+    executor.perf_manager = PerfMetricsManager(enabled=False)
+    executor.iter_counter = 0
+    executor.stream_interval = 1
+    executor.first_content_emit_iters = 0
+    executor.disable_overlap_scheduler = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._disagg_coordinator = SimpleNamespace(
+        fail_timed_out=lambda requests: None,
+        inflight_cancel_active=lambda: False,
+        request_cancellation=lambda request: False,
+    )
+    executor._maybe_attach_ctx_usage = lambda request, response: None
+    executor.enqueued = []
+    executor._enqueue_responses = lambda responses: executor.enqueued.extend(responses)
+    executor._disagg_pp_termination_handler = None
+    executor._do_terminate_request = Mock()
+    return executor
+
+
+def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
+    executor = _executor()
+    request = _ctx_only_request()
+    executor.active_requests = [request]
+    executor.canceled_req_ids = [request.py_request_id]
+
+    executor._handle_canceled_requests()
+    assert request.is_finished and request.context_phase_params is not None
+    assert request.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+    returned = executor._handle_responses()
+
+    assert [req_id for req_id, _ in executor.enqueued] == [request.py_request_id]
+    response = executor.enqueued[0][1]
+    assert not response.has_error()
+    result = response.result.get_result()
+    assert result.is_final
+    assert list(result.finish_reasons) == [FinishReason.CANCELLED]
+    # Dropped from the active set without a free: the save still reads the pages.
+    assert executor.active_requests == [] and request not in returned
+    executor._do_terminate_request.assert_not_called()
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    # The connector's save ends; only now are the pages unpinned.
+    assert executor.async_transfer_manager.end_transfer(request) is True
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(BLOCK_ID)
+    assert request.state == LlmRequestState.DISAGG_CONTEXT_COMPLETE
