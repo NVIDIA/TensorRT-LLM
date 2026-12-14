@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
-from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
-
 from .config import (
     load_generator_config,
     load_prompt_records,
@@ -190,6 +188,8 @@ class VideoGenerationEval:
         reference_paths = None
         artifacts = None
         if reference_config:
+            from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
+
             if _detect_external_launch() is not None:
                 raise click.UsageError(
                     "--reference-config does not support external multi-rank torchrun/srun "

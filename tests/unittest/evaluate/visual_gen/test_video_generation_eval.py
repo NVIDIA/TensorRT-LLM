@@ -13,6 +13,29 @@ from tensorrt_llm.evaluate.visual_gen import video_generation_eval as cli
 pytestmark = pytest.mark.cpu_only
 
 
+def test_llm_eval_import_does_not_load_visual_gen_runtime() -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = os.environ.copy()
+    env.pop("FA_DISABLE_2CTA", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; import tensorrt_llm.commands.eval; "
+            "assert 'tensorrt_llm._torch.visual_gen' not in sys.modules; "
+            "assert 'FA_DISABLE_2CTA' not in os.environ",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_reference_paths_resolve_relative_to_yaml(tmp_path, monkeypatch):
     directory = tmp_path / "baselines"
     directory.mkdir()
