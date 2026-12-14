@@ -12,6 +12,14 @@ Name files and symbols here, never line numbers.
 
 ## Where code goes
 
+- New endpoint: a router and a serving class under `serve/api/<dialect>/<endpoint>/`
+  (`api_router.py` + `serving.py`). Create the router with `make_router()`
+  (`serve/_base/routing.py`) and add a `RouterSpec` to `ROUTERS`. Never add a method or a
+  route to `OpenAIServer`. Check: `tests/unittest/api_stability/test_serve_routes.py`.
+- Attach a router with `app.include_router(router)` and no `prefix=`; give the prefix to
+  `make_router(prefix=...)` instead. The composition root sets each serving object on
+  `app.state.<bucket>_serving_<endpoint>` before attaching; routers read it from
+  `request.app.state`, never from a closure.
 - Model-specific behavior: a hook on `ServingExtension` (`serve/serving_extensions.py`,
   `serve/extensions/`). Do not branch on a model name in a handler.
 - Prompt rendering: `serve/render/` only. Handlers do not call `apply_chat_template`.
@@ -23,8 +31,9 @@ Name files and symbols here, never line numbers.
   `tests/unittest/api_stability/references/trtllm_serve_routes.yaml`. A route change
   regenerates it and needs the API review committee.
   Check: `tests/unittest/api_stability/test_serve_routes.py`.
-- Middleware order matters: `add_middleware` inserts at the front, so the last one added is
-  outermost. Do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
+- Middleware: register built-in middleware in `serve/middleware/register.py`, which both apps
+  call. Order matters (`add_middleware` inserts at the front, so the last one added is
+  outermost); do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
 - Import directions between layers are tests; a PR that creates a package adds its contract.
   Check: `tests/unittest/serve/test_layering.py`.
 - VisualGen serve tests live under a path that contains `visual_gen/`
@@ -33,6 +42,9 @@ Name files and symbols here, never line numbers.
 ## Moving code
 
 - A move PR only moves code: no reformatting, no logic change.
+- A move PR is redone on the latest `main` right before merge instead of being rebased,
+  and its PR body lists every moved definition with its old and new location, and every
+  definition the PR changes on purpose.
 - In the same PR update the multi-GPU file list (`getMultiGpuFileChanged` in
   `jenkins/L0_MergeRequest.groovy`), `.github/CODEOWNERS` and `legacy-files.txt`. A new file
   takes the formatting group of the file its code comes from.
@@ -46,6 +58,12 @@ Name files and symbols here, never line numbers.
   re-exports public names only, lists them in `__all__` (or `_LAZY_NAMES` in
   `commands/serve.py`), warns once with `FutureWarning`, and has its rows in
   `tests/unittest/serve/test_shim_identity.py`.
+- `OpenAIDisaggServer` (`serve/openai_disagg_server.py`) is subclassed outside the repository
+  (NeMo-RL). Keep its constructor `(config, req_timeout_secs=..., coordinator_url=None)`,
+  `self.app` with every route registered when `__init__` returns,
+  `__call__(host, port, sockets=None)`, `_wrap_entry_point`, `_handle_exception` and
+  `_perf_metrics_collector.http_exceptions`, or agree the change with the NeMo-RL owners
+  first. Check: `tests/unittest/disaggregated/test_disagg_server_contract.py`.
 - `mock.patch("old.module.name")` does not follow moved code. Grep the tests for every moved
   name, including `monkeypatch.setattr(module, "name", ...)` and dotted paths split across lines.
 
@@ -63,6 +81,12 @@ Name files and symbols here, never line numbers.
 - The harmony tests guard whole files with try-imports. After renaming anything they import,
   run them with `pytest -rs` and check that nothing is skipped as "not importable": a green run
   can mean every test was skipped.
+
+## Checklists
+
+- Endpoint: package under `serve/api/`; `RouterSpec` in `ROUTERS`; regenerate the route
+  snapshot (API review); multi-GPU list entry if it runs on the disaggregated path; CPU test
+  registered in `tests/integration/test_lists/test-db/l0_cpu.yml`.
 
 ## Commands
 

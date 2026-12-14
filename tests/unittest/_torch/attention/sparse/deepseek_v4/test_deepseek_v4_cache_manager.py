@@ -199,20 +199,22 @@ def _manager(tokens_per_block=128):
         (4, DeepseekV4AttentionType.SWA): 21,
         (3, DeepseekV4AttentionType.COMPRESS): 7,
     }
-    manager.impl = _SparseRuntime(tokens_per_block)
+    runtime = _SparseRuntime(tokens_per_block)
+    manager.impl = runtime
     # The arenas are the Batch's, and this manager has no native one; answer for it.
-    manager._sparse_arena_base = lambda layer_id, role: manager.impl.get_sparse_cache_base_address(
+    manager._sparse_arena_base = lambda layer_id, role: runtime.get_sparse_cache_base_address(
         layer_id, role
     )
-    manager.kv_cache_map = {
+    caches = {
         10: SimpleNamespace(id=10, history_length=tokens_per_block - 1, pages=[0, 9, -1]),
         20: SimpleNamespace(id=20, history_length=tokens_per_block, pages=[0, 0, 12]),
         30: SimpleNamespace(id=30, history_length=tokens_per_block + 1, pages=[8, 7, 0]),
     }
-    for cache in manager.kv_cache_map.values():
+    for cache in caches.values():
         cache.num_blocks = len(cache.pages)
         cache.capacity = cache.num_blocks * tokens_per_block
         cache.beam_width = 1
+    manager.kv_cache_map = caches
     return manager
 
 
@@ -645,6 +647,8 @@ def test_sparse_offload_descriptors_reject_unpaired_nvfp4_arenas(invalid):
 
 
 class _HistoryCache:
+    page_index_owner: str
+
     def __init__(self, tokens_per_block: int, cuda_stream: int) -> None:
         self.id, self.beam_width, self.num_blocks = 20, 1, 3
         self.capacity, self.history_length = 3 * tokens_per_block, 0
@@ -653,7 +657,14 @@ class _HistoryCache:
         self.calls: list[tuple[int | None, int | None]] = []
         self.fail_resize = False
 
-    def resize(self, capacity: int | None, history_length: int | None) -> bool:
+    def resize(
+        self,
+        capacity: int | None,
+        history_length: int | None,
+        *,
+        complete_optional_recovery: bool = False,
+    ) -> bool:
+        del complete_optional_recovery
         self.calls.append((capacity, history_length))
         if self.fail_resize:
             return False
@@ -671,6 +682,7 @@ def _history_case(
     manager._stream = stream or Mock(cuda_stream=19, device=None)
     manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
     manager.conversation_manager = None
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     cache = _HistoryCache(tokens_per_block, manager._stream.cuda_stream)
@@ -1700,7 +1712,9 @@ def test_sparse_offload_cache_roles(
                     assert role_buffer.tokens_per_block_override is None
                     assert role_buffer.sparse_unit_chunks == 1
                     assert role_buffer.size == compressed_rows * row_bytes
-                    cache = layers[layer_id].sparse_cache
+                    layer = layers[layer_id]
+                    assert isinstance(layer, AttentionLayerConfig)
+                    cache = layer.sparse_cache
                     assert cache is not None
                     assert cache.num_selected_blocks == index_topk
                     # Two selections plus the row being written, in whole pages of
@@ -1741,7 +1755,11 @@ def test_sparse_offload_cache_factor_scales_whole_cells(
     manager, config = _cache_config_case(enabled=True, cache_factor=cache_factor)
     result = manager._build_cache_config(config)
 
-    caches = [layer.sparse_cache for layer in result.layers if layer.sparse_cache is not None]
+    caches = []
+    for layer in result.layers:
+        assert isinstance(layer, AttentionLayerConfig)
+        if layer.sparse_cache is not None:
+            caches.append(layer.sparse_cache)
     assert caches
     # The factor scales the 512 selected rows, the row being written adds one, and
     # the total rounds up to cells of 32 rows.
@@ -4088,7 +4106,7 @@ def _v4_flash_offload_config(manager: DeepseekV4CacheManager) -> KVCacheManagerC
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("cache_factor", "lease_bytes"), [(1.0, 3_747_200), (2.0, 7_273_856)])
+@pytest.mark.parametrize(("cache_factor", "lease_bytes"), [(1.0, 3_758_720), (2.0, 7_296_128)])
 def test_offload_splits_v4_flash_nvfp4_history_by_memory_kind(
     cache_factor: float, lease_bytes: int
 ) -> None:

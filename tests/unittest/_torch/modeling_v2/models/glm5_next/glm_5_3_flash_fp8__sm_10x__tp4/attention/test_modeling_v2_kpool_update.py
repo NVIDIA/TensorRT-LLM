@@ -16,7 +16,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    get_sm_version() != 100, reason="the glm5_next fp8 tp4 entries are certified on sm_100"
+    get_sm_version() not in (100, 103),
+    reason="the glm5_next fp8 tp4 entries are certified on sm_100 and sm_103",
 )
 
 DEVICE = "cuda"
@@ -122,7 +123,9 @@ def test_kpool_update_matches_reference(cell, certifying):  # noqa: F811
         assert torch.equal(s[:, 1, :, 3 * HD :], before[:, 1, :, 3 * HD :])
     keys = (s[:, 1, :, 2 * HD : 3 * HD] for s in (storage, ref_storage, before))
     got, want, old = keys
-    slot, row, scale = _key_scale(before[:, 1, :, : 3 * HD], *args[1:3], kwargs["request_ids"])
+    slot, row, scale = _key_scale(
+        before[:, 1, :, : 3 * HD], args[1], args[2], kwargs["request_ids"]
+    )
     dest = slot * TPB + row
     written = torch.zeros(got.shape[0] * TPB, dtype=torch.bool, device=DEVICE)
     written[dest] = True

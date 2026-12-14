@@ -19,27 +19,43 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[4] / "tensorrt_llm/_torch/modeling_v2"
+_UNIT_ROOT = Path(__file__).resolve().parent
 
 
 def _entry_files() -> list[Path]:
-    """Every entry module: the shared catalog, each family's ``ops/`` and each target's."""
+    """Entry modules in the shared catalogs, model families and targets."""
     shared = (_ROOT / "catalog").glob("*/*.py")
+    vg = _ROOT.parent / "visual_gen" / "modeling_v2"
+    vg_catalog = (vg / "catalog").glob("*/*.py")
+    vg_family = (vg / "models").glob("*/ops/**/*.py")
+    vg_target = (vg / "models").glob("*/*/ops/**/*.py")
     family = (_ROOT / "models").glob("*/ops/*/*.py")
     owned = (_ROOT / "models").glob("*/*/ops/*/*.py")
-    return sorted(p for p in (*shared, *family, *owned) if p.name != "__init__.py")
+    return sorted(
+        p
+        for p in (*shared, *vg_catalog, *vg_family, *vg_target, *family, *owned)
+        if p.name != "__init__.py"
+    )
 
 
-def test_entry_discovery_covers_family_level_ops(tmp_path, monkeypatch):
+def test_entry_discovery_covers_shared_and_owned_ops(tmp_path, monkeypatch):
+    root = tmp_path / "modeling_v2"
     entries = {
-        tmp_path / "catalog/attention/shared.py",
-        tmp_path / "models/family/ops/attention/family.py",
-        tmp_path / "models/family/target/ops/attention/target.py",
+        root / "catalog/attention/shared.py",
+        root / "models/family/ops/attention/family.py",
+        root / "models/family/target/ops/attention/target.py",
+        tmp_path / "visual_gen/modeling_v2/catalog/attention/shared.py",
+        tmp_path / "visual_gen/modeling_v2/models/family/ops/family.py",
+        tmp_path / "visual_gen/modeling_v2/models/family/target/ops/target.py",
     }
     for path in entries:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
         (path.parent / "__init__.py").touch()
-    monkeypatch.setattr(sys.modules[__name__], "_ROOT", tmp_path)
+    v1_op = tmp_path / "visual_gen/models/family/ops/legacy.py"
+    v1_op.parent.mkdir(parents=True)
+    v1_op.touch()
+    monkeypatch.setattr(sys.modules[__name__], "_ROOT", root)
     assert set(_entry_files()) == entries
 
 
@@ -72,7 +88,9 @@ def test_call_reads_no_instance_state():
                     and isinstance(inner.value, ast.Name)
                     and inner.value.id == "self"
                 ):
-                    offenders.append(f"{path.relative_to(_ROOT)}:{inner.lineno} self.{inner.attr}")
+                    offenders.append(
+                        f"{path.relative_to(_ROOT.parent)}:{inner.lineno} self.{inner.attr}"
+                    )
     assert not offenders, (
         "__call__ must take every argument explicitly; these read instance state: "
         + ", ".join(offenders)
@@ -103,7 +121,7 @@ def test_is_valid_accepts_everything_call_accepts():
             params = [a.arg for a in fn.args.args]
             if not params or params[0] != "self":
                 problems.append(
-                    f"{path.relative_to(_ROOT)}: {cls.name}.{name} first param is not self"
+                    f"{path.relative_to(_ROOT.parent)}: {cls.name}.{name} first param is not self"
                 )
 
         is_valid = funcs.get("is_valid")
@@ -114,7 +132,7 @@ def test_is_valid_accepts_everything_call_accepts():
         missing = sorted(call_names - valid_names)
         if missing:
             problems.append(
-                f"{path.relative_to(_ROOT)}: {cls.name}.is_valid does not accept "
+                f"{path.relative_to(_ROOT.parent)}: {cls.name}.is_valid does not accept "
                 f"{missing} that __call__ accepts, and has no ** absorber"
             )
     assert not problems, "; ".join(problems)
@@ -128,21 +146,35 @@ _DRIVES_TARGET_CELLS = re.compile(r"^CELLS\s*=\s*certified_cells\(\w+,\s*TARGET_
 def test_every_entry_with_cells_has_a_test_that_drives_them():
     """A cell list no test runs reads as coverage that does not exist.
 
-    An entry that declares `Cell(` needs a test under this tree that names both
-    the entry and `.CELLS`, or assigns `CELLS = certified_cells(op, TARGET_CELLS)`,
+    An entry that declares `Cell(` needs a test that names both the entry and
+    `.CELLS`, or assigns `CELLS = certified_cells(op, TARGET_CELLS)`,
     which drives the entry's cells and its targets'. This reads the source, so it
     shows that some test refers to the cells, not that they ran.
+    VisualGen tests live under their catalog category, family or target.
     """
-    sources = [t.read_text() for t in Path(__file__).resolve().parent.rglob("*.py")]
+    llm_sources = [t.read_text() for t in _UNIT_ROOT.rglob("*.py")]
+    vg = _ROOT.parent / "visual_gen" / "modeling_v2"
     undriven = []
     for entry in _entry_files():
         if "Cell(" not in entry.read_text():
             continue
+        sources = llm_sources
+        if entry.is_relative_to(vg):
+            owner = entry.parent.relative_to(vg)
+            if owner.parts[0] == "catalog":
+                mirror = (
+                    _UNIT_ROOT.parent / "visual_gen" / "modeling_v2" / owner / f"test_{entry.name}"
+                )
+                sources = [mirror.read_text()] if mirror.is_file() else []
+            else:
+                owner = Path(*owner.parts[: owner.parts.index("ops")])
+                test_dir = _UNIT_ROOT.parent / "visual_gen" / "modeling_v2" / owner
+                sources = [t.read_text() for t in test_dir.rglob("test_*.py")]
         if not any(
             entry.stem in src and (".CELLS" in src or _DRIVES_TARGET_CELLS.search(src))
             for src in sources
         ):
-            undriven.append(str(entry.relative_to(_ROOT)))
+            undriven.append(str(entry.relative_to(_ROOT.parent)))
     assert not undriven, (
         f"{len(undriven)} entry(ies) declare cells that no test drives: "
         f"{', '.join(undriven)}. Parametrize the entry's test off its CELLS."
@@ -150,24 +182,70 @@ def test_every_entry_with_cells_has_a_test_that_drives_them():
 
 
 def _target_cells_tests() -> list[Path]:
-    unit_root = Path(__file__).resolve().parent
     return sorted(
-        p for p in unit_root.glob("*/test_modeling_v2_*.py") if "TARGET_CELLS" in p.read_text()
+        p
+        for area in _UNIT_ROOT.iterdir()
+        if area.is_dir() and area.name != "models"
+        for p in area.rglob("test_modeling_v2_*.py")
+        if "TARGET_CELLS" in p.read_text()
     )
 
 
+def _target_code(target_dir: Path) -> list[Path]:
+    """A target's code: the files of its directory, and the modules of its family
+    (the parent directory) that those files import, directly or through another
+    family module."""
+    family_dir = target_dir.parent
+    family_package = ".".join(
+        (
+            "tensorrt_llm",
+            "_torch",
+            "modeling_v2",
+            *family_dir.relative_to(_ROOT).parts,
+        )
+    )
+    code = [p for p in target_dir.rglob("*.py") if "__pycache__" not in p.parts]
+    seen = set(code)
+    for source in code:  # grows as family modules are found
+        for node in ast.walk(ast.parse(source.read_text())):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            module = node.module or ""
+            if node.level:
+                base = source.parents[node.level - 1]
+            elif module == family_package or module.startswith(family_package + "."):
+                base, module = family_dir, module[len(family_package) + 1 :]
+            else:
+                continue
+            path = base.joinpath(*module.split(".")) if module else base
+            for candidate in (
+                path.with_suffix(".py"),
+                *(path / f"{a.name}.py" for a in node.names),
+            ):
+                if (
+                    candidate.is_file()
+                    and family_dir in candidate.parents
+                    and candidate not in seen
+                ):
+                    seen.add(candidate)
+                    code.append(candidate)
+    return code
+
+
 @pytest.mark.parametrize(
-    "test", _target_cells_tests(), ids=lambda p: str(p.relative_to(p.parents[1]))
+    "test", _target_cells_tests(), ids=lambda p: str(p.relative_to(_UNIT_ROOT))
 )
 def test_target_cells_feed_entries_the_target_calls(test):
     """An entry test's `TARGET_CELLS` hold the shapes each target calls the entry with.
 
-    The test sits at `<area>/test_modeling_v2_<entry>.py`, mirroring
-    `catalog/<area>/<entry>.py`. Each key is a target directory under `models/`,
-    and that target's code imports the entry: a cell for an entry the target
+    The test sits under `<area>/`, including component subdirectories such as
+    `moe/ops/`, and mirrors `catalog/<area>/<entry>.py`. Each key is a target
+    directory under `models/`, and that target's code (its directory and the
+    family modules it imports) imports the entry: a cell for an entry the target
     never calls certifies nothing it runs.
     """
-    area, entry = test.parent.name, test.stem.removeprefix("test_modeling_v2_")
+    area = test.relative_to(_UNIT_ROOT).parts[0]
+    entry = test.stem.removeprefix("test_modeling_v2_")
     assert (_ROOT / "catalog" / area / f"{entry}.py").is_file(), (
         f"{test.name}: declares TARGET_CELLS but mirrors no catalog/{area}/{entry}.py"
     )
@@ -186,9 +264,7 @@ def test_target_cells_feed_entries_the_target_calls(test):
     for target in targets:
         target_dir = _ROOT / "models" / target
         assert target_dir.is_dir(), f"{test.name}: {target!r} is not a directory under models/"
-        used = "".join(
-            p.read_text() for p in target_dir.rglob("*.py") if "__pycache__" not in p.parts
-        )
+        used = "".join(p.read_text() for p in _target_code(target_dir))
         assert re.search(rf"catalog\.{area}\.{entry} import", used), (
             f"{test.name}: declares cells for {target}, which never imports {area}/{entry}"
         )

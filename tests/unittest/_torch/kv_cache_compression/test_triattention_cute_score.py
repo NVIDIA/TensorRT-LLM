@@ -8,11 +8,12 @@ pure-PyTorch oracle; the contract test pins the no-fallback loud raise.
 
 import pytest
 import torch
-from conftest import encode_block_offsets as _encode_block_offsets
-from conftest import launch_split_scores as _launch_split_scores
-from conftest import make_cute_buffers as _make_cute_buffers
-from conftest import torch_tri_score_oracle as _torch_tri_score_oracle
-from conftest import write_block_offsets as _write_block_offsets
+
+from .conftest import encode_block_offsets as _encode_block_offsets
+from .conftest import launch_split_scores as _launch_split_scores
+from .conftest import make_cute_buffers as _make_cute_buffers
+from .conftest import torch_tri_score_oracle as _torch_tri_score_oracle
+from .conftest import write_block_offsets as _write_block_offsets
 
 requires_sm100 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
@@ -358,7 +359,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     # publication and resize, on the first eviction after initialization.
     from types import SimpleNamespace
 
-    from conftest import make_eviction_request, make_request
+    from .conftest import make_eviction_request, make_request
 
     original_pools = [pool.clone() for pool in tri._target_layout["layer_pools"]]
     original_offsets = tri._block_offsets_device.clone()

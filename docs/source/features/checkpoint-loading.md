@@ -43,6 +43,7 @@ The `BaseCheckpointLoader` is the central base interface for all checkpoint load
 Responsible for loading model configurations from checkpoint directories and parsing them into TRTLLM `ModelConfig`:
 
 ```python
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
 
 class CustomConfigLoader(BaseConfigLoader):
@@ -50,8 +51,10 @@ class CustomConfigLoader(BaseConfigLoader):
         # Load and parse configuration from your custom format
         pretrained_config = self._get_pretrained_config(checkpoint_dir, **kwargs)
 
-        return ModelConfig(pretrained_config=pretrained_config,
-                            ...)
+        return ModelConfig(
+            pretrained_config=pretrained_config,
+            # Add other ModelConfig parameters as needed
+        )
 
     def _get_pretrained_config(self, checkpoint_dir, **kwargs):
         ...
@@ -63,13 +66,15 @@ class CustomConfigLoader(BaseConfigLoader):
 Handles the loading of model weights from storage:
 
 ```python
+from typing import Any
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
 
 class CustomWeightLoader(BaseWeightLoader):
-    def load_weights(self, checkpoint_dir: str, mapping: Mapping) -> dict[str, Any]:
-        # Load weights from your custom format
-        # Return a dictionary mapping parameter names to tensors
-        return weights_dict
+    def load_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs) -> dict[str, Any]:
+        weights = {}
+        # Load weights from your custom format into `weights`
+        return weights
 ```
 
 ### BaseWeightMapper
@@ -198,8 +203,14 @@ class CustomCheckpointLoader(BaseCheckpointLoader):
                  weight_loader: Optional[BaseWeightLoader] = None,
                  weight_mapper: Optional[BaseWeightMapper] = None,
                  config_loader: Optional[BaseConfigLoader] = None):
-        self._weight_loader = weight_loader or self.get_default_weight_loader()
-        self._config_loader = config_loader or self.get_default_config_loader()
+        if weight_loader is None:
+            self._weight_loader = self.get_default_weight_loader()
+        else:
+            self._weight_loader = weight_loader
+        if config_loader is None:
+            self._config_loader = self.get_default_config_loader()
+        else:
+            self._config_loader = config_loader
         self._weight_mapper = weight_mapper
         self._checkpoint_format = "CUSTOM_FORMAT"
 
@@ -208,14 +219,44 @@ class CustomCheckpointLoader(BaseCheckpointLoader):
 
     def get_default_config_loader(self) -> BaseConfigLoader:
         return CustomConfigLoader()
-    
-    ...
+
+    def cleanup(self) -> None:
+        if self._weight_mapper is not None:
+            self._weight_mapper.cleanup()
+            self._weight_mapper = None
+        if self._weight_loader is not None:
+            self._weight_loader.cleanup()
+            self._weight_loader = None
+        if self._config_loader is not None:
+            self._config_loader.cleanup()
+            self._config_loader = None
+
+    @property
+    def weight_loader(self) -> BaseWeightLoader:
+        return self._weight_loader
+
+    @property
+    def weight_mapper(self) -> Optional[BaseWeightMapper]:
+        return self._weight_mapper
+
+    @weight_mapper.setter
+    def weight_mapper(self, value: BaseWeightMapper) -> None:
+        self._weight_mapper = value
+
+    @property
+    def config_loader(self) -> BaseConfigLoader:
+        return self._config_loader
+
+    @property
+    def checkpoint_format(self) -> str:
+        return self._checkpoint_format
 ```
 
 ### Step 2: Create the Checkpoint Weight Loader
 
 ```python
 from typing import Any
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
 from tensorrt_llm._torch.models.modeling_utils import register_checkpoint_weight_loader
 
@@ -374,7 +415,14 @@ options to speed up weight loading via efficient streaming from storage.
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
   It runs only when the whole checkpoint fits in the available host memory,
-  minus some headroom. Otherwise it falls back to `native`.
+  minus some headroom. Otherwise it falls back to `native`. Inside a
+  memory-limited cgroup, file-backed page cache charged to it, such as
+  checkpoints that earlier loads left cached, counts as available, as it does
+  for host memory, because the kernel reclaims it before the cgroup runs out
+  of memory.
+  On cgroup v2, page cache that a child of a limited cgroup protects with
+  `memory.min` or `memory.low` does not count under that limit, because
+  reclaim for the limit keeps it or takes it last.
 - `auto` (default): use `rank_striped_read_ahead` when the load supports it,
   and `native` I/O otherwise.
 
@@ -405,9 +453,10 @@ is a refresh.
   headroom. If the check fails, or the reader cannot read the memory status,
   the refresh stays queued and the reader checks again at later polls. A
   warning is logged once each time a refresh starts to wait on memory. This
-  check is conservative and does not reserve memory: pages that are already in
-  memory and charged to a cgroup can defer a refresh even when only a small
-  part of the checkpoint is missing from the page cache.
+  check is conservative and does not reserve memory: memory charged to a
+  cgroup that is not file-backed page cache, such as process memory, can defer
+  a refresh even when only a small part of the checkpoint is missing from the
+  page cache.
 - Tensor copies to GPU continue while a refresh waits.
 
 ### Logs

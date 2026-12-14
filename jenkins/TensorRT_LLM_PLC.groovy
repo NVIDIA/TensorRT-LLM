@@ -14,22 +14,30 @@
 // limitations under the License.
 
 @Library(['trtllm-jenkins-shared-lib@main']) _
-import groovy.json.JsonSlurper
+import groovy.json.JsonSlurperClassic
 
-def createKubernetesPodConfig()
+PLC_CPU_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
+PLC_PREAPPROVE_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/python:3.12-slim"
+PLC_JNLP_IMAGE = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+
+def buildKubernetesPodConfig(List<String> containerYamls)
 {
     def targetCloud = "kubernetes-cpu"
     def selectors = """
                   nvidia.com/node_type: builder
                   kubernetes.io/os: linux"""
-    def image = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
-    def jnlpImage = "artifactory.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_amd_linux:jdk17"
-    // release mode requires a longer pod lifetime to survive the manual license review window
-    def scannerSleepSeconds = (params?.scanMode == 'release') ? '345600' : '7200'
+    def indentedLines = []
+    for (int i = 0; i < containerYamls.size(); i++) {
+        def lines = containerYamls[i].trim().readLines()
+        for (int j = 0; j < lines.size(); j++) {
+            indentedLines << "                  ${lines[j]}"
+        }
+    }
+    def indentedContainers = indentedLines.join("\n")
     def podConfig = [
         cloud: targetCloud,
         namespace: "sw-tensorrt",
-        yaml: """
+        yaml: """\
             apiVersion: v1
             kind: Pod
             spec:
@@ -38,101 +46,173 @@ def createKubernetesPodConfig()
                   - name: svc-tensorrt.gitlab-registry
                   - name: trtllm-artifactory
                 containers:
-                  - name: cpu
-                    image: ${image}
-                    command: ['cat']
-                    tty: true
-                    resources:
-                      requests:
-                        cpu: '1'
-                        memory: 5Gi
-                        ephemeral-storage: 200Gi
-                      limits:
-                        cpu: '1'
-                        memory: 5Gi
-                        ephemeral-storage: 200Gi
-                    imagePullPolicy: Always
-                  - name: sonarqube
-                    image: ${image}
-                    command: ['cat']
-                    tty: true
-                    resources:
-                      requests:
-                        cpu: '1'
-                        memory: 12Gi
-                        ephemeral-storage: 200Gi
-                      limits:
-                        cpu: '1'
-                        memory: 12Gi
-                        ephemeral-storage: 200Gi
-                    imagePullPolicy: Always
-                  - name: jnlp
-                    image: ${jnlpImage}
-                    args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
-                    resources:
-                      requests:
-                        cpu: '2'
-                        memory: 4Gi
-                        ephemeral-storage: 25Gi
-                      limits:
-                        cpu: '2'
-                        memory: 4Gi
-                        ephemeral-storage: 25Gi
-                  - name: pulse-malware-scanner
-                    image: gitlab-master.nvidia.com:5005/pstooling/pulse-group/pulse-malware-scanner-cli:stable
-                    command: ['sleep', '${scannerSleepSeconds}']
-                    tty: true
-                    resources:
-                      requests:
-                        cpu: '1'
-                        memory: 2Gi
-                        ephemeral-storage: 200Gi
-                      limits:
-                        cpu: '1'
-                        memory: 2Gi
-                        ephemeral-storage: 200Gi
-                    imagePullPolicy: Always
-                    securityContext:
-                      runAsUser: 0
-                      runAsGroup: 0
-                  - name: pulse-container-scanner
-                    image: gitlab-master.nvidia.com:5005/pstooling/pulse-group/pulse-container-scanner:stable
-                    command: ['sleep', '${scannerSleepSeconds}']
-                    tty: true
-                    resources:
-                      requests:
-                        cpu: '2'
-                        memory: 5Gi
-                        ephemeral-storage: 200Gi
-                      limits:
-                        cpu: '2'
-                        memory: 5Gi
-                        ephemeral-storage: 200Gi
-                    imagePullPolicy: Always
-                    securityContext:
-                      runAsUser: 0
-                      runAsGroup: 0
-                  - name: pulse-oss-scanner
-                    image: gitlab-master.nvidia.com:5005/pstooling/pulse-group/pulse-open-source-scanner/pulse-oss-cli:stable
-                    command: ['sleep', '${scannerSleepSeconds}']
-                    tty: true
-                    resources:
-                      requests:
-                        cpu: '1'
-                        memory: 5Gi
-                        ephemeral-storage: 200Gi
-                      limits:
-                        cpu: '1'
-                        memory: 5Gi
-                        ephemeral-storage: 200Gi
-                    imagePullPolicy: Always
-                    securityContext:
-                      runAsUser: 0
-                      runAsGroup: 0
+${indentedContainers}
                 qosClass: Guaranteed
         """.stripIndent(),
     ]
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "TensorRT_LLM_PLC"])
+}
+
+def createScanPodConfig(scanParams = params)
+{
+    // Scan pod is released before Manual License Review; 4h covers Prepare setup (30m) + image lookup (30m) + Scan (120m).
+    def scannerSleepSeconds = '14400'
+    def enableSourceScan = (scanParams?.runSourceCodeScanning != null) ? scanParams.runSourceCodeScanning : true
+    def enableContainerOss = (scanParams?.runContainerOssScanning != null) ? scanParams.runContainerOssScanning : true
+    def enableContainerMalware = (scanParams?.runContainerMalwareScanning != null) ? scanParams.runContainerMalwareScanning : false
+    def enableSonarQube = (scanParams?.runSonarQube != null) ? scanParams.runSonarQube : true
+
+    def containerYamls = [
+        """\
+        - name: cpu
+          image: ${PLC_CPU_IMAGE}
+          command: ['cat']
+          tty: true
+          resources:
+            requests:
+              cpu: '1'
+              memory: 5Gi
+              ephemeral-storage: 200Gi
+            limits:
+              cpu: '1'
+              memory: 5Gi
+              ephemeral-storage: 200Gi
+          imagePullPolicy: Always
+        """.stripIndent(),
+        """\
+        - name: jnlp
+          image: ${PLC_JNLP_IMAGE}
+          args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
+          resources:
+            requests:
+              cpu: '2'
+              memory: 4Gi
+              ephemeral-storage: 25Gi
+            limits:
+              cpu: '2'
+              memory: 4Gi
+              ephemeral-storage: 25Gi
+        """.stripIndent(),
+    ]
+    if (enableSonarQube) {
+        containerYamls << """\
+        - name: sonarqube
+          image: ${PLC_CPU_IMAGE}
+          command: ['cat']
+          tty: true
+          resources:
+            requests:
+              cpu: '1'
+              memory: 12Gi
+              ephemeral-storage: 200Gi
+            limits:
+              cpu: '1'
+              memory: 12Gi
+              ephemeral-storage: 200Gi
+          imagePullPolicy: Always
+        """.stripIndent()
+    }
+    if (enableContainerMalware) {
+        containerYamls << """\
+        - name: pulse-malware-scanner
+          image: gitlab-master.nvidia.com:5005/pstooling/pulse-group/pulse-malware-scanner-cli:stable
+          command: ['sleep', '${scannerSleepSeconds}']
+          tty: true
+          resources:
+            requests:
+              cpu: '1'
+              memory: 2Gi
+              ephemeral-storage: 200Gi
+            limits:
+              cpu: '1'
+              memory: 2Gi
+              ephemeral-storage: 200Gi
+          imagePullPolicy: Always
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+        """.stripIndent()
+    }
+    if (enableContainerOss) {
+        containerYamls << """\
+        - name: pulse-container-scanner
+          image: gitlab-master.nvidia.com:5005/pstooling/pulse-group/pulse-container-scanner:stable
+          command: ['sleep', '${scannerSleepSeconds}']
+          tty: true
+          resources:
+            requests:
+              cpu: '2'
+              memory: 16Gi
+              ephemeral-storage: 200Gi
+            limits:
+              cpu: '2'
+              memory: 16Gi
+              ephemeral-storage: 200Gi
+          imagePullPolicy: Always
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+        """.stripIndent()
+    }
+    if (enableSourceScan) {
+        containerYamls << """\
+        - name: pulse-oss-scanner
+          image: gitlab-master.nvidia.com:5005/pstooling/pulse-group/pulse-open-source-scanner/pulse-oss-cli:stable
+          command: ['sleep', '${scannerSleepSeconds}']
+          tty: true
+          resources:
+            requests:
+              cpu: '1'
+              memory: 5Gi
+              ephemeral-storage: 200Gi
+            limits:
+              cpu: '1'
+              memory: 5Gi
+              ephemeral-storage: 200Gi
+          imagePullPolicy: Always
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+        """.stripIndent()
+    }
+    return buildKubernetesPodConfig(containerYamls)
+}
+
+def createPreapprovePodConfig()
+{
+    def containerYamls = [
+        """\
+        - name: cpu
+          image: ${PLC_PREAPPROVE_IMAGE}
+          command: ['cat']
+          tty: true
+          resources:
+            requests:
+              cpu: '1'
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+            limits:
+              cpu: '1'
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+          imagePullPolicy: Always
+        """.stripIndent(),
+        """\
+        - name: jnlp
+          image: ${PLC_JNLP_IMAGE}
+          args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
+          resources:
+            requests:
+              cpu: '1'
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+            limits:
+              cpu: '1'
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+        """.stripIndent(),
+    ]
+    return buildKubernetesPodConfig(containerYamls)
 }
 
 boolean isValidGithubUser(String owner) {
@@ -197,6 +277,8 @@ def savePipelineScripts() {
     sh "cp -r jenkins/scripts/pulse_in_pipeline_scanning /tmp/pulse_in_pipeline_scanning"
     sh "cp scripts/generate_lock_file.py /tmp/generate_lock_file.py"
     sh "cp jenkins/scripts/get_image_key_to_tag.py /tmp/get_image_key_to_tag.py"
+    // get_image_key_to_tag.py reads through the fetch_build_artifact.sh beside it.
+    sh "cp jenkins/scripts/fetch_build_artifact.sh /tmp/fetch_build_artifact.sh"
 }
 
 def checkoutSource ()
@@ -436,18 +518,90 @@ def getImageScriptArgs() {
     return "'${branch}'"
 }
 
+// Credential with which jenkins/scripts/fetch_build_artifact.sh reads from artifactory.nvidia.com:
+// the one that trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
+LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credential
+
+// The time limit of the image-tag lookup, in minutes. The lookup takes seconds, but neither its
+// query of Jenkins nor the read helper has an overall limit, and it runs in "Prepare Environment",
+// a stage without one. The limit leaves room for the read helper to give up by itself on a
+// location that stalls on every attempt, so that such a lookup fails with the helper's message.
+IMAGE_KEY_TO_TAG_LOOKUP_MINUTES = 30
+
+// Returns the image-tag map that /tmp/get_image_key_to_tag.py prints for imageScriptArgs. The
+// script reads the map with /tmp/fetch_build_artifact.sh, which reads it from
+// artifactory.nvidia.com and authenticates there with a netrc. The
+// netrc is removed when the lookup ends. It is in the cpu container's /tmp, which the pod's other
+// containers do not mount, so call this inside container("cpu"), and only while nothing from
+// params.ref runs in that container: see lookUpImageKeyToTag. A lookup that is still running after
+// IMAGE_KEY_TO_TAG_LOOKUP_MINUTES is ended, and fails like any other failed lookup.
+def readImageKeyToTag(String imageScriptArgs) {
+    def netrcPath = "/tmp/artifactory-netrc-${UUID.randomUUID().toString()}"
+    try {
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        def output = withEnv([
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+        ]) {
+            // timeout ends the lookup at its limit with exit status 124, which fails the step.
+            sh(
+                script: """
+                    timeout --kill-after=30 ${IMAGE_KEY_TO_TAG_LOOKUP_MINUTES}m \\
+                        python3 /tmp/get_image_key_to_tag.py ${imageScriptArgs} || {
+                        status=\$?
+                        if [ "\$status" -eq 124 ]; then
+                            echo "The image-tag lookup did not end within ${IMAGE_KEY_TO_TAG_LOOKUP_MINUTES} minutes." >&2
+                        fi
+                        exit "\$status"
+                    }
+                """,
+                returnStdout: true
+            ).trim()
+        }
+        return output
+    } finally {
+        sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
+    }
+}
+
+// The outcome of the image-tag lookup that "Prepare Environment" makes for the container scanning
+// stages: [output: the map as JSON text], or [failure: why it could not be read].
+imageKeyToTagLookup = null
+
+// Reads the image-tag map when a container scanning stage will need it. It runs before the
+// parallel stages start, because one of them runs code from params.ref in the cpu container,
+// where the lookup's netrc would be readable. A failed lookup is kept for the container scanning
+// stages to report, so that the other stages still run. Call this inside container("cpu").
+def lookUpImageKeyToTag() {
+    if (!params.runContainerOssScanning && !params.runContainerMalwareScanning) {
+        return
+    }
+    try {
+        imageKeyToTagLookup = [output: readImageKeyToTag(getImageScriptArgs())]
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        imageKeyToTagLookup = [failure: e.toString()]
+        echo "The image-tag lookup failed, and the container scanning stages will report it: ${e}"
+    }
+}
+
+// Returns the image-tag map that lookUpImageKeyToTag read, or fails with that lookup's failure.
+def imageKeyToTagOutput() {
+    if (imageKeyToTagLookup?.output == null) {
+        error("The image-tag map could not be read in Prepare Environment: ${imageKeyToTagLookup?.failure}")
+    }
+    return imageKeyToTagLookup.output
+}
+
 def pulseLicenseScanContainer(llmRepo, ref) {
     // imageTags: key -> [image: <full image:tag>, platform: <platform or empty>]
     def imageTags = [:]
     def token
     container("cpu") {
-        def imageScriptArgs = getImageScriptArgs()
-        def output = sh(
-            script: "python3 /tmp/get_image_key_to_tag.py ${imageScriptArgs}",
-            returnStdout: true
-        ).trim()
+        def output = imageKeyToTagOutput()
         println("Container image key-to-tag mapping for branch '${params.ref}':\n${output}")
-        def containerTagMap = new JsonSlurper().parseText(output)
+        def containerTagMap = new JsonSlurperClassic().parseText(output)
         imageTags["release_amd64"] = [image: containerTagMap["NGC Release Image amd64"], platform: "linux/amd64"]
         imageTags["release_arm64"] = [image: containerTagMap["NGC Release Image arm64"], platform: "linux/arm64"]
 
@@ -501,7 +655,11 @@ def pulseLicenseScanContainer(llmRepo, ref) {
                 echo "Scanning ${key}: ${entry.image} (${entry.platform}) -> ${outputDir}"
                 trtllm_utils.llmRetry(3, "pulse-cli scan ${entry.image}", {
                     sh(
-                        script: "pulse-cli -n \$NSPECT_ID scan-image -i ${entry.image} --platform ${entry.platform} --sbom=cyclonedx-json --output-dir=${outputDir} -o",
+                        script: """
+                            scan_tmp=\$(mktemp -d /tmp/pulse-scan-XXXXXX)
+                            trap 'rm -rf "\$scan_tmp" /tmp/stereoscope* /tmp/anchore* /tmp/syft*' EXIT
+                            TMPDIR="\$scan_tmp" pulse-cli -n \$NSPECT_ID scan-image -i ${entry.image} --platform ${entry.platform} --sbom=cyclonedx-json --output-dir=${outputDir} -o
+                        """,
                         label: "Scan ${entry.image}"
                     )
                 })
@@ -514,13 +672,9 @@ def pulseMalwareScanContainer(llmRepo, ref) {
     def imageTags = [:]
     def token
     container("cpu") {
-        def imageScriptArgs = getImageScriptArgs()
-        def output = sh(
-            script: "python3 /tmp/get_image_key_to_tag.py ${imageScriptArgs}",
-            returnStdout: true
-        ).trim()
+        def output = imageKeyToTagOutput()
         println("Container image key-to-tag mapping for branch '${params.ref}':\n${output}")
-        def containerTagMap = new JsonSlurper().parseText(output)
+        def containerTagMap = new JsonSlurperClassic().parseText(output)
         imageTags["release_amd64"] = [image: containerTagMap["NGC Release Image amd64"], platform: "linux/amd64"]
         imageTags["release_arm64"] = [image: containerTagMap["NGC Release Image arm64"], platform: "linux/arm64"]
         imageTags["devel_amd64"] = [image: containerTagMap["NGC Devel Image amd64"], platform: "linux/amd64"]
@@ -581,7 +735,7 @@ def pulseMalwareScanContainer(llmRepo, ref) {
                         throw new Exception("No malware_report_*.json files found in ${outputDir} for ${entry.image}")
                     }
                     reportFiles.each { reportFile ->
-                        def report = new JsonSlurper().parseText(readFile(reportFile.path))
+                        def report = new JsonSlurperClassic().parseText(readFile(reportFile.path))
                         def success = report.success
                         def status = report.data?.status
                         echo "Malware scan result for ${entry.image} (${reportFile.name}): success=${success}, status=${status}"
@@ -653,7 +807,7 @@ def processScanResults(ref) {
                             --scan-mode ${params.scanMode}${skipArgs}
                     """, returnStdout: true).trim()
                 }
-                def result = new JsonSlurper().parseText(output)
+                def result = new JsonSlurperClassic().parseText(output)
                 if (result.status == "unstable") {
                     echo "New risks detected: ${result.detail}"
                     if (result.needs_manual_review) {
@@ -662,6 +816,14 @@ def processScanResults(ref) {
                         def candidates = result.preapproved_candidates ?: []
                         writeJSON file: "${pwd()}/preapproved_candidates.json",
                                   json: candidates
+                        sh """
+                            rm -rf plc_preapprove_bundle
+                            mkdir -p plc_preapprove_bundle
+                            cp -r /tmp/pulse_in_pipeline_scanning plc_preapprove_bundle/pulse_in_pipeline_scanning
+                            mv preapproved_candidates.json plc_preapprove_bundle/preapproved_candidates.json
+                            chmod -R a+rX plc_preapprove_bundle
+                        """
+                        stash name: "plc-preapprove-bundle", includes: "plc_preapprove_bundle/**"
                     }
                     if (result.detected_licenses) {
                         def colWidths = [scan_type: 9, dependency_name: 15, license: 7, corrected_license: 17, is_nvidia_proprietary: 17]
@@ -734,6 +896,7 @@ def processScanResults(ref) {
     }
 }
 
+llmRepoUrl = ""
 needsManualReview = false
 manualReviewUrl = ""
 detectedLicensesTable = ""
@@ -741,9 +904,7 @@ scanResultUnstable = false
 manuallyApproved = false
 
 pipeline {
-    agent {
-        kubernetes createKubernetesPodConfig()
-    }
+    agent none
     parameters {
         string(name: 'ref', defaultValue: 'main', description: 'Branch name or commit SHA (7–40 hex chars) to check out; branch push steps are skipped when a commit SHA is provided')
         choice(name: 'repoUrlKey', choices: ['tensorrt_llm_github','tensorrt_llm_internal', 'tensorrt_llm_github_sync', 'github_fork'], description: "The repo url to process")
@@ -760,9 +921,9 @@ pipeline {
     options {
         skipDefaultCheckout()
         timestamps()
+        disableRestartFromStage()
     }
     environment {
-        LLM_REPO = getLLMRepo()
         REF = "${params.ref}"
     }
 
@@ -774,69 +935,82 @@ pipeline {
         ''' : '')
     }
     stages {
-        stage("Prepare Environment"){
-            steps {
-                script {
-                    container("cpu") {
-                        installTools()
-                        savePipelineScripts()
-                        checkoutSource()
-                        validateRef()
-                    }
-                }
+        stage("PLC Scan & Result Processing") {
+            agent {
+                kubernetes createScanPodConfig()
             }
-        }
-        stage('Run TRT-LLM PLC Jobs') {
-            options { timeout(time: 120, unit: 'MINUTES') }
-            parallel {
-                stage("Source Code OSS Scanning") {
-                    when {
-                        expression { return params.runSourceCodeScanning }
-                    }
+            stages {
+                stage("Prepare Environment") {
                     steps {
                         script {
-                             generateLockFiles(env.LLM_REPO, env.REF)
-                            pulseScanSourceCode(env.LLM_REPO, env.REF)
+                            container("cpu") {
+                                // Bound setup separately so lookUpImageKeyToTag() hits its own 30m shell
+                                // timeout (letting non-container scans run) instead of a stage interrupt.
+                                timeout(time: 30, unit: 'MINUTES') {
+                                    llmRepoUrl = getLLMRepo()
+                                    installTools()
+                                    savePipelineScripts()
+                                    checkoutSource()
+                                    validateRef()
+                                }
+                                lookUpImageKeyToTag()
+                            }
                         }
                     }
                 }
-                stage("Container OSS Scanning") {
-                    when {
-                        expression { return params.runContainerOssScanning }
-                    }
-                    steps {
-                        script {
-                            pulseLicenseScanContainer(env.LLM_REPO, env.REF)
+                stage('Run TRT-LLM PLC Jobs') {
+                    options { timeout(time: 120, unit: 'MINUTES') }
+                    parallel {
+                        stage("Source Code OSS Scanning") {
+                            when {
+                                expression { return params.runSourceCodeScanning }
+                            }
+                            steps {
+                                script {
+                                    generateLockFiles(llmRepoUrl, env.REF)
+                                    pulseScanSourceCode(llmRepoUrl, env.REF)
+                                }
+                            }
+                        }
+                        stage("Container OSS Scanning") {
+                            when {
+                                expression { return params.runContainerOssScanning }
+                            }
+                            steps {
+                                script {
+                                    pulseLicenseScanContainer(llmRepoUrl, env.REF)
+                                }
+                            }
+                        }
+                        stage("Container Malware Scanning") {
+                            when {
+                                expression { return params.runContainerMalwareScanning }
+                            }
+                            steps {
+                                script {
+                                    pulseMalwareScanContainer(llmRepoUrl, env.REF)
+                                }
+                            }
+                        }
+                        stage("SonarQube Code Analysis") {
+                            when {
+                                expression { return params.runSonarQube }
+                            }
+                            steps {
+                                script {
+                                    sonarScan()
+                                }
+                            }
                         }
                     }
                 }
-                stage("Container Malware Scanning") {
-                    when {
-                        expression { return params.runContainerMalwareScanning }
-                    }
+                stage("Process In Pipeline Scan Result") {
+                    options { timeout(time: 60, unit: 'MINUTES') }
                     steps {
                         script {
-                            pulseMalwareScanContainer(env.LLM_REPO, env.REF)
+                            processScanResults(env.REF)
                         }
                     }
-                }
-                stage("SonarQube Code Analysis") {
-                    when {
-                        expression { return params.runSonarQube }
-                    }
-                    steps {
-                        script {
-                            sonarScan()
-                        }
-                    }
-                }
-            }
-        }
-        stage("Process In Pipeline Scan Result") {
-            options { timeout(time: 60, unit: 'MINUTES') }
-            steps {
-                script {
-                    processScanResults(env.REF)
                 }
             }
         }
@@ -864,7 +1038,22 @@ pipeline {
                         )
                     }
                     manuallyApproved = true
+                }
+            }
+        }
+        stage("Submit Preapproved Licenses") {
+            when {
+                beforeAgent true
+                expression { return manuallyApproved }
+            }
+            agent {
+                kubernetes createPreapprovePodConfig()
+            }
+            options { timeout(time: 15, unit: 'MINUTES') }
+            steps {
+                script {
                     container("cpu") {
+                        unstash "plc-preapprove-bundle"
                         def ELASTICSEARCH_PREAPPROVED_POST_URL = "http://nvdataflow.nvidia.com/dataflow/swdl-tensorrt-infra-plc-pre-approve/posting"
                         def ELASTICSEARCH_QUERY_URL = "https://gpuwa.nvidia.com/elasticsearch"
                         def TRTLLM_ES_INDEX_BASE = "df-swdl-tensorrt-infra-plc-scan"
@@ -873,7 +1062,11 @@ pipeline {
                             "TRTLLM_ES_QUERY_URL=${ELASTICSEARCH_QUERY_URL}",
                             "TRTLLM_ES_INDEX_BASE=${TRTLLM_ES_INDEX_BASE}",
                         ]) {
-                            sh "venv/bin/python /tmp/pulse_in_pipeline_scanning/submit_preapproved_candidates.py ${pwd()}/preapproved_candidates.json"
+                            sh """
+                                python3 -m venv preapprove-venv
+                                preapprove-venv/bin/pip install 'requests>=2.32.4,<3' elasticsearch==7.13.4
+                                preapprove-venv/bin/python plc_preapprove_bundle/pulse_in_pipeline_scanning/submit_preapproved_candidates.py plc_preapprove_bundle/preapproved_candidates.json
+                            """
                         }
                     }
                 }

@@ -9,8 +9,8 @@ import math
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import NamedTuple
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -25,13 +25,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaStateLayout,
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
-    _mamba_effective_tp_size,
     _promote_intermediate_states,
+    _resolve_base_geometry_from_source,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
@@ -40,6 +41,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 from .replay_metadata import ReplayMamba2Metadata
 from .replay_region import REPLAY_STATE_REGION, Mamba2ReplayRegion, ReplayLayout
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 MIN_REPLAY_HISTORY_SIZE = 16
 # Per-layer replay history roles, in ReplayHistory attribute order.
@@ -607,14 +611,45 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
     _context_only = False
 
     @override
-    def __init__(self, *args, use_replay_state_update: bool | None = None, **kwargs) -> None:
-        self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
+    def __init__(
+        self,
+        *,
+        use_replay_state_update: bool | None = None,
+        mamba_ssm_stochastic_rounding: bool | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
+        **pool_args,
+    ) -> None:
+        if mamba_ssm_stochastic_rounding is None:
+            if model_config is not None:
+                mamba_params = pool_args.get("mamba_params")
+                state_layout = pool_args.get("state_layout")
+                if mamba_params is not None:
+                    ssm_cache_dtype = mamba_params.mamba_ssm_cache_dtype
+                elif state_layout is not None:
+                    ssm_cache_dtype = state_layout.ssm_state_dtype
+                else:
+                    ssm_cache_dtype = None
+                # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
+                # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
+                # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
+                mamba_ssm_stochastic_rounding = (
+                    getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False)
+                    and ssm_cache_dtype == torch.float16
+                )
+            else:
+                mamba_ssm_stochastic_rounding = False
+        if model_config is not None:
+            # The manager tells its draft layers apart by the model's layer count.
+            pool_args.setdefault("pretrained_config", model_config.pretrained_config)
+        self._mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
         self._requested_replay = use_replay_state_update
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
-        kwargs.setdefault("conv_state_layout", "x_b_c")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "x_b_c")
+        super().__init__(**pool_args)
 
     @override
     def _initialize_spec_state(self) -> Mamba2State | ReplayHistory:
@@ -662,6 +697,16 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         return (*providers, self._replay_region)
 
     @override
+    def page_table_spec(self) -> PageTableSpec:
+        """The generation worker starts the replay history afresh."""
+        spec = super().page_table_spec()
+        if self._replay_region is None:
+            return spec
+        return replace(
+            spec, untransferred_roles=spec.untransferred_roles | self._replay_region.roles
+        )
+
+    @override
     def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
         """The generation worker starts the replay history afresh."""
         roles = super().get_disagg_ignored_roles()
@@ -707,6 +752,12 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         if region is None or region.group_id is None:
             return [self._request_id_to_state_index[rid] for rid in request_ids]
         return region.request_indices(request_ids)
+
+    @override
+    def _restore_memory_bindings(self) -> None:
+        super()._restore_memory_bindings()
+        if self._replay_region is not None and self.local_num_mamba_layers:
+            self._replay_region.restore_indices(self.kv_cache_map)
 
     @override
     def _setup_state_indices(self, requests, num_contexts: int = 0) -> None:
@@ -771,12 +822,14 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         )
 
     @classmethod
-    def _estimate_replay_bytes_per_slot(cls, model_config, mapping: Mapping, **kwargs) -> int:
+    def _estimate_replay_bytes_per_slot(
+        cls, model_config: ModelConfig, mapping: Mapping, **kwargs: Any
+    ) -> int:
         """Bytes of one replay slot across the local Mamba2 layers; 0 without replay."""
         spec_config = kwargs.get("spec_config")
         if spec_config is None:
             return 0
-        params, local_layers, _ = _get_local_mamba_cache_layout(
+        source, local_layers, _ = _get_local_mamba_cache_layout(
             model_config,
             mapping,
             spec_config=spec_config,
@@ -785,7 +838,10 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         )
         if not local_layers:
             return 0
-        ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
+        geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="x_b_c")
+        if geometry.ssm_state_encoding is not None:
+            return 0
+        ssm_cache_dtype = geometry.ssm_state_dtype
         quant_config = getattr(model_config, "quant_config", None)
         stochastic_rounding = kwargs.get(
             "mamba_ssm_stochastic_rounding",
@@ -795,27 +851,16 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
         if not use_replay:
             return 0
-        tp_size = _mamba_effective_tp_size(mapping)
-        layer_ids = list(range(local_layers))
-        context = MambaStateLayout(
-            layer_mask=(True,) * local_layers,
-            pp_layers=tuple(layer_ids),
-            mamba_pp_layers=tuple(layer_ids),
-            mapping=mapping,
-            conv_state_shape=(),
-            ssm_state_shape=(params.num_heads // tp_size, params.head_dim, params.state_size),
-            conv_state_dtype=params.dtype,
-            ssm_state_dtype=ssm_cache_dtype,
-            n_groups_per_rank=params.n_groups // tp_size,
-            max_batch_size=0,
-            state_index_capacity=0,
-            slot_capacity=None,
+        context = geometry.to_estimation_layout(
+            local_layers,
+            mapping,
             spec_config=spec_config,
+            conv_state_layout="x_b_c",
         )
         state = ReplayHistory(spec_config.tokens_per_gen_step)
         return sum(
             dtype.itemsize * math.prod(shape)
-            for layer_id in layer_ids
+            for layer_id in context.mamba_pp_layers
             for dtype, shape in state.replay_layout(context, layer_id).values()
         )
 

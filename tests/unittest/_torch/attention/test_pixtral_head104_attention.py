@@ -62,4 +62,5 @@ def test_pixtral_head104_attention(dtype: torch.dtype, monkeypatch: pytest.Monke
         result = F.scaled_dot_product_attention(qi.float(), ki.float(), vi.float())
         reference.append(result.transpose(0, 1).reshape(length, num_heads * head_dim))
         offset += length
+    assert isinstance(output, torch.Tensor)
     torch.testing.assert_close(output.float(), torch.cat(reference), atol=1e-2, rtol=1e-2)

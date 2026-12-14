@@ -19,6 +19,7 @@ import signal
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Optional
@@ -387,6 +388,16 @@ class RankCrashKillWatchdog(threading.Thread):
         )
 
 
+#: Watchdogs armed in this process, so work that would delay the error the
+#: grace period exists to deliver can tell that a kill is pending.
+_armed_watchdogs: "weakref.WeakSet[RankCrashKillWatchdog]" = weakref.WeakSet()
+
+
+def rank_crash_kill_pending() -> bool:
+    """Whether an armed rank-crash watchdog may still kill this process."""
+    return any(w.is_alive() and not w.cancelled for w in list(_armed_watchdogs))
+
+
 def start_rank_crash_kill_watchdog(
     world_size: int,
     error_delivered: Optional[threading.Event] = None,
@@ -418,6 +429,7 @@ def start_rank_crash_kill_watchdog(
             return None
         watchdog = RankCrashKillWatchdog(world_size, grace, error_delivered)
         watchdog.start()
+        _armed_watchdogs.add(watchdog)
         return watchdog
     except Exception as e:  # noqa: BLE001 - must not mask the loop's original error
         _best_effort_log_error(f"failed to arm rank-crash kill watchdog (ignored): {e!r}")
@@ -503,7 +515,13 @@ class HangDetector:
         on_detected: Optional[Callable[[], None]] = None,
         report_context: Optional[str] = None,
     ) -> None:
-        self.timeout = timeout if timeout is not None else 300
+        # TRTLLM_HANG_DETECTION_TIMEOUT (seconds) overrides the default 300 when the caller passes none,
+        # so a disaggregated server idling before its first request is not hard-killed while the client warms up.
+        self.timeout = (
+            timeout
+            if timeout is not None
+            else int(os.environ.get("TRTLLM_HANG_DETECTION_TIMEOUT", "300"))
+        )
         assert self.timeout > 0, "timeout must be greater than 0"
         self.on_detected = on_detected or (lambda: None)
         self.report_context = report_context

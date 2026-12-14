@@ -24,7 +24,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import ScheduledEncoderExecutor
 from tensorrt_llm.executor.utils import RequestError, is_context_length_exceeded_message
 
-from .test_llm import get_model_path
+from .model_paths import get_model_path
 
 BERT_MODEL_PATH = "bert/bert-base-uncased-yelp-polarity"
 BERT_MAX_SEQ_LEN = 512
@@ -42,7 +42,9 @@ def _llm(**kwargs) -> LLM:
 
 def _pooled(llm: LLM, prompt: list[int], max_tokens: int = 1) -> torch.Tensor:
     params = SamplingParams(max_tokens=max_tokens, return_context_logits=True)
-    return llm.generate(prompt, sampling_params=params).context_logits.float().cpu()
+    result = llm.generate(prompt, sampling_params=params)
+    assert result.context_logits is not None
+    return result.context_logits.float().cpu()
 
 
 def test_over_long_request_fails_alone_with_chunked_prefill():

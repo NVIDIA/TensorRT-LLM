@@ -1,0 +1,545 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// trtllm.engine.v1: session-independent control service and blob service.
+//
+// Services:
+//   * ControlService: session-independent queries, health, load, iteration statistics, KV events,
+//     disaggregated handoff release and transceiver state, LoRA preload management, and optional admin
+//     (operations / RL) commands.
+//   * BlobService: cross-machine fetch, upload and explicit release of large objects (FetchBlob /
+//     UploadBlob / ReleaseBlobs) on separate HTTP/2 streams, so large tensors do not block session
+//     frames.
+
+syntax = "proto3";
+
+package trtllm.engine.v1;
+
+import "engine/v1/capabilities.proto";
+import "engine/v1/common.proto";
+import "engine/v1/disagg.proto";
+import "engine/v1/stats.proto";
+
+// ============================================================================
+// GetInfo
+// ============================================================================
+
+// Query a full snapshot of host and engine information (for /v1/models, /server_info and orchestrator
+// probes; no session needed).
+message GetInfoRequest {}
+
+// Host-level runtime information.
+message ServerRuntimeInfo {
+  // Highest protocol version (major.minor) the host supports.
+  ProtocolVersion version = 1;
+  // Host build version / identifier.
+  string host_build = 2;
+  // Host process start time (unix milliseconds).
+  uint64 started_at_unix_ms = 3;
+  // Host monotonic clock at response time (nanoseconds; same-machine diagnostics only).
+  uint64 host_clock_ns = 4;
+  // Engine startup timings (native LLM.startup_metrics, in milliseconds, keys such as
+  // "model_load_ms").
+  map<string, double> startup_metrics_ms = 5;
+}
+
+// GetInfo response.
+message GetInfoResponse {
+  // Full capability snapshot of the host (same source as SessionAccepted.capabilities, including model
+  // and disagg).
+  Capabilities capabilities = 1;
+  // Host-level runtime information.
+  ServerRuntimeInfo server = 2;
+  // Diagnostic typed extension; ext_namespace must be "diag". For logs and operator display only; the
+  // frontend must not depend on its semantics.
+  TypedExtension diag = 3;
+}
+
+// ============================================================================
+// Health
+// ============================================================================
+
+// Health state.
+enum HealthState {
+  HEALTH_STATE_UNSPECIFIED = 0;
+  // Initializing.
+  HEALTH_STATE_STARTING = 1;
+  // Serving normally.
+  HEALTH_STATE_SERVING = 2;
+  // Degraded (for example a non-fatal check failed, or draining).
+  HEALTH_STATE_DEGRADED = 3;
+  // Temporarily not serving (for example draining or not ready).
+  HEALTH_STATE_NOT_SERVING = 4;
+  // The engine died fatally (sticky terminal state).
+  HEALTH_STATE_DEAD = 5;
+}
+
+// Result of one health check (includes at least "executor_loop" and "adapter", plus "transceiver" with
+// disaggregation).
+message HealthCheckItem {
+  string name = 1;
+  bool ok = 2;
+  string message = 3;
+}
+
+// Health check request.
+message HealthRequest {
+  // true = the host sends an internal 1-token probe request to verify the end-to-end execution path (a
+  // frontend may also implement native /health_generate itself over a session).
+  bool probe = 1;
+}
+
+// Health check response.
+message HealthResponse {
+  HealthState state = 1;
+  repeated HealthCheckItem checks = 2;
+  // While draining, the number of disaggregated handoffs still alive; 0 when not disaggregated or not
+  // draining.
+  uint32 active_handoffs = 3;
+}
+
+// ============================================================================
+// GetLoad and GetKvCapacity
+// ============================================================================
+
+// Load snapshot of one attention DP rank.
+message DpRankLoad {
+  uint32 dp_rank = 1;
+  uint32 running_requests = 2;
+  uint32 queued_requests = 3;
+  uint32 kv_blocks_used = 4;
+  uint32 kv_blocks_total = 5;
+  uint64 running_tokens = 6;
+  uint64 waiting_tokens = 7;
+  // Sampling time of this DP rank's load sample (unix nanoseconds, wall clock); unset = unknown.
+  optional uint64 sampled_at_unix_nanos = 8;
+}
+
+// Disaggregated-serving load and handoff state machine counters.
+// Handoff counters come from the context engine (adapter); the host only adds
+// released_undelivered_handoffs and gen_watchdog_fired.
+message DisaggLoadInfo {
+  // Cumulative accepted requests per phase.
+  uint64 accepted_aggregated = 1;
+  uint64 accepted_context_only = 2;
+  uint64 accepted_generation_only = 3;
+  // Cumulative CONTEXT_DONE rows emitted on the context side.
+  uint64 context_done_emitted = 4;
+  // Handoffs currently alive in the context engine (CREATED / CLAIMED / TRANSFERRING); reaching zero is
+  // one of the conditions for drain completion.
+  uint32 active_handoffs = 5;
+  // Cumulative handoffs reclaimed because expires_after_ms elapsed.
+  uint64 expired_handoffs = 6;
+  // Cumulative handoffs released explicitly by ReleaseHandoffs.
+  uint64 released_handoffs = 7;
+  // Cumulative handoffs the host released automatically because the session disconnected while their
+  // CONTEXT_DONE rows were still undelivered in the outbox.
+  uint64 released_undelivered_handoffs = 8;
+  // Cumulative running context requests cancelled (without creating a handoff) by a ReleaseHandoffs
+  // tombstone.
+  uint64 pending_cancelled_handoffs = 9;
+  // Cumulative handoffs successfully consumed by generation legs.
+  uint64 consumed_handoffs = 10;
+  // Cumulative handoffs terminated by transfer failure or timeout.
+  uint64 failed_handoffs = 11;
+  // Cumulative firings of the host's gen_max_wait_ms watchdog.
+  uint64 gen_watchdog_fired = 12;
+}
+
+// Typed load snapshot of the host and engine.
+message GetLoadRequest {}
+
+message LoadInfo {
+  uint32 running_requests = 1;
+  uint32 queued_requests = 2;
+  // In-flight handles summed over all active sessions of the host.
+  uint32 inflight_handles = 3;
+  uint32 kv_blocks_used = 4;
+  uint32 kv_blocks_total = 5;
+  uint32 kv_blocks_host_used = 6;
+  uint32 kv_blocks_host_total = 7;
+  uint64 running_tokens = 8;
+  uint64 waiting_tokens = 9;
+  uint32 prefill_batch_size = 10;
+  uint32 decode_batch_size = 11;
+  // Disaggregated serving counters (set only when disaggregation is enabled).
+  DisaggLoadInfo disagg = 12;
+  // Per-rank load under attention DP (set only when attention DP is enabled).
+  repeated DpRankLoad per_dp_rank = 13;
+  // Cumulative rows the host dropped because they could not be routed (for example late engine rows for
+  // a request the watchdog already terminated).
+  uint64 dropped_rows = 14;
+  // Sampling time of the whole load sample (unix nanoseconds, wall clock); unset = unknown.
+  optional uint64 sampled_at_unix_nanos = 15;
+  // Free blocks in the primary KV pool at sampling time.
+  optional uint32 kv_blocks_free = 16;
+}
+
+// Runtime KV cache capacity (same meaning as Capabilities.kv; a separate RPC because the KV pool may be
+// reconfigured at run time).
+message GetKvCapacityRequest {}
+
+message KvCapacityResponse {
+  uint32 max_blocks = 1;
+  uint32 tokens_per_block = 2;
+  uint64 max_tokens = 3;
+  uint32 host_blocks = 4;
+  // True if the runtime publishes streaming KV events.
+  bool kv_events_enabled = 5;
+}
+
+// ============================================================================
+// GetIterationStats, SubscribeKvEvents and GetKvEvents
+// ============================================================================
+
+// Pull iteration statistics.
+message GetIterationStatsRequest {
+  // Return only records with iter > since_iter; unset = start from the oldest record still in the ring
+  // buffer.
+  optional uint64 since_iter = 1;
+  // Maximum records to return; 0 = all available records (bounded by
+  // Capabilities.metrics.iteration_stats_max).
+  uint32 max_count = 2;
+  // Consume unread rows as in the native executor statistics API. Otherwise read the history.
+  bool consume = 3;
+}
+
+message GetIterationStatsResponse {
+  repeated IterationStats stats = 1;
+}
+
+// Subscribe to the KV cache event stream (requires Capabilities.kv.events.mode PUSH or BOTH).
+message SubscribeKvEventsRequest {
+  // Resume: push events with event_id > from_event_id; unset = start from the current live position.
+  optional uint64 from_event_id = 1;
+}
+
+// Pull KV cache events (native POST /kv_cache_events semantics; requires Capabilities.kv.events.mode
+// PULL or BOTH).
+message GetKvEventsRequest {
+  // Maximum events to pull; 0 = all currently available events.
+  uint32 max_count = 1;
+}
+
+// ============================================================================
+// ReleaseHandoffs and GetTransceiverState
+// ============================================================================
+
+// Result of releasing one handoff.
+enum ReleaseHandoffStatus {
+  RELEASE_HANDOFF_STATUS_UNSPECIFIED = 0;
+  // KV released and the handoff removed from the active table.
+  RELEASE_HANDOFF_STATUS_RELEASED = 1;
+  // Not found (already consumed, expired or released, or an unknown id); treated as idempotent
+  // success.
+  RELEASE_HANDOFF_STATUS_NOT_FOUND = 2;
+  // Currently CLAIMED / TRANSFERRING; the engine releases it once the transfer ends and does not
+  // interrupt the transfer.
+  RELEASE_HANDOFF_STATUS_IN_TRANSFER = 3;
+  // The context request with this disagg_request_id is still running and has not reached
+  // CONTEXT_DONE: the engine left a tombstone, so the request will finish with FINISH_REASON_CANCELLED
+  // (cancel_reason = HANDOFF_RELEASED) without creating a handoff. The tombstone is cleared after
+  // handoff_ttl_ms.
+  RELEASE_HANDOFF_STATUS_PENDING_CANCELLED = 4;
+}
+
+// Result of one release item.
+message ReleaseHandoffResult {
+  HandoffKey key = 1;
+  ReleaseHandoffStatus status = 2;
+}
+
+// Batch handoff release (idempotent, not bound to a session; called by the context frontend on the
+// context host that owns the handoffs). The host checks that every key.ctx_instance_id equals its own
+// Capabilities.disagg.instance_id before forwarding to the adapter; a mismatch returns
+// INVALID_ARGUMENT.
+message ReleaseHandoffsRequest {
+  repeated HandoffKey items = 1;
+}
+
+message ReleaseHandoffsResponse {
+  repeated ReleaseHandoffResult results = 1;
+}
+
+// Get the opaque bytes of the native DataTransceiverState.
+message GetTransceiverStateRequest {}
+
+message GetTransceiverStateResponse {
+  // Bytes in the transport layer's own format; not interpreted by the protocol and passed to the
+  // orchestrator unchanged.
+  bytes state = 1;
+}
+
+// ============================================================================
+// LoRA management (requires Capabilities.lora.preload = true)
+// ============================================================================
+
+// Preload a LoRA adapter. On success every active session receives a non-barrier LoraSetChanged delta.
+// If adapter_id already exists with a different path, the RPC fails with gRPC ALREADY_EXISTS (the only
+// status code used for this case; it corresponds to the row-level ERROR_CODE_LORA_CONFLICT).
+message LoraLoadRequest {
+  // adapter_id, name and path are required; format defaults to HF.
+  LoraAdapterInfo adapter = 1;
+}
+
+message LoraLoadResponse {
+  LoraAdapterInfo adapter = 1;
+}
+
+// Unload a loaded LoRA adapter (idempotent).
+message LoraUnloadRequest {
+  uint64 adapter_id = 1;
+}
+
+message LoraUnloadResponse {}
+
+// List all currently loaded LoRA adapters.
+message LoraListRequest {}
+
+message LoraListResponse {
+  repeated LoraAdapterInfo adapters = 1;
+}
+
+// ============================================================================
+// Admin (optional operations / RL commands, each declared in Capabilities.admin)
+// ============================================================================
+
+// Start profiling (native StartProfileRequest).
+message StartProfileCommand {
+  // Output directory for profiling artifacts; unset = engine default.
+  optional string output_dir = 1;
+  // Number of steps to profile; unset = until StopProfile.
+  optional uint32 num_steps = 2;
+  // Number of steps to wait before starting; default 0.
+  uint32 start_step = 3;
+  // Profiling activities (for example ["cpu", "cuda"]); empty = engine default.
+  repeated string activities = 4;
+}
+
+// Stop profiling.
+message StopProfileCommand {}
+
+// Release runtime memory (sleep; native MemoryUpdateRequest / RuntimeMemoryUpdateRequest).
+message SleepCommand {
+  // Memory tags to release (for example "model", "kv_cache", "draft_model"); empty = engine default
+  // set.
+  repeated string tags = 1;
+}
+
+// Restore runtime memory (wakeup).
+message WakeupCommand {
+  // Memory tags to restore; empty = the whole default set.
+  repeated string tags = 1;
+}
+
+// Update weights online (native UpdateWeightsRequest).
+message UpdateWeightsCommand {
+  // Weight handle map (key = parameter / handle name, value = serialized handle or path); may be empty
+  // with finalize = true to end the update.
+  map<string, string> weights = 1;
+  // true = finish the weight update and commit it (equivalent to native weights = None).
+  bool finalize = 2;
+}
+
+// Clear the prefix cache (reset_prefix_cache).
+message ResetPrefixCacheCommand {}
+
+// Truncate one prefix in the KV cache (native KVCacheTruncateTokensRequest).
+message TruncateKvEntry {
+  // Full prefix token sequence.
+  repeated sfixed32 prefix_tokens = 1;
+  // Number of tokens kept from the start (radix tree blocks beyond this length are cut).
+  uint32 num_tokens_to_keep = 2;
+}
+
+// Truncate KV cache prefixes in a batch.
+message TruncateKvCommand {
+  repeated TruncateKvEntry entries = 1;
+}
+
+// Query the runtime memory state (native RuntimeMemoryStatus).
+message GetMemoryStatusCommand {}
+
+// Runtime memory state (native RuntimeMemoryStatus.state).
+enum RuntimeMemoryState {
+  RUNTIME_MEMORY_STATE_UNSPECIFIED = 0;
+  RUNTIME_MEMORY_STATE_RUNNING = 1;
+  RUNTIME_MEMORY_STATE_PARKING = 2;
+  RUNTIME_MEMORY_STATE_PARKED = 3;
+  RUNTIME_MEMORY_STATE_WAKING = 4;
+  RUNTIME_MEMORY_STATE_FAILED = 5;
+}
+
+// Payload returned by GetMemoryStatus.
+message RuntimeMemoryStatusInfo {
+  RuntimeMemoryState state = 1;
+  // Memory tags still released (sorted lexicographically).
+  repeated string parked_tags = 2;
+}
+
+// Query per-rank GPU memory diagnostics (native LLM.get_memory_report / GET /memory_report).
+message GetMemoryReportCommand {}
+
+// Payload returned by GetMemoryReport. Either inline per-rank UTF-8 JSON strings or, when the
+// combined payload exceeds single-RPC limits (for example with allocation stacks across many ranks),
+// a BlobLocation holding a UTF-8 JSON array of per-rank report objects (rank 0 first).
+// Because Admin.GetMemoryReport is session-independent, the host assigns an ephemeral owner id
+// (`blob_session_id`) and TTL (`blob_ttl_ms`) whenever `blob` is returned: the caller passes
+// `blob_session_id` to `BlobService.FetchBlob` (and optionally `ReleaseBlobs`), and the host reclaims
+// the blob automatically once `blob_ttl_ms` elapses.
+message MemoryReportInfo {
+  // Inline UTF-8 JSON report per rank (rank 0 first). Empty when `blob` is set.
+  repeated string reports_json = 1;
+  // Optional blob fallback when the combined report exceeds single-RPC size limits.
+  BlobLocation blob = 2;
+  // Owner session_id to pass to BlobService.FetchBlob / ReleaseBlobs when `blob` is set (distinct
+  // from active generation session_ids so standalone Admin callers do not need a session).
+  uint64 blob_session_id = 3;
+  // Host retention TTL (milliseconds) for `blob` before automatic reclamation (0 when `blob` is unset).
+  uint32 blob_ttl_ms = 4;
+}
+
+// Admin command request. The chosen branch must be declared true in Capabilities.admin, otherwise the
+// RPC fails with gRPC UNIMPLEMENTED.
+message AdminRequest {
+  oneof command {
+    StartProfileCommand start_profile = 1;
+    StopProfileCommand stop_profile = 2;
+    SleepCommand sleep = 3;
+    WakeupCommand wakeup = 4;
+    UpdateWeightsCommand update_weights = 5;
+    ResetPrefixCacheCommand reset_prefix_cache = 6;
+    TruncateKvCommand truncate_kv = 7;
+    GetMemoryStatusCommand get_memory_status = 8;
+    GetMemoryReportCommand get_memory_report = 9;
+  }
+
+  // 20-29 are reserved for admin commands of later minor versions.
+  reserved 20 to 29;
+}
+
+// Admin command response.
+message AdminResponse {
+  // Short human-readable status or message (for example "ok").
+  string message = 1;
+  oneof result {
+    RuntimeMemoryStatusInfo memory_status = 2;
+    MemoryReportInfo memory_report = 3;
+  }
+}
+
+// ============================================================================
+// BlobService messages
+// ============================================================================
+
+// Fetch an output blob across machines (or a range [offset, offset + length) of a streaming
+// append-only segment).
+message FetchBlobRequest {
+  // Owning session id (ownership check: only the session that created or owns the blob, or a
+  // standalone Admin caller presenting the ephemeral `blob_session_id` returned in `MemoryReportInfo`,
+  // may read it).
+  uint64 session_id = 1;
+  // Target blob_id (from OutputTensor.ref.blob.blob_id).
+  uint64 blob_id = 2;
+  // Start byte offset within the object (default 0).
+  uint64 offset = 3;
+  // Number of bytes to read; 0 = from offset to the current end.
+  uint64 length = 4;
+}
+
+// One chunk of the FetchBlob server stream.
+message BlobChunk {
+  // Data bytes of this chunk.
+  bytes data = 1;
+  // Start byte offset of this chunk within the object (for continuity checks).
+  uint64 offset = 2;
+  // True only on the last chunk; the last chunk may carry a SHA-256 digest (32 B) of the whole range.
+  bool eof = 3;
+  bytes digest = 4;
+}
+
+// Metadata in the first message of the UploadBlob client stream.
+message UploadBlobHeader {
+  // Owning session id (0 = anonymous, reclaimed only by Capabilities.tensor.blob_ttl_ms; non-zero =
+  // bound to that session and counted against its quota).
+  uint64 session_id = 1;
+  // Expected total size in bytes (lets the host check session_blob_quota_bytes / host_blob_quota_bytes
+  // up front).
+  uint64 total_size = 2;
+  // Optional SHA-256 digest (32 B) of the whole object, verified by the host after receiving it.
+  bytes digest = 3;
+}
+
+// One message of the UploadBlob client stream: the first must be `header`, the rest are consecutive
+// chunks.
+message UploadBlobRequest {
+  oneof payload {
+    UploadBlobHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+// UploadBlob response.
+message UploadBlobResponse {
+  // Blob reference assigned by the host (put it directly into MediaItem.blob or TensorRef.blob).
+  BlobLocation blob = 1;
+}
+
+// Explicitly release blobs (idempotent).
+// Release individual blob_ids, or release every output blob of some requests at once by
+// (session_id, handles), including streaming append-only segments.
+message ReleaseBlobsRequest {
+  uint64 session_id = 1;
+  repeated uint64 blob_ids = 2;
+  repeated uint64 handles = 3;
+}
+
+message ReleaseBlobsResponse {
+  // Number of objects actually released (logs and monitoring only).
+  uint32 released_count = 1;
+}
+
+// ============================================================================
+// Services
+// ============================================================================
+
+// Session-independent host / engine control service.
+service ControlService {
+  // Full snapshot of capabilities, model, server and disaggregation information.
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  // Health check (with an optional internal 1-token probe).
+  rpc Health(HealthRequest) returns (HealthResponse);
+  // Typed load snapshot, including disaggregated handoff state machine counters.
+  rpc GetLoad(GetLoadRequest) returns (LoadInfo);
+  // Runtime KV cache capacity.
+  rpc GetKvCapacity(GetKvCapacityRequest) returns (KvCapacityResponse);
+  // Pull typed iteration statistics.
+  rpc GetIterationStats(GetIterationStatsRequest) returns (GetIterationStatsResponse);
+  // Subscribe to KV cache events (server stream).
+  rpc SubscribeKvEvents(SubscribeKvEventsRequest) returns (stream KvEventBatch);
+  // Pull KV cache events (unary).
+  rpc GetKvEvents(GetKvEventsRequest) returns (KvEventBatch);
+  // Release disaggregated handoffs in a batch, idempotently (leaves a PENDING_CANCELLED tombstone for a
+  // context request that is still running).
+  rpc ReleaseHandoffs(ReleaseHandoffsRequest) returns (ReleaseHandoffsResponse);
+  // Get the opaque bytes of the native DataTransceiverState.
+  rpc GetTransceiverState(GetTransceiverStateRequest) returns (GetTransceiverStateResponse);
+  // LoRA adapter management.
+  rpc LoraLoad(LoraLoadRequest) returns (LoraLoadResponse);
+  rpc LoraUnload(LoraUnloadRequest) returns (LoraUnloadResponse);
+  rpc LoraList(LoraListRequest) returns (LoraListResponse);
+  // Optional operations / RL commands (each declared in Capabilities.admin).
+  rpc Admin(AdminRequest) returns (AdminResponse);
+}
+
+// Cross-machine large-object fetch, upload and release service (separate HTTP/2 streams so large
+// tensors do not block session frames).
+service BlobService {
+  // Fetch an output blob in chunks (supports incremental reads of [offset, offset + length)).
+  rpc FetchBlob(FetchBlobRequest) returns (stream BlobChunk);
+  // Upload an input blob in chunks (preprocessed multimodal tensors, media bytes, precomputed
+  // embeddings).
+  rpc UploadBlob(stream UploadBlobRequest) returns (UploadBlobResponse);
+  // Release the given blob_ids, or every output blob associated with the given request handles.
+  rpc ReleaseBlobs(ReleaseBlobsRequest) returns (ReleaseBlobsResponse);
+}

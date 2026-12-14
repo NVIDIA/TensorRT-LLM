@@ -9,8 +9,7 @@ they live in code; judgement -- how to derive a forward, what to build next
 dispatch and close:
 
 1. ``preflight`` -- Python, plus one probe turn per agent configuration.
-   A broken host fails here; the substrate gate, which boots a GPU, runs
-   beside the first turns of the next stage and stops them when it fails.
+   A broken host fails here.
 2. ``execution`` -- the planner's task graph, driven until the contract holds
    (``run/execution/tasks.py``, ``orchestrator.py``), then delivery. The
    run ends there: performance work is not the flow's.
@@ -28,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
+from typing import Any, Collection, Iterator, Mapping, Sequence
 
 import yaml
 from rich.markup import escape as escape_markup
@@ -49,14 +48,16 @@ from ..agents.roles import PACKAGED_SKILLS_DIR, resolve_role_agents
 from ..agents.slots import AgentGate, Priority, turn_priority
 from ..agents.turns import InProcessTurnExecutor, TurnRequest, TurnTimeout
 from ..checks import boot as boot_checks
-from ..checks import check_runtime
+from ..checks import check_runtime, e2e
 from ..checks import verdict as check_result
+from ..checks.eval_score import ACCURACY_CORE
 from ..infra.compute.commands import CommandExecutor
 from ..infra.compute.environment import RunEnvironment
-from ..infra.compute.rebuild import LIBRARY_PATTERNS
 from ..infra.files import write_text_atomic
 from ..infra.git import CommitPolicy, git_output
-from ..spec.task_schema import load_and_validate_task_yaml
+from ..spec import verification as verification_mod
+from ..spec.task_schema import load_and_validate_task_yaml, members_for, widest_world_size
+from ..spec.variants import variants
 from . import orchestrator as orchestrator_mod
 from .execution.handoff import current_decision
 from .execution.tasks import ExecutionStage, _start_with_the_survey
@@ -75,6 +76,7 @@ from .startup import bootstrap
 from .startup import primers as primers_mod
 from .startup.bootstrap import HOST_FACTS_FILENAME, TROUBLESHOOTING_HINT
 from .validation import contract as contract_mod
+from .validation.completion import JUDGE_EDITS_FILENAME
 
 #: How many tasks run at once: the CLI's --max-parallel-tasks default.
 DEFAULT_MAX_PARALLEL_TASKS = orchestrator_mod.DEFAULT_MAX_PARALLEL_TASKS
@@ -133,7 +135,6 @@ class TrtllmModelingV2Workflow:
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         clean: bool = False,
         dry_run: bool = False,
-        skip_substrate_gate: bool = False,
         prompts: PromptBundle | None = None,
         command_runner: Any | None = None,
         shell_runner: Any | None = None,
@@ -142,7 +143,7 @@ class TrtllmModelingV2Workflow:
         event_window_s: float = DEFAULT_EVENT_WINDOW_S,
         primers: bool = True,
     ) -> None:
-        self.workspace = Path(workspace)
+        self.workspace = Path(workspace).resolve()
         self.event_window_s = event_window_s
         # The planner's, kernel writers' and assemblers' turns start as forks of one
         # briefing session per role (run/startup/primers.py); off, each starts afresh.
@@ -164,7 +165,6 @@ class TrtllmModelingV2Workflow:
         self.revision_cap = max(1, revision_cap)
         self.max_attempts = max(1, max_attempts)
         self.dry_run = dry_run
-        self.skip_substrate_gate = skip_substrate_gate
         self._prompts_override = prompts
 
         # Injected so every stage is testable without a GPU, a cluster, or a
@@ -206,6 +206,7 @@ class TrtllmModelingV2Workflow:
                 "graph.yaml",
                 "graph.proposed.yaml",
                 contract_mod.STATUS_FILENAME,
+                JUDGE_EDITS_FILENAME,
                 # A fresh survey gets its own review.
                 "survey_review.md",
             ):
@@ -246,8 +247,6 @@ class TrtllmModelingV2Workflow:
         self._prior_art_block: str = ""
         self._prior_art: Any = None
         self._engine_limits: list[Any] = []
-        # Whether the survey review already sent this run's survey back once.
-        self._survey_reviewed = False
         # Backend kind -> the skills its sessions load besides the run's own (the user's),
         # which the agent probe reads and every role then runs without.
         self._foreign_skills: dict[str, tuple[str, ...]] = {}
@@ -535,10 +534,7 @@ class TrtllmModelingV2Workflow:
         self._role_agents()
 
         try:
-            # A substrate gate that fails while the first turns run stops them.
-            with orchestrator_mod.stoppable(self.workspace) as stop:
-                self._run_stages(state, log, stop)
-            bootstrap._await_substrate(self)
+            self._run_stages(state, log)
         except KeyboardInterrupt:
             print_message(
                 "[bold yellow]⚠ interrupted — re-run the same command to continue "
@@ -549,21 +545,15 @@ class TrtllmModelingV2Workflow:
             self.journal.event("run interrupted", f"stage={state.stage}")
             raise
 
-    def _run_stages(
-        self, state: WorkflowState, log, stop: Callable[[str], None] | None = None
-    ) -> None:
+    def _run_stages(self, state: WorkflowState, log) -> None:
         """Preflight, then the stage the run is at, to its close.
 
-        Toward the execution stage the substrate gate runs beside its first
-        turns (``stop`` ends them when it fails), and an execution stage with no
-        graph yet starts with the survey (:meth:`_start_with_the_survey`). A run
-        the failed gate stopped is left open, as a failed preflight is:
-        re-running the same command proves the substrate again and resumes.
+        An execution stage with no graph yet starts with the survey
+        (:meth:`_start_with_the_survey`).
         """
         self._state = state
-        beside = stop if not state.done else None
         if state.stage == STAGE_PREFLIGHT:
-            if not bootstrap._run_preflight(self, state, log, stop=beside):
+            if not bootstrap._run_preflight(self, state, log):
                 return
             if self.dry_run:
                 print_message(
@@ -577,7 +567,7 @@ class TrtllmModelingV2Workflow:
         else:
             # Resuming past preflight still needs the resolved
             # environment, since every prompt and every gate carries it.
-            if not bootstrap._run_preflight(self, state, log, stop=beside):
+            if not bootstrap._run_preflight(self, state, log):
                 return
             if self.dry_run:
                 print_message(
@@ -648,7 +638,7 @@ class TrtllmModelingV2Workflow:
             committed = self._committed_blobs(repo, head)
             if committed is None:
                 return ""
-            keep = gate_inputs(self.task_data, repo)
+            keep = self._gate_inputs(repo)
             blobs = {
                 path: blob
                 for path, blob in committed.items()
@@ -682,6 +672,26 @@ class TrtllmModelingV2Workflow:
             return "", ""
         marker = self._commit_marker(commits.pop(), reads)
         return (ident, marker) if marker else ("", "")
+
+    def _judge_digest(self, check: contract_mod.Check, commit: str | None = None) -> str:
+        """Content digest of the extra-check files judging ``check`` at ``commit`` (or HEAD)."""
+        if not check.extra_checks:
+            return ""
+        preflight = getattr(self, "_preflight", None)
+        if preflight is None or not getattr(preflight, "target_rel", ""):
+            return ""
+        repo = str(self.task_data.get("trtllm_repo_path") or "")
+        if not repo:
+            return ""
+        rev = commit or self._head() or None
+        return e2e.extra_checks_digest(
+            repo,
+            preflight.family,
+            preflight.target_rel,
+            check.extra_checks,
+            commit=rev,
+            case=e2e.case_id(check.unit, check.gate, check.member),
+        )
 
     def _verdict_holds(self, verdict: contract_mod.Verdict, workspace: Path | None = None) -> bool:
         """Whether ``verdict`` holds on the target as it is.
@@ -724,6 +734,14 @@ class TrtllmModelingV2Workflow:
 
     # ------------------------------------------------------------------ helpers
 
+    def _gate_inputs(self, repo: str | Path) -> frozenset[str]:
+        world = self.environment.world_size if self.environment else 1
+        preflight = self._preflight
+        target = (
+            (preflight.family, preflight.target_rel) if preflight and preflight.target_rel else None
+        )
+        return gate_inputs(self.task_data, repo, world_size=world, target=target)
+
     def _uncommitted_gate_inputs(self, repo: str) -> list[str] | None:
         """The files a gate reads that the checkout holds uncommitted; ``None`` when git cannot say.
 
@@ -737,7 +755,7 @@ class TrtllmModelingV2Workflow:
         )
         if dirt is None:
             return None
-        keep = gate_inputs(self.task_data, repo)
+        keep = self._gate_inputs(repo)
         return sorted(
             {
                 path
@@ -790,7 +808,7 @@ class TrtllmModelingV2Workflow:
                 yaml.safe_dump(self.task_data, sort_keys=False, allow_unicode=True),
                 encoding="utf-8",
             )
-        state = WorkflowState(task_path=str(self.task_path))
+        state = WorkflowState(task_path=str(self.task_path), starting_commit=self._head())
         self._checkpoint(state)
         return state
 
@@ -855,16 +873,17 @@ class TrtllmModelingV2Workflow:
     def _mark_bringup(
         self, marker: str, evaluation: contract_mod.Evaluation
     ) -> contract_mod.Milestone | None:
-        """The bring-up checks hold on the target (``marker``): name its commit, once.
+        """The bring-up checks have passed on the target (``marker``): name its commit, once.
 
         ``evaluation`` is the contract evaluated on ``marker``. The first time
-        every check of :func:`~.contract.bringup_checks` passes there, the
-        checkout's ``HEAD``, whose snapshot they measured, gets the branch
-        ``<target branch>-bringup``, the journal says ``BRINGUP DELIVERED
-        <sha>`` with the time since the run opened, and the milestone is
-        appended to ``correctness.jsonl``. Nothing is recorded, and ``None``
-        returned, once a bring-up or correctness milestone is, or when no
-        commit is known to hold the state the checks measured.
+        every check of :func:`~.contract.bringup_checks` has passed, the commit
+        they measured, or the checkout's ``HEAD`` when they passed on different
+        states of the target, gets the branch ``<target branch>-bringup``, the
+        journal says ``BRINGUP DELIVERED <sha>`` with the time since the run
+        opened, and the milestone is appended to ``correctness.jsonl``. Nothing
+        is recorded, and ``None`` returned, once a bring-up or correctness
+        milestone is, or when no commit is known to hold the state the checks
+        measured.
         """
         contract = self._contract
         if contract is None or not marker or not contract_mod.bringup_holds(contract, evaluation):
@@ -881,7 +900,7 @@ class TrtllmModelingV2Workflow:
                 marker,
                 evaluation,
                 held,
-                f"{', '.join(c.key for c in held)} hold on it",
+                f"{', '.join(c.key for c in held)} passed",
             )
 
     def _deliver_milestone(
@@ -909,9 +928,9 @@ class TrtllmModelingV2Workflow:
             sha,
             "trtllm-modeling-v2: "
             + (
-                "the first unit's boot and accuracy hold at one rank"
+                "the first unit's bring-up checks passed at one member"
                 if bringup
-                else "every required check of the contract holds"
+                else "every required check of the contract passed"
             ),
             unwritten=f"{'bring-up' if bringup else 'correctness'} ref not written",
         )
@@ -948,14 +967,15 @@ class TrtllmModelingV2Workflow:
         return milestone
 
     def _mark_cells(self, marker: str, evaluation: contract_mod.Evaluation) -> list[str]:
-        """Record the cells the contract holds on ``marker``; the ones that hold anew.
+        """Record the cells whose checks have all passed; the ones new to the record.
 
         A cell is a unit or a variant at one member (:func:`~.contract.cells`).
-        ``cells.json`` keeps, per cell, the latest commit every one of its
-        checks passed on, so a run stopped at any moment says what it proved
-        and where. The commit the most cells hold on at once gets the branch
-        ``<target branch>-best``, moved forward by a later commit that holds as
-        many.
+        ``cells.json`` keeps, per cell, the commit the target was at once every
+        one of its checks had passed, so a run stopped at any moment says what
+        it proved; a pass stands, so the checks may have measured earlier
+        commits (the delivery report names each). The commit by which the most
+        cells have passed gets the branch ``<target branch>-best``, moved
+        forward by a later commit with as many.
         """
         contract = self._contract
         if contract is None or not marker:
@@ -980,21 +1000,26 @@ class TrtllmModelingV2Workflow:
                 record["cells"][name] = {"sha": sha, "at": now}
             best = record["best"] or {}
             moved = len(holding) >= int(best.get("cells") or 0) and best.get("sha") != sha
-            if moved:
-                ref = self._point_branch(
-                    "best", sha, f"trtllm-modeling-v2: {len(holding)} of {len(owed)} cells hold"
-                )
+            if moved or (sha == best.get("sha") and len(holding) > int(best.get("cells") or 0)):
+                ref = best.get("ref")
+                if moved:
+                    ref = self._point_branch(
+                        "best",
+                        sha,
+                        f"trtllm-modeling-v2: {len(holding)} of {len(owed)} cells passed",
+                    )
                 record["best"] = {"sha": sha, "cells": len(holding), "ref": ref, "at": now}
             contract_mod.save_cells(self.workspace, record)
         if anew:
             self.journal.event(
                 f"CELLS {sha}",
-                f"{', '.join(anew)} hold on {sha[:10]}; {len(holding)} of {len(owed)} cells hold there",
+                f"{', '.join(anew)} passed; {len(holding)} of {len(owed)} cells have passed "
+                f"by {sha[:10]}",
             )
         if moved:
             self.journal.event(
                 f"BEST {sha}",
-                f"{len(holding)} of {len(owed)} cells hold on it"
+                f"{len(holding)} of {len(owed)} cells have passed by it"
                 + (f"; branch `{record['best']['ref']}`" if record["best"]["ref"] else ""),
             )
         return anew
@@ -1018,9 +1043,9 @@ class TrtllmModelingV2Workflow:
                 [
                     f"- verdict: **{verdict}**",
                     f"- stage reached: `{state.stage}`",
-                    f"- cells that hold: {', '.join(sorted(cells['cells'])) or 'none'}"
+                    f"- cells whose checks passed: {', '.join(sorted(cells['cells'])) or 'none'}"
                     + (
-                        f"; the most at once on `{cells['best']['sha'][:10]}`"
+                        f"; the most by `{cells['best']['sha'][:10]}`"
                         + (
                             f" (branch `{cells['best']['ref']}`)"
                             if cells["best"].get("ref")
@@ -1078,30 +1103,75 @@ def gate_relevant(path: str, *, keep: Collection[str] = (), denied: Sequence[str
     return not (path.startswith(UNGATED_PREFIXES) or path.lower().endswith(UNGATED_SUFFIXES))
 
 
-def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str]:
-    """The files a gate reads whole under the ungated paths, relative to the checkout.
+def gate_inputs(
+    task_data: Mapping[str, Any],
+    repo: str | Path,
+    *,
+    world_size: int = 1,
+    target: tuple[str, str] | None = None,
+) -> frozenset[str]:
+    """The files a check reads whole under the ungated paths, relative to the checkout.
 
-    The image a multimodal boot sends
-    when the spec names none, and every file inside the checkout that a
-    gate-facing block of the spec names (:data:`GATE_INPUT_BLOCKS`): an
-    options file, a prompts file, an image, a script in a command, and the
-    accuracy anchor tables.
+    The image a multimodal boot sends when the spec names none, and every file
+    inside the checkout that a gate-facing block of the spec names
+    (:data:`GATE_INPUT_BLOCKS`): an options file, a prompts file, an image, a
+    script in a command, and the accuracy anchor tables; the file of each pytest
+    test ``verification`` names; and what a test of datasets runs: the tree's
+    runner, ``accuracy_core``, the benchmarks' references and the current target's
+    generated e2e test, cases and extra checks (``checks/e2e.py``).
     """
     root = Path(repo)
-    keep = {boot_checks.DEFAULT_BOOT_IMAGE}
+    keep = {
+        boot_checks.DEFAULT_BOOT_IMAGE,
+        e2e.RUNNER_MODULE,
+        e2e.SHARED_EXTRA_CHECKS,
+        ACCURACY_CORE,
+    }
+    keep |= {f"{e2e.REFERENCES_DIR}/{name}.yaml" for name in verification_mod.BENCHMARKS}
     for block in GATE_INPUT_BLOCKS:
         for word in _path_words(task_data.get(block)):
             path = _in_checkout(word, root)
             if path is not None:
                 keep.add(path)
+    for (feature, _), entry in verification_mod.entries(task_data).items():
+        nodes = entry.get("pytest")
+        for node in [nodes] if isinstance(nodes, str) else nodes or ():
+            test_file = (
+                str(node).partition("::")[0].replace(verification_mod.FEATURE_PLACEHOLDER, feature)
+            )
+            paths = [test_file]
+            if verification_mod.MEMBER_PLACEHOLDER in test_file:
+                members = entry.get("members")
+                if not members or members in ("all", ["all"]):
+                    variant = variants(task_data).get(feature)
+                    unit = (variant.get("unit") or "core") if variant is not None else feature
+                    members = (variant or {}).get("members") or members_for(
+                        task_data, unit, widest_world_size(task_data, world_size)
+                    )
+                paths = [
+                    test_file.replace(verification_mod.MEMBER_PLACEHOLDER, member)
+                    for member in ([members] if isinstance(members, str) else members)
+                ]
+            for name in paths:
+                path = _in_checkout(name, root, must_exist=False)
+                if path is not None:
+                    keep.add(path)
+        deployment = entry.get("deployment")
+        if isinstance(deployment, Mapping):
+            for word in deployment.values():
+                path = _in_checkout(str(word), root, must_exist=False)
+                if path is not None:
+                    keep.add(path)
+    if target:
+        keep.update(e2e.generated_paths(*target), e2e.extra_check_files(*target))
     return frozenset(keep)
 
 
-def _in_checkout(name: str, root: Path) -> str | None:
+def _in_checkout(name: str, root: Path, *, must_exist: bool = True) -> str | None:
     """``name``, a path absolute or relative to ``root``, as a file in the checkout; else ``None``."""
     candidate = Path(name) if os.path.isabs(name) else root / name
     try:
-        if candidate.is_file():
+        if not must_exist or candidate.is_file():
             return candidate.resolve().relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
         pass
@@ -1150,6 +1220,10 @@ def porcelain_paths(status: str) -> Iterator[tuple[str, str]]:
             if index < len(fields) and fields[index]:
                 yield fields[index], code
             index += 1
+
+
+#: Shared-library filename patterns hashed into a tree's fingerprint.
+LIBRARY_PATTERNS: tuple[str, ...] = ("*.so", "*.so.*")
 
 
 def native_libraries(repo: Path) -> list[str]:

@@ -32,6 +32,10 @@ contributions back to the home rank.
 Persistent handle: ``Group.create_handle`` is called ONCE (first dispatch);
 subsequent dispatches call ``handle.update(topk_idx, ...)`` to rebind routing.
 CUDA-graph capture is supported once the handle exists.
+Pooled capture must use nccl_window_graph_capture / nccl_window_graph_owner. Missing
+ownership and invalid lease cleanup intentionally trigger pool lifecycle diagnostics.
+Release warmup leases before capture to make their windows reusable; supported
+NCCL runtimes can register additional windows during capture when needed.
 """
 
 from enum import Enum
@@ -69,13 +73,14 @@ class NcclEP(Communication):
         top_k: int = 8,
         quant_config: Optional[QuantConfig] = None,
         use_low_precision_combine: bool = False,
-    ):
+    ) -> None:
         super().__init__(mapping)
 
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import is_nccl_ep_installed
-
-        if not is_nccl_ep_installed():
-            raise RuntimeError("nccl-ep is not installed.")
+        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
+            _ep_comm_key,
+            get_nccl_ep_unavailable_reason,
+            is_nccl_ep_installed,
+        )
 
         self.num_slots = num_slots
         self.num_experts = num_slots
@@ -106,6 +111,11 @@ class NcclEP(Communication):
         # subsequent dispatches are CUDA-graph-safe.
         self._handle = None  # nccl.ep.Handle | None
         self._dispatch_state: dict = {}
+
+        # Validate local arguments before retaining any native communicator.
+        self._comm_key = _ep_comm_key(mapping)
+        if not is_nccl_ep_installed(mapping):
+            raise RuntimeError(f"NCCL EP unavailable: {get_nccl_ep_unavailable_reason(mapping)}")
 
     def set_quant_config(self, quant_config: Optional[QuantConfig]) -> None:
         """Apply a layer's resolved format before allocating its communication context."""
@@ -333,9 +343,10 @@ class NcclEP(Communication):
         topk_nd = Tensor(topk_idx_dev)
         dispatch_outputs = ctx.dispatch_outputs
         window_tokens = None
-        # CUDA graph capture requires stable context-owned output addresses.
-        # Eager dispatch keeps the operation-scoped NCCL-window allocation.
-        if ctx.zerocopy_enabled and not torch.cuda.is_current_stream_capturing():
+        # Capture requires an explicit NCCL window graph-pool owner. The pool
+        # intentionally diagnoses missing ownership and invalid lease cleanup;
+        # graph ownership retains these windows until graph teardown.
+        if ctx.zerocopy_enabled:
             window_tokens, actual_kind, window_handle = (
                 torch.ops.trtllm.allocate_output_with_nccl_window(
                     ctx.output_tokens_buf,
@@ -527,11 +538,12 @@ class NcclEP(Communication):
         self._dispatch_state = {}
         return combine_output
 
-    def destroy(self):
-        """Release per-instance NCCL EP resources (handle).
+    def destroy(self) -> None:
+        """Release resources during coordinated teardown on all EP ranks.
 
         NcclEpContext is shared across instances and released through a
-        refcounted cache.
+        refcounted cache. This also releases any pending communicator shared by
+        strategies with the same EP membership and CUDA device.
         """
         if self._handle is not None:
             try:
@@ -540,9 +552,13 @@ class NcclEP(Communication):
                 logger.warning(f"Handle.destroy error during destroy: {e}")
             self._handle = None
 
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import release_nccl_ep_context
+        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
+            release_nccl_ep_context,
+            release_pending_nccl_ep_comm,
+        )
 
         if self._ctx is not None:
             release_nccl_ep_context(self._ctx)
         self._ctx = None
+        release_pending_nccl_ep_comm(self._comm_key)
         self._dispatch_state = {}

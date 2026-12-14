@@ -9,8 +9,9 @@ from typing import Any
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
-from tensorrt_llm.sampling_params import LogitsProcessor, LogprobMode
+from tensorrt_llm.sampling_params import EmbeddingBias, LogitsProcessor, LogprobMode
 from tensorrt_llm.scheduling_params import SchedulingParams
 
 
@@ -43,6 +44,9 @@ class PythonRequestInputs:
     kv_hints: KvHintsSnapshot | None = None
     watermarking: bool | None = None
     prompt_trimmed_prefix: int = 0
+    prompt_embeds: PromptEmbeds | None = None
+    sparse_embedding_bias: EmbeddingBias | None = None
+    checkpoint_validation_token: str | None = None
 
     @classmethod
     def from_native_request(cls, request: Request) -> "PythonRequestInputs":
@@ -74,6 +78,8 @@ class PythonRequestInputs:
             kv_hints=getattr(request, "py_kv_hints", None),
             watermarking=getattr(request, "py_watermarking", None),
             prompt_trimmed_prefix=getattr(request, "py_prompt_trimmed_prefix", 0),
+            prompt_embeds=getattr(request, "py_prompt_embeds", None),
+            checkpoint_validation_token=getattr(request, "py_checkpoint_validation_token", None),
         )
 
 
@@ -114,6 +120,11 @@ class ExecutorRequest:
     @property
     def py_kv_hints(self) -> KvHintsSnapshot | None:
         return self.inputs.kv_hints
+
+    @property
+    def py_checkpoint_validation_token(self) -> str | None:
+        """Return the private, single-use admission permit, if present."""
+        return self.inputs.checkpoint_validation_token
 
     @property
     def py_disaggregated_params(self) -> DisaggregatedParams | None:
