@@ -517,6 +517,17 @@ void HostSlotPool::waitSlotUsable(SlotId slot) const
     mHostMem.waitUsable(mSlotSize * (toSizeT(slot) + 1));
 }
 
+SlotCount HostSlotPool::safeLiveShrinkSlots(SlotCount minNumSlots)
+{
+    size_t const minBytes = alignedSize(minNumSlots);
+    size_t const safeBytes = mHostMem.safeShrinkSize(minBytes);
+    if (safeBytes <= minBytes)
+    {
+        return minNumSlots;
+    }
+    return std::max(minNumSlots, slotCountValueFromSize(safeBytes / mSlotSize));
+}
+
 size_t HostSlotPool::alignedSize(SlotCount numSlots) const noexcept
 {
     // Rounded to the unit memory is allocated and released in, which is what
@@ -716,10 +727,25 @@ void PoolGroupBase::_waitSlotUsable(SlotId slot) const
 
 void PoolGroupBase::waitUsable() const
 {
-    if (numSlots() != 0)
+    waitUsable(numSlots());
+}
+
+void PoolGroupBase::waitUsable(SlotCount numSlots) const
+{
+    if (numSlots != 0)
     {
-        _waitSlotUsable(SlotId{numSlots() - 1});
+        _waitSlotUsable(SlotId{numSlots - 1});
     }
+}
+
+SlotCount PoolGroupBase::safeLiveShrinkSlots(SlotCount minNumSlots)
+{
+    SlotCount safe = minNumSlots;
+    for (auto& pool : mPools)
+    {
+        safe = std::max(safe, pool->safeLiveShrinkSlots(safe));
+    }
+    return safe;
 }
 
 std::vector<Slot> PoolGroupBase::allocateMultiple(SlotCount numSlots, LocalityDomainId localityDomainId)

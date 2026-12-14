@@ -378,7 +378,10 @@ public:
     //! Resize \p level toward \p quota bytes.
     //!
     //! When \p bestEfforts is false, every living KvCache must be SUSPENDED because shrinking may
-    //! defragment and relocate pages; returns true only if the exact target quota is applied.
+    //! defragment and relocate pages. The requested \p quota is quantized to the level's
+    //! allocation granularity (rounded up for a single locality domain, or divided across domains
+    //! and rounded down per domain), so a successful call may apply a quota that differs from the
+    //! exact byte count requested; call getQuota(level) for the applied quota.
     //!
     //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
     //! relocated. Shrinking reclaims only tail free slots and DROPPABLE pages above the highest

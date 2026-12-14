@@ -128,6 +128,11 @@ public:
         return mSize;
     }
 
+    //! Smallest shrink size >= `minSize` (multiple of sizeGranularity(), capped at mSize) that
+    //! does not split any live CUDA host registration. Waits for any in-flight fill first so the
+    //! registration boundaries are settled before inspecting them.
+    [[nodiscard]] size_t safeShrinkSize(size_t minSize);
+
 private:
     friend class KvCacheIntrospection;
 

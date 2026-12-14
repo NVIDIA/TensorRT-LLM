@@ -363,6 +363,14 @@ public:
     //! they are built, so this does nothing for them.
     virtual void waitSlotUsable(SlotId) const {}
 
+    //! Smallest slot count >= `minNumSlots` (capped at numSlots()) that a live tail shrink
+    //! can drop to without splitting a live CUDA host registration. Pools without host
+    //! registrations return `minNumSlots` unchanged.
+    [[nodiscard]] virtual SlotCount safeLiveShrinkSlots(SlotCount minNumSlots)
+    {
+        return minNumSlots;
+    }
+
     virtual void destroy() = 0;
     virtual void resize(SlotCount newNumSlots) = 0;
     virtual Address slotAddress(SlotId slot) const = 0;
@@ -456,6 +464,7 @@ public:
     //! Blocks until `slot` is backed by physical memory, rethrowing the fill worker's
     //! exception if the fill failed.
     void waitSlotUsable(SlotId slot) const override;
+    SlotCount safeLiveShrinkSlots(SlotCount minNumSlots) override;
 
 private:
     friend class KvCacheIntrospection;
@@ -633,6 +642,13 @@ public:
 
     //! Wait for all backing before publishing a completed memory restoration.
     void waitUsable() const;
+
+    //! Wait until all pools back every slot up to `numSlots` (for non-localized pools).
+    void waitUsable(SlotCount numSlots) const;
+
+    //! Smallest slot count >= `minNumSlots` that keeps every host-backed pool's surviving
+    //! CUDA registrations intact during a live tail shrink.
+    [[nodiscard]] SlotCount safeLiveShrinkSlots(SlotCount minNumSlots);
 
     // Addresses for all pools at a given slot id.
     TypedVec<PoolIndex, Address> slotAddress(SlotId slotId) const;

@@ -579,8 +579,13 @@ TEST_F(KvCacheManagerV2MockLocalityTest, AllocationEvictsItsOwnDomainBeforeSpill
 TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossDomains)
 {
     auto manager = std::make_shared<KvCacheManager>(makeLocalizedConfig());
+    auto const& storage = manager->storage();
     auto const lg = manager->getLayerGroupId(LayerId{0});
+    auto const pgIdx = storage.getPoolGroupIndex(kHotLevel, lg);
     auto const initialQuota = manager->getQuota(kHotLevel);
+    SlotCount const initialDomain0Slots = storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total;
+    SlotCount const initialDomain1Slots = storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total;
+    ASSERT_EQ(initialDomain0Slots, initialDomain1Slots);
 
     auto cache0 = createOn(*manager, 0);
     auto cache1 = createOn(*manager, 1);
@@ -598,15 +603,34 @@ TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossD
     auto const pages1Before = copyPages(*cache1);
 
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota / 2, /*bestEfforts=*/true));
-    EXPECT_LT(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota / 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots / 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total, initialDomain1Slots / 2);
     EXPECT_EQ(copyPages(*cache0), pages0Before);
     EXPECT_EQ(copyPages(*cache1), pages1Before);
 
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
     EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total, initialDomain1Slots);
     EXPECT_EQ(copyPages(*cache0), pages0Before);
     EXPECT_EQ(copyPages(*cache1), pages1Before);
 
+    // Pin domain 0 near full capacity so a shrink leaves domain 0 above target while domain 1
+    // shrinks, then verify a subsequent best-effort expand respects the overall requested quota.
+    auto pin0 = createOn(*manager, 0);
+    ASSERT_TRUE(pin0->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(pin0->resize(32 * static_cast<int>(initialDomain0Slots - 4)));
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota / 4, /*bestEfforts=*/true));
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots);
+    EXPECT_LT(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total, initialDomain1Slots / 2);
+
+    size_t const cappedTarget = (initialQuota * 3) / 4;
+    EXPECT_TRUE(manager->resize(kHotLevel, cappedTarget, /*bestEfforts=*/true));
+    EXPECT_LE(manager->getQuota(kHotLevel), cappedTarget);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots);
+
+    pin0->close();
     cache0->close();
     cache1->close();
 }
