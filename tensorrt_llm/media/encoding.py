@@ -27,6 +27,8 @@ from tensorrt_llm.logger import logger
 # Video encoder availability flags (cached after first check).
 _FFMPEG_PATH: Optional[str] = None
 _VIDEO_ENCODER: Optional["_VideoEncoder"] = None
+# ``ffmpeg -version`` returns at once; a probe that runs longer counts as no ffmpeg.
+_FFMPEG_PROBE_TIMEOUT_SECONDS = 10.0
 
 
 def _check_ffmpeg_available() -> bool:
@@ -36,7 +38,8 @@ def _check_ffmpeg_available() -> bool:
     next call: ffmpeg may be installed after import (e.g. a test fixture or
     deployment step running ``apt-get install ffmpeg``), and permanently
     caching the miss silently downgrades every later video encode in the
-    process to the fallback encoder.
+    process to the fallback encoder. The probe has a deadline, since a caller
+    may hold other ranks in a collective while it waits.
     """
     global _FFMPEG_PATH
     if not _FFMPEG_PATH:
@@ -47,8 +50,15 @@ def _check_ffmpeg_available() -> bool:
                     [ffmpeg_path, "-version"],
                     capture_output=True,
                     text=True,
+                    timeout=_FFMPEG_PROBE_TIMEOUT_SECONDS,
                 )
                 _FFMPEG_PATH = ffmpeg_path if result.returncode == 0 else ""
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    f"{ffmpeg_path} -version did not return within "
+                    f"{_FFMPEG_PROBE_TIMEOUT_SECONDS:g} s; treating ffmpeg as unavailable."
+                )
+                _FFMPEG_PATH = ""
             except (FileNotFoundError, OSError):
                 _FFMPEG_PATH = ""
         else:

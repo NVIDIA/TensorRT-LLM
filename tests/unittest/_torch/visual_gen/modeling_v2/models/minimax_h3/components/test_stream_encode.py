@@ -130,10 +130,15 @@ def test_streamed_encoder_rejects_a_short_clip() -> None:
         encoder.discard()
 
 
-# An encoder process that fails before reading its input, or after reading all of it.
+# An encoder process that fails before reading its input, or after reading all of it. Each
+# leaves a diagnostic on stderr that the reported error has to carry.
+_ENCODER_DIAGNOSTIC = "encoder diagnostic 4f2a"
 _FAILING_ENCODERS = {
-    "before_eof": "import sys; sys.exit(1)",
-    "after_eof": "import sys; sys.stdin.buffer.read(); sys.exit(1)",
+    "before_eof": f"import sys; sys.stderr.write({_ENCODER_DIAGNOSTIC!r}); sys.exit(1)",
+    "after_eof": (
+        f"import sys; sys.stdin.buffer.read(); sys.stderr.write({_ENCODER_DIAGNOSTIC!r}); "
+        "sys.exit(1)"
+    ),
 }
 
 
@@ -151,13 +156,15 @@ def test_streamed_encoder_reports_a_failed_encode(when: str) -> None:
 
     try:
         encoder.set_audio(None)
-        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
-        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        # Frames larger than a pipe buffer, so an encoder that exits early breaks the pipe.
+        encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
+        encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
         finisher = threading.Thread(target=finish, daemon=True)
         finisher.start()
         finisher.join(timeout=30)
         assert not finisher.is_alive(), "finish() did not return after the encoder failed"
         assert len(errors) == 1 and "Streaming MP4 encode failed" in str(errors[0])
+        assert _ENCODER_DIAGNOSTIC in str(errors[0])
         assert encoder._process.poll() is not None
     finally:
         encoder.discard()

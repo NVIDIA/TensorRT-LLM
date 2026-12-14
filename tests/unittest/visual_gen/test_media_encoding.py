@@ -175,6 +175,21 @@ def test_resolve_video_format_mp4_string_without_ffmpeg_raises():
             resolve_video_format("mp4")
 
 
+def test_a_stalled_ffmpeg_probe_counts_as_no_ffmpeg(tmp_path, monkeypatch):
+    stalled = tmp_path / "ffmpeg"
+    stalled.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    stalled.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(encoding, "_FFMPEG_PATH", None)
+    monkeypatch.setattr(encoding, "_FFMPEG_PROBE_TIMEOUT_SECONDS", 0.5)
+
+    started = time.monotonic()
+    assert encoding._check_ffmpeg_available() is False
+    assert time.monotonic() - started < 30
+    # A miss is not cached, so a later probe can still find a working ffmpeg.
+    assert encoding._FFMPEG_PATH == ""
+
+
 def test_resolve_video_format_unknown_string_raises():
     with pytest.raises(ValueError, match="Unsupported"):
         resolve_video_format("mkv")

@@ -129,6 +129,14 @@ class StreamingMp4Encoder:
             self._thread.join()
         shutil.rmtree(self.directory, ignore_errors=True)
 
+    @staticmethod
+    def _read_log(path: str) -> str:
+        try:
+            with open(path, "rb") as log:
+                return log.read().decode(errors="replace")
+        except OSError:
+            return ""
+
     def _run(self) -> None:
         stderr_path = os.path.join(self.directory, "ffmpeg.log")
         end_seen = False
@@ -174,8 +182,7 @@ class StreamingMp4Encoder:
                 ended = time.monotonic()
             usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
             if returncode != 0:
-                with open(stderr_path, "rb") as log:
-                    raise RuntimeError(f"ffmpeg exited {returncode}: {log.read().decode()}")
+                raise RuntimeError(f"ffmpeg exited {returncode}: {self._read_log(stderr_path)}")
             since = lambda t: f"{t - self._created:.3f}"  # noqa: E731
             logger.info(
                 f"Stream-encoded {self.frames_written} frames"
@@ -196,7 +203,13 @@ class StreamingMp4Encoder:
                 if self._process is not None and self._process.poll() is None:
                     self._process.kill()
             if self._process is not None:
-                self._process.wait()
+                returncode = self._process.wait()
+                if isinstance(error, BrokenPipeError):
+                    # ffmpeg exited before taking all frames; its log says why.
+                    self._error = RuntimeError(
+                        f"ffmpeg exited {returncode}: {self._read_log(stderr_path)}"
+                    )
+                    self._error.__cause__ = error
             # The producer stops at the end marker; consume the chunks still queued before it.
             while not end_seen and self._chunks.get() is not None:
                 pass
