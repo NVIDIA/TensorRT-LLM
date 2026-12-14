@@ -489,6 +489,7 @@ def _probe_declines_on_both_ranks(rank: int, group, root: str) -> None:
     # group is collective on the default group; only rank 1 is a member of this one.
     solo = dist.new_group([1])
     if rank == 1:
+        assert isinstance(solo, dist.ProcessGroup)
         pool = SymmMemPool(solo, "cpu")
         assert (pool.rank, pool.world_size, pool.group_name) == (0, 1, solo.group_name)
 

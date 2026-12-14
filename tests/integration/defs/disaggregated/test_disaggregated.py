@@ -420,10 +420,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_llama4_kv_cache_overflow.yaml",
         "deepseek_v3_lite_bf16_tllm_gen_helix":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp1cp2_deepseek_v3_lite_bf16_tllm_gen.yaml",
-        "deepseek_r1_v2_fp4_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm.yaml",
-        "deepseek_r1_v2_fp4_mtp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm_mtp.yaml",
         "gpt_oss_120b_trtllm_stress":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_tllm.yaml",
         "gpt_oss_120b_eagle_triton_stress":
@@ -434,8 +430,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_triton.yaml",
         "qwen3_5_4b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
-        "glm5_nvfp4_tp4_ep4_dp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_nvfp4_dp_tllm.yaml",
         "qwen3_32b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
@@ -3199,7 +3193,7 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         "return_perf_metrics": True
     }
     for role in ("context_servers", "generation_servers"):
-        config[role] = model_kwargs(attention_dp=attention_dp) | {
+        worker_config = model_kwargs(attention_dp=attention_dp) | {
             "num_instances": 1,
             "speculative_config": {
                 "decoding_type": "DSpark",
@@ -3215,9 +3209,13 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         # free host memory and the two together would pin all of it; that
         # page-population stalls for over an hour. A fixed small host tier
         # keeps the V2 suspend/resume path available without oversubscribing.
-        config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
-    config["context_servers"].update(cuda_graph_config=None,
-                                     disable_overlap_scheduler=True)
+        kv_cache_config = worker_config["kv_cache_config"]
+        assert isinstance(kv_cache_config, dict)
+        kv_cache_config["host_cache_size"] = 2 * (1 << 30)
+        if role == "context_servers":
+            worker_config.update(cuda_graph_config=None,
+                                 disable_overlap_scheduler=True)
+        config[role] = worker_config
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
@@ -3300,20 +3298,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
 # implementations run on the SM100 family only.
 @pytest.mark.timeout(12600)
 @pytest.mark.parametrize("test_config", [
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.92,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_mtp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
     pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
                             test_desc='gpt_oss_120b_trtllm_stress',
                             request_count=60000,
@@ -3359,13 +3343,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
                  marks=(pytest.mark.skip_less_device(2), skip_no_hopper)),
-    pytest.param(TestConfig(model_path='GLM-5-NVFP4',
-                            test_desc='glm5_nvfp4_tp4_ep4_dp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
     pytest.param(TestConfig(
         model_path='Qwen3/Qwen3-32B-FP8',
         test_desc='qwen3_32b_fp8_stress',

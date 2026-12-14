@@ -628,3 +628,119 @@ def test_stage_coverage_requires_an_affected_stage(
     assert _test_stages(result, index, stages, path)
     result.affected_stages.clear()
     assert not _test_stages(result, index, stages, path)
+
+
+def test_weight_layout_selects_mirror_tests_and_importers(
+    rule: ModelingV2Rule, tmp_path: Path
+) -> None:
+    wl_root_test = "unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py"
+    wl_moe_parity = "unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py"
+    wl_gemm_test = "unittest/_torch/modeling_v2/weight_layout/gemm/test_gemm_weight_layout.py"
+    external_importer = "unittest/_torch/modeling_v2/moe/test_catalog_uses_layout.py"
+
+    rule.yaml_index.blocks[0].tests.remove(_UNIT)
+    rule.yaml_index.blocks[2].tests.extend([wl_moe_parity, wl_gemm_test])
+    rule.yaml_index.blocks[3].tests.extend([wl_root_test, external_importer])
+
+    wl_src = tmp_path / _PY / "weight_layout"
+    (wl_src / "moe").mkdir(parents=True)
+    (wl_src / "gemm").mkdir(parents=True)
+    (wl_src / "__init__.py").touch()
+    (wl_src / "transform.py").write_text("class WeightTransform:\n    pass\n")
+    (wl_src / "moe/__init__.py").touch()
+    (wl_src / "moe/cutlass.py").write_text("from ..transform import WeightTransform\n")
+    (wl_src / "gemm/__init__.py").touch()
+    (wl_src / "gemm/linear.py").write_text("from ..transform import WeightTransform\n")
+
+    catalog_moe = tmp_path / _PY / "catalog/moe"
+    catalog_moe.mkdir(parents=True)
+    (catalog_moe / "op.py").write_text(
+        "from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import WeightTransform\n"
+    )
+    (tmp_path / _PY / "models/gpt_oss" / _GPT_OSS_TARGET / "modeling.py").write_text(
+        "from ....catalog.moe.op import WeightTransform\n\nclass Model:\n    pass\n"
+    )
+
+    for rel_test in (wl_root_test, wl_moe_parity, wl_gemm_test):
+        path = tmp_path / "tests" / rel_test
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def test_ok():\n    pass\n")
+    ext_path = tmp_path / "tests" / external_importer
+    ext_path.parent.mkdir(parents=True, exist_ok=True)
+    ext_path.write_text(
+        "from tensorrt_llm._torch.modeling_v2.weight_layout.moe import cutlass\n\n"
+        "def test_importer():\n    assert cutlass is not None\n"
+    )
+
+    moe_result = _apply(rule, f"{_PY}/weight_layout/moe/cutlass.py")
+    assert moe_result is not None
+    assert moe_result.scope == "modelingv2only" and moe_result.sanity_relevant is False
+    assert _selected(moe_result) == {wl_moe_parity, external_importer, _GPT_OSS_ACCURACY, _TREE}
+    assert moe_result.affected_stages == {
+        "B200-PyTorch-1",
+        "CPU-Generic-x86-1",
+        "DGX_B300-PyTorch-1",
+    }
+
+    root_result = _apply(rule, f"{_PY}/weight_layout/transform.py")
+    assert root_result is not None
+    assert _selected(root_result) == {
+        wl_root_test,
+        wl_moe_parity,
+        wl_gemm_test,
+        external_importer,
+        _GPT_OSS_ACCURACY,
+        _TREE,
+    }
+    assert "GB300-4_GPUs-PyTorch-1" not in root_result.affected_stages
+
+    for fallback_path in (
+        f"{_PY}/weight_layout/attention/mla.py",
+        f"{_PY}/weight_layout/moe/fixture.bin",
+    ):
+        fallback_result = _apply(rule, fallback_path)
+        assert fallback_result is not None
+        assert {_DEEPSEEK_ACCURACY, _COMM, _NATIVE_UNIT} <= _selected(fallback_result)
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected_unit_prefix"),
+    [
+        ("weight_layout/transform.py", "unittest/_torch/modeling_v2/weight_layout"),
+        ("weight_layout/moe/cutlass.py", "unittest/_torch/modeling_v2/weight_layout/moe"),
+    ],
+)
+def test_repository_weight_layout_is_scoped_by_importers(
+    repository_rule: tuple[ModelingV2Rule, YAMLIndex, dict[str, Stage]],
+    relative: str,
+    expected_unit_prefix: str,
+) -> None:
+    from pathlib import PurePosixPath
+
+    rule, index, stages = repository_rule
+    prefixes = rule._prefixes_for(f"{_PY}/{relative}")
+    assert prefixes is not None
+    importers = rule._importers(PurePosixPath(relative))
+    assert importers is not None
+    importing_targets, _ = importers
+
+    result = _apply(rule, f"{_PY}/{relative}")
+    assert result is not None and result.scope == "modelingv2only"
+    assert _test_stages(
+        result,
+        index,
+        stages,
+        "unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py",
+    )
+    if expected_unit_prefix.endswith("/weight_layout"):
+        assert _test_stages(
+            result,
+            index,
+            stages,
+            "unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py",
+        )
+    selected_accuracy = {
+        entry for entry in _selected(result) if entry.startswith("accuracy/modeling_v2/")
+    }
+    if not importing_targets:
+        assert not selected_accuracy

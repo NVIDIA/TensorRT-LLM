@@ -43,6 +43,24 @@ def _device_supported() -> bool:
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _sm103_mhc_supported() -> bool:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        return False
+    try:
+        return bool(torch.ops.trtllm.mhc_sm103_supported())
+    except (AttributeError, RuntimeError):
+        return False
+
+
+_FOLD_MODE_CODE: dict[FoldMode | None, int] = {
+    None: 0,
+    "bf16": 1,
+    "bf16_two": 2,
+    "shared_add": 3,
+}
+
+
 # Split boundaries of more rows than this need the one-launch CuTe DSL coefficient half.
 LOWM_MAX_TOKENS = 64
 # The mma.sync coefficient kernel's largest batch (``mHC`` takes the tcgen05 one from fewer rows).
@@ -165,14 +183,12 @@ def _quantized_outputs(
     (``torch.ops.trtllm.mxfp8_quantize(x, True)`` / ``fp4_quantize(x, scale, 16, False, False)``),
     and the global-scale address."""
     if mxfp8:
-        return (
-            "mxfp8",
-            (
-                torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=device),
-                torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device),
-            ),
-            0,
-        )
+        from ..mxfp8_swapab import alloc_tma_padded
+
+        q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
+        # The kernel zeroes padding scale rows [m, pad_up(m, 128)).
+        sf = torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device)
+        return ("mxfp8", (q, sf), 0)
     if nvfp4_scale is not None:
         assert nvfp4_scale.dtype == torch.float32 and nvfp4_scale.numel() == 1
         return (
@@ -796,6 +812,9 @@ def mhc_post_collapse_norm(
     mxfp8: bool = False,
     nvfp4_scale: torch.Tensor | None = None,
     residual_after_wait: bool = False,
+    l2_prefetch: tuple[torch.Tensor, ...] = (),
+    skip_bf16: bool = False,
+    out_sq_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Critical half of a lagged mHC boundary.
 
@@ -805,17 +824,38 @@ def mhc_post_collapse_norm(
     with ``x_prev=None`` ``residual_prev`` is the boundary's residual as is.
 
     Returns ``(residual, layer_input)``: the boundary's residual ``[M, 4, H]`` (``residual_prev``
-    itself without a post update) and ``rmsnorm(sum_j pre[j] * residual[:, j], norm_weight)``.
+    itself without a post update) and ``rmsnorm(sum_j pre[j] * residual[:, j], norm_weight)``
+    (when ``skip_bf16=True`` with ``mxfp8=True`` on the SM103 Cluster path, BF16 ``layer_input``
+    is intentionally left unwritten and only the quantized MXFP8 output is valid).
     With ``mxfp8`` a third element holds ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)``
-    (the scales of the swizzled layout's padding rows, which no product reads, are left unwritten);
+    (padding rows' scales in the 128x4 swizzled layout are zeroed in-kernel on the CuTe DSL path
+    and left unwritten on the SM103 C++ Cluster path);
     with an FP32 ``nvfp4_scale [1]`` it holds ``fp4_quantize(layer_input, nvfp4_scale, 16, False,
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
+    ``l2_prefetch`` accepts up to two contiguous tensors to pull into L2 before the PDL wait.
     ``x_prev`` may also be a :class:`MoeCombinePlane`, :class:`MoeSharedAdd`, or an un-reduced MoE
     output with ``rows`` ``[M, k, H]`` (contiguous per token) and ``shared`` ``[M, H]`` BF16.
+    When ``out_sq_buf`` (1D FP32 CUDA tensor on ``residual_prev``'s device with ``>= M`` elements)
+    is supplied, the per-token sum of squares of the updated residual stream is written into
+    ``out_sq_buf[:M]`` on both paths; strided ``out_sq_buf`` views route through the CuTe DSL
+    fallback so stride semantics stay exact.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
+    if skip_bf16 and not mxfp8:
+        raise ValueError("mhc_post_collapse_norm: skip_bf16=True requires mxfp8=True")
+    if out_sq_buf is not None:
+        if (
+            not out_sq_buf.is_cuda
+            or out_sq_buf.device != residual_prev.device
+            or out_sq_buf.dtype != torch.float32
+            or out_sq_buf.ndim != 1
+            or out_sq_buf.shape[0] < m
+        ):
+            raise ValueError(
+                "out_sq_buf must be a 1D FP32 CUDA tensor on residual_prev's device with >= M elements"
+            )
     post_update = x_prev is not None
     res_flat = residual_prev.reshape(m, mult * hidden).contiguous()
     pre = pre_mix.reshape(m, mult).to(torch.float32).contiguous()
@@ -920,6 +960,102 @@ def mhc_post_collapse_norm(
         res_out = res_flat
 
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
+
+    # SM103 Hardware-Cluster (C=5/3/2, bit-exact with CuTe for H=5120, M<=48, post_update=True,
+    # including skip_bf16 quant mode 2 and lossless BF16 MoE folds without shared live-row bounds).
+    # Larger M, non-post-update, shared live-row folds, and other hidden widths stay on CuTe unless
+    # out_sq_buf or l2_prefetch selects SM103 v256 (within 1 BF16 ULP of CuTe).
+    sm103_prefer = (
+        (m <= 48 and hidden == 5120 and post_update)
+        or (fold_mode is not None and not fold_shared_live_rows)
+        or out_sq_buf is not None
+        or bool(l2_prefetch)
+    )
+    use_sm103 = (
+        sm103_prefer
+        and _sm103_mhc_supported()
+        and m > 0
+        and hidden in (4096, 5120, 7168)
+        and quant in (None, "mxfp8", "nvfp4")
+        and moe_rows == 0
+        and res_flat.data_ptr() % 32 == 0
+        and res_out.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+        and out.data_ptr() % 32 == 0
+        and x.data_ptr() % 32 == 0
+        and pre.data_ptr() % 16 == 0
+        and post.data_ptr() % 16 == 0
+        and comb.data_ptr() % 16 == 0
+        and (out_sq_buf is None or out_sq_buf.is_contiguous())
+        and (
+            fold_mode is None
+            or (
+                not fold_shared_live_rows
+                and fold_mode in ("bf16", "bf16_two", "shared_add")
+                and post_update
+                and hidden == 5120
+                and m <= 48
+                and rows_addr % 16 == 0
+            )
+        )
+    )
+    if use_sm103:
+        if l2_prefetch:
+            pf0_addr = l2_prefetch[0].data_ptr()
+            pf0_bytes = l2_prefetch[0].numel() * l2_prefetch[0].element_size()
+            if len(l2_prefetch) > 1:
+                pf1_addr = l2_prefetch[1].data_ptr()
+                pf1_bytes = l2_prefetch[1].numel() * l2_prefetch[1].element_size()
+            else:
+                pf1_addr = pf1_bytes = 0
+        else:
+            pf0_addr = pf0_bytes = pf1_addr = pf1_bytes = 0
+        if quant is None:
+            qmode = 0
+        elif quant == "mxfp8":
+            qmode = 2 if skip_bf16 else 1
+        else:
+            qmode = 3
+        torch.ops.trtllm.mhc_post_collapse_norm_sm103(
+            x,
+            res_flat,
+            post,
+            comb,
+            pre,
+            weight,
+            res_out,
+            out,
+            quantized[0].data_ptr() if quant else 0,
+            quantized[1].data_ptr() if quant else 0,
+            scale_addr,
+            out_sq_buf.data_ptr() if out_sq_buf is not None else 0,
+            rows_addr,
+            scores_addr,
+            idx_addr,
+            plane_row_bytes,
+            plane_k_bytes,
+            idx_row_elems,
+            pf0_addr,
+            pf0_bytes,
+            pf1_addr,
+            pf1_bytes,
+            float(norm_eps),
+            _FOLD_MODE_CODE[fold_mode],
+            fold_topk,
+            fold_num_experts,
+            post_update,
+            fold_scores,
+            fold_idx_i32,
+            qmode,
+            residual_after_wait,
+            0,
+            get_env_enable_pdl(),
+        )
+        del routed_buf
+        if quant:
+            return res_out.view(m, mult, hidden), out, quantized
+        return res_out.view(m, mult, hidden), out
+
     fn = _compiled_post_collapse_norm(
         hidden,
         float(norm_eps),
@@ -958,6 +1094,8 @@ def mhc_post_collapse_norm(
         shared_live_word_addr,
         shared_live_rows,
     )
+    if out_sq_buf is not None:
+        out_sq_buf[:m].copy_(res_out.float().square().sum(dim=-1))
     if quant:
         return res_out.view(m, mult, hidden), out, quantized
     return res_out.view(m, mult, hidden), out
