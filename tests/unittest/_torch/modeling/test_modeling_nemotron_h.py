@@ -54,7 +54,7 @@ def test_nemotron_h_forward_reference(monkeypatch):
     generator = torch.Generator(device="cuda").manual_seed(0)
     for parameter in model.parameters():
         if parameter.ndim == 1:
-            parameter.fill_(1.0)
+            parameter.uniform_(0.5, 1.5, generator=generator)
         else:
             parameter.normal_(mean=0.0, std=0.02, generator=generator)
     model.post_load_weights()
