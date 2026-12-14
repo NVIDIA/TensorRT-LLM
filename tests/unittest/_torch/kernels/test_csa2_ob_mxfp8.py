@@ -263,6 +263,7 @@ def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
         _mhc_ffn_events=None,
         mlp=SimpleNamespace(),
         _v41_defer_post_mapping=True,
+        _v41_is_last_layer=False,
         _v41_next_consumes_folded_moe=False,
         forward_MoE=lambda **kw: kw["hidden_states"],
     )
