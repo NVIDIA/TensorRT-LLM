@@ -110,7 +110,9 @@ Use the same value on every rank and restart all workers to change it. The
 policy is cached process-wide; it does not change with serving concurrency.
 Unset `NCCL_GRAPH_MIXING_SUPPORT` when selecting this policy; the compatible
 combination `auto` with `NCCL_GRAPH_MIXING_SUPPORT=1` is also accepted. Other
-values or conflicting overrides fail during initialization.
+values or conflicting overrides fail during initialization. This validation
+also reads `NCCL_CONF_FILE` (or the default user configuration) and
+`/etc/nccl.conf`, with process environment values taking precedence.
 
 Compare both policies on the intended request lengths and concurrency. Lower
 time per output token (TPOT) is better; higher output token throughput is better.
