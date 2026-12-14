@@ -11,6 +11,16 @@ import pytest
 import torch
 from torch import nn
 
+from tensorrt_llm._errors import UnsupportedError
+from tensorrt_llm.llmapi.llm_args import (
+    DecodingBaseConfig,
+    DFlashDecodingConfig,
+    Eagle3DecodingConfig,
+    MTPDecodingConfig,
+    NGramDecodingConfig,
+    SADecodingConfig,
+)
+
 
 def _text_config_dict() -> dict:
     return {
@@ -1019,7 +1029,7 @@ def test_v2_cache_estimator_charges_the_qsa_pages(is_draft: bool, payload: int) 
     from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
     from tensorrt_llm.llmapi import QSASparseAttentionConfig
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
     fields = _text_config_dict()
@@ -1146,6 +1156,44 @@ def test_runtime_config_rejects_unsupported_semantics(
     config = SimpleNamespace(**config_values)
     with pytest.raises(ValueError, match=match):
         _validate_qwen4_exp_runtime_config(config, layer_types, ple_mask)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config,drafter",
+    [
+        (
+            MTPDecodingConfig(max_draft_len=2, use_dynamic_tree=True, dynamic_tree_max_topK=2),
+            "MTP-Eagle.*use_dynamic_tree=True",
+        ),
+        (
+            MTPDecodingConfig(
+                max_draft_len=1,
+                use_mtp_vanilla=True,
+                use_dynamic_tree=True,
+                dynamic_tree_max_topK=2,
+            ),
+            "vanilla MTP.*use_dynamic_tree=True",
+        ),
+        (NGramDecodingConfig(max_draft_len=2), "NGram"),
+        (Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft"), "Eagle3"),
+        (SADecodingConfig(max_draft_len=2), "SA"),
+        (DFlashDecodingConfig(max_draft_len=2), "DFlash"),
+    ],
+)
+def test_rejects_drafters_without_side_state_rollback(
+    spec_config: DecodingBaseConfig, drafter: str
+) -> None:
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    config = Qwen4ExpTextConfig.from_dict(_text_config_dict())
+    model_config = ModelConfig(pretrained_config=config, spec_config=spec_config)
+    with pytest.raises(
+        UnsupportedError, match=rf"Qwen4-Exp.*with {drafter}.*vanilla MTP.*linear MTP-Eagle"
+    ):
+        Qwen4ExpForCausalLM(model_config)
 
 
 def test_mapper_normalizes_bf16_and_per_expert_fp8_weights() -> None:
@@ -1776,7 +1824,6 @@ def test_mtp_head_restores_lm_head_gather_output(initial_gather_output: bool, fa
 def test_mtp3_reuses_one_checkpoint_layer(monkeypatch) -> None:
     from tensorrt_llm._torch.models import modeling_qwen4_exp
     from tensorrt_llm._torch.models.modeling_speculative import MTPForCausalLM
-    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 
     created = []
 

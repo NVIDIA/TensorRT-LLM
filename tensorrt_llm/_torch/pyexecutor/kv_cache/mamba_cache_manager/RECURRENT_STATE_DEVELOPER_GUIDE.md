@@ -421,14 +421,8 @@ Which worker raises which phase:
 | `DFlashWorker`, `DSparkWorker`, `SAWorker` | Before the draft pass | Not raised |
 | `PARDWorker`, `DraftTargetOneModelWorker`, `DSv4DSparkWorker` | Not raised | Not raised |
 
-Raising `AUXILIARY_STATE` does not mean a manager commits anything. `Qwen4ExpHybridCacheManager`
-holds and commits its PLE and QSA records only under the two workers that restore that state after a
-rejection, `MTPWorker` and `MTPEagleWorker`. Under `Eagle3OneModelWorker` and
-`Eagle3OneModelDynamicTreeWorker` the phase arrives, the manager holds no records, and the state
-stays as the verification wrote it. Under `MTPEagleDynamicTreeWorker`, which raises no auxiliary
-phase, the manager holds no records either.
-
-A phase that is not raised leaves that state as the verification wrote it.
+Each cache manager decides what to commit when a worker raises `AUXILIARY_STATE`.
+If the worker skips this phase, the auxiliary state stays as verification wrote it.
 
 Rules:
 
