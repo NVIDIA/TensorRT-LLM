@@ -1448,8 +1448,9 @@ class CUDAGraphRunner:
                 return result
 
             caller_stream = torch.cuda.current_stream()
-            capture_stream = (caller_stream if self.is_warmup_only else
-                              self._get_capture_stream())
+            # Keep the warmup-only pass on this stream too: the later capture
+            # pass may skip eager forwards and reuse its stream-local resources.
+            capture_stream = self._get_capture_stream()
             capture_stream.wait_stream(caller_stream)
             try:
                 # Stream-keyed resources (including NVLS workspaces) must be

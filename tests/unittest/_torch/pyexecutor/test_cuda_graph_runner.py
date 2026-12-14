@@ -394,10 +394,22 @@ class CaptureStateTestCase(unittest.TestCase):
 
 
 @pytest.mark.parametrize("prioritize", [False, True])
-@pytest.mark.parametrize("warmup_only", [False, True])
-@pytest.mark.parametrize("fail_warmup", [False, True])
+@pytest.mark.parametrize(
+    "warmup_only,fail_warmup,skip_after_warmup",
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
 def test_capture_warms_stream_local_resources(
-    monkeypatch: pytest.MonkeyPatch, prioritize: bool, warmup_only: bool, fail_warmup: bool
+    monkeypatch: pytest.MonkeyPatch,
+    prioritize: bool,
+    warmup_only: bool,
+    fail_warmup: bool,
+    skip_after_warmup: bool,
 ) -> None:
     caller, capture = Mock(name="caller_stream"), Mock(name="capture_stream")
     current = caller
@@ -475,7 +487,7 @@ def test_capture_warms_stream_local_resources(
     else:
         result = runner.capture(key, forward, {"attn_metadata": object()})
         assert result.tolist() == [2]
-    expected_stream = caller if warmup_only else capture
+    expected_stream = capture
     warmup_steps = 1 if fail_warmup else runner.WARMUP_STEPS
     captured_calls = [] if warmup_only or fail_warmup else [(capture, True)]
     assert calls == [(expected_stream, False)] * warmup_steps + captured_calls
@@ -487,12 +499,23 @@ def test_capture_warms_stream_local_resources(
         + [("forward", stream, capturing) for stream, capturing in captured_calls]
     )
     assert current is caller
-    if warmup_only:
-        stream_factory.assert_not_called()
-    else:
-        stream_factory.assert_called_once_with(priority=-1 if prioritize else 0)
-        assert runner._get_capture_stream() is capture
-        stream_factory.assert_called_once()
+    if skip_after_warmup:
+        calls.clear()
+        events.clear()
+        runner.is_warmup_only = False
+        runner.skip_capture_warmup = True
+        result = runner.capture(key, forward, {"attn_metadata": object()})
+        assert result.tolist() == [2]
+        assert calls == [(capture, True)]
+        assert events == [
+            ("wait", capture, caller),
+            ("wait", caller, capture),
+            ("forward", capture, True),
+        ]
+        assert current is caller
+    stream_factory.assert_called_once_with(priority=-1 if prioritize else 0)
+    assert runner._get_capture_stream() is capture
+    stream_factory.assert_called_once()
 
 
 def test_encoder_capture_discards_warmup_and_capture_outputs(
