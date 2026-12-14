@@ -791,7 +791,7 @@ def launch_server(
               _provision_kv_cache_pool(
                   llm_args,
                   owns_engine=not multi_frontend.is_attached_frontend
-                  and os.getenv("TLLM_ENGINE_ENDPOINT") is None) as llm_args):
+                  and envs.TLLM_ENGINE_ENDPOINT is None) as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 llm = PyTorchLLM(**llm_args)
@@ -2058,13 +2058,13 @@ def serve(
                 raise click.UsageError(
                     f"{prefix} in the process environment and does not allow "
                     "env_overrides to change it.")
-            for timeout_env in (
-                    "TLLM_ENGINE_READY_TIMEOUT",
-                    "TLLM_ENGINE_CONTROL_TIMEOUT",
+            for timeout_env, raw_proc in (
+                ("TLLM_ENGINE_READY_TIMEOUT", envs.TLLM_ENGINE_READY_TIMEOUT),
+                ("TLLM_ENGINE_CONTROL_TIMEOUT",
+                 envs.TLLM_ENGINE_CONTROL_TIMEOUT),
             ):
                 if timeout_env not in env_overrides:
                     continue
-                raw_proc = os.getenv(timeout_env)
                 override_raw = env_overrides[timeout_env]
                 override_str = ("" if override_raw is None else
                                 str(override_raw).strip())
@@ -2149,8 +2149,8 @@ def serve(
             overrides = dict(llm_args.get("env_overrides") or {})
             overrides[CHECKPOINT_ENABLE_ENV] = "1"
             for key, value in CHECKPOINT_REQUIRED_ENV.items():
-                previous = overrides[key] if key in overrides else getattr(
-                    envs, key)
+                previous = (overrides[key] if key in overrides else
+                            envs.environment_variables[key].read())
                 if previous is not None and previous != value:
                     logger.warning(
                         f"Checkpoint mode overrides {key}: {previous} -> {value}."

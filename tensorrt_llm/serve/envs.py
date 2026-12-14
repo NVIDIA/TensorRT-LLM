@@ -96,7 +96,6 @@ if TYPE_CHECKING:
     TLLM_ENGINE_ENDPOINT: Optional[str]
     TLLM_ENGINE_READY_TIMEOUT: Optional[str]
     TLLM_ENGINE_CONTROL_TIMEOUT: Optional[str]
-    TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG: bool
     TRTLLM_MM_EMBEDS_MAX_BYTES: Optional[str]
     TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
     # Launcher-internal variables.
@@ -291,7 +290,7 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "disaggregated requests."
         ),
         also_read_by=(
-            "tensorrt_llm/_torch/disaggregation/orchestration/coordinator.py",
+            "tensorrt_llm/_torch/disaggregation/kv_cache_transceiver.py",
             "tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py",
             "cpp/tensorrt_llm/common/envUtils.cpp",
         ),
@@ -578,6 +577,10 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "Remote trtllm.engine.v1 gRPC endpoint attached by trtllm-serve when running in "
             "CPU-only gRPC frontend mode."
         ),
+        also_read_by=(
+            "tensorrt_llm/llmapi/engine_client/executor.py",
+            "tensorrt_llm/llmapi/llm.py",
+        ),
     ),
     EnvVar(
         "TLLM_ENGINE_READY_TIMEOUT",
@@ -588,6 +591,7 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "Optional startup readiness timeout in seconds for the remote trtllm.engine.v1 gRPC "
             "engine configured via TLLM_ENGINE_ENDPOINT."
         ),
+        also_read_by=("tensorrt_llm/llmapi/engine_client/grpc_proxy.py",),
     ),
     EnvVar(
         "TLLM_ENGINE_CONTROL_TIMEOUT",
@@ -598,19 +602,7 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "Optional control-RPC timeout in seconds for the remote trtllm.engine.v1 gRPC engine "
             "configured via TLLM_ENGINE_ENDPOINT."
         ),
-    ),
-    EnvVar(
-        "TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG",
-        "deploy",
-        lambda: (
-            os.getenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "").strip().lower()
-            in ("1", "true", "yes", "on")
-        ),
-        default="unset (false)",
-        description=(
-            "Include gRPC endpoint and session_id debug fields in server_info when set to "
-            "1, true, yes, or on."
-        ),
+        also_read_by=("tensorrt_llm/llmapi/engine_client/grpc_proxy.py",),
     ),
     EnvVar(
         "TRTLLM_MM_EMBEDS_MAX_BYTES",
@@ -729,7 +721,10 @@ _INTERNAL: tuple[EnvVar, ...] = (
             "it during creation so descendants do not inherit the keys."
         ),
         secret=True,
-        also_read_by=("tensorrt_llm/executor/executor.py", "tensorrt_llm/llmapi/llm.py"),
+        also_read_by=(
+            "tensorrt_llm/llmapi/engine_client/executor.py",
+            "tensorrt_llm/llmapi/llm.py",
+        ),
     ),
     EnvVar(
         "TLLM_EXECUTOR_FRONTEND_ID",
@@ -738,7 +733,7 @@ _INTERNAL: tuple[EnvVar, ...] = (
         default="required: KeyError when missing",
         description="Index of an attached frontend among the frontends the launcher starts.",
         also_read_by=(
-            "tensorrt_llm/executor/executor.py",
+            "tensorrt_llm/llmapi/engine_client/executor.py",
             "tensorrt_llm/grpc/openengine/server.py",
             "tensorrt_llm/usage/startup_state.py",
         ),
