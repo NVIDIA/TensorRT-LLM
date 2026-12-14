@@ -20,9 +20,11 @@ Every check reads facts that all ranks of the group share, so the ranks decide a
 
 A layer of the wrapper that runs the fused QKV projection kernel also stores Q/K/V from that
 kernel's epilogue straight into the head owners (``forward_push``), which removes the Q/K/V
-store launch of the exchange. ``_select_peer_push`` decides this per layer at construction,
-where the kernel is compiled, and ``h3_qkv_qk_norm_rope_push.decline_reason`` per call; a layer
-or a call that cannot push projects Q/K/V locally and hands them to the exchange.
+store launch of the exchange. ``_select_peer_push`` decides this per layer at construction and
+``h3_qkv_qk_norm_rope_push.decline_reason`` per call; a layer or a call that cannot push
+projects Q/K/V locally and hands them to the exchange. The kernel is compiled at load, once
+``prepare`` has accepted the layer's group (``H3UlyssesPeerWriteExchanges.prepare``): a group
+that ``prepare`` declines compiles nothing.
 
 An FA4 layer of the wrapper with at least two heads a rank also returns the output of all its
 heads but the last to the peers that own its rows by copy engine, while the last head attends
@@ -94,6 +96,8 @@ class H3UlyssesPeerWriteExchanges:
 
     def __init__(self) -> None:
         self.exchanges: dict[Any, UlyssesPeerWrite] = {}
+        # Per exchange: the layers that push and whose PUSH kernel is not compiled yet.
+        self._push_layers: dict[UlyssesPeerWrite, list[H3UlyssesPeerWriteAttention]] = {}
 
     def get_exchange(self, group: Any) -> UlyssesPeerWrite:
         """Return the exchange of ``group``, creating it once.
@@ -108,14 +112,54 @@ class H3UlyssesPeerWriteExchanges:
             self.exchanges[group] = exchange
         return exchange
 
+    def add_push_layer(self, layer: H3UlyssesPeerWriteAttention) -> None:
+        """Have the PUSH kernel of a layer that pushes compiled once its group is accepted.
+
+        ``prepare()`` compiles it, for all such layers of a group at once. For a layer built
+        after its group was accepted the kernel is compiled here, so that no first exchange
+        compiles it.
+
+        Args:
+            layer: A wrapper around one of these exchanges whose ``peer_push`` is set.
+        """
+        self._push_layers.setdefault(layer.peer_write, []).append(layer)
+        self._warm_push(layer.peer_write)
+
     def prepare(self) -> None:
         """Collectively decide, per group, whether its ranks can use the exchange.
 
         Every rank calls it at the same point of loading and outside compiled code: after the
         weights are on the GPU and before the first forward. Repeated calls return at once.
+
+        Then, on this rank alone, the PUSH kernel is compiled for every accepted group with
+        layers that push (``add_push_layer``). A compile error is raised here, as a load error
+        of this rank. A declined group compiles nothing.
         """
         for exchange in self.exchanges.values():
             exchange.prepare()
+        # Behind the collectives of every group of this runtime: a rank that raises here leaves
+        # no peer in one of them.
+        for exchange in list(self._push_layers):
+            self._warm_push(exchange)
+
+    def _warm_push(self, exchange: UlyssesPeerWrite) -> None:
+        """Compile the PUSH kernel for the layers that wait for it, if their group is accepted.
+
+        No collective: which kernel stores Q/K/V is the sending rank's business
+        (``_select_peer_push``), so a rank whose kernel cannot run stops pushing alone.
+        """
+        if not exchange.available:
+            return
+        # Compile now, where an error is a load error on this rank. At the first attention call
+        # it would strike between the kernel's stores and the barrier the peers wait in. After
+        # an error the layers keep waiting, so that a repeated prepare() raises again.
+        can_run = h3_qkv_qk_norm_rope_push.warm(group_size=exchange.size)
+        layers = self._push_layers.pop(exchange)
+        if can_run:
+            return
+        for layer in layers:
+            layer.peer_push = False
+        _log_decline(exchange.group, _KEEPS_LOCAL_QKV, "the PUSH kernel cannot run on this device")
 
     def recover(self) -> None:
         """Collectively close, per group, an attention call that every rank abandoned.
@@ -155,7 +199,8 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
             group: Ulysses process group.
             exchange: The group's peer-write exchange.
             peer_push: Whether the layer's QKV GEMM stores Q/K/V into the head owners
-                (``forward_push``).
+                (``forward_push``). ``H3UlyssesPeerWriteExchanges`` turns it off for a layer
+                whose kernel cannot run on the device.
             ce_output: Whether the output of all local heads but the last returns by copy
                 engine. Needs an adapter with ``forward_last_head_apart`` and
                 ``last_head_apart_decline``.
@@ -307,13 +352,14 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
 
         Returns:
             ``[batch, rows, heads, dim]``, a borrowed view with the lifetime of
-            ``_peer_write_forward``'s result, or None when this call cannot push: the caller
-            then projects Q/K/V itself and calls ``forward``. The decision reads only facts
-            that every rank shares.
+            ``_peer_write_forward``'s result, or None when the layer does not push or this
+            call cannot: the caller then projects Q/K/V itself and calls ``forward``. The
+            decision per call reads only facts that every rank shares.
         """
         exchange = self.peer_write
         if (
-            not exchange.available
+            not self.peer_push
+            or not exchange.available
             or hidden_states.ndim != 3
             or hidden_states.device != exchange.device
         ):
@@ -375,8 +421,10 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
 def _select_peer_push(inner: Any, exchange: UlyssesPeerWrite, fused_qkv_epilogue: bool) -> bool:
     """Whether a peer-write layer also stores Q/K/V from its QKV GEMM, from load-time facts.
 
-    Which kernel stores Q/K/V is the sending rank's business: the receive planes, the barrier
-    and the returned view are the same either way.
+    Nothing is compiled here: the kernel of a layer that pushes is compiled once ``prepare``
+    has accepted the layer's group (``H3UlyssesPeerWriteExchanges.add_push_layer``). Which
+    kernel stores Q/K/V is the sending rank's business: the receive planes, the barrier and
+    the returned view are the same either way.
 
     Args:
         inner: Local-head H3 attention adapter.
@@ -393,10 +441,6 @@ def _select_peer_push(inner: Any, exchange: UlyssesPeerWrite, fused_qkv_epilogue
         reason = h3_qkv_qk_norm_rope_push.layer_decline_reason(
             group_size=exchange.size, local_heads=inner.num_heads, head_dim=inner.head_dim
         )
-    # Compile now, where an error is a load error on this rank. At the first attention call it
-    # would strike between the kernel's stores and the barrier the peers wait in.
-    if reason is None and not h3_qkv_qk_norm_rope_push.warm(group_size=exchange.size):
-        reason = "the PUSH kernel cannot run on this device"
     if reason is None:
         return True
     _log_decline(exchange.group, _KEEPS_LOCAL_QKV, reason)
@@ -430,11 +474,15 @@ def wrap_peer_write_attention(
     if type(inner) not in _PEER_WRITE_ADAPTERS:
         _log_decline(group, _KEEPS_ALL_TO_ALL, f"{type(inner).__name__} has no peer-write path")
         return None
-    exchange = runtime.get_resource(H3UlyssesPeerWriteExchanges).get_exchange(group)
-    return H3UlyssesPeerWriteAttention(
+    exchanges = runtime.get_resource(H3UlyssesPeerWriteExchanges)
+    exchange = exchanges.get_exchange(group)
+    wrapper = H3UlyssesPeerWriteAttention(
         inner,
         group,
         exchange,
         peer_push=_select_peer_push(inner, exchange, fused_qkv_epilogue),
         ce_output=_select_ce_output(inner),
     )
+    if wrapper.peer_push:
+        exchanges.add_push_layer(wrapper)
+    return wrapper

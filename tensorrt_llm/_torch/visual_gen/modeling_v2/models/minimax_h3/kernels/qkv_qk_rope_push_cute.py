@@ -871,9 +871,11 @@ def _get_compiled(device: torch.device, group_size: int) -> Callable[..., None]:
 def warm_push_kernel(group_size: int) -> bool:
     """Compile the PUSH kernel for the current CUDA device before the first exchange needs it.
 
-    The first exchange would compile it between a store and a barrier, where an error leaves
-    the peers waiting. Returns False when the kernel cannot run here (no SM100 device or no
-    CuTe DSL): the caller then does not select the kernel. A compile error propagates.
+    Call it at load time, once the group's exchange is available: ``prepare`` has then checked
+    that the exchange runs on the current device. The first exchange would compile the kernel
+    between a store and a barrier, where an error leaves the peers waiting. Returns False when
+    the kernel cannot run here (no SM100 device or no CuTe DSL): the caller then does not
+    push. A compile error propagates.
     """
     if not qkv_qk_rope_push_available():
         return False

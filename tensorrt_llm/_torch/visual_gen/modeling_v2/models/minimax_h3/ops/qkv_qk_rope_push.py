@@ -32,10 +32,12 @@ from .qkv_qk_rope import h3_qkv_qk_norm_rope
 class H3QkvQkNormRopePush(OpWrapper):
     """Fused H3 QKV projection whose epilogue stores Q/K/V into the Ulysses head owners.
 
-    A collective: every rank of the exchange's group must make the same call. The caller owns
-    the exchange and its preparation and asks ``decline_reason`` first, which reads only facts
-    all ranks share. Once the ranks have decided to push, a rank that cannot run the kernel
-    raises (its peers wait for it in a barrier); it never takes another path on its own.
+    A collective: every rank of the exchange's group must exchange Q/K/V for the same call,
+    with this entry or with ``ulysses_peer_write_qkv`` (which kernel stores a rank's rows is
+    that rank's business). The caller owns the exchange and its preparation and asks
+    ``decline_reason`` first, which reads only facts all ranks share. A rank that has made this
+    call and cannot run the kernel raises (its peers wait for it in a barrier); it never takes
+    another path on its own.
     """
 
     ARCHS = frozenset({Arch.SM_100})
@@ -72,11 +74,14 @@ class H3QkvQkNormRopePush(OpWrapper):
         return None
 
     def warm(self, *, group_size: int) -> bool:
-        """Compile the kernel of a layer that passed ``layer_decline_reason``, at load time.
+        """Compile the kernel for a group of ``group_size`` ranks, at load time.
 
-        Otherwise the first call compiles it between its stores and the exchange's barrier,
-        where an error leaves the peers waiting. Returns False when the kernel cannot run on
-        the current device: the layer then does not push. A compile error propagates.
+        Call it once the group's exchange is available, for a group with a layer that passed
+        ``layer_decline_reason``: a group that keeps the all-to-all exchange needs no kernel.
+        Without it the first call compiles the kernel between its stores and the exchange's
+        barrier, where an error leaves the peers waiting. Returns False when the kernel cannot
+        run on the current device: the group's layers then do not push. A compile error
+        propagates.
         """
         return warm_push_kernel(group_size)
 

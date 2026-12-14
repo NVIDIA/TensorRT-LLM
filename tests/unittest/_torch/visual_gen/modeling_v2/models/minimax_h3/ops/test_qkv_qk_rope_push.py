@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_peer_write_attention import (
     H3UlyssesPeerWriteAttention,
+    H3UlyssesPeerWriteExchanges,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     qkv_qk_rope_push_cute as push_module,
@@ -190,12 +191,15 @@ def test_push_destinations_are_this_ranks_rows_of_every_owner(size: int, monkeyp
 
 def test_push_destinations_follow_the_pool_and_alternate_with_peer_write(monkeypatch) -> None:
     """A regrown pool drops the cached destinations, one exchange serves pushed and
-    peer-written Q/K/V in any order, and rank 0 reports the first producer-side store."""
+    peer-written Q/K/V in any order, also when the ranks of one call store with different
+    kernels, and rank 0 reports the first producer-side store."""
     size = 2
     world, exchanges = build_cpu_exchanges(monkeypatch)(size)
     generator = torch.Generator().manual_seed(5)
 
-    def attention_call(rows: int, push: bool) -> None:
+    def attention_call(rows: int, push: bool | tuple[bool, ...]) -> None:
+        """One attention call; ``push`` is one answer for the group or one for every rank."""
+        pushes = push if isinstance(push, tuple) else (push,) * size
         inputs = [
             torch.randn(rows, K_DIM, generator=generator).to(torch.bfloat16) for _ in range(size)
         ]
@@ -205,7 +209,7 @@ def test_push_destinations_follow_the_pool_and_alternate_with_peer_write(monkeyp
                 buffer.view(torch.bfloat16).fill_(float("nan"))
             planes = []
             for rank, exchange in enumerate(exchanges):
-                if push:
+                if pushes[rank]:
                     planes.append(
                         exchange.push_qkv(
                             rows,
@@ -230,17 +234,20 @@ def test_push_destinations_follow_the_pool_and_alternate_with_peer_write(monkeyp
     with patch.object(logger, "log", wraps=logger.log) as emitted:
         attention_call(40, push=True)
         attention_call(40, push=False)
+        # Which kernel stores Q/K/V is the sending rank's business: rank 0 pushes its rows
+        # while rank 1 stores its rows with the peer-write kernel, in one call.
+        attention_call(40, push=(True, False))
         attention_call(41, push=True)  # inside the headroom: no new allocation
         assert all(e.reallocations == 1 for e in exchanges) and cached_shapes() == [40, 41]
         attention_call(400, push=True)  # the pool regrows: every view of the old buffers goes
         assert all(e.reallocations == 2 for e in exchanges) and cached_shapes() == [400]
         attention_call(40, push=True)
         assert cached_shapes() == [40, 400]
-    assert [e.pushed for e in exchanges] == [4, 4] and [e.completed for e in exchanges] == [5, 5]
-    assert exchanges[0].facts()["pushed"] == 4
+    assert [e.pushed for e in exchanges] == [5, 4] and [e.completed for e in exchanges] == [6, 6]
+    assert exchanges[0].facts()["pushed"] == 5
     for rank in range(size):
         channels = [e[2] for e in world.events if e[0] == "barrier" and e[1] == rank]
-        assert channels == [0, 1] * 5
+        assert channels == [0, 1] * 6
     # Which kernel stored Q/K/V does not show in the result: rank 0 says once that a producer did.
     assert [call.args for call in emitted.call_args_list] == [
         (
@@ -515,14 +522,14 @@ def _adapter(num_heads: int, head_dim: int) -> H3FA4Attention:
 
 
 def test_wrap_selects_the_qkv_push_by_rule(monkeypatch) -> None:
-    """A peer-write layer pushes when it runs the fused QKV kernel, has 56 heads of 128 over 2,
-    4 or 8 ranks and its kernel compiles at load time. Any other layer keeps the peer-write
-    exchange with a local projection and compiles nothing, and rank 0 says why once. A layer of
-    a group that ``prepare`` is going to decline compiles nothing either and leaves the line to
-    ``prepare``."""
-    warmed, can_run = [], [True]
+    """A peer-write layer pushes when it runs the fused QKV kernel and has 56 heads of 128 over
+    2, 4 or 8 ranks. Any other layer keeps the peer-write exchange with a local projection, and
+    rank 0 says why once. A layer of a group that ``prepare`` is going to decline does not push
+    either and leaves the line to ``prepare``. Building a layer compiles nothing: the kernel
+    waits for ``prepare`` to accept the group."""
+    warmed = []
     monkeypatch.setattr(
-        push_op_module, "warm_push_kernel", lambda size: warmed.append(size) or can_run[0]
+        push_op_module, "warm_push_kernel", lambda size: warmed.append(size) or True
     )
 
     def wrap(inner, *, size=2, world=None, fused=True, rank=0, group=None):
@@ -549,47 +556,159 @@ def test_wrap_selects_the_qkv_push_by_rule(monkeypatch) -> None:
         patch.object(logger, "_appeared_keys", set()),
         patch.object(logger, "log", wraps=logger.log) as emitted,
     ):
-        # A layer that pushes compiles its kernel when it is built, once per layer, for its
-        # group size.
+        # A layer of 2, 4 or 8 ranks that runs the fused QKV kernel pushes.
         group = Group()
         assert wrap(_adapter(28, HEAD_DIM), group=group)
         assert wrap(_adapter(28, HEAD_DIM), group=group)
         assert wrap(_adapter(14, HEAD_DIM), size=4) and wrap(_adapter(7, HEAD_DIM), size=8)
-        assert warmed == [2, 2, 4, 8] and emitted.call_count == 0
-        del warmed[:]
+        assert emitted.call_count == 0
 
-        # A layer without the fused QKV kernel, or of another geometry, compiles nothing.
+        # A layer without the fused QKV kernel, or of another geometry, does not.
         for _ in range(2):
             assert not wrap(_adapter(28, HEAD_DIM), fused=False, group=group)
         assert not wrap(_adapter(28, HEAD_DIM), fused=False, rank=1)
         assert not wrap(_adapter(2, HEAD_DIM))
         assert not wrap(_adapter(28, 64))
-        assert not warmed
-        # A kernel that cannot run on the device declines the layer too.
-        can_run[0] = False
-        assert not wrap(_adapter(28, HEAD_DIM))
-        can_run[0] = True
-        assert warmed == [2]
-        del warmed[:]
         reasons = [call.args for call in emitted.call_args_list]
 
-        # A group that prepare() declines (3 or 16 ranks, a part of the world group): no push,
-        # no compile, and no line here.
+        # A group that prepare() declines (3 or 16 ranks, a part of the world group): no push
+        # and no line here.
         assert not wrap(_adapter(28, HEAD_DIM), size=3)
         assert not wrap(_adapter(28, HEAD_DIM), size=16)
         assert not wrap(_adapter(28, HEAD_DIM), size=2, world=4)
-        assert not warmed and emitted.call_count == len(reasons)
+        assert emitted.call_count == len(reasons)
+    assert not warmed
     assert all(severity == logger.INFO for severity, _ in reasons)
     assert [text for _, text in reasons] == [
         f"{_KEEPS_LOCAL_QKV}the layer does not run the fused QKV projection kernel.",
         f"{_KEEPS_LOCAL_QKV}the PUSH kernel projects 56 heads of 128, the layer has 4 of 128.",
         f"{_KEEPS_LOCAL_QKV}the PUSH kernel projects 56 heads of 128, the layer has 56 of 64.",
-        f"{_KEEPS_LOCAL_QKV}the PUSH kernel cannot run on this device.",
     ]
     # The entry's own gate names a group size the kernel is not built for.
     assert "is built for (2, 4, 8) ranks, the group has 7" in (
         h3_qkv_qk_norm_rope_push.layer_decline_reason(group_size=7, local_heads=8, head_dim=128)
     )
+
+
+def test_prepare_compiles_the_push_kernel_of_an_accepted_group(monkeypatch) -> None:
+    """The kernel of the layers that push is compiled when ``prepare`` has accepted their
+    group: at load, once for the group, and not when a layer is built. A group that passes the
+    checks a rank makes alone and that ``prepare`` declines (ranks on two nodes) compiles
+    nothing and keeps the all-to-all exchange. A kernel that cannot run on the device turns the
+    push off for the layers of its group, which keep the peer-write exchange, and rank 0 says
+    so once. A compile error is a load error."""
+    warmed, outcome = [], [True]
+
+    def warm(size: int) -> bool:
+        warmed.append(size)
+        if isinstance(outcome[0], Exception):
+            raise outcome[0]
+        return outcome[0]
+
+    monkeypatch.setattr(push_op_module, "warm_push_kernel", warm)
+    # What the collective checks of ``UlyssesPeerWrite.prepare`` find for a group: empty when
+    # they accept it.
+    verdicts = {}
+    monkeypatch.setattr(
+        UlyssesPeerWrite, "_collective_decline_reason", lambda self: verdicts[self.group]
+    )
+
+    def layer(runtime, group, *, size=2, rank=0, fused=True):
+        mapping = SimpleNamespace(ulysses_size=size, ulysses_group=group)
+        with (
+            patch.object(dist, "get_world_size", return_value=size),
+            patch.object(dist, "get_rank", return_value=rank),
+        ):
+            wrapper = wrap_parallel_attention(
+                _adapter(NUM_HEADS // size, HEAD_DIM),
+                visual_gen_mapping=mapping,
+                async_ulysses=False,
+                runtime=runtime,
+                fused_qkv_epilogue=fused,
+            )
+            # The rule selects a layer that runs the fused QKV kernel, and its group passes
+            # what a rank checks alone.
+            assert wrapper.peer_push is fused and not wrapper.peer_write.host_decline_reason()
+        return wrapper
+
+    def prepare(runtime, rank=0):
+        with (
+            patch.object(dist, "get_world_size", return_value=2),
+            patch.object(dist, "get_rank", return_value=rank),
+        ):
+            runtime.get_resource(H3UlyssesPeerWriteExchanges).prepare()
+
+    def lines(emitted):
+        return [call.args for call in emitted.call_args_list if _KEEPS_LOCAL_QKV in call.args[1]]
+
+    with (
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+    ):
+        runtime = H3AttentionRuntime()
+        one_node, two_nodes, four_ranks = Group(), Group(), Group()
+        verdicts.update({one_node: "", two_nodes: "ranks must be on one node", four_ranks: ""})
+        pushing = [layer(runtime, one_node), layer(runtime, one_node)]
+        declined = layer(runtime, two_nodes)
+        pushing.append(layer(runtime, four_ranks, size=4))
+        # Building the layers compiled nothing.
+        assert not warmed
+        prepare(runtime)
+        # One compile for each group that was accepted, whatever its number of layers, and
+        # none for the group on two nodes, whose layers keep the all-to-all exchange.
+        assert warmed == [2, 4]
+        assert all(wrapper.peer_push and wrapper.peer_write.available for wrapper in pushing)
+        assert not declined.peer_write.available
+        # A repeated prepare() has nothing left to compile.
+        prepare(runtime)
+        assert warmed == [2, 4]
+        # A layer built for a group that is accepted already asks at once: its first exchange
+        # must not be the one that compiles.
+        assert layer(runtime, one_node).peer_push and warmed == [2, 4, 2]
+        assert not lines(emitted)
+
+        # A compile error leaves prepare(), at load, and again when prepare() is repeated. It
+        # strikes behind the collective checks of every group, so no peer waits in one.
+        del warmed[:]
+        outcome[0] = RuntimeError("push kernel compile error")
+        runtime, group, later = H3AttentionRuntime(), Group(), Group()
+        verdicts.update({group: "", later: ""})
+        layer(runtime, group)
+        behind = layer(runtime, later, size=4)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="push kernel compile error"):
+                prepare(runtime)
+            assert behind.peer_write.available
+        # The layers of the first group still wait for their kernel.
+        assert warmed == [2, 2]
+
+        # A kernel that cannot run on the device: the layers of the group stop pushing and keep
+        # the peer-write exchange. Rank 0 says so once; another rank leaves the line to it.
+        for rank in (1, 0):
+            del warmed[:]
+            outcome[0] = False
+            runtime, group = H3AttentionRuntime(), Group()
+            verdicts[group] = ""
+            local = [layer(runtime, group, rank=rank), layer(runtime, group, rank=rank)]
+            assert not lines(emitted)
+            prepare(runtime, rank)
+            assert warmed == [2]
+            assert all(not wrapper.peer_push and wrapper.peer_write.available for wrapper in local)
+            # Such a layer declines every call before it reads anything of it.
+            assert local[0].forward_push(None, None, None, None, None, {}) is None
+            prepare(runtime, rank)
+            assert warmed == [2]
+        assert lines(emitted) == [
+            (logger.INFO, f"{_KEEPS_LOCAL_QKV}the PUSH kernel cannot run on this device.")
+        ]
+
+        # An accepted group none of whose layers pushes needs no kernel: nothing is compiled.
+        del warmed[:]
+        runtime, group = H3AttentionRuntime(), Group()
+        verdicts[group] = ""
+        projecting = layer(runtime, group, fused=False)
+        prepare(runtime)
+        assert not warmed and projecting.peer_write.available
 
 
 def test_push_kernel_is_compiled_at_load_time_only_where_it_can_run(monkeypatch) -> None:
@@ -617,7 +736,7 @@ def test_push_kernel_is_compiled_at_load_time_only_where_it_can_run(monkeypatch)
     push_module.run_push(x, x, x, x, x, x, destinations)
     assert requested == [4, destinations]
 
-    # A compile error is a load error of the layer, on the rank where it happens.
+    # A compile error reaches the caller: a load error on the rank where it happens.
     def broken(device, size):
         raise RuntimeError("push kernel compile error")
 

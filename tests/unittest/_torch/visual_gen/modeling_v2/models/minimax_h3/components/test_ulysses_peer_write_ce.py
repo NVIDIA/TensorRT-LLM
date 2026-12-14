@@ -45,9 +45,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk
     K_DIM,
     NUM_HEADS,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
-    qkv_qk_rope_push as push_op_module,
-)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rope_push import (
     h3_qkv_qk_norm_rope_push,
 )
@@ -809,12 +806,11 @@ def test_ce_output_wrapper_keeps_the_single_call_where_the_adapter_declines(
 # ---------------------------------------------------------------------------------------------
 
 
-def test_wrap_selects_the_copy_engine_output_by_rule(monkeypatch) -> None:
+def test_wrap_selects_the_copy_engine_output_by_rule() -> None:
     """A peer-write layer returns the output of its first heads by copy engine when its adapter
     is FA4 with at least two heads a rank, whether or not its QKV GEMM pushes. A rank with one
     head has no head group to return ahead of the last head and keeps the store kernel, as
     every other adapter would. The choice is the normal case and is not reported."""
-    monkeypatch.setattr(push_op_module, "warm_push_kernel", lambda size: True)
 
     def wrap(inner, size, fused):
         mapping = SimpleNamespace(ulysses_size=size, ulysses_group=Group())

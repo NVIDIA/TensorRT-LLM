@@ -302,7 +302,8 @@ def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
     runtime = H3AttentionRuntime()
     exchange = prepared_exchange(runtime, dist.group.WORLD)
     with released_on_success(runtime.cleanup):
-        # As a layer does when it is built: the kernel is compiled before the first exchange.
+        # As the exchanges of a pipeline do for the layers of a prepared group: the kernel is
+        # compiled before the first exchange.
         assert h3_qkv_qk_norm_rope_push.warm(group_size=world_size)
         # Every rank computes every rank's Q/K/V with the local kernel (the same binary and
         # inputs on every GPU), which gives each rank the whole expected exchange.
@@ -484,7 +485,8 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         failing_forward = failing.forward_push if push else failing.forward
         compiled = torch.compile(candidate_forward)
         if push:
-            # As a layer does when it is built: the kernel is compiled before the first exchange.
+            # As the exchanges of a pipeline do for the layers of a prepared group: the kernel
+            # is compiled before the first exchange.
             assert h3_qkv_qk_norm_rope_push.warm(group_size=world_size)
             weights = gpu_weights(device)
             projection = (

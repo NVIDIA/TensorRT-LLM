@@ -56,7 +56,9 @@ peer-mapped tensors: it hands the caller this rank's row window of every rank's 
 caller's kernel stores Q, K and V there itself, and the same barrier follows. The transport
 launch disappears; the planes, the barrier, the returned view and its lifetime are those of
 ``exchange_qkv``, so the two can alternate freely on one exchange and ``exchange_output``
-follows either. Rank 0 logs the first producer-side store.
+follows either. Which of the two stores a rank's rows is that rank's business: the ranks of
+one call agree on the call and its shape, not on the kernel. Rank 0 logs the first
+producer-side store.
 
 Every rank must issue the same sequence of exchanges with the same shapes: decide eligibility
 only from facts all ranks share (``decline_reason``). A barrier whose peer never arrives (a rank
@@ -363,7 +365,8 @@ class UlyssesPeerWrite:
 
         The same string on every rank; empty when the group passes these checks. ``prepare``
         starts with them, so a group that fails here never becomes available. A caller that
-        compiles a producer kernel for ``push_qkv`` at load time asks here first.
+        selects a producer kernel for ``push_qkv`` while its layers are built asks here first;
+        it compiles the kernel once the exchange is ``available``.
         """
         if self.size not in _SUPPORTED_SIZES:
             return (
@@ -545,9 +548,10 @@ class UlyssesPeerWrite:
         ``hpr = heads / size``, ``S = size * rows``. Row ``i`` of a window is this rank's row
         ``i``, which is row ``rank * rows + i`` of the owner's sequence.
 
-        Every rank must make this call for the same exchange, as for ``exchange_qkv``: decide
-        with ``push_decline_reason`` only. An exception raised by ``store`` leaves the exchange
-        refusing further calls, because the peers wait for this rank in the barrier.
+        Every rank must take part in the same exchange, with this call or with
+        ``exchange_qkv``: decide with ``push_decline_reason`` only whether the exchange serves
+        the call. An exception raised by ``store`` leaves the exchange refusing further calls,
+        because the peers wait for this rank in the barrier.
 
         Args:
             rows: This rank's sequence rows.
