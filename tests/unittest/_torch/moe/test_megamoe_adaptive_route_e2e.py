@@ -220,6 +220,7 @@ def _replica_row(packed: list) -> torch.Tensor:
 
 
 def _run() -> None:
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import AdaptiveMoeLoadBalancer
     from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import (
         find_backends,
         prepare_layers,
@@ -314,6 +315,7 @@ def _run() -> None:
         adaptive_config = model_config(True)
         with maybe_create_moe_load_balancer(adaptive_config, mapping) as balancer:
             adaptive = torch.nn.ModuleList(build(adaptive_config, i) for i in range(_LAYERS))
+        assert isinstance(balancer, AdaptiveMoeLoadBalancer)
         balancer.register_weight_slots_after_to_cuda()
         balancer.finalize_model()
         prepare_layers(find_backends(adaptive, balancer.layers), balancer.layers, device)
@@ -455,6 +457,7 @@ def _run() -> None:
         )
         with maybe_create_moe_load_balancer(off_config, mapping) as off_balancer:
             off = torch.nn.ModuleList(build(off_config, i) for i in range(2))
+        assert isinstance(off_balancer, AdaptiveMoeLoadBalancer)
         off_balancer.register_weight_slots_after_to_cuda()
         off_balancer.finalize_model()
         off_balancer.prepare_runtime(off, list(_DECODE_ROWS))

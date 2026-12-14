@@ -8,6 +8,7 @@ import dataclasses
 from collections.abc import Collection
 from typing import Protocol, TypeVar, cast
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -460,22 +461,17 @@ class FrameDecoder:
         ctx_chunks: ProtoMessage | None = None
         error_info: ProtoMessage | None = synth_error
 
-        raw_extra = row.extra
-        if isinstance(raw_extra, (bytes, bytearray, memoryview)):
-            try:
-                extra: ProtoMessage | None = wire_codec._parse_message(
-                    pb.output_pb2.RowExtra, raw_extra
-                )
-            except ValueError as exc:
-                raise EngineProtocolError(
-                    f"Invalid RowExtra in Frame(seq={frame_seq}, handle={row.handle}): {exc}"
-                ) from exc
-        else:
-            extra = raw_extra
+        try:
+            extra = row.parsed_extra()
+        except DecodeError as exc:
+            raise EngineProtocolError(
+                f"Invalid RowExtra in Frame(seq={frame_seq}, handle={row.handle}): "
+                f"malformed RowExtra: {exc}"
+            ) from exc
 
         if extra is not None:
             if extra.HasField("prompt_info"):
-                pinfo: ProtoMessage = extra.prompt_info
+                pinfo = extra.prompt_info
                 prompt_info = pinfo
                 if pinfo.HasField("ctx_chunks"):
                     ctx_chunks = pinfo.ctx_chunks
@@ -483,7 +479,7 @@ class FrameDecoder:
                 if pinfo.HasField("prompt_logprobs"):
                     prompt_logprobs_done = self._apply_prompt_logprobs(st, pinfo.prompt_logprobs)
             if extra.HasField("final_info"):
-                finfo: ProtoMessage = extra.final_info
+                finfo = extra.final_info
                 final_info = finfo
                 if finfo.HasField("ctx_chunks"):
                     ctx_chunks = finfo.ctx_chunks

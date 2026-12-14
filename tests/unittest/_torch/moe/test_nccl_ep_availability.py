@@ -53,8 +53,7 @@ class _UniqueId:
         return cls(data)
 
 
-@pytest.fixture
-def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+def _mock_runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     ep_utils.destroy_all_nccl_ep_contexts()
     comm = Mock(device_api_support=True, n_lsa_teams=1, gin_type=_GIN.NONE)
     bindings = SimpleNamespace(
@@ -113,6 +112,11 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         comm=comm, core=core, bindings=bindings, ep=ep, mpi=mpi, session=session, mapping=mapping
     )
     ep_utils.destroy_all_nccl_ep_contexts()
+
+
+@pytest.fixture
+def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    yield from _mock_runtime(monkeypatch)
 
 
 def test_module_only_check_does_not_initialize_cuda_or_nccl(
@@ -419,7 +423,7 @@ def _check_ep_bootstrap(rank: int, rendezvous: str, scenario: str) -> None:
     from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
 
     patch = pytest.MonkeyPatch()
-    fixture = runtime.__wrapped__(patch)
+    fixture = _mock_runtime(patch)
     state = next(fixture)
     dist.init_process_group(
         "gloo",

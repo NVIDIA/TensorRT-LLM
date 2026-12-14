@@ -515,6 +515,7 @@ def _check_ratio2_module_partial_groups(
         PositionalEmbeddingParams,
         RopeParams,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
@@ -569,6 +570,7 @@ def _check_ratio2_module_partial_groups(
             pool.zero_()
 
     preparation_calls = []
+    assert isinstance(model.backend, CSA2TrtllmAttention)
     original_prepare = model.backend.prepare_sparse_inputs
 
     def record_prepare(*args, **kwargs):
@@ -3396,6 +3398,7 @@ def _swa_hf_config() -> SimpleNamespace:
 def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._utils import is_sm_100f
 
@@ -3426,6 +3429,7 @@ def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings(
             )
         assert model.layout.index_heads == config.index_n_heads
         assert model.layout.index_head_dim == config.index_head_dim
+        assert isinstance(model.backend, CSA2TrtllmAttention)
         assert model.backend.compute_backend == "trtllm"
         assert model.backend.native_fp8 is fp8
         assert model.backend.swa_cache_format == resolve_swa_cache_format(requested)
@@ -4480,6 +4484,7 @@ def test_small_m_inverse_rope_o_a_matches_reference(rows, groups, heads, split_k
     actual = inverse_rope_block128_small_m(
         output, positions, cos_sin, weight, scale, name="test", **kwargs
     )
+    assert isinstance(actual, torch.Tensor)
     # One BF16 rounding of the rotated input plus the BF16 output rounding.
     bound = reference.abs() * 2**-7 + 2e-3 * reference.abs().max()
     assert ((actual.double() - reference).abs() <= bound).all()
@@ -4899,6 +4904,7 @@ def test_grouped_output_mxfp8_matches_reference(rows, groups, heads, rank):
 
     alpha = torch.ones(1, device="cuda")
     actual = grouped_output_mxfp8(output, positions, cos_sin, weight, weight_scale, alpha)
+    assert isinstance(actual, torch.Tensor)
     emulated = torch.einsum(
         "gmd,grd->mgr",
         dequantized,

@@ -19,6 +19,7 @@ from PIL import Image
 from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
 from transformers import PretrainedConfig, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
+from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import mpi_rank
@@ -501,8 +502,11 @@ def test_qwen3vl_breakable_inputs_text_clears_stale_visual_features(num_levels):
     embedding = torch.nn.Embedding(16, 4)
     model.llm = SimpleNamespace(model=SimpleNamespace(embed_tokens=embedding))
     model.deepstack_num_level = num_levels
+    buffer_ptr = None
     if num_levels:
-        model.deepstack_input_embeds = torch.full((num_levels, 8, 4), 7.0)
+        deepstack_buffer = torch.full((num_levels, 8, 4), 7.0)
+        model.deepstack_input_embeds = deepstack_buffer
+        buffer_ptr = deepstack_buffer.untyped_storage().data_ptr()
     input_ids = torch.tensor([1, 2, 3])
     inputs = {"input_ids": input_ids, "inputs_embeds": None, "deepstack_embeds": []}
 
@@ -517,10 +521,7 @@ def test_qwen3vl_breakable_inputs_text_clears_stale_visual_features(num_levels):
     assert len(prepared["deepstack_embeds"]) == num_levels
     for feature in prepared["deepstack_embeds"]:
         torch.testing.assert_close(feature, torch.zeros(3, 4), atol=0, rtol=0)
-        assert (
-            feature.untyped_storage().data_ptr()
-            == model.deepstack_input_embeds.untyped_storage().data_ptr()
-        )
+        assert feature.untyped_storage().data_ptr() == buffer_ptr
 
 
 @pytest.mark.cpu_only
@@ -801,20 +802,25 @@ def test_qwenvl_breakable_graphs_read_model_buffers_in_place():
     body call, so graphs read them in place and a step must pass that same memory."""
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import _find_input_mismatch
 
+    def register_buffer(module: torch.nn.Module, name: str, shape: tuple[int, ...]) -> torch.Tensor:
+        buffer = torch.zeros(shape)
+        module.register_buffer(name, buffer, persistent=False)
+        return buffer
+
     model = Qwen3VLModel.__new__(Qwen3VLModel)
     torch.nn.Module.__init__(model)
     model.deepstack_num_level = 2
-    model.register_buffer("deepstack_input_embeds", torch.zeros(2, 8, 4), persistent=False)
-    model.register_buffer("mrope_rotary_cos_sin_workspace", torch.zeros(1, 64), persistent=False)
+    deepstack_buffer = register_buffer(model, "deepstack_input_embeds", (2, 8, 4))
+    qwen3_cos_sin = register_buffer(model, "mrope_rotary_cos_sin_workspace", (1, 64))
     qwen2_5 = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
     torch.nn.Module.__init__(qwen2_5)
-    qwen2_5.register_buffer("mrope_rotary_cos_sin_workspace", torch.zeros(1, 64), persistent=False)
+    qwen2_5_cos_sin = register_buffer(qwen2_5, "mrope_rotary_cos_sin_workspace", (1, 64))
 
     deepstack, cos_sin = model.breakable_cuda_graph_input_buffers()
-    assert deepstack is model.deepstack_input_embeds
-    assert cos_sin is model.mrope_rotary_cos_sin_workspace
+    assert deepstack is deepstack_buffer
+    assert cos_sin is qwen3_cos_sin
     (cos_sin,) = qwen2_5.breakable_cuda_graph_input_buffers()
-    assert cos_sin is qwen2_5.mrope_rotary_cos_sin_workspace
+    assert cos_sin is qwen2_5_cos_sin
 
     def text_step():
         # The hook clears the active DeepStack features and passes a view per level.
@@ -836,7 +842,7 @@ def test_qwenvl_breakable_graphs_read_model_buffers_in_place():
     )
     # Growing the buffer's storage moves the captured views with it, but a graph keeps the
     # address it captured.
-    storage = model.deepstack_input_embeds.untyped_storage()
+    storage = deepstack_buffer.untyped_storage()
     storage.resize_(2 * storage.nbytes())
     assert (
         _find_input_mismatch(captured, text_step(), buffer_inputs=buffer_inputs)
@@ -854,9 +860,10 @@ def test_qwen3vl_breakable_inputs_preserve_fused_visual_features():
     )
     model.llm = SimpleNamespace(model=SimpleNamespace(embed_tokens=embedding))
     model.deepstack_num_level = 2
-    model.deepstack_input_embeds = torch.arange(64, dtype=torch.float32).view(2, 8, 4)
+    deepstack_buffer = torch.arange(64, dtype=torch.float32).view(2, 8, 4)
+    model.deepstack_input_embeds = deepstack_buffer
     inputs_embeds = torch.arange(12, dtype=torch.float32).view(3, 4)
-    deepstack_embeds = list(model.deepstack_input_embeds[:, :3, :].unbind(0))
+    deepstack_embeds = list(deepstack_buffer[:, :3, :].unbind(0))
     expected_features = [feature.clone() for feature in deepstack_embeds]
     inputs = {
         "input_ids": None,
@@ -1101,7 +1108,8 @@ def test_qwen3_vision_run_blocks_uses_encoder_graph(
 
     vision = Qwen3VisionModel.__new__(Qwen3VisionModel)
     torch.nn.Module.__init__(vision)
-    vision._blocks_graph_runner = FakeGraphRunner()
+    graph_runner = FakeGraphRunner()
+    vision._blocks_graph_runner = graph_runner
     vision.deepstack_visual_indexes = deepstack_visual_indexes
     vision._deepstack_layer_to_merger_idx = {
         layer_idx: idx for idx, layer_idx in enumerate(deepstack_visual_indexes)
@@ -1125,7 +1133,7 @@ def test_qwen3_vision_run_blocks_uses_encoder_graph(
     assert len(deepstack) == len(expected_features)
     for features, expected in zip(deepstack, expected_features):
         assert torch.equal(features, torch.full((4, 8), expected))
-    assert vision._blocks_graph_runner.calls == [
+    assert graph_runner.calls == [
         {
             "seq_lengths": [4],
             "inputs": {
@@ -1527,10 +1535,10 @@ def _make_qwen_media_processor(model):
         PreTrainedTokenizerFast,
         Qwen2_5_VLProcessor,
         Qwen2VLImageProcessor,
-        Qwen2VLVideoProcessor,
         Qwen3VLProcessor,
         Qwen3VLVideoProcessor,
     )
+    from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 
     image_token, video_token = "<|image_pad|>", "<|video_pad|>"
     tokenizer = PreTrainedTokenizerFast(
@@ -2845,6 +2853,7 @@ def test_normalization_processor_uses_config(
     input_kind: str,
 ) -> None:
     config = Qwen3VLConfig.from_dict(QWEN3_VL_8B_CONFIG)
+    assert isinstance(config.text_config, Qwen3VLTextConfig)
     config.text_config.dtype = dtype
     hf_processor = MagicMock(
         return_value={
@@ -2935,6 +2944,7 @@ def test_normalization_metadata_survives_processor_output(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
 ) -> None:
     config = Qwen3VLConfig.from_dict(QWEN3_VL_8B_CONFIG)
+    assert isinstance(config.text_config, Qwen3VLTextConfig)
     config.text_config.dtype = dtype
     monkeypatch.setattr(
         "tensorrt_llm._torch.models.modeling_qwen2vl.AutoProcessor.from_pretrained",
