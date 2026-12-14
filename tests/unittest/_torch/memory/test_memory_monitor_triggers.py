@@ -1650,3 +1650,153 @@ def test_a_thread_hook_that_chains_back_does_not_recurse(monkeypatch):
     worker.join()
     assert printed == [ValueError], "printed once by the default hook, no RecursionError"
     release_oom_reporter()
+
+
+@pytest.mark.cpu_only
+def test_oom_kv_borrow_records_recovered_oom_and_restores(armed, monkeypatch):
+    """Runtime OOM KV-cache borrow records a standard OOM report, retries, and best-effort restores."""
+    from dataclasses import dataclass
+
+    from tensorrt_llm._torch.memory import oom_kv_borrow
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        GpuCacheTierConfig,
+        KVCacheManagerV2,
+    )
+
+    mod, _, emitted, reset = armed
+
+    @dataclass
+    class _FakePyConfig:
+        cache_tiers: list[object]
+
+    class _FakeImpl:
+        def __init__(self, quota: int, min_quota: int, fail_expand: bool = False) -> None:
+            self.quota = quota
+            self.min_quota = min_quota
+            self.fail_expand = fail_expand
+            self.calls: list[tuple[int, int, bool]] = []
+
+        def get_quota(self, level: int) -> int:
+            return self.quota
+
+        def resize(self, level: int, target: int, best_efforts: bool = False) -> bool:
+            self.calls.append((int(level), int(target), bool(best_efforts)))
+            assert best_efforts is True
+            if target < self.quota:
+                new_quota = max(self.min_quota, target)
+                moved = new_quota < self.quota
+                self.quota = new_quota
+                return moved
+            if target > self.quota:
+                if self.fail_expand:
+                    return False
+                self.quota = target
+                return True
+            return True
+
+    def _make_fake_kv_mgr(impl: _FakeImpl) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.impl = impl
+        mgr.is_estimating_kv_cache = False
+        mgr.is_draft = False
+        mgr.is_disagg = False
+        mgr._sleep_restore_mode = None
+        mgr.kv_connector_manager = None
+        mgr._sharing = None
+        mgr.pool_generation = 0
+        mgr.kv_cache_manager_py_config = _FakePyConfig(
+            cache_tiers=[GpuCacheTierConfig(quota=impl.quota)]
+        )
+        return mgr
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    real_notify = mod.notify_recovered_oom
+    monkeypatch.setattr(
+        mod,
+        "notify_recovered_oom",
+        lambda err, **kw: real_notify(err, **{**kw, "background": False}),
+    )
+
+    impl = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+    kv_mgr = _make_fake_kv_mgr(impl)
+    borrower = oom_kv_borrow.register_kv_cache_borrower(kv_mgr, device=0)
+    try:
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+        attempts = [0]
+
+        def _alloc() -> str:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise torch.OutOfMemoryError(_TORCH_OOM)
+            return "allocated-after-borrow"
+
+        result = oom_kv_borrow.alloc_with_oom_kv_borrow(
+            _alloc,
+            1 << 30,
+            site="Buffers.get_buffer:test_buf",
+            device=0,
+        )
+        assert result == "allocated-after-borrow"
+        assert attempts[0] == 2
+        assert kv_mgr.has_borrowed_gpu_memory()
+        assert impl.quota < 2 * GIB
+        assert kv_mgr.pool_generation == 1
+        assert kv_mgr.kv_cache_manager_py_config.cache_tiers[0].quota == impl.quota
+        assert borrower.borrow_events == 1
+        assert borrower.total_borrowed_bytes == (2 * GIB - impl.quota)
+
+        assert len(emitted) == 1
+        assert emitted[0]["tag"] == "out_of_memory"
+        assert "OUT OF MEMORY [RECOVERED" in emitted[0]["headline"]
+        assert "site=Buffers.get_buffer:test_buf" in emitted[0]["headline"]
+        assert "PyTorch could not allocate 1.00 GiB on device 0" in emitted[0]["headline"]
+
+        # Best-effort restore succeeds and returns quota to baseline.
+        restored = oom_kv_borrow.restore_borrowed_kv_cache()
+        assert restored == borrower.total_borrowed_bytes
+        assert impl.quota == 2 * GIB
+        assert kv_mgr.pool_generation == 2
+        assert not kv_mgr.has_borrowed_gpu_memory()
+
+        # When restore cannot expand back, it silently keeps the smaller quota and clears the flag.
+        reset()
+        impl.fail_expand = True
+        attempts[0] = 0
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+        assert (
+            oom_kv_borrow.alloc_with_oom_kv_borrow(
+                _alloc,
+                1 << 30,
+                site="FlashInferTrtllmGenFmha.prepare_workspace",
+                device=0,
+            )
+            == "allocated-after-borrow"
+        )
+        shrunk_quota = impl.quota
+        assert shrunk_quota < 2 * GIB
+        assert oom_kv_borrow.restore_borrowed_kv_cache() == 0
+        assert impl.quota == shrunk_quota
+        assert not kv_mgr.has_borrowed_gpu_memory()
+
+        # If KV cache cannot free any bytes, OOM propagates without consuming the fatal report slot.
+        reset()
+        impl.min_quota = impl.quota
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 0)
+        with pytest.raises(torch.OutOfMemoryError):
+            oom_kv_borrow.alloc_with_oom_kv_borrow(
+                lambda: (_ for _ in ()).throw(torch.OutOfMemoryError(_TORCH_OOM)),
+                1 << 30,
+                site="ContextLogitsPlan.project:sampling",
+                device=0,
+            )
+        assert emitted == []
+
+        # Disagg/connector/sleeping managers refuse borrowing.
+        kv_mgr.is_disagg = True
+        assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+        kv_mgr.is_disagg = False
+        kv_mgr._sleep_restore_mode = "discard"
+        assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    finally:
+        oom_kv_borrow.unregister_kv_cache_borrower(borrower)
+    assert oom_kv_borrow.get_active_kv_borrower() is None

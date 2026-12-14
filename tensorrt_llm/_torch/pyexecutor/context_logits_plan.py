@@ -270,12 +270,21 @@ class ContextLogitsPlan:
             raise ValueError("Context logits input does not match scheduled token rows")
         # Own the sampling rows before result storage can consume the remaining
         # headroom. No view of a reusable projection buffer escapes this call.
+        from ..memory.oom_kv_borrow import alloc_with_oom_kv_borrow
+
         sampling = None
         storage_error = None
+        sampling_rows = len(contexts) + generation_rows
+        sampling_bytes = sampling_rows * head.num_embeddings * 4
         try:
-            sampling = torch.empty(
-                (len(contexts) + generation_rows, head.num_embeddings),
-                dtype=torch.float32,
+            sampling = alloc_with_oom_kv_borrow(
+                lambda: torch.empty(
+                    (sampling_rows, head.num_embeddings),
+                    dtype=torch.float32,
+                    device=hidden.device,
+                ),
+                sampling_bytes,
+                site="ContextLogitsPlan.project:sampling",
                 device=hidden.device,
             )
             for request in contexts:

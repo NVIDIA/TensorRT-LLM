@@ -3738,11 +3738,17 @@ def _resize_locality_domain_workspaces_from_domain0(metadata) -> None:
     if target_numel == 0:
         return
     runtime = metadata.locality_domain_runtime
+    from ...memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
     for locality_domain_id, workspace in enumerate(workspaces[1:], start=1):
         if workspace.numel() >= target_numel:
             continue
         with runtime.partition_context(locality_domain_id):
-            workspace.resize_(target_numel)
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                target_numel,
+                site="TrtllmAttention.locality_domain_workspace",
+            )
 
 
 _LOCALITY_DOMAIN_GEN_INDEXED_SPEC_FIELDS = (

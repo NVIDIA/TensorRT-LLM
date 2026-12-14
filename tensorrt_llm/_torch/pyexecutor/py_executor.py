@@ -3514,6 +3514,11 @@ class PyExecutor:
             self._release_memory_monitor_locked()
 
     def _release_memory_monitor_locked(self) -> None:
+        oom_borrower = getattr(self, "_oom_kv_borrower", None)
+        self._oom_kv_borrower = None
+        if oom_borrower is not None:
+            from ..memory.oom_kv_borrow import unregister_kv_cache_borrower
+            unregister_kv_cache_borrower(oom_borrower)
         rank_reporter = getattr(self, "_rank_reporter", None)
         self._rank_reporter = None
         if rank_reporter is not None:
@@ -15218,6 +15223,9 @@ class PyExecutor:
                 self.kv_cache_manager.update_forward_resources(
                     scheduled_requests,
                     wait_for_input_copy=self._wait_for_model_engine_input_copy)
+                oom_borrower = getattr(self, "_oom_kv_borrower", None)
+                if oom_borrower is not None and not self.is_warmup:
+                    oom_borrower.restore()
 
             self._kv_connector_wait_for_save()
             if route_capture is not None:

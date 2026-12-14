@@ -945,4 +945,10 @@ class CuteDslMlaFmha(PhasedFmha):
                     "Attention CUDA graph workspace is smaller than the required size for Cute DSL MLA decode."
                 )
             required_workspace_numel = math.ceil(required_workspace_size / workspace.element_size())
-            workspace.resize_((required_workspace_numel,))
+            from ....memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                (required_workspace_numel,),
+                site="CuteDslMlaFmha.prepare_workspace",
+            )

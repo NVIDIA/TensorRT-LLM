@@ -67,6 +67,7 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
+from ..memory.oom_kv_borrow import register_kv_cache_borrower
 from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
@@ -2393,6 +2394,17 @@ def create_py_executor(
             device=torch.cuda.current_device(),
             owner=monitor_token,
             world_size=llm_args.parallel_config.world_size)
+    # Register KVCacheManagerV2 for runtime OOM tail-memory borrowing only once
+    # startup/warmup is complete, matching the OOM reporter lifecycle.
+    kv_mgr = getattr(py_executor, "kv_cache_manager", None)
+    if (isinstance(kv_mgr, KVCacheManagerV2)
+            and kv_mgr.can_borrow_gpu_memory_for_oom()):
+        py_executor._oom_kv_borrower = register_kv_cache_borrower(
+            kv_mgr,
+            device=torch.cuda.current_device()
+            if torch.cuda.is_available() else None,
+            monitor_owner=monitor_token if monitor_token.monitored else None,
+        )
     # Classify the pools startup created now, in every mode, rather than
     # inside the first report: that may be an OOM report on the executor
     # thread, or a report request answered next to the serving loop.

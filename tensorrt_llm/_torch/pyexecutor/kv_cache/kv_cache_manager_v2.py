@@ -6548,6 +6548,89 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._clamp_max_seq_len_to_completion_pool()
         return True
 
+    def can_borrow_gpu_memory_for_oom(self) -> bool:
+        """Whether this manager may temporarily shrink its GPU VMM tier during serving OOM recovery.
+
+        Managers whose GPU pool backing is externally registered (disaggregated
+        transceiver, KV connector, or cross-process KV sharing) or in estimation
+        mode are excluded because unmapping tail VMM chunks could invalidate
+        registered RDMA/NIXL regions.
+        """
+        if self.is_estimating_kv_cache or self.is_draft or self.is_disagg:
+            return False
+        if self._sleep_restore_mode is not None:
+            return False
+        if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
+            return False
+        if self._sharing is not None:
+            return False
+        return True
+
+    def _sync_gpu_quota_metadata(self, final_gpu_quota: int) -> None:
+        """Update cached Python quota metadata and bump pool_generation after a live GPU resize."""
+        self.pool_generation += 1
+        tiers = list(self.kv_cache_manager_py_config.cache_tiers)
+        if tiers and isinstance(tiers[0], GpuCacheTierConfig):
+            tiers[0] = GpuCacheTierConfig(
+                quota=final_gpu_quota,
+                enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
+            )
+            self.kv_cache_manager_py_config = replace(
+                self.kv_cache_manager_py_config,
+                cache_tiers=tiers,
+            )
+
+    def borrow_gpu_memory_for_oom(self, requested_bytes: int) -> int:
+        """Temporarily shrink the GPU tier without relocating HELD/LOCKED pages.
+
+        Returns the actual number of bytes released from the GPU tier (0 if
+        borrowing is disallowed or no tail VMM chunk can be reclaimed).
+        """
+        if requested_bytes <= 0 or not self.can_borrow_gpu_memory_for_oom():
+            return 0
+        current_quota = int(self.impl.get_quota(GPU_LEVEL))
+        if current_quota <= 0:
+            return 0
+        target_quota = max(0, current_quota - int(requested_bytes))
+        if target_quota >= current_quota:
+            return 0
+        self.impl.resize(GPU_LEVEL, target_quota, best_efforts=True)
+        after_quota = int(self.impl.get_quota(GPU_LEVEL))
+        freed_bytes = max(0, current_quota - after_quota)
+        if freed_bytes > 0:
+            if getattr(self, "_oom_borrow_baseline_quota", None) is None:
+                self._oom_borrow_baseline_quota = current_quota
+            self._sync_gpu_quota_metadata(after_quota)
+        return freed_bytes
+
+    def has_borrowed_gpu_memory(self) -> bool:
+        """Whether an OOM borrow lowered the GPU quota and awaits a best-effort restore."""
+        return getattr(self, "_oom_borrow_baseline_quota", None) is not None
+
+    def restore_borrowed_gpu_memory(self) -> int:
+        """Best-effort restore of GPU quota toward the pre-borrow baseline.
+
+        Returns the number of bytes restored (0 if nothing was borrowed or the
+        device cannot expand back). Always clears the pending restore baseline
+        after one best-effort attempt so unrecoverable memory stays quietly at
+        the smaller quota instead of retrying every step.
+        """
+        baseline = getattr(self, "_oom_borrow_baseline_quota", None)
+        if baseline is None:
+            return 0
+        self._oom_borrow_baseline_quota = None
+        if not self.can_borrow_gpu_memory_for_oom():
+            return 0
+        current_quota = int(self.impl.get_quota(GPU_LEVEL))
+        if baseline <= current_quota:
+            return 0
+        self.impl.resize(GPU_LEVEL, baseline, best_efforts=True)
+        after_quota = int(self.impl.get_quota(GPU_LEVEL))
+        restored_bytes = max(0, after_quota - current_quota)
+        if restored_bytes > 0:
+            self._sync_gpu_quota_metadata(after_quota)
+        return restored_bytes
+
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return GPU storage owned outside the native pools for this capacity."""
         return 0

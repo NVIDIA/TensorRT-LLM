@@ -492,31 +492,42 @@ class Buffers:
 
                     # No suitable buffer was found, so allocate a new one.
                     # The new buffer is created with uint8 to represent raw bytes.
-                    try:
-                        new_buffer_tensor, allocated_pool_id = self._allocate_raw(
-                            required_memory_size, active_capture_pool)
-                    except torch.OutOfMemoryError:
-                        # Outside stream capture, drop unreserved blocks held for other
-                        # buffer names on this device and retry once (PyTorch's caching
-                        # allocator already releases cached blocks on allocation failure).
-                        if is_capturing:
-                            raise
-                        released_bytes = self._evict_unreserved(
-                            device_index=target_device)
-                        if released_bytes == 0:
-                            raise
-                        logger.warning_once(
-                            f"Evicted {released_bytes} bytes of unreserved buffers after OOM "
-                            f"allocating {required_memory_size} bytes for {buffer_name!r}; "
-                            "consider lowering kv_cache_config.free_gpu_memory_fraction or max_num_tokens",
-                            key="buffers_oom_recovery",
-                        )
-                        logger.debug(
-                            f"Evicted {released_bytes} bytes of unreserved buffers after OOM; "
-                            f"retrying allocation of {required_memory_size} bytes for {buffer_name!r}"
-                        )
-                        new_buffer_tensor, allocated_pool_id = self._allocate_raw(
-                            required_memory_size, active_capture_pool)
+                    from .memory.oom_kv_borrow import alloc_with_oom_kv_borrow
+
+                    def _alloc_with_unreserved_eviction(
+                    ) -> tuple[torch.Tensor, Optional[tuple[int, int]]]:
+                        try:
+                            return self._allocate_raw(required_memory_size,
+                                                      active_capture_pool)
+                        except torch.OutOfMemoryError:
+                            # Outside stream capture, drop unreserved blocks held for other
+                            # buffer names on this device and retry once (PyTorch's caching
+                            # allocator already releases cached blocks on allocation failure).
+                            if is_capturing:
+                                raise
+                            released_bytes = self._evict_unreserved(
+                                device_index=target_device)
+                            if released_bytes == 0:
+                                raise
+                            logger.warning_once(
+                                f"Evicted {released_bytes} bytes of unreserved buffers after OOM "
+                                f"allocating {required_memory_size} bytes for {buffer_name!r}; "
+                                "consider lowering kv_cache_config.free_gpu_memory_fraction or max_num_tokens",
+                                key="buffers_oom_recovery",
+                            )
+                            logger.debug(
+                                f"Evicted {released_bytes} bytes of unreserved buffers after OOM; "
+                                f"retrying allocation of {required_memory_size} bytes for {buffer_name!r}"
+                            )
+                            return self._allocate_raw(required_memory_size,
+                                                      active_capture_pool)
+
+                    new_buffer_tensor, allocated_pool_id = alloc_with_oom_kv_borrow(
+                        _alloc_with_unreserved_eviction,
+                        required_memory_size,
+                        site=f"Buffers.get_buffer:{buffer_name}",
+                        device=target_device,
+                    )
 
                     new_block = BufferBlock(buffer=new_buffer_tensor,
                                             is_reserved=reserve_buffer,
