@@ -153,7 +153,7 @@ def served(tmp_path, monkeypatch):
     server = make_stub_openai_server(
         tmp_path, MODEL, _ModelConfig(), generate_async, tokenizer=_Tokenizer()
     )
-    assert server.generator.args.guided_decoding_backend is None
+    assert getattr(server.generator.args, "guided_decoding_backend", None) is None
     server.await_disconnected = AsyncMock()
     server._extract_metrics = AsyncMock()
     server._create_chat_response = AsyncMock(
