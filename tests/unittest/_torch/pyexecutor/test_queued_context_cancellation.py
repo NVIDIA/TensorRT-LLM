@@ -227,7 +227,7 @@ def _pp_completed_batch(engine: PyExecutor, request: LlmRequest) -> BatchStatePP
     engine._release_multimodal_resources = Mock()
     engine.resource_manager = Mock()
 
-    def finish_request() -> list:
+    def finish_request(*, handled_inflight_ids: list[int] | None = None) -> list:
         engine._do_terminate_request(request)
         return []
 
