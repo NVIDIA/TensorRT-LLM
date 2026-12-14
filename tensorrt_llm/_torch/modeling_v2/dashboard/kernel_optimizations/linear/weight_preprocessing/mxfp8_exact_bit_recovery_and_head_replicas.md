@@ -25,6 +25,8 @@ Recovers lossless E4M3 + UE8M0 MXFP8 tensors from BF16 checkpoint weights that o
   - **Halves Weight HBM Bandwidth Bit-Exactly**: Recovering E4M3 + UE8M0 tensors from BF16 checkpoints that originated as MXFP8 unlocks `tcgen05` MXFP8 GEMV/cuBLASLt throughput (2× smaller weights) with zero numerical loss.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Checkpoint Provenance Gate & Extra Weight Memory**: Works only when load-time bit-exact verification passes; creating quantized drafter replicas (`DHEAD_MX8`, `DRAFT_HEAD_NVFP4`) duplicates weights in GPU VRAM.
+- **Composable With**: `tcgen05 Decode GEMV`, `Swap-AB MXFP8`, `Weight Scale Swizzle`, `Pinned cuBLASLt`, `uGPU Locality`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same weight tensor): `BF16 Low-M Split-K` / `12-Bit LM Head Coding` (for weights kept in BF16).
 
 ## Target Adoption & Active Shape Ranges
 

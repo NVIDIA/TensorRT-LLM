@@ -29,6 +29,8 @@ Combines layer-group softmax attention-residual mixing with incoming residual ad
   - **Eliminates `[M, H]` Writes Across Collective + AttnRes + Norm**: Fusing TP/Lamport AllReduce (or MoE tail) with AttnRes softmax mixing, RMSNorm, and MXFP8 quantization removes 2–3 `[M, H]` HBM passes.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Snapshot Stack Read Bandwidth & `M <= 32` Collective Cap**: AttnRes softmax grows linearly with layer snapshot depth (`k <= 8`); Lamport-coupled variants cap at `_FUSED_ATTN_RES_MAX_TOKENS=32`.
+- **Composable With**: `7-CTA / Persistent AttnRes`, `Mailbox AttnRes`, `Lamport / MNNVL AR`, `AR_PUSH` (`bf16_ar_push_gemm`), `Epilogue Pre-Quant` (`MXFP8`), `AttnRes Group Tables`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `k3_sandwich` (`M <= 8` merges GEMV+AR+AttnRes+Norm into one kernel) or decoupled `catalog/comm` + `catalog/norm`.
 
 ## Target Adoption & Active Shape Ranges
 

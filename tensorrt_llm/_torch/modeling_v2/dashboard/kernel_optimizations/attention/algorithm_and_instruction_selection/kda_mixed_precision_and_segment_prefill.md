@@ -30,6 +30,8 @@ Applies specialized recurrent/attention algorithms: mixed FP32/BF16 64x64 `akk_i
   - **Matches Arithmetic Precision & Head Parallelism**: Segment-parallel KDA fills SMs when `heads/rank` are few on long sequences; 64×64 lower-triangular inversion and log-position scaling (`ssmax`) optimize accuracy/throughput; SM120 XQA accelerates `shared_prefix >= 8`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Segment Sync Overhead & Narrow Applicability**: Segment-parallel splits add inter-CTA state merge overhead on short sequences (`kimi_k31/tep` only), and XQA prefix fusion helps only when `shared_prefix >= 8`.
+- **Composable With**: `Fused Conv1d + KDA/GDN + Norm`, `Token-Major Gated RMSNorm`, `Multi-Stream KDA Forks`, `Folded MLA/KDA Weights`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same KDA/GDN step): default `fla.ops.kda` / `kda_decode` without segment split; `XQA` vs. standard `TRTLLM` GQA when `shared_prefix < 8`.
 
 ## Target Adoption & Active Shape Ranges
 

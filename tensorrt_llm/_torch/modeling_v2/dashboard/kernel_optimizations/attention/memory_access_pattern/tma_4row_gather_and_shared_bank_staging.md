@@ -28,6 +28,8 @@ Stages sparse KV rows using Blackwell 4-row TMA gathers or bank-conflict-free sh
   - **Hardware 4-Row TMA & Bank-Conflict-Free SMEM Staging**: Uses Blackwell 4-row TMA descriptor gathers for `H=96, top_k=2048` decode and bank-aligned SMEM staging (`stage_shared_rows`) in prefill.
 - **Limitations, Resource Costs & Prerequisites**:
   - **High SMEM Footprint & Descriptor Setup Cost**: Bank-free staging consumes large SMEM per CTA (reducing occupancy) and assumes Blackwell/Rubin TMA (`!sm120`).
+- **Composable With**: `Absorbed MLA Repacking`, `Non-Absorbed Context MHA` (`csa2`), `Ascending Key-Order Remap`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: bank-free SMEM staging (`stage_shared_rows`) and 4-row TMA descriptors increase SMEM per CTA, reducing active warps/CTAs (`!sm120`).
 
 ## Target Adoption & Active Shape Ranges
 

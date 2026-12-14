@@ -23,6 +23,8 @@ Pre-packs routed experts, MXFP8 shared experts, and `SFA_BULK` scale images into
   - **Zero Runtime Expert Repacking**: Pre-interleaving MegaMoE weights, MXFP8 shared experts, and `SFA_BULK` scale images aligns every expert tensor with hardware TMA/UMMA requirements at load time.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Load-Time Memory & Checkpoint Format Coupling**: Increases model load/init time and binds checkpoint conversion strictly to each backend's grouped tensor layout.
+- **Composable With**: `MEGAMOE_CUTEDSL`, `Persistent Small-M MoE/FC12`, `Rubin Dual-Die Expert Sharding`, `moe_fc1_kblock`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (weight format): default `_torch/moe` runner weight packing.
 
 ## Target Adoption & Active Shape Ranges
 

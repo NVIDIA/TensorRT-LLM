@@ -38,6 +38,8 @@ Launches dependent linear GEMMs/GEMVs ahead of upstream norm/quant completion (`
 - **Limitations, Resource Costs & Prerequisites**:
   - **L2 / Memory Port Contention**: Pre-waiting weights too aggressively (`M` too large or `split` high) can evict active upstream working sets from L2 or starve concurrent kernels.
   - **Strict PDL Release Ordering Risks**: Early `launch_dependents()` before `"output_safe"` (especially with collectives/Lamport) risks reading stale buffers or cross-rank deadlocks.
+- **Composable With**: All low/mid-`M` `GEMV`, `Marlin`, `BF16 Split-K/TGV`, `Swap-AB`, `mid_rows_mm`, `L2 Weight Prefetch`, and `Epilogue Pre-Quant` chains
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: Aggressive weight pre-wait at larger `M` can evict active upstream L2 lines; with `AR_PUSH`/Lamport, releasing at `"entry"` conflicts with collective safety (`"output_safe"` required).
 
 ## Target Adoption & Active Shape Ranges
 

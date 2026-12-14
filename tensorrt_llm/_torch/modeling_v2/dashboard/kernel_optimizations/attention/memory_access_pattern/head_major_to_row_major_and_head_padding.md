@@ -28,6 +28,8 @@ Converts head-major BMM outputs (`[H, R, D]`) into contiguous row-major FP8/BF16
   - **Tensor Core & Coalesced Memory Alignment**: Padding `H < 64` (e.g., `H=12`/`16` -> `64`/`128`) unlocks high-throughput `TRTLLM-Gen` / `DeepGEMM` Tensor Core MMA shapes; `[H, R, D] -> [R, H*D]` ensures coalesced vector stores.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Wasted Compute on Padded Heads**: When native `H=12` or `16`, padding to `64` wastes `4×` MMA query lanes unless grouped or multi-token packed.
+- **Composable With**: `Non-Absorbed Context MHA`, `TRTLLM-Gen` / `DeepGEMM` sparse attention, `Absorbed MLA Repacking`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: custom variable-head `FlashMLA` / `16-CTA` kernels that handle `H=8/12/16` natively without `64/128` padding.
 
 ## Target Adoption & Active Shape Ranges
 

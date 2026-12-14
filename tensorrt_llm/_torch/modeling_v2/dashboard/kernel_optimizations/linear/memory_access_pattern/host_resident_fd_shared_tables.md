@@ -26,6 +26,8 @@ Keeps giant read-only lookup/embedding tables in pinned host memory (`_host_resi
   - **Prevents Multi-Rank Host RAM Exhaustion**: Sharing one physical `memfd` pinned host buffer across same-node ranks via `SCM_RIGHTS` cuts host memory replication by `TP/EP_local`× while keeping zero-copy GPU lookup access.
 - **Limitations, Resource Costs & Prerequisites**:
   - **PCIe/NVLink-C2C Read Latency & Same-Node Scope**: Lookup throughput is bounded by host-to-device interconnect rather than HBM bandwidth, and sharing works only across ranks on the same OS host.
+- **Composable With**: `Async Engram Peer Exchange`, `Lagged mHC on aux_stream`, `MXFP8/MXFP4 Table Dequant` (`engram_lookup.py`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (table placement): `GPU-Resident Embedding` (`Standard Vocab` / `Embed+FirstNorm`).
 
 ## Target Adoption & Active Shape Ranges
 

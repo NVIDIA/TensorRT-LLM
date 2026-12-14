@@ -30,6 +30,8 @@ Splits softmax, top-p renormalization, and rejection sampling across multiple CT
   - **Multi-CTA Softmax Parallelism Over Large `V`**: Splitting `[M, V]` across multiple CTAs per row (`pathb` `129..448`, `split` `33..96`) overcomes single-CTA bandwidth bottlenecks during speculative verification while keeping Top-P prefix sums deterministic.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Cross-CTA Reduction Scratch & Row Bucket Tuning**: Requires inter-CTA partial max/sum buffers and explicit per-`M` bucket cutoffs vs. FlashInfer defaults.
+- **Composable With**: `Fused Vocab AllGather+Cast`, `spec_step_fold`, `12-Bit / Quantized Draft Head`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same sampling call): `Vocab-Sharded Greedy / Gumbel-Max` (no softmax probs needed), stock `flashinfer.sampling`.
 
 ## Target Adoption & Active Shape Ranges
 

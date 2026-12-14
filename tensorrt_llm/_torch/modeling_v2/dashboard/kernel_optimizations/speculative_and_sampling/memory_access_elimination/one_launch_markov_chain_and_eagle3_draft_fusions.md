@@ -30,6 +30,8 @@ Runs multi-step Markov draft loops in a single launch, fuses Eagle3 hidden-state
   - **Collapses Sequential Draft Sub-Kernels into 1 Launch**: Fusing `embed+fc_norm+concat` (`draft_input`) or multi-step Markov verify+accept+draft keeps small `[B * draft_len, H]` tensors in registers/SMEM (`M <= 8..16`).
 - **Limitations, Resource Costs & Prerequisites**:
   - **Strict `M <= 16` SMEM Cap**: Markov chain fusion runs out of SMEM/registers as `B * draft_len` exceeds `8..16`.
+- **Composable With**: `B=1 LL Markov`, `dspark_tailfork`, `12-Bit / Quantized Draft Head`, `DFlash2 Rings`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: separate `embed+fc_norm+draft` Python launches or `In-Forward MTP`. `Resource-Budget Contention`: SMEM/register capacity caps Markov chain at `M <= 8..16`.
 
 ## Target Adoption & Active Shape Ranges
 

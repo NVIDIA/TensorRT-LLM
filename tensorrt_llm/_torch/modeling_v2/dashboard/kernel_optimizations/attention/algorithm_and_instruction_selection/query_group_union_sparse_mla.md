@@ -30,6 +30,8 @@ Computes sparse MLA decode across the union of Top-K selections of a request's v
   - **Amortizes KV Page Reads Across MTP Verify Tokens**: Taking the union of selected pages across `1 + draft_len` tokens of the same sequence reads shared KV blocks once per Tensor Core Q-tile instead of `1 + draft_len` separate times.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Union Page Bloat if Drafts Diverge**: If speculative tokens attend to disjoint pages, the union size grows toward `(1 + draft_len) * top_k`, diluting sparse compute savings.
+- **Composable With**: `Absorbed MLA Repacking`, `kpool` / `Ascending Key-Order Remap`, `Fused QK-Norm + RoPE + Append`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same MTP verify attention call): `Per-Token Sparse MLA` (`16-CTA`, `FlashMLA`, `TRTLLM-Gen`).
 
 ## Target Adoption & Active Shape Ranges
 

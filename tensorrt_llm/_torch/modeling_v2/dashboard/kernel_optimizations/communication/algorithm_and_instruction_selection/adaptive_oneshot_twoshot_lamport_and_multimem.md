@@ -31,6 +31,8 @@ Selects between one-shot Lamport, two-shot Lamport, 8-CTA multicast clusters (`m
   - **Latency vs. Bandwidth Crossover Switching**: One-shot Lamport/multimem eliminates the 2-step barrier of ReduceScatter+AllGather at small `M`; switching to two-shot cuts NVLink write traffic from `O(M * TP)` to `O(M)` at larger `M`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Symmetric Memory & Flag/Barrier Sensitivity**: Requires pre-allocated symmetric Lamport/MNNVL workspaces and strict crossover tuning (`64` vs `512` vs `3072` rows depending on `H` and `TP`).
+- **Composable With**: `Producer AR_PUSH` (one-shot), `Ping-Pong Lamport Mailboxes`, `Fused AR+Residual+Norm+Quant`, `AttnRes+AR+Norm`, `"output_safe"` PDL
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same collective call): `Pure IPC SP Ring` (`Tp2ctxIpcWorkspace`), `Attn-DP/DEP` (`attn_tp = 1`), `Two-Shot` vs `One-Shot` (`O(M * TP)` wire crossover at `M=64..3072`).
 
 ## Target Adoption & Active Shape Ranges
 

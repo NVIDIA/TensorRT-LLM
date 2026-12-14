@@ -30,6 +30,8 @@ Releases `griddepcontrol.launch_dependents()` early on attention RMSNorms (`q_a`
   - **Hides Producer / KV-Append Prologue Latency**: Triggering dependents immediately after the last norm/RoPE/index-K row lets downstream attention or Top-K kernels overlap setup and weight/page prefetches.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Row Threshold Fragility & Graph Capture Rules**: Helps only at tiny `M` (`<= 4..64`, e.g., `kEarlyTriggerMaxTokens=4`) and requires strict memory clobber barriers so loads never hoist above `griddepcontrol.wait`.
+- **Composable With**: `Fused QK-Norm+RoPE+Append`, `16-CTA Sparse Decode`, `PrimTS Split-KV`, `Index-K L2 Prefetch`, `PDL GEMM Pre-Wait`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: firing `early_trigger` outside `M <= 4..64` risks L2 thrashing or stale reads if memory clobbers are omitted.
 
 ## Target Adoption & Active Shape Ranges
 

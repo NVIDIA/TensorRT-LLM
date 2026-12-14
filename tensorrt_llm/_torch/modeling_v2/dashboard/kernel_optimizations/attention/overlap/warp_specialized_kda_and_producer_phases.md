@@ -30,6 +30,8 @@ Overlaps heterogeneous work inside a single attention kernel or co-schedules con
   - **Overlaps TMA Loads, Math & Epilogue Inside 1 Kernel**: Warp specialization in KDA/QKV producers hides memory latency behind compute warps, while SM co-sharing lets full-context decode run beside `q_b` / Top-K.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Register Allocation Split & Low-`M` Restriction**: Dedicating warp roles shrinks active math warps per CTA and caps `M` (`<= 8..22`).
+- **Composable With**: `Fused Conv1d+KDA+Norm`, `16-CTA Sparse Decode`, `PDL Early Trigger`, `Top-K SM Co-Sharing` (`_full_context_topk`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: dedicated producer/epilogue warp splits lower math warps per CTA and lock `M <= 8..22`.
 
 ## Target Adoption & Active Shape Ranges
 

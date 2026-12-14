@@ -31,6 +31,8 @@ Avoids gathering `[M, vocab]` across TP ranks by picking local `(value, index)` 
   - **Eliminates `[M, V]` Vocab AllGather**: Reducing `[M, V/TP]` to 8-byte `(val, idx)` or Gumbel-max pairs per rank cuts cross-GPU gather traffic by `~10000×` at `M <= 48`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Restricted to Greedy / Gumbel-Max / Temperature Sampling**: Cannot directly compute exact full-vocab Top-P truncation without gathering filtered probabilities or running distributed Top-P (`M <= 48`).
+- **Composable With**: `12-Bit / Quantized / Vocab-Sharded Draft Head`, `spec_step_fold`, `DFlash2 Block Verify`, `In-Forward MTP`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same sampling step): `Fused Vocab AllGather+Cast` + `Multi-CTA Deterministic Top-P` (when full-vocab Top-P filtering is needed without sharded Top-P).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -28,6 +28,8 @@ Aligns 4-stream hyper-connection buffers for vectorized collapse/expand, partiti
   - **Coalesced 4-Stream Vectorization & Direct Mailbox Reads**: `[T, 4, H]` layout vectorizes 4 residual streams in 1 pass; reading Lamport mailboxes directly into AttnRes avoids an intermediate HBM AR output copy.
 - **Limitations, Resource Costs & Prerequisites**:
   - **4× Residual Memory Footprint (`[T, 4, H]`)**: 4-stream hyper-connections multiply residual activation memory and bandwidth by 4× vs. standard 1-stream residuals.
+- **Composable With**: `DeepGEMM Mega-mHC`, `Lagged Post+Sinkhorn+Pre+Norm`, `AttnRes+AR+RMSNorm`, `One-Shot Lamport Mailboxes`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: standard single-stream residual buffer (`[T, H]`) or separate HBM AR output copy.
 
 ## Target Adoption & Active Shape Ranges
 

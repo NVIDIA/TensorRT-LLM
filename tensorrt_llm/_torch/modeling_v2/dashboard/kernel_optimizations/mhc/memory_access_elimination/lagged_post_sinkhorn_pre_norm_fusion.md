@@ -30,6 +30,8 @@ Lags sublayer *i-1* post-mapping into sublayer *i* Sinkhorn + pre-mapping + RMSN
   - **Cuts 4-Stream `[T, 4, H]` HBM Traffic by ~3×**: Lagging layer `i-1` `post_map` into layer `i` `Sinkhorn + pre_map + RMSNorm` reads and writes the 4 residual streams once per sublayer boundary instead of 3–4 times.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Cross-Layer State Lag & Token Cap**: Forces layer `i` boundary to own layer `i-1`'s `post_map` state (`kFusedHcMaxTokens=256` in `step.cpp`) and complicates layer-0/final-layer edge boundaries.
+- **Composable With**: `DeepGEMM Mega-mHC`, `Lagged Coeffs on aux_stream`, `4-Stream HC Layout`, `Packed mHC Mixers`, `Lamport AR+mHC Boundary`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: separate Python/Triton `post_mapping` + `Sinkhorn` + `pre_mapping` + `RMSNorm` launches.
 
 ## Target Adoption & Active Shape Ranges
 

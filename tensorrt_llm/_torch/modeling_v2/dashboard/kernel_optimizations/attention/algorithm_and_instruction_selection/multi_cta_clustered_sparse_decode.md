@@ -30,6 +30,8 @@ Uses 16-CTA clusters (LC2 / CTM / packed FP4 CuTe DSL) to parallelize KV block r
   - **Saturates SMs at `M <= 16..128` & `kv_heads = 1`**: Spreading selected KV pages across a 16-CTA cluster with DSMEM LSE reduction multiplies SM concurrency by 16× on tiny-batch MLA decode.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Cluster LSE Merge Overhead & Block Ceiling**: Cluster reduction adds DSMEM/sync latency as `M` grows (`N1_MAX_ROWS = 128`, `blocks <= 9216`, `_Q_FUSED_MAX_TOKENS = 16`) and requires `!sm120` cluster support.
+- **Composable With**: `Compressed KV / NVFP4 Index-K`, `st.async` cluster LSE merge (`m3_attn_lc`, `k3_mla_attn`), `PDL Early Trigger`, `Absorbed MLA Repacking`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same sparse MLA decode call): `PrimTS Split-KV` (`m3_fullctx_decode`), `Query-Group Union Sparse MLA`, `TRTLLM-Gen` / `FlashMLA` decode. `Resource-Budget Contention`: 16-CTA cluster requires `!sm120` and caps `M <= 16..128`.
 
 ## Target Adoption & Active Shape Ranges
 

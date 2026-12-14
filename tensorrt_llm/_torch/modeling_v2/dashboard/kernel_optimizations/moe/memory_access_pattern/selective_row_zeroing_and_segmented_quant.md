@@ -29,6 +29,8 @@ Zeroes only active rank/expert output slices prior to `scatter_add` (rather than
   - **Avoids Full-Tensor `memset` & Quantization Contention**: Zeroes only active token/rank rows prior to `scatter_add` and assigns disjoint CTA row segments so prefill quantization writes have zero inter-CTA write conflicts.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Index Bookkeeping Overhead**: Requires precomputing active row masks/segments; beneficial mainly when active tokens are sparse relative to padded buffer capacity.
+- **Composable With**: `Fused MoE FC1`, `W4A8 / Compact Prefill Grouped GEMM`, `CUTEDSL` / `TRTLLM-Gen` MoE runners
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `Full-Tensor torch.zeros_like` / atomic memset, `MEGAMOE_CUTEDSL` (writes straight into pre-allocated buckets).
 
 ## Target Adoption & Active Shape Ranges
 

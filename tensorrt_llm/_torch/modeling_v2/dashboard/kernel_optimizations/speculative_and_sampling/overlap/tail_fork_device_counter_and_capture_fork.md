@@ -30,6 +30,8 @@ Overlaps acceptance-independent drafter prep with verification via `aux_stream`,
   - **Hides Eagle3 Capture Copies & Draft Tail Latency**: Forking hidden-state capture copies (`cudaMemcpy2DAsync`) and dual-request draft FMHA (`B <= 2`) onto `aux_stream` with device counters masks draft-step overhead inside CUDA graphs.
 - **Limitations, Resource Costs & Prerequisites**:
   - **CUDA Graph Stream Synchronization Complexity**: Forking capture copies off PDL critical paths requires careful event/counter guards (`m31_capture_fork`) to prevent stale reads.
+- **Composable With**: `One-Launch Markov Chain`, `spec_step_fold`, `Dual-Stream Draft FMHA` (`B <= 2`), `Multi-Stream QKV Forks`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: sequential single-stream Eagle3 capture & draft step execution (`In-Forward MTP` inside C++ `StepProgram`).
 
 ## Target Adoption & Active Shape Ranges
 

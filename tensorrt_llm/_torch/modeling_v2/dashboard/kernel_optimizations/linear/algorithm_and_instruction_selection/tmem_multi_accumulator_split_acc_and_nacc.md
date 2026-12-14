@@ -65,6 +65,8 @@ Allocates multiple independent FP32 accumulator slices in Blackwell/Rubin Tensor
 - **Limitations, Resource Costs & Prerequisites**:
   - **Strict TMEM Column Budget (`<= 512` cols)**: Opening 2× (`split_acc`) or 4× (`nacc=4`) FP32 accumulators directly shrinks available `ring` stages, `a_tmem` weight residency, and maximum `M` per pass.
   - **Algebraic & Format Restrictions**: `split_acc` requires BF16 linear homogeneity (cannot follow block-scaled quantization) plus load-time `gamma * W` folding; `nacc > 1` epilogue merge adds final add overhead when `K` is short (`mx_gemv/op.py` pins `_NACC=1`).
+- **Composable With**: `split_acc`: `tcgen05 Decode GEMV`, `Sandwich Forward/Backward`, `k3_ctm_gemv` (`M <= 8`, BF16); `nacc`: `m3_mx_gemv_kernel`, `qkvFrontSm107`, `st.async`, `PDL Pre-Wait`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `split_acc` requires BF16 linear homogeneity -> incompatible with upstream block-scaled `Epilogue Pre-Quant` (`MXFP8`/`NVFP4`). `Resource-Budget Contention`: `nacc > 1` and `split_acc` multiply TMEM accumulator columns inside the `512`-col cap, competing directly with `a_tmem`, `ring` stages, and higher `M`.
 
 ## Target Adoption & Active Shape Ranges
 

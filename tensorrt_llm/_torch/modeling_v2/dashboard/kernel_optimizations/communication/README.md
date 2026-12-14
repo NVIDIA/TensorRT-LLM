@@ -30,6 +30,22 @@ Counts below list **`Targets (Models)`** observed using each technique across to
 | [Fused A2A Combine & Helix LSE Tail](memory_access_elimination/fused_a2a_combine_and_helix_lse_tail.md) | **11/22** | 11 (5) | 11 (5) | 7 (5) | 6 (4) | 1 (1) |
 | [Static IPC Arenas & Engram Slot Tables](weight_preprocessing/static_ipc_arenas_engram_tables_and_slot_maps.md) | **27/47** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 
+## Execution Slots & Composability Map
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per Collective Boundary) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **TP AllReduce / SP Ring** | `One-Shot Lamport / Multimem AR` (`M <= 32..3072`) \| `Two-Shot ReduceScatter+AllGather` (large `M`) \| `Pure-IPC SP Ring` (`Tp2ctxIpcWorkspace`) \| stock `catalog/comm/allreduce` | `Producer AR_PUSH`, `"output_safe"` PDL Release, `Ping-Pong Lamport Mailboxes`, `128-Row SP IPC Scale Alignment`, `Fused AR+Residual+Norm/mHC/AttnRes (+ Quant)` |
+| **EP / CP / Peer Exchange** | `MEGAMOE_CUTEDSL` / `Fused A2A Combine` \| `One-Sided NVLink Group Exchange` \| `Helix Tail LSE Merge` \| `NVLinkOneSided` / `HelixAllToAllNative` | `Async Engram / A2A Compute Overlap`, `Static IPC Arenas & Slot Maps` |
+| **Intra-Cluster & Vocab Gather** | `Fused Vocab AllGather+Cast` (`bf16->fp32`) \| `Vocab-Sharded Verify` (skips gather); `st.async DSMEM Mailbox` \| `barrier.cluster` / HBM reduce | `Ping-Pong Mailboxes`, `mbarrier.test_wait` cluster acquire |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed Communication Stack |
+|---|---|---|
+| **Low-`M` TP Decode (`M <= 32`)** | `kimi_k31/sm_107__tep8`, `minimax_m3_1/tp4` | `Producer AR_PUSH` (`"output_safe"` PDL) → `Ping-Pong Lamport Mailbox` → `Fused AR+Residual+Norm/AttnRes+MXFP8` |
+| **SP Prefill (`M = 4097..16384`)** | `minimax_m3_1/tp2ctx` | `128-Row SP IPC Alignment` + `Pure-IPC Tp2ctxIpcWorkspace` + `ctxBoundaryNormQuant` |
+| **EP / Engram Decode (`M <= 2048`)** | `deepseek_v41/dep` | `Static IPC Arenas & Engram Slot Maps` + `Async Engram aux_stream Overlap` + `MEGAMOE_CUTEDSL` (`Fused A2A Combine`) |
+
 ## `communication/` Dimension Notes
 
 - **Token Rows (`M`)** govern `One-Shot Lamport` / `AR_PUSH` (`O(M * TP)`) vs. `Two-Shot` / `SP IPC Ring` (`M > 64..4096`).

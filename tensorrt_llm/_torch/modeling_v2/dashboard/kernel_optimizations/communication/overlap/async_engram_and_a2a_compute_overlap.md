@@ -29,6 +29,8 @@ Runs Engram peer-memory exchanges or shared-expert MLPs concurrently on `aux_str
   - **Hides Peer-Memory Latency Behind Local Compute**: Overlapping Engram peer exchange on `aux_stream` with shared-expert compute (or pipelining A2A inside MegaMoE/Helix) masks inter-rank transfer latency.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Multi-Stream Sync & Heap Sizing**: Adds stream synchronization events and pre-sized symmetric staging buffers; minimal gain if local compute is tiny relative to A2A payload.
+- **Composable With**: `MEGAMOE_CUTEDSL`, `Fused A2A Combine & Helix Tail`, `Host-Resident memfd Tables`, `Lagged mHC on aux_stream`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: synchronous `NVLinkOneSided` dispatch/combine or non-overlapped `HelixAllToAllNative`.
 
 ## Target Adoption & Active Shape Ranges
 

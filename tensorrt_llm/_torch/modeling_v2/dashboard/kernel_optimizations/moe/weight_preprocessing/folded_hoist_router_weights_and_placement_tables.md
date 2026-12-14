@@ -23,6 +23,8 @@ Folds post-attention RMSNorm weights together with hoisted MoE router weights, o
   - **Static EP Balance & Eliminated Post-Norm Multiply**: EPLB placement tables smooth hot-expert skew across `EP` ranks; folding post-norm weights into hoisted routers skips a runtime elementwise multiply.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Static Workload Assumption / Extra Replicated Slots**: Static EPLB tables add VRAM if hot experts are replicated and can lag behind shifting distributions; hoisted router folding is tied to `tp4c1`.
+- **Composable With**: `EPLB` placement composes with `MEGAMOE_CUTEDSL` & `A2A`; folded hoist weights compose with `Hoisted Router on o_proj`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `Identity Expert Mapping` (non-EPLB) vs. `Static EPLB Slot Tables`.
 
 ## Target Adoption & Active Shape Ranges
 

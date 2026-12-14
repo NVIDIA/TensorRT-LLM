@@ -29,6 +29,8 @@ Eliminates separate dispatch/combine barriers or attention reduction passes by f
   - **Removes Intermediate A2A Combine & Helix Staging**: Fusing EP combine into FC2 or merging Helix KV-fold + V-proj + A2A + LSE merge eliminates extra launches and `[M, H]` staging buffers.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Topology & Buffer Coupling**: Binds MoE/Attention kernels directly to symmetric EP/Helix workspaces, making standalone fallback paths harder to swap.
+- **Composable With**: `MEGAMOE_CUTEDSL`, `Async A2A Overlap`, `DFlash2 / Helix Draft Pages`, `16-CTA Sparse Decode` (`helix8/16`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: separate `NVLinkOneSided` A2A + `CUTEDSL` FC2, or standard `HelixAllToAllNative`.
 
 ## Target Adoption & Active Shape Ranges
 

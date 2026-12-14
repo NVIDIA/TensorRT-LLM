@@ -31,6 +31,8 @@ Moves MoE routing earlier onto the `o_proj` grid, overlaps shared-expert CTAs as
   - **Zero Critical-Path Router Latency**: Embedding router CTAs inside the `o_proj` grid or turning shared-expert CTAs into pipeline triggers hides router GEMM + Top-K entirely behind `o_proj` / shared expert execution.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Extreme Shape/Topology Rigidity**: Requires exact batch buckets (`TP4WC_HOIST_ROWS = 8`), custom `router_exchange` multicast slots, and steals SMs from `o_proj` if `o_proj` itself is wide.
+- **Composable With**: `Persistent Small-M MoE` (`tp4c1` / `routed_moe`), `AR_PUSH` (`o_proj`), `Folded Hoist Router Weights`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: standalone `Fused Router+TopK+Quant+Sort`, `Precision-Tiered Router`. `Resource-Budget Contention`: `TP4WC_HOIST_ROWS = 8` locks grid SMs and conflicts with `Green Context` SM partitioning.
 
 ## Target Adoption & Active Shape Ranges
 

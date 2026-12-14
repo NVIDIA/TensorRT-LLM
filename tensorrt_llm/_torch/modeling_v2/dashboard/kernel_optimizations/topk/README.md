@@ -30,6 +30,22 @@ Counts below list **`Targets (Models)`** observed using each technique across to
 | [Two-Level `block_max32` / Fused `kpool_select`](memory_access_elimination/two_level_block_max32_and_fused_kpool_select.md) | **35/37** | 33 (6) | 33 (6) | 32 (6) | 26 (6) | 10 (5) |
 | [Folded Indexer Weights & Static SWA Tables](weight_preprocessing/folded_indexer_projections_and_static_windows.md) | **24/37** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 
+## Execution Slots & Composability Map
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per Indexer Step) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **MQA Logit Scorer** | `CuTe DSL / UMMA Paged Scorer` (FP8/FP4) \| `deep_gemm.fp8_paged_mqa_logits` / `fp8_mqa_logits` | `Split-Row Shared Block Tables`, `NVFP4 Index-K`, `4-Token kpool`, `Folded Indexer Weights`, `Async publish_stream` |
+| **Top-K Selection Kernel** | `Large-K Self-Sampling GVR` (`C >= 16K`, aligned) \| `4-Pass Radix Top-K` \| `Small-K Group-Bound Register Select` (`K=16`) \| `Distributed Key-Sharded Histogram Top-K` | `Two-Level block_max32 Pruning`, `Fused kpool_select` + `Forced Init/Local Windows`, `Ascending Key-Order Remap`, `PDL early_trigger / q_b SM Co-Sharing` |
+| **Cross-Step / Rank Reuse** | `Full Recompute` \| `Draft Step-0 Top-K Reuse` \| `ADP Cross-Rank Prefix Share` | `Shared Cross-Layer Schedule` (`csa2`), `Compact Sparse Rows` |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed Top-K Optimization Stack |
+|---|---|---|
+| **Large-K MLA Decode (`K=2048`)** | `kimi_k31/dep16`, `deepseek_v41/dep` | `Async Schedule Overlap` + `CuTe DSL UMMA Scorer` (`block_max32` / `split_rows`) → `Self-Sampling GVR` (aligned) / `Radix` → `Ascending Key-Order Remap` |
+| **Small-K MSA Decode (`K=16`)** | `minimax_m3_1/tp2`, `tp4` | `NVFP4 Index-K` + `CuTe DSL Score` (`T2SC`) → `m3_select_long_dsl` (`Group-Bound Register Select` + `Forced Windows` + `PDL early_trigger`) |
+| **Pool-Compressed Indexer (`K=512`)** | `glm5_next/fp8_tp4`, `nvfp4_tp4` | `kpool=4` (`4×` narrower pool) + `Fused kpool_select` (`Radix + Expand + Compact`) |
+
 ## `topk/` Dimension Notes
 
 - **`K_select` Granularity (`16` blocks vs. `512` pools vs. `2048` tokens)** splits Group-Bound Register Select from Self-Sampling GVR / Radix Top-K.

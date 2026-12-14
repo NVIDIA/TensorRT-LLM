@@ -39,6 +39,8 @@ Swaps MMA operands A and B (`C^T = B @ A^T`) so the tiny runtime activation dime
 - **Limitations, Resource Costs & Prerequisites**:
   - **Alignment & Tiny-M Floor**: SM103/SM107 FP4 Swap-AB kernels reject `m % 8 != 0` (`M=7`/`14` in `dspark_draft_head_fp4.py`), and below `M <= 8..16` custom `tcgen05`/CUDA-core GEMVs still win.
   - **Warm-vs-Cold Autotuner Mismatch**: Standard warm-L2 autotuning mis-picks non-swapped tactics (`deepseek_v41`), requiring explicit cold-L2 row cutoffs (`_SWAP_AB_MAX_ROWS=256`).
+- **Composable With**: `Direct Row-Strided Outputs`, `PDL Pre-Wait` (prewait operand A), `Runtime Activation Swizzle` (`R128c4`/`128x4`), `Epilogue Pre-Quant`, `AR_PUSH` (`lamport_push_gemm` / `bf16_ar_push_gemm`), `Persistent TMA Pipelines` (`_swapped_dense_gemm_persistent`), `st.async` (`mid_rows_mm`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same GEMM call): `CUDA-Core / tcgen05 Weight-as-A GEMV` (below `M <= 8..16`), `Non-Swapped Persistent / cuBLASLt` (`M >= 128..1024`), `W4A16 Marlin`. `Resource-Budget Contention`: FP4 Swap-AB on SM103/107 rejects unaligned `m % 8 != 0` (`M=7`/`14`).
 
 ## Target Adoption & Active Shape Ranges
 

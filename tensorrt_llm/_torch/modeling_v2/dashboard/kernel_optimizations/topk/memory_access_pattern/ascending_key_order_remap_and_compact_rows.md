@@ -28,6 +28,8 @@ Reorders selected Top-K positions into ascending key order (pushing `-1` padding
   - **Coalesces Scattered KV Cache Gathers**: Sorting selected KV page IDs in ascending physical order turns random HBM page reads into cache-friendly ascending bursts; compact row packing drops unselected `kpool` rows.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Sorting/Remap Pass Overhead**: Adds an extra sort/scatter step on `K=512/2048` indices, worthwhile only when downstream KV gather savings exceed sort cost.
+- **Composable With**: `Large-K GVR / Radix Top-K`, `Fused kpool_select`, `TMA 4-Row KV Gather`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: direct unsorted Top-K page indices (when downstream FMHA handles scattered pages in parallel).
 
 ## Target Adoption & Active Shape Ranges
 

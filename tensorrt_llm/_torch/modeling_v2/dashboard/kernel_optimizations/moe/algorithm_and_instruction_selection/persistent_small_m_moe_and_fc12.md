@@ -32,6 +32,8 @@ Executes small-batch MoE (`FC1 + activation + FC2`, and often routing, shared ex
   - **Removes Multi-Kernel MoE Launch Overhead**: Collapses `gather + FC1 + act + FC2 + finalize` launches into one persistent grid at `M <= 8..64`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **SMEM/TMEM `M` Cap & Expert Imbalance**: Intermediate `[M, I]` capacity strictly caps `M` (`<= 4..16` for single-pass `m3_moe`/`decode_moe`, `<= 64` for `FC12`), and skewed routing leaves some persistent CTAs idle.
+- **Composable With**: `Fused Router+TopK+Quant+Sort`, `Rubin Dual-Die Expert Sharding`, `Die-Local Tile Claim`, `MoE Tail + AR + Norm`, `Hoisted Router on o_proj`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same MoE call): `MEGAMOE_CUTEDSL` (EP/DEP), `W4A8 2-CTA / Compact Prefill Grouped GEMM` (`M > 64`), stock `fp4_block_scale_moe_runner`. `Resource-Budget Contention`: SMEM/TMEM intermediate `[M, I]` capacity caps `M <= 8..64`.
 
 ## Target Adoption & Active Shape Ranges
 

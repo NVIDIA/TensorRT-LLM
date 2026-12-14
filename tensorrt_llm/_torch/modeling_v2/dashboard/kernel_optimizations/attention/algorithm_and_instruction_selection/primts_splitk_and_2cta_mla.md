@@ -30,6 +30,8 @@ Replaces generic single-CTA FMHA with Blackwell 2-CTA (`cta_group::2`) or PrimTS
   - **Persistent Split-KV Concurrency Up to `kv_len = 2^21`**: Splitting KV cache blocks dynamically (`T * nsplit <= 2 * SMs`) and sharing operands via `cta_group::2` keeps SMs busy during long-context low-`M` decode.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Split-KV LSE Reduction Workspace**: High `nsplit` factors require an intermediate partial-LSE reduction pass and workspace allocation, losing efficiency once `M` rises past `32..48`.
+- **Composable With**: `Compressed KV / Q8KV4`, `Absorbed MLA Repacking`, `PDL Early Trigger`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same decode attention call): `16-CTA Clustered Sparse Decode`, `Query-Group Union Sparse MLA`, stock `TRTLLM-Gen` / `FlashMLA`.
 
 ## Target Adoption & Active Shape Ranges
 

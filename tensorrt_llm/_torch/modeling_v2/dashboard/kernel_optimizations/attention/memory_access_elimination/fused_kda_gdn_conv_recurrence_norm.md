@@ -30,6 +30,8 @@ Fuses causal short convolution (`width=4`), SiLU, gated delta recurrence state u
   - **Eliminates Recurrent State HBM Round-Trips**: Keeps `[B, H, D, D]` KDA/GDN state updates and causal conv1d buffers on-chip across conv, delta-rule recurrence, and gated RMSNorm in one launch.
 - **Limitations, Resource Costs & Prerequisites**:
   - **High Register/SMEM State Pressure**: Holding `D x D` recurrent state in registers/SMEM constrains thread-block size and caps `in_proj+conv` fusion at `M <= 3..16`.
+- **Composable With**: `KDA Mixed-Precision`, `Token-Major Gated RMSNorm`, `Folded KDA Weights`, `PDL Early Trigger`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: separate `causal_conv1d_update` + `fla.ops.kda` + `RMSNormGated` launches. `Resource-Budget Contention`: `[B, H, D, D]` state in registers/SMEM caps fused `in_proj+conv` at `M <= 3..16`.
 
 ## Target Adoption & Active Shape Ranges
 

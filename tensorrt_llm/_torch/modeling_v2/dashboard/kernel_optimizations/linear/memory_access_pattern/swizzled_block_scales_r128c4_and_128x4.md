@@ -46,6 +46,8 @@ Separately tracks **weight load-time scale swizzling** (`128x4` / K-major / `32x
   - **Hardware MMA Scale Atom Alignment**: Storing scales in `128x4` / `R128c4` / `32x4x4` layout matches `tcgen05.cp` bulk scale loads directly into TMEM, avoiding per-tile runtime scale transpose/scatter.
 - **Limitations, Resource Costs & Prerequisites**:
   - **128-Row Padding Amplification & Gather Incompatibility**: Padding rows to multiples of 128 (`pad_up(M, 128)`) inflates decode scale memory at `M = 1..32` and couples rows across 128-row tiles—making it incompatible with per-token routed MoE gather/AllToAll (`LINEAR` required).
+- **Composable With**: `Weight Scale Swizzle` composes with every NVFP4/MXFP4/MXFP8 Linear & MoE kernel; `Runtime Activation Swizzle` composes with `tcgen05` Dense/Shared GEMV, `Swap-AB`, `Epilogue Pre-Quant`, and `Persistent` GEMMs
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same tensor): `LINEAR` scales (mandatory across `48/49` Routed MoE activation paths) and `1x128` FP32/UE8M0 scales (`DeepGEMM`); `W4A16/W8A16` / `BF16` paths emit no activation scales.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -29,6 +29,8 @@ Merges TP/SP all-reduce collectives (including `AR_PUSH` direct peer writes and 
   - **Eliminates Multiple `[M, H]` Boundary Passes**: Merging AllReduce, residual add, RMSNorm/mHC/AttnRes, and FP4/MXFP8 quantization removes 2–4 full `[M, H]` HBM round-trips and launches per sublayer.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Complex Register Pressure & Numerical Alignment**: Fusing norm + quant + collective increases register pressure and demands strict bit-exactness with downstream quantization scales and Lamport parity rules.
+- **Composable With**: `Adaptive Lamport AR`, `Producer AR_PUSH`, `Epilogue Pre-Quant`, `Lagged mHC`, `AttnRes`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same boundary): `k3_sandwich` (also pulls preceding GEMV into the kernel) or separate `catalog/comm` + `catalog/norm` + `catalog/quantization`.
 
 ## Target Adoption & Active Shape Ranges
 

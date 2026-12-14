@@ -36,6 +36,8 @@ Explicitly models two 100-SM uGPU domains (+ 12 remainder SMs) on SM107 Rubin GP
   - **Local-Die HBM Stack Affinity**: Steering CTA grids to SM107's dual `100`-SM uGPU domains (`+ 12` remainder SMs) keeps weight streaming local to each die's HBM stack, reducing cross-die interconnect traffic.
 - **Limitations, Resource Costs & Prerequisites**:
   - **SM107 Physical Topology Lock-In & Remainder Imbalance**: Applicable only to Rubin SM107 dual-die chips; imperfect tile divisibility across `2 x 100 + 12` SMs can create tail waves if `N`-tiles do not match domain counts.
+- **Composable With**: `tcgen05 Decode GEMV` (`m3_mx_gemv`), `PDL Pre-Wait`, `MXFP8 Bit-Recovery`, `AR_PUSH`, `Rubin SM107 Dual-Die MoE Sharding` (`local_moe`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (hardware tier): applies only on SM107 dual-die (`2 x 100`-SM) GPUs; competes with generic cross-die CTA distribution if `N`-tiles do not match die counts.
 
 ## Target Adoption & Active Shape Ranges
 

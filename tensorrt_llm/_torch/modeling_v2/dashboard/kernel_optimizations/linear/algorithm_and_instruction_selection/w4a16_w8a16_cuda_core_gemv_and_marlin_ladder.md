@@ -39,6 +39,8 @@ Uses custom CUDA-core or Marlin W4A16/W8A16 kernels at tiny `M` where activation
 - **Limitations, Resource Costs & Prerequisites**:
   - **Compute Ceiling at Larger `M`**: CUDA-core FMAs and Marlin dequantize instructions quickly become ALU-bound once `M` reaches ~`17..65`, where `W4A4` / `MXFP8` Tensor Cores take over.
   - **Extra Weight Layout Replicas**: Running CUDA-core GEMV, Marlin, and W4A4 across `M` tiers requires storing multiple packed weight formats at load (`_nvfp4_recipes.py`), increasing GPU memory footprint.
+- **Composable With**: `PDL Pre-Wait`, `Multi-Layout NVFP4 Weight Recipes` (`_nvfp4_recipes.py` prepares GEMV/Marlin/W4A4 replicas), `Weight Scale Swizzle` (`128x4`), `AR_PUSH` (`k3_fp8w_lowm_gemm_push`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same call/activation regime): `Epilogue Pre-Quant` / `Runtime Activation Swizzle` (`W4A16`/`W8A16` deliberately skips activation quantization at `M <= 3..64`), `W4A4 / MXFP8 MMA` (`M >= 41/65`), `BF16 Split-K/TGV`.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -28,6 +28,8 @@ Reuses Top-K selections across ADP ranks on common long prefill chunks or across
   - **Skips Entire Scoring + Top-K Passes**: Reusing draft step-0 Top-K indices or sharing prefix ADP indices removes `[M, C]` MQA logit and Top-K compute completely for follower steps/ranks.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Approximation Risk on Divergent Draft Tokens**: Reusing step-0 indices assumes later speculative tokens attend to nearly identical context pages; ADP sharing applies only to identical prefix chunks.
+- **Composable With**: `Async Candidate Publish`, `CuTe DSL Scorers` (on leader step/rank), `Draft Step-0 Indexer Reuse`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: full per-step / per-rank MQA scoring + Top-K.
 
 ## Target Adoption & Active Shape Ranges
 

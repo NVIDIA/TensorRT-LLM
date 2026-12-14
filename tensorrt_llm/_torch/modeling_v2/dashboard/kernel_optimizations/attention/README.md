@@ -40,6 +40,22 @@ Counts below list **`Targets (Models)`** observed using each technique across to
 | [Folded MLA + Indexer Weights](weight_preprocessing/folded_mla_and_indexer_projections.md) | **12/31** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 | [Precomputed RoPE Tables & Recipes](weight_preprocessing/precomputed_rope_tables_and_recipes.md) | **13/49** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 
+## Execution Slots & Composability Map
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per Attention Call) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **MLA / Sparse Core Kernel** | `16-CTA Clustered Sparse Decode` (`M <= 16..128`) \| `PrimTS Split-KV / 2-CTA` \| `Query-Group Union` (MTP verify) \| `Non-Absorbed Context MHA` (`M > 64`) \| `TRTLLM-Gen` / `FlashMLA` | `Absorbed MLA k_b/v_b Repacking` (all decode), `Compressed KV / NVFP4 Index-K / Q8KV4`, `Head Padding (64/128)`, `4-Row TMA / Bank-Free Staging`, `PDL Early Trigger` |
+| **Prologue & Metadata Prep** | `Multi-Stream QKV / Indexer Forks` \| `Single-GEMM Folded MLA+Indexer` (`qkva+wk+wp`) \| `Fused QK-Norm+RoPE+Quant+Append` | `Precomputed RoPE Tables`, `Index-K L2 Prefetch`, `Cross-Rank / Draft Step-0 Reuse`, `Shared Cross-Layer Schedule`, `Folded v_b` (`M <= 22`) |
+| **Linear Attn (KDA / GDN)** | `Fused Conv1d+KDA/GDN+Norm` \| `Segment-Parallel KDA Prefill` \| `fla.ops.kda` / `SM120 XQA` | `Warp-Specialized KDA`, `Multi-Stream KDA Forks`, `Token-Major Gated RMSNorm`, `Compressed SSM Int8/Int16 State Pool` |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed Attention Optimization Stack |
+|---|---|---|
+| **Sparse MLA Decode (`M <= 16..48`)** | `minimax_m3_1/tp2`, `kimi_k3_vl/helix16` | `Absorbed k_b/v_b` + `Fused QK-Norm+RoPE+Append` + `NVFP4 Index-K` / `FP4 KV` + `16-CTA Clustered Decode` (`st.async` LSE) + `PDL Early Trigger` |
+| **MTP Verify Sparse MLA (`M <= 64`)** | `glm_moe_dsa/tep4`, `glm5_next/nvfp4_tp4` | `Folded MLA+Indexer` (or `Multi-Stream MLA Fork`) + `kpool=4` + `Query-Group Union Sparse MLA` + `Draft Step-0 Reuse` |
+| **Context Prefill (`M > 512`)** | `mistral_large4`, `deepseek_v41/dep2` | `Fused QK-Norm+RoPE+Append` + `Head Padding (64/128)` + `Bank-Free SMEM Staging` + `Non-Absorbed Context MHA` + `AOT Reverse k2q CSR` |
+
 ## `attention/` Dimension Notes
 
 - **Attention Paradigm** (`MLA` [32 targets], `Sparse Indexer` [37 targets], `KDA` [18 targets], `GDN` [3 targets]) governs eligibility before token rows `M` or context length `SeqLen`.

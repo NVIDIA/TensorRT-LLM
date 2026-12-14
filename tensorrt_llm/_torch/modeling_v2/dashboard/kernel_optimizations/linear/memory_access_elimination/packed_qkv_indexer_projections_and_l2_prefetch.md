@@ -42,6 +42,8 @@ Reads input activations once for multiple projections (`qkva + wk + wp`, `q_b + 
   - **Single `[M, K]` Activation Read & Higher Weight L2 Hit Rate**: Concatenating co-located projections (`qkva+wk+wp`, `q_b+wq_b`) reads `x` once and cuts launch count; explicit L2 prefetches warm decode weights ahead of MMA use.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Weight Layout Coupling & L2 Cache Eviction Risk**: Requires loading concatenated weights (limiting per-projection independent quantization/tactics); prefetching weights larger than L2 capacity or outside sweet-spot `M` (`13 <= T <= 32`) can thrash L2.
+- **Composable With**: `BF16 Split-K/TGV`, `tcgen05 Decode GEMV`, `PDL Pre-Wait`, `Folded MLA+Indexer Weights`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: aggressive L2 weight prefetch competes with active KV/activation cache lines if weight bytes exceed L2 or `M > 32..64`.
 
 ## Target Adoption & Active Shape Ranges
 

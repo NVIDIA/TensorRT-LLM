@@ -50,6 +50,8 @@ Pre-packs `lm_head` into 12-bit fragments, builds per-kernel NVFP4/FP8 weight re
   - **Tailored Per-Kernel Optimal Layouts**: Pre-building kernel-specific weight fragments (`12-bit`, `CUDA-core`, `Marlin`, `SM120 W4A4`, concatenated projections) removes all runtime weight layout conversion overhead.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Increased Host/GPU Weight Memory & Load Time**: Multi-recipe weight copies (`_nvfp4_recipes.py`) increase static VRAM usage; `12-bit` round-trip checks and packing extend model load latency.
+- **Composable With**: `12-bit lm_head` composes with `Low-M Decode GEMV` & `Vocab-Sharded Verify`; `NVFP4 Recipes` enable switching cleanly across `W4A16 GEMV -> Marlin -> W4A4`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same tensor): `12-bit` vs. `MXFP8/NVFP4` replicas; `Resource-Budget Contention`: storing multi-layout recipes increases VRAM usage.
 
 ## Target Adoption & Active Shape Ranges
 

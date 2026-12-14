@@ -30,6 +30,8 @@ Selects FP32 CUDA-core FMAs for tall-skinny 4-stream mHC mixers, 7-CTA clusters 
   - **Matches Narrow/Reduction Hardware Strengths**: FP32 CUDA-core FMAs avoid padded Tensor Core waste on `[T, 4]` mHC mixers; `7x1024` 7-CTA clusters split `H=7168` cleanly across SMs for low-`M` AttnRes.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Fixed `H` Cluster Geometry & `M` Crossover**: 7-CTA slicing (`7x1024`) assumes `H=7168` and saturates only at small `M`; larger `M` (`33..4096`) must switch to persistent AttnRes.
+- **Composable With**: `AttnRes+AR+RMSNorm`, `PDL Early Trigger`, `Gemma Add+RMSNorm (+ NVFP4)`, `4-Stream / 7-CTA Mailbox Layout`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same boundary): `DeepGEMM Mega-mHC Boundary`, `k3_sandwich` (`SM100` `M <= 8`), stock `catalog/norm`.
 
 ## Target Adoption & Active Shape Ranges
 

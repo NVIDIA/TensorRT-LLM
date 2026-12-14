@@ -38,6 +38,8 @@ Applies instruction-level optimizations inside linear kernels: inline PTX NVFP4/
 - **Limitations, Resource Costs & Prerequisites**:
   - **High Maintenance & Arch Coupling**: Hand-tuned inline PTX and `.cu` kernels tie tightly to specific SASS/PTX semantics (`sm_100`/`103`/`107`) and exact row limits (`kOprojTmaMaxTokens=4`, `vc_head <= 7`).
   - **N-Tile & Precision Boundaries**: Narrow-N CUDA-core paths saturate only tiny `N`, and inline PTX quantization requires matching upstream rounding conventions bit-for-bit.
+- **Composable With**: `Epilogue Pre-Quant` (`_nvfp4_triton`, `rubin_mxfp8_epilogue`), `Runtime Activation Swizzle` (`128x4`/`R128c4`), `AR_PUSH` (`gemv_tma.cu`), `PDL Pre-Wait`, `mHC Sinkhorn` (`mhc_gemm_sqrsum`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `W4A16/W8A16` (skips quant), standard `catalog/quantization` post-pass, `cuBLASLt` fallback above `M > 8..32`.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -75,3 +75,22 @@ Tracks **`K` (reduction depth)** and **`N` (output width)** regimes ONLY for opt
 | [MXFP8 Bit-Recovery & Quant Draft Replicas](weight_preprocessing/mxfp8_exact_bit_recovery_and_head_replicas.md) | `Weight Precision Origin`, `N x K` Weight Bandwidth, `Arch` | — | — | — | — | — | — |
 | [12-Bit `lm_head` Load-Time Coding](weight_preprocessing/lossless_12bit_coding_and_nvfp4_recipes.md) | `M`, `N` (Vocab Width), `Arch` | — | — | — | 0 | 0 | 6 (1) |
 | [Multi-Layout NVFP4 Recipes / Proj Packing](weight_preprocessing/lossless_12bit_coding_and_nvfp4_recipes.md) | `M`-Ladder Weight Format, `N`-Packing, `Arch` | — | — | — | — | — | — |
+
+## Execution Slots & Composability Map
+
+Within a single linear call/tensor, optimizations in the same **Execution Slot** are alternatives (`Slot-Exclusive`), while **Orthogonal Modifiers** stack onto compatible kernels up to hardware TMEM/SMEM/SM limits:
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per Op / Tensor) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **Main Compute Kernel** (per GEMM call) | `W4A16 CUDA-Core GEMV` \| `Marlin` \| `tcgen05 Decode GEMV` \| `BF16 Split-K / TGV` \| `Swap-AB GEMM` \| `Persistent 2-CTA` \| `Pinned cuBLASLt` | `PDL Pre-Wait`, `Weight L2 Prefetch`, `Multi-Proj Packing`, `st.async` (`split > 1`), `nacc` (`tcgen05` GEMV), `uGPU Locality` (`SM107`), `MXFP8 Bit-Recovery` |
+| **Scale / Weight Format** (per tensor) | `128x4`/`R128c4 Swizzled` (Dense) \| `LINEAR` (MoE) \| `1x128 FP8` \| `12-Bit LM Head` | `Weight Scale Swizzle` (`M`-invariant across all `1x16`/`1x32` kernels), `Multi-Layout Recipes` (across `M` tiers) |
+| **Epilogue Output Mode** (per output) | `Epilogue Pre-Quant` (`SLOT`) \| `Direct Peer AR_PUSH` \| `gate\|up + SwiGLU+Quant` \| `Row-Strided Store` | `Sandwich` (`k3_sandwich` / `qkvFrontSm107`) chains **Front Norm + GEMV + Back `AR_PUSH`/RoPE** inside 1 kernel at `M <= 8` (`BF16` supports `split_acc`) |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed Linear + Neighbor Optimization Stack |
+|---|---|---|
+| **Low-`M` Decode (`M <= 8`, TP)** | `minimax_m3_1/tp4` | `Embed+FirstNorm` → `qkvFrontSm107` (`nacc` + `st.async` + `PR_ON` RoPE+KV) → `o_proj AR_PUSH` (`PO_EARLY_PARITY \| PO_VEC16` + `uGPU Locality` + `Hoisted Router`) → `12-Bit lm_head` |
+| **Low-`M` Decode (`M <= 8`, Latent/Helix)** | `kimi_k3_vl/helix16` | `k3_decode_gemv` (`Short-K <= 768` + `split_acc`) + `k3_sandwich` (`x_slab` 3-buf Lamport) + `splitk_tmem` / `splitk_situ` (`PDL=True`) |
+| **Mid-`M` Verify (`M = 17..256`)** | `deepseek_v41/dep`, `qwen4_exp` | `Epilogue Pre-Quant` (`csa2_rms_norm_mxfp8` `R128c4`) → `Swap-AB` (`_SWAP_AB_MAX_ROWS=256` cold-L2) or `mid_rows_mm` (early TMEM permit release + `st.async`) |
+| **Large-`M` Prefill (`M >= 41..8192+`)** | `qwen3_5`, `minimax_m3_1/tp2ctx` | `gemma_add_rmsnorm_nvfp4` (`128x4`) → `W4A4` `gate\|up + SwiGLU + NVFP4` (`256x128`), or `ctxBoundaryNormQuant` (`128`-row SP IPC) → `Pinned cuBLASLt` |

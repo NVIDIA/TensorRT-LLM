@@ -28,6 +28,8 @@ Executes context/prefill attention in non-absorbed multi-head form (`d=256` or e
   - **Tensor Core Efficiency on Compute-Bound Prefill**: Expanding `k_nope` + `v` into standard MHA (`d=128/256`) leverages dense Tensor Core GEMM/FMHA throughput when `M` is large, instead of repeating absorbed MQA projections.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Extra KV Workspace Allocation**: Materializing uncompressed `[M, H, d]` keys/values inflates intermediate HBM workspace in context chunks (unviable for decode where memory bandwidth dominates).
+- **Composable With**: `Fused QK-Norm + RoPE + KV Append`, `Head-Major Cast & Head Padding`, `Bank-Free SMEM Staging`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same attention call): `Absorbed MQA Decode` (`M <= 64`, weight-absorbed `k_b`/`v_b`).
 
 ## Target Adoption & Active Shape Ranges
 

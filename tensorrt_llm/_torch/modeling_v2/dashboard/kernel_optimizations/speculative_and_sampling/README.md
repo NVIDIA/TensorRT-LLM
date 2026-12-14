@@ -28,6 +28,21 @@ Counts below list **`Targets (Models)`** observed using each technique across to
 | [In-Forward Verify+Accept+Draft (`StepProgram`)](memory_access_elimination/spec_step_fold_and_in_forward_mtp.md) | **2/41** | 2 (1) | 0 | 0 | 0 | 0 |
 | [Draft-Head Coding / Quant Replicas & Vocab Shard](weight_preprocessing/draft_head_12bit_coding_quant_replicas_and_vocab_sharding.md) | **30/45** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 
+## Execution Slots & Composability Map
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per Verify/Draft Step) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **Verify / Sampling Kernel** | `Vocab-Sharded Two-Phase Argmax / Gumbel-Max` (`M <= 48`, skips AllGather) \| `Fused Vocab AllGather+Cast` + `Multi-CTA Deterministic Top-P` \| `DFlash2 Block Verify` \| stock `flashinfer.sampling` | `12-Bit / Quantized / Vocab-Sharded Draft Head`, `spec_step_fold` |
+| **Draft Execution Graph** | `One-Launch DSpark Markov Chain` (`M <= 16`) \| `In-Forward C++ StepProgram MTP` (`dt <= 8`) \| `DFlash2 Sublayer Ring` \| standard Python `SpecWorker` | `dspark_tailfork` + `m31_capture_fork` (device counters), `Dual-Stream Draft FMHA` (`B <= 2`), `TAILFOLD` Zero-Copy Arena, `Helix Draft Pages` |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed Speculative & Sampling Stack |
+|---|---|---|
+| **DSpark Decode (`M <= 8..16`)** | `minimax_m3_1/tp2`, `kimi_k3_vl/helix16` | `12-Bit / Quantized Draft Head` + `One-Launch Markov Chain` (`B=1` LL flags) + `dspark_tailfork` / `m31_capture_fork` + `Vocab-Sharded Verify` + `spec_step_fold` |
+| **DFlash2 Block Verify (`M <= 224`)** | `kimi_k31/sm_107__tep8` | `DFlash2 Sliding Rings` + `DFlash2 Conv/Norm Fusions` + `Vocab-Sharded Verify` (or `Multi-CTA Softmax+Det Top-P`) |
+| **In-Forward MTP (`dt <= 8`)** | `glm5_next/nvfp4_tp4` | `Vocab-Sharded Verify` (`argmax`) + `MTP Weight Slicing` + `Glm5NextMtpStep` inside C++ `StepProgram` |
+
 ## `speculative_and_sampling/` Dimension Notes
 
 - **Verify/Draft Token Count (`M = B * (1 + draft_len)`)** stays largely `<= 48..96`, keeping `Vocab-Sharded Verify`, `Markov Loop`, and `spec_step_fold` strictly in low-M.

@@ -22,6 +22,8 @@ Packs `phi_pre`/`phi_post`/`phi_res` projection tensors and biases, builds AttnR
   - **Eliminates Per-Step Mixer Packing & Snapshot Indexing**: Pre-packing `phi` mixers, AttnRes group lookup tables, and folded hoist post-norms simplifies hot-loop addressing.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Load-Time Coupling**: Ties pre-packed weight layouts to fixed stream count (`4`) and snapshot group schedules.
+- **Composable With**: `DeepGEMM Mega-mHC`, `Lagged Post+Sinkhorn+Pre+Norm`, `AttnRes+AR+RMSNorm`, `Hoisted Router on o_proj`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: lazy per-layer Python weight slicing.
 
 ## Target Adoption & Active Shape Ranges
 

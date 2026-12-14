@@ -30,6 +30,8 @@ Runs independent attention/KDA projections, `w_uk` absorption, or batch-2 draft 
   - **Concurrent Execution of Independent Branches**: Forking `QKV` vs. `indexer_q/k` or `in_proj_qkvz` vs. `in_proj_ba` onto `aux_stream` fills leftover SMs when single-branch `M` is small (`<= 64..128`) or dual-head prefill (`>= 2048`).
 - **Limitations, Resource Costs & Prerequisites**:
   - **CUDA Event Fork/Join Tax & SM Contention**: Event recording + stream wait costs ~1–2 us per fork/join, degrading step time when `M` is moderate (`256..1024`) and both branches already saturate all SMs.
+- **Composable With**: `Multi-Output / Folded Projections` (when split into 2 independent branches), `KDA Mixed-Precision`, `Dual-Stream Draft FMHA`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `Single-Launch Fused QKV+Indexer GEMM` (`packed_qkv_indexer`, `qkvFrontSm107`). `Resource-Budget Contention`: stream fork/join sync hurts performance when single-stream `M` already saturates SMs (`256..1024`).
 
 ## Target Adoption & Active Shape Ranges
 

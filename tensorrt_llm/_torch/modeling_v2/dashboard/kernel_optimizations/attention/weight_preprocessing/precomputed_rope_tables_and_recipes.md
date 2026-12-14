@@ -22,6 +22,8 @@ Precomputes sinusoidal RoPE tables, mixed-precision GDN/attention weight layouts
   - **Removes Runtime `cos/sin` Math & Scale Setup**: Materializing FP32 RoPE tables and constant descriptors at init skips runtime trigonometric/scale calculations in decode kernels.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Static Max-SeqLen & VRAM Overhead**: Precomputed tables tie memory footprint to maximum sequence length and require load-time recipe generation.
+- **Composable With**: `Fused QK-Norm+RoPE+Append`, `W4A16/W8A16 GEMV & Marlin`, `Compressed SSM Pools`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: dynamic per-step `cos/sin` lookup inside standard `catalog/attention` ops.
 
 ## Target Adoption & Active Shape Ranges
 

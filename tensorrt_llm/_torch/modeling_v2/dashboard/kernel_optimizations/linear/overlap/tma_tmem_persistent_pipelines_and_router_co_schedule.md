@@ -45,6 +45,8 @@ Overlaps asynchronous TMA weight transfers, Tensor Memory (TMEM) weight staging,
 - **Limitations, Resource Costs & Prerequisites**:
   - **TMEM/SMEM Occupancy Pressure**: Persistent TMA/TMEM staging lowers CTA occupancy and strictly caps max `K` (`<= 896`) or `B` (`<= 32/64`).
   - **Brittle Fixed-Bucket Grid Coupling**: `tp4c1` router co-scheduling works only at exact `TP4WC_HOIST_ROWS = 8` and fixed arena layouts.
+- **Composable With**: `Swap-AB` (`_swapped_dense_gemm_persistent`), `PDL Pre-Wait` / `PersistentPdlRole`, `Epilogue Pre-Quant` (`glm_mxf8_side`), `Hoisted Router` (`fused_o_proj` + `AR_PUSH` at `M=8`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: `splitk_tmem` weight residency consumes TMEM cols (capping `K <= 896`, `B <= 32/64`) and reduces SMEM stages; `fused_o_proj` router co-scheduling competes for SMs if `o_proj` is wide and locks `M=8`.
 
 ## Target Adoption & Active Shape Ranges
 

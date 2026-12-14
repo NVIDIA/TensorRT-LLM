@@ -31,6 +31,8 @@ Runs persistent CuTe DSL MegaMoE (`MEGAMOE_CUTEDSL`) over NVLink symmetric memor
   - **Single-Kernel Dispatch + Grouped MMA + Combine**: Eliminates separate `NVLinkOneSided` dispatch/combine kernel launches and global staging buffers; `st_relaxed_sys_b64` trims heavy release fences on system-scope NVLink flags.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Symmetric Heap Memory & Static Warmup Constraints**: Requires pre-allocated NVLink symmetric heaps sized per bucket, static EP warmup placement, and careful memory-ordering fences around relaxed system atomics.
+- **Composable With**: `Bucketed Symmetric Heaps & LINEAR Scale`, `Async A2A Compute Overlap`, `Rubin Dual-Die Expert Sharding`, `Folded EPLB Placement`, `MoE Tail Deferred Top-K`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same MoE dispatch/GEMM/combine): `Persistent Small-M MoE / FC12` (TP/Helix), `Separate NVLinkOneSided A2A + CUTEDSL Grouped MoE` (`dep2` prefill).
 
 ## Target Adoption & Active Shape Ranges
 

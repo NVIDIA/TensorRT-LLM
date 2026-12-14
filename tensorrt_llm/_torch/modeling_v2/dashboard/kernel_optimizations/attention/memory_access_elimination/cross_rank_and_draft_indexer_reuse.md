@@ -28,6 +28,8 @@ Eliminates redundant indexer/attention work across identical prefix chunks on at
   - **Eliminates Redundant Indexer Compute**: Sharing prefix Top-K pages across identical ADP prefill chunks (`kimi_k31/dep`) and reusing draft step-0 Top-K indices across verify/draft steps skips entire MQA-logit + Top-K passes.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Stale Index Approximation & Cross-Rank Sync**: Draft reuse assumes step-0 sparse selections stay accurate for subsequent draft tokens; ADP sharing requires identical prefix chunks and cross-rank metadata exchange.
+- **Composable With**: `Cross-Layer Shared Indexer Schedule`, `Two-Level block_max32` (on leader steps), `16-CTA Sparse Decode`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: full per-step / per-rank `MQA Logits + Top-K` recomputation.
 
 ## Target Adoption & Active Shape Ranges
 

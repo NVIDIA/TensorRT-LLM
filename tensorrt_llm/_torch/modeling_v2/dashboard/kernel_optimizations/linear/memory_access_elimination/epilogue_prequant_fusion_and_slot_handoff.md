@@ -43,6 +43,8 @@ Outputs FP8/MXFP8/NVFP4 quantized operands directly from upstream norms, activat
   - **Eliminates `[M, K]` BF16 Write+Read & `N/128` Duplicate Prologue Quant**: Quantizing in the upstream kernel epilogue computes per-K-block scales once (instead of `N/128` times in downstream GEMM CTAs) and passes quantized buffers directly via `SLOT`/contract.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Consumer Layout Coupling & Scale Buffer Prep**: Upstream kernels must already know whether the consumer needs `128x4`/`R128c4` (Dense) or `LINEAR` (MoE) scales; adds register/PTX complexity to Norm/SwiGLU kernels and requires `m3_prequant.SLOT` lifecycle discipline.
+- **Composable With**: `Runtime Activation Swizzle` (`128x4`/`R128c4` for Dense), `LINEAR` scale (for MoE), `tcgen05 GEMV`, `Swap-AB`, `Fused Add+RMSNorm+Quant`, `Fused gate|up+SwiGLU+Quant`, `PDL Pre-Wait`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same activation): `In-Kernel GEMV Prologue Quant` (`m3_mx_gemv_bf16`, `_fused_fp8_quant_gemv`), `W4A16/W8A16` (skips activation quant), standalone `catalog/quantization` post-pass.
 
 ## Target Adoption & Active Shape Ranges
 

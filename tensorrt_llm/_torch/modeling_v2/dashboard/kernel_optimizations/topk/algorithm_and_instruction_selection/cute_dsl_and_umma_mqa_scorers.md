@@ -30,6 +30,8 @@ Replaces or supplements DeepGEMM MQA scoring with custom Blackwell CuTe DSL, UMM
   - **Tensor Core UMMA Scoring Throughput**: Running paged MQA index logits on Blackwell `tcgen05` UMMA tiles (FP8 or FP4) with `split_rows` / causal-max metadata saturates Tensor Cores across both low-M decode (`rpr > 1`) and prefill.
 - **Limitations, Resource Costs & Prerequisites**:
   - **High Score-Buffer Footprint & Tile Caps**: Needs scratch space bounded by `_TILE_ELEMS_CAP` (`1<<28`), and tiny batches (`rows < 8 * rpr`) can under-fill UMMA tiles without row splitting.
+- **Composable With**: `Two-Level block_max32`, `Split-Row / kpool / NVFP4 Index-K`, `Async Candidate Publish`, `Self-Sampling GVR / Radix Top-K`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same scoring call): `deep_gemm.fp8_paged_mqa_logits` / `fp8_mqa_logits`.
 
 ## Target Adoption & Active Shape Ranges
 

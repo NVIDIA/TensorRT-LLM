@@ -30,6 +30,8 @@ Launches AttnRes/residual+RMSNorm boundaries with PDL prologues and issues `grid
   - **Overlaps Residual/Norm Tail with Next-Layer Weight TMA**: Firing `launch_dependents()` early lets QKV/MoE GEMMs start streaming weights before residual/AttnRes exits (`T <= 4..64`).
 - **Limitations, Resource Costs & Prerequisites**:
   - **Memory Clobber Ordering & Tiny-`M` Window**: Requires strict `griddepcontrol` memory clobbers so downstream reads do not observe unnormalized rows; gain vanishes at larger `M`.
+- **Composable With**: `CUDA-Core Mixer / 7-CTA AttnRes`, `Fused Add+RMSNorm+Quant`, `PDL GEMM Pre-Wait`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: `early_trigger` memory clobber boundaries only help at `M <= 4..64`.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -31,6 +31,8 @@ Dispatches MoE routing GEMMs across precision and parallelism tiers (`M=1` FP32 
   - **Precision & Parallelism Matched to `(M, E)`**: Tiny `E <= 512` routers at `M <= 16` avoid MMA padding via FP32 CUDA-core GEMVs (preserving bit-exact tie-breaking), TF32 TC accelerates `M=17..48`, and Split-K4 saturates SMs in `65..8192`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Bucket Maintenance & Strict Alignment**: Requires explicit `M` thresholds per `(N=E, K=H)` and Split-K reduction buffers; exact FP32 CUDA-core paths lose throughput once `M > 16..32`.
+- **Composable With**: `st.async` (`rubin_router_exact`), `Persistent Small-M MoE`, `Selective Output Zeroing`, `aux_stream Shared Expert` (`corun_band` `33..64`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same routing step): `Fused Router+TopK+Quant+Sort`, `Hoisted Router on o_proj` (`tp4c1`), `Fused MoE Front` (`moe_front`), stock `cublas_mm` + `noaux_tc_op`.
 
 ## Target Adoption & Active Shape Ranges
 

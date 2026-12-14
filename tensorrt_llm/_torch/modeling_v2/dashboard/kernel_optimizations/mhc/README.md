@@ -29,6 +29,21 @@ Counts below list **`Targets (Models)`** observed using each technique across to
 | [Token-Major Gated RMSNorm (No Transpose)](memory_access_elimination/fused_add_rmsnorm_quant_and_token_major_norm.md) | **11/21** | 11 (4) | 11 (4) | 11 (4) | 11 (4) | 11 (4) |
 | [Packed mHC Mixers & AttnRes Group Tables](weight_preprocessing/mhc_projection_and_attn_res_group_tables.md) | **20/24** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 
+## Execution Slots & Composability Map
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per Sublayer Boundary) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **mHC Residual Path (4-Stream)** | `DeepGEMM Mega-mHC Boundary` (`SM100/103`) \| `Lagged Post+Sinkhorn+Pre+Norm` (CuTe/CUDA) \| `CUDA-Core FP32 Mixer` (`mhc_gemm_sqrsum`) | `4-Stream [T, 4, H] Layout`, `Lagged Coeffs on aux_stream` (`M <= 64`), `Packed mHC Mixers`, `PDL Early Trigger` |
+| **AttnRes Path** | `7-CTA Cluster AttnRes` (`M <= 32`, `H=7168`) \| `Persistent AttnRes` (`M=33..16384`) \| `Sandwich AttnRes` (`k3_sandwich`, `M <= 8`) | `Mailbox AttnRes` (direct Lamport read), `AttnRes+AR+RMSNorm Fusion`, `AttnRes Group Tables`, `PDL Early Trigger` |
+| **Norm + Quant Boundary** | `Fused Add+RMSNorm+Quant` (`MXFP8`/`NVFP4`) \| `Token-Major Gated RMSNorm` (KDA/GDN) \| `Gemma Add+RMSNorm` (`1+w`) \| stock `catalog/norm` | `Epilogue Pre-Quant` (`128x4` / `R128c4` / `LINEAR`), `PDL Early Trigger` |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed mHC / Residual Stack |
+|---|---|---|
+| **4-Stream mHC Decode (`M <= 64`)** | `deepseek_v41/dep`, `glm5_next/fp8_tp4` | `Packed mHC Mixers` + `[T, 4, H]` Layout + `Lagged Coeffs on aux_stream` + `Lagged Post+Sinkhorn+Pre+Norm` (or `DeepGEMM Mega-mHC`) |
+| **AttnRes Decode (`M <= 32..4096`)** | `kimi_k31/tep8`, `kimi_k3_vl/helix16` | `AttnRes Group Tables` + `Mailbox AttnRes` + `AttnRes+AR+RMSNorm+MXFP8` (`<= 32`, `7-CTA`) transitioning to `Persistent AttnRes` (`33..4096`) |
+
 ## `mhc/` Dimension Notes
 
 - **Residual Family** (`mHC` 4-stream Sinkhorn [9 targets] vs `AttnRes` layer groups [14 targets] vs `Gemma 1+w` [14 targets]) strictly partitions architectural eligibility.

@@ -29,6 +29,8 @@ Prefetches routed-expert FC1 weights into L2 cache ahead of grouped GEMMs, or pa
   - **Warms Expert Weights in L2 & Drops Copies**: Prefetching cold routed-expert FC1 weights hides HBM latency at low `M`, while zero-copy router/NVFP4 handoffs eliminate staging buffers.
 - **Limitations, Resource Costs & Prerequisites**:
   - **L2 Eviction Risk Under Large Active Expert Counts**: When many experts fire in a batch, expert weight footprints far exceed L2 size and aggressive prefetching can evict useful activations.
+- **Composable With**: `MEGAMOE_CUTEDSL`, `CUTEDSL` Grouped GEMM, `aux_stream Shared Expert`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: excessive FC1 weight prefetching at large active expert counts can thrash L2 cache lines needed by `K/V` or dense activations.
 
 ## Target Adoption & Active Shape Ranges
 

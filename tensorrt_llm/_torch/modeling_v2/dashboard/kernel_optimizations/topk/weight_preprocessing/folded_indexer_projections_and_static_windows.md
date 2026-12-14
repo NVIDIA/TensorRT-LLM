@@ -22,6 +22,8 @@ Pre-folds indexer projections (`wk`/`weights_proj`/`wq_b`) into adjacent MLA mat
   - **Zero Runtime Window Masking & Single Activation Read**: Precomputing static SWA / `init_blocks` / `local_blocks` tables and folding `wk/wp` into `kv_a` removes per-step mask setup and redundant projection reads.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Static Window Assumption & Load-Time Coupling**: Assumes fixed sliding-window / anchor block policies across steps.
+- **Composable With**: `Small-K Group-Bound Select`, `Two-Level block_max32`, `Packed QKV+Indexer Projections`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: dynamic per-step projection weights and runtime sliding-window mask construction.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -29,6 +29,8 @@ Sizes symmetric NVLink MegaMoE buffers per token bucket, aligns FC1 k-blocks for
   - **16KB TMA Boxed Weights & Token-Gather Scale Compatibility**: `moe_fc1_kblock` aligns `[N/128][K/256]` weights to 16KB TMA boxes; `LINEAR` activation scales avoid `pad_up(M, 128)` bloat and allow direct per-token indexing during MoE gather/AllToAll.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Fixed Bucket Memory Reservation & Load-Time Packing**: Symmetric bucket heaps reserve peak NVLink memory upfront, and `moe_fc1_kblock` requires load-time weight repacking.
+- **Composable With**: `MEGAMOE_CUTEDSL`, `Fused Router+TopK+Quant`, `Epilogue Pre-Quant` (`LINEAR` mode), `MegaMoE Weight Packing`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (scale layout): `128x4` / `R128c4` Swizzled Activation Scales (breaks token gather/A2A indexing).
 
 ## Target Adoption & Active Shape Ranges
 

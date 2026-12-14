@@ -37,6 +37,22 @@ Counts below list **`Targets (Models)`** observed using each technique across to
 | [MegaMoE & Grouped-Expert Weight Packing](weight_preprocessing/megamoe_and_grouped_expert_weight_packing.md) | **16/48** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 | [Hoist Router Folding & EPLB Placement Tables](weight_preprocessing/folded_hoist_router_weights_and_placement_tables.md) | **4/48** | *(all M)* | *(all M)* | *(all M)* | *(all M)* | *(all M)* |
 
+## Execution Slots & Composability Map
+
+| Execution Slot / Role | Mutually Exclusive Alternatives (Pick 1 per MoE Layer) | Composable Modifiers (Stackable Across Slots) |
+|---|---|---|
+| **Router + Dispatch Front** | `Fused Router+TopK+Quant+Sort` \| `Fused MoE Front` (Latent MoE) \| `Hoisted Router on o_proj` (`tp4c1` `M=8`) \| `Precision-Tiered Router` + separate quant | `Folded Hoist / EPLB Placement Tables`, `LINEAR Activation Scale` (`48/49` routed MoE paths), `NVFP4 FC1 Global Scale Folding` |
+| **Routed Expert Compute** | `Persistent Small-M MoE / FC12` (`M <= 8..64`) \| `MEGAMOE_CUTEDSL` (`DEP`) \| `W4A8 2-CTA / Compact Prefill` + `Fused MoE FC1` \| stock `fp4/mxe4m3_moe_runner` | `Rubin Dual-Die Expert Sharding` + `Die-Local Tile Claim` (`SM107`), `Selective Output Zeroing`, `FC1 Weight L2 Prefetch`, `MegaMoE Weight Packing` |
+| **Shared Expert & Tail** | `aux_stream / Green Context 184-28 SM Split` \| `Inline MoE Tail + Shared + AR + Norm` \| `Deferred Top-K Reduce` (`DEP`) | `Bucketed Symmetric Heaps`, `st_relaxed_sys_b64` sync, `Async A2A Overlap` |
+
+## Observed End-to-End Composition Chains
+
+| Workload Regime | Representative Target | Composed MoE Optimization Stack |
+|---|---|---|
+| **Small-`M` TP Decode (`M <= 8..32`)** | `kimi_k31/sm_107__tep8`, `minimax_m3_1/tp4` | `moe_front` (or `Hoisted Router` at `M=8`) + `Persistent Small-M FC12` (`Rubin Dual-Die Sharding` + `Tile Claim`) + `MoE Tail + AR + Norm` |
+| **DEP/EP Generation (`M = 1..256`)** | `deepseek_v41/dep`, `glm_moe_dsa/ht`, `kimi_k31/dep16` | `Fused Router+TopK+Quant+Sort` (`LINEAR` scale) → `MEGAMOE_CUTEDSL` (`Bucket Heaps` + `EPLB` + `Dual-Die Sharding` + `Deferred Top-K`) + `aux_stream Shared Expert` |
+| **Prefill Grouped MoE (`M >= 65..16384`)** | `glm_moe_dsa/tep4`, `deepseek_v41/dep2`, `qwen4_exp` | `Segmented Quant` / `Selective Row Zeroing` → `Fused MoE FC1` + `Compact M128/256 Grouped GEMM` (`NVFP4 Scale Folding`) + `aux_stream Shared Expert` |
+
 ## `moe/` Dimension Notes
 
 - **Parallelism (`DEP` vs `TP/TEP`)** separates `MEGAMOE_CUTEDSL` / `Selective Zero` / `EPLB` from `Small-M Persistent FC12` / `Hoisted Router` / `AllReduce Tail`.

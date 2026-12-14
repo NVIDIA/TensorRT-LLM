@@ -30,6 +30,8 @@ Folds `v_b` up-projection inside sparse MLA decode, merges per-step indexer/KV m
   - **Eliminates Separate `v_b` BMM & Python Metadata Launches**: Folding `v_b` into `o_proj` removes a full `[M, H, 512]` BMM + HBM pass at `M <= 22`; fusing step metadata ops cuts host-CPU launch gaps.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Increased `o_proj` Weight/Compute & Low-M Cap**: Absorbing `v_b` into `o_proj` grows projection size once `M` rises (`LATENT_MAX_TOKENS = 22`).
+- **Composable With**: `Fused QK-Norm+RoPE+Append`, `Absorbed MLA Repacking`, `Warp-Specialized Producer Phases`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: standalone `bmm_out` (`v_b`) projection at `M > 22` (`LATENT_MAX_TOKENS`).
 
 ## Target Adoption & Active Shape Ranges
 

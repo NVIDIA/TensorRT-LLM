@@ -21,6 +21,8 @@ Splits and transposes `kv_b_proj` weights at `load_weights` / `post_load_weights
   - **Unlocks Zero-Copy MQA Decode**: Pre-splitting and transposing `kv_b_proj` into contiguous `k_b`/`v_b` buffers lets decode absorb `W_UK`/`W_UV` into `q`/`o` projections without runtime tensor transposes.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Load-Time Memory Alignment Padding**: Storing separate transposed `k_b`/`v_b` views slightly increases load-time alignment padding and assumes absorbed decode semantics.
+- **Composable With**: All MLA decode kernels (`16-CTA`, `PrimTS`, `Query-Group Union`, `TRTLLM-Gen`, `FlashMLA`, `Folded v_b`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (phase): `Non-Absorbed Context MHA` (prefill expands `k_nope` + `v` rather than absorbing `k_b`/`v_b`).
 
 ## Target Adoption & Active Shape Ranges
 

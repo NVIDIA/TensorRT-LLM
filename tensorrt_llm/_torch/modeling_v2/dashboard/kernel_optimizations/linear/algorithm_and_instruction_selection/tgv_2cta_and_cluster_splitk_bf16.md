@@ -45,6 +45,8 @@ Replaces cuBLAS at small decode/verify row counts with Blackwell CuTe DSL TGV (p
 - **Limitations, Resource Costs & Prerequisites**:
   - **Cluster Reduction & Teardown Overhead**: `split_k > 1` adds DSMEM/mailbox reduction latency and requires pre/post `tcgen05.dealloc.cta_group::2` pair-barrier sync (`tgv_gemm.py`), slowing down once `M` exceeds ~`32..64`.
   - **Hardware & Non-Monotonic Constraints**: Blackwell/Rubin SM100/103/107 only (`!sm120`); cold-L2 + producer PDL interactions cause non-monotonic `(M, N, K)` crossovers vs. `cuBLAS` (`low_m_plans.py`).
+- **Composable With**: `PDL Pre-Wait`, `Multi-Proj Packing & Weight L2 Prefetch`, `Direct Peer AR_PUSH` (rank-0 DSMEM reduce), `st.async` DSMEM partial push, `gate|up + SiTU` epilogue (`splitk_situ`), `TMEM Weight Staging` (`splitk_tmem`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same BF16 GEMM call): `tcgen05 Block-Scaled GEMV` / `Swap-AB MXFP8`, `W4A16/W8A16 GEMV & Marlin`, `Dense Persistent CuTe DSL / cuBLASLt`. `Resource-Budget Contention`: `split_k > 1` + `AR_PUSH` (`split <= 4` limit in `mx_gemv`; rank-0 DSMEM reduce in `bf16_ar_push_gemm`), `2-CTA` teardown vs. narrow `M` concurrency.
 
 ## Target Adoption & Active Shape Ranges
 

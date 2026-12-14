@@ -50,6 +50,8 @@ Aligns sequence-parallel IPC slices to 128-row MXFP8 scale boundaries, rotates p
   - **Zero Re-Quant Across SP IPC (`128`-Row) & Zero-Clear Ping-Pong**: Aligning SP IPC chunks to 128 rows keeps `128x4` swizzled scales intact across ranks; ping-pong parity slots remove barrier-bound buffer zeroing.
 - **Limitations, Resource Costs & Prerequisites**:
   - **2× Workspace Memory & Padding Overhead**: Ping-pong double-buffering doubles workspace memory; 128-row SP alignment pads non-multiple chunk sizes.
+- **Composable With**: `128-Row SP IPC`: `Pure IPC Ring` (`Tp2ctxIpcWorkspace`) + `ctxBoundaryNormQuant` (`M=4097..16384`); `Ping-Pong Mailboxes`: `One-Shot Lamport AR` + `MEGAMOE_CUTEDSL` + `AR_PUSH`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: single-buffer barriered zeroing; `Resource-Budget Contention`: double-buffering doubles workspace memory footprint.
 
 ## Target Adoption & Active Shape Ranges
 

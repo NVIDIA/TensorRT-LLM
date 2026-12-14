@@ -29,6 +29,8 @@ Uses warp-level die-local tile claims on dual-die GPUs (SM107) and device-bound 
   - **Dynamic Die-Aware Load Balancing**: Warp-level `tile_claim` prioritizes expert tiles resident on each SM107 die's local HBM before stealing across dies, minimizing cross-die bandwidth under skewed routing.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Atomic Claim Contention & SM107 Coupling**: Shared tile-counter atomics add slight scheduling overhead at very high CTA counts, and die-local claiming targets SM107 dual-die hardware.
+- **Composable With**: `Persistent Small-M FC12`, `Rubin Dual-Die Expert Sharding`, `Fused MoE FC1`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: shared tile-claim atomics add overhead at very high CTA grids; `SM107` die-local claiming is orthogonal to `SM100/103`.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -45,6 +45,8 @@ Executes low-M MXFP8/FP8/NVFP4 linear projections on Blackwell `tcgen05` UMMA te
 - **Limitations, Resource Costs & Prerequisites**:
   - **TMEM & Register Capacity Ceiling**: `tmem_cols <= 512` caps concurrent `M`, `ring`, `nacc`, and `a_tmem` depth; long `K` requires cluster `split-K` + mailbox merge.
   - **Upstream Format & Contention Sensitivity**: Requires pre-quantized MXFP8/FP8/NVFP4 inputs (or kernel-prologue quant) and can regress full-step latency via SM contention with concurrent MoE (`split=8` at `M=32` regressed `+228 us` in `m3_1/tp2`).
+- **Composable With**: `TMEM nacc`, `st.async` cluster split-K, `PDL Pre-Wait`, `Runtime Activation Swizzle` (`128x4`/`R128c4`), `m3_prequant.SLOT` handoff, `AR_PUSH` (`split <= 4`), `uGPU Locality`, `MXFP8 Bit-Recovery`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same linear call): `BF16 Split-K/TGV`, `W4A16/W8A16 GEMV & Marlin`, `Dense Persistent / cuBLASLt`. `Resource-Budget Contention`: `a_tmem` + `nacc` + `ring` + larger `M` share the `512`-col TMEM ceiling; `split=8` GEMV contends for SMs with concurrent MoE at `M=32`.
 
 ## Target Adoption & Active Shape Ranges
 

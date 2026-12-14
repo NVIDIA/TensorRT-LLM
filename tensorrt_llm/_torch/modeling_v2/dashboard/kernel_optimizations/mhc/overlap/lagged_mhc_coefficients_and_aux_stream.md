@@ -28,6 +28,8 @@ Computes Sinkhorn/pre/post hyper-connection mixing coefficients concurrently on 
   - **Hides Sinkhorn & Mixing Scalar Prep**: Running `phi_pre`/`phi_post`/Sinkhorn coefficient math on `aux_stream` hides boundary control latency behind attention or Engram work at `M <= 64`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Fork/Join Event Latency Above `M=64`**: Stream fork/join sync (~1–2 us) stops paying off once `M` saturates GPU SMs on the main stream.
+- **Composable With**: `Lagged Post+Sinkhorn+Pre+Norm Fusion`, `Async Engram Overlap`, `4-Stream HC Layout`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `DeepGEMM Mega-mHC Boundary` (runs single-stream mega-kernel); `Resource-Budget Contention`: event sync overhead above `M > 64`.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -36,6 +36,8 @@ Orients A/B operands in persistent MMA loops for higher tensor-core utilization 
   - **Eliminates Transpose & Staging Copies**: Writing column-major Swap-AB outputs directly in row-major `[M, N]` or into strided slice destinations removes extra transpose launches and staging HBM round-trips.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Non-Coalesced Narrow Stride Risk & Epilogue Register Pressure**: Strided/transposed stores require wider epilogue SMEM staging or careful vector alignment when `N` or slice stride is misaligned.
+- **Composable With**: `Swap-AB GEMM`, `Persistent TMA Pipelines`, `PDL Pre-Wait`, `Vocab-Sharded / Draft Head` (`m3_draft_head_gemm`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same epilogue store): `AR_PUSH` multicast stores (writes to peer Lamport slot instead of strided local slice), standard contiguous `[M, N]` staging.
 
 ## Target Adoption & Active Shape Ranges
 

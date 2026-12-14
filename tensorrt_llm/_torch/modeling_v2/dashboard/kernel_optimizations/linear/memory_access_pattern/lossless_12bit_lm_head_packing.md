@@ -36,6 +36,8 @@ Compresses BF16 `lm_head` / draft-head shards into lossless 12-bit fragments (`1
   - **25% Weight-Streaming HBM Bandwidth Reduction**: Packing BF16 (`16-bit`) vocabulary weights into lossless `12-bit` fragments (`1.5 B/elem`) directly speeds up memory-bound `lm_head` GEMVs (`M <= 8`) across large vocab `N`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Bit-Unpack ALU Tax & Checkpoint Precondition**: Unpacking `12-bit` words into BF16 consumes extra CUDA-core/bit instructions (losing out once `M > 8`), and activates only if load-time lossless round-trip verification passes.
+- **Composable With**: `Low-M Decode GEMV` (`M <= 8`), `Vocab-Sharded Verify` (`m3_target_head.py`), `Multi-Layout Recipes`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same `lm_head` tensor): `Quantized Draft-Head Replicas` (`MXFP8` / `NVFP4`), standard `BF16 low_m_gemm / cuBLAS` (`M > 8`).
 
 ## Target Adoption & Active Shape Ranges
 

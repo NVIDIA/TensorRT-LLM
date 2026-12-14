@@ -30,6 +30,8 @@ Parallelizes Top-2048 indexer selection across TP or Helix CP ranks when context
   - **Avoids Full `[M, C]` Score AllGather Across TP/Helix Ranks**: Local threshold pruning + distributed MNNVL histogram Top-K transmits only compact counts/candidates (`M <= 8..25`) instead of entire context scores.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Cross-Rank Sync Latency Above Small `M`**: Distributed histogram barriers scale poorly as `M` rises (strictly capped around `M <= 8..25` or `_DSA_MAX_ATOM_N=256`).
+- **Composable With**: `Split-Row / TP Key-Shard Workspaces`, `Async Schedule Overlap`, `st.async` cluster/mailbox ops
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same Top-K call): `Single-Node / Replicated-Key GVR / Radix Top-K`, `Small-K Group-Bound Select`. `Resource-Budget Contention`: cross-rank histogram sync limits `M <= 8..25`.
 
 ## Target Adoption & Active Shape Ranges
 

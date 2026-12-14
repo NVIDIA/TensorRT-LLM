@@ -30,6 +30,8 @@ Uses inline PTX `mapa.shared::cluster.u32` and `st.async.shared::cluster.mbarrie
   - **Zero HBM Transit & No Full-Cluster Barrier**: `st.async.shared::cluster` + `mbarrier.complete_tx` transfers SMEM partials directly between cluster CTAs while producer warps continue immediately without `barrier.cluster` stalls.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Cluster Scope Ordering & SMEM Mailbox Footprint**: Requires `mapa.shared::cluster`, cluster-scope `mbarrier.test_wait` polling (never `try_wait`), and SMEM mailbox reservations that reduce max `M` per CTA (`!sm120`).
+- **Composable With**: `tcgen05 Decode GEMV` (`m3_mx_gemv`, `k3_ctm_gemv`), `Sandwich GEMV` (`k3_sandwich`, `qkvFrontSm107`), `16-CTA Sparse Decode`, `Exact FP32 Router` (`rubin_router_exact`), `mid_rows_mm`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `SM120` (no cluster DSMEM), standard `barrier.cluster` or HBM split-K reduction. `Resource-Budget Contention`: SMEM mailbox size shrinks available `M` per CTA.
 
 ## Target Adoption & Active Shape Ranges
 

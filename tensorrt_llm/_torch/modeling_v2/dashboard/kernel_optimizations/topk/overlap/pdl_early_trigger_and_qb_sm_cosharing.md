@@ -30,6 +30,8 @@ Triggers `griddepcontrol.launch_dependents()` mid-kernel right after reading row
   - **Hides Top-K Tail & Fills Idle SMs at `M <= 8`**: Firing `early_trigger` releases dependent sparse-MLA gather early; co-scheduling Top-K beside `q_b` (`18 CTAs`) fills leftover SMs during tiny decode.
 - **Limitations, Resource Costs & Prerequisites**:
   - **SM Contention & Strict `M <= 8` Window**: Only beneficial when `q_b` and Top-K each use a fraction of total SMs (`M <= 8`); causes resource contention at larger `M`.
+- **Composable With**: `Small-K Group-Bound Select` (`M <= 8`), `16-CTA Sparse Decode`, `Warp-Specialized Producer Phases`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: SM co-sharing with `q_b` (`18 CTAs`) improves utilization only at `M <= 8` and contends for SMs at higher `M`.
 
 ## Target Adoption & Active Shape Ranges
 

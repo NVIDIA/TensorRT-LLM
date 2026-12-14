@@ -28,6 +28,8 @@ Forks candidate-block publication onto a parallel stream concurrently with Top-K
   - **Hides Schedule Prep & Candidate Broadcast Off Critical Path**: Running `paged_mqa_schedule` and `block_max32` publication on `publish_stream` overlaps metadata work with scoring/attention.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Stream Event Overhead & Extra Scratch**: Needs stream sync events and persistent candidate workspace buffers; minimal benefit if GPU SMs are already saturated.
+- **Composable With**: `CuTe DSL / UMMA MQA Scorers`, `Two-Level block_max32`, `Cross-Rank & Draft Reuse`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: adds stream sync overhead when batches are tiny (`<= 1..2` reqs) or SMs are already full.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -28,6 +28,8 @@ Organizes sparse indexer keys into 4-token pooled states (`kpool`) or ahead-of-t
   - **4× Smaller Index Pool (`kpool=4`) & Coalesced Context (`k2q` CSR)**: Grouping 4 KV tokens per index vector cuts indexer scoring compute & bandwidth by 4×; AOT reverse `k2q` CSR converts scattered sparse KV gathers into sequential page reads.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Coarser Selection Granularity & AOT CSR Build Cost**: `kpool=4` forces 4-token selection blocks (slight sparsity loss if attention is spiky); `k2q` CSR adds host/GPU pre-pass cost suited to prefill (`M >= 65`).
+- **Composable With**: `kpool=4` composes with `Fused kpool_select` & `Query-Group Union Sparse MLA`; `k2q CSR` composes with `Small-K Group-Bound Select` (`M >= 65` prefill)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `kpool=4` is exclusive with `1-token` Top-K (`K=2048` DSA/CSA2); `k2q CSR` prefill is exclusive with `16-CTA` decode (`M <= 128`).
 
 ## Target Adoption & Active Shape Ranges
 

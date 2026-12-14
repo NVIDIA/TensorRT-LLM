@@ -31,6 +31,8 @@ Places routed experts alternatingly across SM107 Rubin dual-die HBM stacks or sh
   - **Local HBM Stack Bandwidth on Rubin SM107**: Alternating experts or splitting expert `N` columns across SM107's two HBM stacks keeps expert weight reads off the inter-die fabric.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Weight Layout Re-Sharding & Small-M Limit**: Split-N (`local_moe`) narrows per-die `N` tiles (capping `M <= 8` in `m3_1`), and die-aware placement is specific to SM107 dual-die GPUs.
+- **Composable With**: `Die-Local Tile Claim`, `Persistent Small-M MoE / FC12`, `MEGAMOE_CUTEDSL` (`dep16`), `Grouped Weight Packing`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (weight placement): `Uniform Cross-Die Expert Pool` (`SM100/103/120` or non-sharded `SM107`).
 
 ## Target Adoption & Active Shape Ranges
 

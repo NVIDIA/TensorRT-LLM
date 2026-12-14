@@ -49,6 +49,8 @@ Boosts L2 cache hit rate on paged KV / index-K reads and computes DeepGEMM/spars
   - **Warms Sparse Pages in L2 & Deduplicates Schedule Metadata**: Index-K/KDA L2 prefetch hides initial pointer-chasing latency; broadcasting one `csa2_consumer_schedule` eliminates redundant metadata passes across sharing layers.
 - **Limitations, Resource Costs & Prerequisites**:
   - **L2 Eviction & Cross-Layer Coupling**: Prefetching beyond ~`16..32` rows crowds out active cache lines; shared schedules assume uniform page sharing across the layer group.
+- **Composable With**: `PDL Early Trigger`, `Cross-Rank & Draft Indexer Reuse`, `Compressed KV / NVFP4 Index-K`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Resource-Budget Contention`: index-K/KDA L2 prefetch helps only at `M <= 16..32` before competing for L2 lines.
 
 ## Target Adoption & Active Shape Ranges
 

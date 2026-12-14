@@ -28,6 +28,8 @@ Eliminates full-score-matrix scans or multi-kernel Top-K -> expand -> compact la
   - **Eliminates `[M, C]` Score Materialization**: Two-level `block_max32` prunes 32-token blocks before fine scoring; fusing `Top-K + kpool_expand + compact + forced_windows` keeps intermediate indices in SMEM/registers.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Tight Kernel Coupling & Width Limits**: Fused `kpool_select` ties scoring/window policy/compaction into one Triton/CuTe kernel capped at `width <= 32800` pools.
+- **Composable With**: `CuTe DSL / UMMA Scorers`, `Self-Sampling GVR / Radix Top-K`, `Ascending Key-Order Remap`, `kpool=4`, `Static Forced Windows`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: standalone decoupled `cute_dsl_indexer_topk_decode` without fused expand/window/remap.
 
 ## Target Adoption & Active Shape Ranges
 

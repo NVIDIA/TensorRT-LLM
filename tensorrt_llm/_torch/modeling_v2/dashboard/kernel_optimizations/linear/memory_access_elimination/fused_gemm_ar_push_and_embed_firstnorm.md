@@ -57,6 +57,8 @@ Eliminates local intermediate HBM buffers by pushing `o_proj`/shared-down GEMM o
   - **Removes Layer-0 Embedding Buffer (`Embed+FirstNorm`)**: Computes RMSNorm directly on gathered embedding vectors in registers at low `M`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **`O(M * TP)` Wire Amplification & Split-K/PDL Constraints**: One-shot peer multicast saturates NVLink once `M` grows past `8..48` (`TP`-dependent); requires `split <= 4` reduced to 1 owner CTA and strict `"output_safe"` PDL release + parity pre-load (`PO_EARLY_PARITY`).
+- **Composable With**: `AR_PUSH`: `tcgen05 Decode GEMV` (`split <= 4`), `BF16 Split-K`, `Swap-AB` (`lamport_push_gemm`), `PDL` (`"output_safe"`), `Lamport Finish / AttnRes`; `Embed+FirstNorm`: Layer-0 QKV `Epilogue Pre-Quant` / `SLOT`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `AR_PUSH` is exclusive with `Attn-DP/DEP` (`attn_tp=1`, no AR) and with `Two-Shot ReduceScatter` / `Pure-IPC SP Ring` at large `M`; `Embed+FirstNorm` is exclusive with separate `mHC` Layer-0 setup.
 
 ## Target Adoption & Active Shape Ranges
 

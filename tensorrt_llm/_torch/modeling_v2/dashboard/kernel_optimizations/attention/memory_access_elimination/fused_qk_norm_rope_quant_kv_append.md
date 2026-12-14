@@ -28,6 +28,8 @@ Eliminates intermediate HBM reads/writes between QKV projection, per-head QK RMS
   - **Eliminates `[M, H, D]` Pre-Attention HBM Traffic**: Chaining QK-Norm, RoPE, KV/Q quantization, and paged cache append avoids 2–3 full-sequence HBM writes/reads per layer.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Per-Head SMEM/Warp Coupling**: Mixing RoPE pair rotations (`2p, 2p+1`), per-head RMS reductions, and paged KV indirection raises kernel complexity and requires exact cache layout contracts.
+- **Composable With**: `Compressed KV / SSM Pools`, `Precomputed RoPE Tables`, `PDL Early Trigger`, `Epilogue Pre-Quant`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: separate `catalog/attention/fused_qk_norm_rope` + `mla_rope_generation`; `Resource-Budget Contention`: `qkvFrontSm107` / `PR_ON` sandwich caps `M <= 8`.
 
 ## Target Adoption & Active Shape Ranges
 

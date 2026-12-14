@@ -28,6 +28,8 @@ Restructures verify/index key layouts to cut indexer HBM reads: sharing one bloc
   - **2×–4× Indexer Memory Compression & Verify Deduplication**: `NVFP4 index-K` halves key bandwidth; `kpool=4` shrinks score width 4×; `split_rows` lets MTP verify tokens share 1 request block table read.
 - **Limitations, Resource Costs & Prerequisites**:
   - **4-Bit Indexer Accuracy & Remap Logic**: NVFP4 index-K needs group-16 calibration and inline dequant; `kpool=4` couples selection to 4-token blocks.
+- **Composable With**: `CuTe DSL / UMMA MQA Scorers`, `Small-K Group-Bound Select` (`NVFP4 index-K`), `Fused kpool_select`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same index-K pool): standard 1-token `FP8` index-K without `kpool` or `split_rows`.
 
 ## Target Adoption & Active Shape Ranges
 

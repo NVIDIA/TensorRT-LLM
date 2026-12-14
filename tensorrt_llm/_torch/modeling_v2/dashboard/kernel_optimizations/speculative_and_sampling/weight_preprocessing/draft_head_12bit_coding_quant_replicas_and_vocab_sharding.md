@@ -23,6 +23,8 @@ Packs BF16 draft heads into 12-bit lossless fragments, generates MXFP8/NVFP4 dra
   - **25%–50% Draft-Head Bandwidth Cut & Zero Runtime Sharding**: `12-bit`, `MXFP8`, and `NVFP4` draft-head replicas shrink `M <= 8` streaming bandwidth; pre-sharding `[V/TP, H]` and slicing MTP `eh_proj` aligns weights at load.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Extra VRAM Weight Copies & Round-Trip Checks**: Storing quantized draft-head replicas duplicates weights in VRAM; `12-bit` coding requires lossless round-trip verification at load.
+- **Composable With**: `Vocab-Sharded Verify`, `12-Bit LM Head Coding`, `One-Launch Markov Chain`, `spec_step_fold`, `In-Forward MTP`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same draft-head tensor): `12-bit BF16` vs. `MXFP8` vs. `NVFP4` replicas.
 
 ## Target Adoption & Active Shape Ranges
 

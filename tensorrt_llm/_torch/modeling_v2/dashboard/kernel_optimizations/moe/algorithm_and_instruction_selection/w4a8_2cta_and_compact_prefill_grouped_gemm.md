@@ -32,6 +32,8 @@ Uses Blackwell 2-CTA (`tcgen05` `cta_group::2`) W4A8 (`MXFP4 x MXFP8`) grouped G
   - **2-CTA Tensor Core Sol & Compact Bucket Packing**: `cta_group::2` boosts MXFP4 (`W4A8`) Tensor Core throughput while compact `M128`/`M256` tiles cut empty token-slot MMA compute in prefill (`M >= 65..12288`).
 - **Limitations, Resource Costs & Prerequisites**:
   - **High M Threshold & Tile Quantization Waste at Low M**: 2-CTA/M256 tiles waste MMA slots when experts get `< 64..128` tokens, and `W4A8` requires aligned E4M3/UE8M0 scales.
+- **Composable With**: `Fused MoE FC1`, `Selective Output Zeroing`, `MegaMoE Bucket / LINEAR Scale`, `aux_stream Shared Expert`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same MoE call): `Persistent Small-M MoE / FC12` (`M <= 8..64`), `MEGAMOE_CUTEDSL` (`DEP` decode).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -29,6 +29,8 @@ Gathers sharded `[M, V/TP]` BF16 logits directly into coalesced `[M, V]` FP32 fu
   - **Eliminates Intermediate `[M, V]` BF16 Gather Buffer**: Gathering `[M, V/TP]` BF16 shards directly into `[M, V]` FP32 buffers via multicast NVLink cuts 1 `[M, V]` HBM write+read and 1 cast launch.
 - **Limitations, Resource Costs & Prerequisites**:
   - **`4×` FP32 Network/Write Scaling at High `M`**: Writing FP32 directly over large `V` saturates bandwidth once `M` grows past `~32..64`, where vocab-sharded sampling (`argmax`/Gumbel) avoids gathering `[M, V]` entirely.
+- **Composable With**: `Multi-CTA Softmax & Deterministic Top-P`, `One-Shot Lamport / Multicast`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same sampling step): `Vocab-Sharded Verify & Gumbel-Max Sampling` (`M <= 48`, skips `[M, V]` AllGather completely).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -30,6 +30,8 @@ Executes lagged post-mapping, Sinkhorn normalization, pre-mapping collapse, and 
   - **Single Mega-Kernel Sinkhorn + Norm Execution**: DeepGEMM compiles post-map, Sinkhorn, pre-map collapse, and RMSNorm into one persistent kernel per K bucket, removing 4+ kernel launches.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Warmup JIT/Compile Cost per K Bucket**: Requires explicit `hc_mega_boundary.prime()` during warmup for every K bucket on SM100/103 (`!sm107`/`!sm120`).
+- **Composable With**: `4-Stream [T, 4, H] Layout`, `Lagged Post+Sinkhorn+Pre+Norm Fusion`, `Packed mHC Mixers`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same mHC boundary): `CUDA-Core FP32 Mixer` (`mhc_gemm_sqrsum`), `Lagged mHC on aux_stream` (when split into separate ops), `SM107` / `SM120` targets.
 
 ## Target Adoption & Active Shape Ranges
 

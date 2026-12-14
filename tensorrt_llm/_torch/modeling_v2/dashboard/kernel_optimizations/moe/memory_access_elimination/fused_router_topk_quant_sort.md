@@ -31,6 +31,8 @@ Eliminates intermediate router-logit and quantized-activation round-trips by com
   - **Collapses 4 Memory-Bound Prologue Ops into 1 Kernel**: Eliminates `[M, E]` router logit and `[M, H]` quantized activation HBM writes by computing sigmoid/bias, Top-K, `moe_sort`, and NVFP4/MXFP8 quant in registers/SMEM.
 - **Limitations, Resource Costs & Prerequisites**:
   - **SMEM/Register Pressure & Fixed `E` / `Top-K` Templates**: Register-resident sorting ties the kernel to specific `(E, top_k)` shapes (e.g. `256/8` or `896/16`) and can spill once `M` grows large.
+- **Composable With**: `Persistent Small-M MoE`, `MEGAMOE_CUTEDSL`, `LINEAR` Activation Scale Contract, `NVFP4 Global Scale Folding`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same routing+quant boundary): `Fused MoE Front` (`moe_front`), `Hoisted Router on o_proj`, `Precision-Tiered Router` + separate `fp4_quantize`/`mxfp8_quantize`.
 
 ## Target Adoption & Active Shape Ranges
 

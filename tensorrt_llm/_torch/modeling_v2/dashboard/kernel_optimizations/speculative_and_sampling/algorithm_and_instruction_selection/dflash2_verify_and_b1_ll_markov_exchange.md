@@ -28,6 +28,8 @@ Executes DFlash2 candidate tree selection and verification via dedicated CuTe DS
   - **Block-Parallel Spec Verify & Register-Resident `B=1` Markov**: `DFlash2` verifies `3..7` draft tokens in one fused grid (`M <= 224`); `B=1` LL embeds termination flags inside payload (`0` extra comm round-trips).
 - **Limitations, Resource Costs & Prerequisites**:
   - **Draft-Family Specialization**: `DFlash2` and `B=1` LL flags apply strictly to their respective draft architectures and small batch sizes.
+- **Composable With**: `DFlash2`: `DFlash2 Sliding Rings`, `DFlash2 Conv Fusions`, `Vocab-Sharded Verify`; `B=1 LL`: `One-Launch Markov Chain`, `12-Bit Draft Head`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (draft method): `Eagle3` / `MTP-Eagle` (`In-Forward MTP`), `Multi-CTA Top-P` (when greedy/verify differs).
 
 ## Target Adoption & Active Shape Ranges
 

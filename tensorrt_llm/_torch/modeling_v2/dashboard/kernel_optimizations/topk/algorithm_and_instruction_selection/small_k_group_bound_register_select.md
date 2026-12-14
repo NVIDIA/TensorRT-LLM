@@ -30,6 +30,8 @@ Selects ascending Top-16 block indices using a 384-thread CTA (`12` warps, multi
   - **Zero Global Histogram Passes for `K=16`**: Holding `4–24` block scores per thread in registers across 384 threads prunes `129..9216` blocks via 16-group upper bounds in a single kernel launch.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Hard `K_select` & Block-Count Ceiling**: Breaks down if `K_select` grows past ~`16..32` or block count exceeds `9216` (register spill / thread item overflow).
+- **Composable With**: `NVFP4 Index-K`, `PDL early_trigger`, `Reverse k2q CSR` (prefill), `Static Forced Windows` (`init_blocks`/`local_blocks`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `Large-K (512/2048) GVR / Radix Top-K`. `Resource-Budget Contention`: `384`-thread register storage limits `K=16` and `blocks <= 9216`.
 
 ## Target Adoption & Active Shape Ranges
 

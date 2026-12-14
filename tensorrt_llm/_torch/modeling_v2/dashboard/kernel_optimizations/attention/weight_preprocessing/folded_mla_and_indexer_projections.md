@@ -22,6 +22,8 @@ Concatenates separate checkpoint projection weights (`kv_a_proj_with_mqa + wk + 
   - **Single GEMM Input Read Across Attention + Indexer + KDA**: Concatenating weights (`kv_a+wk+wp`, `q_b+wq_b`, `[q,k,v,g]`) reads `[M, H]` once and cuts launch count; folding `gamma` into `q_b` skips a norm multiply.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Coupled Quantization Scales & Reduced Flexibility**: Packed projections must share activation quantization format/scales and prevent running separate per-branch tactics.
+- **Composable With**: `Packed QKV+Indexer Linear Projections`, `L2 Weight Prefetch`, `Fused KDA Recurrence`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `Multi-Stream QKV / Indexer Forks` (cannot run separate streams when `qkva + indexer` or `q_b + wq_b` weights are concatenated into one GEMM).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -32,6 +32,8 @@ Overlaps shared-expert computation with routed MoE execution via `aux_stream`, f
   - **Hides Shared Expert Behind Routed MoE Wave Tails**: Executing the shared expert on `aux_stream` (or dedicated `28`-SM Green Context partition alongside `184`-SM routed MoE) fills idle SMs left by routed expert wave tails (`M = 33..512+`).
 - **Limitations, Resource Costs & Prerequisites**:
   - **SM Contention at Low `M` & Stream Sync Overhead**: At tiny `M` (`<= 32`), cross-stream event sync or SM sharing can hurt routed/shared latency (`se_side` helps specifically at `65..128` wave tail; `T >= 512` in `glm5_next`).
+- **Composable With**: `W4A8 / CUTEDSL Grouped GEMM`, `Precision-Tiered Router` (`corun_band` `33..64`), `FC1 L2 Prefetch`, `Async Engram Overlap`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (shared expert execution): `Fused MoE Front` / `Inline Shared+Routed Tail` (where shared expert is folded directly into MoE main/tail kernels). `Resource-Budget Contention`: `se_side` (`184/28` SM Green Context) contends with `M <= 32` low-occupancy kernels or `Hoisted Router`.
 
 ## Target Adoption & Active Shape Ranges
 

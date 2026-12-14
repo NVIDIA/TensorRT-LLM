@@ -22,6 +22,8 @@ Merges separate `w1` (gate) and `w3` (up) NVFP4 global weight scales into a sing
   - **Single Unified Scale Multiply in FC1 MMA**: Folding separate `w1` (gate) and `w3` (up) global scales at load eliminates per-half scale lookups/rescaling inside FC1 kernels.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Dynamic-Range Compression Risk**: Assumes `w1` and `w3` global scales are compatible without losing precision when unified onto a single exponent/scale.
+- **Composable With**: All `NVFP4` MoE runners (`fp4_block_scale_moe_runner`, `MEGAMOE_CUTEDSL`, `Fused MoE FC1`, `Persistent FC12`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: applies strictly to `NVFP4` experts (irrelevant to `MXFP4` / `FP8` experts).
 
 ## Target Adoption & Active Shape Ranges
 

@@ -30,6 +30,8 @@ Routes `K=2048` / `K=512` Top-K across self-sampling GVR (deterministic or heuri
   - **Single-Pass GVR Eliminates 4-Pass Radix Traffic**: On long, 16B-aligned rows (`C >= 16K`), Self-Sampling GVR picks `K=2048` thresholds in 1–2 streaming reads rather than 4 global Radix histogram passes.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Alignment/Tie Fallback & Short-Width Overhead**: Non-16B-aligned strides, short widths (`<= 8192`), or deterministic tie constraints still force fallback to 4-pass Radix.
+- **Composable With**: `CuTe DSL / UMMA MQA Scorers`, `Ascending Key-Order Remap`, `Two-Level block_max32 / kpool_select`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same selection call): `Distributed Key-Sharded Histogram Top-K` (`glm_moe_dsa/ll`), `Small-K Group-Bound Register Select` (`K=16`).
 
 ## Target Adoption & Active Shape Ranges
 

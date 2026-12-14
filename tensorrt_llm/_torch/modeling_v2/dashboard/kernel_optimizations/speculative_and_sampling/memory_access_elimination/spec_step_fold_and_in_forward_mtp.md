@@ -49,6 +49,8 @@ Eliminates inter-step host/kernel round-trips by folding sampler scatter + next-
   - **Eliminates Host-Python Round-Trips Between Target & Draft**: `spec_step_fold` merges LM-head + verify + accept + draft slice into one tail; `Glm5NextMtpStep` executes the full 3-draft MTP loop inside C++ `StepProgram`.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Engine `SpecWorker` Bypass & Draft Topology Lock-In**: Moving draft execution inside `forward` bypasses generic `SpecWorker` hooks and binds C++ control flow to fixed `draft_len` (`<= 3` or `<= 7`).
+- **Composable With**: `spec_step_fold` composes with `Vocab-Sharded Verify`, `dspark_tailfork`, `Multi-CTA Top-P`; `In-Forward MTP` composes with C++ `StepProgram` (`gemv_tma`, `mla_ts`, `kda.cu`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `spec_step_fold` vs. `In-Forward MTP` vs. stock Python `SpecWorker` post-step loop.
 
 ## Target Adoption & Active Shape Ranges
 

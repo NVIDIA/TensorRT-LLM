@@ -23,6 +23,8 @@ Pre-allocates symmetric NVLink/multicast arenas and exchanges IPC handles once a
   - **Zero Per-Step IPC Handle/Hash Overhead**: Exchanging IPC/multicast handles and building Engram prime-hash tables once at init removes runtime handle lookups and dynamic allocations.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Static Memory Reservation**: Pre-carves fixed-capacity IPC arenas at startup regardless of runtime batch size.
+- **Composable With**: `Pure IPC Ring`, `Lamport AR`, `Async Engram Peer Exchange`, `Folded Hoist Router` (`tp4c1`)
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: dynamic per-step workspace allocation or runtime-only handle resolution.
 
 ## Target Adoption & Active Shape Ranges
 

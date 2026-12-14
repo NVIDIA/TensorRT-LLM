@@ -37,6 +37,8 @@ Merges dense MLP or MoE shared-expert `gate_up_proj` GEMM with gated SiLU/SiTU a
   - **Eliminates Wide `[M, 2I]` HBM Round-Trip**: Keeping `gate` and `up` products in registers/SMEM removes massive `[M, 2*17408]` BF16 writes + reads + re-quantization in prefill (`M >= 41`/`65`) and cuts 1 launch + dependency hop in decode (`M <= 64`).
 - **Limitations, Resource Costs & Prerequisites**:
   - **Row-Interleaved Weight Constraint & Tile Floor**: Requires load-time interleaving of `gate` and `up` weights matching accumulator lane pairs; W4A4 epilogue fusion (`qwen3_5`) loses to W4A16 Marlin below `M=41`, and `dspark_draft_mlp` (`M=14`) costs an extra `78 MB/layer` interleaved copy.
+- **Composable With**: `Epilogue Pre-Quant` (`nvfp4_gate_up_swiglu_nvfp4`, `cute_dsl_dense_up_swiglu_mxf8`), `BF16 Split-K` (`splitk_situ`), `Inline PTX Quant`, `Runtime Activation Swizzle`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same MLP stage): `Separate gate_up + flashinfer_silu_and_mul`, `W4A16 Marlin` (`M <= 40` in `qwen3_5`), `SwiGLU-in-down_proj-Prologue` (`k3_ctm_gemv_swiglu`, `m3_mx_gemv` prologue).
 
 ## Target Adoption & Active Shape Ranges
 

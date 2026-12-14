@@ -28,6 +28,8 @@ Stores drafter context latents in sliding-window rings inside unified KV manager
   - **Zero-Copy Draft Arenas & Rotating Draft KV Pages**: Rotating `DFlash2` rings, Helix draft pages, and `TAILFOLD` (`MEMCPY86K`) zero-copy arenas eliminate host/D2D page-table and tensor staging copies.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Static Draft Buffer Footprint & Max DraftLen Limits**: Pre-allocates ring/arena memory for max `draft_len <= 7` and assumes fixed speculative step geometries.
+- **Composable With**: `DFlash2 Block Verify`, `Helix CP MLA`, `One-Launch Markov Chain`, `spec_step_fold`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: standard engine `SpecWorker` dynamic draft KV page copies.
 
 ## Target Adoption & Active Shape Ranges
 

@@ -53,6 +53,8 @@ Fuses MoE latent projection + routing + shared `gate_up` (`moe_front`) or FC1 to
   - **Zero Unquantized `[M * topk, 2I]` HBM Traffic**: Packing `[router; latent_down]` (`moe_front`) eliminates duplicate input reads; fusing `gather + FC1 + SwiGLU/SiTU + requant` keeps `[M * topk, 2I]` intermediates on chip.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Strict Latent/SMEM Caps & Lower Epilogue Occupancy**: `moe_front` applies only to Latent MoE (`kimi_k31`/`kimi_k3_vl`) at `M <= 16..32`; fused FC1 requant increases register pressure in the MMA epilogue.
+- **Composable With**: `moe_front` composes with `Persistent Small-M MoE` / `FC1` (`M <= 16..32`); `Fused MoE FC1` composes with `W4A8 / CUTEDSL Grouped GEMM`, `Selective Row Zeroing`, `NVFP4 Scale Folding`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive`: `moe_front` is exclusive with standalone `Fused Router+TopK+Quant` and `aux_stream Shared Expert`; `Fused MoE FC1` is exclusive with `MEGAMOE_CUTEDSL` (`FC1+FC2` single kernel) and `Persistent FC12`.
 
 ## Target Adoption & Active Shape Ranges
 

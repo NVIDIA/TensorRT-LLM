@@ -62,6 +62,8 @@ Absorbs upstream and downstream memory-bound stages directly into low-M `tcgen05
   - **Multi-Stage Kernel Consolidation**: Collapses 2–5 sequential memory-bound kernels (`AR+Norm+Quant` + `GEMV` + `RoPE+KV`/`Lamport`/`x_slab`) into a single CTA lifetime, keeping tiny `[M, K]` activations inside SMEM/TMEM.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Severe SMEM/Register Cap & Rigid Model Coupling**: Activation + producer/Lamport state in SMEM limits batch size strictly (`M <= 8..32`), lowers occupancy, and tightly binds kernel code to specific Attention head layouts, `x_slab` rings, or dual-source structures.
+- **Composable With**: `TMEM split_acc` (`k3_sandwich_tail`), `st.async` (`k3_sandwich`, `qkvFrontSm107`), `nacc`, `AR_PUSH` (`PR_ON` / `x_slab`), `m3_prequant.SLOT`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same pipeline slice): standalone `Add+RMSNorm+Quant`, `Two-Shot AllReduce`, `Large-M Persistent / Swap-AB GEMM`. `Resource-Budget Contention`: holding norm/Lamport/producer state in SMEM/TMEM strictly caps `M <= 8..32`.
 
 ## Target Adoption & Active Shape Ranges
 

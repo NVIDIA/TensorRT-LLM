@@ -47,6 +47,8 @@ Fuses residual add + RMSNorm/Gemma-RMSNorm with NVFP4/MXFP8 quantization, or eva
   - **Removes `[M, H]` Norm-to-Quant & Transpose Passes**: Fusing `Add+RMSNorm+Quant` writes `128x4`/`R128c4`/`LINEAR` scales directly without storing BF16; token-major gated norm avoids `[heads, T, D]` transposes.
 - **Limitations, Resource Costs & Prerequisites**:
   - **Inline PTX Bit-Parity & Scale Format Binding**: Requires exact `rcp.approx.ftz`/`cvt` bit parity with `fp4_quantize`/`mxfp8_quantize` and commits to Dense vs. MoE scale layout inside the norm kernel.
+- **Composable With**: `Epilogue Pre-Quant` (`_nvfp4_triton`, `rubin_mxfp8_epilogue`), `Runtime Activation Swizzle` (`128x4`/`R128c4`) or `LINEAR` MoE scale, `PDL Early Trigger`, `Fused KDA/GDN Recurrence`
+- **Slot-Exclusive / Resource-Contention Conflicts**: `Slot-Exclusive` (same boundary): `W4A16/W8A16` (below `M=33` in `qwen3_5` keeps BF16), `Sandwich Forward` (`split_acc` folds norm into GEMV), standalone `catalog/norm` + `catalog/quantization`.
 
 ## Target Adoption & Active Shape Ranges
 
