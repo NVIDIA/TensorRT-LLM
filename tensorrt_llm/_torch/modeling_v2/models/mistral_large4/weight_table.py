@@ -928,7 +928,6 @@ class MistralLarge4Weights(ABC):
         the MoE runner's layout, so a second `load` starts again from the stored bytes.
         """
         core = model.model
-        manifest = self.manifest(core)
         consumed: set = set()
 
         def fill(param, ckpt, entry, index, transform, shard) -> None:
@@ -948,25 +947,30 @@ class MistralLarge4Weights(ABC):
             dst.copy_(src, non_blocking=True)
             consumed.update(_keys(ckpt))
 
-        assert set(manifest.keys()) == set(core.w.keys()), (
-            "manifest/parameter drift",
-            sorted(set(manifest.keys()) ^ set(core.w.keys()))[:12],
-        )
-        d = self.dims(core)
-        plan = [
-            (core.w[param_key], ckpt, index, transform, shard)
-            for param_key, sources in manifest.items()
-            for ckpt, index, transform, shard in sources
-        ]
-        plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
-        scalar_keys = _expert_scalar_keys(d)
-        local_comm = _local_shard_comm(core)
+        # Coordinate node-local ranks only when called with explicit shard files (`load_checkpoint`);
+        # dictionary-backed `load_weights` calls remain independent per rank.
+        local_comm = _local_shard_comm(core) if shards is not None else None
         local_rank = local_comm.Get_rank() if local_comm is not None else 0
         local_size = local_comm.Get_size() if local_comm is not None else 1
         pre_err: Exception | None = None
+        d = None
+        scalars: dict = {}
         streamed = []
         by_file: dict[str, list] = collections.defaultdict(list)
         try:
+            manifest = self.manifest(core)
+            assert set(manifest.keys()) == set(core.w.keys()), (
+                "manifest/parameter drift",
+                sorted(set(manifest.keys()) ^ set(core.w.keys()))[:12],
+            )
+            d = self.dims(core)
+            plan = [
+                (core.w[param_key], ckpt, index, transform, shard)
+                for param_key, sources in manifest.items()
+                for ckpt, index, transform, shard in sources
+            ]
+            plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
+            scalar_keys = _expert_scalar_keys(d)
             for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
                 assert key in weights, f"checkpoint key missing: {key}"
             if shards is None:
@@ -993,22 +997,18 @@ class MistralLarge4Weights(ABC):
                 raise
             pre_err = exc
         if local_comm is not None:
-            _sync_local_error(local_comm, local_rank, pre_err, "checkpoint scalar loading")
-        shard_names: list[str] = []
-        if local_comm is not None:
-            gathered_shards = local_comm.allgather(list(by_file) if shards is not None else None)
-            if any(names is None for names in gathered_shards):
-                shards = None
-            else:
-                shard_names = sorted({n for names in gathered_shards for n in names})
-        elif shards is not None:
-            shard_names = sorted(by_file)
+            _sync_local_error(local_comm, local_rank, pre_err, "checkpoint preflight")
         if shards is None:
             for param, ckpt, index, transform, shard in streamed:
                 fill(param, ckpt, weights[ckpt], index, transform, shard)
         else:
             directory, _ = shards
             on_device = model.lm_head.weight.device.type == "cuda"
+            shard_names = (
+                sorted({n for names in local_comm.allgather(list(by_file)) for n in names})
+                if local_comm is not None
+                else sorted(by_file)
+            )
             for name in shard_names:
                 fpath = directory / name
                 _warm_shard(fpath, local_rank, local_size)

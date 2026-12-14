@@ -1126,6 +1126,10 @@ def test_warm_shard_stripes_cover_file_without_overlap(tmp_path, monkeypatch):
             start, end = WT._warm_shard_stripe(size, r, local_size)
             assert start == cursor
             assert start <= end <= size
+            if 0 < start < size:
+                assert start % WT._WARM_STRIPE_ALIGN == 0
+            if 0 < end < size:
+                assert end % WT._WARM_STRIPE_ALIGN == 0
             cursor = end
         assert cursor == size
 
@@ -1144,6 +1148,7 @@ def test_warm_shard_stripes_cover_file_without_overlap(tmp_path, monkeypatch):
     current_rank = 0
     seeks: dict[int, list[tuple[int, int]]] = {r: [] for r in range(local_size)}
     reads: dict[int, list[tuple[int, int]]] = {r: [] for r in range(local_size)}
+    requested: dict[int, list[int]] = {r: [] for r in range(local_size)}
     short_read_injected = False
 
     def _open(p, flags, *a, **kw):
@@ -1168,6 +1173,7 @@ def test_warm_shard_stripes_cover_file_without_overlap(tmp_path, monkeypatch):
         if fd not in target_fds:
             return real_readv(fd, buffers)
         pos = target_fds[fd]
+        requested[current_rank].append(sum(len(b) for b in buffers))
         buf = buffers[0]
         if not short_read_injected and current_rank == 1 and len(buf) > short_read_bytes:
             n = real_readv(fd, [buf[:short_read_bytes]])
@@ -1192,8 +1198,7 @@ def test_warm_shard_stripes_cover_file_without_overlap(tmp_path, monkeypatch):
         assert seeks[r] == [(start, os.SEEK_SET)]
         assert reads[r][0][0] == start
         assert reads[r][-1][1] == end
-        if end - start > chunk_bytes:
-            assert len(reads[r]) >= 2
+        assert requested[r] == [min(chunk_bytes, end - s) for s, _ in reads[r]]
         all_spans.extend(reads[r])
     assert short_read_injected
 
@@ -1288,13 +1293,15 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
     """A failure on one local rank during scalar reading or shard reading reaches the collective
     error sync so healthy sibling ranks exit instead of blocking."""
     ck = _tiny_checkpoint(4)
-    _write_shards(ck, tmp_path)
-    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
-    assert len(shard_names) >= 2
-    fail_shard = shard_names[0]
+    keys = sorted(ck)
+    mid = len(keys) // 2
+    fail_shard = "consolidated-00001-of-00002.safetensors"
+    other_shard = "consolidated-00002-of-00002.safetensors"
+    weight_map = {k: (fail_shard if i < mid else other_shard) for i, k in enumerate(keys)}
 
     local_size = 2
     barrier = threading.Barrier(local_size, timeout=5.0)
+    stop = threading.Event()
     slots: list[object] = [None] * local_size
 
     class _SharedLocalComm:
@@ -1317,24 +1324,41 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
             barrier.wait()
             return gathered
 
+    class _FakeSafeOpen:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def get_slice(self, key: str):
+            if stop.is_set():
+                raise RuntimeError("test aborted")
+            return ck[key]
+
     comms = [_SharedLocalComm(r) for r in range(local_size)]
     tls = threading.local()
     warmed = [False] * local_size
     dropped: list[tuple[int, str]] = []
     drop_lock = threading.Lock()
     real_read_scalars = WT._read_scalars
-    real_open = WT.safe_open
 
-    def _read_scalars(keys, weights, shards):
+    def _read_scalars(scalar_keys, weights, shards):
+        if stop.is_set():
+            raise RuntimeError("test aborted")
         if fail_stage == "scalars" and getattr(tls, "rank", None) == 1:
             raise OSError("simulated scalar read error")
-        return real_read_scalars(keys, weights, shards)
+        return real_read_scalars(scalar_keys, weights, shards)
 
     def _warm(path, r, _s):
+        if stop.is_set():
+            raise RuntimeError("test aborted")
         if Path(path).name == fail_shard:
             warmed[r] = True
 
-    def _open(path, *a, **kw):
+    def _open(path, *_a, **_kw):
+        if stop.is_set():
+            raise RuntimeError("test aborted")
         if (
             fail_stage == "shard"
             and getattr(tls, "rank", None) == 1
@@ -1342,13 +1366,14 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
             and warmed[1]
         ):
             raise OSError("simulated shard read error")
-        return real_open(path, *a, **kw)
+        return _FakeSafeOpen()
 
     def _drop(path):
         with drop_lock:
             dropped.append((tls.rank, Path(path).name))
 
     monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
+    monkeypatch.setattr(WT, "checkpoint_shards", lambda _d: (tmp_path, weight_map))
     monkeypatch.setattr(WT, "_read_scalars", _read_scalars)
     monkeypatch.setattr(WT, "_warm_shard", _warm)
     monkeypatch.setattr(WT, "safe_open", _open)
@@ -1372,13 +1397,15 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
             t.join(timeout=10.0)
             assert not t.is_alive(), f"worker thread deadlocked during {fail_stage} failure"
     finally:
+        stop.set()
+        barrier.abort()
         for t in threads:
             if t.is_alive():
-                barrier.abort()
-                t.join(timeout=2.0)
+                t.join(timeout=5.0)
+            assert not t.is_alive()
 
     expected_msg, expected_context, expected_dropped = {
-        "scalars": ("simulated scalar read error", "checkpoint scalar loading", []),
+        "scalars": ("simulated scalar read error", "checkpoint preflight", []),
         "shard": ("simulated shard read error", f"loading shard {fail_shard}", [(0, fail_shard)]),
     }[fail_stage]
 
