@@ -61,6 +61,8 @@ def test_build_receives_the_flag_and_announces_after_the_upload() -> None:
     announce = build_or_cache.index("announceTestBuild(pipeline)")
     assert upload < announce
     assert "if (key == TEST_BUILD_KEY) {" in build_or_cache[upload:announce]
+    # An announcement in a catch or finally block would also follow a failed upload.
+    assert not re.search(r"\b(try|catch|finally)\b", build_or_cache[upload:announce])
     assert "(TEST_BUILD_KEY): [LLM_DOCKER_IMAGE] + prepareLLMBuild(" in BUILD
 
 
@@ -71,6 +73,11 @@ def test_tests_start_on_the_marker_or_when_the_build_ends() -> None:
     assert "announced = x86TestBuildAnnounced()\n" in track
     assert "return announced || buildState.done\n" in track
     assert 'if (announced || buildState.status == "SUCCESS") {' in track
+    # The marker and a successful build start the single-GPU tests, not the infra-incomplete stage.
+    launch = track[track.index('if (announced || buildState.status == "SUCCESS") {') :]
+    assert launch.index("runTests(false)") < launch.index(
+        '} else if (buildState.status == "UNSTABLE") {'
+    )
     # The tests decide on what the wait saw: reading the description again could miss a
     # marker that a rewrite dropped, and skip the tests while the build still runs.
     tests_branch = track[track.index('"x86_64 tests": {') :]
