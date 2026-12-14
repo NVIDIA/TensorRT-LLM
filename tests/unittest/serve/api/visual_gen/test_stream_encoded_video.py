@@ -20,10 +20,13 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tensorrt_llm.media import encoding
 from tensorrt_llm.serve import openai_video_routes as routes
+from tensorrt_llm.visual_gen.params import VisualGenParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -347,3 +350,42 @@ def test_a_format_other_than_mp4_is_refused_and_removed(tmp_path) -> None:
         asyncio.run(routes._move_stream_encoded_video(output, tmp_path, "video_x", "safetensors"))
 
     assert not directory.exists()
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        routes._VideoRoutesMixin.openai_video_generation_sync,
+        routes._VideoRoutesMixin.openai_video_generation_async,
+    ],
+)
+@pytest.mark.parametrize(
+    ("request_format", "expects_mp4"), [("auto", True), ("safetensors", False)]
+)
+def test_video_handler_sets_mp4_flag_before_submission(
+    handler, request_format, expects_mp4, monkeypatch
+):
+    monkeypatch.setattr(encoding, "_check_ffmpeg_available", lambda: True)
+    params = VisualGenParams()
+    # Ensure the handler writes the flag for either format.
+    params._accepts_encoded_mp4 = not expects_mp4
+    request = SimpleNamespace(format=request_format, prompt="test", response_format="file")
+    generate = Mock(side_effect=ValueError("stop after submission"))
+    server = SimpleNamespace(
+        generator=SimpleNamespace(
+            generate_async=generate,
+            extra_param_specs={},
+            executor=SimpleNamespace(
+                default_generation_params=None, extra_param_specs={}, ref_slot_specs=None
+            ),
+        ),
+        _parse_video_generation_request=AsyncMock(return_value=request),
+        _parse_visual_gen_params=AsyncMock(return_value=params),
+        _reject_disabled_path=lambda _: None,
+        create_error_response=Mock(),
+    )
+    raw_request = SimpleNamespace(state=SimpleNamespace(server_arrival_time=0))
+    asyncio.run(handler(server, raw_request))
+
+    generate.assert_called_once_with(request.prompt, params)
+    assert generate.call_args.args[1]._accepts_encoded_mp4 is expects_mp4
