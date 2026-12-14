@@ -11,12 +11,25 @@ import pickle
 import signal
 import sys
 import threading
+import traceback
 from concurrent.futures import FIRST_EXCEPTION, wait
+from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import patch
 
 import cloudpickle
 import pytest
 import torch
+from _torch.moe.megamoe_live_rows_test_utils import (
+    _DSV4_SHAPE,
+    _FUSED_SHARED,
+    _REAL_REQUESTS,
+    _REQUESTS,
+    _ROWS_PER_REQUEST,
+    _WORLD,
+    _megamoe_layer,
+    requires_blackwell,
+)
 from _torch.moe.quantize_utils import NVFP4QuantizeUtil
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
@@ -24,6 +37,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4MoE
+from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
@@ -389,11 +403,11 @@ def _run() -> None:
             for backend in backends[:2]:
                 takes = backend.routes_adaptive_in_router_staged
                 hand = backend.set_adaptive_route_launch
-                backend.routes_adaptive_in_router_staged = (
-                    lambda n, _t=takes: took.append(_t(n)) or took[-1]
+                backend.routes_adaptive_in_router_staged = lambda n, _t=takes: (
+                    took.append(_t(n)) or took[-1]
                 )
-                backend.set_adaptive_route_launch = lambda r, n, _h=hand: handed.append(n) or _h(
-                    r, n
+                backend.set_adaptive_route_launch = lambda r, n, _h=hand: (
+                    handed.append(n) or _h(r, n)
                 )
             record(True)
             separate = forward(adaptive, x, counts)
@@ -670,7 +684,7 @@ def test_mpi_pickle_isolation_and_fresh_worker_init(tmp_path) -> None:
         "from mpi4py import MPI\n"
         "fn, args = MPI.pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())\n"
         "assert 'e2e_probe' not in sys.modules\n"
-        "assert '_torch.moe.test_megamoe_adaptive_route_e2e' not in sys.modules\n"
+        "assert '_torch.moe.features.adaptive_eplb.test_megamoe_adaptive_route_e2e' not in sys.modules\n"
         "try:\n"
         "    MPI.pickle.dumps(lambda: 7)\n"
         "    raise AssertionError('MPI.pickle already configured before worker initialization')\n"
@@ -763,3 +777,104 @@ def test_a_rank_that_fails_or_hangs_ends_the_run_and_its_workers(tmp_path, fails
         if worker.poll() is None:
             worker.kill()
             worker.wait()
+
+
+if torch.cuda.is_available():
+    # The 4-GPU MoE cases' shared pool; test_moe_module queries the device when imported.
+    from _torch.moe.test_moe_module import moe_multi_gpu_executor  # noqa: F401
+
+
+# Adaptive routing with a fused shared expert
+
+
+def _adaptive_shared_worker(real_requests_by_rank: tuple) -> None:
+    try:
+        _adaptive_shared_worker_impl(real_requests_by_rank)
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        patch.stopall()
+
+
+def _adaptive_shared_worker_impl(real_requests_by_rank: tuple) -> None:
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    rows, rank = _REQUESTS * _ROWS_PER_REQUEST, mpi_rank()
+    real = real_requests_by_rank[rank]
+    requests = [SimpleNamespace(is_dummy=index >= real) for index in range(_REQUESTS)]
+    seq_lens = torch.full((_REQUESTS,), _ROWS_PER_REQUEST, dtype=torch.int32)
+    value = live_rows.forward_word(requests, num_contexts=0, seq_lens=seq_lens)
+    live = live_rows.live_row_count(value, rows)
+    word = live_rows.LiveRowWord()
+
+    def forward(layer, x, logits, value) -> torch.Tensor:
+        word.write(value)
+        with torch.inference_mode(), model_extra_attrs({live_rows.LIVE_ROW_WORD_ATTR: word}):
+            output = layer.forward(x, logits, all_rank_num_tokens=[rows] * _WORLD).clone()
+        torch.cuda.synchronize()
+        return output
+
+    with (
+        _megamoe_layer("bf16", _FUSED_SHARED) as (plain, x, logits, routing_method, _),
+        _megamoe_layer("bf16", _FUSED_SHARED, adaptive=True) as (adaptive, *_, balancer),
+    ):
+        stats = balancer.statistics(x.device)
+        stats["storage"].zero_()
+        # Whether the dispatch router maps the routes (a fused route+quant whose launch takes the
+        # adaptive route), not the separate route op, which maps and counts the same routes.
+        backend, mapped = adaptive.backend, []
+        fused = backend.try_fused_route_quant
+
+        def spy(*args, **kwargs):
+            result = fused(*args, **kwargs)
+            mapped.append(result is not None and result.routes_mapped)
+            return result
+
+        backend.try_fused_route_quant = spy
+        balancer.observe_scheduled_batch(real, True, False, lambda start, stop: (0, 0, 0))
+        got = forward(adaptive, x, logits, value)
+        balancer.observe_scheduled_batch(0, True, False, lambda start, stop: (0, 0, 0))
+        del backend.try_fused_route_quant
+        want = forward(plain, x, logits, value)
+        with torch.inference_mode():
+            routes, _ = routing_method.apply(logits)
+        picks = torch.bincount(routes[:live].long().flatten(), minlength=_DSV4_SHAPE[0]).float()
+        # Every rank runs the forwards below whatever it found: a rank that raised here would leave
+        # its peers waiting for it in the MegaMoE exchange. The problems are raised at the end.
+        problems = []
+        if not (mapped and all(mapped)):
+            problems.append(f"the dispatch router did not map the routes: {mapped}")
+        # The adaptive kernel maps and counts the live rows' routes; the padding rows add nothing.
+        if not torch.equal(stats["rows"][0].cpu(), picks.cpu()):
+            problems.append("the router counted other routes")
+        # The fused shared expert reads the word in the adaptive build too: the dropped rows are zero.
+        if got[live:].any() or want[live:].any():
+            problems.append("a padding row has an output")
+        if _fixed_order(adaptive.backend, rows, plain.backend):
+            if not torch.equal(got[:live], want[:live]):
+                problems.append("the live rows differ from the layer without a balancer")
+        else:
+            # Another tactic or an arrival-order sum: within the order bound of the k + 1 terms,
+            # the shared expert's (no pick kept) and each pick's (less the shared expert's).
+            def run():
+                return [forward(plain, x, logits, value)]
+
+            (shared,) = _pick_terms([plain.backend], run, [None])
+            terms = [[t[0] - shared[0]] for t in _pick_terms([plain.backend], run)] + [shared]
+            bound = _order_bound(terms, 0)[:live]
+            if not bool(((got[:live].float() - want[:live].float()).abs() <= bound).all()):
+                problems.append("the live rows differ beyond the order bound")
+        assert not problems, f"rank {rank}: {problems}"
+
+
+@requires_blackwell
+@pytest.mark.skipif(torch.cuda.device_count() < _WORLD, reason=f"needs {_WORLD} GPUs")
+@pytest.mark.threadleak(enabled=False)  # the pool's manager thread persists by design
+def test_an_adaptive_route_keeps_the_fused_shared_experts_live_rows(moe_multi_gpu_executor) -> None:
+    """A layer whose fused shared expert bounds its rows by the live-row word, under an adaptive
+    load balancer whose routes its dispatch router maps: its live rows return what the same layer
+    without the balancer returns, its padding rows are zero, and its statistics count the live
+    rows' routes alone."""
+    results = list(moe_multi_gpu_executor.map(_adaptive_shared_worker, [_REAL_REQUESTS] * _WORLD))
+    assert results == [None] * _WORLD

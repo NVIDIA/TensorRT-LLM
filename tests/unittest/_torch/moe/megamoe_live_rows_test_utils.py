@@ -1,37 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MegaMoE CuteDSL on four ranks drops the padding rows of a forward end to end.
-
-One layer runs twice over the same inputs: every row live, then each rank's padding requests
-dropped. Live rows must match bit for bit, the dropped rows must be zero (a shared expert fused into
-the kernel included: it reads the same word), and the per-expert counts the router publishes must
-equal the histogram of the live rows' routes. Generic routing stages through megamoe_stage_inputs;
-DeepSeek-V4 routing through its fused route+quant.
-"""
+"""Four-rank MegaMoE layer and observations for live-row tests."""
 
 import contextlib
 import os
-import pickle
-import sys
-import traceback
 from contextlib import contextmanager
-from types import SimpleNamespace
 from unittest.mock import patch
 
-import cloudpickle
 import pytest
 import torch
-from mpi4py import MPI
 
-from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._utils import get_sm_version, mpi_rank
-
-if torch.cuda.is_available():
-    # The 4-GPU MoE cases' shared pool; test_moe_module queries the device when imported.
-    from _torch.moe.test_moe_module import moe_multi_gpu_executor  # noqa: F401
-
-cloudpickle.register_pickle_by_value(sys.modules[__name__])
-MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 
 _BLACKWELL = torch.cuda.is_available() and get_sm_version() in (100, 103)
 requires_blackwell = pytest.mark.skipif(
@@ -47,17 +26,13 @@ _REQUESTS, _ROWS_PER_REQUEST = 8, 4
 # Real requests per rank: a full batch, graph padding behind five and behind three real
 # requests, and an attention-DP placeholder rank.
 _REAL_REQUESTS = (8, 5, 0, 3)
-# The top-k reduce has one store path per combine wire format; each must zero the dropped rows.
-_COMBINE_FORMATS = ("bf16", "32e4m3xe8m0", "16e2m1xbf16")
 # DeepSeek-V4 routing takes the fused route+quant launch, which stages the bucket itself; its
 # reference routing (gate_forward) takes 256 or 384 experts (and the rest of the CI shape).
 _DSV4_SHAPE = (256, 6, 2048, 1408)
-_ROUTINGS = ("renormalize", "dsv4")
 # DeepSeek-V4 with its FP8 shared expert fused into the kernel (megamoe_fuse_shared_expert), whose
 # intermediate size the fusion needs as a multiple of 256 (gate/up rows in 512-row clusters).
 _FUSED_SHARED = "dsv4_fused_shared"
 _SHARED_INTERMEDIATE = 1024
-_CASES = [(f, r) for f in _COMBINE_FORMATS for r in _ROUTINGS] + [("bf16", _FUSED_SHARED)]
 
 
 @contextmanager
@@ -90,16 +65,6 @@ def _published_counts(
     width = router.expert_count_padded
     matrix = buffers[0].shared_workspace[offset : offset + _WORLD * width * 4]
     return matrix.view(torch.int32).view(_WORLD, width)[rank, : router.expert_count].cpu().clone()
-
-
-def _drop_worker(real_requests_by_rank: tuple, combine_format: str, routing: str) -> None:
-    try:
-        _drop_worker_impl(real_requests_by_rank, combine_format, routing)
-    except Exception:
-        traceback.print_exc()
-        raise
-    finally:
-        patch.stopall()  # the pool's workers serve the module's other cases
 
 
 @contextmanager
@@ -270,192 +235,3 @@ def _megamoe_layer(
                 find_backends(fused_moe, moe_balancer.layers), moe_balancer.layers, x.device
             )
             yield fused_moe, x, router_logits, routing_method, rank, moe_balancer
-
-
-def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing: str) -> None:
-    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl
-    from tensorrt_llm._torch.utils import model_extra_attrs
-
-    rows = _REQUESTS * _ROWS_PER_REQUEST
-    shared = routing == _FUSED_SHARED
-    dsv4 = routing == "dsv4" or shared
-    num_experts = (_DSV4_SHAPE if dsv4 else _SHAPE)[0]
-    with _megamoe_layer(combine_format, routing) as (
-        fused_moe,
-        x,
-        router_logits,
-        routing_method,
-        rank,
-    ):
-        word = live_rows.LiveRowWord()
-        attrs = {live_rows.LIVE_ROW_WORD_ATTR: word}
-        # The DeepSeek-V4 case must take the fused route+quant path, under the word.
-        fused_words = []
-        fused = mega_moe_cute_dsl.dsv4_route_nvfp4_quant
-
-        def spy(*args, **kwargs):
-            fused_words.append(kwargs.get("live_row_word"))
-            return fused(*args, **kwargs)
-
-        patcher = patch.object(mega_moe_cute_dsl, "dsv4_route_nvfp4_quant", spy)
-        patcher.start()
-
-        def forward(value: int) -> tuple:
-            word.write(value)
-            from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
-
-            with (
-                torch.inference_mode(),
-                model_extra_attrs(attrs),
-                _forward_kernels(op.Sm100MegaMoENvfp4Runner) as kernels,
-            ):
-                output = fused_moe.forward(
-                    x, router_logits, all_rank_num_tokens=[rows] * _WORLD
-                ).clone()
-            torch.cuda.synchronize()
-            return output, _published_counts(fused_moe, rank, rows, kernels)
-
-        real = real_requests_by_rank[rank]
-        requests = [SimpleNamespace(is_dummy=index >= real) for index in range(_REQUESTS)]
-        value = live_rows.forward_word(
-            requests,
-            num_contexts=0,
-            seq_lens=torch.full((_REQUESTS,), _ROWS_PER_REQUEST, dtype=torch.int32),
-        )
-        live = live_rows.live_row_count(value, rows)
-        assert live == real * _ROWS_PER_REQUEST
-
-        out_all, counts_all = forward(live_rows.ALL_ROWS)
-        out_again, _ = forward(live_rows.ALL_ROWS)
-        assert torch.equal(out_all, out_again), "two all-rows forwards differ"
-        out_drop, counts_drop = forward(value)
-
-        with torch.inference_mode():
-            routes, _ = routing_method.apply(router_logits)
-        routes = routes.long().cpu()
-        histogram_all = torch.bincount(routes.flatten(), minlength=num_experts).to(torch.int32)
-        histogram_live = torch.bincount(routes[:live].flatten(), minlength=num_experts).to(
-            torch.int32
-        )
-        assert torch.equal(counts_all, histogram_all)
-        assert torch.equal(counts_drop, histogram_live)
-        assert torch.equal(out_drop[:live], out_all[:live])
-        # The fused shared expert reads the same word: the dropped rows get no output of any expert.
-        assert not out_drop[live:].any()
-        if dsv4:
-            assert fused_words and all(w is not None for w in fused_words), fused_words
-        else:
-            assert not fused_words
-
-
-@requires_blackwell
-@pytest.mark.skipif(torch.cuda.device_count() < _WORLD, reason=f"needs {_WORLD} GPUs")
-@pytest.mark.threadleak(enabled=False)  # the pool's manager thread persists by design
-@pytest.mark.parametrize("combine_format,routing", _CASES)
-def test_megamoe_cutedsl_drops_padding_rows(
-    moe_multi_gpu_executor, combine_format: str, routing: str
-) -> None:
-    results = list(
-        moe_multi_gpu_executor.map(
-            _drop_worker,
-            [_REAL_REQUESTS] * _WORLD,
-            [combine_format] * _WORLD,
-            [routing] * _WORLD,
-        )
-    )
-    assert results == [None] * _WORLD
-
-
-def _adaptive_shared_worker(real_requests_by_rank: tuple) -> None:
-    try:
-        _adaptive_shared_worker_impl(real_requests_by_rank)
-    except Exception:
-        traceback.print_exc()
-        raise
-    finally:
-        patch.stopall()
-
-
-def _adaptive_shared_worker_impl(real_requests_by_rank: tuple) -> None:
-    from _torch.moe.test_megamoe_adaptive_route_e2e import _fixed_order, _order_bound, _pick_terms
-
-    from tensorrt_llm._torch.utils import model_extra_attrs
-
-    rows, rank = _REQUESTS * _ROWS_PER_REQUEST, mpi_rank()
-    real = real_requests_by_rank[rank]
-    requests = [SimpleNamespace(is_dummy=index >= real) for index in range(_REQUESTS)]
-    seq_lens = torch.full((_REQUESTS,), _ROWS_PER_REQUEST, dtype=torch.int32)
-    value = live_rows.forward_word(requests, num_contexts=0, seq_lens=seq_lens)
-    live = live_rows.live_row_count(value, rows)
-    word = live_rows.LiveRowWord()
-
-    def forward(layer, x, logits, value) -> torch.Tensor:
-        word.write(value)
-        with torch.inference_mode(), model_extra_attrs({live_rows.LIVE_ROW_WORD_ATTR: word}):
-            output = layer.forward(x, logits, all_rank_num_tokens=[rows] * _WORLD).clone()
-        torch.cuda.synchronize()
-        return output
-
-    with (
-        _megamoe_layer("bf16", _FUSED_SHARED) as (plain, x, logits, routing_method, _),
-        _megamoe_layer("bf16", _FUSED_SHARED, adaptive=True) as (adaptive, *_, balancer),
-    ):
-        stats = balancer.statistics(x.device)
-        stats["storage"].zero_()
-        # Whether the dispatch router maps the routes (a fused route+quant whose launch takes the
-        # adaptive route), not the separate route op, which maps and counts the same routes.
-        backend, mapped = adaptive.backend, []
-        fused = backend.try_fused_route_quant
-
-        def spy(*args, **kwargs):
-            result = fused(*args, **kwargs)
-            mapped.append(result is not None and result.routes_mapped)
-            return result
-
-        backend.try_fused_route_quant = spy
-        balancer.observe_scheduled_batch(real, True, False, lambda start, stop: (0, 0, 0))
-        got = forward(adaptive, x, logits, value)
-        balancer.observe_scheduled_batch(0, True, False, lambda start, stop: (0, 0, 0))
-        del backend.try_fused_route_quant
-        want = forward(plain, x, logits, value)
-        with torch.inference_mode():
-            routes, _ = routing_method.apply(logits)
-        picks = torch.bincount(routes[:live].long().flatten(), minlength=_DSV4_SHAPE[0]).float()
-        # Every rank runs the forwards below whatever it found: a rank that raised here would leave
-        # its peers waiting for it in the MegaMoE exchange. The problems are raised at the end.
-        problems = []
-        if not (mapped and all(mapped)):
-            problems.append(f"the dispatch router did not map the routes: {mapped}")
-        # The adaptive kernel maps and counts the live rows' routes; the padding rows add nothing.
-        if not torch.equal(stats["rows"][0].cpu(), picks.cpu()):
-            problems.append("the router counted other routes")
-        # The fused shared expert reads the word in the adaptive build too: the dropped rows are zero.
-        if got[live:].any() or want[live:].any():
-            problems.append("a padding row has an output")
-        if _fixed_order(adaptive.backend, rows, plain.backend):
-            if not torch.equal(got[:live], want[:live]):
-                problems.append("the live rows differ from the layer without a balancer")
-        else:
-            # Another tactic or an arrival-order sum: within the order bound of the k + 1 terms,
-            # the shared expert's (no pick kept) and each pick's (less the shared expert's).
-            def run():
-                return [forward(plain, x, logits, value)]
-
-            (shared,) = _pick_terms([plain.backend], run, [None])
-            terms = [[t[0] - shared[0]] for t in _pick_terms([plain.backend], run)] + [shared]
-            bound = _order_bound(terms, 0)[:live]
-            if not bool(((got[:live].float() - want[:live].float()).abs() <= bound).all()):
-                problems.append("the live rows differ beyond the order bound")
-        assert not problems, f"rank {rank}: {problems}"
-
-
-@requires_blackwell
-@pytest.mark.skipif(torch.cuda.device_count() < _WORLD, reason=f"needs {_WORLD} GPUs")
-@pytest.mark.threadleak(enabled=False)  # the pool's manager thread persists by design
-def test_an_adaptive_route_keeps_the_fused_shared_experts_live_rows(moe_multi_gpu_executor) -> None:
-    """A layer whose fused shared expert bounds its rows by the live-row word, under an adaptive
-    load balancer whose routes its dispatch router maps: its live rows return what the same layer
-    without the balancer returns, its padding rows are zero, and its statistics count the live
-    rows' routes alone."""
-    results = list(moe_multi_gpu_executor.map(_adaptive_shared_worker, [_REAL_REQUESTS] * _WORLD))
-    assert results == [None] * _WORLD

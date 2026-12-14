@@ -606,22 +606,28 @@ not prove the loader passed it the right projections or handled optional
 bias. Test that through the production caller. Check that the intended
 implementation ran, not a fallback.
 
-In [V1 MoE tests](../../../../tests/unittest/_torch/moe/):
+For [V1 MoE tests](../../../../tests/unittest/_torch/moe/), identify the behavior from the call path and assertions.
+If only the inputs differ, extend the parameter matrix. For new logic or assertions, add a test to the existing suite.
+Create a file only when no existing suite fits. Use the table below to choose its path.
+If no row applies, use the MoE test root and explain why in the PR.
+For ModelingV2, see [ModelingV2 MoE test rules](#modelingv2-moe-test-rules).
 
-- Use `test_moe_impl_identity.py` for selection, declarations and rejection,
-  `test_moe_impl.py` for shared execution contracts and `test_moe_module.py`
-  for integration. Keep shared matrices and skips aligned with eligibility.
-  Do not extend `test_fused_moe.py`.
-- Add shared weight loading, refit and quantization format tests to
-  `test_moe_weight_loading.py`. Parameterize across implementations and formats
-  that share the same behavior and assertions. Existing staged post-load hook
-  and NVFP4 streaming loader tests remain in `test_moe_impl.py`.
-- Put implementation-specific weight layouts, state management, dispatch and
-  tuning in `impls/test_<provider>_<technique>_<kernel_name>.py`. For example,
-  `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and
-  slot weight layouts.
-- Put independent feature tests and their helpers in `features/`, including
-  `test_moe_load_balancer.py`, per-layer dynamic EPLB, HALO and warmup placement.
+| Layer | File |
+|-------|------|
+| Selection, identity, and leaf declaration tables | `test_moe_impl_identity.py` (pin each multi-leaf family's declarations once; do not restate declarations across tests) |
+| Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
+| Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
+| Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
+| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | `impls/test_<provider>_<technique>_<kernel_name>.py`. Use the same file for impl IDs that share the first three segments. For example, `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and slot weight layouts. |
+| `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
+| Communication, routing, multi-GPU | `test_moe_comm.py`, `test_moe_routing.py`, `multi_gpu/` |
+| Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py` by CI execution mode. Default to `parallel/` for CPU-only files. |
+| Load balancer, host expert sharing and EPLB weight migration | `features/test_moe_load_balancer.py` (including W4A16 block scales) |
+| Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. Includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement. |
+| Model V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Borrowing a model shape alone does not make a test model-specific. |
+| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
+
+- Keep shared matrices and skips aligned with eligibility. Do not extend `test_fused_moe.py`.
 - Keep single-GPU pre-merge and post-merge filters complementary in the
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader

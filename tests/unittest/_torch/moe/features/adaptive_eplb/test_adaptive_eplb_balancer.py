@@ -19,9 +19,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from _torch.moe import adaptive_eplb_reference as reference
+from _torch.moe.features.adaptive_eplb import adaptive_eplb_reference as reference
+from _torch.moe.features.adaptive_eplb._calibration import _calibration
 
-import tensorrt_llm
 from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer as base
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer as module
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import calibrate
@@ -641,24 +641,6 @@ def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), *, captur
     if capture:
         balancer.before_capture()
     return balancer, layer, seen, warnings
-
-
-def _calibration(bucket_fields=None, **identity) -> str:
-    """A calibration of buckets of 8 and 16 tokens per GPU for the fakes of :func:`_prepare`."""
-    mine = dict(device="NVIDIA GB300", sm=103, sm_count=152, ep_size=EP_SIZE, hosts=1, top_k=2)
-    mine.update(nvml_device_lookup="cuda_uuid", num_slots=NUM_SLOTS, tile_rows={"8": 8, "16": 8})
-    doc = dict(zip(("schema", "version"), module.CALIBRATION))
-    doc.update(identity=dict(dict(mine, tactics={"8": "a", "16": "a"}), **identity))
-    doc.update(rates=dict(hbm_bytes_per_s=4e12, fp4_dense_flops_per_s=1e16))
-    buckets = [
-        dict(tokens=8, scale=0.8, per_active_slot_us=0, route_us=1.5),
-        dict(tokens=16, scale=1.1),  # without its own costs: the model's
-    ]
-    doc.update(buckets=buckets)
-    for bucket in buckets:
-        bucket.update(bucket_fields or {})
-    doc.update(measurement=dict(trtllm_version=tensorrt_llm.__version__))
-    return json.dumps(doc)
 
 
 def test_prepare_runtime_moves_the_weights_and_leaves_an_uncached_calibration_to_the_warmup(
@@ -1535,7 +1517,7 @@ def test_pass_zero_probes_vote_and_timed_passes_run_without_votes_or_route_alloc
                 full=lambda *a, **kw: "scales",
                 float32="fp32",
                 bfloat16="bf16",
-                inference_mode=lambda: (lambda fn: fn),
+                inference_mode=lambda: lambda fn: fn,
                 cuda=cuda_,
             )
 

@@ -17,6 +17,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -137,9 +138,11 @@ class FakeGroup:
                 self.ready.notify_all()
                 self.waiting[rank] = (posts, len(rows))
                 self.ready.wait_for(
-                    lambda: len(posts) == len(rows)
-                    or self.stopped
-                    or (leave is not None and leave.is_set()),
+                    lambda: (
+                        len(posts) == len(rows)
+                        or self.stopped
+                        or (leave is not None and leave.is_set())
+                    ),
                     timeout=30,
                 )
                 del self.waiting[rank]
@@ -1628,7 +1631,7 @@ def test_a_window_whose_ranks_admit_a_request_at_every_call_still_decides(monkey
     """A rank of a disaggregated generation server that admits a request at every call of a window
     runs only batches with context requests; their generation rows count, so the window has
     forwards on every rank and decides. On an aggregated server those steps count nothing."""
-    from _torch.moe import adaptive_eplb_reference as reference
+    from _torch.moe.features.adaptive_eplb import adaptive_eplb_reference as reference
 
     monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", reference.route_into, False)
     monkeypatch.setattr(torch.ops.trtllm, "adaptive_eplb_record", reference.record, False)
@@ -2100,7 +2103,7 @@ rank = int(rank)
 sys.path.insert(0, unittest)
 import torch
 import torch.distributed as dist
-from _torch.moe import test_adaptive_eplb_runtime as t
+from _torch.moe.features.adaptive_eplb import test_adaptive_eplb_runtime as t
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer, runtime as rt
 
 torch.cuda.Event = t.fake_event
@@ -2390,7 +2393,7 @@ def test_statistics_gather_and_shutdown_fault_scenarios(tmp_path, scenario):
     files.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
     env["TLLM_DISABLE_MPI"] = "1"
-    unittest = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    unittest = str(Path(__file__).resolve().parents[4])
     args = [str(tmp_path / "store"), str(files), unittest, scenario]
     ranks = []
     try:
@@ -2432,7 +2435,7 @@ def test_statistics_gather_and_shutdown_fault_scenarios(tmp_path, scenario):
 
 
 # ------ Window checkpoints on two ranks -----------------------------------------------------------
-# test_adaptive_eplb_window_bound.py tests the decider's schedules of these windows.
+# test_adaptive_eplb_decider.py tests the decider's schedules of these windows.
 
 # rows_per_expert's default: these windows last as many forwards as a served model's.
 CHECKPOINT_ROWS = 512

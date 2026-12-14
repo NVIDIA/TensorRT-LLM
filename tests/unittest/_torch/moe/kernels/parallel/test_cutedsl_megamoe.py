@@ -1,18 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The fused shared expert's live-row bound, without a GPU.
+"""CuTe DSL MegaMoE kernel live rows and synchronization."""
 
-The kernel bounds the shared expert's rows with the device twin of ``live_rows.live_row_count``
-(``kernels/cutedsl_megamoe/helpers/live_rows.py``); the host twin there must agree with the
-engine's rule on every word. The Blackwell kernel takes the bound only when built with
-``shared_live_rows``, which keys its name and needs a fused shared expert.
-"""
+import ast
+from pathlib import Path
 
 import pytest
 
 from tensorrt_llm._torch.moe import live_rows
 
 pytestmark = pytest.mark.cpu_only
+
+ROOT = Path(__file__).resolve().parents[6]
 
 
 def test_kernel_rule_is_the_engine_rule():
@@ -93,3 +92,64 @@ def test_shared_live_rows_keys_the_kernel():
     assert bounded._shared_param_keys == plain._shared_param_keys + ("live_word",)
     with pytest.raises(ValueError, match="shared_live_rows"):
         _blackwell_kernel(shared=False, shared_live_rows=True)
+
+
+# Rubin tail synchronization
+
+
+_MEGA = ROOT / ("tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/rubin/inference/mega")
+_GEN = _MEGA / "block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py"
+_EPI = _MEGA / "block_scaled_swap_ab_fc12_epilogue.py"
+
+
+def _method(path: Path, name: str) -> ast.FunctionDef:
+    class_name = "SwapABGatedActEpilogue" if path == _EPI else "BlockScaledSwapAbGenphaseMoeKernel"
+    cls = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    return next(
+        node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _calls(node: ast.AST, function: str) -> list[ast.Call]:
+    return [
+        child
+        for child in ast.walk(node)
+        if isinstance(child, ast.Call) and ast.unparse(child.func) == function
+    ]
+
+
+def test_role_join_precedes_tail_reset() -> None:
+    """Guard the tail ordering: all roles join before the last arriver resets the workspace."""
+    kernel = _method(_GEN, "_kernel")
+    tails = [
+        node
+        for node in kernel.body
+        if isinstance(node, ast.If) and _calls(node, "self.tail.reset_tail_space")
+    ]
+    assert len(tails) == 1
+    tail = tails[0]
+    assert ast.unparse(tail.test) == "warp_idx < len(self.epilogue_warp_ids)"
+    tail_index = kernel.body.index(tail)
+    joins = [
+        node
+        for node in kernel.body[:tail_index]
+        if isinstance(node, ast.Expr) and _calls(node, "cute.arch.sync_threads")
+    ]
+    # This join is outside every warp-role branch, including idle/gather/TMA roles.
+    assert len(joins) == 1
+    resets = _calls(tail, "self.tail.reset_tail_space")
+    assert resets and all(call.lineno > joins[0].lineno for call in resets)
+    # The tail helper clears both workspace spans.
+    helper = next(
+        node
+        for node in ast.walk(ast.parse((_MEGA / "genphase_tail.py").read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "reset_tail_space"
+    )
+    spans = {
+        ast.literal_eval(call.args[0]) for call in _calls(helper, "workspace.reset_tail_space")
+    }
+    assert spans == {"shared", "local"}
