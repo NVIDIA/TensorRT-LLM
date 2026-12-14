@@ -46,6 +46,7 @@ asserts this; if it fails, claiming this prefix is no longer safe.
 
 from __future__ import annotations
 
+import posixpath
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -174,6 +175,69 @@ def _covers_check(entry: str, check: str) -> bool:
         return False
     target = _entry_target(entry)
     return bool(target and _target_in_filter_subtree(check, target))
+
+
+def _covering_entries_for_check(entries: list[str], check: str) -> list[str]:
+    """Return entries in one block that together cover ``check``.
+
+    Accepts either a single unfiltered entry covering ``check`` or a parent
+    entry that narrows only via ``--ignore=<path>`` when every ignored subtree
+    under ``check`` is covered by an unfiltered sibling entry in ``entries``.
+    """
+    covered: list[str] = [entry for entry in entries if _covers_check(entry, check)]
+    if covered:
+        return covered
+    for entry in entries:
+        options = entry.split()[1:]
+        ignored_paths: list[str] = []
+        disallowed = False
+        idx = 0
+        while idx < len(options):
+            opt = options[idx]
+            if opt == "SKIP" or opt.split("=", 1)[0] in {
+                "-k",
+                "-m",
+                "--ignore-glob",
+                "--deselect",
+            }:
+                disallowed = True
+                break
+            raw_ignored: str | None = None
+            if opt.startswith("--ignore="):
+                raw_ignored = opt.split("=", 1)[1]
+            elif opt == "--ignore" and idx + 1 < len(options):
+                raw_ignored = options[idx + 1]
+                idx += 1
+            elif opt == "--ignore":
+                disallowed = True
+                break
+            if raw_ignored is not None:
+                norm = posixpath.normpath(raw_ignored.strip("\"'"))
+                if not norm or norm == "." or norm.startswith(("/", "..")):
+                    disallowed = True
+                    break
+                ignored_paths.append(norm)
+            idx += 1
+        if disallowed or not ignored_paths:
+            continue
+        target = _entry_target(entry)
+        if not (target and _target_in_filter_subtree(check, target)):
+            continue
+        siblings: list[str] = []
+        all_ignored_covered = True
+        for ignored in ignored_paths:
+            if not _target_in_filter_subtree(ignored, check) and not _target_in_filter_subtree(
+                check, ignored
+            ):
+                continue
+            matches = [other for other in entries if _covers_check(other, ignored)]
+            if not matches:
+                all_ignored_covered = False
+                break
+            siblings.extend(matches)
+        if all_ignored_covered:
+            return [entry, *siblings]
+    return []
 
 
 # Substrings that mark a test entry as VG. VG tests are expected to live
@@ -508,12 +572,11 @@ class VisualGenRule(Rule):
                 for block in self.yaml_index.blocks:
                     if check in _PUBLIC_CPU_CHECKS and block.yaml_stem != CPU_TEST_YAML_STEM:
                         continue
-                    for entry in block.tests:
-                        if _covers_check(entry, check):
-                            key = (block.yaml_stem, block.block_index)
-                            check_filters.setdefault(key, {}).setdefault(
-                                _entry_target(entry), set()
-                            ).add(entry)
+                    for entry in _covering_entries_for_check(block.tests, check):
+                        key = (block.yaml_stem, block.block_index)
+                        check_filters.setdefault(key, {}).setdefault(
+                            _entry_target(entry), set()
+                        ).add(entry)
                 if not resolve_affected_stages(
                     check_filters, self.yaml_index, self._stages_by_yaml
                 ):

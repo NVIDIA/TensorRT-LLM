@@ -27,6 +27,7 @@ import time
 import weakref
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -2008,7 +2009,6 @@ class TestImageEdit:
         async def _observe_cleanup() -> None:
             cleanup_entered.set()
             await cleanup()
-            await executor.wait_for_waiters_done()
 
         monkeypatch.setattr(images, "_shutdown_image_edit_tasks", _observe_cleanup)
 
@@ -4384,22 +4384,33 @@ class TestPathResponseStartupCheck:
 # =========================================================================
 
 
+@contextmanager
 def _build_visual_gen_server(generator: MockVisualGen, model_name: str = "test-model"):
-    """The VISUAL_GEN ``OpenAIServer`` itself (``_create_server`` returns a client)."""
+    """Context manager yielding a VISUAL_GEN ``OpenAIServer`` and restoring ``BaseMediaIO._executor``."""
+    from tensorrt_llm.inputs.media_io import BaseMediaIO
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        return OpenAIServer(
-            generator=generator,
-            model=model_name,
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    previous_executor = BaseMediaIO._executor
+    server = None
+    try:
+        with patch(
+            "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
+            return_value=True,
+        ):
+            server = OpenAIServer(
+                generator=generator,
+                model=model_name,
+                tool_parser=None,
+                server_role=ServerRole.VISUAL_GEN,
+                metadata_server_cfg=None,
+            )
+        yield server
+    finally:
+        media_executor = getattr(server, "_media_load_executor", None)
+        if media_executor is not None:
+            media_executor.shutdown(wait=True)
+        BaseMediaIO._executor = previous_executor
 
 
 def _sync_video_json(prompt: str) -> dict:
@@ -4443,38 +4454,38 @@ class TestVisualGenMediaDirectory:
         images and videos keep landing in one directory."""
         monkeypatch.delenv("TRTLLM_MEDIA_STORAGE_PATH", raising=False)
         monkeypatch.chdir(tmp_path)
-        server = _build_visual_gen_server(
+        with _build_visual_gen_server(
             MockVisualGen(
                 image_output=_make_dummy_image_tensor(),
                 video_output=_make_dummy_video_tensor(),
             )
-        )
-        root = tmp_path / "trtllm_generated"
-        assert [p.name for p in root.iterdir()] == [server.media_storage_path.name]
-        images = server.app.state.visual_gen_serving_images
-        videos = server.app.state.visual_gen_serving_videos
-        assert images.media_storage_path is videos.media_storage_path
-        assert videos.media_storage_path is server.media_storage_path
+        ) as server:
+            root = tmp_path / "trtllm_generated"
+            assert [p.name for p in root.iterdir()] == [server.media_storage_path.name]
+            images = server.app.state.visual_gen_serving_images
+            videos = server.app.state.visual_gen_serving_videos
+            assert images.media_storage_path is videos.media_storage_path
+            assert videos.media_storage_path is server.media_storage_path
 
-        client = _ThreadSettlingTestClient(server.app)
-        image = client.post(
-            "/v1/images/generations",
-            json={"prompt": "cat", "response_format": "url", "size": "64x64"},
-        )
-        assert image.status_code == 200, image.text
-        video = client.post(
-            "/v1/videos/sync",
-            json=_sync_video_json("cat"),
-            headers={"content-type": "application/json"},
-        )
-        assert video.status_code == 200, video.text
+            client = _ThreadSettlingTestClient(server.app)
+            image = client.post(
+                "/v1/images/generations",
+                json={"prompt": "cat", "response_format": "url", "size": "64x64"},
+            )
+            assert image.status_code == 200, image.text
+            video = client.post(
+                "/v1/videos/sync",
+                json=_sync_video_json("cat"),
+                headers={"content-type": "application/json"},
+            )
+            assert video.status_code == 200, video.text
 
-        written = sorted(p.name for p in server.media_storage_path.iterdir())
-        assert len(written) == 2, written
-        assert written[0].startswith("image_") and written[0].endswith(".png")
-        assert written[1].startswith("video_") and written[1].endswith(".safetensors")
-        # Still the one directory under the working directory.
-        assert [p.name for p in root.iterdir()] == [server.media_storage_path.name]
+            written = sorted(p.name for p in server.media_storage_path.iterdir())
+            assert len(written) == 2, written
+            assert written[0].startswith("image_") and written[0].endswith(".png")
+            assert written[1].startswith("video_") and written[1].endswith(".safetensors")
+            # Still the one directory under the working directory.
+            assert [p.name for p in root.iterdir()] == [server.media_storage_path.name]
 
 
 @pytest.fixture
@@ -4620,9 +4631,11 @@ class TestVisualGenServingClasses:
         assert "_VideoRoutesMixin" not in [cls.__name__ for cls in OpenAIServer.__mro__]
 
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
-        server = _build_visual_gen_server(MockVisualGen(image_output=_make_dummy_image_tensor()))
-        assert not hasattr(server, "video_gen_tasks")
-        assert server.app.state.visual_gen_serving_videos.video_gen_tasks == {}
+        with _build_visual_gen_server(
+            MockVisualGen(image_output=_make_dummy_image_tensor())
+        ) as server:
+            assert not hasattr(server, "video_gen_tasks")
+            assert server.app.state.visual_gen_serving_videos.video_gen_tasks == {}
 
 
 @pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads

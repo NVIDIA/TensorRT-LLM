@@ -180,7 +180,7 @@ l0_cpu:
   - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
   - unittest/api_stability --ignore=unittest/api_stability/visual_gen
-  - unittest/api_stability/visual_gen/test_visual_gen_serve_api.py
+  - unittest/api_stability/visual_gen/
   - unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py
   - unittest/bindings
   - unittest/contracts/test_engine_v1_contract.py

@@ -267,6 +267,7 @@ class _EdgeCollector(ast.NodeVisitor):
         self._package = package
         self._skip = skip  # ids of string constants that are not references
         self._scope: List[str] = []
+        self._protocol_aliases: Set[str] = set()
         self.edges: List[Edge] = []
 
     def _add(self, kind: str, target: str, lineno: int) -> None:
@@ -275,7 +276,9 @@ class _EdgeCollector(ast.NodeVisitor):
 
     def _visit_definition(self, node) -> None:
         self._scope.append(node.name)
+        saved_aliases = set(self._protocol_aliases)
         self.generic_visit(node)
+        self._protocol_aliases = saved_aliases
         self._scope.pop()
 
     visit_FunctionDef = _visit_definition
@@ -286,6 +289,8 @@ class _EdgeCollector(ast.NodeVisitor):
         for alias in node.names:
             if _is_in_package(alias.name):
                 self._add("import", alias.name, node.lineno)
+            elif alias.name == OPENAI_PROTOCOL_MODULE and alias.asname:
+                self._protocol_aliases.add(alias.asname)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = _resolve_relative(self._package, node.level, node.module)
@@ -298,9 +303,21 @@ class _EdgeCollector(ast.NodeVisitor):
             # `from tensorrt_llm.serve.api import visual_gen` imports the package.
             if _is_in_package(f"{module}.{alias.name}"):
                 self._add("import", f"{module}.{alias.name}", node.lineno)
+            # `from tensorrt_llm.serve import openai_protocol [as alias]` binds the module.
+            elif f"{module}.{alias.name}" == OPENAI_PROTOCOL_MODULE:
+                self._protocol_aliases.add(alias.asname or alias.name)
             # The VisualGen models re-exported by openai_protocol load the package on access.
             elif alias.name in VISUAL_GEN_PROTOCOL_MODELS and module == OPENAI_PROTOCOL_MODULE:
                 self._add("import", f"{module}.{alias.name}", node.lineno)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if (
+            isinstance(node.value, ast.Name)
+            and node.value.id in self._protocol_aliases
+            and node.attr in VISUAL_GEN_PROTOCOL_MODELS
+        ):
+            self._add("import", f"{OPENAI_PROTOCOL_MODULE}.{node.attr}", node.lineno)
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         literal = _literal_import_argument(node)
@@ -545,12 +562,19 @@ def test_non_visual_gen_roles_do_not_load_visual_gen_serving(tmp_path: Path) -> 
         *("starting " + s for s in NON_VISUAL_GEN_STEPS),
     )
     assert tuple(report) == expected_steps
-    # Every app answered its first request: the request path ran, not only construction.
-    unanswered = [
-        step for step in expected_steps[1:] if not isinstance(report[step]["health"], int)
-    ]
-    assert not unanswered, (
-        f"no /health response after {unanswered}; the probe skipped the request path"
+    # Every app answered its /health handler (never 404). Fleet mode points
+    # CoordinatorClient at a closed port without lifespan so its handler returns 503.
+    expected_health = {
+        "starting " + step: (503 if step == "the disaggregated frontend in fleet mode" else 200)
+        for step in NON_VISUAL_GEN_STEPS
+    }
+    bad_health = {
+        step: (report[step]["health"], expected_health[step])
+        for step in expected_steps[1:]
+        if report[step]["health"] != expected_health[step]
+    }
+    assert not bad_health, (
+        f"unexpected /health status (actual, expected) on non-VisualGen roles: {bad_health}"
     )
     problems = [
         _runtime_problem(step, module)
@@ -637,6 +661,11 @@ def visual_gen_serving_criteria(source: str) -> List[Match]:
                             f"imports {alias.name} from tensorrt_llm.serve.openai_protocol",
                         )
                     )
+                elif (
+                    node.module == "tensorrt_llm.commands.serve"
+                    and alias.name == "launch_visual_gen_server"
+                ):
+                    matches.append(Match(node.lineno, "imports launch_visual_gen_server"))
         elif isinstance(node, ast.Constant):
             if id(node) in skip or not isinstance(node.value, str):
                 continue
@@ -766,3 +795,29 @@ def test_visual_gen_test_db_entries_keep_the_trailing_slash() -> None:
             )
     assert checked, "no test-db entry names a visual_gen directory; the scan is broken"
     assert not problems, "\n".join(problems)
+
+
+def test_scanner_detects_aliased_protocol_model_and_renamed_launcher() -> None:
+    """Aliased openai_protocol attribute reads and renamed launcher imports are both caught."""
+    aliased_read = (
+        "from tensorrt_llm.serve import openai_protocol as protocol\n"
+        "def f():\n"
+        "    return protocol.ImageGenerationRequest\n"
+    )
+    edges = edges_in_source(aliased_read, "tensorrt_llm/serve/dummy.py")
+    assert any(e.target == f"{OPENAI_PROTOCOL_MODULE}.ImageGenerationRequest" for e in edges)
+
+    plain_protocol_import = (
+        "from tensorrt_llm.serve import openai_protocol as protocol\n"
+        "def f():\n"
+        "    return protocol.ChatCompletionRequest\n"
+    )
+    assert edges_in_source(plain_protocol_import, "tensorrt_llm/serve/dummy.py") == []
+
+    renamed_launcher = (
+        "from tensorrt_llm.commands.serve import launch_visual_gen_server as launch\n"
+        "def test_start():\n"
+        "    launch()\n"
+    )
+    matches = visual_gen_serving_criteria(renamed_launcher)
+    assert any("launch_visual_gen_server" in m.criterion for m in matches)

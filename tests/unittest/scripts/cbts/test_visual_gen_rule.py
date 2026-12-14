@@ -31,7 +31,7 @@ CPU_STAGE = "CPU-Generic-x86-1"
 VISUAL_GEN_ENTRIES = (
     "unittest/_torch/visual_gen/test_trtllm_serve_endpoints.py",
     "unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py",
-    "unittest/api_stability/visual_gen/test_visual_gen_serve_api.py",
+    "unittest/api_stability/visual_gen/",
 )
 OTHER_ENTRIES = (
     "unittest/api_stability --ignore=unittest/api_stability/visual_gen",
@@ -112,3 +112,65 @@ def test_mixed_change_falls_back() -> None:
     ]
     assert len(fallbacks) == 1
     assert fallbacks[0]["files"] == ["tensorrt_llm/serve/openai_server.py"]
+
+
+@pytest.mark.parametrize(
+    "changed_file",
+    [
+        "tensorrt_llm/visual_gen/args.py",
+        "tensorrt_llm/media/encoding.py",
+    ],
+)
+def test_outward_change_narrows_with_split_api_stability_entries(changed_file: str) -> None:
+    """Outward visual_gen/media changes stay narrowed when api_stability is split via --ignore."""
+    from cbts.rules.visual_gen import _PUBLIC_SERVING_CHECKS, _SCHEMA_TEST_TARGET
+
+    gpu_stage = "DGX_B200-PyTorch-1"
+    index = YAMLIndex()
+    index.blocks = [
+        Block(
+            "l0_cpu",
+            0,
+            {},
+            [
+                *VISUAL_GEN_ENTRIES,
+                *OTHER_ENTRIES,
+                _SCHEMA_TEST_TARGET,
+                "unittest/others/test_lazy_model_zoo.py",
+            ],
+        ),
+        Block("l0_b200", 0, {}, list(_PUBLIC_SERVING_CHECKS)),
+    ]
+    stages = {
+        CPU_STAGE: Stage(CPU_STAGE, "l0_cpu", "x86_64", 1, 1),
+        gpu_stage: Stage(gpu_stage, "l0_b200", "x86_64", 1, 1),
+    }
+    rule = VisualGenRule(index, stages)
+
+    result = rule.apply(PRInputs(changed_files=[changed_file], diffs={}))
+
+    assert result is not None
+    assert result.scope == "visualgenonly", result.reason
+    cpu_selected = set().union(*result.block_filters[("l0_cpu", 0)].values())
+    assert "unittest/api_stability --ignore=unittest/api_stability/visual_gen" in cpu_selected
+    assert "unittest/api_stability/visual_gen/" in cpu_selected
+
+
+@pytest.mark.parametrize(
+    "ignore_opt",
+    [
+        "--ignore=unittest/api_stability/visual_gen",
+        "--ignore=./unittest/api_stability/visual_gen",
+        '--ignore="unittest/api_stability/visual_gen"',
+    ],
+)
+def test_covering_entries_rejects_missing_sibling_even_with_dot_or_quotes(ignore_opt: str) -> None:
+    """Normalized --ignore paths without a covering sibling must fail closed."""
+    from cbts.rules.visual_gen import _covering_entries_for_check
+
+    assert (
+        _covering_entries_for_check(
+            [f"unittest/api_stability {ignore_opt}"], "unittest/api_stability"
+        )
+        == []
+    )
