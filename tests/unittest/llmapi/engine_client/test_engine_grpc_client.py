@@ -945,25 +945,40 @@ def test_native_iteration_stats_include_disaggregated_request_and_rank_metrics()
     for key, value in observations.items():
         assert row[key] == value
 
-    # Engines following stats.proto pack untyped top-level metrics into native_extra_json.
-    wire_stat = iteration_stats_from_native({"iter": 1, **observations, "unlistedExtra": 9})
+    # Engines following stats.proto pack untyped top-level metrics and queue-snapshot flags
+    # into native_extra_json.
+    wire_stat = iteration_stats_from_native(
+        {
+            "iter": 1,
+            **observations,
+            "isQueueSnapshot": True,
+            "hostStepTimeMS": 0.0,
+            "sharedPrefixAttnStats": {"hitCount": 3},
+            "unlistedExtra": 9,
+        }
+    )
     assert wire_stat.HasField("native_extra_json") and not wire_stat.HasField("kv_iter_stats_json")
     wire_row = iteration_stats_proto_to_native(wire_stat)
     for key, value in observations.items():
         assert wire_row[key] == value
+    assert wire_row["isQueueSnapshot"] is True
+    assert wire_row["sharedPrefixAttnStats"] == {"hitCount": 3}
     assert "unlistedExtra" not in wire_row
 
-    # kv_iter_stats_json takes precedence over native_extra_json on overlapping keys; malformed
-    # or non-object native_extra_json payloads are ignored cleanly.
+    # kv_iter_stats_json takes precedence over native_extra_json on overlapping non-null keys;
+    # explicit nulls, malformed payloads, and overly deep JSON objects are ignored cleanly.
     merged_stat = pb.stats_pb2.IterationStats(
         iter=2,
-        kv_iter_stats_json=json.dumps({"kvTransferOutcomes": {"success": 9}}).encode(),
+        kv_iter_stats_json=json.dumps(
+            {"kvTransferOutcomes": {"success": 9}, "conversationActivity": None}
+        ).encode(),
         native_extra_json=json.dumps(observations).encode(),
     )
     merged_row = iteration_stats_proto_to_native(merged_stat)
     assert merged_row["kvTransferOutcomes"] == {"success": 9}
     assert merged_row["conversationActivity"] == observations["conversationActivity"]
-    for bad_extra in (b"7", b"\xff"):
+    deep_payload = b'{"kvTransferOutcomes":' + b"[" * 40 + b"1" + b"]" * 40 + b"}"
+    for bad_extra in (b"7", b"\xff", deep_payload):
         bad_row = iteration_stats_proto_to_native(
             pb.stats_pb2.IterationStats(iter=3, native_extra_json=bad_extra)
         )
@@ -3711,6 +3726,12 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
         p._cap_notice_gen = 0
         p._server_info_cache = None
         p._capabilities = CapabilityCache()
+        p._check_fingerprint = True
+        p._verify_tokenizer_files = True
+        p._hf_model_dir = ""
+        p._tokenizer_dir = ""
+        p._generation_eos_token_ids = ()
+        p._tokenizer = None
         p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
         return p
 
@@ -3863,6 +3884,8 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
             if mode == "reordered_and_hash":
                 caps.tokenizer.eos_token_ids.extend([9, 2])
                 caps.tokenizer.files_sha256 = b"\x02" * 32
+            elif mode == "cleared":
+                caps.ClearField("tokenizer")
             else:
                 caps.tokenizer.eos_token_ids.extend([2, 7])
             p._capabilities.update(caps)
@@ -3877,12 +3900,16 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
         if mode == "mismatch":
             with pytest.raises(EngineStartupError, match="eos_token_ids"):
                 await p._on_session_reconnected()
+        elif mode == "cleared":
+            with pytest.raises(EngineStartupError, match="disappeared"):
+                await p._on_session_reconnected()
         else:
             await p._on_session_reconnected()
         assert p._last_iter_seen_by_rank == {0: 1}
 
     asyncio.run(_change_during_verification("reordered_and_hash"))
     asyncio.run(_change_during_verification("mismatch"))
+    asyncio.run(_change_during_verification("cleared"))
 
     # A decode failure drops the fragment state of every sequence of that request.
     leaking = _make_proxy()

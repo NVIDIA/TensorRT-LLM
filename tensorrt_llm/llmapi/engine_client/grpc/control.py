@@ -62,6 +62,17 @@ _KV_ITER_STATS_KEYS: tuple[str, ...] = (
 )
 _KV_ITER_STATS_KEY_SET: frozenset[str] = frozenset(_KV_ITER_STATS_KEYS)
 
+# Top-level untyped metrics encoded into native_extra_json by iteration_stats_from_native.
+_NATIVE_EXTRA_KEYS: tuple[str, ...] = (
+    *_KV_ITER_STATS_KEYS,
+    "isQueueSnapshot",
+    "executorLoop",
+    "sharedPrefixAttnStats",
+    "multimodalEncoderStats",
+    "moeLoadBalancerStats",
+)
+_MAX_STATS_JSON_DEPTH = 32
+
 
 def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
     return {
@@ -77,15 +88,37 @@ def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
     }
 
 
+def _exceeds_json_depth(root: object, max_depth: int) -> bool:
+    """Iteratively check whether nested dict/list containers exceed ``max_depth``."""
+    stack: list[tuple[object, int]] = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            if depth > max_depth:
+                return True
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1))
+        elif isinstance(node, list):
+            if depth > max_depth:
+                return True
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return False
+
+
 def _decode_json_object(raw: bytes) -> dict[str, object] | None:
-    """Decode a UTF-8 JSON object payload, returning None on malformed or non-dict values."""
+    """Decode a UTF-8 JSON object payload, returning None on malformed or overly deep values."""
     if not raw:
         return None
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    return parsed if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict) or _exceeds_json_depth(parsed, _MAX_STATS_JSON_DEPTH):
+        return None
+    return parsed
 
 
 def _unix_seconds_to_iso(seconds: float) -> str:
@@ -182,15 +215,15 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
         if parsed:
             if any(k in _KV_ITER_STATS_KEY_SET for k in parsed):
                 for k in _KV_ITER_STATS_KEYS:
-                    if k in parsed:
+                    if k in parsed and parsed[k] is not None:
                         out[k] = parsed[k]
             elif all(isinstance(v, dict) for v in parsed.values()):
                 out["kvCacheIterationStats"] = parsed
     if stat.HasField("native_extra_json") and stat.native_extra_json:
         extras = _decode_json_object(stat.native_extra_json)
         if extras:
-            for k in _KV_ITER_STATS_KEYS:
-                if k in extras:
+            for k in _NATIVE_EXTRA_KEYS:
+                if k in extras and extras[k] is not None:
                     out.setdefault(k, extras[k])
     if stat.request_stats:
         req_list: list[dict[str, object]] = []

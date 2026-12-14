@@ -1059,6 +1059,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         local_fp = await asyncio.to_thread(self._compute_local_tokenizer_fingerprint)
         if local_fp is None:
             return
+        # A live refresh that drops the advertised fingerprint mid-check must not bypass CAP-02.
+        if not self._capabilities.has_tokenizer_fingerprint(
+            verify_files=self._verify_tokenizer_files
+        ):
+            raise EngineStartupError("Engine tokenizer fingerprint disappeared during verification")
         # Compare against the latest capability snapshot so equivalent refreshes (e.g. reordered
         # EOS IDs or updated file hashes in memory-only mode) pass while real mismatches fail.
         self._capabilities.verify_local_tokenizer_fingerprint(
@@ -2477,9 +2482,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             last_seen = self._last_iter_seen_by_rank.get(dp_rank)
             if last_seen is not None and iter_val <= last_seen:
                 continue
-            self._last_iter_seen_by_rank[dp_rank] = iter_val
             raw_dict = iteration_stats_proto_to_native(st)
             sanitized = _sanitize_non_finite(raw_dict)
+            self._last_iter_seen_by_rank[dp_rank] = iter_val
             if isinstance(sanitized, dict):
                 out.append(sanitized)
         return out
