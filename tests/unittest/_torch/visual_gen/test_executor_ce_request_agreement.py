@@ -17,6 +17,7 @@
 
 import queue
 import threading
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,7 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
     statuses: dict[int, int] = {}
     status_group = object()
     group_creations = []
+    set_timeouts = []
 
     def new_group(**kwargs):
         group_creations.append(kwargs)
@@ -58,7 +60,12 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
 
     monkeypatch.setattr(executor_module.dist, "new_group", new_group)
     monkeypatch.setattr(executor_module.dist, "all_reduce", all_reduce)
-    monkeypatch.setattr(executor_module.dist, "set_timeout", lambda *_: None, raising=False)
+    monkeypatch.setattr(
+        executor_module.dist,
+        "set_timeout",
+        lambda timeout, group: set_timeouts.append((timeout, group)),
+        raising=False,
+    )
     monkeypatch.setattr(executor_module, "_cuda_memory_logging_enabled", lambda: False)
 
     def make_executor(rank: int):
@@ -126,13 +133,19 @@ def test_ce_request_waits_for_peer_postprocessing_before_publishing(
 
     assert len(group_creations) == 2
     assert all(call["backend"] == "gloo" for call in group_creations)
+    assert all(call["timeout"] == executor_module.default_pg_timeout for call in group_creations)
     response = executors[0].response_queue.get_nowait()
     assert executors[0].response_queue.empty()
     if fail_after_gather:
+        assert set_timeouts == [
+            (timedelta(seconds=executor_module.REQUEST_FAILURE_TIMEOUT), status_group),
+            (executor_module.default_pg_timeout, status_group),
+        ]
         assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
         assert response.output is None
         assert "another rank" in response.error_msg
     else:
+        assert set_timeouts == []
         assert errors == {}
         assert response.error_msg is None
         assert response.output is not None

@@ -53,7 +53,8 @@ WORKER_TIMEOUT = 2.0
 EXT_WORKER_TEARDOWN_TIMEOUT = 30.0
 WORKER_SPAWN_SHUTDOWN_TIMEOUT = 5.0
 # A dedicated CPU group keeps request completion signals separate from model collectives.
-REQUEST_COMPLETION_TIMEOUT = 60.0
+# A healthy rank may wait through a long video decode on a peer, so use the
+# same timeout as the executor's other distributed rendezvous.
 REQUEST_FAILURE_TIMEOUT = 10.0
 
 # Module-local seams keep lifecycle tests from monkeypatching process-wide
@@ -81,9 +82,7 @@ def _request_completion_rendezvous(executor: "DiffusionExecutor") -> Iterator[No
     group = getattr(executor, "_request_status_group", None)
     if group is None:
         try:
-            group = dist.new_group(
-                backend="gloo", timeout=timedelta(seconds=REQUEST_COMPLETION_TIMEOUT)
-            )
+            group = dist.new_group(backend="gloo", timeout=default_pg_timeout)
             executor._request_status_group = group
         except Exception as e:
             raise CeTransportUnrecoverableError(
@@ -99,7 +98,7 @@ def _request_completion_rendezvous(executor: "DiffusionExecutor") -> Iterator[No
                 dist.all_reduce(status, group=group)
             finally:
                 if failed:
-                    dist.set_timeout(timedelta(seconds=REQUEST_COMPLETION_TIMEOUT), group)
+                    dist.set_timeout(default_pg_timeout, group)
         except Exception as e:
             raise CeTransportUnrecoverableError(
                 "Ulysses CE request completion agreement failed; restart the process group."
