@@ -27,6 +27,7 @@ from tensorrt_llm.grpc.openengine.capabilities import (  # noqa: E402
     MediaCapabilities,
     openengine_guides,
     remote_engine_capabilities,
+    resolve_engine_facts,
     supports_image_routing,
 )
 from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # noqa: E402
@@ -511,6 +512,48 @@ def test_local_executor_with_capabilities_stays_local() -> None:
     assert "regex" in openengine_guides(llm)
 
 
+def test_remote_engine_facts_pin_one_capability_snapshot() -> None:
+    from tensorrt_llm.contracts.engine.v1.bindings import capabilities_pb2 as pb
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    class RefreshingCache(CapabilityCache):
+        @property
+        def capabilities(self) -> pb.Capabilities:
+            # Replace the live snapshot between reading the protobuf and deriving the facts.
+            current = super().capabilities
+            self.update(pb.Capabilities())
+            return current
+
+    caps = pb.Capabilities()
+    caps.guided.kinds.append(pb.GUIDED_DECODING_KIND_REGEX)
+    caps.sched.conversation_id = True
+    caps.kv.cache_salt = True
+    llm = _llm()
+    llm._executor.is_external_grpc_engine = True
+    llm._executor.capabilities = RefreshingCache(caps)
+    facts = resolve_engine_facts(llm)
+    assert facts.guided_modes == {"regex"}
+    assert facts.supports_cache_salt
+    assert facts.remote is not None and facts.remote.supports_conversation_id
+    assert not resolve_engine_facts(llm).guided_modes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [True, False])
+async def test_remote_discovery_requires_capabilities(shutdown: bool) -> None:
+    llm = _llm()
+    control = OpenEngineControlServicer(llm, MODEL, _inference())
+    if shutdown:
+        llm._is_remote_engine_frontend = True
+        llm._executor = None
+    else:
+        llm._executor.is_external_grpc_engine = True
+        llm._executor.capabilities = None
+    with pytest.raises(AbortError, match="capabilities are unavailable") as error:
+        await control.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
+    assert error.value.code == grpc.StatusCode.UNAVAILABLE
+
+
 @pytest.mark.asyncio
 async def test_remote_generation_capabilities_match_request_mapper() -> None:
     from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
@@ -525,13 +568,19 @@ async def test_remote_generation_capabilities_match_request_mapper() -> None:
                 max_top_k=5, prompt=pb.PromptLogprobsCapability(supported=True, max_top_k=2)
             ),
             guided=pb.GuidedDecodingCapabilities(
-                kinds=[pb.GUIDED_DECODING_KIND_REGEX, pb.GUIDED_DECODING_KIND_STRUCTURAL_TAG]
+                kinds=[
+                    pb.GUIDED_DECODING_KIND_REGEX,
+                    pb.GUIDED_DECODING_KIND_STRUCTURAL_TAG,
+                    pb.GUIDED_DECODING_KIND_CHOICE,
+                ]
             ),
         )
     )
     llm = _llm(guided_decoding_backend="llguidance")
     llm._executor.is_external_grpc_engine = True
     llm._executor.capabilities = cache
+    assert openengine_guides(llm) == {"regex", "structural_tag"}
+    assert resolve_engine_facts(llm).guided_modes == openengine_guides(llm)
     control = OpenEngineControlServicer(llm, MODEL, _inference())
     model_request = model_pb2.GetModelInfoRequest()
     context = FakeServicerContext()
@@ -575,6 +624,9 @@ async def test_remote_generation_capabilities_match_request_mapper() -> None:
     request.response.prompt_candidates.top_n -= 1
     request.guided.json_schema = "{}"
     with pytest.raises(ValueError, match="json_schema.*remote engine"):
+        map_request()
+    request.guided.choice.choices.extend(["a", "b"])
+    with pytest.raises(ValueError, match="choice.*OpenEngine adapter"):
         map_request()
 
     cache.update(pb.Capabilities(logprobs=pb.LogprobsCapabilities(max_top_k=0)))

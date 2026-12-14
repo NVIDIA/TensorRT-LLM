@@ -35,7 +35,12 @@ from .bindings import (
     openengine_pb2_grpc,
     server_pb2,
 )
-from .capabilities import resolve_engine_facts, supports_image_routing
+from .capabilities import (
+    OpenEngineFacts,
+    RemoteCapabilitiesUnavailable,
+    resolve_engine_facts,
+    supports_image_routing,
+)
 from .coordinator import CoordinationError, FrontendClient, InvalidRequestIdError
 from .errors import AbortFailedError
 from .kv_events import data_parallel_size, events_config
@@ -45,7 +50,7 @@ __all__ = ["OpenEngineControlServicer"]
 
 _ENGINE_NAME = "tensorrt_llm"
 
-# Translate only guide kinds expressible by OpenEngine.
+# OpenEngine also defines choice, which the GuidedDecodingParams adapter cannot map.
 _MODE_BY_GUIDE_FIELD = {
     "json_schema": model_pb2.GUIDED_DECODING_MODE_JSON_SCHEMA,
     "regex": model_pb2.GUIDED_DECODING_MODE_REGEX,
@@ -172,6 +177,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
     # -- Runtime metadata ---------------------------------------------------
 
+    async def _engine_facts(self, context: grpc.aio.ServicerContext) -> OpenEngineFacts:
+        try:
+            return resolve_engine_facts(self._llm)
+        except RemoteCapabilitiesUnavailable as error:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            raise
+
     async def GetServerInfo(
         self,
         request: server_pb2.GetServerInfoRequest,
@@ -194,7 +206,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         )
 
         parallelism = server_pb2.ParallelismInfo()
-        facts = resolve_engine_facts(self._llm)
+        facts = await self._engine_facts(context)
         for field, value in (
             ("tensor_parallel_size", facts.tp),
             ("pipeline_parallel_size", facts.pp),
@@ -317,7 +329,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if supports_image_routing(self._llm, media_modalities):
             info.extra.update({"trtllm_image_routing_version": 1})
 
-        facts = resolve_engine_facts(self._llm)
+        facts = await self._engine_facts(context)
         max_seq_len = _positive_int(facts.max_seq_len)
         if max_seq_len is not None:
             info.max_context_length = max_seq_len

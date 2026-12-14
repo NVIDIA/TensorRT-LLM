@@ -28,7 +28,12 @@ from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
 from .bindings import encoding_pb2, generation_pb2
-from .capabilities import MediaCapabilities, resolve_media_capabilities, supported_guides
+from .capabilities import (
+    ADAPTER_GUIDES,
+    MediaCapabilities,
+    resolve_media_capabilities,
+    supported_guides,
+)
 from .errors import MediaUnavailableError, UnsupportedFeatureError
 
 # Cap on the number of stop conditions. Each one costs a KMP automaton per
@@ -220,6 +225,10 @@ def _guided_decoding_from_request(
     guide = guided.WhichOneof("guide")
     if guide is None:
         return None
+    if guide not in ADAPTER_GUIDES:
+        raise UnsupportedFeatureError(
+            f"guided decoding mode '{guide}' is not supported by the TRT-LLM OpenEngine adapter"
+        )
     # Reject here rather than letting the grammar compiler fail it in-band, so
     # the client gets an actionable status.
     if allowed_guides is None:

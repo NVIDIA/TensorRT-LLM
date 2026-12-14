@@ -11,7 +11,7 @@ from concurrent.futures import Executor
 from contextlib import aclosing
 from contextvars import copy_context
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import grpc
 
@@ -23,7 +23,12 @@ from tensorrt_llm.scheduling_params import SchedulingParams
 
 from .affinity import validate_parent_affinity
 from .bindings import error_pb2, generation_pb2, openengine_pb2_grpc
-from .capabilities import MediaCapabilities, remote_engine_capabilities, resolve_engine_facts
+from .capabilities import (
+    MediaCapabilities,
+    RemoteCapabilitiesUnavailable,
+    remote_engine_capabilities,
+    resolve_engine_facts,
+)
 from .coordinator import (
     CoordinationError,
     DuplicateRequestError,
@@ -67,6 +72,9 @@ from .streaming import (
     _format_result,
     _OpenEngineFormatState,
 )
+
+if TYPE_CHECKING:
+    from . import encoder_nixl
 
 
 class _PreprocessingWork:
@@ -198,12 +206,20 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         self._media_admission = asyncio.Semaphore(max_media_preparations)
         self._llm = llm
         cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
-        self._encoder_cache = None
+        self._encoder_cache: EncoderCache | encoder_nixl.NixlEncoderCache | None = None
         native_cache = None
         encoder_transport = os.environ.get("TRTLLM_OPENENGINE_ENCODER_TRANSFER", "")
         if encoder_transport not in ("", "nixl"):
             raise ValueError("unsupported encoder transfer backend")
-        if encoder_transport == "nixl":
+        if remote_engine_capabilities(llm) is not None:
+            # Check the configured role before a native probe or a filesystem write.
+            if (
+                encoder_transport == "nixl"
+                or getattr(llm.args, "mm_encoder_only", False)
+                or encoder_role(llm, object())
+            ):
+                raise ValueError("Remote OpenEngine does not support multimodal encoder roles")
+        elif encoder_transport == "nixl":
             from .encoder_nixl import NixlEncoderCache, request_transfer
 
             native_cache = NixlEncoderCache(
@@ -216,10 +232,6 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         elif cache_directory:
             self._encoder_cache = EncoderCache(cache_directory)
         self.encoder_role = encoder_role(llm, self._encoder_cache)
-        if self.encoder_role and remote_engine_capabilities(llm) is not None:
-            if native_cache is not None:
-                native_cache.close()
-            raise ValueError("Remote OpenEngine does not support multimodal encoder roles")
         if native_cache is not None and (
             not self.encoder_role or (self.encoder_role == "encode" and not native_cache.endpoint)
         ):
@@ -658,7 +670,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         except EncoderCapacityError as error:
             await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(error))
             return
-        except EncoderUnavailableError as error:
+        except (EncoderUnavailableError, RemoteCapabilitiesUnavailable) as error:
             await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             return
         except MediaUnavailableError as error:

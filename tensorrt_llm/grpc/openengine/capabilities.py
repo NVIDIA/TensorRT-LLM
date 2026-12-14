@@ -20,13 +20,18 @@ from .kv_events import data_parallel_size, events_config
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
-# Local grammar backends only. Remote engines advertise their own guide kinds.
+# The adapter can translate these OpenEngine fields into GuidedDecodingParams.
+ADAPTER_GUIDES = frozenset(
+    {"json_schema", "regex", "ebnf_grammar", "structural_tag", "json_object"}
+)
 GUIDE_SUPPORT_BY_BACKEND: dict[str, frozenset[str]] = {
-    "xgrammar": frozenset(
-        {"json_schema", "regex", "ebnf_grammar", "structural_tag", "json_object"}
-    ),
+    "xgrammar": ADAPTER_GUIDES,
     "llguidance": frozenset({"json_schema", "regex", "ebnf_grammar", "json_object"}),
 }
+
+
+class RemoteCapabilitiesUnavailable(RuntimeError):
+    """The remote frontend has no engine capability cache."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +65,10 @@ def remote_engine_capabilities(llm: object) -> CapabilityCache | None:
         getattr(llm, "_is_remote_engine_frontend", False) is True
         or getattr(executor, "is_external_grpc_engine", False) is True
     ):
-        return getattr(executor, "capabilities", None)
+        cache = getattr(executor, "capabilities", None)
+        if cache is None:
+            raise RemoteCapabilitiesUnavailable("Remote engine capabilities are unavailable")
+        return cache
     return None
 
 
@@ -79,10 +87,13 @@ def supported_guides(backend: str | None) -> frozenset[str]:
 
 
 def openengine_guides(llm: object) -> frozenset[str]:
-    """Return the guide kinds accepted by the engine that compiles the grammar."""
-    remote = remote_engine_capabilities(llm)
+    """Return guide kinds supported by both the adapter and the engine."""
+    return _guides(llm, remote_engine_capabilities(llm))
+
+
+def _guides(llm: object, remote: CapabilityCache | None) -> frozenset[str]:
     if remote is not None:
-        return remote.guided_modes
+        return remote.guided_modes & ADAPTER_GUIDES
     backend = getattr(getattr(llm, "args", None), "guided_decoding_backend", None)
     return supported_guides(str(backend) if backend else None)
 
@@ -119,6 +130,11 @@ class OpenEngineFacts:
 def resolve_engine_facts(llm: object) -> OpenEngineFacts:
     """Resolve Control and Generate inputs afresh after each capability update."""
     remote = remote_engine_capabilities(llm)
+    if remote is not None:
+        from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+        # The proxy thread replaces the protobuf on update. Pin it for the whole RPC.
+        remote = CapabilityCache(remote.capabilities)
     args = getattr(llm, "args", None)
     topology = remote.parallelism if remote is not None else None
     model = remote.model if remote is not None else args
@@ -135,7 +151,7 @@ def resolve_engine_facts(llm: object) -> OpenEngineFacts:
         max_batch_size=getattr(model, "max_batch_size", None),
         max_num_tokens=getattr(model, "max_num_tokens", None),
         tokens_per_block=getattr(kv, "tokens_per_block", None),
-        guided_modes=openengine_guides(llm),
+        guided_modes=_guides(llm, remote),
         supports_cache_salt=remote is None or remote.supports_cache_salt,
     )
 
@@ -207,9 +223,11 @@ def resolve_media_capabilities(
 
 
 __all__ = [
+    "ADAPTER_GUIDES",
     "GUIDE_SUPPORT_BY_BACKEND",
     "MediaCapabilities",
     "OpenEngineFacts",
+    "RemoteCapabilitiesUnavailable",
     "openengine_guides",
     "remote_engine_capabilities",
     "resolve_engine_facts",

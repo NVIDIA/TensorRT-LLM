@@ -1079,6 +1079,7 @@ def test_generate_maps_target_dp_rank_to_strict_scheduling(
     [
         (4, True, 1, None, ""),
         (4, True, 4, grpc.StatusCode.INVALID_ARGUMENT, "[0, 4)"),
+        (4, False, 0, grpc.StatusCode.UNIMPLEMENTED, "not supported by this engine"),
         (None, True, 1, grpc.StatusCode.UNIMPLEMENTED, "attention_dp_size"),
         (1, False, 0, None, ""),
         (1, False, 1, grpc.StatusCode.UNIMPLEMENTED, "not supported by this engine"),
@@ -1102,6 +1103,8 @@ async def test_remote_discovered_dp_rank_reaches_engine_request(
     )
     control = OpenEngineControlServicer(llm, "test-model", inference)
 
+    initial = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
+    assert not initial.parallelism.HasField("data_parallel_size")
     caps = engine_pb.capabilities_pb2.Capabilities()
     caps.sched.dp_targeting = targeting
     if size is not None:
@@ -1111,7 +1114,7 @@ async def test_remote_discovered_dp_rank_reaches_engine_request(
     info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
     assert info.parallelism.HasField("data_parallel_size") is (size is not None)
     if size is not None:
-        assert info.parallelism.data_parallel_size == size
+        assert info.parallelism.data_parallel_size == (size if targeting else 1)
     assert info.extra["trtllm_supports_dp_rank_targeting"] is (targeting and size is not None)
     assert info.extra["trtllm_supports_subagent_affinity"] is False
 
@@ -1186,31 +1189,46 @@ async def test_remote_guides_follow_engine_updates() -> None:
     cache.update(pb.Capabilities())
     info = await control.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
     assert not info.generation.guided_decoding.supported
-    with pytest.raises(AbortError, match="remote engine") as error:
+    request.guided.regex = "[ab]+"
+    with pytest.raises(AbortError, match="regex.*remote engine") as error:
         async for _ in inference.Generate(request, FakeServicerContext()):
             pass
     assert error.value.code == grpc.StatusCode.UNIMPLEMENTED
     assert llm.generate_kwargs is None
 
+    llm._executor.capabilities = None
+    with pytest.raises(AbortError, match="capabilities are unavailable") as error:
+        async for _ in inference.Generate(request, FakeServicerContext()):
+            pass
+    assert error.value.code == grpc.StatusCode.UNAVAILABLE
+    assert llm.generate_kwargs is None
 
-@pytest.mark.parametrize("role", ["encode", "consume", "invalid"])
-def test_remote_encoder_role_with_directory_cache(
+
+@pytest.mark.parametrize("role", ["encode", "consume", "invalid", "nixl", "none"])
+def test_remote_encoder_cache_is_never_initialized(
     role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tensorrt_llm.grpc.openengine import encoder_nixl
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
-    monkeypatch.delenv("TRTLLM_OPENENGINE_ENCODER_TRANSFER", raising=False)
+    monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_TRANSFER", "nixl" if role == "nixl" else "")
     monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        encoder_nixl, "NixlEncoderCache", lambda *args, **kwargs: pytest.fail("NIXL initialized")
+    )
     llm = _FakeLlm([])
     llm._executor = SimpleNamespace(is_external_grpc_engine=True, capabilities=CapabilityCache())
     llm.input_processor = SimpleNamespace(
         support_mm_disagg=role != "invalid", config=SimpleNamespace(model_type="qwen3_vl")
     )
-    llm.args.mm_encoder_only = role != "consume"
+    llm.args.mm_encoder_only = role in ("encode", "invalid")
     llm.args.disable_mm_encoder = role == "consume"
-    expected = "encoder-only serving requires" if role == "invalid" else "Remote OpenEngine"
-    with pytest.raises(ValueError, match=expected):
-        OpenEngineInferenceServicer(llm, "test-model")
+    if role == "none":
+        assert OpenEngineInferenceServicer(llm, "test-model")._encoder_cache is None
+    else:
+        with pytest.raises(ValueError, match="Remote OpenEngine"):
+            OpenEngineInferenceServicer(llm, "test-model")
+    assert not (tmp_path / ".trtllm-encoder-cache-v1").exists()
 
 
 @pytest.mark.asyncio
