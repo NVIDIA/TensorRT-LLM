@@ -299,14 +299,10 @@ def _rank_body(case: str) -> bool:
             ctx_starts, ctx_lens, ctx_keys = [0, 128], [2048, 257], [10, 11]
             gen_starts, gen_lens, gen_keys = [], [], []
             layers = [0, 2, 3, 20]
-        elif case == "mixed_one_empty_context_rank":
-            # One short context chunk (whole on one rank, 0 context rows on the other) + 1 gen row.
-            ctx_starts, ctx_lens, ctx_keys = [128], [64], [21]
-            gen_starts, gen_lens, gen_keys = [256], [1], [22]
-            layers = [0, 2, 20]
         else:
             assert case == "mixed_single_row_context"
-            # One 1-row context chunk on one rank + 1 gen row (one-row packed exchange stride edge).
+            # One 1-row context chunk on one rank (0 context rows on the peer) + 1 gen row:
+            # covers both the empty-remote scatter / collective-order edge and one-row packed stride.
             ctx_starts, ctx_lens, ctx_keys = [128], [1], [31]
             gen_starts, gen_lens, gen_keys = [256], [1], [32]
             layers = [0, 2, 20]
@@ -417,7 +413,6 @@ def _rank_body(case: str) -> bool:
     "case",
     [
         "split_and_unpaired_state",
-        "mixed_one_empty_context_rank",
         "mixed_single_row_context",
     ],
 )
