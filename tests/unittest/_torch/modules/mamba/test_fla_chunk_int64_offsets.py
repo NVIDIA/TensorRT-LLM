@@ -176,22 +176,42 @@ def test_chunk_states_of_late_sequences():
     torch.testing.assert_close(ht[-1:], ref_ht, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "layout, gib",
+    [("batch", 11), ("second_sequence", 11)],
+    ids=lambda x: f"{x}GiB" if isinstance(x, int) else x,
+)
 @torch.inference_mode()
-def test_chunk_scaled_dot_kkt_late_batch_element():
-    """The last of 513 sequences of 1024 tokens starts at token 524,288, where its rows of
-    A start at element 2**31 (64 heads * 64 columns)."""
-    _require_free_gib(11)
-    batch, seq_len = 513, 1024
+def test_chunk_scaled_dot_kkt_past_int32_offsets(layout: str, gib: int):
+    """The tail starts at token 524,288, where its rows of A start at element 2**31
+    (64 heads * 64 columns). `batch`: the tail is the last of 513 sequences of 1024 tokens.
+    `second_sequence`: the tail is a second packed sequence."""
+    _require_free_gib(gib)
+    first = 2**31 // (NUM_V_HEADS * CHUNK)
+    tail_len = 1024 if layout == "batch" else TAIL
+    total = first + tail_len
     gen = _gen()
-    k = _unit(gen, batch, seq_len, NUM_K_HEADS, HEAD_DIM)
-    beta = torch.rand(batch, seq_len, NUM_V_HEADS, device="cuda", generator=gen)
-    g = -torch.rand(batch, seq_len, NUM_V_HEADS, device="cuda", generator=gen).mul_(0.05)
-    g = chunk_local_cumsum(g, chunk_size=CHUNK)
+    k = _unit(gen, 1, total, NUM_K_HEADS, HEAD_DIM)
+    beta = torch.rand(1, total, NUM_V_HEADS, device="cuda", generator=gen)
+    g = -torch.rand(1, total, NUM_V_HEADS, device="cuda", generator=gen).mul_(0.05)
+    tail = slice(first, total)
+    ref_k, ref_beta, ref_g = (x[:, tail] for x in (k, beta, g))
+    cu_seqlens = ref_cu_seqlens = None
+    if layout == "batch":
+        k, beta, g = (x.view(-1, tail_len, *x.shape[2:]) for x in (k, beta, g))
+    else:
+        cu_seqlens = torch.tensor([0, first, total], dtype=torch.long, device="cuda")
+        ref_cu_seqlens = torch.tensor([0, tail_len], dtype=torch.long, device="cuda")
 
-    A = chunk_scaled_dot_kkt_fwd(k, beta, g)
-    ref = chunk_scaled_dot_kkt_fwd(k[-1:], beta[-1:], g[-1:])
+    def run(k, beta, g, cu_seqlens):
+        g = chunk_local_cumsum(g, chunk_size=CHUNK, cu_seqlens=cu_seqlens)
+        return chunk_scaled_dot_kkt_fwd(k, beta, g, cu_seqlens=cu_seqlens)
 
-    torch.testing.assert_close(A[-1:], ref, rtol=0, atol=0)
+    A = run(k, beta, g, cu_seqlens)
+    ref = run(ref_k, ref_beta, ref_g, ref_cu_seqlens)
+
+    A = A.view(1, total, NUM_V_HEADS, CHUNK)
+    torch.testing.assert_close(A[:, tail], ref, rtol=0, atol=0)
 
 
 def _strictly_lower_chunks(gen, batch: int, seq_len: int, heads: int, block: int):
@@ -225,16 +245,35 @@ def test_solve_tril_rows_past_int32_offsets():
         torch.testing.assert_close(Ai[:, rows], ref, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "layout, gib",
+    [("batch", 17), ("second_sequence", 17)],
+    ids=lambda x: f"{x}GiB" if isinstance(x, int) else x,
+)
 @torch.inference_mode()
-def test_solve_tril_32_late_batch_element():
-    """32-row blocks: the last of 1023 sequences of 1056 tokens starts past token
-    2**31 // (64 heads * 32) = 1,048,576."""
-    _require_free_gib(17)
-    batch, seq_len, block = 1023, 1056, 32
+def test_solve_tril_32_past_int32_offsets(layout: str, gib: int):
+    """32-row blocks: the tail starts past token 2**31 // (64 heads * 32) = 1,048,576.
+    `batch`: the tail is the last of 1023 sequences of 1056 tokens. `second_sequence`: the
+    tail is a second packed sequence of two blocks."""
+    _require_free_gib(gib)
+    block = 32
+    if layout == "batch":
+        batch, seq_len, tail_len = 1023, 1056, 1056
+    else:
+        tail_len = 2 * block
+        batch, seq_len = 1, 2**31 // (NUM_V_HEADS * block) + tail_len
     A = _strictly_lower_chunks(_gen(), batch, seq_len, NUM_V_HEADS, block)
+    cu_seqlens = ref_cu_seqlens = None
+    if layout == "second_sequence":
+        bounds = [0, seq_len - tail_len, seq_len]
+        cu_seqlens = torch.tensor(bounds, dtype=torch.long, device="cuda")
+        ref_cu_seqlens = torch.tensor([0, tail_len], dtype=torch.long, device="cuda")
 
-    Ai = solve_tril(A, output_dtype=torch.bfloat16)
-    ref = solve_tril(A[-1:].contiguous(), output_dtype=torch.bfloat16)
+    def last(x):
+        return x.view(1, -1, NUM_V_HEADS, block)[:, -tail_len:]
+
+    Ai = solve_tril(A, cu_seqlens=cu_seqlens, output_dtype=torch.bfloat16)
+    ref = solve_tril(last(A).contiguous(), cu_seqlens=ref_cu_seqlens, output_dtype=torch.bfloat16)
 
     # The 32-row merge does not write the upper right 16 x 16 block of each inverse, so
     # compare the lower triangle only.
@@ -243,7 +282,7 @@ def test_solve_tril_32_late_batch_element():
     def lower_part(x):
         return torch.where(lower, x.view(-1, block, NUM_V_HEADS, block), 0)
 
-    torch.testing.assert_close(lower_part(Ai[-1:]), lower_part(ref), rtol=0, atol=0)
+    torch.testing.assert_close(lower_part(last(Ai)), lower_part(ref), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -260,6 +299,12 @@ def test_solve_tril_32_late_batch_element():
         # [1, H, T, S]: the last head starts at element 2048 * 1,048,576 = 2**31; with S = 1
         # only the head offset passes 2**31.
         ("vector", "head_first", (1, 2049, 1_048_576, 1), 9),
+        # [1, T, H] packed: the second sequence starts at token 2**31 // 64 = 33,554,432,
+        # element 2**31.
+        ("scalar", "second_sequence", (1, 2**25 + 2 * CHUNK, NUM_V_HEADS), 9),
+        # [1, T, H, S] packed: the second sequence starts at token 262,144, element
+        # 262,144 * 64 * 128 = 2**31.
+        ("vector", "second_sequence", (1, 2**18 + 2 * CHUNK, NUM_V_HEADS, HEAD_DIM), 9),
     ],
     ids=[
         "scalar-batch",
@@ -267,22 +312,36 @@ def test_solve_tril_32_late_batch_element():
         "vector-batch",
         "vector-head_first",
         "vector-head_first-2049_heads",
+        "scalar-second_sequence",
+        "vector-second_sequence",
     ],
 )
 @torch.inference_mode()
 def test_chunk_local_cumsum_past_int32_offsets(kernel: str, layout: str, shape, gib: int):
-    """The chunk-local cumulative sum of the last batch element or head matches PyTorch."""
+    """The chunk-local cumulative sum of the last batch element, head or packed sequence
+    matches PyTorch. The packed second sequence is two chunks long."""
     _require_free_gib(gib)
     head_first = layout == "head_first"
     g = _randn(_gen(), *shape)
+    cu_seqlens = None
+    if layout == "second_sequence":
+        bounds = [0, shape[1] - 2 * CHUNK, shape[1]]
+        cu_seqlens = torch.tensor(bounds, dtype=torch.long, device="cuda")
 
     out = chunk_local_cumsum(
-        g, chunk_size=CHUNK, head_first=head_first, output_dtype=torch.bfloat16
+        g,
+        chunk_size=CHUNK,
+        cu_seqlens=cu_seqlens,
+        head_first=head_first,
+        output_dtype=torch.bfloat16,
     )
 
     if head_first:
         last, got = g[:, -1:], out[:, -1:]
         time_dim = 2
+    elif cu_seqlens is not None:
+        last, got = g[:, -2 * CHUNK :], out[:, -2 * CHUNK :]
+        time_dim = 1
     else:
         last, got = g[-1:], out[-1:]
         time_dim = 1
