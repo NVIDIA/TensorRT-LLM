@@ -797,6 +797,9 @@ def test_wint4_scale_storage_and_normalization(
         assert packed.dtype == act_dtype
         _assert_bytes(packed.view(kernel_dtype), expected)
         assert packed.stride() == expected.stride()
+        if sm == 89 and not custom:
+            scalar_packed = scale.apply(torch.full_like(raw, 1 + 2**-12), {factor_name: 1 - 2**-12})
+            _assert_bytes(scalar_packed.view(kernel_dtype), torch.full_like(expected, 1 + 2**-10))
 
 
 def test_int8_woq_uses_sm80_byte_order_on_later_architectures() -> None:

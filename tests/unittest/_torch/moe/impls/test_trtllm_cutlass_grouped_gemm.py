@@ -378,7 +378,7 @@ def test_w4a8_reference_sm89_swiglu_rounding(
     with patch("_torch.moe.quantize_utils.get_sm_version", return_value=89):
         output = reference(inputs, router_logits)
     expected_value = expected_fused if fuse_swiglu_quantization else expected_separate
-    torch.testing.assert_close(output, torch.full_like(output, expected_value), rtol=0, atol=0)
+    torch.testing.assert_close(output, torch.full_like(inputs, expected_value), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("required_pre_quant_scale", [False, True, None])
@@ -393,12 +393,18 @@ def test_cutlass_w4a8_without_pre_quant_scale(
         shape=MoeModelConfig(2, 2, 2048, 768),
     ) as checkpoint:
         if required_pre_quant_scale is not False:
-            weights = {
-                key: value
-                for key, value in checkpoint.weights.items()
-                if not key.endswith(".pre_quant_scale")
-            }
-            with pytest.raises(KeyError, match=r"\.pre_quant_scale"):
+            if dtype == torch.bfloat16:
+                missing_key = "0.w3.pre_quant_scale"
+                weights = {
+                    key: value
+                    for key, value in checkpoint.reference_weights.items()
+                    if not key.endswith(".pre_quant_scale")
+                }
+            else:
+                missing_key = f"0.w{2 if required_pre_quant_scale else 3}.pre_quant_scale"
+                weights = checkpoint.reference_weights.copy()
+                del weights[missing_key]
+            with pytest.raises(KeyError, match=missing_key.replace(".", r"\.")):
                 checkpoint.moe.load_weights([weights])
         else:
             _check_w4a8_forward(checkpoint)
@@ -531,11 +537,6 @@ def _check_cutlass_w4a8_sharded_vanilla_scales(
         weights[f"{expert_id}.w2.pre_quant_scale"] = (0.75 + expert_id / 4 + fc2_channels / 64).to(
             dtype
         )
-    if not has_pre_quant_scale:
-        weights = {
-            key: value for key, value in weights.items() if not key.endswith(".pre_quant_scale")
-        }
-
     model_config = _w4a8_model_config(
         num_experts=num_experts,
         hidden_size=hidden_size,
@@ -662,11 +663,11 @@ def test_cutlass_w4a8_sm89_without_pre_quant_scale() -> None:
     ) as checkpoint:
         checkpoint.moe.load_weights([checkpoint.weights])
         assert checkpoint.moe.backend.sm_version == 90
+        weights = checkpoint.reference_weights.copy()
+        del weights["0.w2.pre_quant_scale"]
         with (
             patch.object(checkpoint.moe.backend, "sm_version", 89),
             patch.object(checkpoint.moe.backend.quant_config, "pre_quant_scale", True),
-            pytest.raises(KeyError, match=r"\.pre_quant_scale"),
+            pytest.raises(KeyError, match=r"0\.w2\.pre_quant_scale"),
         ):
-            checkpoint.moe.quant_method.load_quant_scales(
-                checkpoint.moe.backend, checkpoint.weights
-            )
+            checkpoint.moe.quant_method.load_quant_scales(checkpoint.moe.backend, weights)
