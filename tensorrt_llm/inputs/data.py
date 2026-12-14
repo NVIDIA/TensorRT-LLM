@@ -127,6 +127,12 @@ class TokensPrompt(TypedDict):
     before placeholder expansion; it must not select a placeholder.
     """
 
+    attention_block_prefix_len: NotRequired[int]
+    """Optional prefix block length ``P`` (in tokens) for models with two-block
+    bidirectional full-attention layers: tokens ``[0, P)`` attend bidirectionally
+    within the prefix block and tokens ``[P, L)`` attend to ``[0, L)``.
+    """
+
 
 class EmbedsPrompt(TypedDict):
     """Schema for a prompt given entirely as precomputed input embeddings (prototype)."""

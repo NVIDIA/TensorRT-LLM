@@ -176,11 +176,45 @@ class ModelEngine:
                 "Non-generation models run through ScheduledEncoderExecutor, which does not "
                 "use ModelEngine."
             )
+        self._disable_prefill_cuda_graphs_for_block_bidirectional()
         self._validate_breakable_cuda_graph_compatibility()
         self._init_from_model()
         self._size_cuda_graphs()
         self._compile_model(configured_encoder_max_num_tokens)
         self._init_execution_services()
+
+    def _disable_prefill_cuda_graphs_for_block_bidirectional(self) -> None:
+        """Disable prefill CUDA graphs uniformly on every rank for block-bidirectional models."""
+        if not getattr(self.model, "is_block_bidirectional_attention", False):
+            return
+        compile_cfg = self.llm_args.torch_compile_config
+        needs_update = (
+            self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
+            or (
+                compile_cfg is not None
+                and (
+                    compile_cfg.enable_piecewise_cuda_graph
+                    or compile_cfg.compile_only_piecewise_graphs
+                )
+            )
+        )
+        if not needs_update:
+            return
+        update: dict[str, Any] = {"prefill_cuda_graph_backend": PrefillCudaGraphBackend.DISABLED}
+        if compile_cfg is not None:
+            if compile_cfg.compile_only_piecewise_graphs:
+                update["torch_compile_config"] = None
+            elif compile_cfg.enable_piecewise_cuda_graph:
+                update["torch_compile_config"] = compile_cfg.model_copy(
+                    update={"enable_piecewise_cuda_graph": False}
+                )
+        logger.info(
+            "Disabling prefill CUDA graphs for block-bidirectional model "
+            "(preserving decode cuda_graph_config)."
+        )
+        self.llm_args = self.llm_args.model_copy(update=update)
+        if hasattr(self, "torch_compile_enabled"):
+            self.torch_compile_enabled = self.llm_args.torch_compile_config is not None
 
     def _init_from_args(
         self,

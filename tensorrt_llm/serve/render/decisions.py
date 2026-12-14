@@ -631,6 +631,9 @@ class RenderedDecision:
     label_ids: list[int]
     code_indices: list[int] | None
     label_groups: list[list[int]] | None = None
+    attention_block_prefix_len: int | None = None
+    cache_salt: str | None = None
+    temperature: float = 1.0
 
 
 def _decision_template_kwargs(res: RenderResources) -> tuple[dict[str, Any], list[str]]:
