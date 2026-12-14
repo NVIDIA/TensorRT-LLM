@@ -3,7 +3,7 @@
 
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +13,20 @@ from tensorrt_llm._torch.attention.backends import interface as interface_module
 from tensorrt_llm._torch.attention.backends import trtllm as trtllm_module
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinearDraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.dflash import DFlashDraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.linear import LinearDraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import LinearDraftLengthsMetadata
+from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
+    SharedKVCacheDenseLinearDraftMetadata,
+)
+from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_linear import (
+    SharedKVCacheLinearDraftMetadata,
+)
+from tensorrt_llm._torch.attention.metadata.draft.standalone_dspark import (
+    StandaloneDSparkDraftMetadata,
+)
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec, ModelConfig
 from tensorrt_llm._torch.pyexecutor.engine.metadata import (
@@ -21,6 +35,7 @@ from tensorrt_llm._torch.pyexecutor.engine.metadata import (
     build_attention_metadata,
     build_attention_metadata_v2,
 )
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -437,34 +452,36 @@ def test_validate_metadata_v2_swa_scratch_reuse_sm_gate(
         _validate_metadata_v2_swa_scratch_reuse(manager, None, is_csa2=is_csa2)
 
 
-def test_build_attention_metadata_v2_rejections(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def call_builder() -> partial:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+
+    return partial(
+        build_attention_metadata_v2,
+        model_config=SimpleNamespace(
+            pretrained_config=SimpleNamespace(is_encoder_decoder=False),
+            sparse_attention_config=None,
+            enable_flash_mla=False,
+            is_generation=True,
+        ),
+        max_batch_size=2,
+        max_num_tokens=16,
+        max_beam_width=1,
+        attention_backend=TrtllmAttention,
+        attention_runtime_features=AttentionRuntimeFeatures(),
+        mapping=Mapping(world_size=1),
+        kv_cache_manager=SimpleNamespace(),
+        draft_kv_cache_manager=None,
+        spec_config=None,
+    )
+
+
+def test_build_attention_metadata_v2_rejections(
+    monkeypatch: pytest.MonkeyPatch, call_builder: partial
+) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
     from tensorrt_llm._torch.attention.metadata.base import UnsupportedMetadataConfiguration
-    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
-
-    def call_builder(**overrides: Any) -> Any:
-        base: dict[str, Any] = dict(
-            model_config=SimpleNamespace(
-                pretrained_config=SimpleNamespace(is_encoder_decoder=False),
-                sparse_attention_config=None,
-                enable_flash_mla=False,
-                is_generation=True,
-            ),
-            max_batch_size=2,
-            max_num_tokens=16,
-            max_beam_width=1,
-            attention_backend=TrtllmAttention,
-            attention_runtime_features=AttentionRuntimeFeatures(),
-            mapping=Mapping(world_size=1),
-            kv_cache_manager=SimpleNamespace(),
-            draft_kv_cache_manager=None,
-            spec_config=None,
-        )
-        base.update(overrides)
-        model_config = base.pop("model_config")
-        return build_attention_metadata_v2(model_config, **base)
 
     class _OtherBackend:
         Metadata = _AttentionMetadata
@@ -551,10 +568,84 @@ def test_build_attention_metadata_v2_rejections(monkeypatch: pytest.MonkeyPatch)
         )
 
 
-def test_build_attention_metadata_v2_attaches_recurrent_state_via_keeps_recurrent_state(
+@pytest.mark.parametrize(
+    ("mode", "cache", "embedded", "expected"),
+    [
+        (
+            SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            "absent",
+            False,
+            SharedKVCacheLinearDraftMetadata,
+        ),
+        (
+            SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            "identical",
+            False,
+            SharedKVCacheLinearDraftMetadata,
+        ),
+        (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, "separate", False, LinearDraftMetadata),
+        (
+            SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+            "absent",
+            False,
+            SharedKVCacheDenseLinearDraftMetadata,
+        ),
+        (
+            SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+            "identical",
+            False,
+            SharedKVCacheDenseLinearDraftMetadata,
+        ),
+        (SpeculativeDecodingMode.EAGLE3_ONE_MODEL, "separate", False, DenseLinearDraftMetadata),
+        (SpeculativeDecodingMode.DFLASH, "absent", False, None),
+        (SpeculativeDecodingMode.DFLASH, "identical", False, None),
+        (SpeculativeDecodingMode.DFLASH, "separate", False, DFlashDraftMetadata),
+        (SpeculativeDecodingMode.DSPARK, "absent", False, None),
+        (SpeculativeDecodingMode.DSPARK, "identical", False, None),
+        (SpeculativeDecodingMode.DSPARK, "separate", False, StandaloneDSparkDraftMetadata),
+        (SpeculativeDecodingMode.DSPARK, "separate", True, None),
+        (SpeculativeDecodingMode.SA, "absent", False, None),
+    ],
+)
+def test_build_attention_metadata_v2_selects_draft(
     monkeypatch: pytest.MonkeyPatch,
+    call_builder: partial,
+    mode: SpeculativeDecodingMode,
+    cache: Literal["absent", "identical", "separate"],
+    embedded: bool,
+    expected: type[DraftMetadata] | None,
 ) -> None:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    build = Mock()
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+    monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.base.build_metadata", build)
+    target = SimpleNamespace()
+    draft = {"absent": None, "identical": target, "separate": SimpleNamespace()}[cache]
+    call_builder(
+        kv_cache_manager=target,
+        draft_kv_cache_manager=draft,
+        spec_config=SimpleNamespace(
+            spec_dec_mode=mode,
+            is_linear_tree=True,
+            max_draft_len=3,
+            draft_is_embedded_in_target=embedded,
+        ),
+    )
+    build.assert_called_once()
+    metadata_types, inputs = build.call_args.args
+    expected_types = {expected} if expected is not None else set()
+    if mode in (
+        SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+        SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+    ):
+        expected_types.add(LinearDraftLengthsMetadata)
+    assert {cls for cls in metadata_types if issubclass(cls, DraftMetadata)} == expected_types
+    assert inputs.draft_kv_cache_manager is draft
+    assert inputs.max_draft_tokens == 3
+
+
+def test_build_attention_metadata_v2_attaches_recurrent_state_via_keeps_recurrent_state(
+    monkeypatch: pytest.MonkeyPatch, call_builder: partial
+) -> None:
     from tensorrt_llm._torch.attention.metadata import base as metadata_base
     from tensorrt_llm._torch.attention.metadata.recurrent import RecurrentStateMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -578,25 +669,7 @@ def test_build_attention_metadata_v2_attaches_recurrent_state_via_keeps_recurren
 
     monkeypatch.setattr(metadata_base, "build_metadata", _fake_build_metadata)
 
-    model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(is_encoder_decoder=False),
-        sparse_attention_config=None,
-        enable_flash_mla=False,
-        is_generation=True,
-    )
-    result = build_attention_metadata_v2(
-        model_config,
-        max_batch_size=2,
-        max_num_tokens=16,
-        max_beam_width=1,
-        attention_backend=TrtllmAttention,
-        attention_runtime_features=AttentionRuntimeFeatures(),
-        mapping=Mapping(world_size=1),
-        kv_cache_manager=manager,
-        draft_kv_cache_manager=None,
-        spec_config=None,
-        mamba_metadata_cls=sentinel_mamba_cls,
-    )
+    result = call_builder(kv_cache_manager=manager, mamba_metadata_cls=sentinel_mamba_cls)
     assert result is sentinel_metadata
     assert RecurrentStateMetadata in captured["metadata_types"]
     assert captured["engine_inputs"].mamba_metadata_cls is sentinel_mamba_cls

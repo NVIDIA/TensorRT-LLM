@@ -43,6 +43,8 @@ class SharedKVCacheDenseLinearDraftMetadata(DraftMetadata):
     each draft step.
     """
 
+    requires = (TrtllmCoreMetadata,)
+
     def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
         super().__init__(registry, config)
         draft_manager = config.draft_kv_cache_manager

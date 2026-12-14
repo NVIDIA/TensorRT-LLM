@@ -19,12 +19,25 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from ..base import _Registry
+from ..base import _Registry, build_metadata
 from ..core import TrtllmCoreMetadata
-from .base import DraftMetadata, build_draft_set
+from .base import DraftMetadata
 
 if TYPE_CHECKING:
     from ..batch_inputs import BatchInputs
+
+
+def build_draft_set(metadata: DraftMetadata, config: "BatchInputs") -> TrtllmCoreMetadata:
+    """The types attached alongside metadata, built from config: the core first."""
+    draft_types = [
+        metadata_type
+        for metadata_type in metadata.attached_types()
+        if not issubclass(metadata_type, DraftMetadata)
+    ]
+    draft_types.sort(key=lambda metadata_type: not issubclass(metadata_type, TrtllmCoreMetadata))
+    draft = build_metadata(draft_types, config)
+    assert isinstance(draft, TrtllmCoreMetadata)
+    return draft
 
 
 class LinearDraftMetadata(DraftMetadata):
@@ -35,6 +48,8 @@ class LinearDraftMetadata(DraftMetadata):
     prepares it with each target step that drafts; the other draft metadata
     update it in place for each draft step.
     """
+
+    requires = (TrtllmCoreMetadata,)
 
     # Constructed after the other metadata, whose types the draft set copies.
     builds_metadata = True

@@ -1645,7 +1645,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         ("end_draft_step", "2"),
         ("end_draft_loop", ),
     ]
-    assert step_snapshots == [
+    expected_snapshots = [
         {
             "step": 0,
             "num_contexts": 1,
@@ -1671,6 +1671,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
             "host_request_types": [1, 1, 1],
         },
     ]
+    assert step_snapshots == expected_snapshots
     assert core.num_contexts == num_contexts
     assert torch.equal(core.seq_lens, target_seq_lens_before)
     assert torch.equal(core.seq_lens_cuda, target_seq_lens_cuda_before)
@@ -1726,7 +1727,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         assert attrs["attention_metadata"]() is core
 
     assert len(next_draft_tokens_retry) == runtime_draft_len
-    assert len(step_snapshots) == runtime_draft_len
+    assert step_snapshots == expected_snapshots
     assert hook_events[-1] == ("end_draft_loop", )
 
 

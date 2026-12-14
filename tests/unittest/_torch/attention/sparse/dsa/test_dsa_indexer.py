@@ -6037,8 +6037,15 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
 
         meta._indexer_compress_ratio = 1
         meta.derive_from_lengths()
-        assert all(v != -99 for v in meta.slot_mapping_fp8[:7].tolist())
-        assert all(v != -88 for v in meta.slot_mapping_scale[:7].tolist())
+        # Each block stores 64 FP8 keys of 128 bytes followed by 64 FP32 scales.
+        slots = [(10, 0), (10, 1), (10, 2), (20, 8), (20, 9), (30, 10), (30, 11)]
+        block_bytes = 64 * (128 + 4)
+        assert meta.slot_mapping_fp8[:7].tolist() == [
+            block * block_bytes + row * 128 for block, row in slots
+        ]
+        assert meta.slot_mapping_scale[:7].tolist() == [
+            block * block_bytes + 64 * 128 + row * 4 for block, row in slots
+        ]
 
         # Mixed batch + dsl_expand_factor=2 duplicates generation block-table rows.
         expected_bt = torch.tensor([[20, 21], [20, 21], [30, 31], [30, 31]], dtype=torch.int32)
@@ -6060,6 +6067,7 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
     ),
     [
         pytest.param(1, 0, [16], 0, 1, True, True, False, id="ctx_at_limit"),
+        pytest.param(0, 1, [16], 0, 1, True, False, True, id="gen_at_limit"),
         pytest.param(0, 1, [17], 0, 1, True, False, False, id="gen_over_limit"),
         pytest.param(1, 1, [12, 13], 4, 1, True, True, False, id="mixed_with_extra_kv"),
         pytest.param(1, 1, [8, 8], 0, 4, True, False, False, id="ratio_4_disables_skip"),
@@ -6076,7 +6084,7 @@ def test_dsa_metadata_prepare_for_skip_indexer_boundaries(
     expected_ctx: bool,
     expected_gen: bool,
 ) -> None:
-    """Boundary checks for DSAMetadata.prepare_for_skip_indexer across 5 representative cases."""
+    """Check context and generation indexer skipping at the top-k boundary."""
     from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
     from tensorrt_llm._torch.attention.metadata.dsa import DSAMetadata
 

@@ -30,6 +30,7 @@ from tensorrt_llm._torch.attention.metadata.chunked_prefill import (
     ChunkedPrefillMetadata,
 )
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinearDraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.linear import LinearDraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
@@ -87,6 +88,19 @@ def test_attention_metadata_version_rejects_invalid(
     monkeypatch.setenv(ATTENTION_METADATA_VERSION_ENV, value)
     with pytest.raises(ValueError, match="TRTLLM_ATTENTION_METADATA_VERSION must be 'v1' or 'v2'"):
         attention_metadata_version()
+
+
+def test_draft_hooks_work_without_trtllm_core() -> None:
+    steps = []
+
+    class CustomDraft(DraftMetadata):
+        def begin_draft_step(self, step: int) -> None:
+            steps.append(step)
+
+    draft = build_metadata([CustomDraft], _dummy_inputs())
+    assert draft.attached_types() == [CustomDraft]
+    draft.begin_draft_step_all(0)
+    assert steps == [0]
 
 
 def test_registry_duplicate_public_field_raises_type_error() -> None:

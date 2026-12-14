@@ -3696,6 +3696,7 @@ def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
     csa2.exit_decoder_replay(zero_plan)
     assert core.inputs is step
     assert core.num_tokens == total_rows
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
     assert csa2.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 10]
     assert csa2.prompt_lens == [400, 7, 10]
 

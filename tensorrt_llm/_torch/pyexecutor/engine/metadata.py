@@ -210,9 +210,6 @@ def build_attention_metadata_v2(
     from tensorrt_llm._torch.attention.metadata.draft.deepseek_v4 import DeepseekV4DraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinearDraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.dflash import DFlashDraftMetadata
-    from tensorrt_llm._torch.attention.metadata.draft.embedded_dspark import (
-        EmbeddedDSparkDraftMetadata,
-    )
     from tensorrt_llm._torch.attention.metadata.draft.linear import LinearDraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import (
         LinearDraftLengthsMetadata,
@@ -220,20 +217,11 @@ def build_attention_metadata_v2(
     from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
         SharedKVCacheDenseLinearDraftMetadata,
     )
-    from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dflash import (
-        SharedKVCacheDFlashDraftMetadata,
-    )
     from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_linear import (
         SharedKVCacheLinearDraftMetadata,
     )
-    from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_standalone_dspark import (
-        SharedKVCacheStandaloneDSparkDraftMetadata,
-    )
     from tensorrt_llm._torch.attention.metadata.draft.standalone_dspark import (
         StandaloneDSparkDraftMetadata,
-    )
-    from tensorrt_llm._torch.attention.metadata.draft.suffix_automaton import (
-        SuffixAutomatonDraftMetadata,
     )
     from tensorrt_llm._torch.attention.metadata.minimax_m3 import (
         MiniMaxM3MsaMetadata,
@@ -356,25 +344,16 @@ def build_attention_metadata_v2(
                 else SharedKVCacheDenseLinearDraftMetadata
             )
             metadata_types.append(LinearDraftLengthsMetadata)
-        elif spec_dec_mode.is_dspark() and getattr(
-            spec_config, "draft_is_embedded_in_target", False
-        ):
-            metadata_types.append(EmbeddedDSparkDraftMetadata)
         elif spec_dec_mode.is_dspark():
-            metadata_types.append(
-                StandaloneDSparkDraftMetadata
-                if has_separate_draft_cache
-                else SharedKVCacheStandaloneDSparkDraftMetadata
-            )
+            if has_separate_draft_cache and not getattr(
+                spec_config, "draft_is_embedded_in_target", False
+            ):
+                metadata_types.append(StandaloneDSparkDraftMetadata)
         elif spec_dec_mode.is_dflash():
-            metadata_types.append(
-                DFlashDraftMetadata
-                if has_separate_draft_cache
-                else SharedKVCacheDFlashDraftMetadata
-            )
-        elif spec_dec_mode.is_sa():
-            metadata_types.append(SuffixAutomatonDraftMetadata)
-        else:
+            if has_separate_draft_cache:
+                metadata_types.append(DFlashDraftMetadata)
+        # The suffix automaton drafts from token history alone.
+        elif not spec_dec_mode.is_sa():
             raise UnsupportedMetadataConfiguration(
                 f"the speculative decoding mode {spec_dec_mode.name} (linear MTP-Eagle and "
                 "Eagle3 one-model, DFlash, DSpark and the suffix automaton are covered)"

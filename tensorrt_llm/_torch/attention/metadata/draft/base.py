@@ -16,19 +16,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import List
 
 import torch
 
-from ..base import Metadata, build_metadata
-from ..core import TrtllmCoreMetadata
-
-if TYPE_CHECKING:
-    from ..batch_inputs import BatchInputs
+from ..base import Metadata
 
 
 class DraftMetadata(Metadata):
-    """Base of what the draft loop of one-model speculative decoding reads.
+    """Draft hooks for one-model speculative decoding.
+
+    Each implementation declares the metadata it reads in ``requires``.
 
     The spec worker calls four hooks around the loop, each through its
     ``_all`` form, which calls that hook on every attached draft metadata,
@@ -36,8 +34,6 @@ class DraftMetadata(Metadata):
     for and calls no other hook. The target's metadata are never modified by
     the loop.
     """
-
-    requires = (TrtllmCoreMetadata,)
 
     def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:
         """Before the first draft forward, once the acceptance result is known.
@@ -79,14 +75,3 @@ class DraftMetadata(Metadata):
         return [
             metadata for metadata in self._registry.ordered if isinstance(metadata, DraftMetadata)
         ]
-
-
-def build_draft_set(metadata: DraftMetadata, config: "BatchInputs") -> TrtllmCoreMetadata:
-    """The types attached alongside metadata, built from config: the core first."""
-    draft_types = [
-        metadata_type
-        for metadata_type in metadata.attached_types()
-        if not issubclass(metadata_type, DraftMetadata)
-    ]
-    draft_types.sort(key=lambda metadata_type: not issubclass(metadata_type, TrtllmCoreMetadata))
-    return build_metadata(draft_types, config)

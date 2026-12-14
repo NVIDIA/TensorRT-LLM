@@ -38,6 +38,8 @@ class LinearDraftLengthsMetadata(DraftMetadata):
     can run inside a captured CUDA graph.
     """
 
+    requires = (TrtllmCoreMetadata,)
+
     def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
         super().__init__(registry, config)
         num_rows = config.max_num_sequences

@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING
 
 from ..base import _Registry
 from ..core import TrtllmCoreMetadata
-from .base import DraftMetadata, build_draft_set
+from .base import DraftMetadata
+from .linear import build_draft_set
 
 if TYPE_CHECKING:
     from ..batch_inputs import BatchInputs
@@ -37,6 +38,8 @@ class SharedKVCacheLinearDraftMetadata(DraftMetadata):
     target step that drafts; the other draft metadata update it in place for
     each draft step.
     """
+
+    requires = (TrtllmCoreMetadata,)
 
     # Constructed after the other metadata, whose types the draft set copies.
     builds_metadata = True
