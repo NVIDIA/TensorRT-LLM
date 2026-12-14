@@ -157,8 +157,8 @@ def test_matches_fp32_reference(
     with monkeypatch.context() as patch:
         patch.setattr(cute, "compile", record_compile)
         out = _run(case)
-    # SM103 8-head BF16 > (12 full / 16 SWA) uses precompiled CUDA; smaller/non-SM103 keep CuTe DSL.
-    h8_cu = heads == 8 and rows > (12 if main_width else 16)
+    # SM103 8-head scaled-SWA BF16 > (12 full / 16 SWA) uses precompiled CUDA; others keep CuTe DSL.
+    h8_cu = swa_format == "swa" and heads == 8 and rows > (12 if main_width else 16)
     if h8_cu and direct_decode.h8_sm103_enabled(case[0].get_device()):
         assert compiled_variants == []
     else:
@@ -642,6 +642,8 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     dev, mxr = torch.device("cuda", torch.cuda.current_device()), direct_decode.MAX_ROWS
     fn = direct_decode.direct_decode_max_rows
     assert fn(8, 128, 512, torch.device("cpu")) == mxr and fn(16, 128, 512, dev) == mxr
+    assert fn(8, 128, 512, dev, swa_scaled=False) == mxr
+    assert fn(8, 128, 512, dev, saturate=True) == mxr
     case2 = _case(2, 8, 128, 512, mapped=False, seed=91)
     q, swa, si, main, mi, sink, mapping = case2
     with pytest.raises(ValueError, match="integer selections"):
@@ -654,6 +656,8 @@ def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
     if direct_decode.h8_sm103_supported(dev.index):
         assert fn(8, 128, 512, dev) == direct_decode.H8_MAX_ROWS
+        with pytest.raises(ValueError, match="out_mxfp8 requires SM103 8-head geometry"):
+            _run(case2, query_rope=qr, saturate=True, out_mxfp8=(f8, sf))
         with pytest.raises(ValueError, match="shape \\(1, 2, 4096\\)"):
             _run(case2, query_rope=qr, out_mxfp8=(f8.view(-1), sf))
         be_ok = _backend(8, CSA2Layout((1,), (0,), (0,), index_topk=512, window_size=128), 0)
@@ -773,7 +777,7 @@ def test_sm103_h8_backend_explicit_widths_and_reuse_handoff(
         index_topk=512,
         sliding_window=128,
     )
-    mc = SimpleNamespace(pretrained_config=cfg, spec_config=None)
+    mc = SimpleNamespace(pretrained_config=cfg, spec_config=None, sparse_attention_config=None)
     mp = SimpleNamespace(tp_size=8, enable_attention_dp=False)
     for enable_graph, mult in ((False, 1), (True, 2)):
         with_h8 = CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
@@ -795,6 +799,26 @@ def test_sm103_h8_backend_explicit_widths_and_reuse_handoff(
                 enable_cuda_graph=enable_graph,
             )
         assert with_h8 - without_h8 == mult * direct_decode.H8_MAX_ROWS * row_bytes
+    mc_fp8 = SimpleNamespace(
+        pretrained_config=cfg,
+        spec_config=None,
+        sparse_attention_config=None,
+        extra_attrs={"kv_cache_dtype": "fp8"},
+    )
+    with_prims_h8 = CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+        mc_fp8, mp, max_batch_size=16, max_num_tokens=128, max_seq_len=1024, enable_cuda_graph=True
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(direct_decode, "h8_sm103_enabled", lambda _idx: False)
+        without_prims_h8 = CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+            mc_fp8,
+            mp,
+            max_batch_size=16,
+            max_num_tokens=128,
+            max_seq_len=1024,
+            enable_cuda_graph=True,
+        )
+    assert with_prims_h8 == without_prims_h8
 
 
 @pytest.mark.parametrize("rows", [1, 24, 48, 64])

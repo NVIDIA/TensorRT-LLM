@@ -2359,6 +2359,9 @@ class DeepseekV41Attention(nn.Module):
         fp8_alpha = getattr(self, "_fp8_alpha", None)
         if (
             direct
+            and self._compute_helper is None
+            and getattr(self.backend, "swa_cache_format", None) == "swa"
+            and getattr(self.backend, "compute_backend", "trtllm") != "prims_ts"
             and not rotated_back
             and attn_metadata.num_ctx_tokens == 0
             and q.dtype == torch.bfloat16

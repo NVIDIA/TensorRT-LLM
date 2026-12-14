@@ -162,7 +162,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         swa_cache_format = resolve_swa_cache_format(
             getattr(model_config, "extra_attrs", {}).get("kv_cache_dtype", "auto")
         )
-        if select_csa2_backend(get_sm_version(), provider_params, swa_cache_format) == "prims_ts":
+        selected_backend = select_csa2_backend(get_sm_version(), provider_params, swa_cache_format)
+        if selected_backend == "prims_ts":
             from .prims_ts import workspace_reservation_bytes
 
             heads = model_config.pretrained_config.num_attention_heads
@@ -241,7 +242,13 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 )
         tp = mapping.tp_size if mapping is not None and not mapping.enable_attention_dp else 1
         heads_tp = getattr(model_config.pretrained_config, "num_attention_heads", 0) // max(tp, 1)
-        if heads_tp == 8 and layout.window_size == _SWA_TILE and layout.index_topk == 512:
+        if (
+            selected_backend == "trtllm"
+            and swa_cache_format == "swa"
+            and heads_tp == 8
+            and layout.window_size == _SWA_TILE
+            and layout.index_topk == 512
+        ):
             from .direct_decode import H8_MAX_ROWS, h8_sm103_enabled, main_rows_bytes
 
             dev = torch.device("cuda", torch.cuda.current_device())
@@ -512,13 +519,24 @@ class CSA2TrtllmAttention(TrtllmAttention):
         from . import direct_decode as dd
 
         params = self.sparse_params
-        if not isinstance(params, CSA2Params):
+        if params is None:
             return False
-        lo = params.layout
+        lo = getattr(params, "layout", None)
         h8 = swa_width == _SWA_TILE and (
-            lo is None or (lo.window_size == _SWA_TILE and (not main_width or lo.index_topk == 512))
+            lo is None
+            or (
+                getattr(lo, "window_size", None) == _SWA_TILE
+                and (not main_width or getattr(lo, "index_topk", None) == 512)
+            )
         )
-        cap = dd.direct_decode_max_rows(self.num_heads, swa_width, main_width, device)
+        cap = dd.direct_decode_max_rows(
+            self.num_heads,
+            swa_width,
+            main_width,
+            device,
+            swa_scaled=self.swa_cache_format == "swa",
+            saturate=self.compute_backend == "prims_ts",
+        )
         max_rows = cap if h8 else dd.MAX_ROWS
         return (
             (
@@ -528,7 +546,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     and self.swa_cache_format in ("swa", "swa_fp8")
                 )
             )
-            and not params.use_packed_sparse_attention
+            and not getattr(params, "use_packed_sparse_attention", False)
             and context_tokens == 0
             and 0 < rows <= max_rows
             and dd.direct_decode_fits(self.num_heads, swa_width, main_width)
@@ -716,7 +734,14 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # One buffer serves every source, so only its latest exporter is recorded; the next source
         # stores its rows after its dependency wait, when the previous source's Reuse decodes completed.
         total, w = state.swa_kv.shape[0], int(inputs.topk_indices.shape[1])
-        cap = direct_decode_max_rows(self.num_heads, _SWA_TILE, w, inputs.swa_pool.device)
+        cap = direct_decode_max_rows(
+            self.num_heads,
+            _SWA_TILE,
+            w,
+            inputs.swa_pool.device,
+            swa_scaled=self.swa_cache_format == "swa",
+            saturate=self.compute_backend == "prims_ts",
+        )
         floor = min(cap, max(source.max_num_tokens, total))
         row_images = source._get_csa2_buffer(
             "direct_rows", (max(floor, total), row_image_bytes), torch.uint8

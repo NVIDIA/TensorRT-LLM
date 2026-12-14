@@ -3278,7 +3278,7 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             enable_block_reuse=False,
             max_gpu_total_bytes=128 << 20,
             enable_swa_scratch_reuse=True,
-            dtype="fp8",
+            dtype="fp8_ds_mla",
         ),
         CacheType.SELFKONLY,
         num_layers=1,
@@ -3312,7 +3312,7 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             layout=layout,
             attention_heads=8,
             num_groups=1,
-            kv_cache_dtype="fp8",
+            kv_cache_dtype="fp8_ds_mla",
             max_positions=64,
         )
         # Share one cos/sin table as ModelEngine extra_attrs does in production.
@@ -3342,11 +3342,12 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             output: torch.Tensor,
             pos: torch.Tensor,
             prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+            out: torch.Tensor | None = None,
         ) -> torch.Tensor | None:
             seen_preq.append(prequantized)
             if prequantized is None:
                 seen_bf16.append(output.clone())
-            return orig_proj(output, pos, prequantized=prequantized)
+            return orig_proj(output, pos, prequantized=prequantized, out=out)
 
         monkeypatch.setattr(model, "_project_output_mxfp8", rec_proj)
 

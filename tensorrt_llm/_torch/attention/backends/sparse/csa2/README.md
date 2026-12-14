@@ -204,14 +204,14 @@ resolved to, which its Reuse layers attend unmapped; on SM100/SM103 a keys-as-M
 source also exports its decoded main rows, which those Reuse layers copy in
 instead of decoding them again. On SM100/SM103, when the small-M O-A follows,
 the launch writes its output rotated back by the query's RoPE angle, so the O-A
-runs without inverse RoPE. On SM103, TP8 8-head `(128, 0|512)` tiles extend
-direct decode up to 64 rows via `csa2Sm103Kernels`: BF16 calls stay on CuTe DSL
-for `<= 12` rows (Full) / `<= 16` rows (SWA) and use `csa2_h8_sparse_decode`
-above that crossover; when O-A takes grouped MXFP8 input (`groups == 1`), its
-epilogue writes the O-A projection's inverse-RoPE MXFP8 input directly for
-`1..64` rows. Low-M (`<= 64` rows) `rms_norm_mxfp8` (`N=1280`) and
-`inverse_rope_mxfp8` (`N=4096`) also dispatch to SM103 PDL CUDA kernels in
-`csa2Sm103Kernels`.
+runs without inverse RoPE. On SM103, scaled-SWA native-provider TP8 8-head
+`(128, 0|512)` tiles extend direct decode up to 64 rows via `csa2Sm103Kernels`:
+BF16 calls stay on CuTe DSL for `<= 12` rows (Full) / `<= 16` rows (SWA) and use
+`csa2_h8_sparse_decode` above that crossover; when O-A takes grouped MXFP8 input
+(`groups == 1`), its epilogue writes the O-A projection's inverse-RoPE MXFP8
+input directly for `1..64` rows. Low-M (`<= 64` rows) `rms_norm_mxfp8`
+(`N=1280`) and `inverse_rope_mxfp8` (`N=4096`) also dispatch to SM103 PDL CUDA
+kernels in `csa2Sm103Kernels`.
 
 Other generation tiles with 64 query heads per rank over 528-byte scaled SWA
 records, except the `gen_fmha` tiles below, do not stage either:

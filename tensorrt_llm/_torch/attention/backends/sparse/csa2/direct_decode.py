@@ -109,10 +109,21 @@ def h8_sm103_enabled(device_index: int) -> bool:
 
 
 def direct_decode_max_rows(
-    heads: int, swa_width: int, main_width: int, device: torch.device
+    heads: int,
+    swa_width: int,
+    main_width: int,
+    device: torch.device,
+    *,
+    swa_scaled: bool = True,
+    saturate: bool = False,
 ) -> int:
     """Maximum query rows served by direct decode for this geometry and device."""
-    if device.type != "cuda" or not h8_sm103_geometry_fits(heads, swa_width, main_width):
+    if (
+        not swa_scaled
+        or saturate
+        or device.type != "cuda"
+        or not h8_sm103_geometry_fits(heads, swa_width, main_width)
+    ):
         return MAX_ROWS
     idx = device.index if device.index is not None else torch.cuda.current_device()
     return H8_MAX_ROWS if h8_sm103_enabled(idx) else MAX_ROWS
@@ -3330,7 +3341,14 @@ def direct_sparse_decode(
     swa_scaled = swa_pool.ndim != 2 or swa_pool.shape[1] != SWA_FP8_ROW_BYTES
     swa_width_check = int(swa_indices.shape[1]) if swa_indices.ndim == 2 else 0
     main_width_check = int(main_indices.shape[1]) if has_main else 0
-    max_rows = direct_decode_max_rows(q_heads, swa_width_check, main_width_check, q.device)
+    max_rows = direct_decode_max_rows(
+        q_heads,
+        swa_width_check,
+        main_width_check,
+        q.device,
+        swa_scaled=swa_scaled,
+        saturate=bool(saturate),
+    )
     if not 0 < rows <= max_rows or not heads:
         raise ValueError(
             f"CSA2 direct decode serves 1-{max_rows} query rows of 8, 16, 32 or 64 heads"
@@ -3447,7 +3465,7 @@ def direct_sparse_decode(
     dev_idx = q.get_device()
     h8_geo = h8_sm103_geometry_fits(q_heads, swa_width, main_width)
     h8_take = out_mxfp8 is not None or rows > (12 if main_width else 16)
-    if h8_geo and h8_take and h8_sm103_enabled(dev_idx):
+    if swa_scaled and not saturate and h8_geo and h8_take and h8_sm103_enabled(dev_idx):
         if out_mxfp8 is not None and query_rope is None:
             raise ValueError("CSA2 direct decode out_mxfp8 needs query_rope=(positions, cos_sin)")
         if out_mxfp8 is not None and out_mxfp8[0].shape != (1, rows, 4096):
