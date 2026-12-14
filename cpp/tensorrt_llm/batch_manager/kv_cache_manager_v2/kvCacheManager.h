@@ -387,12 +387,14 @@ public:
     //! relocated. The requested \p quota is quantized downward to the level's allocation
     //! granularity (per domain when localized) so shrinking reclaims at least the requested
     //! reduction and repeated unaligned calls stay idempotent. Shrinking reclaims only tail free
-    //! slots and DROPPABLE pages above the highest immovable slot (respecting min-slot constraints),
-    //! discarding those tail DROPPABLE pages regardless of retention priority and without offloading
-    //! them to colder tiers. Expanding grows tail backing while stepping down on allocation failure
-    //! and zeroes newly exposed GPU slots before publishing them. Returns true if the level reached
-    //! \p quota or made progress toward it (inspect getQuota(level) for the resulting quota).
-    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false);
+    //! slots and DROPPABLE pages above the highest immovable slot (respecting min-slot constraints
+    //! and any optional hot-level \p minBatchConstraints floor), discarding those tail DROPPABLE
+    //! pages regardless of retention priority and without offloading them to colder tiers.
+    //! Expanding grows tail backing while stepping down on allocation failure and zeroes newly
+    //! exposed GPU slots before publishing them. Returns true if the level reached \p quota or made
+    //! progress toward it (inspect getQuota(level) for the resulting quota).
+    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
+        std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------
