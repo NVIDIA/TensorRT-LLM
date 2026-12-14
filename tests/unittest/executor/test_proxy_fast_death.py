@@ -41,6 +41,15 @@ from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(autouse=True)
+def _stub_cuda_stream_on_cpu_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid real CUDA stream init in _start_executor_workers on GPU-less CPU stages."""
+    import torch
+
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: None)
+
+
 def test_engine_dead_error_is_importable_and_carries_root_cause():
     cause = RuntimeError("MPI worker exited unexpectedly")
     err = EngineDeadError(cause)
