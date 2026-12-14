@@ -134,7 +134,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if STORE_FINAL_STATE:
         ht = ht + i_nh.to(tl.int64) * K * V
     elif USE_INDEXED_STATE:
-        ht = ht + i_h * K * V
+        ht = ht + i_h.to(tl.int64) * K * V
 
     # load initial state
     # Pool layout [slots, HV, V, K], K innermost: logical block (K, V) but K has
