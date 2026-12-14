@@ -2314,11 +2314,11 @@ def test_mla_context_view_cache_stays_bounded(fp8: bool) -> None:
     assert len(fmha._mla_context_buffer_views) == prims_ts_module._MLA_CONTEXT_VIEW_CACHE_ENTRIES
 
     # The most recent shape stays cached; a replaced workspace drops every view.
-    assert fmha._mla_context_buffers(workspace, q, k, 2) is fmha._mla_context_buffers(
-        workspace, q, k, 2
+    assert fmha._mla_context_buffers(workspace, largest, k, 2) is fmha._mla_context_buffers(
+        workspace, largest, k, 2
     )
     replacement = torch.empty_like(workspace)
-    buffers = fmha._mla_context_buffers(replacement, q, k, 2)
+    buffers = fmha._mla_context_buffers(replacement, largest, k, 2)
     assert _views_inside(buffers, replacement)
     assert len(fmha._mla_context_buffer_views) == 1
 
