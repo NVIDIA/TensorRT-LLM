@@ -97,13 +97,16 @@ def split_row_logits_heads(
     top_k: int,
     publish_k: int,
     device: torch.device | None = None,
+    *,
+    native_rows: bool = False,
 ) -> int:
     """Heads per query row for split-row logits on the input tensor's CUDA ``device``, else 0.
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
-    run it as two rows when the batch can block-select (``block_select_batch``), whose selection
-    reads the kernel's block maxima.
+    run it as two rows for block selection. SM103 also scores two queries as one packed
+    row and three queries as three native rows, using the same request-level schedule.
+    Only the native CSA2 indexer enables two and three queries.
     """
     if (
         heads != 32
@@ -111,8 +114,11 @@ def split_row_logits_heads(
         or not is_sm_100f(_indexer_sm_version(device))
     ):
         return 0
+    from .sm103_support import is_sm103_device
+
     if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k, device)
+        (next_n == 4 or (next_n in (2, 3) and native_rows and is_sm103_device(device)))
+        and block_select_batch(requests * next_n, width, top_k, publish_k, device)
     ):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -3704,7 +3710,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             max_positions,
             layout.index_topk,
             layout.candidate_topk_blocks if publishes else 0,
-            device,
+            device=device,
+            native_rows=True,
         )
         request_context = scratch["request_context"][: count // next_n]
         # Owners of one compression ratio see identical decode context lengths,

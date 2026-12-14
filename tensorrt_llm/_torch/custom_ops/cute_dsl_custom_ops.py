@@ -13349,6 +13349,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
     #  CuTE DSL FP4 Paged MQA Logits (SM100 family)                      #
     # ------------------------------------------------------------------ #
 
+    from ..attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        Fp4MqaTactic, Fp4PagedMqaLogitsRunner)
+
     class CuteDSLFP4PagedMQALogitsRunner:
         """Runner for CuTe DSL FP4 Paged MQA Logits kernel (SM100 family).
 
@@ -13383,14 +13386,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      num_next_n_atoms=1,
                      atom=None,
                      row_heads=0,
-                     emit_block_max=False):
+                     emit_block_max=False,
+                     tactic=None):
             """Compile kernel using fake tensors + TVM FFI."""
             key = (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n,
                    num_sms, num_epi_subtiles, epi_dtype, output_dtype,
                    remove_online_sf_transpose, emit_block_meta, emit_hit_stats,
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
-                   row_heads, emit_block_max)
+                   row_heads, emit_block_max, tactic)
             if key in cls.kernel_cache:
                 return
 
@@ -13582,6 +13586,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 accept_cap=accept_cap,
                 row_heads=row_heads,
                 emit_block_max=emit_block_max,
+                tactic=tactic,
             )
 
             compiled = cute.compile(
@@ -13650,6 +13655,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             row_heads: int = 0,
             block_max32_out: Optional[torch.Tensor] = None,
             row_visible: Optional[torch.Tensor] = None,
+            tactic: Optional[Fp4MqaTactic] = None,
         ) -> torch.Tensor:
             """Execute FP4 paged MQA logits kernel.
 
@@ -13922,8 +13928,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                    remove_online_sf_transpose, emit_block_meta, emit_hit_stats,
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
-                   row_heads, emit_block_max)
+                   row_heads, emit_block_max, tactic)
             if key not in cls.kernel_cache:
+                if tactic is not None and _reserve:
+                    raise RuntimeError(
+                        "Warm up CSA2 FP4 MQA before CUDA graph capture")
                 cls._compile(
                     compute_block_kv,
                     phys_block_kv,
@@ -13946,8 +13955,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     num_next_n_atoms=num_next_n_atoms,
                     atom=atom,
                     row_heads=row_heads,
-                    emit_block_max=emit_block_max)
+                    emit_block_max=emit_block_max,
+                    tactic=tactic)
             compiled = cls.kernel_cache[key]
+            if tactic is not None and tactic.v4_dws == "taper_90":
+                # A private ticket replaces the static schedule. Capture the
+                # reset so replays never share work with a previous launch.
+                schedule_meta = torch.zeros((1, 2),
+                                            device=q.device,
+                                            dtype=torch.int32)
 
             # TVM FFI: pass raw tensors, no dlpack/stream needed
             if emit_block_meta:
@@ -14018,6 +14034,24 @@ if IS_CUTLASS_DSL_AVAILABLE:
             f"epi_dtype={epi_dtype} output_dtype={output_dtype}",
             key="cute_dsl_fp4_paged_mqa_logits_inputs",
         )
+        if (row_heads == 32 and Fp4PagedMqaLogitsRunner.supports(q)
+                and q.shape[3] == 64 and kv_fused.shape[1] == 64
+                and num_next_n_atoms == num_epi_subtiles == 1 and atom is None
+                and epi_dtype == output_dtype == weights.dtype == torch.float32
+                and not remove_online_sf_transpose and block_max_out is None
+                and seed_thr is None and cand_out is None
+                and (block_max32_out is None) == (row_visible is None)):
+            inputs = [
+                q, sf_q, kv_fused, weights, context_lens, block_table,
+                schedule_meta
+            ]
+            if block_max32_out is not None:
+                inputs.extend((block_max32_out, row_visible))
+            runner = Fp4PagedMqaLogitsRunner(q.shape[2],
+                                             q.shape[1], max_context_len,
+                                             _get_num_sms(), block_max32_out
+                                             is not None)
+            return runner.run(inputs)
         ret = CuteDSLFP4PagedMQALogitsRunner.forward(
             q,
             sf_q,

@@ -1108,13 +1108,14 @@ class CSA2Indexer(Indexer):
         next_n = metadata.csa2_indexer_next_n
         requests = q_data.shape[0] // next_n
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
-            # Two 32-head queries per 64-head row: one pass over each request's pages.
-            rows = next_n * self.n_heads // 64
+            # Three queries keep their native rows. Even widths pack pairs.
+            heads = self.n_heads if next_n == 3 else 64
+            rows = next_n * self.n_heads // heads
             return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                q_data.view(torch.uint8).view(requests, rows, 64, -1),
-                q_scale.view(requests, rows, 64),
+                q_data.view(torch.uint8).view(requests, rows, heads, -1),
+                q_scale.view(requests, rows, heads),
                 metadata.csa2_indexer_k_cache,
-                weights.view(requests * rows, 64),
+                weights.view(requests * rows, heads),
                 metadata.csa2_indexer_request_context,
                 metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
                 metadata.csa2_indexer_scheduler_metadata,
