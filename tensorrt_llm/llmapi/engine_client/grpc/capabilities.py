@@ -111,7 +111,12 @@ def compute_local_tokenizer_fingerprint(
     if isinstance(hf_tokenizer, Sized):
         vocab_size = len(hf_tokenizer)
     else:
-        vocab_size = int(getattr(hf_tokenizer, "vocab_size", 0) or 0)
+        vocab_size = getattr(hf_tokenizer, "vocab_size", None)
+        if vocab_size is None:
+            get_vocab = getattr(hf_tokenizer, "get_vocab", None)
+            vocab_size = (
+                len(get_vocab()) if callable(get_vocab) else getattr(hf_tokenizer, "n_vocab", 0)
+            )
     eos_ids = set(_token_ids(getattr(hf_tokenizer, "eos_token_id", None)))
     files: dict[str, str] = {}
     tok_root = (
@@ -422,24 +427,29 @@ class CapabilityCache:
         *,
         tokenizer_dir: str | os.PathLike[str] | None = None,
         strict: bool = True,
+        verify_files: bool = True,
     ) -> list[FingerprintMismatch]:
         """Verify local tokenizer against CAP-02 TokenizerFingerprint.
 
-        Raises EngineStartupError if strict=True and mismatches are found.
+        With ``verify_files=False``, compare only in-memory fields without reading either
+        directory. Strict checks raise EngineStartupError on computation errors or mismatches.
         """
-        if not self._caps.HasField("tokenizer"):
+        caps = self._caps
+        if not caps.HasField("tokenizer"):
             return []
-        eng_fp = self._caps.tokenizer
+        eng_fp = caps.tokenizer
         if (
             not eng_fp.vocab_size
             and not eng_fp.eos_token_ids
-            and not eng_fp.files_sha256
+            and not (verify_files and eng_fp.files_sha256)
             and not eng_fp.HasField("bos_token_id")
         ):
             return []
         try:
             local_fp = compute_local_tokenizer_fingerprint(
-                tokenizer, model_dir, tokenizer_dir=tokenizer_dir
+                tokenizer,
+                model_dir if verify_files else None,
+                tokenizer_dir=tokenizer_dir if verify_files else None,
             )
         except (NotImplementedError, OSError, TypeError, ValueError) as exc:
             if strict:
@@ -448,6 +458,8 @@ class CapabilityCache:
                 ) from exc
             return []
         mismatches = compare_tokenizer_fingerprint(local_fp, eng_fp)
+        if not verify_files:
+            mismatches = [m for m in mismatches if m.item != "files_sha256"]
         if mismatches and strict:
             detail = "; ".join(str(m) for m in mismatches)
             raise EngineStartupError(
@@ -524,16 +536,20 @@ class CapabilityCache:
                     field="encoder_input_tokens",
                 )
 
+        vocab_limit = caps.model.vocab_size
+        for tok in req.prompt_tokens:
+            if tok < 0:
+                raise EngineValidationError(
+                    f"prompt token id {tok} must be non-negative", field="prompt_tokens"
+                )
+            if vocab_limit > 0 and tok >= vocab_limit:
+                raise EngineValidationError(
+                    f"prompt token id {tok} is out of vocab range [0, {vocab_limit})",
+                    field="prompt_tokens",
+                )
+
         if caps.HasField("model"):
-            model_caps = getattr(caps, "model")
-            vocab_limit = int(model_caps.vocab_size) if model_caps.vocab_size > 0 else 0
-            if vocab_limit > 0:
-                for tok in req.prompt_tokens:
-                    if tok < 0 or tok >= vocab_limit:
-                        raise EngineValidationError(
-                            f"prompt token id {tok} is out of vocab range [0, {vocab_limit})",
-                            field="prompt_tokens",
-                        )
+            model_caps = caps.model
             cp_size = (
                 max(1, int(caps.parallel.cp))
                 if caps.HasField("parallel") and caps.parallel.cp
@@ -796,7 +812,9 @@ class CapabilityCache:
                     f"output.logprobs={out.logprobs} exceeds engine max_top_k={caps_lp.max_top_k}",
                     field="output.logprobs",
                 )
-        if out.HasField("logprob_rank") and out.logprob_rank:
+        # Unset generation rank defaults to true and is inherited by prompt logprobs.
+        rank = out.logprob_rank if out.HasField("logprob_rank") else True
+        if rank and (out.HasField("logprobs") or out.HasField("logprob_rank")):
             if caps_lp is None or not caps_lp.rank:
                 raise EngineValidationError(
                     "output.logprob_rank is not supported by this engine",
@@ -816,7 +834,8 @@ class CapabilityCache:
                     f"{caps_lp.prompt.max_top_k}",
                     field="output.prompt_logprobs",
                 )
-        if out.HasField("prompt_logprob_rank") and out.prompt_logprob_rank:
+        prompt_rank = out.prompt_logprob_rank if out.HasField("prompt_logprob_rank") else rank
+        if prompt_rank and (out.HasField("prompt_logprobs") or out.HasField("prompt_logprob_rank")):
             if caps_lp is None or not caps_lp.rank:
                 raise EngineValidationError(
                     "output.prompt_logprob_rank is not supported by this engine",

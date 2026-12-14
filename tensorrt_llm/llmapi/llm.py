@@ -28,6 +28,7 @@ from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
 
 import torch
 import transformers
+from pydantic import TypeAdapter
 from tqdm import tqdm
 from transformers import PreTrainedTokenizerBase
 
@@ -523,8 +524,15 @@ class BaseLLM:
             if self._is_remote_engine_frontend:
                 from .engine_client.grpc_proxy import validate_engine_endpoint
 
-                # Reject a malformed endpoint before any tokenizer or model download.
+                # Validate remote settings before any tokenizer or model download.
                 validate_engine_endpoint(endpoint_env)
+                if "mm_encoder_only" in kwargs and TypeAdapter(
+                        bool).validate_python(kwargs["mm_encoder_only"]):
+                    raise ValueError("mm_encoder_only=True is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
+                if kwargs.get("post_processor_hook"):
+                    raise ValueError("post_processor_hook is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
                 # Always set it to the whole parallel world so validation never probes
@@ -1981,7 +1989,12 @@ class BaseLLM:
             sampling_params = SamplingParams()
         if isinstance(sampling_params, SamplingParams):
             self._apply_generation_config_sampling_defaults(sampling_params)
-            if sampling_params.end_id is None:
+            use_model_eos = sampling_params._uses_model_eos
+            if not use_model_eos:
+                # An override on a reused request also replaces its old extra EOS.
+                sampling_params._reset_model_eos()
+            if sampling_params.end_id is None or (use_model_eos and
+                                                  self.tokenizer is not None):
                 if self.tokenizer is None:
                     raise ValueError(
                         "tokenizer is required to reset end_id if it is None, or you can explicitly specify the end_id for sampling_params"

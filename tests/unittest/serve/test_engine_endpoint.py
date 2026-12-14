@@ -14,10 +14,14 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from click.testing import CliRunner
+from fastapi import Request
+from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedRequestOutput
 
 import tensorrt_llm
 from tensorrt_llm.commands import serve as serve_mod
@@ -368,6 +372,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         "cancelled_reasons": [],
         "logit_bias_counts": [],
         "prompt_logprobs_requested": [],
+        "has_conversation_id": [],
     }
 
     def _atomic_write_text(path: Path, text: str) -> None:
@@ -385,7 +390,8 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                 engine_build="0.1",
                 vocab_size=32,
                 max_seq_len=1024,
-                max_num_tokens=1024,
+                max_num_tokens=64,
+                chunked_prefill=False,
                 max_batch_size=16,
                 eos_token_ids=[2],
                 bos_token_id=1,
@@ -581,6 +587,9 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                         for idx, req in enumerate(msg.submit_batch.requests):
                             h = int(req.handle)
                             STATE["submitted_handles"].append(h)
+                            STATE["has_conversation_id"].append(
+                                req.sched.HasField("conversation_id")
+                            )
                             STATE["logit_bias_counts"].append(
                                 len(req.sampling.logit_bias) if req.HasField("sampling") else 0
                             )
@@ -956,9 +965,10 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     state_after_echo = json.loads(state_file.read_text(encoding="utf-8"))
                     assert state_after_echo["prompt_logprobs_requested"][-1] is False
 
-                    # 3. Non-streaming /v1/chat/completions
+                    # This engine does not advertise sched.conversation_id.
                     r_chat = await client.post(
                         "/v1/chat/completions",
+                        headers={"X-Session-ID": "sess-1"},
                         json={
                             "model": "external-custom-engine-v1",
                             "messages": [{"role": "user", "content": "hi"}],
@@ -968,6 +978,25 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     )
                     assert r_chat.status_code == 200, r_chat.text
                     assert r_chat.json()["choices"][0]["message"]["content"] == "Hello world"
+                    state_after_chat = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert state_after_chat["has_conversation_id"][-1] is False
+
+                    # Exceed only the prefill limit. Its message does not match the
+                    # legacy context-length pattern, so this requires the engine error code.
+                    for stream in (False, True):
+                        too_long = await client.post(
+                            "/v1/chat/completions",
+                            json={
+                                "model": "external-custom-engine-v1",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "prompt_token_ids": [21] * 65,
+                                "max_tokens": 1,
+                                "stream": stream,
+                            },
+                        )
+                        assert too_long.status_code == 400, too_long.text
+                        assert "without chunked_prefill" in too_long.json()["message"]
+                        assert too_long.json()["code"] == "context_length_exceeded"
 
                     # 4. Streaming /v1/chat/completions SSE
                     streamed: list[str] = []
@@ -1140,6 +1169,82 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
         asyncio.run(_run_e2e())
 
 
+@pytest.mark.parametrize("model_type", ["llama", "gpt_oss"])
+def test_chat_validation_error_status(serve_env: ServeTestEnv, model_type: str) -> None:
+    """Both chat handlers preserve engine status and ordinary ValueError semantics."""
+    server = serve_env.build_openai_server(AggConfig(model_type=model_type))
+    assert server.use_harmony == (model_type == "gpt_oss")
+    if server.use_harmony:
+        adapter = Mock(spec=openai_server_mod.HarmonyAdapter)
+        adapter.get_stop_tokens.return_value = [1]
+        server.harmony_adapter = adapter
+
+    generator = server.generator
+    assert isinstance(generator, FakeLLM)
+    client = serve_env.client(server.app, lifespan=False)
+    body = {
+        "model": "fake-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "prompt_token_ids": [5],
+    }
+    conflict = errors_mod.EngineValidationError(
+        "duplicate", code=pb.common_pb2.ERROR_CODE_ALREADY_EXISTS
+    )
+    generator.script(
+        ScriptedOutput(raise_on_call=conflict),
+        ScriptedOutput(raise_on_call=ValueError("invalid input")),
+    )
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 409, response.text
+    assert response.json()["type"] == "ConflictError"
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 400, response.text
+    assert response.json()["type"] == "BadRequestError"
+    assert response.json()["message"] == "invalid input"
+
+
+def test_completion_aborts_submitted_prompts(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rejecting a later prompt aborts earlier requests and stops their disconnect checks."""
+    server = serve_env.build_openai_server(AggConfig())
+    generator = server.generator
+    assert isinstance(generator, FakeLLM)
+    rejection = errors_mod.EngineValidationError(
+        "too long", code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+    )
+    generator.script(ScriptedOutput(), ScriptedOutput(), ScriptedOutput(raise_on_call=rejection))
+    watchers: list[asyncio.Task[object]] = []
+
+    async def _watch(_request: Request, _promise: ScriptedRequestOutput) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        watchers.append(task)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "await_disconnected", _watch)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://testserver"
+        ) as client:
+            response = await client.post(
+                "/v1/completions",
+                json={"model": "fake-model", "prompt": ["ok1", "ok2", "too_long"]},
+            )
+            assert response.status_code == 400, response.text
+            assert response.json()["code"] == "context_length_exceeded"
+            first, second, rejected = generator.generate_calls
+            assert rejected.result is None
+            for call in (first, second):
+                assert call.result is not None and call.result.aborted()
+            assert len(watchers) == 2
+            await asyncio.wait(watchers, timeout=2.0)
+            assert all(task.cancelled() for task in watchers)
+
+    asyncio.run(_run())
+
+
 def test_public_error_policy_basics() -> None:
     """Public-error policy replaces remote engine text while preserving allowlisted fields."""
     internal_err = errors_mod.error_info_to_exception(
@@ -1189,6 +1294,15 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
 
     tok = _SimpleChatTokenizer()
 
+    verify = GenerationExecutorGrpcProxy._verify_tokenizer_fingerprint
+
+    def _check_thread(client: GenerationExecutorGrpcProxy) -> None:
+        from threading import current_thread
+
+        assert current_thread() is not client._thread
+        verify(client)
+
+    monkeypatch.setattr(GenerationExecutorGrpcProxy, "_verify_tokenizer_fingerprint", _check_thread)
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
         # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and rejects
         # postproc workers.
@@ -1799,8 +1913,6 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
     # Verify _iteration_stats_collector_loop uses a positive polling timeout on timer wakeups
     # for external gRPC engines (so GetLoad / GetIterationStats fallback runs when session pushes
     # are unavailable), while preserving 0-timeout timer polling for local executors.
-    from test_common.serve.app_factory import AggConfig, isolated_serve_env
-
     async def _check_collector_timer_poll(external: bool) -> list[float]:
         poll_timeouts: list[float] = []
         recorded: list[dict[str, object]] = []
@@ -2091,3 +2203,53 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     assert metrics[MetricNames.TTFT] == pytest.approx(0.25)
     assert metrics[MetricNames.E2E] == pytest.approx(0.75)
     assert metrics[MetricNames.TPOT] == pytest.approx(0.5)
+
+
+def test_remote_engine_rejects_disagg_cluster_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reject a YAML cluster before the CLI starts a remote engine frontend."""
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", Mock(return_value=False))
+    launch = Mock()
+    monkeypatch.setattr(serve_mod, "launch_server", launch)
+    config = tmp_path / "cluster.yaml"
+    config.write_text("disagg_cluster:\n  cluster_uri: etcd://localhost:2379\n", encoding="utf-8")
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(config)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert result.exit_code == 2, result.output
+    assert "TLLM_ENGINE_ENDPOINT serves aggregated requests only" in result.output
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mm_encoder_only,post_processor_hook,option",
+    [(True, None, "mm_encoder_only=True"), (False, "my.mod:hook", "post_processor_hook")],
+)
+def test_llm_rejects_remote_options_before_downloads_or_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mm_encoder_only: bool,
+    post_processor_hook: str | None,
+    option: str,
+) -> None:
+    """Reject local-only options before fetching a tokenizer or opening a gRPC channel."""
+    from tensorrt_llm.executor import GenerationExecutor
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    def _unexpected_call(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unexpected download or executor creation")
+
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
+    monkeypatch.setattr(llmapi_utils, "download_hf_partial", _unexpected_call)
+    monkeypatch.setattr(GenerationExecutor, "create", _unexpected_call)
+    with pytest.raises(ValueError, match=f"{option} is not supported with TLLM_ENGINE_ENDPOINT"):
+        LLM(
+            model=str(tmp_path),
+            tokenizer="org/remote-tokenizer",
+            mm_encoder_only=mm_encoder_only,
+            post_processor_hook=post_processor_hook,
+        )

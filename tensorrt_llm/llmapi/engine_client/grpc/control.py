@@ -50,6 +50,8 @@ _KV_ITER_STATS_KEYS: tuple[str, ...] = (
     "kvCacheStorageStats",
     "kvCacheLevelTiers",
     "kvCacheNumConversations",
+    "kvTransferOutcomes",
+    "conversationActivity",
     "iterSuspendedRequests",
     "iterResumedRequests",
     "iterDiskPrefetchBlocks",
@@ -193,6 +195,11 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
                 "missedBlocksPerRequest": int(rs.missed_blocks),
                 "kvCacheHitRatePerRequest": float(rs.kv_cache_hit_rate),
             }
+            if rs.HasField("dis_serving"):
+                entry["disServingStats"] = {
+                    "kvCacheTransferMS": float(rs.dis_serving.kv_transfer_ms),
+                    "kvCacheSize": int(rs.dis_serving.kv_size_bytes),
+                }
             req_list.append(entry)
         out["requestStats"] = req_list
     return out
