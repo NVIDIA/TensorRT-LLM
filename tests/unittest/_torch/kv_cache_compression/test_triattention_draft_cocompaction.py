@@ -8,16 +8,17 @@ from unittest import mock
 
 import pytest
 import torch
-from conftest import make_eviction_request as _make_eviction_request
-from conftest import make_fake_v2 as _make_fake_v2
-from conftest import make_request as _make_request
-from conftest import make_tri_config as _make_tri_config
-from conftest import make_triattention as _make_triattention
-from conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
+
+from .conftest import make_eviction_request as _make_eviction_request
+from .conftest import make_fake_v2 as _make_fake_v2
+from .conftest import make_request as _make_request
+from .conftest import make_tri_config as _make_tri_config
+from .conftest import make_triattention as _make_triattention
+from .conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 
 @pytest.mark.cpu_only

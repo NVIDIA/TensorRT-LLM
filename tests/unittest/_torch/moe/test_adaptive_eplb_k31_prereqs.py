@@ -105,9 +105,8 @@ def test_an_exact_tactic_of_the_slot_geometry_wins_over_the_home_one():
 def _eplb_mode(architecture: str, **balancer):
     """``moe_load_balancer_mode`` of ``architecture`` over 16 EP ranks with the load balancer
     config ``balancer``."""
-    namespace = {"Optional": object}
     names = ["moe_model_arch_list", "adaptive_only_moe_model_arch_list", "_balances_architecture"]
-    _load(LOAD_BALANCER, [*names, "moe_load_balancer_mode"], namespace)
+    namespace = _load(LOAD_BALANCER, [*names, "moe_load_balancer_mode"], {"Optional": object})
     config = SimpleNamespace(
         moe_load_balancer=SimpleNamespace(**balancer),
         pretrained_config=SimpleNamespace(architectures=[architecture]),

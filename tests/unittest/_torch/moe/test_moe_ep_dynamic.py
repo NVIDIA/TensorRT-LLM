@@ -222,12 +222,12 @@ def _run_dynamic_ep() -> None:
 @pytest.mark.parametrize(
     "parallel_moe_executor", [pytest.param(4, id="tp4-moetp2-ep2")], indirect=True
 )
-def test_moe_ep_dynamic_matches_static_split(parallel_moe_executor: MPIPoolExecutor | None) -> None:
+def test_moe_ep_dynamic_matches_static_split(
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None,
+) -> None:
     if parallel_moe_executor is None:
         _run_dynamic_ep()
         return
-    results = [
-        parallel_moe_executor.submit(_run_dynamic_ep)
-        for _ in range(parallel_moe_executor.num_workers)
-    ]
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_dynamic_ep) for _ in range(world_size)]
     assert all(result.result() is None for result in results)

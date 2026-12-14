@@ -694,6 +694,7 @@ def launch_disaggregated_llm(
                                                  prompt=prompt,
                                                  stream=streaming,
                                                  **kwargs)
+            assert isinstance(response, openai.types.Completion)
             result = Result(id=0,
                             sampling_params=sampling_params,
                             outputs=[

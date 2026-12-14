@@ -342,14 +342,12 @@ def compare_grouped_gemm_params(
     params_dict = asdict(params)
     ref_dict = asdict(ref)
 
-    if not params_to_store_msg:
-        params_to_store_msg = set(params_dict.keys())
+    message_fields = set(params_to_store_msg or params_dict)
     if params_exclude_msg:
-        for name in params_exclude_msg:
-            params_to_store_msg.discard(name)
+        message_fields.difference_update(params_exclude_msg)
 
     def get_msg(name: str, v: torch.Tensor, ref_v: torch.Tensor):
-        is_get_msg = any(p in name or name in p for p in params_to_store_msg)
+        is_get_msg = any(p in name or name in p for p in message_fields)
         header = f"\n\n{name=}\n"
         return f"{header} {v=}\n {ref_v=}\n diff:\n{v - ref_v}" if is_get_msg else header
 

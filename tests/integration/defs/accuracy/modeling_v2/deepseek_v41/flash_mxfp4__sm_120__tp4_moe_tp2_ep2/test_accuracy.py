@@ -61,7 +61,7 @@ class TestModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2(_DeepseekV41Gate):
             mocker,
             **self._engine(
                 KvCacheConfig(
-                    dtype="fp8",
+                    dtype="fp8_ds_mla",
                     tokens_per_block=128,
                     enable_block_reuse=False,
                     free_gpu_memory_fraction=0.5,
@@ -81,7 +81,7 @@ class TestModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2(_DeepseekV41Gate):
         off: on a node whose IOMMU is in translated mode, its fill fails in the shared KV cache manager.
         """
         kv_cache_config = KvCacheConfig(
-            dtype="fp8",
+            dtype="fp8_ds_mla",
             tokens_per_block=128,
             enable_block_reuse=True,
             host_cache_size=0,
