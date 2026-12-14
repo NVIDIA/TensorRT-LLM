@@ -10180,6 +10180,204 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      context_lens, schedule_meta, num_phys_blocks, exp_B)
             return logits
 
+    class CuteDSLPagedMQALogitsDualRunner:
+        """Dual-pool single-pass runner for Virtual Cache Levels (gpu.hi + gpu.lo)."""
+
+        kernel_cache = dict()
+
+        @classmethod
+        def _compile(cls,
+                     compute_block_kv,
+                     phys_block_kv,
+                     num_heads,
+                     head_dim,
+                     next_n,
+                     num_sms,
+                     num_epi_subtiles,
+                     epi_dtype,
+                     acc_dtype,
+                     output_dtype,
+                     num_next_n_atoms=1,
+                     atom=None):
+            from ..attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import \
+                FP8MQALogitsDualPoolKernel
+            key = (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n,
+                   num_sms, num_epi_subtiles, epi_dtype, acc_dtype,
+                   output_dtype, num_next_n_atoms, atom)
+            if key in cls.kernel_cache:
+                return
+            to_cutlass = _TORCH_TO_CUTLASS_DTYPE
+            uneven = is_uneven_split(next_n, num_next_n_atoms, atom)
+            N = (atom or next_n // num_next_n_atoms) * num_heads
+            block_bytes = phys_block_kv * (head_dim + 4)
+
+            sym_num_phys_hi = cute.sym_int()
+            sym_num_phys_lo = cute.sym_int()
+            sym_B = cute.sym_int()
+            max_ctx = cute.sym_int()
+            max_blocks_per_seq = cute.sym_int()
+            num_ctas = cute.sym_int()
+            sym_batch = cute.sym_int()
+
+            kv_hi_fake = cute.runtime.make_fake_tensor(
+                cutlass.Uint8, (sym_num_phys_hi, block_bytes),
+                stride=(cute.sym_int64(), 1))
+            kv_lo_fake = cute.runtime.make_fake_tensor(
+                cutlass.Uint8, (sym_num_phys_lo, block_bytes),
+                stride=(cute.sym_int64(), 1))
+            w_dtype = (cutlass.Float16
+                       if epi_dtype == torch.float16 else to_cutlass[epi_dtype])
+            if uneven:
+                q_fake = cute.runtime.make_fake_tensor(
+                    cutlass.Uint8, (sym_B, head_dim, 1),
+                    stride=(head_dim, 1, cute.sym_int64()))
+                w_fake = cute.runtime.make_fake_tensor(w_dtype, (sym_B, ),
+                                                       stride=(1, ))
+            else:
+                q_fake = cute.runtime.make_fake_compact_tensor(
+                    cutlass.Uint8, (N, head_dim, sym_B), stride_order=(1, 0, 2))
+                w_fake = cute.runtime.make_fake_compact_tensor(w_dtype,
+                                                               (N, sym_B),
+                                                               stride_order=(0,
+                                                                             1))
+            logits_fake = cute.runtime.make_fake_tensor(
+                to_cutlass[output_dtype], (cute.sym_int(), max_ctx),
+                stride=(cute.sym_int64(), 1))
+            bt_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32, (sym_batch, max_blocks_per_seq),
+                stride_order=(1, 0))
+            cl_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32,
+                                                            (sym_batch, ),
+                                                            stride_order=(0, ))
+            sm_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32,
+                                                            (num_ctas, 2),
+                                                            stride_order=(1, 0))
+            fake_stream = cute.runtime.make_fake_stream(
+                use_tvm_ffi_env_stream=True)
+
+            kernel = FP8MQALogitsDualPoolKernel(
+                block_kv=compute_block_kv,
+                phys_block_kv=phys_block_kv,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                next_n=next_n,
+                num_next_n_atoms=num_next_n_atoms,
+                atom=atom,
+                num_sms=num_sms,
+                num_epi_subtiles=num_epi_subtiles,
+                epi_dtype=to_cutlass[epi_dtype],
+                acc_dtype=to_cutlass[acc_dtype],
+                output_dtype=to_cutlass[output_dtype],
+            )
+            compiled = cute.compile(
+                kernel,
+                kv_hi_fake,
+                kv_lo_fake,
+                q_fake,
+                w_fake,
+                logits_fake,
+                bt_fake,
+                cl_fake,
+                sm_fake,
+                cutlass.Int32(1),
+                cutlass.Int32(1),
+                cutlass.Int32(1),
+                fake_stream,
+                options="--enable-tvm-ffi",
+            )
+            cls.kernel_cache[key] = compiled
+
+        @classmethod
+        def _flatten_strided_kv(cls, kv: torch.Tensor) -> torch.Tensor:
+            num_blocks = kv.shape[0]
+            block_bytes = kv.shape[1] * kv.shape[2] * kv.shape[3]
+            return kv.as_strided((num_blocks, block_bytes), (kv.stride(0), 1))
+
+        @classmethod
+        def forward(
+            cls,
+            q: torch.Tensor,
+            kv_fused_hi: torch.Tensor,
+            kv_fused_lo: torch.Tensor,
+            weights: torch.Tensor,
+            context_lens: torch.Tensor,
+            block_table: torch.Tensor,
+            schedule_meta: torch.Tensor,
+            max_context_len: int,
+            num_epi_subtiles: int = 1,
+            epi_dtype: torch.dtype = torch.float32,
+            acc_dtype: torch.dtype = torch.float32,
+            output_dtype: torch.dtype = torch.float32,
+            num_next_n_atoms: int = 1,
+            atom: Optional[int] = None,
+        ) -> torch.Tensor:
+            B, next_n, H, D = q.shape
+            atom = validate_atom_split(next_n, H, num_next_n_atoms, atom,
+                                       legal_atoms(H, 256, 8))
+            uneven = is_uneven_split(next_n, num_next_n_atoms, atom)
+            exp_B = B * num_next_n_atoms
+            N = atom * H
+            phys_block_kv = kv_fused_hi.shape[1]
+            compute_block_kv = 128
+            num_phys_hi = kv_fused_hi.shape[0]
+            num_phys_lo = kv_fused_lo.shape[0]
+            pool_bit = 1 << 30
+            if not (0 < num_phys_hi <= pool_bit
+                    and 0 < num_phys_lo <= pool_bit):
+                raise ValueError(
+                    f"Invalid dual-pool page counts: hi={num_phys_hi}, lo={num_phys_lo}"
+                )
+            if block_table.dtype != torch.int32 or not block_table.is_contiguous(
+            ):
+                raise ValueError(
+                    f"Expected contiguous int32 block_table, got {block_table.dtype} "
+                    f"contiguous={block_table.is_contiguous()}")
+            if block_table.shape[0] != B or context_lens.shape != (B, ):
+                raise ValueError(
+                    f"Inconsistent dual-pool batch dimensions: B={B}, "
+                    f"block_table={tuple(block_table.shape)}, context_lens={tuple(context_lens.shape)}"
+                )
+            num_sms = _get_num_sms()
+
+            w_src = weights.half() if epi_dtype == torch.float16 else weights
+            if uneven:
+                R = B * next_n * H
+                q_3d = q.reshape(-1).as_strided((R, D, 1), (D, 1, R * D))
+                w_2d = w_src.reshape(-1)
+            else:
+                q_3d = q.reshape(-1).as_strided((N, D, exp_B), (D, 1, N * D))
+                w_2d = w_src.reshape(-1).as_strided((N, exp_B), (1, N))
+
+            kv_hi_flat = cls._flatten_strided_kv(kv_fused_hi)
+            kv_lo_flat = cls._flatten_strided_kv(kv_fused_lo)
+
+            SPLIT_KV = compute_block_kv * 2
+            aligned_max_ctx = (
+                (max_context_len + SPLIT_KV - 1) // SPLIT_KV) * SPLIT_KV
+            _reserve = torch.cuda.is_current_stream_capturing()
+            logits = get_memory_buffers().get_buffer(
+                [B * next_n, aligned_max_ctx],
+                output_dtype,
+                buffer_name="cute_dsl_mqa_logits",
+                reserve_buffer=_reserve,
+            )
+            logits = logits[:, :max_context_len]
+
+            key = (compute_block_kv, phys_block_kv, H, D, next_n, num_sms,
+                   num_epi_subtiles, epi_dtype, acc_dtype, output_dtype,
+                   num_next_n_atoms, atom)
+            if key not in cls.kernel_cache:
+                cls._compile(compute_block_kv, phys_block_kv, H, D, next_n,
+                             num_sms, num_epi_subtiles, epi_dtype, acc_dtype,
+                             output_dtype, num_next_n_atoms, atom)
+            compiled = cls.kernel_cache[key]
+            q_for_ffi = (q_3d.view(torch.uint8) if q_3d.dtype
+                         in (torch.float8_e4m3fn, torch.float8_e5m2) else q_3d)
+            compiled(kv_hi_flat, kv_lo_flat, q_for_ffi, w_2d, logits,
+                     block_table, context_lens, schedule_meta, num_phys_hi,
+                     num_phys_lo, exp_B)
+            return logits
+
     @torch.library.custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits",
                              mutates_args=(),
                              device_types="cuda")
@@ -10254,6 +10452,69 @@ if IS_CUTLASS_DSL_AVAILABLE:
                            max_context_len,
                            dtype=output_dtype,
                            device=q.device)
+
+    @torch.library.custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits_dual",
+                             mutates_args=(),
+                             device_types="cuda")
+    def cute_dsl_fp8_paged_mqa_logits_dual(
+        q: torch.Tensor,
+        kv_fused_hi: torch.Tensor,
+        kv_fused_lo: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        schedule_meta: torch.Tensor,
+        max_context_len: int,
+        num_epi_subtiles: int = 1,
+        epi_dtype: torch.dtype = torch.float32,
+        acc_dtype: torch.dtype = torch.float32,
+        output_dtype: torch.dtype = torch.float32,
+        num_next_n_atoms: int = 1,
+        atom: Optional[int] = None,
+    ) -> torch.Tensor:
+        if not is_sm_100f():
+            raise ValueError(
+                f"CuteDSL: SM version {get_sm_version()} is not supported. "
+                f"CuteDSL FP8 Dual-Pool Paged MQA Logits only supports SM 100 family."
+            )
+        return CuteDSLPagedMQALogitsDualRunner.forward(
+            q,
+            kv_fused_hi,
+            kv_fused_lo,
+            weights,
+            context_lens,
+            block_table,
+            schedule_meta,
+            max_context_len,
+            num_epi_subtiles=num_epi_subtiles,
+            epi_dtype=epi_dtype,
+            acc_dtype=acc_dtype,
+            output_dtype=output_dtype,
+            num_next_n_atoms=num_next_n_atoms,
+            atom=atom)
+
+    @torch.library.register_fake("trtllm::cute_dsl_fp8_paged_mqa_logits_dual")
+    def _(
+        q: torch.Tensor,
+        kv_fused_hi: torch.Tensor,
+        kv_fused_lo: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        schedule_meta: torch.Tensor,
+        max_context_len: int,
+        num_epi_subtiles: int = 1,
+        epi_dtype: torch.dtype = torch.float32,
+        acc_dtype: torch.dtype = torch.float32,
+        output_dtype: torch.dtype = torch.float32,
+        num_next_n_atoms: int = 1,
+        atom: Optional[int] = None,
+    ) -> torch.Tensor:
+        B = q.shape[0]
+        next_n = q.shape[1]
+        aligned = ((max_context_len + 255) // 256) * 256
+        return q.new_empty((B * next_n, aligned),
+                           dtype=output_dtype)[:, :max_context_len]
 
     # ------------------------------------------------------------------ #
     #  CuTe DSL MiniMax-M3 index decode scoring (SM100 family)            #

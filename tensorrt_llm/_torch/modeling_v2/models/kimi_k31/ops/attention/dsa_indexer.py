@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.convert_req_i
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_paged_mqa_logits import (
     cute_dsl_fp8_paged_mqa_logits,
+    cute_dsl_fp8_paged_mqa_logits_dual,
     cute_dsl_fp8_paged_mqa_logits_pdl,
     logits_row_stride,
 )
@@ -1256,12 +1257,35 @@ class K31Indexer(nn.Module):
                         logits_out,
                     )
 
+                use_pdl = bool(self._k31_perf and self._k31_logits_pdl and native_tile)
+
+                def _run_dual_dsl_logits(kc_hi, kc_lo, merged_bt):
+                    return cute_dsl_fp8_paged_mqa_logits_dual(
+                        dsl_q,
+                        kc_hi,
+                        kc_lo,
+                        weights_decode,
+                        fp8_ctx_lens,
+                        merged_bt,
+                        fp8_schedule_meta,
+                        indexer_max_seq_len,
+                        dsl_split_kwargs.get("num_next_n_atoms", 1),
+                        dsl_split_kwargs.get("atom"),
+                        logits_out,
+                        pdl=use_pdl,
+                    )
+
                 cache_levels = cache_levels_of(metadata)
                 if cache_levels is None:
                     logits_decode = _run_dsl_logits(k_cache, fp8_block_table)
                 else:
                     logits_decode = cache_levels.decode_logits(
-                        self, metadata, _run_dsl_logits, k_cache, fp8_block_table
+                        self,
+                        metadata,
+                        _run_dsl_logits,
+                        k_cache,
+                        fp8_block_table,
+                        run_dual_logits=_run_dual_dsl_logits,
                     )
             else:
 

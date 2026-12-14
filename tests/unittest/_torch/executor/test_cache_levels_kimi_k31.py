@@ -224,3 +224,47 @@ def test_k31_codec_provider_and_choose_before_load(monkeypatch) -> None:
     choice = choose_before_load(llm_args, model_config)
     assert choice is not None and not choice.keeps_mains_code
     assert choice.low_format == "fp8rope" and choice.gpu_lo is True
+
+
+def test_decode_logits_dual_pool_single_pass_merges_and_skips_level1_columns():
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import CacheLevelsBatch
+
+    batch = CacheLevelsBatch.__new__(CacheLevelsBatch)
+    batch._is_cuda_graph = False
+    batch.gen_has_level1 = True
+    batch._gen_decode_cache = {}
+    batch._level1_columns_ready = False
+    batch.level1_columns = None
+    # Deliberately narrower table1 (width 3) vs block_table (width 4) to verify NO_PAGE padding.
+    batch.block_table = torch.tensor([[-1, 7, -1], [3, -1, 5]], dtype=torch.int32)
+    batch.reader = SimpleNamespace(layout=SimpleNamespace(tokens_per_block=64))
+    batch.indexer_key_view = lambda indexer, metadata: "LO_VIEW"
+
+    metadata = SimpleNamespace(
+        num_contexts=0, num_seqs=2, num_generations=2, is_ragged_verify=False
+    )
+    hi_bt = torch.tensor([[10, -1, 12, 13], [-1, 21, -1, 23]], dtype=torch.int32)
+    captured = {}
+
+    def run_dual(kc_hi, kc_lo, merged_bt):
+        captured["args"] = (kc_hi, kc_lo, merged_bt.clone())
+        return torch.zeros((2, 4))
+
+    def fail_two_pass(*args):
+        raise AssertionError("two-pass fallback should not run when run_dual_logits is provided")
+
+    out = batch.decode_logits(
+        None, metadata, fail_two_pass, "HI_VIEW", hi_bt, run_dual_logits=run_dual
+    )
+    assert out.shape == (2, 4)
+    assert batch._level1_columns_ready is False
+    assert batch.level1_columns is None
+    kc_hi, kc_lo, merged = captured["args"]
+    assert kc_hi == "HI_VIEW" and kc_lo == "LO_VIEW"
+    expected = torch.tensor(
+        [[10, 7 | 0x40000000, 12, 13], [3 | 0x40000000, 21, 5 | 0x40000000, 23]],
+        dtype=torch.int32,
+    )
+    assert torch.equal(merged, expected)

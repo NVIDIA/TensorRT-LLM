@@ -458,3 +458,151 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
 
 
 cute_dsl_fp8_paged_mqa_logits_pdl = CuteDslFp8PagedMqaLogitsPdl()
+
+_DUAL_PDL_KERNELS: dict = {}
+
+
+def _compiled_dual_pdl(page: int, num_heads: int, head_dim: int, next_n: int, num_sms: int):
+    key = (page, num_heads, head_dim, next_n, num_sms)
+    compiled = _DUAL_PDL_KERNELS.get(key)
+    if compiled is not None:
+        return compiled
+    import cutlass
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import (
+        FP8MQALogitsDualPoolKernel,
+    )
+
+    n_tile = next_n * num_heads
+    kv_hi_fake = cute.runtime.make_fake_tensor(
+        cutlass.Uint8, (cute.sym_int(), page * (head_dim + 4)), stride=(cute.sym_int64(), 1)
+    )
+    kv_lo_fake = cute.runtime.make_fake_tensor(
+        cutlass.Uint8, (cute.sym_int(), page * (head_dim + 4)), stride=(cute.sym_int64(), 1)
+    )
+    rows = cute.sym_int()
+    q_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Uint8, (n_tile, head_dim, rows), stride_order=(1, 0, 2)
+    )
+    w_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (n_tile, rows), stride_order=(0, 1)
+    )
+    batch = cute.sym_int()
+    logits_fake = cute.runtime.make_fake_tensor(
+        cutlass.Float32, (cute.sym_int(), cute.sym_int()), stride=(cute.sym_int64(), 1)
+    )
+    bt_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (batch, cute.sym_int()), stride_order=(1, 0)
+    )
+    cl_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32, (batch,), stride_order=(0,))
+    sm_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (cute.sym_int(), 2), stride_order=(1, 0)
+    )
+    kernel = FP8MQALogitsDualPoolKernel(
+        block_kv=_COMPUTE_BLOCK_KV,
+        phys_block_kv=page,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        next_n=next_n,
+        num_next_n_atoms=1,
+        atom=None,
+        num_sms=num_sms,
+        num_epi_subtiles=1,
+        epi_dtype=cutlass.Float32,
+        acc_dtype=cutlass.Float32,
+        output_dtype=cutlass.Float32,
+        pdl=True,
+    )
+    compiled = cute.compile(
+        kernel,
+        kv_hi_fake,
+        kv_lo_fake,
+        q_fake,
+        w_fake,
+        logits_fake,
+        bt_fake,
+        cl_fake,
+        sm_fake,
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
+    _DUAL_PDL_KERNELS[key] = compiled
+    return compiled
+
+
+def cute_dsl_fp8_paged_mqa_logits_dual(
+    q: torch.Tensor,
+    kv_cache_hi: torch.Tensor,
+    kv_cache_lo: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_meta: torch.Tensor,
+    max_context_len: int,
+    num_next_n_atoms: int,
+    atom: Optional[int],
+    out: torch.Tensor,
+    *,
+    pdl: bool = False,
+) -> torch.Tensor:
+    """Single-pass dual-pool FP8 paged MQA logits writing directly into ``out``."""
+    runner = _dsl_ops.CuteDSLPagedMQALogitsDualRunner
+    batch, next_n, num_heads, head_dim = q.shape
+    atom = validate_atom_split(
+        next_n, num_heads, num_next_n_atoms, atom, legal_atoms(num_heads, _MAX_N_TILE, 8)
+    )
+    atom_rows = batch * num_next_n_atoms
+    if is_uneven_split(next_n, num_next_n_atoms, atom):
+        rows = batch * next_n * num_heads
+        q_3d = q.reshape(-1).as_strided((rows, head_dim, 1), (head_dim, 1, rows * head_dim))
+        w_2d = weights.reshape(-1)
+    else:
+        n_tile = atom * num_heads
+        q_3d = q.reshape(-1).as_strided(
+            (n_tile, head_dim, atom_rows), (head_dim, 1, n_tile * head_dim)
+        )
+        w_2d = weights.reshape(-1).as_strided((n_tile, atom_rows), (1, n_tile))
+    num_hi, page = kv_cache_hi.shape[0], kv_cache_hi.shape[1]
+    num_lo = kv_cache_lo.shape[0]
+    num_sms = _dsl_ops._get_num_sms()
+    kv_hi_flat = runner._flatten_strided_kv(kv_cache_hi)
+    kv_lo_flat = runner._flatten_strided_kv(kv_cache_lo)
+    if pdl and num_next_n_atoms == 1 and atom is None and next_n * num_heads <= _MAX_N_TILE:
+        compiled = _compiled_dual_pdl(page, num_heads, head_dim, next_n, num_sms)
+    else:
+        f32 = torch.float32
+        key = (
+            _COMPUTE_BLOCK_KV,
+            page,
+            num_heads,
+            head_dim,
+            next_n,
+            num_sms,
+            1,
+            f32,
+            f32,
+            f32,
+            num_next_n_atoms,
+            atom,
+        )
+        if key not in runner.kernel_cache:
+            runner._compile(*key)
+        compiled = runner.kernel_cache[key]
+    compiled(
+        kv_hi_flat,
+        kv_lo_flat,
+        q_3d.view(torch.uint8),
+        w_2d,
+        out,
+        block_table,
+        context_lens,
+        schedule_meta,
+        num_hi,
+        num_lo,
+        atom_rows,
+    )
+    return out

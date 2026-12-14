@@ -2355,6 +2355,7 @@ class Indexer(nn.Module):
             k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
             indexer_max_seq_len = metadata.get_indexer_max_seq_len()
 
+            run_dual_logits = None
             if self.use_cute_dsl_paged_mqa_logits and not metadata.is_ragged_verify:
                 # DSL kernel design: 1 atom per q (atom = real next_n positions),
                 # kNumNextNAtoms = 1 for any real next_n. The matching schedule
@@ -2494,7 +2495,26 @@ class Indexer(nn.Module):
                             **gvr_emit_kwargs,
                             **dsl_split_kwargs,
                         )
+
+                    def run_dual_logits(
+                        key_view_hi: torch.Tensor,
+                        key_view_lo: torch.Tensor,
+                        merged_page_table: torch.Tensor,
+                    ) -> torch.Tensor:
+                        return torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits_dual(
+                            dsl_q,
+                            key_view_hi,
+                            key_view_lo,
+                            weights_decode,
+                            fp8_ctx_lens,
+                            merged_page_table,
+                            fp8_schedule_meta,
+                            indexer_max_seq_len,
+                            **gvr_emit_kwargs,
+                            **dsl_split_kwargs,
+                        )
             else:
+                run_dual_logits = None
                 decode_q_scale = (
                     q_scale[token_offset : token_offset + num_gen_tokens, ...]
                     if self.use_fp4
@@ -2524,9 +2544,14 @@ class Indexer(nn.Module):
             if cache_levels is None:
                 logits_decode = run_logits(k_cache, decode_block_table)
             else:
-                # Cache levels: one pass per GPU cache level, merged by the level of each block.
+                # Cache levels: single-pass dual-pool CuTe DSL when available, else two-pass merge.
                 logits_decode = cache_levels.decode_logits(
-                    self, metadata, run_logits, k_cache, decode_block_table
+                    self,
+                    metadata,
+                    run_logits,
+                    k_cache,
+                    decode_block_table,
+                    run_dual_logits=run_dual_logits,
                 )
 
             # Native/GVR use logical lengths; radix uses score-column lengths.

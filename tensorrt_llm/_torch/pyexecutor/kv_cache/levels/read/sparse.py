@@ -1683,7 +1683,12 @@ class CacheLevelsBatch:
         self.ctx_key_mapping_scale = None
         self.ctx_keys_in_level1 = None
         self._gen_decode_cache = {}
-        self._prepare_level1_columns(metadata, num_seqs)
+        self._level1_columns_ready = False
+
+    def _ensure_level1_columns(self, metadata: object) -> None:
+        if not self._level1_columns_ready:
+            self._prepare_level1_columns(metadata, metadata.num_seqs)
+            self._level1_columns_ready = True
 
     def _reads_level1(self, has_level1: bool) -> bool:
         # A captured graph (and its pre-capture warmup/prepare) replays the same kernels for every later batch:
@@ -1961,6 +1966,9 @@ class CacheLevelsBatch:
         run_logits: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         k_cache: torch.Tensor,
         block_table: torch.Tensor,
+        run_dual_logits: Optional[
+            Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+        ] = None,
     ) -> torch.Tensor:
         """Score the generation rows against the keys of both levels."""
         num_generations = metadata.num_generations
@@ -1991,6 +1999,32 @@ class CacheLevelsBatch:
             bool(metadata.is_ragged_verify),
             bool(torch.cuda.is_current_stream_capturing()),
         )
+        # Single-pass dual-pool fast path (Option B): bit 30 selects pool 1 (gpu.lo), bits [29:0] select slot.
+        if run_dual_logits is not None:
+            width = block_table.shape[1]
+            dual_key = (
+                "dual",
+                cache_key,
+                width,
+                block_table.data_ptr(),
+                table1.data_ptr(),
+            )
+            merged_bt = cache.get(dual_key)
+            if merged_bt is None:
+                if table1.shape[1] >= width:
+                    t1_aligned = table1[:, :width]
+                else:
+                    t1_aligned = torch.full(
+                        (table1.shape[0], width), NO_PAGE, dtype=table1.dtype, device=table1.device
+                    )
+                    t1_aligned[:, : table1.shape[1]] = table1
+                expanded_t1 = expand_requests(t1_aligned, kernel_rows)
+                hi_slots = block_table.clamp(min=0)
+                lo_tagged = expanded_t1.clamp(min=0) | 0x40000000
+                merged_bt = torch.where(expanded_t1 >= 0, lo_tagged, hi_slots)
+                cache[dual_key] = merged_bt
+            return run_dual_logits(k_cache, self.indexer_key_view(indexer, metadata), merged_bt)
+
         kernel_table1 = cache.get(cache_key)
         if kernel_table1 is None:
             kernel_table1 = expand_requests(table1.clamp(min=0), kernel_rows)
@@ -2006,6 +2040,8 @@ class CacheLevelsBatch:
         expanded_in_level1 = cache.get(mask_key)
         if expanded_in_level1 is None:
             # Per KV position: whether its block is in the read-in-place level.
+            if not torch.cuda.is_current_stream_capturing():
+                self._ensure_level1_columns(metadata)
             if self.level1_columns is not None and columns <= self.level1_columns.shape[1]:
                 in_level1 = self.level1_columns[metadata.num_contexts : metadata.num_seqs, :columns]
             else:
