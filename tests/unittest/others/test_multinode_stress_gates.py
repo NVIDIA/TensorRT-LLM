@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 from test_common.error_utils import is_benign_line
 
 pytestmark = pytest.mark.cpu_only
@@ -145,6 +146,7 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
         "failure",
         "completion_error",
         "apply_chat_template",
+        "plain_finish_reason",
     ),
     [
         (
@@ -156,6 +158,7 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
             "Missing speculative counters without non-speculative",
             False,
             True,
+            "length",
         ),
         (
             3.4,
@@ -166,12 +169,13 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
             "Missing speculative counters without non-speculative",
             False,
             True,
+            "length",
         ),
-        (1, 6, 1.7, 1.75, 90.05, None, False, True),
-        (1, 6, 1.8, None, 90.05, "Acceptance length 1.750 < 1.8", False, True),
-        (0, 1, 3.0, 3.0, None, None, False, True),
-        (None, 6, None, None, 90.05, None, False, False),
-        (None, 6, None, None, None, "completion failed", True, True),
+        (1, 6, 1.7, 1.75, 90.05, None, False, True, "length"),
+        (1, 6, 1.8, None, 90.05, "Acceptance length 1.750 < 1.8", False, True, "length"),
+        (0, 1, 3.0, 3.0, None, None, False, True, "length"),
+        (None, 6, None, None, 90.05, None, False, False, "stop"),
+        (None, 6, None, None, None, "completion failed", True, True, "length"),
     ],
     ids=[
         "unexplained-missing",
@@ -195,6 +199,7 @@ def test_accuracy_acceptance_gate(
     failure: str | None,
     completion_error: bool,
     apply_chat_template: bool,
+    plain_finish_reason: str,
 ) -> None:
     def create_completion(*, prompt: str, **kwargs: object) -> SimpleNamespace:
         if completion_error:
@@ -204,7 +209,7 @@ def test_accuracy_acceptance_gate(
             choices=[
                 SimpleNamespace(
                     text="answer",
-                    finish_reason="stop" if speculative else "length",
+                    finish_reason="stop" if speculative else plain_finish_reason,
                     speculative_decoding={"num_spec_steps": 2, "total_accepted_draft_tokens": 6}
                     if speculative and minimum is not None
                     else None,
@@ -311,7 +316,7 @@ def test_accuracy_acceptance_gate(
         assert summary["score"] == 95.0
         assert summary["task"] == "gsm8k"
         assert summary["apply_chat_template"] is apply_chat_template
-        assert summary["length_limited_requests"] == 1
+        assert summary["length_limited_requests"] == int(plain_finish_reason == "length")
         assert summary["ref_accuracy"] == 95.0
         assert summary["threshold"] == (computed_threshold if threshold is None else threshold)
         if minimum is None:
@@ -328,10 +333,22 @@ def test_accuracy_acceptance_gate(
         hypothesis.assert_passing.assert_called_once_with(95.0)
 
 
+@pytest.fixture(scope="module")
+def serve_config_validator() -> Draft202012Validator:
+    path = (
+        Path(__file__).resolve().parents[3] / "tensorrt_llm/schemas/trtllm-serve-config.schema.json"
+    )
+    return Draft202012Validator(json.loads(path.read_text()))
+
+
 @pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
-def test_multinode_stress_yaml(gates: SimpleNamespace, path: Path) -> None:
+def test_multinode_stress_yaml(
+    gates: SimpleNamespace, path: Path, serve_config_validator: Draft202012Validator
+) -> None:
     config = gates._StressConfig.from_yaml(path)
     assert config.accuracy.max_retries == 0
+    for overrides in (config.context_config, config.generation_config):
+        serve_config_validator.validate({**config.worker_config, **overrides})
     source = ast.parse((path.parent.parent / "test_multinode.py").read_text())
     case = next(
         node
@@ -346,6 +363,14 @@ def test_multinode_stress_yaml(gates: SimpleNamespace, path: Path) -> None:
         and marker.func.attr == "timeout"
     )
     assert config.timeouts["case"] <= timeout
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_invalid_chat_template_flag(gates: SimpleNamespace, value: object) -> None:
+    with pytest.raises(ValueError, match="Accuracy apply_chat_template must be boolean"):
+        gates._AccuracyConfig(
+            model_name="unused-model", ref_accuracy=95.0, apply_chat_template=value
+        )
 
 
 @pytest.mark.parametrize("minimum", [0.9, -1, float("nan"), float("inf"), True, "3"])

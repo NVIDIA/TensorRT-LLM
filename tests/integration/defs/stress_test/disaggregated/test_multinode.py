@@ -48,6 +48,8 @@ from multinode_utils import (
     wait_for_signal,
 )
 
+from tensorrt_llm._utils import get_sm_version
+
 if TYPE_CHECKING:
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
@@ -445,6 +447,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         try:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
+            task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
             hypothesis = HypothesisTestingParams(
                 ref_accuracy=config.ref_accuracy,
                 threshold=config.threshold,
@@ -455,11 +458,6 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 sigma=task.SIGMA,
                 higher_is_better=task.HIGHER_IS_BETTER,
             )
-            if config.scores_filter is not None:
-                task.EVALUATE_KWARGS = {
-                    **task.EVALUATE_KWARGS,
-                    "scores_filter": config.scores_filter,
-                }
             evaluator = cast(
                 "LmEvalEvaluator",
                 task.create_evaluator(
@@ -742,7 +740,8 @@ def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.timeout(12000)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(180000)
+@pytest.mark.skipif(get_sm_version() != 103, reason="MiniMax M3.1 Flash stress QA targets GB300")
 def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
-    """Stress MiniMax M3.1 Flash attention-DP workers and post-load accuracy."""
+    """QA stress coverage for the built-in MiniMax M3.1 Flash path on GB300."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True

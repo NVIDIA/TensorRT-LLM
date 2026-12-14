@@ -45,7 +45,6 @@ worker_config:
   cache_transceiver_config:
     backend: NIXL
     transceiver_runtime: PYTHON
-    kv_transfer_timeout_ms: 600000
   kv_cache_config:
     use_kv_cache_manager_v2: true
     dtype: nvfp4
