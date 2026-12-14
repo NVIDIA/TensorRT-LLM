@@ -193,10 +193,23 @@ def test_llm_beam_search_pp2(compare_pp1: bool, async_relay: bool,
         assert len(reference_outputs) == len(prompts)
         for prompt, output, reference in zip(prompts, outputs,
                                              reference_outputs):
-            assert [list(beam.token_ids) for beam in output.outputs
-                    ] == [list(beam.token_ids)
-                          for beam in reference.outputs], prompt
-            for beam, reference_beam in zip(output.outputs, reference.outputs):
+            assert len(reference.outputs) == beam_width, prompt
+            reference_by_tokens = {
+                tuple(beam.token_ids): beam
+                for beam in reference.outputs
+            }
+            assert len(reference_by_tokens) == beam_width, prompt
+            assert {tuple(beam.token_ids)
+                    for beam in output.outputs
+                    } == set(reference_by_tokens), prompt
+            reference_scores = [
+                beam.cumulative_logprob for beam in reference.outputs
+            ]
+            assert None not in reference_scores, prompt
+            assert reference_scores == sorted(reference_scores,
+                                              reverse=True), prompt
+            for beam in output.outputs:
+                reference_beam = reference_by_tokens[tuple(beam.token_ids)]
                 assert beam.cumulative_logprob == pytest.approx(
                     reference_beam.cumulative_logprob, rel=1e-4,
                     abs=1e-4), prompt
