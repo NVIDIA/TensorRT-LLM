@@ -231,6 +231,50 @@ DeepSeek-V4. It needs `hidden_size` to be a multiple of 512 and the per-rank MoE
 intermediate size to be a multiple of 128.
 
 
+#### Four Over Six Activations for NVFP4 Linear Layers
+
+Four Over Six is an optional activation quantization for NVFP4 W4A4 linear layers.
+For each block of 16 values, the quantizer maps the block maximum to 6 and to 4.
+It keeps the block scale with the smaller error. The output is standard NVFP4 data,
+so the weights and the GEMMs do not change.
+
+To enable Four Over Six, add an `activation_4over6` entry to the `quantization`
+block of `hf_quant_config.json`. An empty entry uses the defaults.
+
+```json
+{
+  "quantization": {
+    "quant_algo": "NVFP4",
+    "activation_4over6": {"err_mode": "MSE"}
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `err_mode` | `"MSE"` | Error that selects the block scale: `"MSE"` or `"MAE"`. |
+| `e4m3_max` | `256` | E4M3 maximum of the activation global scale, `e4m3_max * 6 / amax`. |
+| `input_scale_e4m3_max` | `448` | E4M3 maximum that the checkpoint `input_scale` uses. |
+| `search` | `true` | Set `false` to use the standard encoding on the same path. |
+
+The scale for 4 is 1.5 times the scale for 6. The default `e4m3_max` of 256
+keeps both scales below the E4M3 maximum of 448. ModelOpt writes
+`input_scale = amax / (6 * 448)`, and TensorRT LLM converts this value when it
+loads the layer. If a checkpoint already stores `amax / (6 * 256)`, set
+`input_scale_e4m3_max` to 256.
+
+Four Over Six applies to NVFP4 checkpoints and to the NVFP4 layers of
+`MIXED_PRECISION` checkpoints. A layer entry in `quantized_layers` overrides the
+checkpoint entry. The feature needs Blackwell GPUs and FP16 or BF16 activations.
+Fused RMSNorm, SwiGLU and attention output kernels do not quantize the input of
+these layers. The layers quantize their own input, and the scale search adds work
+to each quantization. In a test with a 27B Qwen3.5 model on GB300 with MTP,
+throughput decreased by approximately 6%. Most of this decrease comes from the
+scale search, not from the unfused kernels.
+
+To compare accuracy, set `"search": false` and `"e4m3_max": 448`. The result
+is identical to standard NVFP4 on the same code path.
+
 ### Offline Quantization with ModelOpt
 
 If a pre-quantized model is not available on the [Hugging Face Hub](https://huggingface.co/collections/nvidia/model-optimizer-66aa84f7966b3150262481a4), you can quantize it offline using ModelOpt.

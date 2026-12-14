@@ -4801,6 +4801,8 @@ def get_quant_method(quant_config: Optional[QuantConfig] = None):
     if quant_config.layer_quant_mode.has_nvfp4():
         if quant_config.quant_algo == QuantAlgo.NVFP4_ARC:
             return NVFP4ARCLinearMethod()
+        if quant_config.activation_4over6 is not None:
+            return NVFP4FourOverSixLinearMethod()
         return NVFP4LinearMethod()
     if quant_config.layer_quant_mode.has_w4a8_nvfp4_fp8():
         return W4A8NVFP4FP8LinearMethod()
@@ -6082,6 +6084,7 @@ def is_dynamic_nvfp4_input_eligible(linear) -> bool:
     return (getattr(linear, "has_nvfp4_activation_quantization", False)
             and getattr(linear, "force_dynamic_quantization", False)
             and getattr(linear, "pre_quant_scale", None) is None
+            and not getattr(linear, "requires_unquantized_activation", False)
             and getattr(linear, "weight_scale_2", None) is not None)
 
 
@@ -6126,3 +6129,77 @@ class NVFP4ARCLinearMethod(NVFP4LinearMethod):
         super().load_weights(module, weights, weight_mode,
                              allow_partial_loading)
         module.reorder_index.data = weights[0]['reorder_index']
+
+
+class NVFP4FourOverSixLinearMethod(NVFP4LinearMethod):
+    """NVFP4 W4A4 Linear that quantizes activations with Four Over Six.
+
+    Each activation block maps its maximum to 6 or to 4 and keeps the scale
+    with the smaller error. Fused producers use the standard encoding, so this
+    method accepts unquantized activations only.
+    """
+
+    requires_unquantized_activation: ClassVar[bool] = True
+
+    @staticmethod
+    def _config(module: Linear):
+        config = module.quant_config.activation_4over6
+        assert config is not None, (
+            "NVFP4FourOverSixLinearMethod needs quant_config.activation_4over6")
+        return config
+
+    def create_weights(self, module: Linear, in_features: int,
+                       out_features: int, bias: bool, dtype: torch.dtype):
+        from flashinfer.quantization.nvfp4_quantization_utils import \
+            NVFP44Over6Config
+
+        config = self._config(module)
+        super().create_weights(module, in_features, out_features, bias, dtype)
+        # An explicit None selects the standard encoding and ignores the
+        # FLASHINFER_NVFP4_4OVER6* environment variables.
+        module.nvfp4_4over6_recipe = (NVFP44Over6Config(
+            e4m3_max=config.e4m3_max,
+            err_mode=config.err_mode,
+            err_use_fast_math=False) if config.search else None)
+        module.nvfp4_4over6_e4m3_max = float(config.e4m3_max)
+
+    def _input_prepare(self, module: Linear, input: torch.Tensor):
+        if isinstance(input, (Fp4QuantizedTensor, tuple)):
+            raise RuntimeError("Four Over Six requires an unquantized input")
+        from flashinfer import fp4_quantize
+
+        if module.pre_quant_scale is not None:
+            assert input.dtype == module.pre_quant_scale.dtype, "Input dtype and pre_quant_scale dtype must match"
+            input = input * module.pre_quant_scale
+
+        if module.input_scale is None or module.force_dynamic_quantization:
+            E2M1_MAX = 6.0
+            fp8_max = module.nvfp4_4over6_e4m3_max
+            amax_input = torch.amax(torch.abs(input)).float()
+            input_scale = fp8_max * E2M1_MAX / amax_input
+            alpha = (amax_input / (fp8_max * E2M1_MAX)) * module.weight_scale_2
+        else:
+            input_scale = module.input_scale
+            alpha = module.alpha
+
+        act_fp4, act_sf = fp4_quantize(input,
+                                       input_scale,
+                                       sf_vec_size=module.scaling_vector_size,
+                                       sf_use_ue8m0=False,
+                                       is_sf_swizzled_layout=True,
+                                       nvfp4_4over6=module.nvfp4_4over6_recipe)
+        act_shape, sf_shape = fp4_utils.get_fp4_shape(
+            input.shape, module.scaling_vector_size, True)
+        return (act_fp4.view(torch.uint8).reshape(act_shape),
+                act_sf.view(torch.uint8).reshape(sf_shape), alpha)
+
+    def _finalize_nvfp4_scales(self, module: Linear):
+        """Convert the checkpoint input_scale to the Four Over Six scale."""
+        input_scale, weight_scale_2, alpha = super()._finalize_nvfp4_scales(
+            module)
+        config = self._config(module)
+        factor = float(config.e4m3_max) / float(config.input_scale_e4m3_max)
+        if input_scale is not None and factor != 1.0:
+            input_scale = input_scale * factor
+            alpha = alpha / factor
+        return input_scale, weight_scale_2, alpha
