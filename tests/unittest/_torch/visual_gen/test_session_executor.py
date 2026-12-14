@@ -54,6 +54,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     SessionInputSpec,
     SessionStreamSpec,
 )
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     ControlType,
@@ -2105,6 +2106,33 @@ def rank_exits(monkeypatch):
 
     monkeypatch.setattr(session_worker_module.SessionWorker, "_fail_rank", record)
     return exits
+
+
+@pytest.mark.parametrize("phase", ["open", "advance", "close"])
+def test_unrecoverable_ce_exits_before_session_agreement(monkeypatch, rank_exits, phase):
+    pipe = CountingPipeline(initial=False)
+    worker = _make_executor(pipe, rank=0, world_size=2).session_worker
+    failure = CeTransportUnrecoverableError("interrupted CE exchange")
+
+    def fail_call(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(pipe, "run_session_call", fail_call)
+    monkeypatch.setattr(
+        worker,
+        "_finalize_advance",
+        lambda *args, **kwargs: pytest.fail("unrecoverable CE reached session agreement"),
+    )
+    with pytest.raises(_RankWouldExit):
+        if phase == "open":
+            worker._open_pipeline(_session_request(), None)
+        elif phase == "advance":
+            worker._advance_pipeline(object(), {}, None, "session advance")
+        else:
+            worker._close_pipeline(object(), "session")
+
+    assert len(rank_exits) == 1
+    assert rank_exits[0][1] is failure
 
 
 @pytest.fixture
