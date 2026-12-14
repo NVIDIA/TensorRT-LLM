@@ -62,6 +62,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed import AllReduce, AllReduceStrategy, allgather
+from ..distributed.ops import MNNVLAllReduce
 from ..modules.embedding import LMHead
 from ..modules.linear import TensorParallelMode
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
@@ -1083,11 +1084,15 @@ class VocabParallelHead:
         # exchange picks its own exact strategy rather than the model's
         # allreduce_strategy, which may be lossy (LOWPRECISION) or need user
         # buffers (UB).
-        self._exchange = _PairExchange(
-            AllReduce(mapping, strategy=AllReduceStrategy.AUTO, dtype=torch.float32),
-            mapping.tp_size,
-            mapping.tp_rank,
-        )
+        # The one-shot workspace can also carry BF16 model activations. Keep
+        # the FP32 pair exchange on MNNVL or NCCL to avoid mixing element sizes.
+        self._exchange = None
+        if MNNVLAllReduce.is_mnnvl(mapping, torch.float32):
+            candidate = tp_pair_exchange(mapping, AllReduceStrategy.AUTO)
+            if candidate.all_reduce.mnnvl_allreduce is not None:
+                self._exchange = candidate
+        if self._exchange is None:
+            self._exchange = tp_pair_exchange(mapping, AllReduceStrategy.NCCL)
         logger.info(
             f"Vocab-parallel LM-head token selection: tp={mapping.tp_size}, "
             f"shard={self.shard_width}, vocab={self.vocab_size}"

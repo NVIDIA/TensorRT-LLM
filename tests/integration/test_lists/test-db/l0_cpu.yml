@@ -132,9 +132,12 @@ l0_cpu:
   - unittest/_torch/multimodal
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
+  - unittest/_torch/speculative/test_dflash_fast_store.py
+  - unittest/_torch/speculative/test_dflash_window_capture.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
   - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
   - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
+  - unittest/_torch/speculative/test_force_accept_real_drafts.py
   - unittest/_torch/test_custom_config_registration.py
   - unittest/_torch/test_hf_quant_config.py
   - unittest/_torch/test_jit_share_default_dir.py

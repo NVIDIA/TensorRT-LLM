@@ -825,9 +825,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         ]
 
     def _is_local_mamba_layer(self, local_layer_idx: int) -> bool:
-        if local_layer_idx >= len(self.pp_layers):
-            # Virtual layers past the model's own (those of an attention layout
-            # policy and the mixed-precision high layers) are attention layers.
+        if local_layer_idx >= len(self.pp_layers) or self._is_standalone_draft_layer(
+            local_layer_idx
+        ):
+            # Virtual layers and standalone draft layers all use attention storage.
             return False
         return self._mamba_layer_mask[self.pp_layers[local_layer_idx]]
 
@@ -835,6 +836,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _get_pool_roles(self, pool_id: int) -> Tuple[DataRole, Optional[DataRole]]:
         buffers = self.impl.buffer_grouping[pool_id]
         layer_id = int(buffers[0].layer_id)
+        if self._is_standalone_draft_layer(layer_id):
+            return super()._get_pool_roles(pool_id)
         if layer_id >= self.num_local_layers:
             layout_policy = self._attention_cache_layout_policy
             if layout_policy is not None:

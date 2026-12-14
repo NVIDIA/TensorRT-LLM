@@ -182,6 +182,7 @@ from .sparse_offload_memory import (
     sparse_history_floor_bytes,
     validate_sparse_max_seq_len,
 )
+from .standalone_draft_cache import StandaloneDraftHistory
 
 GEN_COMPLETION_RESERVATION_ENV = "TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION"
 
@@ -1258,6 +1259,83 @@ def _estimate_cache_size_components(
         full_attn_size + context_swa_size,
         full_attn_size + generation_swa_size,
         generation_swa_per_request,
+    )
+
+
+def _get_draft_layer_sizes(
+    *,
+    draft_num_layers: int = 0,
+    draft_num_kv_heads: int = 0,
+    draft_head_dim: int = 0,
+    draft_dtype: DataType = DataType.BF16,
+    draft_kv_factor: int = 2,
+    **kwargs,
+) -> tuple[int, ...]:
+    """Bytes per token of each standalone draft layer of a unified cache.
+
+    Extra keyword arguments are accepted so callers can pass the whole draft
+    keyword set of the manager constructor.
+    """
+    del kwargs
+    if draft_num_layers < 0:
+        raise ValueError("Draft layer count must be nonnegative")
+    if not draft_num_layers:
+        return ()
+    if min(draft_num_kv_heads, draft_head_dim) <= 0:
+        raise ValueError("Standalone draft cache dimensions must be positive")
+    if draft_dtype not in (DataType.HALF, DataType.BF16, DataType.FP8):
+        raise ValueError("Standalone draft KV supports FP16, BF16 and FP8 storage")
+    if draft_kv_factor not in (1, 2):
+        raise ValueError("Standalone draft KV stores one or two planes")
+    size = get_size_in_bytes(draft_num_kv_heads * draft_head_dim * draft_kv_factor, draft_dtype)
+    return (size,) * draft_num_layers
+
+
+def estimate_draft_page_expansion(
+    mapping: Mapping,
+    *,
+    draft_cp_size: int = 1,
+    **kwargs,
+) -> int:
+    """Physical draft pages per rank-local ledger block in static cache estimates."""
+    shard_size = mapping.cp_size if mapping.has_cp_helix() else 1
+    return exact_div(shard_size, draft_cp_size)
+
+
+def _estimate_draft_cache_size_components(
+    layer_sizes: Sequence[int],
+    tokens_per_block: int,
+    *,
+    generation_capacity_headroom: int,
+    scratch_tokens: int = 0,
+    window_size: int | None = None,
+    helix_cp_size: int = 1,
+) -> tuple[int, int, int]:
+    """Draft storage cost in the units of :func:`_estimate_cache_size_components`.
+
+    Args:
+        layer_sizes: Bytes per token of each draft layer.
+        tokens_per_block: Physical tokens per page.
+        generation_capacity_headroom: Capacity a generation request holds
+            beyond its history.
+        scratch_tokens: Draft scratch capacity per request.
+        window_size: Draft history window, or None for full history.
+        helix_cp_size: Draft pages a rank keeps per ledger block, i.e. the
+            helix CP size divided by the drafter's own CP size.
+    """
+    retention_window = window_size + 1 if window_size is not None else None
+    context, generation, per_request = _estimate_cache_size_components(
+        layer_sizes,
+        [retention_window] * len(layer_sizes),
+        tokens_per_block,
+        scratch=False,
+        generation_capacity_headroom=generation_capacity_headroom,
+    )
+    extra_bytes_per_token = (helix_cp_size - 1) * sum(layer_sizes)
+    return (
+        context + extra_bytes_per_token,
+        generation + extra_bytes_per_token,
+        per_request + scratch_tokens * sum(layer_sizes),
     )
 
 
@@ -2582,6 +2660,11 @@ class KVCacheManagerV2(BaseResourceManager):
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
+    _draft_cp_size: int = 1
+    _standalone_draft_reserve: int = 0
+    cp_as_tp_layer_ids: frozenset[int] = frozenset()
+    _standalone_draft_layer_ids: tuple[int, ...] = ()
+    _draft_layer_sizes: tuple[int, ...] = ()
 
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
@@ -2619,7 +2702,10 @@ class KVCacheManagerV2(BaseResourceManager):
         ``num_extra_kv_tokens`` is the position-side count; a shared drafter's
         block must also fit in the allocation.
         """
-        return max(self.num_extra_kv_tokens, self._shared_draft_block_width)
+        return (
+            max(self.num_extra_kv_tokens, self._shared_draft_block_width)
+            + self._standalone_draft_reserve
+        )
 
     # Mixed-precision state as seen by instances built without __init__;
     # _init_mixed_precision assigns fresh per-instance values.
@@ -2811,6 +2897,17 @@ class KVCacheManagerV2(BaseResourceManager):
         draft_kv_reserve_guard: bool = False,
         draft_pool_fixes: bool = False,
         gen_completion_reservation: bool = False,
+        draft_num_layers: int = 0,
+        draft_cp_size: int = 1,
+        draft_num_kv_heads: int = 0,
+        draft_head_dim: int = 0,
+        draft_dtype: DataType = DataType.BF16,
+        draft_kv_factor: int = 2,
+        draft_total_num_kv_heads: Optional[int] = None,
+        draft_scratch_tokens: int = 0,
+        draft_window_size: Optional[int] = None,
+        draft_attention_backend: Optional[str] = None,
+        draft_max_position_embeddings: Optional[int] = None,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -2820,6 +2917,24 @@ class KVCacheManagerV2(BaseResourceManager):
             self._remote_donor = remote_donor
             if remote_config is not None and remote_config.donor is not None:
                 self._planned_donation = remote_config
+        if draft_num_layers:
+            if kv_cache_config.enable_swa_scratch_reuse:
+                raise ValueError(
+                    "Unified draft history needs persistent pages. Disable enable_swa_scratch_reuse."
+                )
+            self._init_standalone_draft_cache(
+                draft_num_layers=draft_num_layers,
+                draft_num_kv_heads=draft_num_kv_heads,
+                draft_head_dim=draft_head_dim,
+                draft_dtype=draft_dtype,
+                draft_kv_factor=draft_kv_factor,
+                draft_total_num_kv_heads=draft_total_num_kv_heads,
+                draft_scratch_tokens=draft_scratch_tokens,
+                draft_window_size=draft_window_size,
+                draft_attention_backend=draft_attention_backend,
+                layer_specs=layer_specs,
+                is_draft=is_draft,
+            )
         self.mapping = mapping
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
         self._draft_kv_reserve_guard = draft_kv_reserve_guard
@@ -3014,6 +3129,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self._helix_cp_rank = mapping.cp_rank if self._has_cp_helix else 0
         self._helix_cp_size = mapping.cp_size if self._has_cp_helix else 1
         self._ledger_tokens_per_block = tokens_per_block * self._helix_cp_size
+        if draft_cp_size < 1 or self._helix_cp_size % draft_cp_size:
+            raise ValueError(
+                f"Draft CP size {draft_cp_size} must divide the KV shard size {self._helix_cp_size}"
+            )
+        self._draft_cp_size = draft_cp_size
         if self._has_cp_helix:
             if kv_cache_config.enable_block_reuse and is_disagg:
                 raise ValueError(
@@ -3161,6 +3281,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 draft_kv_reserve_guard=draft_kv_reserve_guard,
             )
         )
+        if draft_num_layers:
+            self._generation_kv_capacity_headroom += draft_scratch_tokens
 
         self.event_buffer_max_size = kv_cache_config.event_buffer_max_size
         self.enable_stats = enable_stats
@@ -3648,6 +3770,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 ),
             )
         config = self._add_mixed_precision_layers(config)
+        if draft_num_layers:
+            config = self._append_standalone_draft_layers(config)
+            config = self._configure_unified_draft_pool_ratio(config)
         config = self._lay_out_regions(config)
         arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
         if arena_bytes > reserved_arena_bytes:
@@ -4294,7 +4419,7 @@ class KVCacheManagerV2(BaseResourceManager):
         When present, role B must be addressable from role A using a constant
         page-index offset.
         """
-        if self.layer_specs is not None:
+        if self.layer_specs is not None or self._standalone_draft_layer_ids:
             layer_id = self._pool_layer_ids_by_role[(pool_id, Role.KEY)]
             roles = self._get_layer_roles_by_local_id(int(layer_id))
             return Role.KEY, Role.VALUE if Role.VALUE in roles else None
@@ -4541,7 +4666,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.layer_specs is not None:
             storage_layouts = {(layer.dtype, layer.kv_factor) for layer in self.layer_specs}
             self._use_per_layer_page_tables |= len(storage_layouts) > 1
-        elif self._appended_draft_layer_specs:
+        elif self._appended_draft_layer_specs and not self.has_standalone_draft_cache:
+            # Standalone draft layers have isolated pools. A different dtype or
+            # KV factor across pools does not require per-layer page tables.
             storage_layouts = {(self.dtype, self.kv_factor)} | {
                 (layer.dtype, layer.kv_factor)
                 for layer in self._appended_draft_layer_specs.values()
@@ -4675,6 +4802,8 @@ class KVCacheManagerV2(BaseResourceManager):
         layer_sizes = []
         attention_windows = []
         for local_layer_idx in range(self.num_local_layers):
+            if self._is_standalone_draft_layer(local_layer_idx):
+                continue
             layer_sizes.append(
                 self.get_layer_bytes_per_token(local_layer_idx=local_layer_idx, data_role=Role.ALL)
             )
@@ -4710,7 +4839,7 @@ class KVCacheManagerV2(BaseResourceManager):
             tokens *= self._helix_cp_size
         return tokens
 
-    def _get_max_tokens_from_quota_impl(self, quota: int) -> float:
+    def _runtime_cache_size_components(self) -> tuple[int, int, int]:
         layer_sizes, attention_windows = self._get_runtime_cache_size_layer_components()
         (
             context_size_per_token,
@@ -4724,6 +4853,26 @@ class KVCacheManagerV2(BaseResourceManager):
             generation_capacity_headroom=self._generation_kv_capacity_headroom,
             layer_specs=self.layer_specs,
             scratch_group_keys=self._get_runtime_cache_size_scratch_group_keys(),
+        )
+        if self._draft_layer_sizes:
+            context, generation, fixed = _estimate_draft_cache_size_components(
+                self._draft_layer_sizes,
+                self.tokens_per_block,
+                generation_capacity_headroom=self._generation_kv_capacity_headroom,
+                scratch_tokens=self._standalone_draft_reserve,
+                window_size=self.draft_window_size,
+                helix_cp_size=self._draft_page_expansion,
+            )
+            context_size_per_token += context
+            generation_size_per_token += generation
+            generation_swa_size_per_request += fixed + self._standalone_draft_reserve * sum(
+                layer_sizes
+            )
+        return context_size_per_token, generation_size_per_token, generation_swa_size_per_request
+
+    def _get_max_tokens_from_quota_impl(self, quota: int) -> float:
+        context_size_per_token, generation_size_per_token, generation_swa_size_per_request = (
+            self._runtime_cache_size_components()
         )
         size_per_batch = self._get_generation_request_capacity() * generation_swa_size_per_request
         if quota < size_per_batch:
@@ -4749,19 +4898,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return self._get_quota_from_max_tokens_impl(max_tokens)
 
     def _get_quota_from_max_tokens_impl(self, max_tokens: int) -> int:
-        layer_sizes, attention_windows = self._get_runtime_cache_size_layer_components()
-        (
-            context_size_per_token,
-            generation_size_per_token,
-            generation_swa_size_per_request,
-        ) = _estimate_cache_size_components(
-            layer_sizes,
-            attention_windows,
-            self.tokens_per_block,
-            scratch=self.enable_swa_scratch_reuse,
-            generation_capacity_headroom=self._generation_kv_capacity_headroom,
-            layer_specs=self.layer_specs,
-            scratch_group_keys=self._get_runtime_cache_size_scratch_group_keys(),
+        context_size_per_token, generation_size_per_token, generation_swa_size_per_request = (
+            self._runtime_cache_size_components()
         )
         context_tokens = min(max_tokens, self.max_num_tokens)
         generation_tokens = max_tokens - context_tokens
@@ -4769,6 +4907,36 @@ class KVCacheManagerV2(BaseResourceManager):
             context_tokens * context_size_per_token
             + generation_tokens * generation_size_per_token
             + self._get_generation_request_capacity() * generation_swa_size_per_request
+        )
+
+    def _get_draft_quota_from_max_tokens(self, max_tokens: float) -> int:
+        """Unified draft bytes within the manager's usable token capacity.
+
+        ``max_tokens`` is in global tokens under helix, like
+        :meth:`_get_quota_from_max_tokens`.
+        """
+        assert self._draft_layer_sizes
+        if self._helix_cp_size > 1:
+            # Each target ledger block retains all of its draft subpages.
+            max_tokens = (
+                math.ceil(max_tokens / self._ledger_tokens_per_block)
+                * self._ledger_tokens_per_block
+                // self._draft_cp_size
+            )
+        context_size, generation_size, per_request_size = _estimate_draft_cache_size_components(
+            self._draft_layer_sizes,
+            self.tokens_per_block,
+            generation_capacity_headroom=self._generation_kv_capacity_headroom,
+            scratch_tokens=self._standalone_draft_reserve,
+            window_size=self.draft_window_size,
+        )
+        context_tokens = (
+            max_tokens if self.max_num_tokens is None else min(max_tokens, self.max_num_tokens)
+        )
+        return math.ceil(
+            context_tokens * context_size
+            + (max_tokens - context_tokens) * generation_size
+            + self._get_generation_request_capacity() * per_request_size
         )
 
     def _get_event_num_blocks_per_cache_level(
@@ -4956,6 +5124,13 @@ class KVCacheManagerV2(BaseResourceManager):
             ]
             for role_idx, role in enumerate(roles):
                 converter = self.impl.get_page_index_converter(layer_id, role)
+                if converter.expansion != 1 and self._is_standalone_draft_layer(local_layer_idx):
+                    # Only the drafter's block table addresses the expanded draft pages.
+                    pool_ids[local_layer_idx, role_idx] = pool_id
+                    scales[local_layer_idx, role_idx] = 1
+                    layer_offsets[local_layer_idx, role_idx] = 0
+                    scratch_pages[local_layer_idx, role_idx] = 0
+                    continue
                 if converter.expansion != 1:
                     raise NotImplementedError(
                         "SWA scratch block-table conversion does not support "
@@ -5244,6 +5419,12 @@ class KVCacheManagerV2(BaseResourceManager):
         extra_buffers: Sequence[BufferConfig] = (),
     ) -> AttentionLayerConfig:
         """Storage config of a layer described by an explicit layer spec."""
+        standalone = self._is_standalone_draft_layer(local_layer_id)
+        tokens_per_block_override = (
+            tokens_per_block * self._draft_cp_size
+            if standalone and self._draft_page_expansion > 1
+            else None
+        )
         scale_roles = (Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE)
         return AttentionLayerConfig(
             layer_id=LayerId(local_layer_id),
@@ -5251,6 +5432,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 BufferConfig(
                     role=role,
                     size=layer.bytes_per_token(role) * tokens_per_block,
+                    tokens_per_block_override=tokens_per_block_override,
                     # Keep NVFP4 data (1), its scales (2), and other data (0)
                     # separate while preserving matching K/V page order.
                     coalescing_group=(
@@ -5263,7 +5445,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 if role in layer.buffer_roles
             ]
             + list(extra_buffers),
-            sliding_window_size=self.max_attention_window_vec[local_layer_id],
+            sliding_window_size=(
+                layer.sliding_window_size
+                if standalone
+                else self.max_attention_window_vec[local_layer_id]
+            ),
             num_sink_tokens=layer.num_sink_tokens,
             reuse_policy=layer.reuse_policy,
         )
@@ -5812,6 +5998,23 @@ class KVCacheManagerV2(BaseResourceManager):
         cache = KVCacheManagerPy(
             config, event_manager=event_manager, cold_page_codec=cold_page_codec
         )
+        if self.cp_as_tp_layer_ids:
+            # Distinct windows can still share a physical pool when slot sizes match.
+            # Check all variants while allocation failures still propagate to peer ranks.
+            for pool in cache.pool_group_descs:
+                layers = {
+                    int(buffer.layer_id)
+                    for variant in pool.slot_desc.variants
+                    for plane in variant.coalesced_buffers
+                    for buffer in plane.buffer_ids
+                }
+                draft = layers & self.cp_as_tp_layer_ids
+                if draft and draft != layers:
+                    cache.shutdown()
+                    raise ValueError(
+                        f"Standalone draft layers {sorted(draft)} share a KV pool group with "
+                        f"target layers {sorted(layers - draft)}. Separate pools are required."
+                    )
         external_bytes = self._get_external_cache_bytes(cache)
         # A token limit sizes the native pools; their minimum slots and allocation
         # granularity can exceed that logical size. Only a byte limit caps the
@@ -6943,6 +7146,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @property
     def draft_layer_ids(self) -> tuple[int, ...]:
+        if self._standalone_draft_layer_ids:
+            return self._standalone_draft_layer_ids
         return tuple(
             layer_id
             for layer_id in self.pp_layers
@@ -6956,6 +7161,386 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.layer_specs is None or not self.draft_layer_ids:
             return None
         return self
+
+    # Unified standalone draft cache.
+    #
+    # A standalone drafter (DSpark) keeps one context-KV entry per target token.
+    # The appended layers share request allocation, prefix reuse and transfer
+    # with the target. Their sliding window and page layout must keep their
+    # pools separate. Draft history (the number of valid entries and the next
+    # position) is tracked here because it advances independently of the
+    # target's history: rejected target tokens do not revoke draft entries.
+
+    def _init_standalone_draft_cache(
+        self,
+        *,
+        draft_num_layers: int,
+        draft_num_kv_heads: int,
+        draft_head_dim: int,
+        draft_dtype: DataType,
+        draft_kv_factor: int,
+        draft_total_num_kv_heads: Optional[int],
+        draft_scratch_tokens: int,
+        draft_window_size: Optional[int],
+        draft_attention_backend: Optional[str],
+        layer_specs: Optional[Sequence[KVCacheLayerSpec]],
+        is_draft: bool,
+    ) -> None:
+        """Validate and record the unified draft layers; a no-op without them."""
+        self._draft_layer_sizes = _get_draft_layer_sizes(
+            draft_num_layers=draft_num_layers,
+            draft_num_kv_heads=draft_num_kv_heads,
+            draft_head_dim=draft_head_dim,
+            draft_dtype=draft_dtype,
+            draft_kv_factor=draft_kv_factor,
+        )
+        self.draft_history: dict[int, StandaloneDraftHistory] = {}
+        self._draft_dummy_request_ids: set[int] = set()
+        if not self._draft_layer_sizes:
+            return
+        if draft_window_size is None:
+            raise ValueError("A unified standalone draft cache requires a draft sliding window")
+        if layer_specs is not None or is_draft:
+            raise ValueError(
+                "A unified standalone draft cache belongs to the target manager "
+                "and does not support explicit layer specs."
+            )
+        if draft_total_num_kv_heads is not None and draft_total_num_kv_heads < draft_num_kv_heads:
+            raise ValueError("Total draft KV heads must cover the rank-local heads")
+        if draft_scratch_tokens < 0:
+            raise ValueError("Standalone draft scratch capacity must be nonnegative")
+        if draft_window_size <= 0:
+            raise ValueError("Draft history window must be positive")
+        self._draft_num_kv_heads = draft_num_kv_heads
+        self._draft_head_dim = draft_head_dim
+        self._draft_dtype = draft_dtype
+        self._draft_kv_factor = draft_kv_factor
+        self._draft_total_num_kv_heads = draft_total_num_kv_heads
+        self._standalone_draft_reserve = draft_scratch_tokens
+        self.draft_window_size = draft_window_size
+        self.draft_attention_backend = draft_attention_backend
+
+    @property
+    def has_standalone_draft_cache(self) -> bool:
+        """Whether a standalone drafter's context KV lives in this manager."""
+        return bool(self._standalone_draft_layer_ids)
+
+    def _is_standalone_draft_layer(self, local_layer_idx: int) -> bool:
+        return local_layer_idx in self.cp_as_tp_layer_ids
+
+    @property
+    def draft_cp_rank(self) -> int:
+        """This rank's draft CP rank over the flattened Helix TP x CP grid."""
+        flat_rank = self.mapping.tp_rank * self._helix_cp_size + self._helix_cp_rank
+        return flat_rank % self._draft_cp_size
+
+    @property
+    def _draft_page_expansion(self) -> int:
+        """Physical draft pages this rank keeps per ledger block."""
+        return self._helix_cp_size // self._draft_cp_size
+
+    @property
+    def draft_retention_window_size(self) -> Optional[int]:
+        """Native window of the draft layers: the history window plus the next write."""
+        return self.draft_window_size + 1 if self.draft_window_size is not None else None
+
+    def _draft_cache_bytes_per_token(self) -> int:
+        """Draft bytes this rank stores per rank-local target token; zero without draft layers."""
+        if not self._draft_layer_sizes:
+            return 0
+        return sum(self._draft_layer_sizes) * self._draft_page_expansion
+
+    def _append_standalone_draft_layers(
+        self, config: KVCacheManagerConfigPy
+    ) -> KVCacheManagerConfigPy:
+        """Append the windowed draft layers after every target layer.
+
+        The draft layers get global ids after the last model layer. They are
+        registered as model layers of this manager only when no virtual
+        layers (FP4 MLA HP-tail rings, mixed-precision twins) precede them,
+        so ``pp_layers`` stays a prefix of the native layer list.
+        """
+        if not self._draft_layer_sizes:
+            return config
+        if self.mapping.pp_size > 1:
+            raise NotImplementedError("A unified standalone draft cache requires pp_size == 1")
+        first_global_id = max(self.pp_layers, default=-1) + 1
+        first_local_id = len(config.layers)
+        num_draft_layers = len(self._draft_layer_sizes)
+        register_model_layers = first_local_id == len(self.pp_layers)
+        self._draft_registered_as_model_layers = register_model_layers
+        # Rank-local geometry, indexed by native layer id like every other layer.
+        padding = first_local_id - len(self.num_kv_heads_per_layer)
+        assert padding >= 0
+        self.num_kv_heads_per_layer = list(self.num_kv_heads_per_layer) + (
+            [0] * padding + [self._draft_num_kv_heads] * num_draft_layers
+        )
+        padding = first_local_id - len(self.head_dim_per_layer)
+        assert padding >= 0
+        self.head_dim_per_layer = list(self.head_dim_per_layer) + (
+            [0] * padding + [self._draft_head_dim] * num_draft_layers
+        )
+        self.cp_as_tp_layer_ids = frozenset(
+            range(first_local_id, first_local_id + num_draft_layers)
+        )
+        self._standalone_draft_layer_ids = tuple(
+            range(first_global_id, first_global_id + num_draft_layers)
+        )
+        self._appended_draft_layer_specs = dict(self._appended_draft_layer_specs)
+        layers = list(config.layers)
+        for offset, global_id in enumerate(self._standalone_draft_layer_ids):
+            local_id = first_local_id + offset
+            layer = KVCacheLayerSpec(
+                global_layer_id=global_id,
+                owner=KVCacheLayerOwner.DRAFT,
+                dtype=self._draft_dtype,
+                num_kv_heads=self._draft_num_kv_heads,
+                head_dim=self._draft_head_dim,
+                buffer_roles=(Role.KEY, Role.VALUE)[: self._draft_kv_factor],
+                sliding_window_size=self.draft_retention_window_size,
+            )
+            self._appended_draft_layer_specs[local_id] = layer
+            layers.append(self._explicit_layer_config(local_id, layer, self.tokens_per_block))
+            self.layer_offsets[global_id] = local_id
+            if register_model_layers:
+                self.pp_layers.append(global_id)
+                self.total_num_kv_heads_per_layer.append(
+                    self._draft_total_num_kv_heads or self._draft_num_kv_heads
+                )
+        if register_model_layers:
+            self.num_local_layers = len(self.pp_layers)
+            self.num_layers += num_draft_layers
+
+        reserve = self._standalone_draft_reserve
+
+        def reserve_scratch(batch: BatchDesc) -> BatchDesc:
+            # Every allocation also covers the drafter's next-forward scratch.
+            return replace(
+                batch,
+                kv_caches=[
+                    KVCacheDesc(
+                        capacity=desc.capacity + (reserve if desc.history_length else 0),
+                        history_length=desc.history_length,
+                        beam_width=desc.beam_width,
+                        prompt_length=desc.prompt_length,
+                    )
+                    for desc in batch.kv_caches
+                ],
+            )
+
+        logger.info(
+            f"[KVCacheManagerV2] unified standalone draft cache: {num_draft_layers} layer(s) "
+            f"(global {first_global_id}..{first_global_id + num_draft_layers - 1}), "
+            f"dtype={self._draft_dtype}, kv_factor={self._draft_kv_factor}, "
+            f"kv_heads={self._draft_num_kv_heads}, head_dim={self._draft_head_dim}, "
+            f"page_expansion={self._draft_page_expansion}, scratch={reserve}, "
+            f"window={self.draft_window_size}"
+        )
+        return replace(
+            config,
+            layers=layers,
+            constraints=[reserve_scratch(batch) for batch in config.constraints],
+            typical_step=(
+                reserve_scratch(config.typical_step) if config.typical_step is not None else None
+            ),
+        )
+
+    def _estimate_draft_pool_ratio(self, config: KVCacheManagerConfigPy) -> float:
+        """Draft share of the quota at the target's estimated token capacity.
+
+        Uses the same model-specific capacity accounting as quota selection,
+        so specialized targets include their compressed KV or recurrent
+        snapshots.
+        """
+        usable_quota = int(config.cache_tiers[GPU_LEVEL].quota * config.max_util_for_resume)
+        max_tokens = self._get_max_tokens_from_quota(usable_quota)
+        if math.isinf(max_tokens):
+            max_tokens = self.max_num_tokens or self.max_seq_len
+        if usable_quota <= 0 or self._get_quota_from_max_tokens(max_tokens) > usable_quota:
+            raise ValueError("Unified KV cache quota cannot hold the target and draft reserves")
+        return self._get_draft_quota_from_max_tokens(max_tokens) / usable_quota
+
+    def _configure_unified_draft_pool_ratio(
+        self, config: KVCacheManagerConfigPy
+    ) -> KVCacheManagerConfigPy:
+        """Reserve the windowed drafter's share while preserving the target's relative split.
+
+        Native lifecycle IDs follow the order of first appearance. Appending the
+        draft layers after the target adds one group, before any regions.
+        """
+        target_ratios = config.initial_pool_ratio
+        if target_ratios is None:
+            return config
+
+        draft_ratio = self._estimate_draft_pool_ratio(config)
+        if not 0 < draft_ratio < 1:
+            raise ValueError("Unified KV cache quota must leave room for target and draft pools")
+        ratios = [ratio * (1 - draft_ratio) for ratio in target_ratios]
+        ratios.append(draft_ratio)
+        logger.info(
+            f"[KVCacheManagerV2] unified draft pool ratio {draft_ratio:.4f} "
+            f"(layer group {len(target_ratios)}), layer-group ratios {[round(r, 4) for r in ratios]}"
+        )
+        return replace(config, initial_pool_ratio=ratios)
+
+    def get_draft_buffers(self, draft_layer_idx: int, kv_layout: str = "HND") -> torch.Tensor:
+        """Paged view of draft layer ``draft_layer_idx`` (0-based among the draft layers).
+
+        The view is ``[pages, kv_factor, kv_heads, tokens_per_block, head_dim]``
+        for HND, in the draft storage dtype; index it with
+        :meth:`get_draft_block_table`.
+        """
+        if not 0 <= draft_layer_idx < len(self._standalone_draft_layer_ids):
+            raise ValueError("No standalone draft cache layer at this index")
+        layer_idx = self._standalone_draft_layer_ids[draft_layer_idx]
+        view = self.get_buffers(layer_idx, kv_layout)
+        assert view is not None
+        return view
+
+    @property
+    def draft_max_blocks_per_seq(self) -> int:
+        """Maximum physical draft pages per sequence, including every helix ledger subpage."""
+        return self.max_blocks_per_seq * self._draft_page_expansion
+
+    def get_draft_num_blocks(self, request_id: int) -> int:
+        """Allocated physical draft pages covering the request's global token positions."""
+        return self.kv_cache_map[request_id].num_blocks * self._draft_page_expansion
+
+    def get_draft_transfer_identity(self) -> dict:
+        """Draft storage identity that disaggregated peers must agree on."""
+        local_layer_idx = self.layer_offsets[self._standalone_draft_layer_ids[0]]
+        return {
+            "num_layers": len(self._standalone_draft_layer_ids),
+            "num_kv_heads": self._draft_total_num_kv_heads or self._draft_num_kv_heads,
+            "head_dim": self.head_dim_per_layer[local_layer_idx],
+            "dtype": str(binding_to_torch_dtype(self._draft_dtype)),
+            # Standalone drafters page their context the same way under every
+            # attention backend; dtype, heads and kv_factor carry the format.
+            "attention_backend": "VANILLA",
+            "kv_factor": self._draft_kv_factor,
+            "window_size": self.draft_window_size,
+        }
+
+    def get_draft_block_indices(
+        self,
+        request_ids: List[int],
+        histories: Optional[Sequence[StandaloneDraftHistory]] = None,
+    ) -> List[List[int]]:
+        """Validated rank-local page indices of the allocated draft pages, without padding."""
+        for request_id in request_ids:
+            cache = self.kv_cache_map.get(request_id)
+            if cache is None or not cache.is_active:
+                raise ValueError(f"Standalone draft request {request_id} has no active cache")
+        # Under Helix, a block holds several physical draft pages.
+        expanded = self._helix_cp_size > 1
+        layer_idx = self._standalone_draft_layer_ids[0]
+        batch_indices = self.get_batch_cache_indices(request_ids, layer_idx, raw_indices=expanded)
+        if expanded:
+            converter = self.impl.get_page_index_converter(self.layer_offsets[layer_idx], Role.KEY)
+            batch_indices = [converter(indices, PageIndexMode.SHARED) for indices in batch_indices]
+        for row, indices in enumerate(batch_indices):
+            cache = self.kv_cache_map[request_ids[row]]
+            if (
+                len(indices) != self.get_draft_num_blocks(request_ids[row])
+                or len(indices) > self.draft_max_blocks_per_seq
+            ):
+                raise ValueError("Standalone draft cache has an incomplete or oversized page table")
+            first_required_block = 0
+            if self.draft_window_size is not None:
+                history = (
+                    histories[row]
+                    if histories is not None
+                    else self.get_draft_history(request_ids[row])
+                )
+                history_start = (
+                    history.position - history.valid_length
+                    if history is not None
+                    else max(0, cache.history_length - self.draft_window_size)
+                )
+                first_required_block = history_start // (
+                    self.tokens_per_block * self._draft_cp_size
+                )
+            if any(index == BAD_PAGE_INDEX for index in indices[first_required_block:]):
+                raise ValueError(
+                    "Draft cache contains missing pages in its required history or scratch"
+                )
+        return batch_indices
+
+    def get_draft_block_table(
+        self,
+        request_ids: List[int],
+        histories: Optional[Sequence[StandaloneDraftHistory]] = None,
+    ) -> torch.Tensor:
+        """Host ``[len(request_ids), draft_max_blocks_per_seq]`` int32 draft page table.
+
+        Unused tail entries point to page zero.
+        """
+        batch_indices = self.get_draft_block_indices(request_ids, histories)
+        table = torch.zeros((len(request_ids), self.draft_max_blocks_per_seq), dtype=torch.int32)
+        for row, indices in enumerate(batch_indices):
+            table[row, : len(indices)] = torch.tensor(indices, dtype=torch.int32)
+        return table
+
+    def get_draft_history(self, request_id: int) -> Optional[StandaloneDraftHistory]:
+        return self.draft_history.get(request_id)
+
+    def set_draft_history(self, request_id: int, valid_length: int, position: int) -> None:
+        cache = self.kv_cache_map.get(request_id)
+        if cache is None or not cache.is_active:
+            raise ValueError(
+                f"Standalone draft request {request_id} has no active cache allocation"
+            )
+        history = StandaloneDraftHistory(valid_length, position)
+        if history.position > cache.capacity:
+            raise ValueError("Standalone draft history exceeds allocated capacity")
+        if self.draft_window_size is not None and history.valid_length > self.draft_window_size:
+            raise ValueError("Draft history exceeds its retention window")
+        self.draft_history[request_id] = history
+
+    def export_draft_history(self, request_id: int) -> Optional[dict]:
+        """Draft history and storage identity to send with a request's KV, or None."""
+        if not self._standalone_draft_layer_ids:
+            return None
+        history = self.get_draft_history(request_id)
+        if history is None:
+            raise ValueError(
+                f"Standalone draft request {request_id} has no valid history to transfer"
+            )
+        return {
+            "valid_length": history.valid_length,
+            "position": history.position,
+            "layout": self.get_draft_transfer_identity(),
+        }
+
+    def restore_draft_history(self, request_id: int, metadata: dict) -> None:
+        """Validate and publish a draft history received with a request's KV."""
+        expected = self.get_draft_transfer_identity() if self._standalone_draft_layer_ids else None
+        if expected is None or metadata.get("layout") != expected:
+            raise ValueError(
+                "Standalone draft transfer layout does not match the receiving worker: "
+                f"sent {metadata.get('layout')}, expected {expected}"
+            )
+        valid_length = metadata.get("valid_length")
+        position = metadata.get("position")
+        history = StandaloneDraftHistory(valid_length, position)
+        # Validate the receiver-local allocation before publishing the history.
+        self.get_draft_block_table([request_id], [history])
+        self.set_draft_history(request_id, valid_length, position)
+
+    def _init_draft_history_after_resume(self, req: LlmRequest, kv_cache: _KVCache) -> None:
+        """Start a fresh request's draft history at its reused prefix.
+
+        The reuse match covers both target and draft layers. This runs once, after the
+        first resume succeeds, so overlap and chunk retries cannot rewind a
+        history that has already advanced on the device.
+        """
+        if not self._standalone_draft_layer_ids or req.py_request_id in self.draft_history:
+            return
+        reused = kv_cache.num_committed_tokens
+        valid_length = reused
+        if self.draft_window_size is not None:
+            valid_length = min(valid_length, self.draft_window_size)
+        self.set_draft_history(req.py_request_id, valid_length, reused)
 
     @property
     def draft_prompt_lookahead(self) -> int:
@@ -7072,6 +7657,9 @@ class KVCacheManagerV2(BaseResourceManager):
             return self._get_mixed_precision_buffers(layer_offset, kv_layout, mixed_precision_pool)
         addr_key = self.impl.get_mem_pool_base_address(layer_offset, Role.KEY, PageIndexMode.SHARED)
         layer_kv_factor = self._get_layer_kv_factor_by_local_id(layer_offset)
+        expansion = (
+            self._draft_page_expansion if self._is_standalone_draft_layer(layer_offset) else 1
+        )
         if layer_kv_factor == 2:
             addr_value = self.impl.get_mem_pool_base_address(
                 layer_offset, Role.VALUE, PageIndexMode.SHARED
@@ -7079,35 +7667,42 @@ class KVCacheManagerV2(BaseResourceManager):
             page_size_key = self.impl.get_page_stride(layer_offset, Role.KEY)
             page_size_value = self.impl.get_page_stride(layer_offset, Role.VALUE)
 
-            assert addr_key + page_size_value == addr_value and page_size_key == page_size_value
+            if (
+                addr_key + expansion * page_size_key != addr_value
+                or page_size_key != page_size_value
+            ):
+                raise ValueError("K/V buffers must have adjacent equal-sized page groups")
 
-        assert kv_layout in ["NHD", "HND"], f"Unsupported kv_layout: {kv_layout}"
-
-        element_per_container = 1
+        if kv_layout not in ("NHD", "HND"):
+            raise ValueError(f"Unsupported kv_layout: {kv_layout}")
         dtype = self._get_layer_dtype_by_local_id(layer_offset)
+        head_dim = self.head_dim_per_layer[layer_offset]
         if dtype == DataType.NVFP4:
-            element_per_container = 2
+            head_dim //= 2
             dtype = torch.int8
 
-        layer_head_dim = self.head_dim_per_layer[layer_offset]
-        if kv_layout == "NHD":
-            shape = [
-                self.impl.get_page_index_upper_bound(layer_offset, Role.KEY) // layer_kv_factor,
-                layer_kv_factor,
-                self.tokens_per_block,
-                self.num_kv_heads_per_layer[layer_offset],
-                layer_head_dim // element_per_container,
-            ]
-        else:
-            shape = [
-                self.impl.get_page_index_upper_bound(layer_offset, Role.KEY) // layer_kv_factor,
-                layer_kv_factor,
-                self.num_kv_heads_per_layer[layer_offset],
-                self.tokens_per_block,
-                layer_head_dim // element_per_container,
-            ]
-
+        heads = self.num_kv_heads_per_layer[layer_offset]
+        dims = (
+            [self.tokens_per_block, heads] if kv_layout == "NHD" else [heads, self.tokens_per_block]
+        )
+        page_upper = self.impl.get_page_index_upper_bound(layer_offset, Role.KEY)
+        shape = [page_upper // layer_kv_factor, layer_kv_factor, *dims, head_dim]
         wrapper = TensorWrapper(addr_key, dtype, shape)
+        if expansion > 1:
+            # A ledger slot holds all K subpages followed by all V subpages. Shared
+            # K indices skip the V span. Leave room for the last row's V subpage.
+            shape[0] = page_upper - (layer_kv_factor - 1) * expansion
+            page_elements = math.prod(shape[2:])
+            wrapper.shape = shape
+            wrapper.strides = [
+                page_elements,
+                expansion * page_elements,
+                dims[1] * head_dim,
+                head_dim,
+                1,
+            ]
+            return convert_to_torch_tensor(wrapper)
+
         scale = self.get_layer_page_index_scale(layer_idx)
         view_stride = self._get_cache_view_page_stride(scale, layer_kv_factor)
         if view_stride != layer_kv_factor:
@@ -7115,7 +7710,6 @@ class KVCacheManagerV2(BaseResourceManager):
             # as contiguous K/V pairs. Expose only this layer's buffers with
             # the physical slot stride, indexed by raw slot IDs.
             converter = self.impl.get_page_index_converter(layer_offset, Role.KEY)
-            page_upper = self.impl.get_page_index_upper_bound(layer_offset, Role.KEY)
             shape[0] = exact_div(page_upper + int(converter.layer_offset), scale)
             element_size = torch.empty(0, dtype=wrapper.dtype).element_size()
             page_elements = exact_div(
@@ -8226,6 +8820,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache.enable_swa_scratch_reuse = False
             if not self._resume_context_cache(req, kv_cache):
                 return None
+            self._init_draft_history_after_resume(req, kv_cache)
             return kv_cache.num_committed_tokens
 
         # Subsequent chunk: cache must exist from first chunk. It may be
@@ -8670,6 +9265,10 @@ class KVCacheManagerV2(BaseResourceManager):
         req.py_ctx_pre_resize_cap = pre_cap if capacity > pre_cap else None
         if limit is not None:
             self._disagg_completion_limits[req.py_request_id] = limit
+        if self._standalone_draft_layer_ids:
+            window = self.draft_window_size
+            valid_length = prompt_len if window is None else min(prompt_len, window)
+            self.set_draft_history(req.py_request_id, valid_length, prompt_len)
         # RDMA cannot observe cache-stream ordering. Capture readiness here so
         # receive publication waits for admission's copies and recycled-slot
         # dependencies without waiting for later execution-stream work.
@@ -11180,6 +11779,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self._inflight_draft_lens.pop(request.py_request_id, None)
         self._disagg_completion_limits.pop(request.py_request_id, None)
+        if self._standalone_draft_layer_ids:
+            self.draft_history.pop(request.py_request_id, None)
+            self._draft_dummy_request_ids.discard(request.py_request_id)
         if self._keep_growth_block:
             self._kept_growth_slack.pop(request.py_request_id, None)
         self._request_stats_enabled_ids.discard(request.py_request_id)
@@ -11379,11 +11981,20 @@ class KVCacheManagerV2(BaseResourceManager):
                 data_roles.append(Role.VALUE_BLOCK_SCALE)
 
         appended = self._appended_draft_layer_specs
-        return sum(layer.bytes_per_token() for layer in appended.values()) + sum(
-            self.get_layer_bytes_per_token(local_layer_idx=local_layer_idx, data_role=data_role)
-            for local_layer_idx in range(self.num_local_layers)
-            if local_layer_idx not in appended
-            for data_role in data_roles
+        explicit_draft_bytes = sum(
+            layer.bytes_per_token()
+            for local_layer_idx, layer in appended.items()
+            if not self._is_standalone_draft_layer(local_layer_idx)
+        )
+        return (
+            self._draft_cache_bytes_per_token()
+            + explicit_draft_bytes
+            + sum(
+                self.get_layer_bytes_per_token(local_layer_idx=local_layer_idx, data_role=data_role)
+                for local_layer_idx in range(self.num_local_layers)
+                if local_layer_idx not in appended
+                for data_role in data_roles
+            )
         )
 
     def get_layer_bytes_per_token(self, local_layer_idx: int, data_role: Role):
@@ -11637,6 +12248,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disagg_completion_limits.clear()
         self._retained_generation_allocations.clear()
         self._disagg_receive_ready.clear()
+        if self._standalone_draft_layer_ids:
+            self.draft_history.clear()
+            self._draft_dummy_request_ids.clear()
         self._on_allocation_stream.clear()
         self._allocation_ready.clear()
         self._request_stats_enabled_ids.clear()
@@ -11777,6 +12391,9 @@ class KVCacheManagerV2(BaseResourceManager):
             shared_draft_block_width=shared_draft_block_width,
             draft_kv_reserve_guard=draft_kv_reserve_guard,
         )
+        draft_sizes = _get_draft_layer_sizes(**kwargs)
+        draft_scratch = kwargs.get("draft_scratch_tokens", 0) if draft_sizes else 0
+        generation_capacity_headroom += draft_scratch
         (
             context_size_per_token,
             cache_size_per_token,
@@ -11794,6 +12411,20 @@ class KVCacheManagerV2(BaseResourceManager):
             generation_capacity_headroom=generation_capacity_headroom,
             layer_specs=layer_specs,
         )
+        if draft_sizes:
+            context, generation, fixed = _estimate_draft_cache_size_components(
+                draft_sizes,
+                tokens_per_block,
+                generation_capacity_headroom=generation_capacity_headroom,
+                scratch_tokens=draft_scratch,
+                window_size=kwargs.get("draft_window_size"),
+                helix_cp_size=estimate_draft_page_expansion(
+                    mapping, spec_config=spec_config, **kwargs
+                ),
+            )
+            context_size_per_token += context
+            cache_size_per_token += generation
+            swa_size_per_request += fixed + draft_scratch * sum(layer_sizes)
         # The affine slope covers all tokens; context additionally retains SWA
         # pages for the current token batch beyond the generation windows.
         resident_capacity = max_batch_size + gen_preemption_headroom
@@ -12715,6 +13346,8 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache.discard_pending_stats()
         self.index_mapper.add_new_sequence(request_id)
         self._set_page_index_bufs(request_id, kv_cache)
+        if is_dummy and self._standalone_draft_layer_ids:
+            self._draft_dummy_request_ids.add(request_id)
         return kv_cache
 
     def probe_prefix_match_length(self, input_tokens, lora_task_id=None, cache_salt=None):

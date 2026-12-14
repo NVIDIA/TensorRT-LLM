@@ -66,7 +66,10 @@ from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
 )
 from tensorrt_llm._torch.speculative import SpecMetadata, get_num_extra_kv_tokens
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
-from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
+from tensorrt_llm._torch.speculative.interface import (
+    INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    get_force_num_accepted_tokens_float,
+)
 from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_lists
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len
@@ -329,6 +332,9 @@ class HostLists:
     # tokens this step (marked in _handle_dynamic_draft_len); their stale
     # draft_probs rows are one-hot'd after spec_metadata.prepare().
     padding_gen_slots: list[int] = field(default_factory=list)
+    # Forced acceptance: whether each generation request, in batch order,
+    # verifies drafts the drafter made (see _mark_real_draft_rows).
+    real_draft_rows: list[bool] = field(default_factory=list)
     multimodal_params_list: list[MultimodalParams] = field(default_factory=list)
     # Per context request with embedding rows in its chunk: input rows, and the
     # snapshot with its [lo, hi) row range.
@@ -502,17 +508,21 @@ class DecoderInputPreparer:
         )
         self.moe_graph_padding: torch.Tensor | None = None
         self._prepare_inputs_event: torch.cuda.Event | None = None
+        is_spec_decode = config is not None and config.is_spec_decode
         self._gather_ids_buffer = (
             DeviceCopyBuffer(buffers.gather_ids_cuda, pin_memory=prefer_pinned())
-            if config is not None and config.is_spec_decode
+            if is_spec_decode
             else None
         )
+        # Forced acceptance applies only to the generation rows that verify drafts the drafter
+        # made, so each pass marks those rows while the variable is set.
+        self._mark_real_drafts = is_spec_decode and get_force_num_accepted_tokens_float() != 0.0
         # Reuse device indices while the scheduled batch stays unchanged.
         self._staged_previous_batch_indices: list[int] | None = None
         self._staged_previous_pos_indices: list[int] | None = None
         self._step_input_gather: spec_step_copies.StepInputGather | None = (
             spec_step_copies.StepInputGather()
-            if config is not None and config.is_spec_decode and spec_step_copies.is_supported()
+            if is_spec_decode and spec_step_copies.is_supported()
             else None
         )
         # Steady-state generation-only prepare cache (non-speculative overlap
@@ -1533,6 +1543,8 @@ class DecoderInputPreparer:
             next_draft_tokens_device,
             enable_spec_decode,
         )
+        if self._mark_real_drafts and spec_config is not None:
+            self._mark_real_draft_rows(host, scheduled_requests, spec_config, runtime_draft_len)
         self._prepare_helix_state(host, kv_cache_manager)
 
         if not self._config.disable_overlap_scheduler and spec_config is not None:
@@ -2026,6 +2038,31 @@ class DecoderInputPreparer:
             else:
                 generation_requests.append(request)
         extend_requests += extend_dummy_requests
+
+    @staticmethod
+    def _mark_real_draft_rows(
+        host: HostInputs,
+        scheduled_requests: ScheduledRequests,
+        spec_config: DecodingBaseConfig,
+        runtime_draft_len: int,
+    ) -> None:
+        """Mark the generation rows that verify drafts the drafter made, for forced acceptance.
+
+        A request's ``py_has_real_drafts`` says whether its next verify reads drafts the drafter
+        made. A step drafts for every generation row when its draft length is nonzero, and for
+        its context rows only in modes whose context step drafts (the parallel-draft workers give
+        context requests zero placeholders). The disaggregated handoff sets the flag from the
+        context server's drafts. The rows follow the batch order: extend, then generation.
+        """
+        drafts = runtime_draft_len > 0
+        rows = host.lists.real_draft_rows
+        for requests in (host.lists.extend_requests, host.lists.generation_requests):
+            for request in requests:
+                rows.append(getattr(request, "py_has_real_drafts", False))
+                request.py_has_real_drafts = drafts
+        drafts = drafts and spec_config.spec_dec_mode.drafts_context_requests()
+        for request in scheduled_requests.context_requests:
+            request.py_has_real_drafts = drafts
 
     def _prepare_helix_state(
         self, host: HostInputs, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
@@ -3532,6 +3569,9 @@ class DecoderInputPreparer:
                     for req in scheduled_requests.context_requests_chunking
                     if not req.is_dummy
                 )
+            spec_metadata.context_last_chunk = [
+                request.is_last_context_chunk for request in scheduled_requests.context_requests
+            ]
             spec_metadata.gather_ids = self._gather_ids_buffer.tensor[: len(host.lists.gather_ids)]
             # num_generations / num_tokens / seq_lens are set above, before the
             # attention-DP allgather that must agree with prepare().
@@ -3553,6 +3593,8 @@ class DecoderInputPreparer:
             spec_metadata.write_padding_onehot_draft_probs(
                 host.lists.padding_gen_slots, runtime_draft_len
             )
+            if self._mark_real_drafts:
+                spec_metadata.write_real_draft_rows(host.lists.real_draft_rows)
             inputs["spec_metadata"] = spec_metadata
 
             if self._config.enable_attention_dp:

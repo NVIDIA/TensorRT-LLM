@@ -53,7 +53,11 @@ from ..pyexecutor.sampler.sampler_features import max_token_room, meet_stop_toke
 from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits
-from .interface import OneModelSamplingParams, get_force_num_accepted_tokens_float
+from .interface import (
+    CONTEXT_NO_DRAFT_TOKEN,
+    OneModelSamplingParams,
+    get_force_num_accepted_tokens_float,
+)
 from .spec_store_scatter import spec_store_scatter
 from .target_logprobs import OUTPUT_KEY as TARGET_LOGPROBS_KEY
 from .target_logprobs import UNAVAILABLE_KEY as TARGET_LOGPROBS_UNAVAILABLE_KEY
@@ -959,7 +963,10 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             drafted_len = draft_lens[req_idx] if draft_lens is not None else 0
             req.py_num_draft_tokens_verified = min(drafted_len, verified_len)
             req.py_rewind_len = verified_len - num_accepted
-            req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
+            drafts = next_draft_tokens_list[seq_slot][:runtime_draft_len]
+            if drafts and drafts[0] == CONTEXT_NO_DRAFT_TOKEN:
+                drafts = []
+            req.py_draft_tokens = drafts
             req.py_decoding_iter += 1
 
     def _scatter_to_stores(

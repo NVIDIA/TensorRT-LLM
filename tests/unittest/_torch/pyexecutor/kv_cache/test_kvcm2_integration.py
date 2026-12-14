@@ -1014,6 +1014,130 @@ def test_mixed_role_coalesced_pool_preserves_slot_stride(kv_first: bool, kv_layo
         manager.shutdown()
 
 
+def test_windowed_standalone_draft_needs_an_isolated_pool() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    kwargs = dict(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=512,
+        max_num_tokens=128,
+        max_batch_size=2,
+        mapping=Mapping(),
+        vocab_size=128,
+        draft_num_kv_heads=1,
+        draft_head_dim=64,
+        draft_window_size=64,
+        draft_scratch_tokens=8,
+    )
+    # Equal K/V slot sizes can alias even when only the draft has a sliding window.
+    with pytest.raises(ValueError, match="share a KV pool group"):
+        KVCacheManagerV2(
+            KvCacheConfig(max_tokens=4096, enable_block_reuse=False),
+            CacheType.SELF,
+            draft_num_layers=1,
+            **kwargs,
+        )
+
+    # Different dtypes in isolated pools still use one page table per group.
+    # The explicit target budget must leave room for the draft group.
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=4096, enable_block_reuse=False, pool_ratio=[1.0]),
+        CacheType.SELF,
+        dtype=DataType.FP8,
+        draft_dtype=DataType.BF16,
+        draft_num_layers=2,
+        **kwargs,
+    )
+    try:
+        target, draft = manager.kv_cache_manager_py_config.initial_pool_ratio
+        assert 0 < draft < 1
+        assert target + draft == pytest.approx(1.0)
+        assert len(manager.get_gpu_pool_bytes()) == 2
+        assert manager.num_attention_op_pools == manager.num_pools == 2
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("expansion,heads", [(1, 1), (4, 4), (16, 1)])
+def test_standalone_draft_views_address_allocated_pages(
+    monkeypatch: pytest.MonkeyPatch, expansion: int, heads: int
+) -> None:
+    """The draft table must address the same K and V pages as the native allocator."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist)
+        ),
+    )
+    page_size = 64
+    mapping = Mapping()
+    if expansion > 1:
+        mapping = Mapping(
+            world_size=expansion, cp_size=expansion, rank=0, cp_config={"cp_type": "HELIX"}
+        )
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_gpu_total_bytes=32 << 20, enable_block_reuse=False),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=576,
+        tokens_per_block=page_size,
+        max_seq_len=4096,
+        max_num_tokens=2048,
+        max_batch_size=1,
+        mapping=mapping,
+        dtype=DataType.FP8,
+        draft_num_layers=2,
+        draft_num_kv_heads=heads,
+        draft_head_dim=64,
+        draft_dtype=DataType.BF16,
+        draft_window_size=2048,
+        draft_scratch_tokens=8,
+    )
+    try:
+        request_id = 7
+        cache = manager._create_kv_cache(request_id, None, None)
+        assert cache.resume(manager._stream.cuda_stream)
+        assert cache.resize(2 * expansion * page_size, 0)
+        table = manager.get_draft_block_table([request_id])
+        assert manager.get_draft_num_blocks(request_id) == 2 * expansion
+        assert len(manager.draft_layer_ids) == 2
+        for i, layer in enumerate(manager.draft_layer_ids):
+            view = manager.get_buffers(layer, kv_layout="HND")
+            assert view is not None
+            assert view.dtype == torch.bfloat16
+            assert view.shape[1:] == (2, heads, page_size, 64)
+            assert manager.get_draft_buffers(i).data_ptr() == view.data_ptr()
+            nhd = manager.get_buffers(layer)
+            assert nhd is not None
+            assert nhd.shape[1:] == (2, page_size, heads, 64)
+            assert nhd.data_ptr() == view.data_ptr()
+            local = manager.layer_offsets[layer]
+            if expansion > 1:
+                assert view.size(0) == manager.impl.get_page_index_upper_bound(local, Role.VALUE)
+            (slots,) = manager.get_batch_cache_indices([request_id], layer, raw_indices=True)
+            assert len(slots) == 2
+            scale = manager.get_layer_page_index_scale(layer)
+            stride = manager.impl.get_page_stride(local, Role.KEY)
+            for plane, role in enumerate((Role.KEY, Role.VALUE)):
+                base = manager.impl.get_mem_pool_base_address(local, role, PageIndexMode.SHARED)
+                for block, slot in enumerate(slots):
+                    for offset in range(expansion):
+                        index = int(table[0, block * expansion + offset])
+                        expected = base + (int(slot) * scale * expansion + offset) * stride
+                        assert view[index, plane].data_ptr() == expected
+                        assert nhd[index, plane].data_ptr() == expected
+    finally:
+        manager.shutdown()
+
+
 def test_dflash_block_tables_with_fp8_target_and_bf16_draft() -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -1064,6 +1188,7 @@ def test_dflash_block_tables_with_fp8_target_and_bf16_draft() -> None:
             assert cache.resize(num_blocks * TOKENS_PER_BLOCK, 0)
 
         worker = object.__new__(DFlashWorker)
+        worker._ctx_kv_manager = manager
         worker._ctx_unified_cache = True
         pool = worker._managed_ctx_pool(
             manager, 1, draft.num_kv_heads, draft.head_dim, torch.bfloat16, 2

@@ -25,6 +25,8 @@ produces the same values:
   DFlash generation step whose drafter context is a paged single-latent cache.
 * :func:`store_context_latents` -- the masked store of the context latents of
   every drafter layer into its page pool.
+* :func:`draft_history_values` -- the managed draft history's (length, position)
+  per request, gathered from the drafter's context-length state.
 
 Launch shapes depend only on host batch sizes, so all of them are CUDA-graph
 capturable.
@@ -510,3 +512,59 @@ def store_context_latents(
         BLOCK_D=triton.next_power_of_2(head_dim),
         num_warps=4,
     )
+
+
+@triton.jit(do_not_specialize=["n", "max_length"])
+def _draft_history_values_kernel(
+    ctx_len, position_offset, slots, out, n, max_length, HAS_MAX: tl.constexpr, BLOCK: tl.constexpr
+):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    slot = tl.load(slots + offs, mask=mask, other=0).to(tl.int64)
+    length = tl.load(ctx_len + slot, mask=mask, other=0)
+    offset = tl.load(position_offset + slot, mask=mask, other=0)
+    stored_len = tl.minimum(length, tl.cast(max_length, length.dtype)) if HAS_MAX else length
+    tl.store(out + offs * 2, stored_len, mask=mask)
+    tl.store(out + offs * 2 + 1, length + offset, mask=mask)
+
+
+def draft_history_values(
+    ctx_len: torch.Tensor,
+    position_offset: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    max_length: int | None = None,
+) -> torch.Tensor:
+    """``torch.stack((ctx_len[slots], ctx_len[slots] + position_offset[slots]), dim=1)``.
+
+    Args:
+        ctx_len, position_offset: ``[num_slots]`` contiguous tensors of one integer dtype.
+        slots: ``[n]`` slot indices.
+        max_length: Optional upper clamp for column 0 (``ctx_len[slots]``); column 1 stays
+            unclamped.
+
+    Returns:
+        A new ``[n, 2]`` tensor of ``ctx_len``'s dtype on its device, written on the current
+        stream. CUDA inputs take one single-program launch; other devices the eager ops.
+    """
+    n = slots.shape[0]
+    if not ctx_len.is_cuda:
+        lengths = ctx_len[slots]
+        col0 = lengths.clamp(max=max_length) if max_length is not None else lengths
+        return torch.stack((col0, lengths + position_offset[slots]), dim=1)
+    assert ctx_len.is_contiguous() and position_offset.is_contiguous() and slots.is_contiguous()
+    assert position_offset.dtype == ctx_len.dtype
+    out = torch.empty((n, 2), dtype=ctx_len.dtype, device=ctx_len.device)
+    if n:
+        _draft_history_values_kernel[(1,)](
+            ctx_len,
+            position_offset,
+            slots,
+            out,
+            n,
+            0 if max_length is None else int(max_length),
+            HAS_MAX=max_length is not None,
+            BLOCK=max(triton.next_power_of_2(n), 16),
+            num_warps=1,
+        )
+    return out

@@ -13937,6 +13937,12 @@ class PyExecutor:
         _rebuild_disagg_imported_cache(self.resource_manager,
                                        cache_trans_complete_requests)
 
+        ctx_drafts_are_real = False
+        if self.enable_spec_decode:
+            # The drafts a context server sends are real only in modes whose
+            # context step drafts; the parallel-draft modes send placeholders.
+            spec_dec_mode = self.model_engine.spec_config.spec_dec_mode
+            ctx_drafts_are_real = spec_dec_mode.drafts_context_requests()
         for req in completed_receives:
             if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
                 raise RuntimeError(
@@ -13950,6 +13956,10 @@ class PyExecutor:
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
             ctx_draft_tokens = req.context_phase_params.draft_tokens
+            # Forced acceptance reads it on the first step (see
+            # DecoderInputPreparer._mark_real_draft_rows).
+            req.py_has_real_drafts = ctx_drafts_are_real and bool(
+                ctx_draft_tokens)
             if not ctx_draft_tokens and self.enable_spec_decode:
                 # CTX has no speculative decoding — fill dummy draft tokens
                 # so model_engine builds the correct input shape (1 + draft_len
@@ -14622,6 +14632,12 @@ class PyExecutor:
                 sample_state = self.sampler.sample_async(
                     scheduled_batch, batch_outputs,
                     num_context_logits_prefix_sum)
+                draft_history_update = batch_outputs.get("draft_history_update")
+                if draft_history_update is not None:
+                    # Queued after the sampler so nothing sits between the forward and it.
+                    draft_history_update = draft_history_update.issue()
+                if sample_state is not None and draft_history_update is not None:
+                    sample_state.draft_history_update = draft_history_update
                 self._maybe_record_hang_diagnostic_phase(
                     "sampling_returned", scheduled_batch)
                 return sample_state
@@ -14658,6 +14674,9 @@ class PyExecutor:
             for request in sample_state.requests if failing else ():
                 if request.py_request_id in failing:
                     request.py_nonfinite_logits = True
+            if sample_state.draft_history_update is not None:
+                sample_state.draft_history_update.publish()
+                sample_state.draft_history_update = None
             self._accumulate_spec_dec_stats(sample_state)
         except Exception as e:
             traceback.print_exc()

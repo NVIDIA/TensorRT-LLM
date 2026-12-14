@@ -248,3 +248,26 @@ def validate_dflash_trtllm_gen_runtime(
             f">= {_TRTLLM_GEN_DYNAMIC_PAGE_MIN_TOKENS} when every draft layer is causal "
             "or windowed."
         )
+
+
+@dataclass(frozen=True)
+class HelixDraftShard:
+    """One rank's share of a drafter's paged context KV under Helix.
+
+    Global page ``g`` of a request belongs to CP rank ``g % cp_size``, which
+    stores its pages back to back: local page ``g // cp_size``.
+    """
+
+    cp_size: int
+    cp_rank: int
+    page_size: int
+
+    def local_slots(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rank-local slot of each global position, and whether this rank owns it.
+
+        An unowned position maps to the slot this rank keeps for the token one
+        or more pages away, never one of the ``page_size`` tokens around it.
+        """
+        page = torch.div(positions, self.page_size, rounding_mode="floor")
+        slots = torch.div(page, self.cp_size, rounding_mode="floor") * self.page_size
+        return slots + positions % self.page_size, page % self.cp_size == self.cp_rank

@@ -1118,13 +1118,13 @@ class DecoderRunner(ScheduledModelRunner):
             if captures_model_body:
                 return outputs
 
-            # The worker's post-forward hook: it queues this step's draft histories on the KV cache
-            # manager, which publishes them once the forward is done (for the KV rewind and the next
-            # step's binding). Warmup and dummy forwards are skipped.
+            # Some workers queue history directly on their manager. Others return
+            # a readback that belongs to this iteration's sampling state.
+            draft_history_update = None
             if spec_worker is not None and not is_dummy:
                 graph_runner = self._graphs.cuda_graph_runner
                 if graph_runner is None or not graph_runner.is_warmup_only:
-                    spec_worker.snapshot_managed_draft_history()
+                    draft_history_update = spec_worker.snapshot_managed_draft_history()
 
             if self.forward_pass_callable is not None:
                 self.forward_pass_callable()
@@ -1178,6 +1178,9 @@ class DecoderRunner(ScheduledModelRunner):
                     }
             self._execute_logit_post_processors(semantic_requests, outputs, pending_beam_histories)
 
+            if draft_history_update is not None:
+                outputs = dict(outputs) if isinstance(outputs, dict) else {"logits": outputs}
+                outputs["draft_history_update"] = draft_history_update
             if not isinstance(outputs, dict):
                 return outputs
             outputs = self._restore_attention_dp_semantic_outputs(semantic_requests, outputs)
@@ -1422,18 +1425,20 @@ class DecoderRunner(ScheduledModelRunner):
             # logits instead whenever a request needed them.
             return
 
-        vocab_shard = outputs.get("logits_vocab_shard", False)
-        if vocab_shard and self._mapping.enable_attention_dp:
-            raise RuntimeError(
-                "vocabulary-sharded spec-worker logits need every TP rank "
-                "to schedule the same requests, which attention DP does "
-                "not"
-            )
         if not any(
             getattr(request, "py_logits_post_processors", None)
             for request in scheduled_requests.all_requests()
         ):
             return
+
+        vocab_shard = outputs.get("logits_vocab_shard", False)
+        local_helix_tp = getattr(self._mapping, "helix_adp_local_tp", False)
+        if vocab_shard and self._mapping.enable_attention_dp and not local_helix_tp:
+            raise RuntimeError(
+                "vocabulary-sharded spec-worker logits need every TP rank "
+                "to schedule the same requests, which attention DP does "
+                "not"
+            )
 
         if vocab_shard:
             # The spec worker kept the logits vocabulary-sharded (this TP
@@ -1442,7 +1447,10 @@ class DecoderRunner(ScheduledModelRunner):
             # schedules the same requests, so all of them take the gather.
             from tensorrt_llm._torch.distributed import allgather
 
-            logits_tensor = allgather(logits_tensor, self._mapping, dim=-1).float()
+            gather_mapping = (
+                self._mapping.repurpose_helix_cp_to_tp() if local_helix_tp else self._mapping
+            )
+            logits_tensor = allgather(logits_tensor, gather_mapping, dim=-1).float()
             # Drop the vocabulary's TP padding, as the LM head's own gather
             # does.
             vocab_size = getattr(getattr(self._model, "lm_head", None), "num_embeddings", None)

@@ -85,6 +85,7 @@ from .top_p_decay import TopPDecayHandler
 from .watermark import WatermarkHandler
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.standalone_draft_cache import DraftHistoryUpdate
     from tensorrt_llm.watermark.config import WatermarkConfig
 
 if sys.version_info[:2] >= (3, 12):
@@ -117,6 +118,7 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
     host: Optional[GenericSampleStateTensorsHost] = None
     sampler_event: Optional[SamplerEvent] = None
     runtime_draft_len: Optional[int] = None
+    draft_history_update: Optional["DraftHistoryUpdate"] = None
     nonfinite_requests: list[LlmRequest] = field(default_factory=list)
     """Requests ``update_requests`` stopped because their logits held NaN or
     +inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
