@@ -236,8 +236,15 @@ class HostChain:
                 name=f"mooncake-store-excl-delete-{self._rank}",
                 daemon=True,
             )
-        for thread in self._threads + [t for t in (self._poller, self._deleter) if t is not None]:
-            thread.start()
+        try:
+            for thread in self._threads + [
+                t for t in (self._poller, self._deleter) if t is not None
+            ]:
+                thread.start()
+        except BaseException:
+            # Stop the threads that did start and hand the ring back: the worker gets no chain to shut down.
+            self.shutdown()
+            raise
         logger.info(
             f"mooncake-store chain rank {self._rank}: pool written on host-tier eviction, not on compute; "
             f"{hand_off}, {self._num_put_threads} put threads"
@@ -799,13 +806,21 @@ class HostChain:
             must not free the ring.
         """
         self._stop = True
+        # A start-up that failed part-way leaves some threads unstarted; there is nothing to stop in those.
+        threads = [
+            t
+            for t in self._threads + [self._poller, self._deleter]
+            if t is not None and t.ident is not None
+        ]
+        poller_started = self._poller is not None and self._poller.ident is not None
         # The poller queues what it drained, so it stops before the put threads that release those slots.
-        self._poller.join(timeout=30)
-        if not self._stop_sent and not self._poller.is_alive():
+        if poller_started:
+            self._poller.join(timeout=30)
+        if not self._stop_sent and not (poller_started and self._poller.is_alive()):
             self._stop_sent = True
-            for _ in self._threads:
-                self._queue.put(None)
-        threads = self._threads + [t for t in (self._poller, self._deleter) if t is not None]
+            for thread in self._threads:
+                if thread.ident is not None:
+                    self._queue.put(None)
         for thread in threads:
             thread.join(timeout=30)
         self._maybe_log(force=True)

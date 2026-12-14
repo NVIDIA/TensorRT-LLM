@@ -451,6 +451,31 @@ def test_a_failed_ring_registration_starts_no_thread(make_chain):
     assert started == []
 
 
+def test_a_thread_that_fails_to_start_stops_the_others_and_unregisters_the_ring(
+    monkeypatch, make_chain
+):
+    store = FakeStore()
+    before = set(threading.enumerate())
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name.startswith("mooncake-store-excl-delete"):
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        make_chain(store=store, exclusive=True)
+    assert wait_until(
+        lambda: not [
+            t
+            for t in set(threading.enumerate()) - before
+            if t.name.startswith("mooncake-store") and t.is_alive()
+        ]
+    )
+    assert store.unregistered == [store.registered[0][0]]
+
+
 # ---- exclusive pool ----
 
 
