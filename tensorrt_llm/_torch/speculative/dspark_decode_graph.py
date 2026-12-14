@@ -5,8 +5,11 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import torch
+import triton
+import triton.language as tl
 from cuda.bindings import driver
 
 
@@ -51,10 +54,102 @@ class DecodeGraphOutputs:
         row[width + 1 :].copy_(self.draft_tokens)
 
 
+@triton.jit
+def _decode_transition(
+    input_ids,
+    input_drafts,
+    position_offsets,
+    kv_offsets,
+    generated,
+    next_tokens,
+    next_drafts,
+    accepted,
+    row,
+    accepted_total,
+    WIDTH: tl.constexpr,
+    DRAFTS: tl.constexpr,
+    ADVANCE: tl.constexpr,
+    SNAPSHOT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.arange(0, BLOCK)
+    count = tl.load(accepted)
+    drafts = tl.load(next_drafts + index, index < DRAFTS, other=0)
+    if SNAPSHOT:
+        tokens = tl.load(generated + index, index < WIDTH, other=0)
+        tl.store(row + index, tokens, index < WIDTH)
+        tl.store(row + WIDTH, count)
+        tl.store(row + WIDTH + 1 + index, drafts, index < DRAFTS)
+        count_before = tl.load(accepted_total)
+        tl.store(accepted_total, count_before + count)
+    else:
+        tl.store(accepted_total, count)
+    if ADVANCE:
+        tokens = tl.load(next_tokens + index, index < WIDTH, other=0)
+        tl.store(input_ids + index, tokens, index < WIDTH)
+        tl.store(input_drafts + index, drafts, index < DRAFTS)
+        tl.store(position_offsets + index, count, index < WIDTH)
+        tl.store(kv_offsets, count)
+
+
+def _launch_transition(
+    inputs: DecodeGraphInputs,
+    outputs: DecodeGraphOutputs,
+    row: torch.Tensor,
+    accepted_total: torch.Tensor,
+    *,
+    advance: bool,
+    snapshot: bool,
+) -> None:
+    width = outputs.tokens.numel()
+    drafts = outputs.draft_tokens.numel()
+    _decode_transition[(1,)](
+        inputs.input_ids,
+        inputs.draft_tokens,
+        inputs.position_offsets,
+        inputs.kv_offsets,
+        outputs.tokens,
+        outputs.next_tokens,
+        outputs.draft_tokens,
+        outputs.accepted,
+        row,
+        accepted_total,
+        width,
+        drafts,
+        advance,
+        snapshot,
+        triton.next_power_of_2(max(width, drafts)),
+        num_warps=1,
+    )
+
+
+def _can_fuse_transition(inputs: DecodeGraphInputs, outputs: DecodeGraphOutputs) -> bool:
+    width = outputs.tokens.numel()
+    drafts = outputs.draft_tokens.numel()
+    tensors = (
+        (inputs.input_ids, width),
+        (inputs.draft_tokens, drafts),
+        (inputs.position_offsets, width),
+        (inputs.kv_offsets, 1),
+        (outputs.tokens, width),
+        (outputs.next_tokens, width),
+        (outputs.draft_tokens, drafts),
+        (outputs.accepted, 1),
+    )
+    return 0 < drafts < width <= 32 and all(
+        tensor.device == outputs.tokens.device
+        and tensor.is_cuda
+        and tensor.shape == (size,)
+        and tensor.is_contiguous()
+        and tensor.dtype in (torch.int32, torch.int64)
+        for tensor, size in tensors
+    )
+
+
 class DSparkDecodeGraph:
     """Own the extra replays and the device rows used by the sampler.
 
-    The engine consumes the snapshots before scheduling the request again.
+    The sampler takes its own host snapshot before the parent can replay again.
     The parent retains the children and their input tensors until retirement.
     """
 
@@ -72,6 +167,7 @@ class DSparkDecodeGraph:
         self._outputs = outputs
         self._parent = None
         self._exec = None
+        self.accepted_total: torch.Tensor | None = None
         stream = torch.cuda.Stream()
 
         def capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph:
@@ -84,24 +180,60 @@ class DSparkDecodeGraph:
                     graph.capture_end()
             return graph
 
-        advance_graph = capture(lambda: inputs.advance(outputs))
-        snapshots = [capture(lambda row=row: outputs.snapshot(row)) for row in self.rows.unbind()]
-        self._children = (advance_graph, decode, *snapshots)
+        if followups and _can_fuse_transition(inputs, outputs):
+            accepted_total = torch.empty_like(outputs.accepted)
+            self.accepted_total = accepted_total
+            # Load the kernels outside capture without updating the live replay inputs.
+            scratch = DecodeGraphInputs(
+                torch.empty_like(inputs.input_ids),
+                torch.empty_like(inputs.draft_tokens),
+                torch.empty_like(inputs.position_offsets),
+                torch.empty_like(inputs.kv_offsets),
+            )
+            scratch_row = torch.empty_like(self.rows[0])
+            scratch_total = torch.empty_like(accepted_total)
+            for advance, snapshot in ((True, False), (True, True), (False, True)):
+                _launch_transition(
+                    scratch, outputs, scratch_row, scratch_total, advance=advance, snapshot=snapshot
+                )
+            first = capture(
+                lambda: _launch_transition(
+                    inputs, outputs, self.rows[0], accepted_total, advance=True, snapshot=False
+                )
+            )
+            children = [first]
+            for step, row in enumerate(self.rows.unbind()):
+                advance = step + 1 < followups
+                transition = partial(
+                    _launch_transition,
+                    inputs,
+                    outputs,
+                    row,
+                    accepted_total,
+                    advance=advance,
+                    snapshot=True,
+                )
+                children.extend((decode, capture(transition)))
+        else:
+            advance_graph = capture(lambda: inputs.advance(outputs))
+            children = []
+            for row in self.rows.unbind():
+                children.extend((advance_graph, decode, capture(partial(outputs.snapshot, row))))
+        self._children = tuple(children)
         parent = _checked(driver.cuGraphCreate(0))
         self._parent = parent
         try:
-            advance_raw = driver.CUgraph(advance_graph.raw_cuda_graph())
-            decode_raw = driver.CUgraph(decode.raw_cuda_graph())
             previous = []
-            for snapshot in snapshots:
-                snapshot_raw = driver.CUgraph(snapshot.raw_cuda_graph())
-                for child in (advance_raw, decode_raw, snapshot_raw):
-                    node = _checked(
-                        driver.cuGraphAddChildGraphNode(
-                            parent, previous or None, len(previous), child
-                        )
+            for child in self._children:
+                node = _checked(
+                    driver.cuGraphAddChildGraphNode(
+                        parent,
+                        previous or None,
+                        len(previous),
+                        driver.CUgraph(child.raw_cuda_graph()),
                     )
-                    previous = [node]
+                )
+                previous = [node]
             self._exec = _checked(driver.cuGraphInstantiate(parent, 0))
         except BaseException:
             self.close()

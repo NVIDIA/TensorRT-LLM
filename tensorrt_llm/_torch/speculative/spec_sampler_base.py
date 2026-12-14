@@ -1338,16 +1338,37 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         )
 
     def multistep_samples(
-        self, first: SampleStateSpec, rows: torch.Tensor
+        self,
+        first: SampleStateSpec,
+        rows: torch.Tensor,
+        final_outputs: dict[str, torch.Tensor],
+        accepted_total: torch.Tensor | None,
     ) -> list[SampleStateSpec]:
-        """Snapshot slot zero's follow-up results without rewriting the regular sampler stores."""
-        host_rows = self._copy_to_host(rows)
-        event = self._record_sampler_event()
+        """Snapshot each follow-up and stage the complete group for the next forward."""
+        assert self.spec_step_fold is None
         width = first.runtime_draft_len + 1
+        host_rows = self._copy_to_host(rows)
+        # Correct stale host offsets on the next forward without changing any
+        # of the per-step host snapshots used for KV and token commit.
+        counts = self.store.new_tokens_lens
+        final_count = final_outputs["new_tokens_lens"]
+        if accepted_total is None:
+            accepted_total = rows[:, width].sum(dtype=counts.dtype).add_(counts[0])
+        outputs = {**final_outputs, "new_tokens_lens": accepted_total.view_as(final_count)}
+        if self._store_copies_done is not None:
+            # Preserve the ordinary first step's host snapshot before replacing the stores.
+            current_cuda_stream().wait_event(self._store_copies_done)
+        self._scatter_to_stores(outputs, 0, [0])
+        event = self._record_sampler_event()
+        device = SampleStateTensorsSpec(
+            new_tokens=self.store.next_new_tokens,
+            new_tokens_lens=counts,
+            next_draft_tokens=self.store.next_draft_tokens,
+        )
         return [
             SampleStateSpec(
                 requests=first.requests,
-                device=first.device,
+                device=device,
                 host=SampleStateTensorsSpec(
                     new_tokens=row[:width].view(width, 1, 1),
                     new_tokens_lens=row[width : width + 1],
