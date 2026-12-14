@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -135,15 +136,15 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
 
 
 @pytest.mark.parametrize(
-    ("average", "plain_tokens", "minimum", "expected", "failure", "completion_error"),
+    ("average", "plain_tokens", "minimum", "expected", "threshold", "failure", "completion_error"),
     [
-        (None, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
-        (3.4, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
-        (1, 6, 1.7, 1.75, None, False),
-        (1, 6, 1.8, None, "Acceptance length 1.750 < 1.8", False),
-        (0, 1, 3.0, 3.0, None, False),
-        (None, 6, None, None, None, False),
-        (None, 6, None, None, "completion failed", True),
+        (None, 6, 1.7, None, 90.05, "Missing speculative counters without non-speculative", False),
+        (3.4, 6, 1.7, None, 90.05, "Missing speculative counters without non-speculative", False),
+        (1, 6, 1.7, 1.75, 90.05, None, False),
+        (1, 6, 1.8, None, 90.05, "Acceptance length 1.750 < 1.8", False),
+        (0, 1, 3.0, 3.0, None, None, False),
+        (None, 6, None, None, 90.05, None, False),
+        (None, 6, None, None, None, "completion failed", True),
     ],
     ids=[
         "unexplained-missing",
@@ -163,6 +164,7 @@ def test_accuracy_acceptance_gate(
     plain_tokens: int,
     minimum: float | None,
     expected: float | None,
+    threshold: float | None,
     failure: str | None,
     completion_error: bool,
 ) -> None:
@@ -174,7 +176,7 @@ def test_accuracy_acceptance_gate(
             choices=[
                 SimpleNamespace(
                     text="answer",
-                    finish_reason="stop",
+                    finish_reason="stop" if speculative else "length",
                     speculative_decoding={"num_spec_steps": 2, "total_accepted_draft_tokens": 6}
                     if speculative and minimum is not None
                     else None,
@@ -190,7 +192,13 @@ def test_accuracy_acceptance_gate(
     openai = Mock()
     openai.return_value.__enter__ = Mock(return_value=client)
     openai.return_value.__exit__ = Mock(return_value=False)
-    tokenizer = SimpleNamespace(encode=lambda prompt, **kwargs: list(prompt))
+    submitting_thread = threading.get_ident()
+
+    def encode(prompt: str, **kwargs: object) -> list[str]:
+        assert threading.get_ident() == submitting_thread, "prompt encoded off the caller thread"
+        return list(prompt)
+
+    tokenizer = SimpleNamespace(encode=encode)
 
     def evaluate(llm: SimpleNamespace, sampling_params: SimpleNamespace, **kwargs: object) -> float:
         futures = [llm.generate_async(prompt, sampling_params) for prompt in ("spec", "plain")]
@@ -212,12 +220,20 @@ def test_accuracy_acceptance_gate(
     def sampling_params(**kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(top_p=1, seed=0, stop=None, add_special_tokens=True, **kwargs)
 
-    hypothesis = SimpleNamespace(threshold=90.0, report=Mock(), assert_passing=Mock())
+    computed_threshold = 88.0
+    hypothesis = SimpleNamespace(threshold=None, report=Mock(), assert_passing=Mock())
+
+    def hypothesis_params(**kwargs: object) -> SimpleNamespace:
+        configured = kwargs["threshold"]
+        hypothesis.threshold = computed_threshold if configured is None else configured
+        return hypothesis
+
+    hypothesis_params_mock = Mock(side_effect=hypothesis_params)
     for name, attributes in {
         "openai": {"OpenAI": openai},
         "defs.accuracy.accuracy_core": {
             "GSM8K": Mock(return_value=task),
-            "HypothesisTestingParams": Mock(return_value=hypothesis),
+            "HypothesisTestingParams": hypothesis_params_mock,
         },
         "tensorrt_llm.llmapi": {"SamplingParams": sampling_params},
         "tensorrt_llm.llmapi.llm_args": {
@@ -250,7 +266,7 @@ def test_accuracy_acceptance_gate(
                 max_retries=0,
                 quant_algo=None,
                 ref_accuracy=95.0,
-                threshold=90.0,
+                threshold=threshold,
                 scores_filter=None,
                 apply_chat_template=True,
                 min_acceptance_length=minimum,
@@ -267,7 +283,9 @@ def test_accuracy_acceptance_gate(
         assert summary["score"] == 95.0
         assert summary["task"] == "gsm8k"
         assert summary["apply_chat_template"] is True
-        assert summary["length_limited_requests"] == 0
+        assert summary["length_limited_requests"] == 1
+        assert summary["ref_accuracy"] == 95.0
+        assert summary["threshold"] == (computed_threshold if threshold is None else threshold)
         if minimum is None:
             assert "acceptance_length" not in summary
         else:
@@ -275,6 +293,8 @@ def test_accuracy_acceptance_gate(
             assert summary["acceptance_request_count"] == 2
             assert summary["non_speculative_request_count"] == 1
     assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is True
+    hypothesis_kwargs = hypothesis_params_mock.call_args.kwargs
+    assert (hypothesis_kwargs["ref_accuracy"], hypothesis_kwargs["threshold"]) == (95.0, threshold)
     openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
     if failure is None:
         hypothesis.assert_passing.assert_called_once_with(95.0)
