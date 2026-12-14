@@ -774,7 +774,8 @@ class BlockHashMixin:
             logger.debug(f"Router could not render the messages ({error}); routing on no ids.")
             return []
         except (UnsupportedRenderError, ValueError) as error:
-            # Media or an unsupported model: route on its text.
+            # Media or an unsupported model: route on approximate text length
+            # (using flattened request.tools rather than native tools_dict).
             logger.debug(f"Router could not render the request exactly ({error}).")
             return self._length_chat_ids(request, res)
 

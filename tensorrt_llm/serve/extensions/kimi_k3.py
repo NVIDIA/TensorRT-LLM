@@ -289,7 +289,7 @@ def validate_kimi_dynamic_tools(request: ChatCompletionRequest) -> None:
 class KimiK3ServingExtension(ServingExtension):
     """Kimi/Moonshot API semantics for kimi_k3 chat and Responses requests."""
 
-    render_version = 3
+    render_version = 4
 
     # The reference renderer keeps unparsable tool-call argument strings verbatim and renders a
     # system message's tools as an in-conversation tool declaration.
@@ -473,9 +473,12 @@ class KimiK3ServingExtension(ServingExtension):
             injected = {key for key in derived if key not in explicit_dict}
             if injected:
                 existing_injected = getattr(request, "injected_chat_template_kwargs", None)
-                request.injected_chat_template_kwargs = sorted(
-                    {*(existing_injected or ()), *injected}
+                existing_keys = (
+                    existing_injected
+                    if isinstance(existing_injected, (list, tuple, set, frozenset))
+                    else ()
                 )
+                request.injected_chat_template_kwargs = sorted({*existing_keys, *injected})
             request.chat_template_kwargs = {
                 **derived,
                 **explicit_dict,

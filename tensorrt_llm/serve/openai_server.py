@@ -61,7 +61,8 @@ from tensorrt_llm.inputs.prompt_embeds import prebuild_prompt_embeds
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
                                           DefaultInputProcessor)
 from tensorrt_llm.inputs.utils import (ConversationMessage,
-                                       rendered_hf_chat_template_source)
+                                       rendered_hf_chat_template_source,
+                                       uses_tokenizer_native_renderer)
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
 from tensorrt_llm.llmapi.async_llm import AsyncLLM
@@ -4274,24 +4275,29 @@ class OpenAIServer(_VideoRoutesMixin):
             if (request.tool_choice == "required" and bool(request.tools)
                     and effective_template_tool_choice == "required"):
                 render_resources = RenderResources.from_server(self)
-                if render_resources.extension.required_tool_choice_mode(
-                ) == "template":
+                if render_resources.extension.required_tool_choice_mode() in (
+                        "template", "prefer_grammar"):
                     flat_tool_dicts = [
                         render_resources.extension.serialize_tool(tool) for tool
                         in _get_chat_completion_function_tools(request.tools)
                     ]
                     if flat_tool_dicts:
-                        template_source = rendered_hf_chat_template_source(
-                            tokenizer=self.tokenizer,
-                            processor=self.processor,
-                            chat_template=self.chat_template,
-                            tools=flat_tool_dicts,
-                            model_type=render_resources.model_type,
-                        )
-                        template_enforces_required = (
-                            isinstance(template_source, str)
-                            and not unreferenced_chat_template_kwargs(
-                                template_source, ("tool_choice", )))
+                        if uses_tokenizer_native_renderer(
+                                self.tokenizer, self.processor,
+                                self.chat_template):
+                            template_enforces_required = True
+                        else:
+                            template_source = rendered_hf_chat_template_source(
+                                tokenizer=self.tokenizer,
+                                processor=self.processor,
+                                chat_template=self.chat_template,
+                                tools=flat_tool_dicts,
+                                model_type=render_resources.model_type,
+                            )
+                            template_enforces_required = (
+                                isinstance(template_source, str)
+                                and not unreferenced_chat_template_kwargs(
+                                    template_source, ("tool_choice", )))
             if (not self.use_harmony
                     and request.tool_choice not in ("auto", "none")
                     and not template_enforces_required):

@@ -26,6 +26,8 @@ checked directly on small inline conversations.
 import copy
 import json
 import logging
+from collections.abc import Iterator
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -41,7 +43,11 @@ from tensorrt_llm.serve.extensions.kimi_k3 import KimiK3ServingExtension, enforc
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ResponsesRequest
 from tensorrt_llm.serve.responses_utils import request_preprocess
 from tensorrt_llm.serve.router import KvCacheAwareRouter
-from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
+from tensorrt_llm.serve.serving_extensions import (
+    RequiredToolChoiceMode,
+    ServingExtension,
+    register_serving_extension,
+)
 
 # threadleak is off: the factory's TestClient and worker pools are closed by the
 # serve_env fixture's teardown, after the leak check (see test_system_endpoints.py).
@@ -81,19 +87,19 @@ def _probe_tokenizer() -> TransformersTokenizer:
     )
 
 
-def _user(text):
+def _user(text: str) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
 
 
-def _call(call_id):
+def _call(call_id: str) -> dict[str, str]:
     return {"type": "function_call", "call_id": call_id, "name": "exec", "arguments": "{}"}
 
 
-def _result(call_id, output):
+def _result(call_id: str, output: str) -> dict[str, str]:
     return {"type": "function_call_output", "call_id": call_id, "output": output}
 
 
-def _output_items(response, stream):
+def _output_items(response: Any, stream: bool) -> list[dict[str, Any]]:
     """The output items as the client receives them, in either mode."""
     assert response.status_code == 200, response.text
     if not stream:
@@ -109,13 +115,13 @@ def _output_items(response, stream):
 class _Served:
     """One factory-built server behind a client, with the probe template installed."""
 
-    def __init__(self, serve_env, config: AggConfig) -> None:
+    def __init__(self, serve_env: Any, config: AggConfig) -> None:
         self.server = serve_env.build_openai_server(config)
         self.tokenizer = _probe_tokenizer()
         self.server.tokenizer = self.tokenizer
         self.client = serve_env.client(self.server.app)
 
-    def respond(self, body: dict, *, reply: str = "ok"):
+    def respond(self, body: dict[str, Any], *, reply: str = "ok") -> Any:
         """POST one Responses request whose engine reply is ``reply``."""
         if reply != "ok":
             self.server.generator.script(
@@ -128,7 +134,7 @@ class _Served:
         )
 
     @property
-    def engine_calls(self):
+    def engine_calls(self) -> list[Any]:
         return self.server.generator.generate_calls
 
     def prompt(self) -> str:
@@ -139,7 +145,7 @@ class _Served:
 
 
 @pytest.fixture
-def text_only(monkeypatch):
+def text_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """The multimodal placeholder registry answers for ``kimi_k3`` without importing its model.
 
     Production returns ``None`` too: the Kimi-K3 modeling module registers its
@@ -149,8 +155,8 @@ def text_only(monkeypatch):
     stub red instead of silently diverging.
     """
 
-    def content_format_of(model_type):
-        assert model_type == "kimi_k3", model_type
+    def content_format_of(model_type: str) -> None:
+        assert model_type in ("kimi_k3", "kimi_k31"), model_type
         return None
 
     monkeypatch.setattr(
@@ -158,30 +164,30 @@ def text_only(monkeypatch):
     )
 
 
-def _kimi_config(**overrides) -> AggConfig:
+def _kimi_config(**overrides: Any) -> AggConfig:
     return AggConfig(
         model_type="kimi_k3", reasoning_parser="kimi_k3", tool_parser="kimi_k3", **overrides
     )
 
 
 @pytest.fixture
-def kimi(serve_env, text_only):
+def kimi(serve_env: Any, text_only: None) -> _Served:
     return _Served(serve_env, _kimi_config())
 
 
 @pytest.fixture
-def kimi_with_policy(serve_env, text_only):
+def kimi_with_policy(serve_env: Any, text_only: None) -> _Served:
     return _Served(serve_env, _kimi_config(env=(("TRTLLM_KIMI_PARAM_POLICY", "1"),)))
 
 
 @pytest.fixture
-def generic(serve_env):
+def generic(serve_env: Any) -> _Served:
     """A model without a serving extension of its own."""
     return _Served(serve_env, AggConfig(model_type="llama"))
 
 
 @pytest.fixture
-def grammar_enforced(serve_env):
+def grammar_enforced(serve_env: Any) -> Iterator[_Served]:
     """A model whose extension enforces ``required`` by grammar, which the Responses path does not do.
 
     The factory builds a generic server; its model config is swapped for one
@@ -191,7 +197,7 @@ def grammar_enforced(serve_env):
 
     @register_serving_extension(model_types=(model_type,))
     class GrammarRequired(ServingExtension):
-        def required_tool_choice_mode(self):
+        def required_tool_choice_mode(self) -> RequiredToolChoiceMode:
             return "grammar"
 
     served = _Served(serve_env, AggConfig(model_type="llama"))
@@ -219,14 +225,16 @@ class TestRequestOptionsReachTheTemplate:
             ("max", "max"),
         ],
     )
-    def test_reasoning_effort_maps_onto_thinking_effort(self, kimi, effort, thinking_effort):
+    def test_reasoning_effort_maps_onto_thinking_effort(
+        self, kimi: _Served, effort: str, thinking_effort: str
+    ) -> None:
         response = kimi.respond({"input": "hi", "reasoning": {"effort": effort}})
 
         assert response.status_code == 200, response.text
         assert f"<effort:{thinking_effort}>" in kimi.prompt()
         assert "<thinking:False>" not in kimi.prompt()
 
-    def test_no_effort_leaves_the_template_default(self, kimi):
+    def test_no_effort_leaves_the_template_default(self, kimi: _Served) -> None:
         response = kimi.respond({"input": "hi"})
 
         assert response.status_code == 200, response.text
@@ -234,7 +242,9 @@ class TestRequestOptionsReachTheTemplate:
         assert "<thinking:" not in kimi.prompt()
 
     @pytest.mark.parametrize("stream", [False, True])
-    def test_effort_none_turns_thinking_off_for_the_prompt_and_the_parser(self, kimi, stream):
+    def test_effort_none_turns_thinking_off_for_the_prompt_and_the_parser(
+        self, kimi: _Served, stream: bool
+    ) -> None:
         """The same kwargs steer the reasoning parser: the reply is a message, not reasoning."""
         response = kimi.respond({"input": "hi", "reasoning": {"effort": "none"}, "stream": stream})
 
@@ -244,14 +254,16 @@ class TestRequestOptionsReachTheTemplate:
         items = _output_items(response, stream)
         assert [(item["type"], item["content"][0]["text"]) for item in items] == [("message", "ok")]
 
-    def test_the_reply_is_reasoning_while_thinking_is_on(self, kimi):
+    def test_the_reply_is_reasoning_while_thinking_is_on(self, kimi: _Served) -> None:
         """The counterpart of the test above: with thinking on, K3 starts in its think channel."""
         response = kimi.respond({"input": "hi", "reasoning": {"effort": "high"}})
 
         assert [item["type"] for item in _output_items(response, False)] == ["reasoning"]
 
     @pytest.mark.parametrize("tool_choice", ["required", "none"])
-    def test_tool_choice_reaches_the_template_when_tools_are_declared(self, kimi, tool_choice):
+    def test_tool_choice_reaches_the_template_when_tools_are_declared(
+        self, kimi: _Served, tool_choice: str
+    ) -> None:
         response = kimi.respond({"input": "hi", "tools": TOOLS, "tool_choice": tool_choice})
 
         assert response.status_code == 200, response.text
@@ -264,13 +276,13 @@ class TestRequestOptionsReachTheTemplate:
             pytest.param({"tool_choice": "required"}, id="required_without_tools"),
         ],
     )
-    def test_tool_choice_adds_nothing_otherwise(self, kimi, body):
+    def test_tool_choice_adds_nothing_otherwise(self, kimi: _Served, body: dict[str, Any]) -> None:
         response = kimi.respond({"input": "hi", **body})
 
         assert response.status_code == 200, response.text
         assert "<tool_choice:" not in kimi.prompt()
 
-    def test_text_format_json_schema_reaches_the_template(self, kimi):
+    def test_text_format_json_schema_reaches_the_template(self, kimi: _Served) -> None:
         text = {"format": {"type": "json_schema", "name": "reply", "schema": SCHEMA}}
         response = kimi.respond({"input": "hi", "text": text})
 
@@ -279,20 +291,20 @@ class TestRequestOptionsReachTheTemplate:
         assert "<response_format:json_schema>" in prompt
         assert '"properties": {"answer": {"type": "string"}}' in prompt
 
-    def test_text_format_json_object_reaches_the_template(self, kimi):
+    def test_text_format_json_object_reaches_the_template(self, kimi: _Served) -> None:
         response = kimi.respond({"input": "hi", "text": {"format": {"type": "json_object"}}})
 
         assert response.status_code == 200, response.text
         assert "<response_format:json_object>" in kimi.prompt()
         assert "<response_schema:" not in kimi.prompt()
 
-    def test_plain_text_format_adds_nothing(self, kimi):
+    def test_plain_text_format_adds_nothing(self, kimi: _Served) -> None:
         response = kimi.respond({"input": "hi", "text": {"format": {"type": "text"}}})
 
         assert response.status_code == 200, response.text
         assert "<response_format:" not in kimi.prompt()
 
-    def test_explicit_chat_template_kwargs_win_over_derived_values(self, kimi):
+    def test_explicit_chat_template_kwargs_win_over_derived_values(self, kimi: _Served) -> None:
         response = kimi.respond(
             {
                 "input": "hi",
@@ -312,21 +324,25 @@ class TestRequestOptionsReachTheTemplate:
 
 class TestSamplingPolicy:
     @pytest.mark.parametrize("sent", [None, 1.0], ids=["unset", "openai_default"])
-    def test_top_p_is_pinned_when_the_policy_is_on(self, kimi_with_policy, sent):
+    def test_top_p_is_pinned_when_the_policy_is_on(
+        self, kimi_with_policy: _Served, sent: float | None
+    ) -> None:
         body = {"input": "hi"} if sent is None else {"input": "hi", "top_p": sent}
         response = kimi_with_policy.respond(body)
 
         assert response.status_code == 200, response.text
         assert kimi_with_policy.engine_calls[-1].sampling_params.top_p == pytest.approx(0.95)
 
-    def test_an_out_of_range_temperature_is_rejected_before_generation(self, kimi_with_policy):
+    def test_an_out_of_range_temperature_is_rejected_before_generation(
+        self, kimi_with_policy: _Served
+    ) -> None:
         response = kimi_with_policy.respond({"input": "hi", "temperature": 1.5})
 
         assert response.status_code == 400, response.text
         assert "temperature" in response.json()["message"]
         assert kimi_with_policy.engine_calls == []
 
-    def test_the_policy_is_off_by_default(self, kimi):
+    def test_the_policy_is_off_by_default(self, kimi: _Served) -> None:
         response = kimi.respond({"input": "hi", "top_p": 0.8, "temperature": 1.5})
 
         assert response.status_code == 200, response.text
@@ -350,7 +366,7 @@ SPLIT_AND_ORPHAN_INPUT = [
 
 
 class TestToolResults:
-    def test_split_results_are_joined_and_orphans_become_notes(self, kimi):
+    def test_split_results_are_joined_and_orphans_become_notes(self, kimi: _Served) -> None:
         response = kimi.respond({"input": SPLIT_AND_ORPHAN_INPUT, "tools": TOOLS})
 
         assert response.status_code == 200, response.text
@@ -365,7 +381,7 @@ class TestToolResults:
         assert "LATE" in prompt[note:]
         assert "<result:zzz>" not in prompt
 
-    def test_a_generic_model_keeps_every_segment_and_orphan(self, generic):
+    def test_a_generic_model_keeps_every_segment_and_orphan(self, generic: _Served) -> None:
         response = generic.respond({"input": SPLIT_AND_ORPHAN_INPUT, "tools": TOOLS})
 
         assert response.status_code == 200, response.text
@@ -385,7 +401,7 @@ class TestToolResults:
 
 
 @pytest.fixture
-def warnings_logged(monkeypatch):
+def warnings_logged(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     """Warning messages the TRT-LLM logger emits during the test.
 
     The logger's default level is error, and a once-per-process warning that
@@ -394,7 +410,7 @@ def warnings_logged(monkeypatch):
     messages = []
 
     class Capture(logging.Handler):
-        def emit(self, record):
+        def emit(self, record: logging.LogRecord) -> None:
             messages.append(record.getMessage())
 
     handler = Capture(level=logging.WARNING)
@@ -410,37 +426,41 @@ def warnings_logged(monkeypatch):
         logger.set_level(previous)
 
 
-def _unenforced_tool_choice_warnings(messages):
+def _unenforced_tool_choice_warnings(messages: list[str]) -> list[str]:
     return [
         message for message in messages if "'tool_choice'" in message and "not enforced" in message
     ]
 
 
 class TestToolChoiceWarning:
-    def test_required_is_enforced_on_kimi_k3_and_not_reported(self, kimi, warnings_logged):
+    def test_required_is_enforced_on_kimi_k3_and_not_reported(
+        self, kimi: _Served, warnings_logged: list[str]
+    ) -> None:
         response = kimi.respond({"input": "hi", "tools": TOOLS, "tool_choice": "required"})
 
         assert response.status_code == 200, response.text
         assert "<tool_choice:required>" in kimi.prompt()
         assert _unenforced_tool_choice_warnings(warnings_logged) == []
 
-    def test_required_without_tools_is_still_reported_on_kimi_k3(self, kimi, warnings_logged):
+    def test_required_without_tools_is_still_reported_on_kimi_k3(
+        self, kimi: _Served, warnings_logged: list[str]
+    ) -> None:
         response = kimi.respond({"input": "hi", "tool_choice": "required"})
 
         assert response.status_code == 200, response.text
         assert len(_unenforced_tool_choice_warnings(warnings_logged)) == 1
 
     def test_required_is_reported_on_a_model_whose_template_does_not_enforce_it(
-        self, generic, warnings_logged
-    ):
+        self, generic: _Served, warnings_logged: list[str]
+    ) -> None:
         response = generic.respond({"input": "hi", "tools": TOOLS, "tool_choice": "required"})
 
         assert response.status_code == 200, response.text
         assert len(_unenforced_tool_choice_warnings(warnings_logged)) == 1
 
     def test_required_is_reported_on_a_model_that_enforces_it_by_grammar(
-        self, grammar_enforced, warnings_logged
-    ):
+        self, grammar_enforced: _Served, warnings_logged: list[str]
+    ) -> None:
         """Only template enforcement reaches the Responses prompt; a grammar is not attached here."""
         response = grammar_enforced.respond(
             {"input": "hi", "tools": TOOLS, "tool_choice": "required"}
@@ -449,6 +469,50 @@ class TestToolChoiceWarning:
         assert response.status_code == 200, response.text
         assert len(_unenforced_tool_choice_warnings(warnings_logged)) == 1
 
+    @pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+    def test_required_is_enforced_on_native_kimi_renderer_without_jinja_template(
+        self,
+        serve_env: Any,
+        text_only: None,
+        warnings_logged: list[str],
+        model_type: str,
+    ) -> None:
+        """Native Python renderers on kimi_k3 (template) and kimi_k31 (prefer_grammar) suppress the warning."""
+        base_tok = _probe_tokenizer().tokenizer
+
+        class _NativeKimiTokenizer(PreTrainedTokenizerFast):
+            chat_template = None
+
+            def apply_chat_template(
+                self,
+                conversation: list[dict[str, Any]],
+                tools: list[dict[str, Any]] | None = None,
+                tokenize: bool = True,
+                add_generation_prompt: bool = False,
+                **kwargs: Any,
+            ) -> Any:
+                del tools, add_generation_prompt
+                choice = kwargs.get("tool_choice", "")
+                rendered = "".join(
+                    f"<|{m['role']}|>{m.get('content', '')}" for m in conversation
+                ) + (f"<tool_choice:{choice}>" if choice else "")
+                return self.encode(rendered, add_special_tokens=False) if tokenize else rendered
+
+        native_fast = _NativeKimiTokenizer(
+            tokenizer_object=base_tok.backend_tokenizer, eos_token="</s>", chat_template=None
+        )
+        served = _Served(
+            serve_env,
+            AggConfig(model_type=model_type, reasoning_parser=model_type, tool_parser="kimi_k3"),
+        )
+        served.tokenizer = TransformersTokenizer(native_fast)
+        served.server.tokenizer = served.tokenizer
+        response = served.respond({"input": "hi", "tools": TOOLS, "tool_choice": "required"})
+
+        assert response.status_code == 200, response.text
+        assert "<tool_choice:required>" in served.prompt()
+        assert _unenforced_tool_choice_warnings(warnings_logged) == []
+
 
 # ---------------------------------------------------------------------------
 # Stored turns replay with their text, without their reasoning
@@ -456,7 +520,7 @@ class TestToolChoiceWarning:
 
 
 class TestStoredTurns:
-    def test_a_stored_turn_replays_its_text_but_not_its_reasoning(self, kimi):
+    def test_a_stored_turn_replays_its_text_but_not_its_reasoning(self, kimi: _Served) -> None:
         first = kimi.respond(
             {"input": "hi", "store": True, "reasoning": {"effort": "none"}}, reply="the answer"
         )
@@ -519,7 +583,7 @@ class TestRouterFollowsTheWorker:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("case", sorted(ROUTER_CASES))
-    async def test_router_ids_equal_worker_ids(self, case, text_only):
+    async def test_router_ids_equal_worker_ids(self, case: str, text_only: None) -> None:
         tokenizer = _probe_tokenizer()
         request = ResponsesRequest(
             model="m", store=False, instructions="Be brief.", **ROUTER_CASES[case]
@@ -554,15 +618,15 @@ class TestRouterFollowsTheWorker:
 # ---------------------------------------------------------------------------
 
 
-def _request(**fields) -> ResponsesRequest:
+def _request(**fields: Any) -> ResponsesRequest:
     return ResponsesRequest(model="m", input="hi", **fields)
 
 
-def _tool(call_id, content):
+def _tool(call_id: str, content: str | list[dict[str, Any]]) -> dict[str, Any]:
     return {"role": "tool", "content": content, "tool_call_id": call_id}
 
 
-def _assistant_calls(*call_ids):
+def _assistant_calls(*call_ids: str) -> dict[str, Any]:
     return {
         "role": "assistant",
         "content": None,
@@ -626,14 +690,26 @@ class TestExtensionHooksDirectly:
             ),
         ],
     )
-    def test_derived_chat_template_kwargs(self, fields, expected):
+    def test_derived_chat_template_kwargs(
+        self, fields: dict[str, Any], expected: dict[str, Any] | None
+    ) -> None:
         request = _request(**fields)
 
         self.extension.apply_responses_extensions(request)
 
         assert getattr(request, "chat_template_kwargs", None) == expected
 
-    def test_a_generic_extension_derives_nothing(self):
+    def test_non_sequence_injected_chat_template_kwargs_is_ignored(self) -> None:
+        request = ResponsesRequest(
+            model="m",
+            input="hi",
+            reasoning={"effort": "low"},
+            injected_chat_template_kwargs="not-a-list",  # type: ignore[arg-type]
+        )
+        KimiK3ServingExtension().apply_responses_extensions(request)
+        assert request.injected_chat_template_kwargs == ["thinking_effort"]
+
+    def test_a_generic_extension_derives_nothing(self) -> None:
         from tensorrt_llm.serve.serving_extensions import ServingExtension
 
         request = _request(reasoning={"effort": "high"}, tools=TOOLS, tool_choice="required")
@@ -675,7 +751,9 @@ class TestExtensionHooksDirectly:
             ),
         ],
     )
-    def test_split_results_are_joined_within_a_run(self, results, expected):
+    def test_split_results_are_joined_within_a_run(
+        self, results: list[dict[str, Any]], expected: list[tuple[str, Any]]
+    ) -> None:
         messages = [USER, _assistant_calls("a", "b"), *results]
 
         prepared = self.extension.prepare_responses_history(messages)
@@ -685,7 +763,7 @@ class TestExtensionHooksDirectly:
         ] == expected
         assert prepared[:2] == messages[:2]
 
-    def test_a_segment_in_a_later_run_stays_there(self):
+    def test_a_segment_in_a_later_run_stays_there(self) -> None:
         later = {"role": "user", "content": "and?"}
         messages = [USER, _assistant_calls("a"), _tool("a", "A1"), later, _tool("a", "A2")]
 
@@ -706,7 +784,9 @@ class TestExtensionHooksDirectly:
             ),
         ],
     )
-    def test_a_result_without_a_call_becomes_a_user_note(self, messages):
+    def test_a_result_without_a_call_becomes_a_user_note(
+        self, messages: list[dict[str, Any]]
+    ) -> None:
         prepared = self.extension.prepare_responses_history(messages)
 
         assert [m for m in prepared if m.get("tool_call_id") == "zzz"] == []
@@ -721,7 +801,7 @@ class TestExtensionHooksDirectly:
         ]
         assert prepared[:-1] == messages[:-1]
 
-    def test_an_assistant_turn_without_calls_ends_the_binding(self):
+    def test_an_assistant_turn_without_calls_ends_the_binding(self) -> None:
         """The renderer binds a run to the most recent assistant message, calls or not."""
         then = {"role": "assistant", "content": "then"}
         messages = [USER, _assistant_calls("a"), _tool("a", "ok"), then, _tool("a", "LATE")]
@@ -739,7 +819,7 @@ class TestExtensionHooksDirectly:
         ]
         assert len(prepared) == 5
 
-    def test_the_input_conversation_is_not_mutated(self):
+    def test_the_input_conversation_is_not_mutated(self) -> None:
         messages = [
             USER,
             _assistant_calls("a"),
@@ -756,7 +836,7 @@ class TestExtensionHooksDirectly:
         assert prepared is not messages
         assert [m.get("content") for m in prepared if m.get("role") == "tool"] == ["A1\nA2"]
 
-    def test_the_note_follows_its_run_so_the_run_still_binds_by_id(self):
+    def test_the_note_follows_its_run_so_the_run_still_binds_by_id(self) -> None:
         messages = [
             USER,
             _assistant_calls("A", "B"),
@@ -773,7 +853,7 @@ class TestExtensionHooksDirectly:
         assert prepared[4]["content"][1] == {"type": "text", "text": "RESULT-ORPHAN"}
         assert len(prepared) == 5
 
-    def test_the_note_stays_with_its_run_when_the_conversation_goes_on(self):
+    def test_the_note_stays_with_its_run_when_the_conversation_goes_on(self) -> None:
         later = {"role": "user", "content": "and then?"}
         messages = [USER, _assistant_calls("a"), _tool("a", "A"), _tool("gone", "LATE"), later]
 
@@ -784,12 +864,14 @@ class TestExtensionHooksDirectly:
         assert prepared[3]["content"][1] == {"type": "text", "text": "LATE"}
         assert prepared[4] is later
 
-    def test_a_conversation_without_tool_results_is_returned_as_is(self):
+    def test_a_conversation_without_tool_results_is_returned_as_is(self) -> None:
         messages = [{"role": "system", "content": "Be brief."}, USER, _assistant_calls("a")]
 
         assert self.extension.prepare_responses_history(messages) == messages
 
-    def test_the_policy_covers_the_fields_each_request_type_declares(self, monkeypatch):
+    def test_the_policy_covers_the_fields_each_request_type_declares(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("TRTLLM_KIMI_PARAM_POLICY", "1")
 
         # A Responses request has no penalties or n; extra fields a client sends
@@ -815,7 +897,7 @@ class TestExtensionHooksDirectly:
                 ChatCompletionRequest(model="m", messages=messages, frequency_penalty=0.5)
             )
 
-    def test_the_policy_is_off_unless_opted_in(self, monkeypatch):
+    def test_the_policy_is_off_unless_opted_in(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("TRTLLM_KIMI_PARAM_POLICY", raising=False)
         request = _request(top_p=0.8, temperature=1.5)
 
