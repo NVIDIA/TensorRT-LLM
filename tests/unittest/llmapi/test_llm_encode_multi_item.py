@@ -380,6 +380,12 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
         results = []
         cases = [(inputs, True)]
         if extra_dim is None:
+            runner = graph_llm._encoder_executor._runner._encoder_cuda_graph_runner
+            first, second = (entry["attn_metadata"] for entry in runner.graph_metadata.values())
+            assert first.workspace_buffer is not None
+            assert first.workspace_buffer is second.workspace_buffer
+            assert first._plan_params_to_wrappers is not second._plan_params_to_wrappers
+            assert first._multi_item_params is not second._multi_item_params
             # A, B, A have the same token count but different offsets and masks.
             changed: list[TokensPrompt] = [
                 {"prompt_token_ids": list(range(400, 419)), "multi_item_part_lens": [5, 4, 7]},
@@ -388,7 +394,15 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
             cases.extend([(inputs[::-1], True), (changed, True), ([inputs[0], changed[0]], False)])
         if extra_dim == "num_tokens":
             cases.append((inputs, True))
+            with pytest.raises(ValueError, match="score_bias.*dtype mismatch"):
+                graph_llm.encode(
+                    padded_inputs,
+                    batch_indexed_model_output=False,
+                    score_bias=torch.zeros(38, dtype=torch.int32),
+                )
         cases.append((padded_inputs, extra_dim != "num_tokens"))
+        if extra_dim == "batch_size":
+            cases.append((inputs, True))  # Reuse the host shadow after a device-only replay.
         for index, (prompts, should_replay) in enumerate(cases):
             model_inputs = {}
             lengths = [len(prompt["prompt_token_ids"]) for prompt in prompts]
@@ -422,6 +436,20 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                 assert eager_lengths == lengths
             assert actual.is_cuda
             results.append((actual, expected))
+
+        if extra_dim == "batch_size":
+            bias = torch.ones(2, device="cuda")
+            previous_replays = replays
+            with assert_no_cuda_sync():
+                for _ in range(2):
+                    graph_llm.encode(
+                        inputs,
+                        batch_indexed_model_output=False,
+                        copy_logits_to_host=False,
+                        return_raw_logits=True,
+                        score_bias=bias,
+                    )
+            assert replays == previous_replays + 2
 
         # Retain the exact replay's device logits across subsequent calls.
         for actual, expected in results:

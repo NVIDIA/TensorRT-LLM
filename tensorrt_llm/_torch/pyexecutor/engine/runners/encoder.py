@@ -150,7 +150,7 @@ class EncoderConfig(RunnerConfig):
         if (
             graph_config is not None
             and model_graph_spec is None
-            and (not requested_layouts or num_tokens)
+            and (not multi_item_layouts or num_tokens)
         ):
             config_error = validate_token_encoder_bucket_config(
                 num_tokens,
@@ -354,6 +354,7 @@ class EncoderMixin:
         cache_indirection: torch.Tensor | None = None,
         enable_context_mla_with_cached_kv: bool | None = None,
         max_num_heads_per_kv: int | None = None,
+        flashinfer_workspace: torch.Tensor | None = None,
     ) -> AttentionMetadata:
         metadata = build_attention_metadata(
             self._model.model_config,
@@ -367,6 +368,7 @@ class EncoderMixin:
             kv_cache_manager=None,
             enable_context_mla_with_cached_kv=enable_context_mla_with_cached_kv,
             max_num_heads_per_kv=max_num_heads_per_kv,
+            flashinfer_workspace=flashinfer_workspace,
         )
         metadata.block_ids_per_seq = None
         metadata.kv_block_ids_per_seq = None
@@ -989,13 +991,13 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
 
         needs_padding = tuple(seq_lens) != key.seq_lens
         if model_inputs:
+            if not self._check_cuda_graph_model_inputs(
+                model_inputs, num_packed_tokens=len(input_ids), batch_size=len(seq_lens)
+            ):
+                return None
             # The ordinary extra-input buffer only pads the end of a tensor.
             if needs_padding and any(
                 spec.symbolic_dim()[0] == "num_tokens" for spec in runner.extra_input_specs
-            ):
-                return None
-            if not self._check_cuda_graph_model_inputs(
-                model_inputs, num_packed_tokens=len(input_ids), batch_size=len(seq_lens)
             ):
                 return None
 
@@ -1122,9 +1124,12 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttentionMetadata
 
         forward = partial(self._forward_step, gather_context_logits=True)
+        # Layouts replay serially. Only the scratch workspace can be shared across plans.
+        workspace = None
         for layout in runner.config.multi_item_seq_lens:
-            metadata = self._create_attention_metadata()
+            metadata = self._create_attention_metadata(flashinfer_workspace=workspace)
             assert isinstance(metadata, FlashInferAttentionMetadata)
+            workspace = metadata.workspace_buffer
             metadata.max_seq_len = self._config.max_seq_len
             parts = [[1, width - 3] for width in layout]
             metadata.prepare_multi_item_cuda_graph(list(layout), parts)

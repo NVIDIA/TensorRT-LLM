@@ -184,17 +184,22 @@ def test_encoder_config_resolves_model_graph_contract(
         assert config.cuda_graph_enabled == (expected == "token")
 
 
-def test_encoder_decoder_token_graph_config_requires_token_and_sequence_buckets() -> None:
+@pytest.mark.parametrize("layouts", [None, [[4]]])
+def test_encoder_decoder_token_graph_config_requires_token_and_sequence_buckets(
+    layouts: list[list[int]] | None,
+) -> None:
     with pytest.raises(ValueError, match="num_tokens/max_num_token and seq_lens/max_seq_len"):
         _encoder_config(
-            EncodeCudaGraphConfig(batch_sizes=[1, 2]),
+            EncodeCudaGraphConfig(batch_sizes=[1, 2], multi_item_seq_lens=layouts),
             declares_feature_spec=False,
             encoder_decoder=True,
         )
 
     with pytest.raises(ValueError, match="seq_lens/max_seq_len unset"):
         _encoder_config(
-            EncodeCudaGraphConfig(batch_sizes=[1, 2], num_tokens=[1_500]),
+            EncodeCudaGraphConfig(
+                batch_sizes=[1, 2], num_tokens=[1_500], multi_item_seq_lens=layouts
+            ),
             declares_feature_spec=False,
             encoder_decoder=True,
         )
