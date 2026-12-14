@@ -37,11 +37,24 @@ THINKING_CASES = [
     (f"a{CLOSE}b{EOS}", "b", "a"),
     # A block cut off before its close stays reasoning.
     ("still thinking", "", "still thinking"),
-    # Nothing after the end of the turn is output.
-    (f"a{CLOSE}b{END}c{CLOSE}d", "b", "a"),
+    # The text of a turn end is hidden, and what follows it is parsed as usual: the engine
+    # ends the turn, so text follows only under `ignore_eos` or where the model wrote the
+    # marker as ordinary text.
+    (f"a{CLOSE}b{END}c{CLOSE}d", "bcd", "a"),
+    (f"t{CLOSE}The {EOS} token ends a text.{END}", "The  token ends a text.", "t"),
+    (f"t{CLOSE}{END} closes a turn, {EOS} a text.{EOS}", " closes a turn,  a text.", "t"),
+    (f"a{END}b{CLOSE}c{EOS}", "c", "ab"),
     # Tool-call frames stay in the content for the tool parser.
     (f"I'll call it.{CLOSE}{CALL}{END}", CALL, "I'll call it."),
     (f"plan{CLOSE}Sure.{CALL}{CALL}{END}", f"Sure.{CALL}{CALL}", "plan"),
+    # A frame opened inside the block ends it: the frame and what follows are content.
+    (f"plan{CALL}", CALL, "plan"),
+    (f"plan{CALL}{END}", CALL, "plan"),
+    (f"plan{CALL} done.{END}", f"{CALL} done.", "plan"),
+    (f"plan{CALL}{CALL}{END}", f"{CALL}{CALL}", "plan"),
+    (f"{CALL}{END}", CALL, ""),
+    # The close the block still owed is dropped.
+    (f"plan{CALL}{CLOSE}Sure.{END}", f"{CALL}Sure.", "plan"),
     # A block that opens again after content.
     (f"a{CLOSE}b{OPEN}c{CLOSE}d{END}", "bd", "ac"),
     # Text that only looks like the start of a marker is text.
@@ -93,6 +106,16 @@ def test_output_is_content_when_thinking_is_off() -> None:
     result = parser.parse(f"391{END}")
     assert (result.content, result.reasoning_content) == ("391", "")
     assert _stream(_make_parser({"enable_thinking": False}), ["39", "1", END]) == ("391", "")
+
+
+def test_a_frame_in_content_is_left_as_written_when_thinking_is_off() -> None:
+    text = f"Sure.{CALL}{CALL}{END}"
+    expected = (f"Sure.{CALL}{CALL}", "")
+    result = _make_parser({"enable_thinking": False}).parse(text)
+    assert (result.content, result.reasoning_content) == expected
+    for size in (1, 3, 7):
+        deltas = [text[start : start + size] for start in range(0, len(text), size)]
+        assert _stream(_make_parser({"enable_thinking": False}), deltas) == expected, size
 
 
 def test_the_thinking_key_alone_does_not_close_the_block() -> None:

@@ -32,7 +32,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
 _ROUTER_WARPS = 4
-# The sort key keeps an expert id in its low 8 bits.
+# The sort key holds `255 - id` in its low 32 bits, so an expert id is at most 255.
 _MAX_EXPERTS = 256
 
 
@@ -168,6 +168,11 @@ class ErgoRouter(OpWrapper):
         assert logits.shape[1] <= _MAX_EXPERTS, "the kernel sorts at most 256 experts"
 
 
+#: The largest step the dot-product kernel is certified at: its largest cell below. A
+#: ModelCore passes it as `dot_rows`.
+DOT_ROWS = 15
+
+
 class ErgoRouterLogits(OpWrapper):
     """`x` `[T, H]` and `weight_rows` `[E, H]` in the activation dtype ->
     `x @ weight_rows.T` accumulated in fp32, `[T, E]` fp32.
@@ -187,12 +192,12 @@ class ErgoRouterLogits(OpWrapper):
         ),
         Cell(
             why="the largest step of dot products",
-            spec=dict(tokens=15, experts=256, hidden=8192),
+            spec=dict(tokens=DOT_ROWS, experts=256, hidden=8192),
         ),
         # The GEMM steps: past `dot_rows`.
         Cell(
-            why="the smallest step the GEMM takes: 16 rows",
-            spec=dict(tokens=16, experts=256, hidden=8192),
+            why="the smallest step the GEMM takes: one row past the dot products",
+            spec=dict(tokens=DOT_ROWS + 1, experts=256, hidden=8192),
         ),
         Cell(
             why="a max_num_tokens prefill chunk: 16384 rows through the GEMM",

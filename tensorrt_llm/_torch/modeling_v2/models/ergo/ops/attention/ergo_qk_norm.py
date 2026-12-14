@@ -36,7 +36,9 @@ def _qk_norm_kernel(
 ):
     """RMSNorm of one q or k head of one row, in place."""
     pid = tl.program_id(0)
-    row = pid // HEADS
+    # 64-bit after the 32-bit division: `row * row_stride` passes 2**31 elements on a long
+    # prefill step.
+    row = (pid // HEADS).to(tl.int64)
     head = pid % HEADS
     offs = tl.arange(0, HEAD_DIM)
     ptr = qkv_ptr + row * row_stride + head * HEAD_DIM + offs

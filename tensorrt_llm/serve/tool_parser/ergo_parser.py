@@ -16,13 +16,18 @@
 
 import json
 import re
-from typing import List
+from typing import Any, List, NoReturn, Optional
 
 from tensorrt_llm.logger import logger
 
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import StreamingParseResult, StructureInfo, _GetInfoFunc
+
+
+def _reject_constant(name: str) -> NoReturn:
+    """`json.loads` accepts NaN and the infinities, which JSON does not have."""
+    raise ValueError(f"{name} is not a JSON value")
 
 
 class ErgoToolParser(BaseToolParser):
@@ -47,11 +52,20 @@ class ErgoToolParser(BaseToolParser):
     without the two tokens instead of being dropped, so a reply is never
     empty because its call did not parse. The text outside the payloads is
     content wherever it stands: before, between and after the calls.
+
+    A stream reports the name of a call before its payload is whole. When
+    the whole payload then is not a call, or the stream ends inside it, the
+    call ends there instead of turning into content: the client keeps the
+    name and the arguments streamed so far.
+
+    Limit. The parser gets text, not token ids, so it cannot tell a control
+    token from the same characters written as ordinary text: a `<ctrl4>`
+    written as text inside a string argument closes the frame there.
     """
 
     needs_raw_special_tokens = True
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.bot_token = "<ctrl3>"  # nosec B105
         self.eot_token = "<ctrl4>"  # nosec B105
@@ -76,11 +90,11 @@ class ErgoToolParser(BaseToolParser):
         return self.bot_token in text
 
     @staticmethod
-    def _load_call(payload: str):
+    def _load_call(payload: str) -> Optional[dict[str, Any]]:
         """The JSON object of a call, or None for a payload that is content."""
         try:
-            call = json.loads(payload)
-        except json.JSONDecodeError:
+            call = json.loads(payload, parse_constant=_reject_constant)
+        except ValueError:  # json.JSONDecodeError is one
             return None
         if not isinstance(call, dict) or not isinstance(call.get("name"), str):
             return None

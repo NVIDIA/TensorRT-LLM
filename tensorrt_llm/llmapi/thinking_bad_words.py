@@ -14,12 +14,16 @@
 # limitations under the License.
 """Bad words a reasoning parser declares for its reasoning block."""
 
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 from ..sampling_params import SamplingParams
 
+if TYPE_CHECKING:
+    # For annotations only: `llm_args` is heavy and this module is imported by the server.
+    from .llm_args import DecodingBaseConfig
 
-def applies_bad_words_on_device(speculative_config: Any) -> bool:
+
+def applies_bad_words_on_device(speculative_config: Optional["DecodingBaseConfig"]) -> bool:
     """Whether this deployment applies a request's bad words on the device.
 
     The one-model speculative sampler does, where the deployment verifies
@@ -41,7 +45,7 @@ def add_thinking_bad_words(
     sampling_params: SamplingParams,
     *,
     reasoning_parser: Optional[str],
-    speculative_config: Any,
+    speculative_config: Optional["DecodingBaseConfig"],
 ) -> None:
     """Add the reasoning parser's `thinking_bad_words` to the request's bad words.
 

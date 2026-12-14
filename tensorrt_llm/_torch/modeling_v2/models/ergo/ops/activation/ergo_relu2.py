@@ -3,8 +3,8 @@
 """Ergo's feed-forward activation, `relu(x)^2`, in place.
 
 The dense block and the shared expert are `(relu(x @ up^T))^2 @ down^T`. The square is taken in
-fp32 and rounded once to the activation dtype: squaring in bf16 would round the operand's
-square a second time. One kernel replaces the cast, the relu, the square and the cast back.
+fp32 and rounded once to the activation dtype. One kernel replaces the cast, the relu, the
+square and the cast back.
 """
 
 from __future__ import annotations
@@ -22,7 +22,9 @@ _ROW_WARPS = 16
 @triton.jit
 def _relu2_kernel(x_ptr, row_stride, WIDTH: tl.constexpr, BLOCK_W: tl.constexpr):
     """`relu(x)^2` of one row in fp32, rounded once, in place."""
-    row = tl.program_id(0)
+    # 64-bit: `row * row_stride` passes 2**31 elements from 65537 rows of the 32768-wide
+    # dense intermediate.
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_W)
     mask = offs < WIDTH
     ptr = x_ptr + row * row_stride + offs

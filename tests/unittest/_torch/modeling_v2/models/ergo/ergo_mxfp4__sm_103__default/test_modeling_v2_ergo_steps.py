@@ -157,7 +157,7 @@ def test_attention_tp_pads_nothing(layout):
 
 @pytest.mark.parametrize("counts", [[4, 4, 4], [4, 4, 4, 4, 4]], ids=["three", "five"])
 def test_counts_for_another_number_of_ranks_are_refused(counts):
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="entries for 4 ranks"):
         _core(_DEP4, 2)._dp_pad_rows(_counts(counts), 4)
 
 

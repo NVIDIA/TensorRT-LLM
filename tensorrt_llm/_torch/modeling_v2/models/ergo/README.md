@@ -54,8 +54,8 @@ keep 512 tokens on the local layers.
 ## ModelCore `ergo_mxfp4__sm_103__default`
 
 The MXFP4 checkpoint with the experts split over an EP group of every rank, a BF16 or FP8 KV
-cache, and no speculative decoding or DSpark with the `Ergo-dspark` drafter. The sharding is
-derived from the engine's `Mapping`. On four-GPU GB300 trays:
+cache, and either no speculative decoding or DSpark with the `Ergo-dspark` drafter. The
+sharding is derived from the engine's `Mapping`. On four-GPU GB300 trays:
 
 * attention TP, one tray: 16 query and 2 KV heads, and 64 experts, per rank;
 * attention TP, two trays of one NVLink domain: 8 query heads, 1 KV head and 32 experts per
@@ -65,6 +65,19 @@ derived from the engine's `Mapping`. On four-GPU GB300 trays:
 
 On an eight-GPU B300 node, attention TP or attention DP over four or eight of its GPUs: the
 shares of one tray and of two, with every collective inside the node.
+
+Set the expert parallelism to the rank count: `trtllm-serve --tp_size N --ep_size N`, or
+`tensor_parallel_size` and `moe_expert_parallel_size` in the LLM API. Add
+`--enable_attention_dp` for attention DP. With `--tp_size N` alone the engine splits the
+experts over an MoE TP group, which `route()` declines.
+
+Attention TP over two trays admits `max_num_tokens` up to 65408. The feed-forward message of
+`2 T` rows travels through the multi-node NVLink workspace, whose size is a 32-bit count. A
+longer prompt needs `enable_chunked_prefill`.
+
+No CI stage runs the sum over two trays on its own. Its test matrix,
+`_ergo_mnnvl_sum_op_matrix.py` under `tests/unittest/_torch/modeling_v2/models/ergo/ops/comm/`,
+runs by hand with one `srun` task per rank. CI covers that path through `test_gsm8k[tep8]`.
 
 Under attention TP the dense block and the shared expert are split over the TP group along
 their intermediate dimension and every rank holds every token. Under attention DP they are
@@ -102,22 +115,52 @@ drafts after its forward. It runs under attention TP and under attention DP, eve
 with the same draft length (no confidence scheduling). The drafter checkpoint declares
 `block_size` 8, so a step drafts eight tokens and the target verifies nine rows a request.
 
-* The target hands the worker the fp32 residual stream after layers 1, 16, 31, 46 and 61
-  (the drafter config's `target_layer_ids`), before any norm.
+* The target hands the worker the residual stream after layers 1, 16, 31, 46 and 61 (the
+  drafter config's `target_layer_ids`), before any norm. The worker's capture buffer holds
+  it in bf16.
 * The drafter is the engine's GQA DSpark drafter, with causal attention inside the draft
   block. The drafter config declares no `is_causal`; the engine reads that as non-causal,
   the serving stack the drafter was trained against as causal. On six prompts (246 tokens)
-  a verify step yields 2.32 tokens non-causal and 3.84 to 4.39 causal, against 3.62 for
-  the reference serving stack.
+  a verify step yields 2.32 tokens non-causal. Causal, it yields 3.84 to 4.39 over repeated
+  runs, 3.90 in most of them, against 3.62 for the reference serving stack.
 * The shell sets `is_causal` on the drafter's config where the checkpoint leaves it
   undeclared, then builds the drafter and the worker itself (`_build_dspark`): the steps
   `SpecDecOneEngineForCausalLM` takes for a standalone drafter, through the engine's
   `get_draft_model` and `get_spec_worker`. The drafter's embedding and LM head are the
   target's.
 * The drafter's KV pool is its own and holds bf16, also when the target's holds FP8.
+* Set `max_draft_len` to 8, the drafter's block size. The worker refuses any other value at
+  its first step.
+* Set `max_batch_size` below the default of 2048. The KV cache manager sizes the scratch
+  memory of the drafter's sliding-window layers by it, and at 2048 that scratch needs 69 GiB.
+  The tested setting is `max_batch_size` 32 with attention TP 4 on one GB300 tray, an FP8 KV
+  cache and `free_gpu_memory_fraction` 0.7. Other layouts are not measured.
+
+```yaml
+max_batch_size: 32
+speculative_config:
+  decoding_type: DSpark
+  max_draft_len: 8
+  speculative_model: /path/to/Ergo-dspark
+```
 
 Validation, on the checkpoint's 246 reference positions (teacher forcing on six prompts),
 as the mean absolute difference of the token logprob from a plain-PyTorch forward of the
 dequantized checkpoint: 0.016 for this ModelCore, the same as the reference serving stack. The
 remaining differences flip greedy decoding only between tokens whose logprobs are within
 about 0.1 of each other.
+
+### Chat serving
+
+* The `ergo` reasoning and tool parsers read the control tokens of the chat template.
+  `--reasoning_parser auto --tool_parser auto` selects them from the `config.json` of a local
+  checkpoint directory. For any other model argument, pass `--reasoning_parser ergo
+  --tool_parser ergo`.
+* The reasoning parser declares thinking bad words: tokens that must not follow the `<ctrl1>`
+  that opens the reasoning block. The server adds them to a request only on
+  `/v1/chat/completions` and on `/v1/messages`, which runs the same handler. It adds them only
+  when speculative decoding runs in one engine and `speculative_config.enable_penalty` is
+  true. `enable_penalty` is off by default.
+* The words guard the first token of a reply with thinking on. With thinking off the prompt
+  ends in `<ctrl1><ctrl2>`, so they do not guard that reply. `<ctrl1>` itself is banned in
+  the whole reply.

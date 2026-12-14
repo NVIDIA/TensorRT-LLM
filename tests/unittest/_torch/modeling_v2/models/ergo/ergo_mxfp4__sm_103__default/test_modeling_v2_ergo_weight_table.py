@@ -37,7 +37,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import weights as w
-from tensorrt_llm._torch.modeling_v2.models.ergo.routing import _TEP_LAYOUTS
+from tensorrt_llm._torch.modeling_v2.models.ergo.routing import _LAYOUTS
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -237,7 +237,7 @@ def test_the_shardings_are_those_of_the_layouts_the_route_admits():
     A layout is `(world_size, nodes, attention_dp, moe_tp, moe_ep)`. The node count does not
     change a rank's share.
     """
-    admitted = {(world, dp, moe_tp, moe_ep) for world, _nodes, dp, moe_tp, moe_ep in _TEP_LAYOUTS}
+    admitted = {(world, dp, moe_tp, moe_ep) for world, _nodes, dp, moe_tp, moe_ep in _LAYOUTS}
     assert admitted == {(s.ranks, s.attention_dp, 1, s.ranks) for s in SHARDINGS}
 
 
@@ -283,7 +283,7 @@ def test_dims_split_the_model_evenly(sharding, rank):
     ],
 )
 def test_dims_refuses_a_width_that_does_not_split_over_four_ranks(field, value):
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match=f"{field} {value} does not split"):
         _core(_small_cfg(**{field: value}), _TP4, 0)
 
 
@@ -297,7 +297,7 @@ def test_under_attention_dp_only_the_experts_have_to_split():
     )
     d = _core(_small_cfg(**odd), _DP4, 3).dims
     assert (d.heads_q, d.heads_kv, d.shared_local, d.dense_local) == (18, 6, 26, 42)
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="num_experts 18 does not split over MoE EP 4"):
         _core(_small_cfg(num_experts=18), _DP4, 0)
 
 

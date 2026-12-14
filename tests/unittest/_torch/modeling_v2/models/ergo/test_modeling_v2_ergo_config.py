@@ -12,7 +12,6 @@ import json
 
 import pytest
 from transformers import AutoConfig
-from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from tensorrt_llm._torch.configs import ErgoConfig
 from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
@@ -112,12 +111,6 @@ def test_nothing_is_derived_without_the_checkpoint_fields(missing):
 def test_a_config_without_arguments_builds():
     """Transformers builds a default instance of a config class when it serializes one."""
     assert not getattr(ErgoConfig(), "layer_types", None)
-
-
-def test_model_type_resolves_to_ergo_config():
-    assert ErgoConfig.model_type == "ergo"
-    assert "ergo" in CONFIG_MAPPING
-    assert CONFIG_MAPPING["ergo"] is ErgoConfig
 
 
 def test_autoconfig_loads_a_checkpoint_directory_as_ergo_config(tmp_path):

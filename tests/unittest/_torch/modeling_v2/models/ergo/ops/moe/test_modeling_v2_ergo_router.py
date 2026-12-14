@@ -7,6 +7,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import DOT_ROWS
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import ergo_router as op
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
     ergo_router_logits as logits_op,
@@ -22,7 +23,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 # The ModelCore's bound: the largest step `ergo_router_logits` computes as dot products.
-DOT_ROWS = 15
 
 # `ergo_router_logits`' dot products against fp64, in fp32 ulp of a token's largest logit. A
 # logit is a sum of 8192 products of bf16 values, each exact in fp32, accumulated in fp32. The

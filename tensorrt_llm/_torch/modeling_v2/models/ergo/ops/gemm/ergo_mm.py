@@ -20,6 +20,10 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
+#: The largest step the small-batch kernel is certified at: its largest cell below. A
+#: ModelCore passes it as `small_rows`.
+SMALL_ROWS = 16
+
 
 class ErgoMm(OpWrapper):
     """`x` `[T, K]` bf16, `weight` `[K, N]` bf16 column-major -> `x @ weight`, `[T, N]` bf16,
@@ -49,14 +53,15 @@ class ErgoMm(OpWrapper):
         ),
         Cell(
             why="the largest step through the whole dense block, down, under attention DP",
-            spec=dict(m=16, k=32768, n=8192, captured=True),
+            spec=dict(m=SMALL_ROWS, k=32768, n=8192, captured=True),
         ),
         # The cuBLAS steps, one cell for each way a step gets there: an eager one, and a
         # captured one past `small_rows`. `gemm/cublas_mm`'s own cells certify the kernel at
         # this ModelCore's prefill shapes.
         Cell(
-            why="a speculative decode step run eager, through a TP4 rank's shared expert, up",
-            spec=dict(m=9, k=8192, n=2048, captured=False),
+            why="one decode token run eager through a TP4 rank's qkv projection: the first "
+            "cell's step outside a CUDA graph",
+            spec=dict(m=1, k=8192, n=2560, captured=False),
         ),
         Cell(
             why="a captured verify step of 8 requests, 72 rows: past the small kernel's bound",

@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 from transformers.configuration_utils import PretrainedConfig
 
 
@@ -29,7 +31,7 @@ class ErgoConfig(PretrainedConfig):
     model_type = "ergo"
     keys_to_ignore_at_inference = ["past_key_values"]
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         every = getattr(self, "global_attention_every_n_layers", None)
         window = getattr(self, "local_attention_window", None)

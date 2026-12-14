@@ -7,6 +7,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.gemm.ergo_mm import SMALL_ROWS
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.gemm.ergo_mm import ergo_mm as op
 
 __extra_import_path__ = ["../../../.."]
@@ -20,7 +21,6 @@ pytestmark = pytest.mark.skipif(
 
 BF16 = torch.bfloat16
 # The ModelCore's bound: the largest step its small-batch kernel takes.
-SMALL_ROWS = 16
 
 # A bf16 output against an fp32-accumulated product rounded to bf16. Two fp32 accumulations of
 # the same products in different orders differ by some tens of fp32 ulp, far below one bf16

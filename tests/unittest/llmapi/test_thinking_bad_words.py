@@ -73,11 +73,10 @@ def test_ergo_words_are_anchored_on_the_reasoning_start():
         # TorchSampler deployments: no speculative decoding, or a two-model mode.
         (None, False),
         (_spec(one_engine=False), False),
-        (_spec(), False),
+        # A one-model mode: the reason `logit_edits_unsupported_reason` gives decides, and
+        # test_one_model_sampling_rejection.py covers each of its reasons.
         (_spec(enable_penalty=False), False),
         (_spec(enable_penalty=True), True),
-        (_spec(enable_penalty=True, use_relaxed_acceptance_for_thinking=True), False),
-        (_spec(enable_penalty=True, use_dynamic_tree=True), False),
     ],
 )
 def test_applies_bad_words_on_device(speculative_config, applies):

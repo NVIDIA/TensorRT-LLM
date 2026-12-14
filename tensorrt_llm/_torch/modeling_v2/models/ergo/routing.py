@@ -18,17 +18,20 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
 
-# The GPUs the default ModelCore has run on: sm_103 (GB300 and B300).
+# The GPUs the default ModelCore serves: sm_103 (GB300 and B300).
 _SMS = frozenset({(10, 3)})
 
-# The layouts the default ModelCore has run, as (world_size, nodes, attention_dp, moe_tp, moe_ep).
-# An expert's output is normalized on its own before the routes are summed, so an expert
-# cannot be split over an MoE TP group: only moe_tp == 1 is implemented.
-_TEP_LAYOUTS = frozenset(
+# The layouts the default ModelCore admits, under attention TP and under attention DP, as
+# (world_size, nodes, attention_dp, moe_tp, moe_ep). An expert's output is normalized on its
+# own before the routes are summed, so an expert cannot be split over an MoE TP group: only
+# moe_tp == 1 is implemented.
+_LAYOUTS = frozenset(
     {
-        (4, 1, False, 1, 4),  # one GB300 tray: attention TP 4, experts split over EP 4
+        # Four ranks of one node, a GB300 tray or four GPUs of a B300 node: attention TP 4,
+        # the experts split over EP 4.
+        (4, 1, False, 1, 4),
         (8, 2, False, 1, 8),  # two trays of one NVLink domain: attention TP 8, EP 8
-        (4, 1, True, 1, 4),  # one tray, attention DP: every rank its own requests, EP 4
+        (4, 1, True, 1, 4),  # four ranks of one node, attention DP: a rank its own requests, EP 4
         (8, 2, True, 1, 8),  # two trays, attention DP, EP 8
         (16, 4, True, 1, 16),  # four trays, attention DP, EP 16
         (8, 1, False, 1, 8),  # one eight-GPU B300 node: attention TP 8, EP 8
@@ -36,12 +39,19 @@ _TEP_LAYOUTS = frozenset(
     }
 )
 
+# The largest multi-node NVLink workspace: the protocol states its size in a uint32, and the
+# workspace is sized in steps of 8 MiB.
+_MNNVL_WORKSPACE_LIMIT = (2**32 - 1) // (8 << 20) * (8 << 20)
+
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, TorchLlmArgs
+    from tensorrt_llm.mapping import Mapping
 
 
-def _expert_quant_method(pretrained_config) -> str | None:
+def _expert_quant_method(pretrained_config: PretrainedConfig) -> str | None:
     """The checkpoint's routed-expert format: ``quantization_config.quant_method`` in config.json."""
     quant = getattr(pretrained_config, "quantization_config", None)
     if quant is None:
@@ -49,6 +59,104 @@ def _expert_quant_method(pretrained_config) -> str | None:
     if isinstance(quant, dict):
         return quant.get("quant_method")
     return getattr(quant, "quant_method", None)
+
+
+def _speculation(spec_config: DecodingBaseConfig | None) -> Tuple[str, bool]:
+    """Speculative decoding as this deployment has it, and whether the ModelCore serves it.
+
+    It serves none, or the engine's standalone DSpark: a drafter checkpoint of its own,
+    verified in this engine, every request with the same draft length.
+    """
+    if spec_config is None:
+        return "speculative decoding off", True
+    found = f"speculative decoding {type(spec_config).__name__}"
+    mode = spec_config.spec_dec_mode
+    if not mode.is_dspark():
+        return found, False
+    missed = [
+        what
+        for what, met in (
+            ("a drafter verified outside this engine", mode.use_one_engine()),
+            (
+                "a drafter embedded in the target checkpoint",
+                not spec_config.draft_is_embedded_in_target,
+            ),
+            ("confidence scheduling", not spec_config.enable_confidence_scheduling),
+        )
+        if not met
+    ]
+    return (f"{found} with {', '.join(missed)}" if missed else found), not missed
+
+
+def _kept_attention_windows(
+    pretrained_config: PretrainedConfig, model_config: ModelConfig, llm_args: TorchLlmArgs
+) -> Tuple[str, bool]:
+    """`kv_cache_config.max_attention_window` as set, and whether it keeps what is attended over.
+
+    Unset, the KV cache keeps every key or the window of each layer's `layer_types` entry. A
+    list replaces that: the manager repeats it over the layers, clamps it to `max_seq_len` and
+    keeps exactly those keys. The ModelCore attends over `local_attention_window` keys on a
+    local layer and over every key on a global one, whatever the list says, so a list that
+    keeps fewer on some layer has it read released pages.
+    """
+    windows = llm_args.kv_cache_config.max_attention_window
+    if windows is None:
+        return "kv_cache_config.max_attention_window unset", True
+    full = (
+        llm_args.max_seq_len
+        or model_config.max_seq_len
+        or getattr(pretrained_config, "max_position_embeddings", None)
+    )
+    found = f"kv_cache_config.max_attention_window={list(windows)} with max_seq_len {full}"
+    layers = getattr(pretrained_config, "num_hidden_layers", None)
+    every = getattr(pretrained_config, "global_attention_every_n_layers", None)
+    local = getattr(pretrained_config, "local_attention_window", None)
+    if not all(isinstance(size, int) and size > 0 for size in (full, layers, every, local)):
+        # Without a full length, or the checkpoint's attention pattern, nothing can be compared.
+        return found, False
+    for layer in range(layers):
+        kept = min(windows[layer % len(windows)], full)
+        attended = full if (layer + 1) % every == 0 else min(local, full)
+        if kept < attended:
+            return found, False
+    return found, True
+
+
+def _tp_sum_across_nodes(
+    pretrained_config: PretrainedConfig, mapping: Mapping, max_num_tokens: int
+) -> Tuple[str, str, bool]:
+    """`max_num_tokens` against the multi-node NVLink workspace: found, needed, met.
+
+    Under attention TP across nodes the ModelCore sums over a multi-node NVLink workspace. Its
+    largest message is a MoE layer's: the routed and the shared partial results of a step,
+    `2 * max_num_tokens` rows. Under attention DP and inside one node there is no such sum.
+    """
+    hidden = getattr(pretrained_config, "hidden_size", None)
+    found = f"max_num_tokens {max_num_tokens} under attention TP {mapping.tp_size} across nodes"
+    across_nodes = (
+        not mapping.enable_attention_dp and mapping.tp_size > 1 and mapping.is_multi_node()
+    )
+    if not across_nodes or not (isinstance(hidden, int) and hidden > 0):
+        return found, "", True
+    # Imported here: only this layout sizes the workspace.
+    from ...catalog.comm.mnnvl_allreduce import workspace_bytes_up_to
+
+    def fits(tokens: int) -> bool:
+        needed = workspace_bytes_up_to(2 * tokens, hidden, mapping.tp_size, torch.bfloat16)
+        return needed <= _MNNVL_WORKSPACE_LIMIT
+
+    if fits(max_num_tokens):
+        return found, "", True
+    # The largest value that fits: the workspace size does not shrink as the rows grow.
+    limit, above = 0, max_num_tokens
+    while above - limit > 1:
+        middle = (limit + above) // 2
+        limit, above = (middle, above) if fits(middle) else (limit, middle)
+    needed = (
+        f"at most {limit}: a MoE layer sums 2 x max_num_tokens rows over a multi-node NVLink "
+        "workspace whose size is a uint32; a longer prompt needs enable_chunked_prefill"
+    )
+    return found, needed, False
 
 
 @routes("ErgoForCausalLM", has_builtin=False)
@@ -91,15 +199,7 @@ def route(
         moe_expert_output_rms_norm=True,
     )
 
-    # Speculative decoding is off, or the engine's standalone DSpark: a drafter checkpoint of
-    # its own, verified in this engine, every request with the same draft length.
-    dspark = (
-        spec_config is not None
-        and spec_config.spec_dec_mode.is_dspark()
-        and spec_config.spec_dec_mode.use_one_engine()
-        and not spec_config.draft_is_embedded_in_target
-        and not spec_config.enable_confidence_scheduling
-    )
+    speculation, speculation_served = _speculation(spec_config)
     # What the ModelCore splits over the attention TP group: the heads and the units of the
     # shared expert and of the leading dense block. Under attention DP a rank holds them whole.
     attn_tp = 1 if mapping.enable_attention_dp else mapping.tp_size
@@ -113,6 +213,17 @@ def route(
         )
     )
     splits_evenly = all(isinstance(size, int) and size % attn_tp == 0 for size in split)
+    # Grouped-query attention: each KV head serves a whole number of query heads, on a rank's
+    # share as in the checkpoint. 24 query and 16 KV heads split over TP 4, but leave a rank
+    # 6 query heads on 4 KV heads.
+    heads_q, heads_kv = split[0], split[1]
+    heads_grouped = (
+        isinstance(heads_q, int)
+        and isinstance(heads_kv, int)
+        and heads_q > 0
+        and heads_kv > 0
+        and heads_q % heads_kv == 0
+    )
     nodes = -(-mapping.world_size // mapping.gpus_per_node)
     layout = (
         mapping.world_size,
@@ -135,9 +246,15 @@ def route(
     kv_pool = kv_cache_quant_algo in (None, QuantAlgo.FP8)
     # A prefill CUDA graph is not checked here: the ModelCore does not declare the feature,
     # so `modeling_v2_resolve` declines it once this returns.
+    windows, windows_kept = _kept_attention_windows(pretrained_config, model_config, llm_args)
+    tokens, tokens_needed, tokens_fit = _tp_sum_across_nodes(
+        pretrained_config, mapping, model_config.max_num_tokens
+    )
+    # Engine settings the ModelCore does not read: it runs its own attention, routed experts
+    # and sums, and has no LoRA, routed-expert capture or per-layer KV connector hooks.
+    moe = llm_args.moe_config
 
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
-    spec_name = type(spec_config).__name__ if spec_config is not None else "off"
     unmet = [
         f"{found} ({needed})"
         for found, needed, met in (
@@ -156,7 +273,12 @@ def route(
                 "mxfp4 only",
                 expert_quant == "mxfp4",
             ),
-            (f"options {options}", "the defaults only", implemented_options),
+            (
+                f"options {options}",
+                "no global_attention_scale, moe_load_balance_strategy 'deepseek' and "
+                "moe_expert_output_rms_norm true, the values of a config that sets none",
+                implemented_options,
+            ),
             (
                 f"activation dtype {model_config.torch_dtype}",
                 "bfloat16 only",
@@ -169,9 +291,15 @@ def route(
                 splits_evenly,
             ),
             (
-                f"speculative decoding {spec_name}",
-                "off, or standalone DSpark at one draft length",
-                spec_config is None or dspark,
+                f"query heads {heads_q} on KV heads {heads_kv}",
+                "positive counts, the query heads a multiple of the KV heads",
+                heads_grouped,
+            ),
+            (
+                speculation,
+                "off, or DSpark with a drafter checkpoint of its own, verified in this "
+                "engine at one draft length",
+                speculation_served,
             ),
             (
                 f"pp={mapping.pp_size} cp={mapping.cp_size} moe_cluster={mapping.moe_cluster_size}",
@@ -192,13 +320,51 @@ def route(
             ),
             (f"KV cache {kv_cache_quant_algo or 'bf16'}", "bf16 or fp8", kv_pool),
             (
+                windows,
+                "every layer keeping the keys the ModelCore attends over: "
+                "local_attention_window on a local layer, max_seq_len on a global one",
+                windows_kept,
+            ),
+            (tokens, tokens_needed, tokens_fit),
+            (
+                f"attn_backend {llm_args.attn_backend}",
+                "TRTLLM only",
+                str(llm_args.attn_backend).upper() == "TRTLLM",
+            ),
+            (
+                f"moe_config.backend {moe.backend}",
+                "AUTO only: the ModelCore runs its own routed experts",
+                str(moe.backend).upper() == "AUTO",
+            ),
+            (
+                f"moe_config.max_num_tokens {moe.max_num_tokens}",
+                "unset: the ModelCore chunks the routed rows itself",
+                moe.max_num_tokens is None,
+            ),
+            (
+                f"allreduce_strategy {llm_args.allreduce_strategy}",
+                "AUTO only",
+                llm_args.allreduce_strategy in (None, "AUTO"),
+            ),
+            ("lora_config", "LoRA is not implemented", llm_args.lora_config is None),
+            (
+                "enable_return_routed_experts",
+                "returning the routed experts is not implemented",
+                not llm_args.enable_return_routed_experts,
+            ),
+            (
+                "kv_connector_config",
+                "the per-layer hooks of a KV cache connector are not implemented",
+                llm_args.kv_connector_config is None,
+            ),
+            (
                 f"{mapping.world_size} ranks on {nodes} node(s) with "
                 f"attention_dp={bool(mapping.enable_attention_dp)} "
                 f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size}",
                 "attention TP or DP at 4 ranks in one node, at 8 ranks in one eight-GPU node "
                 "or over two four-GPU nodes, or attention DP at 16 ranks over four four-GPU "
                 "nodes, the experts over an EP group of every rank",
-                layout in _TEP_LAYOUTS,
+                layout in _LAYOUTS,
             ),
         )
         if not met

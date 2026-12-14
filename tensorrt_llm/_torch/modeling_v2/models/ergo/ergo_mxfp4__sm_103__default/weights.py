@@ -263,10 +263,6 @@ class ErgoMxfp4DefaultWeights:
         ),
     )
 
-    #: Free the allocator's cache after each layer's last expert operand: the transforms
-    #: leave a layer's worth of temporaries behind.
-    RELEASE_AFTER = "_fc2_s"
-
     def dims(self, core) -> SimpleNamespace:
         """Every per-rank width, from the config and the engine's Mapping."""
         cfg = core.model_config.pretrained_config
@@ -274,16 +270,25 @@ class ErgoMxfp4DefaultWeights:
         # Under attention DP a rank holds every head and whole projections.
         attention_dp = bool(m.enable_attention_dp)
         attn_tp = 1 if attention_dp else m.tp_size
-        assert cfg.num_attention_heads % attn_tp == 0, (cfg.num_attention_heads, attn_tp)
+        assert cfg.num_attention_heads % attn_tp == 0, (
+            f"num_attention_heads {cfg.num_attention_heads} does not split over attention TP "
+            f"{attn_tp}"
+        )
         assert cfg.num_key_value_heads % attn_tp == 0, (
-            f"{cfg.num_key_value_heads} kv heads do not split over attention TP {attn_tp}; "
+            f"num_key_value_heads {cfg.num_key_value_heads} does not split over attention TP "
+            f"{attn_tp}; "
             "replicating kv heads is not implemented"
         )
-        assert cfg.num_experts % m.moe_ep_size == 0, (cfg.num_experts, m.moe_ep_size)
-        assert cfg.shared_intermediate_size % attn_tp == 0, (cfg.shared_intermediate_size, attn_tp)
+        assert cfg.num_experts % m.moe_ep_size == 0, (
+            f"num_experts {cfg.num_experts} does not split over MoE EP {m.moe_ep_size}"
+        )
+        assert cfg.shared_intermediate_size % attn_tp == 0, (
+            f"shared_intermediate_size {cfg.shared_intermediate_size} does not split over "
+            f"attention TP {attn_tp}"
+        )
         assert cfg.first_dense_intermediate_size % attn_tp == 0, (
-            cfg.first_dense_intermediate_size,
-            attn_tp,
+            f"first_dense_intermediate_size {cfg.first_dense_intermediate_size} does not split "
+            f"over attention TP {attn_tp}"
         )
         heads_q = cfg.num_attention_heads // attn_tp
         heads_kv = cfg.num_key_value_heads // attn_tp
@@ -350,8 +355,9 @@ class ErgoMxfp4DefaultWeights:
     def load(self, model, weights) -> None:
         """Fill every declared weight from the checkpoint, and lm_head.
 
-        A windowed entry indexes the lazy checkpoint tensor before reading, so a rank reads its
-        own experts and nothing else of an expert stack. Everything else is read whole.
+        A windowed entry indexes the lazy checkpoint tensor before reading, so a rank reads only
+        its own slice: its experts of an expert stack, its share of a projection split over TP.
+        An entry without a window is read whole; lm_head is filled below.
         """
         core = model.model
         d = core.dims
@@ -378,8 +384,8 @@ class ErgoMxfp4DefaultWeights:
         for param_key, (ckpt_key, entry) in manifest.items():
             window = entry.window(d) if entry.window is not None else None
             fill(core.w[param_key], ckpt_key, window, entry.transform)
-            if param_key.endswith(self.RELEASE_AFTER):
-                torch.cuda.empty_cache()
+        # The transforms leave temporaries in the allocator's cache.
+        torch.cuda.empty_cache()
 
         # The shell builds lm_head vocab-parallel under TP; take the rows it built. A vocab
         # that does not split evenly leaves zero rows at the end of the last shard, as the

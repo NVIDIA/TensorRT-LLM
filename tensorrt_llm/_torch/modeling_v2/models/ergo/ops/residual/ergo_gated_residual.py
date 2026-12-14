@@ -67,7 +67,8 @@ def _prenorm_kernel(
     BLOCK_H: tl.constexpr,
 ):
     """`weight * x / rms(x)` of one row, rounded to the output dtype."""
-    row = tl.program_id(0)
+    # 64-bit: `row * HIDDEN` passes 2**31 elements from 262145 rows.
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < HIDDEN
     x = tl.load(x_ptr + row * HIDDEN + offs, mask=mask, other=0.0).to(tl.float32)
@@ -100,7 +101,8 @@ def _gated_residual_kernel(
     the feed-forward output `routed + rmsnorm(shared)`, rounded to the activation dtype first,
     as the composition rounds it.
     """
-    row = tl.program_id(0)
+    # 64-bit: `row * HIDDEN` passes 2**31 elements from 262145 rows.
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < HIDDEN
     base = row * HIDDEN + offs
@@ -302,8 +304,9 @@ class ErgoFeedForwardJoin(OpWrapper):
     )
 
     note = """
-    `routed` and `shared` are the two row ranges of one all-reduced message, so neither is
-    copied before the kernel reads it. The branch is rounded to the activation dtype before its
+    Under attention TP `routed` and `shared` are the two row ranges of one all-reduced message;
+    under attention DP `routed` is the reduce-scatter's output and `shared` the rank's own.
+    Neither is copied before the kernel reads it. The branch is rounded to the activation dtype before its
     norm, as the feed-forward's output is; a sum that sits on a rounding boundary can land one
     unit away from the composition's, which moves that element of the stream by the same unit
     times its coefficient.

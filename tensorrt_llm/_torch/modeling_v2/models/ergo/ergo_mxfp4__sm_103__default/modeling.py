@@ -68,9 +68,9 @@ Speculative decoding is the engine's standalone DSpark: a drafter checkpoint of 
 the engine's worker, which verifies, accepts and drafts after this forward (the shell is a
 `SpecDecOneEngineForCausalLM` that completes the drafter's config before the engine builds it).
 The ModelCore's part is three things. A generation request arrives as `max_draft_len + 1`
-rows, which the attention op is told. The fp32 residual stream after each layer the drafter
-conditions on goes to the worker's capture buffer. And the drafter embeds its anchor and mask
-tokens with this model's embedding, `embed_tokens`.
+rows, which the attention op is told. The residual stream after each layer the drafter
+conditions on goes to the worker's capture buffer, which holds it in bf16. And the drafter
+embeds its anchor and mask tokens with this model's embedding, `embed_tokens`.
 
 Weights are ModelCore-owned and declared in the sibling weights.py.
 """
@@ -108,9 +108,9 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..ops.activation.ergo_relu2 import ergo_relu2
 from ..ops.attention.ergo_qk_norm import ergo_qk_norm
 from ..ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
-from ..ops.gemm.ergo_mm import ergo_mm
+from ..ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
-from ..ops.moe.ergo_router import ergo_router, ergo_router_logits
+from ..ops.moe.ergo_router import DOT_ROWS, ergo_router, ergo_router_logits
 from ..ops.residual.ergo_gated_residual import (
     ergo_feed_forward_join,
     ergo_gated_residual,
@@ -184,9 +184,10 @@ _MOE_MAX_ROWS = 16384
 
 # A decode step is one row a request, or under speculative decoding the anchor and the draft
 # tokens of one request. The largest step each entry's kernel for such a step is certified
-# at: the small-batch GEMM of `ergo_mm` 16 rows, the dot products of `ergo_router_logits` 15.
-_SMALL_GEMM_ROWS = 16
-_ROUTER_DOT_ROWS = 15
+# at is the entry's own constant: `SMALL_ROWS` of `ergo_mm`, `DOT_ROWS` of
+# `ergo_router_logits`.
+_SMALL_GEMM_ROWS = SMALL_ROWS
+_ROUTER_DOT_ROWS = DOT_ROWS
 
 
 class _LayerWeights(NamedTuple):
@@ -340,7 +341,7 @@ class _TargetEmbedding(nn.Module):
 
 
 class ErgoMxfp4DefaultModelingV2(DecoderModel):
-    def __init__(self, model_config: ModelConfig):
+    def __init__(self, model_config: ModelConfig) -> None:
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         m = model_config.mapping
@@ -362,7 +363,9 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         assert m.moe_ep_size == m.tp_size, (
             f"experts are split over EP {m.moe_ep_size} inside TP {m.tp_size}; they must match"
         )
-        assert m.moe_cluster_size == 1, "moe_cluster_size is not implemented"
+        assert m.moe_cluster_size == 1, (
+            f"moe_cluster_size {m.moe_cluster_size} is not implemented; it must be 1"
+        )
         kv_algo = model_config.quant_config.kv_cache_quant_algo
         assert kv_algo in (None, QuantAlgo.FP8), (
             f"unsupported KV algo {kv_algo}; the pool holds bf16 or fp8-e4m3"
@@ -371,13 +374,16 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         # as e4m3 at scale 1.0 and attends over what it reads back.
         self.quant_mode = QM_FP8_KV_CACHE if kv_algo == QuantAlgo.FP8 else 0
         assert getattr(cfg, "global_attention_scale", None) is None, (
-            "global_attention_scale is not implemented"
+            f"global_attention_scale {cfg.global_attention_scale} is not implemented; "
+            "the config must leave it unset"
         )
         assert getattr(cfg, "moe_load_balance_strategy", "deepseek") == "deepseek", (
-            "the router adds router_bias to the scores it chooses by"
+            f"moe_load_balance_strategy {cfg.moe_load_balance_strategy!r} is not implemented: "
+            "the router adds router_bias to the scores it chooses by, the 'deepseek' strategy"
         )
         assert getattr(cfg, "moe_expert_output_rms_norm", True), (
-            "experts without an output norm are not implemented"
+            "moe_expert_output_rms_norm false is not implemented: every expert's output is "
+            "normalized"
         )
 
         self.theta = float(cfg.rope_theta)
@@ -439,7 +445,9 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         if not self.attention_dp:
             return 0
         counts = [int(n) for n in md.all_rank_num_tokens]
-        assert len(counts) == len(self.dp_group), (counts, self.dp_group)
+        assert len(counts) == len(self.dp_group), (
+            f"all_rank_num_tokens has {len(counts)} entries for {len(self.dp_group)} ranks"
+        )
         assert counts[self.rank] == num_tokens, (
             f"rank {self.rank} holds {num_tokens} rows but all_rank_num_tokens says "
             f"{counts[self.rank]} ({counts}); the collectives would gather the wrong split"
@@ -479,8 +487,9 @@ def _rows_per_generation(md, spec_metadata) -> int:
 
 class _Target:
     """One execution path of the ModelCore: prefill (the general case: context rows, and
-    possibly generation rows beside them) or decode (no context rows). The two differ only in
-    what `step_args` tells the attention op about context rows."""
+    possibly generation rows beside them) or decode (no context rows). The decode Target passes
+    the attention op zero context rows as a constant; the prefill Target reads the counts from
+    the step's metadata. A step with no context rows gets the same values from either."""
 
     def __init__(
         self,
@@ -784,7 +793,7 @@ class ModelingV2ErgoMxfp4Sm103Default(
         # An explicit `lm_head_output_dtype` still wins.
         return {"lm_head_output_dtype": "float32"}
 
-    def __init__(self, model_config: ModelConfig):
+    def __init__(self, model_config: ModelConfig) -> None:
         cfg = model_config.pretrained_config
         # DecoderModelForCausalLM's constructor, not SpecDecOneEngineForCausalLM's: that one
         # builds the drafter from its checkpoint's config as it is, and Ergo's needs one
@@ -839,8 +848,8 @@ class ModelingV2ErgoMxfp4Sm103Default(
         # was trained causal inside the draft block: a draft position attends to the context
         # and to the block positions before it. The engine's drafter reads an undeclared
         # config as non-causal, so the config is completed here. On six prompts (246 tokens,
-        # eight draft tokens a step, attention TP 4) a verify step accepts 3.90 tokens
-        # causal and 2.32 non-causal.
+        # eight draft tokens a step, attention TP 4) a verify step accepts 3.84 to 4.39
+        # tokens causal over repeated runs, 3.90 in most of them, and 2.32 non-causal.
         drafter = draft_config.pretrained_config
         if (
             getattr(drafter, "is_causal", None) is None
@@ -871,9 +880,11 @@ class ModelingV2ErgoMxfp4Sm103Default(
         self.spec_worker.set_target_model(self)
         self.epilogue.append(self.spec_worker)
 
-    def load_weights(self, weights, *args, **kwargs):
+    def load_weights(
+        self, weights: dict[str, torch.Tensor], *args: object, **kwargs: object
+    ) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
 
-    def post_load_weights(self):
+    def post_load_weights(self) -> None:
         super().post_load_weights()
         self.model.post_load_weights()

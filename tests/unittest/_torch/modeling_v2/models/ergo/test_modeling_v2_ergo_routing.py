@@ -19,6 +19,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, modeling_v2_
 from tensorrt_llm.llmapi.llm_args import (
     DSparkDecodingConfig,
     KvCacheConfig,
+    MoeConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     TorchLlmArgs,
@@ -103,13 +104,20 @@ def _ergo_config(**overrides) -> ErgoConfig:
     return ErgoConfig(**{name: value for name, value in fields.items() if value is not None})
 
 
-def _model_config(pretrained_config, spec_config=None, kv_cache_quant_algo=None, **mapping_kwargs):
+def _model_config(
+    pretrained_config,
+    spec_config=None,
+    kv_cache_quant_algo=None,
+    max_num_tokens=8192,
+    **mapping_kwargs,
+):
     """The loaded config. The checkpoint declares no KV cache algorithm: a bf16 pool."""
     return ModelConfig(
         pretrained_config=pretrained_config,
         mapping=Mapping(**(mapping_kwargs or _TEP4)),
         spec_config=spec_config,
         quant_config=QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo),
+        max_num_tokens=max_num_tokens,
     )
 
 
@@ -120,6 +128,15 @@ def _assert_declined(config, missed, **llm_kwargs):
     assert "no built-in fallback" in str(refusal.value)
     with pytest.raises(ValueError, match=missed):
         modeling_v2_resolve(config, _llm_args("require", **llm_kwargs))
+
+
+def _assert_setting_declined(config, missed, **settings):
+    """As ``_assert_declined``, with ``settings`` placed on the validated arguments: the route
+    reads them, and what else the arguments require of them is not under test."""
+    for mode, error in (("auto", NoTarget), ("require", ValueError)):
+        llm_args = _llm_args(mode).model_copy(update=settings)
+        with pytest.raises(error, match=missed):
+            modeling_v2_resolve(config, llm_args)
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
@@ -148,7 +165,16 @@ def test_a_refusal_states_only_the_requirements_not_met(monkeypatch):
         modeling_v2_resolve(_model_config(_ergo_config()), _llm_args("auto"))
     stated = str(refusal.value).split("does not serve this deployment: ", 1)[1]
     assert stated.startswith("compute capability (10, 0) (sm_103 only)")
-    for met in ("config shape", "routed experts", "KV cache", "ranks on"):
+    for met in (
+        "config shape",
+        "routed experts",
+        "KV cache",
+        "ranks on",
+        "max_attention_window",
+        "max_num_tokens",
+        "attn_backend",
+        "lora_config",
+    ):
         assert met not in stated
 
 
@@ -156,7 +182,7 @@ def test_a_refusal_states_only_the_requirements_not_met(monkeypatch):
     "mapping_kwargs, missed",
     [
         (dict(world_size=2, tp_size=2, moe_ep_size=2, moe_tp_size=1), r"\b2 ranks on 1 node"),
-        # Sixteen ranks inside two eight-GPU nodes is not a layout the ModelCore has run.
+        # Sixteen ranks inside two eight-GPU nodes is not a layout the ModelCore admits.
         (
             dict(world_size=16, tp_size=16, moe_ep_size=16, moe_tp_size=1, gpus_per_node=8),
             r"\b16 ranks on 2 node",
@@ -183,6 +209,33 @@ def test_another_layout_does_not_match(mapping_kwargs, missed):
 def test_tep8_over_two_nodes_of_one_nvlink_domain_matches(monkeypatch):
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     config = _model_config(_ergo_config(), **_TEP8)
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+
+
+def test_tep8_over_two_nodes_takes_the_largest_step_its_nvlink_workspace_holds(monkeypatch):
+    """A MoE layer sums 2 x max_num_tokens rows, and the workspace states its size in a uint32."""
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    config = _model_config(_ergo_config(), max_num_tokens=65408, **_TEP8)
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+
+
+def test_tep8_over_two_nodes_with_a_step_past_its_nvlink_workspace_does_not_match(monkeypatch):
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    config = _model_config(_ergo_config(), max_num_tokens=65409, **_TEP8)
+    _assert_declined(
+        config,
+        r"max_num_tokens 65409 under attention TP 8 across nodes \(at most 65408: .*"
+        "enable_chunked_prefill",
+    )
+
+
+@pytest.mark.parametrize(
+    "layout", [_TEP4, _TEP8_ONE_NODE, _DEP8, _DEP16], ids=["tep4", "tep8-one-node", "dep8", "dep16"]
+)
+def test_a_step_past_the_nvlink_workspace_matches_without_a_sum_across_nodes(monkeypatch, layout):
+    """Inside one node and under attention DP no sum crosses the multi-node NVLink workspace."""
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    config = _model_config(_ergo_config(), max_num_tokens=65409, **layout)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
@@ -283,16 +336,20 @@ def _confidence_scheduled_dspark():
 
 
 @pytest.mark.parametrize(
-    "spec_config",
-    [_embedded_dspark, _confidence_scheduled_dspark],
+    "spec_config, missed",
+    [
+        (_embedded_dspark, "a drafter embedded in the target checkpoint"),
+        (_confidence_scheduled_dspark, "confidence scheduling"),
+    ],
     ids=["embedded drafter", "confidence scheduling"],
 )
-def test_dspark_other_than_standalone_at_one_draft_length_does_not_match(spec_config):
-    """A drafter inside the target checkpoint and a per-step draft length are not served."""
+def test_dspark_other_than_standalone_at_one_draft_length_does_not_match(spec_config, missed):
+    """A drafter inside the target checkpoint and a per-step draft length are not served, and
+    the refusal says which of the two the deployment has."""
     spec_config = spec_config()
     assert spec_config.spec_dec_mode.is_dspark()
     config = _model_config(_ergo_config(), spec_config=spec_config, **_TEP4)
-    _assert_declined(config, "speculative decoding DSparkDecodingConfig")
+    _assert_declined(config, f"speculative decoding DSparkDecodingConfig with {missed}")
 
 
 def test_standalone_dspark_matches_under_attention_tp():
@@ -325,6 +382,89 @@ def test_a_prefill_cuda_graph_does_not_match(backend):
 
 
 @pytest.mark.parametrize(
+    "windows, max_seq_len",
+    [
+        (None, 32768),
+        ([32768], 32768),
+        ([512, 512, 512, 32768], 32768),
+        ([65536], 32768),
+        ([256], 256),
+    ],
+    ids=["unset", "every-key", "the-layers-own-windows", "past-the-full-length", "short-context"],
+)
+def test_attention_windows_that_keep_every_attended_key_match(windows, max_seq_len):
+    """Unset, the KV cache keeps what each layer attends over. A list is repeated over the
+    layers and clamped to ``max_seq_len``; it is admitted when no layer keeps fewer keys."""
+    config = _model_config(_ergo_config(), **_TEP4)
+    llm_args = _llm_args(
+        "require",
+        max_seq_len=max_seq_len,
+        kv_cache_config=KvCacheConfig(max_attention_window=windows),
+    )
+    assert _qualified(modeling_v2_resolve(config, llm_args)) == _TARGET
+
+
+@pytest.mark.parametrize(
+    "windows, max_seq_len",
+    [
+        # Every fourth layer attends over every key.
+        ([8192], 32768),
+        # The other layers attend over 512 keys.
+        ([256, 256, 256, 32768], 32768),
+        # The list starts at layer 0, and the first global layer is layer 3.
+        ([32768, 512, 512, 512], 32768),
+        # Neither the arguments nor the config state a full length to compare with.
+        ([512, 512, 512, 32768], None),
+    ],
+    ids=["global-layers-short", "local-layers-short", "pattern-shifted", "no-full-length"],
+)
+def test_attention_windows_that_keep_too_few_keys_do_not_match(windows, max_seq_len):
+    """The ModelCore attends over its own windows whatever the list says, so a layer whose
+    list entry keeps fewer keys would read released pages."""
+    config = _model_config(_ergo_config(), **_TEP4)
+    _assert_declined(
+        config,
+        rf"kv_cache_config\.max_attention_window=\[{', '.join(map(str, windows))}\] "
+        rf"with max_seq_len {max_seq_len}",
+        max_seq_len=max_seq_len,
+        kv_cache_config=KvCacheConfig(max_attention_window=windows),
+    )
+
+
+@pytest.mark.parametrize(
+    "settings, missed",
+    [
+        (dict(attn_backend="FLASHINFER"), "attn_backend FLASHINFER"),
+        (
+            dict(moe_config=MoeConfig().model_copy(update=dict(backend="TRTLLM"))),
+            "moe_config.backend TRTLLM",
+        ),
+        (
+            dict(moe_config=MoeConfig().model_copy(update=dict(max_num_tokens=1024))),
+            "moe_config.max_num_tokens 1024",
+        ),
+        (dict(allreduce_strategy="NCCL"), "allreduce_strategy NCCL"),
+        (dict(lora_config=object()), "lora_config"),
+        (dict(enable_return_routed_experts=True), "enable_return_routed_experts"),
+        (dict(kv_connector_config=object()), "kv_connector_config"),
+    ],
+    ids=[
+        "attention-backend",
+        "moe-backend",
+        "moe-max-num-tokens",
+        "allreduce-strategy",
+        "lora",
+        "routed-experts",
+        "kv-connector",
+    ],
+)
+def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, missed):
+    """The ModelCore runs its own attention, routed experts and sums: a setting that asks for
+    another, or for a feature it has no code for, is declined instead of ignored."""
+    _assert_setting_declined(_model_config(_ergo_config()), missed, **settings)
+
+
+@pytest.mark.parametrize(
     "config_kwargs, missed",
     [
         (dict(num_hidden_layers=48), r"config shape \(48, 8192, 256\)"),
@@ -341,17 +481,41 @@ def test_another_shape_does_not_match(config_kwargs, missed):
 @pytest.mark.parametrize(
     "config_kwargs, missed",
     [
-        (dict(num_attention_heads=62), "heads 62/8, shared 8192, first dense 32768"),
-        (dict(num_key_value_heads=2), "heads 64/2, shared 8192, first dense 32768"),
-        (dict(shared_intermediate_size=8190), "heads 64/8, shared 8190, first dense 32768"),
-        (dict(first_dense_intermediate_size=32766), "heads 64/8, shared 8192, first dense 32766"),
+        (
+            dict(num_attention_heads=62),
+            "heads 62/8, shared 8192, first dense 32768 over attention TP 4",
+        ),
+        (
+            dict(num_key_value_heads=2),
+            "heads 64/2, shared 8192, first dense 32768 over attention TP 4",
+        ),
+        (
+            dict(shared_intermediate_size=8190),
+            "heads 64/8, shared 8190, first dense 32768 over attention TP 4",
+        ),
+        (
+            dict(first_dense_intermediate_size=32766),
+            "heads 64/8, shared 8192, first dense 32766 over attention TP 4",
+        ),
+        # Both counts split over TP 4, but a rank's 6 query heads are not a multiple of its 4
+        # KV heads.
+        (dict(num_attention_heads=24, num_key_value_heads=16), "query heads 24 on KV heads 16"),
+        (dict(num_key_value_heads=0), "query heads 64 on KV heads 0"),
     ],
-    ids=["query-heads", "kv-heads", "shared-expert", "dense-block"],
+    ids=[
+        "query-heads",
+        "kv-heads",
+        "shared-expert",
+        "dense-block",
+        "query-heads-not-a-multiple-of-kv-heads",
+        "no-kv-heads",
+    ],
 )
-def test_a_size_that_does_not_split_over_attention_tp_does_not_match(config_kwargs, missed):
-    """The ModelCore gives each attention TP rank a whole share of the heads and the units."""
+def test_heads_or_units_a_rank_cannot_hold_whole_do_not_match(config_kwargs, missed):
+    """The ModelCore gives each attention TP rank a whole share of the heads and the units,
+    and each KV head a whole number of query heads."""
     config = _model_config(_ergo_config(**config_kwargs), **_TEP4)
-    _assert_declined(config, missed + " over attention TP 4")
+    _assert_declined(config, missed)
 
 
 @pytest.mark.parametrize(

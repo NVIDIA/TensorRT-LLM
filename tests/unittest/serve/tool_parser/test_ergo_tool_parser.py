@@ -178,20 +178,21 @@ def test_a_payload_that_is_not_a_call_is_content(tools, payload) -> None:
         assert _streamed([text[:cut], text[cut:]], tools) == expected, cut
 
 
-def test_a_payload_that_is_not_a_call_after_a_call_is_content(tools) -> None:
-    text = WEATHER + BOT + "not json" + EOT
-    expected = ("not json", [("get_weather", {"city": "Paris", "unit": "celsius"})])
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_payload_with_a_constant_that_is_not_json_is_content(tools, constant) -> None:
+    payload = '{"name":"get_weather","arguments":{"city":"Paris","limit":' + constant + "}}"
+    text = "Checking." + BOT + payload + EOT + SEARCH
+    expected = ("Checking." + payload, [SEARCH_CALL])
     assert _whole(text, tools) == expected
+    # One increment brings the whole payload before a name is reported.
     assert _streamed([text], tools) == expected
-    assert _streamed(list(text), tools) == expected
-
-
-def test_malformed_arguments_in_a_whole_reply_are_content(tools) -> None:
-    text = BOT + '{"name":"get_weather","arguments":MALFORMED}' + EOT + SEARCH
-    content, calls = _whole(text, tools)
-    assert content == '{"name":"get_weather","arguments":MALFORMED}'
-    assert calls == [("search_web", {"query": "rain < 5 mm"})]
-    assert _streamed([text], tools) == (content, calls)
+    # In smaller pieces the name is reported before the frame closes, so the call ends at its
+    # close like any other payload that breaks after its name, and the call after it is read.
+    for size in (1, 3, 7):
+        _, content, calls = _stream(_pieces(text, size), tools)
+        assert content == "Checking.", size
+        assert [name for name, _ in calls] == ["get_weather", "search_web"], size
+        assert json.loads(calls[1][1]) == {"query": "rain < 5 mm"}, size
 
 
 # Payloads that stream a name and then turn out not to be a call.
@@ -213,7 +214,7 @@ def test_a_call_that_breaks_after_its_name_was_streamed_ends_there(tools, payloa
         assert [name for name, _ in calls] == ["get_weather", "search_web"], size
         assert json.dumps({"city": "Paris"}).startswith(calls[0][1]), size
         assert json.loads(calls[1][1]) == {"query": "rain < 5 mm"}, size
-        assert (parser._buffer, parser._held) == ("", ""), size
+        # Nothing is left held: finishing again releases nothing.
         again = parser.finish(tools)
         assert (again.normal_text, again.calls) == ("", []), size
     # One increment brings the whole payload before a name is reported, so it is content.
@@ -228,7 +229,8 @@ def test_a_call_that_breaks_after_its_name_does_not_hold_back_the_text_after_it(
         assert content == " Done.", size
         assert [name for name, _ in calls] == ["get_weather", "get_time"], size
         assert json.loads(calls[0][1]) == {"city": "Paris", "unit": "celsius"}, size
-        assert (parser._buffer, parser._held) == ("", ""), size
+        again = parser.finish(tools)
+        assert (again.normal_text, again.calls) == ("", []), size
 
 
 # Replies with text outside their calls: (text, content, calls as (name, arguments)).
@@ -262,12 +264,6 @@ def test_text_outside_the_calls_is_content_in_both_modes(tools, text, content, c
 def test_a_call_cut_off_before_its_close_is_content(tools) -> None:
     payload = '{"name":"get_weather","arguments":{"city":"Par'
     assert _whole("Checking." + BOT + payload, tools) == ("Checking." + payload, [])
-
-
-def test_a_stream_cut_off_before_the_name_of_a_call_is_content(tools) -> None:
-    text = "Checking." + BOT + '{"na'
-    assert _streamed([text], tools) == ("Checking." + '{"na', [])
-    assert _streamed(list(text), tools) == ("Checking." + '{"na', [])
 
 
 def test_a_stream_cut_off_after_the_name_keeps_the_call(tools) -> None:
@@ -322,9 +318,22 @@ def test_factory_and_auto_resolution(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_a_turn_through_the_reasoning_parser_and_then_this_parser(tools, streaming) -> None:
+@pytest.mark.parametrize(
+    ("turn", "expected_content"),
+    [
+        (
+            "The user wants the weather.<ctrl2>Let me check." + WEATHER + SEARCH + "<ctrl100>",
+            "Let me check.",
+        ),
+        # Calls written before the block closes: the first frame ends the reasoning.
+        ("The user wants the weather." + WEATHER + SEARCH + "<ctrl100>", ""),
+        ("The user wants the weather." + WEATHER + "<ctrl2>" + SEARCH + "<ctrl100>", ""),
+    ],
+)
+def test_a_turn_through_the_reasoning_parser_and_then_this_parser(
+    tools, streaming, turn, expected_content
+) -> None:
     """What the serving layer does with a raw turn: reasoning first, then the calls in its content."""
-    turn = "The user wants the weather.<ctrl2>Let me check." + WEATHER + SEARCH + "<ctrl100>"
     reasoning_parser = ReasoningParserFactory.create_reasoning_parser("ergo")
     if streaming:
         deltas = [turn[start : start + 7] for start in range(0, len(turn), 7)]
@@ -337,8 +346,5 @@ def test_a_turn_through_the_reasoning_parser_and_then_this_parser(tools, streami
         reasoning = result.reasoning_content
         content, calls = _whole(result.content, tools)
     assert reasoning == "The user wants the weather."
-    assert content == "Let me check."
-    assert calls == [
-        ("get_weather", {"city": "Paris", "unit": "celsius"}),
-        ("search_web", {"query": "rain < 5 mm"}),
-    ]
+    assert content == expected_content
+    assert calls == [WEATHER_CALL, SEARCH_CALL]

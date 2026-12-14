@@ -46,6 +46,10 @@ class ErgoMnnvlSum(OpWrapper):
     )
 
     note = """
+    The cells are world 8 over two GB300 trays. No CI stage launches one process per rank
+    across trays, so `ops/comm/_ergo_mnnvl_sum_op_matrix.py` is run by hand under srun; in CI
+    this path runs only inside the two-tray GSM8K case.
+
     The kernel indexes the workspace by the call's size and does not check it against the
     buffer it was given; `is_valid` does. Building the workspace is a collective over the TP
     group: every rank calls `mnnvl_workspace_args`, in the same order.

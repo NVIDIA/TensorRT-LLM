@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the ergo_mnnvl_sum entry: its reference and its guard, on one device.
+"""CPU test for the ergo_mnnvl_sum entry: its reference and its guard.
+
+Neither calls the op, so neither needs a GPU.
 
 The call itself is a collective over a TP group that spans GB300 trays, so its cells are
 certified by `_ergo_mnnvl_sum_op_matrix.py`, one srun task per rank over two trays.
@@ -14,11 +16,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_mnnvl_sum import 
     ergo_mnnvl_sum as op,
 )
 
-assert torch.cuda.is_available(), "ergo_mnnvl_sum requires a CUDA device"
-pytestmark = pytest.mark.skipif(
-    torch.cuda.get_device_capability() != (10, 3),
-    reason="certified on sm_103",
-)
+pytestmark = pytest.mark.cpu_only
 
 BF16 = torch.bfloat16
 HIDDEN = 8192
@@ -26,16 +24,14 @@ WORLD = 8
 
 
 def _parts(rows: int, seed: int) -> list[torch.Tensor]:
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    return [torch.randn(rows, HIDDEN, generator=gen, device="cuda").to(BF16) for _ in range(WORLD)]
+    gen = torch.Generator().manual_seed(seed)
+    return [torch.randn(rows, HIDDEN, generator=gen).to(BF16) for _ in range(WORLD)]
 
 
 def _workspace(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     """A buffer of the size a call over `rows` needs, and the flags: the guard reads sizes only."""
     need = workspace_bytes(rows, HIDDEN, WORLD, BF16)
-    return torch.empty(1, need, dtype=torch.uint8, device="cuda"), torch.zeros(
-        4, dtype=torch.int32, device="cuda"
-    )
+    return torch.empty(1, need, dtype=torch.uint8), torch.zeros(4, dtype=torch.int32)
 
 
 @pytest.mark.parametrize("rows", [1, 2, 64, 2048])
@@ -76,7 +72,7 @@ def test_guard_refuses_a_call_past_the_workspace() -> None:
 
 def test_guard_refuses_strided_rows() -> None:
     comm_buffer, flags = _workspace(64)
-    wide = torch.zeros(64, 2 * HIDDEN, dtype=BF16, device="cuda")
+    wide = torch.zeros(64, 2 * HIDDEN, dtype=BF16)
     with pytest.raises(AssertionError, match="contiguous"):
         op.is_valid(wide[:, ::2], comm_buffer, flags, WORLD)
 
@@ -84,6 +80,4 @@ def test_guard_refuses_strided_rows() -> None:
 def test_guard_refuses_a_batched_input() -> None:
     comm_buffer, flags = _workspace(64)
     with pytest.raises(AssertionError, match="contiguous"):
-        op.is_valid(
-            torch.zeros(2, 32, HIDDEN, dtype=BF16, device="cuda"), comm_buffer, flags, WORLD
-        )
+        op.is_valid(torch.zeros(2, 32, HIDDEN, dtype=BF16), comm_buffer, flags, WORLD)
