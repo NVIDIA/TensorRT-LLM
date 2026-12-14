@@ -918,9 +918,12 @@ class DFlashForCausalLM(nn.Module):
         self.mlp_convs = None
         self.candidate_selector = None
 
-        # A narrow drafter (hidden_size below the target's) maps the target-width
-        # token embedding in with input_adapter and its normed output back out with
-        # output_adapter. Both are built in load_weights() from the checkpoint.
+        # A narrow drafter has a hidden_size smaller than the target's.
+        # A narrow drafter has two extra bias-free linear layers:
+        # - input_adapter maps the target's token embeddings down to hidden_size
+        #   before the first draft layer.
+        # - output_adapter maps the draft's output back up to target_hidden_size
+        #   after the final norm, so the target's LM head can read it.
         self.target_hidden_size = (
             getattr(pretrained_config, "target_hidden_size", None) or pretrained_config.hidden_size
         )
