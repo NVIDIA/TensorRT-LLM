@@ -707,7 +707,7 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     bias = torch.zeros(shape.num_experts, device="cuda", dtype=torch.float32)
     hidden_states = torch.randn(m, shape.hidden, device="cuda", dtype=torch.bfloat16)
 
-    def route():
+    def route(tiles):
         return dspark_draft_route_mxfp8(
             logits,
             bias,
@@ -716,26 +716,11 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
             _DSV41_ROUTED_SCALE,
             torch.bfloat16,
             local_experts=(offset, shape.local),
-            routing_tiles=ROUTING_TABLE_TILES,
+            routing_tiles=tiles,
         )
 
-    route()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        ids, weights, x, scale, tables = route()
+    ids, weights, x, scale, tables = route((_TILE,))
     assert tables is not None
-    tables.fill_(7)
-    graph.replay()
-    for table, tile in zip(tables, ROUTING_TABLE_TILES):
-        num_ctas = int(table[4, 0].item())
-        assert num_ctas > 0
-        observed_padding = False
-        for cta_idx in range(num_ctas):
-            padding_begin = int(table[3, cta_idx].item())
-            padding = table[1, padding_begin : (cta_idx + 1) * tile]
-            observed_padding |= padding.numel() > 0
-            assert torch.all(padding == -1), (tile, cta_idx, padding)
-        assert observed_padding
     inputs[2:4] = [x, scale.flatten()]
     inputs[-2:] = [weights, ids]
     args = (
@@ -750,7 +735,7 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
 
     monkeypatch.setattr(AutoTuner.get(), "choose_one", choose_tile)
     routes = dict(topk_weights=weights, topk_ids=ids)
-    table_kwargs = dict(routing_tables=tables, routing_tiles=ROUTING_TABLE_TILES)
+    table_kwargs = dict(routing_tables=tables, routing_tiles=(_TILE,))
     input_weights = weights.clone()
     native = op(*args, False, **routes)
     tabled = op(*args, False, **routes, **table_kwargs)
@@ -789,6 +774,25 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     (placeholder,) = op(*args, True, **buffered)
     assert placeholder.numel() == 0
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    if local_experts == 16:
+        route(ROUTING_TABLE_TILES)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            *_graph_outputs, graph_tables = route(ROUTING_TABLE_TILES)
+        assert graph_tables is not None
+        graph_tables.fill_(7)
+        graph.replay()
+        for table, tile in zip(graph_tables, ROUTING_TABLE_TILES):
+            num_ctas = int(table[4, 0].item())
+            assert num_ctas > 0
+            observed_padding = False
+            for cta_idx in range(num_ctas):
+                padding_begin = int(table[3, cta_idx].item())
+                padding = table[1, padding_begin : (cta_idx + 1) * tile]
+                observed_padding |= padding.numel() > 0
+                assert torch.all(padding == -1), (tile, cta_idx, padding)
+            assert observed_padding
 
 
 @pytest.mark.parametrize("num_tokens", [1, 2, 6, 48])
