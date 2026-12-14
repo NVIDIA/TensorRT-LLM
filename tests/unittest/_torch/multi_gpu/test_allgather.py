@@ -168,6 +168,7 @@ def run_allgather_op(
         # API doesn't crash and produces the right shape; correctness vs
         # raw NCCL is validated by the SYMM_MEM run on the same input).
         expected_shape = (shape[0] * tensor_parallel_size,) + shape[1:]
+        assert isinstance(out, torch.Tensor)
         assert tuple(out.shape) == expected_shape, (
             f"NCCL allgather output shape mismatch: {tuple(out.shape)} vs {expected_shape}"
         )

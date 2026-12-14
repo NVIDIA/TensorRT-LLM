@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Creation-time failure modes of the Python (V2) KV-cache transceiver.
+"""Creation-time failure modes of the Python (V2) and C++ KV-cache transceivers.
 
 The 'auto' resolver adopts a model's runtime preference verbatim and only
 falls back to C++ for conditions it can decide from
@@ -21,6 +21,8 @@ only when no preference was expressed). Everything else must fail loudly at
 transceiver creation — these tests pin those creation-time errors.
 """
 
+import inspect
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -29,16 +31,22 @@ from tensorrt_llm._torch.disaggregation import kv_cache_transceiver as transceiv
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor import _util as util_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
+    MambaHybridCacheManagerV2,
     MixedMambaHybridCacheManager,
 )
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, SchedulerConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
+
+
+class _CreationReached(Exception):
+    """Stops the resource factory at its call of the transceiver creation."""
 
 
 @pytest.mark.parametrize("backend", ["UCX", "MPI", "MOONCAKE"])
@@ -47,7 +55,10 @@ def test_python_runtime_rejects_non_nixl_backend_at_creation(backend: str) -> No
     backend raises at creation instead of being silently rerouted."""
     config = CacheTransceiverConfig(backend=backend, transceiver_runtime="PYTHON")
 
-    with pytest.raises(ValueError, match="only supports NIXL backend"):
+    with pytest.raises(
+        ValueError,
+        match=r"only supports NIXL backend.*transceiver_runtime='CPP'.*use_kv_cache_manager_v2=False",
+    ):
         transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
 
 
@@ -172,6 +183,54 @@ def test_cpp_deprecation_warning_is_emitted_once(
     assert native_constructor.call_count == 2
 
 
+# Every combination reaches the same check, so each value appears once.
+@pytest.mark.parametrize(
+    "runtime,backend,manager_cls",
+    [
+        (None, "NIXL", KVCacheManagerV2),
+        ("CPP", "UCX", MambaHybridCacheManagerV2),
+        ("auto", "UCX", KVCacheManagerV2),
+    ],
+)
+def test_cpp_transceiver_rejects_v2_manager(
+    runtime: str | None, backend: str, manager_cls: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = CacheTransceiverConfig(backend=backend, transceiver_runtime=runtime)
+    manager = object.__new__(manager_cls)
+    constructor = Mock()
+    monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
+    monkeypatch.delenv("TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL", raising=False)
+    monkeypatch.setattr(transceiver_module, "_disagg_inflight_cancel_enabled_cache", None)
+
+    with pytest.raises(ValueError, match=r"kv_cache_config.use_kv_cache_manager_v2=False"):
+        transceiver_module.create_kv_cache_transceiver(
+            mapping=None,
+            dist=None,
+            kv_cache_manager=manager,
+            attention_type=transceiver_module.AttentionTypeCpp.DEFAULT,
+            cache_transceiver_config=config,
+            mamba_cache_manager=(manager if manager_cls is MambaHybridCacheManagerV2 else None),
+        )
+
+    constructor.assert_not_called()
+
+
+@pytest.mark.parametrize("transceiver_runtime", ["CPP", "auto"])
+def test_cpp_transceiver_rejects_mixed_mamba_manager(transceiver_runtime: str) -> None:
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=transceiver_runtime)
+    mixed_manager = object.__new__(MixedMambaHybridCacheManager)
+
+    with pytest.raises(ValueError, match="MixedMambaHybridCacheManager requires the Python"):
+        transceiver_module.create_kv_cache_transceiver(
+            mapping=None,
+            dist=None,
+            kv_cache_manager=None,
+            attention_type=transceiver_module.AttentionTypeCpp.DEFAULT,
+            cache_transceiver_config=config,
+            mamba_cache_manager=mixed_manager,
+        )
+
+
 def test_python_runtime_rejects_separate_legacy_mamba_manager() -> None:
     manager = object.__new__(KVCacheManagerV2)
     legacy_mamba = object.__new__(MixedMambaHybridCacheManager)
@@ -181,3 +240,56 @@ def test_python_runtime_rejects_separate_legacy_mamba_manager() -> None:
         transceiver_module.create_kv_cache_transceiver(
             None, None, manager, None, config, mamba_cache_manager=legacy_mamba
         )
+
+
+@pytest.mark.parametrize(
+    ("manager_cls", "keeps_recurrent_state"),
+    [
+        (KVCacheManager, False),
+        (KVCacheManagerV2, False),
+        (CppMambaHybridCacheManager, True),
+        (MixedMambaHybridCacheManager, True),
+        (MambaHybridCacheManagerV2, True),
+    ],
+)
+def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
+    manager_cls: type, keeps_recurrent_state: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The creation rejects the hybrid managers it cannot serve by its ``mamba_cache_manager``
+    argument, and the C++ transceiver takes the recurrent layers of the rank from it, so the
+    executor's resource factory passes a cache that keeps recurrent state there and no other."""
+    manager = object.__new__(manager_cls)
+    manager.impl = Mock()
+    creation = Mock(side_effect=_CreationReached)
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", Mock())
+    monkeypatch.setattr(util_module, "SimpleUnifiedScheduler", Mock())
+    monkeypatch.setattr(util_module, "create_kv_cache_transceiver", creation)
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+
+    with pytest.raises(_CreationReached):
+        util_module.create_py_executor_resources(
+            dist=SimpleNamespace(),
+            resources={ResourceManagerType.KV_CACHE_MANAGER: manager},
+            mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+            llm_args=SimpleNamespace(extra_resource_managers={}),
+            ctx_chunk_config=None,
+            model_engine=engine,
+            max_batch_size=2,
+            max_num_tokens=128,
+            max_num_sequences=4,
+            scheduler_config=SchedulerConfig(use_python_scheduler=True),
+        )
+
+    bound = inspect.signature(transceiver_module.create_kv_cache_transceiver).bind(
+        *creation.call_args.args, **creation.call_args.kwargs
+    )
+    assert bound.arguments["kv_cache_manager"] is manager
+    assert bound.arguments["mamba_cache_manager"] is (manager if keeps_recurrent_state else None)

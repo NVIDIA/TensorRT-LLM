@@ -61,6 +61,8 @@ TEST_DB_VERSION = "0.0.1"
 # AST validation defaults
 _DEFAULT_TEST_LISTS_DIR = "tests/integration/test_lists"
 _DEFAULT_TEST_BASE_DIR = "tests/integration/defs"
+_UNITTEST_WRAPPER_FILE = "test_unittests.py"
+_UNITTEST_WRAPPER_FUNC = "test_unittests_v2"
 _COLLECTION_TRACEBACK_DELAY_SECONDS = 15 * 60
 # Paths whose tests are generated dynamically — skip AST validation
 _EXCLUDED_PATH_PREFIXES = ("perf/", )
@@ -87,6 +89,10 @@ def parse_test_entry(line: str):
         return None
     if line.startswith("- "):
         line = line[2:].strip()
+        if len(line) >= 2 and line[0] in ("'", '"') and line[-1] == line[0]:
+            line = line[1:-1].strip()
+        if not line:
+            return None
     if line.startswith("case:"):
         original_line = line
         line = line[len("case:"):].strip()
@@ -120,6 +126,78 @@ def parse_test_entry(line: str):
     if not func_part:
         return "MALFORMED", token, None, None
     return file_path, class_name, func_part, param_id
+
+
+def _is_direct_unittest_wrapper_entry(line: str) -> bool:
+    """Return True if a test-list or waive line targets test_unittests.py directly."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    if stripped.startswith("- "):
+        stripped = stripped[2:].strip()
+    if stripped.startswith("case:"):
+        stripped = stripped[len("case:"):].strip()
+    if stripped and stripped[0] in ("'", '"'):
+        quote = stripped[0]
+        end_quote = stripped.find(quote, 1)
+        if end_quote != -1:
+            stripped = stripped[1:end_quote].strip()
+    if not stripped:
+        return False
+    file_part = stripped.split()[0].split("::", 1)[0]
+    if ":" in file_part and "/" in file_part:
+        file_part = file_part[file_part.index("/") + 1:]
+    return os.path.normpath(file_part) == _UNITTEST_WRAPPER_FILE
+
+
+def _collect_unparsed_unittest_wrapper_errors(test_lists_dir: str) -> list[str]:
+    """Flag wrapper entries that parse_test_entry ignores (e.g., bare or quoted scalars)."""
+    refs = []
+    for root, dirs, files in os.walk(test_lists_dir):
+        dirs.sort()
+        for fname in sorted(files):
+            if not (fname.endswith(".txt") or fname.endswith(".yml")):
+                continue
+            fpath = os.path.join(root, fname)
+            with open(fpath, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, 1):
+                    if (parse_test_entry(line) is None
+                            and _is_direct_unittest_wrapper_entry(line)):
+                        refs.append(f"{fpath}:{lineno}")
+    if not refs:
+        return []
+    return [
+        "DIRECT UNITTEST WRAPPER ENTRY: {}\n"
+        "  Register unit tests via 'unittest/...' entries instead "
+        "of targeting {} directly.\n{}".format(
+            _UNITTEST_WRAPPER_FILE,
+            _UNITTEST_WRAPPER_FILE,
+            "\n".join(f"  -> {r}" for r in refs[:3]),
+        )
+    ]
+
+
+def _validate_unittest_wrapper_source(test_base_dir: str) -> list[str]:
+    """Ensure test_unittests.py defines only the generic test_unittests_v2 runner."""
+    wrapper_path = os.path.join(test_base_dir, _UNITTEST_WRAPPER_FILE)
+    if not os.path.isfile(wrapper_path):
+        return []
+    classes, top_level, _, _, _ = build_ast_index(wrapper_path)
+    if classes is None:
+        return [f"PARSE ERROR: {_UNITTEST_WRAPPER_FILE}"]
+    extra_funcs = sorted(
+        name for name in top_level
+        if name.startswith("test_") and name != _UNITTEST_WRAPPER_FUNC)
+    extra_classes = sorted(name for name in classes if name.startswith("Test"))
+    if not extra_funcs and not extra_classes:
+        return []
+    extras = ", ".join(extra_funcs + extra_classes)
+    return [
+        f"UNEXPECTED TEST IN {_UNITTEST_WRAPPER_FILE}: {extras}\n"
+        f"  {_UNITTEST_WRAPPER_FILE} is the generic CI runner "
+        f"({_UNITTEST_WRAPPER_FUNC}); put unit tests under tests/unittest/ "
+        "and register them with 'unittest/...' entries instead."
+    ]
 
 
 def _is_parametrize_call(node) -> bool:
@@ -656,7 +734,8 @@ def validate_test_lists(
         active_base_index[(rel_path, class_name, func_name)].add(param_id)
 
     ast_cache = {}
-    errors = []
+    errors = _validate_unittest_wrapper_source(test_base_dir)
+    errors.extend(_collect_unparsed_unittest_wrapper_errors(test_lists_dir))
     # Active entries whose parametrize ID cannot be checked statically (runtime-
     # computed argvalues/ids). Collected for reporting/sweeping, not fatal by
     # default. Each item: (rel_path, class_name, func_name, param_id, reason,
@@ -705,6 +784,19 @@ def validate_test_lists(
                                    key=lambda x:
                                    (x[0][0], x[0][1] or "", x[0][2])):
         if any(rel_path.startswith(p) for p in _EXCLUDED_PATH_PREFIXES):
+            continue
+
+        if os.path.normpath(rel_path) == _UNITTEST_WRAPPER_FILE:
+            errors.append(
+                "DIRECT UNITTEST WRAPPER ENTRY: {}{}::{}\n"
+                "  Register unit tests via 'unittest/...' entries instead "
+                "of targeting {} directly.\n{}".format(
+                    rel_path,
+                    f"::{class_name}" if class_name else "",
+                    func_name,
+                    _UNITTEST_WRAPPER_FILE,
+                    "\n".join(f"  -> {r}" for r in refs[:3]),
+                ))
             continue
 
         is_waive_only = (rel_path, class_name, func_name,
@@ -1041,7 +1133,14 @@ def list_test_db_names(test_db_path: str) -> list[str]:
                     raise ValueError(
                         f"{path}: context {context!r} has a block whose 'tests' is not a list"
                     )
-                names.update(str(t) for t in block["tests"])
+                for t in block["tests"]:
+                    entry_str = str(t)
+                    if _is_direct_unittest_wrapper_entry(entry_str):
+                        raise ValueError(
+                            f"{path}: context {context!r} must register unit "
+                            f"tests via 'unittest/...' entries rather than "
+                            f"{entry_str!r}")
+                    names.add(entry_str)
     return sorted(names)
 
 
@@ -1133,12 +1232,14 @@ def verify_qa_test_lists(llm_src):
         os.remove(f"{llm_src}/qa_test.txt")
     except OSError:
         pass
-    # Remove dynamically generated perf tests
-    subprocess.run(f"rm -f {test_qa_path}/*perf*", shell=True, check=True)
+    # Skip top-level performance lists, whose tests are generated dynamically.
+    top_level_lists = glob.glob(f"{test_qa_path}/*.txt") + glob.glob(
+        f"{test_qa_path}/*.yml")
     test_def_files = sorted(
-        glob.glob(f"{test_qa_path}/*.txt") +
-        glob.glob(f"{test_qa_path}/*.yml") +
-        glob.glob(f"{test_qa_path}/functional/**/*.txt", recursive=True) +
+        [
+            path
+            for path in top_level_lists if "perf" not in os.path.basename(path)
+        ] + glob.glob(f"{test_qa_path}/functional/**/*.txt", recursive=True) +
         glob.glob(f"{test_qa_path}/functional/**/*.yml", recursive=True))
     with tempfile.TemporaryDirectory(
             prefix="trtllm-qa-lists-") as text_lists_dir:
@@ -1190,6 +1291,12 @@ def verify_qa_test_lists(llm_src):
                 else:
                     lines = test_file.readlines()
                     collection_list = test_def_file
+            for line in lines:
+                if _is_direct_unittest_wrapper_entry(line):
+                    raise ValueError(
+                        f"Invalid QA test list {test_def_file}: register unit "
+                        f"tests via 'unittest/...' entries rather than "
+                        f"{line.strip()!r}")
             _run_collection_pytest(llm_src, collection_list)
             with open(f"{llm_src}/qa_test.txt", "a") as f:
                 for line in lines:
@@ -1264,6 +1371,11 @@ def verify_waive_list(llm_src, args):
         # If the line starts with 'full:', process it
         if line.startswith("full:"):
             line = line.split("/", 1)[1].lstrip("/")
+
+        if _is_direct_unittest_wrapper_entry(line):
+            raise ValueError(
+                f"{waives_list_path}: waive unit tests via 'unittest/...' "
+                f"entries rather than {line!r}")
 
         # Skip unittests due to we don't need to have an entry in test-db yml
         if line.startswith("unittest/"):
@@ -1405,6 +1517,14 @@ def main():
         print("-----------Checking for duplicates in waives.txt...-----------",
               flush=True)
         check_waive_duplicates(llm_src)
+
+    if (args.l0 or args.qa or args.waive) and not args.validate:
+        wrapper_errors = _validate_unittest_wrapper_source(
+            os.path.join(llm_src, _DEFAULT_TEST_BASE_DIR))
+        if wrapper_errors:
+            for err in wrapper_errors:
+                print(err, file=sys.stderr)
+            pass_flag = False
 
     # AST-based validation (no pytest or model weights needed)
     if args.validate:

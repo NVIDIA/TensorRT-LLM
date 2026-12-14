@@ -63,6 +63,8 @@ def _prepare(worker, request_ids, num_generations):
         request_ids=request_ids,
         num_generations=num_generations,
         batch_indices_cuda=torch.zeros(8, dtype=torch.int, device="cuda"),
+        is_cuda_graph=False,
+        is_warmup=False,
         _dflash_worker=worker,
     )
     meta._batch_indices_buffer = DeviceCopyBuffer(meta.batch_indices_cuda)

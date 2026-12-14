@@ -86,6 +86,34 @@ protected:
     cudaStream_t mStream{};
 };
 
+TEST_F(ReplayCacheTest, MatchReportsTheReuseAlignmentGivesUp)
+{
+    // makeConfig(): 4-token blocks. Two committed blocks, matched with a 1-token backoff,
+    // leave 7 reusable tokens; aligning to whole blocks rounds that down to 4.
+    auto manager = std::make_shared<KvCacheManager>(makeConfig());
+    std::vector<TokenIdExt> tokens;
+    for (int i = 0; i < 8; ++i)
+    {
+        tokens.emplace_back(TokenId{i});
+    }
+    TokenSpan const span{tokens.data(), static_cast<int>(tokens.size())};
+    {
+        auto source = manager->createKvCache({}, span, 1);
+        ASSERT_TRUE(source->resume(mStream));
+        ASSERT_TRUE(source->resize(8));
+        source->commit(span);
+        source->close();
+    }
+    auto const& tree = manager->radixTree();
+    auto const aligned = tree.match({}, span, false, false, /*backoff=*/1, false, /*alignment=*/4);
+    EXPECT_EQ(aligned.numTokens, 4);
+    EXPECT_EQ(aligned.numReusableTokensBeforeAlignment, 7);
+    auto const unaligned = tree.match({}, span, false, false, /*backoff=*/1, false, /*alignment=*/1);
+    EXPECT_EQ(unaligned.numTokens, 7);
+    EXPECT_EQ(unaligned.numReusableTokensBeforeAlignment, 7);
+    manager->shutdown();
+}
+
 TEST_F(ReplayCacheTest, GlobalReuseKeepsPrivateAttentionUnpublished)
 {
     for (int length : {23, 24})
@@ -2041,6 +2069,8 @@ TEST(KvCacheManagerV2StatsTest, MigrationAndLastTierDropRecordersReceiveExactPag
 
     auto temporarySlots = storage.newGpuSlots(twoSlots, migrationRecorder, dropRecorder);
     EXPECT_EQ(offloaded, 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel).movement.evictedBlocks, 2);
+    EXPECT_EQ(storage.getStatistics(CacheLevel{1}).movement.restoredBlocks, 0);
     EXPECT_EQ(onboarded, 0);
     EXPECT_EQ(dropped, 0);
     for (auto& slot : temporarySlots[lifeCycle])
@@ -2057,6 +2087,7 @@ TEST(KvCacheManagerV2StatsTest, MigrationAndLastTierDropRecordersReceiveExactPag
     }
     storage.batchedMigrate(kHotLevel, firstPages, migrationRecorder);
     EXPECT_EQ(onboarded, 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel).movement.restoredBlocks, 2);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     for (size_t index = 0; index < firstPages.size(); ++index)
     {
@@ -2084,6 +2115,10 @@ TEST(KvCacheManagerV2StatsTest, MigrationAndLastTierDropRecordersReceiveExactPag
     EXPECT_EQ(offloaded, 6);
     EXPECT_EQ(onboarded, 2);
     EXPECT_EQ(dropped, 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel).movement.evictedBlocks, 6);
+    EXPECT_EQ(storage.getStatistics(CacheLevel{1}).movement.capacityDroppedBlocks, 2);
+    EXPECT_EQ(storage.getStatistics(CacheLevel{1}).movement.priorityDroppedBlocks, 0);
+    EXPECT_EQ(storage.getStatistics(kHotLevel).movement.restoredBlocks, 2);
     for (auto& slot : finalSlots[lifeCycle])
     {
         storage.releaseSlot(lifeCycle, kHotLevel, std::move(slot));
@@ -2304,6 +2339,47 @@ TEST(KvCacheManagerV2StatsTest, HostDropIsRecordedForAttentionAndSsmLifeCycles)
 
     fourth->close();
     third->close();
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(KvCacheManagerV2StatsTest, GpuOnlyCacheDoesNotCountHostDrops)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto config = makeHybridTieredConfig();
+    config.cacheTiers.pop_back();
+    auto manager = std::make_shared<KvCacheManager>(config);
+    auto const tokens = makeTokens(*manager, 0);
+    auto first = manager->createKvCache();
+    ASSERT_TRUE(first->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(first->resize(static_cast<int>(tokens.size())));
+    first->commit(toSpan(tokens));
+    first->close();
+    manager->getAndResetIterationStats();
+
+    auto countDrops = [&]
+    {
+        int64_t total = 0;
+        for (auto const& pool : manager->getStorageStatistics(kHotLevel))
+        {
+            total += pool.movement.capacityDroppedBlocks;
+        }
+        return total;
+    };
+    auto const before = countDrops();
+    auto second = manager->createKvCache();
+    ASSERT_TRUE(second->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(second->resize(static_cast<int>(tokens.size())));
+
+    auto const dropped = manager->getAndResetIterationStats();
+    EXPECT_GT(countDrops(), before);
+    for (auto const& [lifeCycle, stats] : dropped)
+    {
+        EXPECT_EQ(stats.iterHostDroppedBlocks, 0) << "life cycle " << lifeCycle.value();
+        EXPECT_EQ(stats.iterHostDroppedBytes, 0) << "life cycle " << lifeCycle.value();
+    }
+    second->close();
     EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 

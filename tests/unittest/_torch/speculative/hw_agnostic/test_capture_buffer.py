@@ -22,7 +22,14 @@ def metadata(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
         kwargs["device"] = "cpu"
         return empty(*args, **kwargs)
 
+    zeros = torch.zeros
+
+    def cpu_zeros(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return zeros(*args, **kwargs)
+
     monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
     cls, mode = {
         "dflash": (DFlashSpecMetadata, SpeculativeDecodingMode.DFLASH),
         "dspark": (DSparkSpecMetadata, SpeculativeDecodingMode.DSPARK),

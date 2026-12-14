@@ -8,7 +8,7 @@ norm, the final norm after the last layer), and a capture layer captures the red
 writes, with no residual of its own. CPU only: the attention, the feed-forward and the boundaries are stand-ins.
 """
 
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -18,6 +18,15 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 )
 
 LAYERS = 4
+
+
+@dataclass
+class _Core:
+    w: dict[str, str]
+    num_layers: int
+    moe_layers: frozenset[int]
+    rms_eps: float
+    calls: list[tuple]
 
 
 class _Spec:
@@ -34,9 +43,7 @@ def layer(request, monkeypatch):
     calls = []
     w = {f"l{i}_{n}": f"{n}{i}" for i in range(LAYERS) for n in ("in_norm", "post_norm")}
     w["final_norm"] = "final"
-    c = SimpleNamespace(
-        w=w, num_layers=LAYERS, moe_layers=frozenset({2, 3}), rms_eps=1e-6, calls=calls
-    )
+    core = _Core(w=w, num_layers=LAYERS, moe_layers=frozenset({2, 3}), rms_eps=1e-6, calls=calls)
     monkeypatch.setattr(modeling, "_can_mc", lambda x, folded=False: False)
     monkeypatch.setattr(
         modeling,
@@ -62,8 +69,8 @@ def layer(request, monkeypatch):
         )
     monkeypatch.setattr(cls, "_attention", lambda self, i, *a, **k: (("attn", i), False))
     monkeypatch.setattr(cls, "_generic_boundary", boundary)
-    target = cls(c)
-    return c, target._layer if request.param == "prefill" else target._generic_layer
+    target = cls(core)
+    return core, target._layer if request.param == "prefill" else target._generic_layer
 
 
 @pytest.mark.parametrize("i", range(LAYERS))

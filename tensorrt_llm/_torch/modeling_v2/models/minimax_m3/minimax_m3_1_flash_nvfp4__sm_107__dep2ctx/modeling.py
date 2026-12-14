@@ -43,7 +43,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
 )
@@ -65,6 +65,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendFo
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, MiniMaxAllReduceRMS
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (
     native_ops,
@@ -124,6 +125,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     get_current_replay_token,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.utils import (
     AuxStreamType,
@@ -140,8 +142,10 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .. import cute_aot, runtime_hooks_compat
+from .. import cute_aot
+from ..m31_engine_features import M31_CTX_WORKER, M31_ENGINE_FEATURES, arm_at_load
 from ..msa import engine as _msa_engine
+from ..msa.msa_indexer import PrefillProxyRule
 from ..ops import swiglu_rows_plan
 from ..ops.moe.megamoe_local.local_impl import MegaMoEDeferredTopkReduce, _route_quant_key
 from ..tile_select import TileSelect, TileSelectSettings
@@ -979,13 +983,9 @@ _BCG_PAD_MASK = not large_prefill_graphs_disabled("DEP2CTX_BCG_PAD_MASK")
 # that model's prefill graphs); a layer without a guard keeps the stock projection. Rides on
 # DEP2CTX_A1_IN_BCG and DEP2CTX_ITEMS_IN_BCG (either switch restores the stock projection under capture). Kill switch
 # TRTLLM_M31_DISABLE_DEP2CTX_A1_FUSED_IN_BCG=1.
-# Only the engine's release of the prefill graphs (RuntimeHooks.prefill_graphs_released) resets the guard, so on an
-# engine without that hook the item stays off and the stock projection runs: a recapture on a new KV pool (after
-# KV-cache estimation) would otherwise meet the released graphs' notes.
-_A1_FUSED_IN_BCG_REQUESTED = not large_prefill_graphs_disabled("DEP2CTX_A1_FUSED_IN_BCG")
-_A1_FUSED_IN_BCG = _A1_FUSED_IN_BCG_REQUESTED and runtime_hooks_compat.has_hook(
-    "prefill_graphs_released"
-)
+# The engine's release of the prefill graphs (RuntimeHooks.prefill_graphs_released) resets the guard, so a recapture on
+# a new KV pool (after KV-cache estimation) does not meet the released graphs' notes.
+_A1_FUSED_IN_BCG = not large_prefill_graphs_disabled("DEP2CTX_A1_FUSED_IN_BCG")
 _BCG_PTRS_WHAT = "[M3.1 dep2ctx] DEP2CTX_A1_FUSED_IN_BCG"
 
 # The GPU architecture this target is written for (SM107).
@@ -1540,6 +1540,8 @@ class MiniMaxM3MoE(nn.Module):
             stage.result,
             lambda: _NORMQ_DROPPED.materialize(x),
         )
+        # The stock run_moe launches the seat's views from the bucket without staging them again.
+        backend._prestaged = (stage.ids, *stage.result)
         backend._last_staged_T[stage.launch_max_t] = stage.rows
         if "stage_seated" not in _NORMQ_STATE:
             _NORMQ_STATE["stage_seated"] = True
@@ -3514,9 +3516,10 @@ class MiniMaxM3Attention(Attention):
         enabled_libs = get_enabled_fmha_lib_classes()
         if FlashInferTrtllmGenFmha not in enabled_libs:
             return
-        if FallbackFmha in enabled_libs and enabled_libs.index(FallbackFmha) < enabled_libs.index(
-            FlashInferTrtllmGenFmha
-        ):
+        first_native = next(
+            (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
+        )
+        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
             # A fallback-first policy cannot serve P128 cached prefill safely.
             return
         if not FlashInferTrtllmGenFmha.is_environment_available():
@@ -5439,6 +5442,16 @@ def _strip_language_model_prefix(
     return text_weights, ignored
 
 
+# DEP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4 KV splits on steps
+# whose longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits; the OnlyScore proxy modes
+# are native on SM107), through the family MSA backend's step metadata. Kill switch
+# TRTLLM_M31_DISABLE_DEP2CTX_PROXY_Q128=1.
+_MSA_BACKEND_CLS, _MSA_KV_CACHE_MANAGER_CLS = _msa_engine.backend_classes(
+    None if m31_disabled("DEP2CTX_PROXY_Q128") else PrefillProxyRule(qo_tile=128, kv_splits=4)
+)
+
+
+@PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, attention DP 2 + EP2 experts, text only.
 
@@ -5452,34 +5465,23 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
     video data is refused.
     """
 
-    # The DSpark draft window ships with the context KV in disaggregated serving; the step loop is otherwise the
-    # built-in model's. DEP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4
-    # KV splits on steps whose longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits;
-    # the OnlyScore proxy modes are native on SM107). Kill switch TRTLLM_M31_DISABLE_DEP2CTX_PROXY_Q128=1. The
-    # late-compile detector arms after warmup, as on the generation targets: the server marks ready and logs any
-    # compile after it.
-    # Built for this engine: a requested hook it does not have is classified and dropped (runtime_hooks_compat).
-    runtime_hooks = runtime_hooks_compat.build(
-        dict(
-            sparse_attention=_msa_engine.sparse_attention_classes(),
-            disagg_draft_kv=True,
-            ctx_batch_wait_skip=True,
-            gpu_timestamps=True,
-            # The windowed draft pool's sizing and resize fixes.
-            draft_pool_fixes=True,
-            late_compile_detect=True,
-            # DEP2CTX_BCG_LARGE: the breakable prefill buckets above 4096; the kill switch caps the list at 4096.
-            prefill_capture_extra_num_tokens=_ppr.DEP2CTX_BCG_GRID if _BCG_LARGE else (),
-            prefill_capture_extra_min_top=_BCG_BASE_MAX,
-            prefill_capture_max_num_tokens=None if _BCG_LARGE else _BCG_BASE_MAX,
-            # DEP2CTX_A1_FUSED_IN_BCG: the pointer guard's notes end with the graphs that baked them.
-            prefill_graphs_released=_bcg_graphs_released if _A1_FUSED_IN_BCG else None,
-        ),
-        msa=dict(
-            prefill_proxy_qo_tile=None if m31_disabled("DEP2CTX_PROXY_Q128") else 128,
-            prefill_proxy_kv_splits=None if m31_disabled("DEP2CTX_PROXY_Q128") else 4,
-        ),
-        target=__name__,
+    # The step loop is the built-in model's. The late-compile detector arms after warmup, as on the generation
+    # targets: the server marks ready and logs any compile after it.
+    runtime_hooks = RuntimeHooks(
+        sparse_attention=_msa_engine.sparse_attention_classes(),
+        attention_backend_cls=_MSA_BACKEND_CLS,
+        kv_cache_manager_cls=_MSA_KV_CACHE_MANAGER_CLS,
+        **M31_ENGINE_FEATURES,
+        **M31_CTX_WORKER,
+        # Attention-DP context worker: fabric KV writes to the DEP peers.
+        kv_fabric_write=True,
+        late_compile_detect=True,
+        # DEP2CTX_BCG_LARGE: the breakable prefill buckets above 4096; the kill switch caps the list at 4096.
+        prefill_capture_extra_num_tokens=_ppr.DEP2CTX_BCG_GRID if _BCG_LARGE else (),
+        prefill_capture_extra_min_top=_BCG_BASE_MAX,
+        prefill_capture_max_num_tokens=None if _BCG_LARGE else _BCG_BASE_MAX,
+        # DEP2CTX_A1_FUSED_IN_BCG: the pointer guard's notes end with the graphs that baked them.
+        prefill_graphs_released=_bcg_graphs_released if _A1_FUSED_IN_BCG else None,
     )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
@@ -5495,12 +5497,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
             )
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
         cute_aot.arm()
-        if _A1_FUSED_IN_BCG_REQUESTED and not _A1_FUSED_IN_BCG:
-            logger.info_once(
-                f"{_BCG_PTRS_WHAT} not taken: this engine does not release prefill graphs to the model; stock "
-                "projection under capture",
-                key="dep2ctx_a1_fused_in_bcg",
-            )
         super().__init__(model_config)
         # DEP2CTX_TSEL (#20629 TILE_SELECT): the prefill top-16 select as the tile select, on every layer's MSA indexer.
         _tsel.register(self)
@@ -5569,6 +5565,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
             disabled=m31_disabled,
         )
         logger.info(f"[M3.1 dep2ctx] DEP2CTX_DSPARK_STORE {_dps.engagement(self._dspark_prefill)}")
+        arm_at_load(self)
 
     def load_weights(
         self,

@@ -71,9 +71,13 @@ from __future__ import annotations
 import functools
 import math
 import os
+import time
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -83,8 +87,12 @@ import torch.distributed as dist
 # it is always importable. The provider / shared-workspace helpers used
 # in ``_alloc_symm_provider`` and ``_ensure_local_staging`` ARE inside
 # that gate and therefore stay lazy at the call site.
+from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+    _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
+    _megamoe_ugpu_die_smid_mask,
     megamoe_activation_sf_bytes_per_row,
+    megamoe_before_enqueue,
 )
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
@@ -96,7 +104,7 @@ from ....cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ....model_config import _DEEPSEEK_V4_ARCHITECTURES as _V4_ARCHITECTURES
 from ....model_config import _DEEPSEEK_V41_ARCHITECTURES as _V41_ARCHITECTURES
 from ....model_config import ModelConfig
-from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor
+from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor, get_device_uuid
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -124,10 +132,17 @@ from .shared_expert import (
     mxfp8_quantize_megamoe,
     shared_activation_buffers,
 )
+from .ugpu_weights import (
+    LocalizedAllocationOutOfMemory,
+    LocalizedMegaMoEWeights,
+    localize_megamoe_weights,
+)
+
+if TYPE_CHECKING:
+    from ....custom_ops.router_logit_partials import RouterLogitPartials
 
 if IS_CUTLASS_DSL_AVAILABLE:
-    from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
-    from ....moe.kernels.blackwell.megamoe_stage_inputs import stage_megamoe_inputs
+    from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route, dsv4_route_nvfp4_quant
 
 __all__ = [
     "MegaMoECuteDsl",
@@ -135,6 +150,7 @@ __all__ = [
     "MegaMoECuteDslWeightView",
     "TrtllmCutedslMegaMoeNvfp4Impl",
     "is_megamoe_cute_dsl_runtime_available",
+    "tune_megamoe_adaptive_buckets",
 ]
 
 
@@ -163,6 +179,19 @@ _RUNTIME_PROBE_CACHE: Dict[int, Union[bool, str]] = {}
 
 _MEGAMOE_PRIME_LADDER = os.environ.get("MEGAMOE_PRIME_LADDER", "1") == "1"
 _MEGAMOE_PRIMED_LADDERS: set = set()
+_MEGAMOE_TUNED_LADDERS: ContextVar[Optional[set]] = ContextVar(
+    "megamoe_tuned_ladders", default=None
+)
+
+
+@contextmanager
+def tune_megamoe_adaptive_buckets() -> Iterator[None]:
+    """Prime each dynamic EPLB ladder once in the current native tuning pass."""
+    token = _MEGAMOE_TUNED_LADDERS.set(set())
+    try:
+        yield
+    finally:
+        _MEGAMOE_TUNED_LADDERS.reset(token)
 
 
 def is_megamoe_cute_dsl_runtime_available() -> Tuple[bool, Optional[str]]:
@@ -345,6 +374,29 @@ def _replica_slots(table: torch.Tensor, expert_ids: torch.Tensor, num_experts: i
     return table[num_experts + (meta & 0xFFFF) + copy].to(torch.int32)
 
 
+class _QuantizedRows(NamedTuple):
+    """The activation rows a quantization wrote into a bucket's staging for the next run_moe: the
+    views it returned, the staging they view, and their row count. A run_moe given these very
+    views needs no storage check."""
+
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    activation: torch.Tensor
+    rows: int
+
+
+def _is_staging_view(view: torch.Tensor, staging: torch.Tensor, rows: int) -> bool:
+    """The bucket owns the complete row view, including an empty view with a zero data pointer."""
+    return (
+        view.shape == (rows, *staging.shape[1:])
+        and view.stride() == staging.stride()
+        and view.dtype == staging.dtype
+        and view.device == staging.device
+        and view.storage_offset() == staging.storage_offset()
+        and view.untyped_storage().data_ptr() == staging.untyped_storage().data_ptr()
+    )
+
+
 @functools.cache
 def _fp4_quantize_has_sm_budget() -> bool:
     if hasattr(torch.ops.trtllm.fp4_quantize, "sm_budget"):
@@ -397,6 +449,31 @@ class MegaMoECuteDslWeightView:
     # (slots,) fp32; FC1-output (= FC2-input) NVFP4 quant norm_const, one
     # reciprocal raw w2.input_scale per local expert slot.
     fc1_norm_const: torch.Tensor
+
+
+class MegaMoeRouteStaging(NamedTuple):
+    """The route staging of one bucket a caller may fill in place of ``run_moe``
+    (:meth:`MegaMoECuteDsl.route_staging`)."""
+
+    topk_idx: torch.Tensor
+    """``[bucket, top_k]`` slot ids in the kernel's index dtype; -1 past the live rows."""
+    topk_weights: torch.Tensor
+    """``[bucket, top_k]`` float32 gate weights; 0 past the live rows."""
+    bucket: int
+    live_row_word: Optional[torch.Tensor]
+    """The forward's live-row word (``moe/live_rows.py``) when the bucket's kernel drops the rows
+    of padding requests, else None: the rows the staging keeps, and the statistics count."""
+
+
+@dataclass(frozen=True)
+class _StagingKey:
+    """Key of one local staging set (``_ensure_local_staging``)."""
+
+    max_T: int
+    top_k: int
+    hidden: int
+    device: str
+    output_dtype: torch.dtype
 
 
 @dataclass(frozen=True)
@@ -465,6 +542,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         allocated (e.g. ``torch.distributed`` not initialised).
     """
 
+    # MoEDecodeOptions.sm103_lowm_route_quant, set in __init__.
+    _sm103_lowm_route_quant: bool = False
+    # The home slots a layer whose balancer is detached launches on (serve_home_slots); None: every
+    # slot. A class default, so a model's subclass that sets its state without ``__init__`` has it.
+    _home_slots: Optional[int] = None
+
     descriptor = MoEImplDescriptor(
         identity=MoEImplId("trtllm", "cutedsl", "mega_moe", "nvfp4"),
         # Kernel owns dispatch + GEMM1 + SwiGLU + GEMM2 + combine via the
@@ -477,6 +560,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         capabilities=MoEStaticCapability(
             supports_eplb=True,
             supports_per_layer_dynamic_eplb=True,
+            supports_adaptive_eplb=True,
         ),
         doc="MegaMoE CuteDSL fused NVFP4 kernels: NVFP4 weights and activations, SM100/103/107.",
     )
@@ -488,6 +572,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     capabilities = descriptor.capabilities
 
     input_requirement = descriptor.input_requirement
+
+    # run_moe issues MoERunContext.before_launch itself: after staging and
+    # before the kernel, bucket priming included.
+    takes_before_launch = True
 
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
@@ -502,6 +590,21 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # Legal combine wire formats; must stay in sync with
     # ``CombineFormat.parse`` in the kernel package's token_comm.py.
     _SUPPORTED_COMBINE_FORMATS = frozenset({"bf16", "32e4m3xe8m0", "16e2m1xbf16"})
+    # Opt-in uGPU localization (MEGAMOE_UGPU_LAYOUT): the packed bank that
+    # moves into die-local VMM memory. The VMM owner lives until
+    # release_ugpu_localized_weights(), which the engine calls once its CUDA graphs
+    # are released, because a captured graph may still use the memory.
+    _UGPU_PACKED_PARAMS = (
+        "mega_fc1_weight",
+        "mega_fc1_weight_sf",
+        "mega_fc2_weight",
+        "mega_fc2_weight_sf",
+    )
+    _ugpu_weight_layout: str = "none"
+    _ugpu_weight_owner: Optional[LocalizedMegaMoEWeights] = None
+    # Subclasses that launch the kernels or size the providers themselves set this to
+    # False: they would read the localized bank with the standard layout.
+    _supports_ugpu_localization: bool = True
 
     # ------------------------------------------------------------------
     # Capability gating
@@ -663,6 +766,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
         self.apply_router_weight_on_input = apply_router_weight_on_input
 
+        from ..impl_contract import MoEDecodeOptions
+
+        self._sm103_lowm_route_quant = MoEDecodeOptions.of(
+            model_config.extra_attrs
+        ).sm103_lowm_route_quant
+
         # DeepSeek V4 and V4.1 apply routing weights before FC2 input quantization.
         architectures = getattr(model_config.pretrained_config, "architectures", None) or ()
         self.apply_topk_in_fc1 = any(
@@ -688,6 +797,21 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # (bench-only knob; default OFF so serving warmup never pays the
         # MERGE lockstep sweep). Must be set identically on ALL ranks (it
         # gates collective tuning behavior).
+        # Layer-wise benchmark arms (load balancer off, per-layer dynamic EPLB, perfect router)
+        # compare only with the knob on in every arm: without it MegaMoE keeps its untuned
+        # default, and the warmup is what offers token-tile readiness to load-balanced layers.
+        # Share TLLM_AUTOTUNER_CACHE_PATH between the arms and keep one MEGAMOE_COMBINE_FORMAT
+        # on all of them: the tuned tactic depends on the combine format. Kimi K3 NVFP4 (896
+        # experts, so three helper slots per rank at DEP16 are num_slots 944), in
+        # examples/layer_wise_benchmarks:
+        #   NP=16 ./mpi_launch.sh -x MEGAMOE_COMBINE_FORMAT=16e2m1xbf16 \
+        #     -x MEGAMOE_TACTIC_AUTOTUNE=1 ./run.sh config_ctx.yaml --model $K3_NVFP4 \
+        #     --load-format AUTO --layer-indices 4,5,6,7 --tokens-per-block 64 --batch-size 1 \
+        #     --seq-len-q 8192 --moe-backend MEGAMOE_CUTEDSL --balance-method NotModified \
+        #     --moe-load-balancer eplb_per_layer_dynamic.yaml
+        # The harness's random hidden states route K3 far less evenly than text does (about
+        # 40% of the rows go to 8 experts), which the load balancer levels across ranks, not
+        # within one.
         self.tactic_autotune = os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1"
 
         # The FP8 shared expert runs inside the fused kernel once fuse_shared_expert succeeds.
@@ -703,6 +827,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._shared_expert: Optional[dict] = None
         # (launch bucket, live tokens) of the last MXFP8 quantization of the shared expert's input.
         self._shared_quantized: Optional[Tuple[int, int]] = None
+        # The fused shared expert's output that a calibration launch allocated before its vote.
+        self._prepared_shared_output: Optional[torch.Tensor] = None
 
         # Buffer sizing. MoE layers execute serially per forward; one pool
         # sized to the worst-case per-rank tokens covers every layer. The
@@ -730,16 +856,31 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # Launch buffers per (bucket, top_k, hidden, device, dtype, inference mode).
         self._launch_buffers: Dict[Tuple, _MegaMoeBuffers] = {}
         self._genphase_direct_input_buckets: set[int] = set()
+        # Buckets whose kernel masks routes with an invalid expert in its top-k reduce: their
+        # staging drops the rows of the forward's padding requests (moe/live_rows.py).
+        self._padding_drop_buckets: set[int] = set()
+        # Buckets whose kernel's dispatch router maps and counts an adaptive balancer's routes.
+        self._adaptive_router_buckets: set[int] = set()
         # Lockstep per-chunk cross-rank max for the NEXT run_moe (set via
         # ``set_adaptive_launch_tokens``); ``None`` -> full bucket.
         self._active_launch_max_tokens: Optional[int] = None
+        self._active_launch_output_dtype: Optional[torch.dtype] = None
+        # (routes view or None, bucket route staging) handed out to the next run_moe.
+        self._handed_out_route_staging: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # Active single-chunk deferred BF16 top-k reduce capture slot, set by
+        # ``defer_bf16_topk_reduce()``.
+        self._pending_unreduced_slot: Optional[List[Any]] = None
         # (bucket ids buffer, ids, weights, x, x_sf) written by the last fused route+quant launch.
         self._prestaged: Optional[Tuple[torch.Tensor, ...]] = None
+        # An adaptive balancer's route for the next launch, which its dispatch router maps and counts.
+        self._adaptive_route_launch: Optional[tuple] = None
         # Expert -> slot table of a static placement (built in create_weights), with copies a
         # ``replica_slot_table``, and its slot -> expert assignments.
         self._slot_of_expert: Optional[torch.Tensor] = None
         self._expert_of_slot: Optional[torch.Tensor] = None
         self._replicated = False
+        # The rows that ``quantize_input`` (or a fused staging) quantized into for the NEXT run_moe.
+        self._quantized_into: Optional[_QuantizedRows] = None
 
         # Resolve EP ProcessGroup at construction. Resolving at forward
         # time would be collective on a non-synchronous call stack and
@@ -789,9 +930,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._weights_loaded = False
         self._weights_created = False
         self.quant_method = None
-        # Per-instance staging cache (key -> {tensor name: tensor}); see
-        # ``_stage_inputs`` for the always-pad-to-max_T launch contract.
-        self._local_staging_cache: Dict[Tuple, Dict[str, torch.Tensor]] = {}
+        # Per-instance staging cache (key -> {tensor name: tensor}), one
+        # staging set per bucket max_T; ``_stage_inputs`` keeps the
+        # always-pad-to-max_T launch contract on every launch.
+        self._local_staging_cache: Dict[_StagingKey, Dict[str, torch.Tensor]] = {}
+        self._parent_graph_bucket: Optional[int] = None
         if not model_config.skip_create_weights_in_init:
             self.create_weights()
 
@@ -807,6 +950,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         without one, M is H. Only the seven live kernel planes, symmetric
         workspace, and launch geometry use this wider axis.
         """
+        if self._home_slots is not None:  # serve_home_slots
+            return self._home_slots
         resident_experts = int(self.expert_size_per_partition)
         layer_load_balancer = self.layer_load_balancer
         if layer_load_balancer is None or not layer_load_balancer.produces_replica_plan:
@@ -880,15 +1025,517 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             f"reduce the per-rank chunk."
         )
 
-    def set_adaptive_launch_tokens(self, chunk_max_tokens: Optional[int]) -> None:
+    def set_adaptive_launch_tokens(
+        self, chunk_max_tokens: Optional[int], *, output_dtype: Optional[torch.dtype] = None
+    ) -> None:
         """Scheduler hook: record the lockstep per-chunk cross-rank max token
         count for the next ``run_moe``.
 
         MUST be ``max(all_rank_num_tokens)`` for the chunk (rank-identical) so
         all ranks select the same bucket; ``None`` -> full bucket. Consumed
-        and reset by the next ``_run_moe``.
+        and reset by the next ``_run_moe``. Set it before ``quantize_input``:
+        with the hint set, ``quantize_input`` may quantize into that bucket's
+        staging.
+        Supply ``output_dtype`` for direct preparation; otherwise preparation uses ordinary
+        tensors because the next launch's staging is not yet identified.
         """
         self._active_launch_max_tokens = chunk_max_tokens
+        self._active_launch_output_dtype = output_dtype
+
+    def _take_launch_preparation(self) -> Tuple[int, Optional[_QuantizedRows]]:
+        """The bucket of this launch and the rows ``quantize_input`` staged for it.
+
+        Every ``_run_moe`` path takes these first, which consumes the bucket hint, the output dtype
+        that lets ``quantize_input`` stage into that bucket, and the staged-rows record, so none
+        of them outlives its launch. Un-hinted callers get the full bucket.
+        """
+        launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
+        self._active_launch_max_tokens = None
+        self._active_launch_output_dtype = None
+        quantized_into, self._quantized_into = self._quantized_into, None
+        return launch_max_T, quantized_into
+
+    def _drop_launch_preparation(self) -> None:
+        """Forget what the host part of a launch that did not run left for its ``run_moe``: the
+        bucket hint and output dtype, the route hand-out, the staged rows. A failed calibration
+        launch thus leaves the next forward's checks as they are, which would otherwise hold a
+        hand-out it never took against its own routes."""
+        self._active_launch_max_tokens = self._active_launch_output_dtype = None
+        self._quantized_into = self._prestaged = self._shared_quantized = None
+        self._handed_out_route_staging = self._prepared_shared_output = None
+
+    def _may_read_inputs_in_place(self, num_tokens: int, bucket: int) -> bool:
+        """Whether a launch of ``num_tokens`` rows into ``bucket`` may read its inputs where they
+        are (an exact-size generation-phase bucket across ranks) instead of staging them.
+
+        This is the bucket half of the rule: ``_run_moe`` also requires the inputs' shapes and
+        contiguity to match the bucket's buffers, so False means "staged", not True "not staged".
+        """
+        return (
+            self.ep_size > 1
+            and not self.tactic_autotune
+            and num_tokens == bucket
+            and bucket in self._genphase_direct_input_buckets
+        )
+
+    def route_staging(
+        self, num_tokens: int, top_k: int, device: torch.device
+    ) -> Optional[MegaMoeRouteStaging]:
+        """The index and weight staging of the bucket the next ``run_moe`` selects, for a
+        load balancer that writes slot ids and gate weights straight into it.
+
+        The bucket is the one ``set_adaptive_launch_tokens`` hinted (so the hint precedes the
+        route). The caller writes rows ``[0, num_tokens)`` as ``trtllm::megamoe_stage_routes``
+        stages them under the returned ``live_row_word``: the slots and float32 gate weights of
+        the live rows, -1 and 0 in the rows of padding requests and in rows ``[num_tokens,
+        bucket)``. It then passes ``topk_idx[:num_tokens]`` as the run's
+        ``token_selected_experts``: ``run_moe`` recognises its own staging by address and does
+        not stage the routes again. Returns None when that ``run_moe`` does not stage routes (no
+        hint yet, tactic autotuning, a bucket whose inputs are read in place, buffers not built);
+        the caller then routes into a tensor of its own.
+        """
+        if top_k != self.routing_method.experts_per_token:
+            return None
+        bufs = self._staging_of_next_run(num_tokens, device)
+        if bufs is None:
+            return None
+        bucket = bufs.topk_idx_local.shape[0]
+        # run_moe takes routes found in this staging only after this hand-out (whose caller
+        # writes the gate weights beside the slots): _routes_staged.
+        self._handed_out_route_staging = (None, bufs.topk_idx_local)
+        word = live_rows.current_word(device) if bucket in self._padding_drop_buckets else None
+        return MegaMoeRouteStaging(bufs.topk_idx_local, bufs.topk_weights, bucket, word)
+
+    def route_live_row_word(self, num_tokens: int, device: torch.device) -> Optional[torch.Tensor]:
+        """The live-row word under which a load balancer's route of ``num_tokens`` rows counts them
+        when :meth:`route_staging` gave it no staging (tactic autotuning, a bucket whose inputs are
+        read in place, no output dtype yet): the forward's word where the next ``run_moe``'s bucket
+        drops the rows of padding requests, as the kernel will, else None (every row counts)."""
+        bucket = self._select_launch_max_tokens(self._active_launch_max_tokens)
+        if num_tokens > bucket or bucket not in self._padding_drop_buckets:
+            return None
+        return live_rows.current_word(device)
+
+    def _routes_staged(
+        self,
+        bufs: "_MegaMoeBuffers",
+        topk_idx: torch.Tensor,
+        num_tokens: int,
+        top_k: int,
+        replica_plan: Optional[object],
+    ) -> bool:
+        """Whether the routes of this launch are the live rows of the bucket's index staging, written
+        by a caller of :meth:`route_staging` together with the gate weights beside them.
+
+        The launch then reads both from the staging, so routes found there without that hand-out
+        (gate weights possibly stale) and routes a replica plan would rewrite are refused."""
+        handed_out, self._handed_out_route_staging = self._handed_out_route_staging, None
+        # The view the one-launch staging returned, handed on as is, needs no storage check.
+        staged = (
+            handed_out is not None
+            and topk_idx is handed_out[0]
+            and handed_out[1] is bufs.topk_idx_local
+        ) or (
+            _is_staging_view(topk_idx, bufs.topk_idx_local, num_tokens)
+            and topk_idx.shape == (num_tokens, top_k)
+        )
+        if not staged:
+            if handed_out is not None:
+                raise ValueError(
+                    "routes from route_staging must retain the bucket's row-view identity"
+                )
+            return False
+        if handed_out is None or (
+            handed_out[1] is not bufs.topk_idx_local
+            and handed_out[1].data_ptr() != bufs.topk_idx_local.data_ptr()
+        ):
+            raise ValueError(
+                "routes in the MegaMoE route staging must come from route_staging, which writes "
+                "the gate weights beside them"
+            )
+        if replica_plan is not None:
+            raise ValueError(
+                "routes in the MegaMoE route staging cannot also follow a replica plan"
+            )
+        return True
+
+    def _staging_of_next_run(self, num_tokens: int, device) -> Optional[_MegaMoeBuffers]:
+        """The buffers the next ``run_moe`` stages ``num_tokens`` rows on ``device`` into.
+
+        Without a bucket hint (EP1, attention TP) the next run launches the full bucket on every
+        rank, so that bucket's staging is the one. None when ``quantize_input`` should not write
+        into the staging: tactic autotuning, a bucket whose inputs may be read in place, or a
+        staging set not built yet.
+        """
+        if self.tactic_autotune or not self._weights_created:
+            return None
+        bucket = self._select_launch_max_tokens(self._active_launch_max_tokens)
+        if num_tokens > bucket or self._may_read_inputs_in_place(num_tokens, bucket):
+            return None
+        output_dtype = self._active_launch_output_dtype
+        if output_dtype is None:
+            return None  # The next launch's output buffer, and hence staging, is not known.
+        key = _StagingKey(
+            bucket,
+            self.routing_method.experts_per_token,
+            self.hidden_size,
+            str(device),
+            output_dtype,
+        )
+        if key not in self._local_staging_cache:
+            return None
+        return self._acquire_buffers(
+            top_k=key.top_k,
+            hidden=key.hidden,
+            device=device,
+            output_dtype=key.output_dtype,
+            launch_max_T=bucket,
+        )
+
+    def supports_deferred_bf16_topk_reduce(self, num_tokens: int) -> bool:
+        """Whether a single-chunk launch of ``num_tokens`` rows can expose its unreduced BF16
+        combine plane for a downstream mHC split boundary to fold."""
+        if (
+            self.combine_format != "bf16"
+            or num_tokens <= 0
+            or num_tokens > self.max_num_tokens
+            or torch.compiler.is_compiling()
+            or AutoTuner.get().is_tuning_mode
+        ):
+            return False
+        try:
+            launch_max_T = self._select_launch_max_tokens(num_tokens)
+        except RuntimeError:
+            return False
+        return not self._use_in_kernel_fc2_reduce(launch_max_T)
+
+    @contextmanager
+    def defer_bf16_topk_reduce(self) -> Iterator[List[Any]]:
+        """Scope one single-chunk BF16 MegaMoE forward to skip standalone top-k reduce and return
+        the borrowed :class:`MegaMoEUnreducedBF16` view in the yielded one-element list."""
+        slot: List[Any] = [None]
+        prev = self._pending_unreduced_slot
+        self._pending_unreduced_slot = slot
+        try:
+            yield slot
+        finally:
+            self._pending_unreduced_slot = prev
+
+    # ------------------------------------------------------------------
+    # Adaptive EPLB backend methods (``supports_adaptive_eplb``)
+    # ------------------------------------------------------------------
+    # The MNNVL memory the slot parameters point into once adaptive EPLB moved them.
+    adaptive_eplb_block: Optional[object] = None
+
+    @property
+    def slot_id_dtype(self) -> torch.dtype:
+        """The integer dtype the kernel reads slot ids in."""
+        return self._topk_idx_dtype
+
+    def slot_weight_planes(self) -> List[Tuple[str, int]]:
+        """Names and byte alignments of the live weight planes, whose leading axis is the slot.
+
+        A load balancer that moves expert weights between ranks relocates these parameters whole;
+        each must start at a multiple of its alignment. Raises ``ValueError`` when a parameter is
+        not the plane the quant method declares.
+        """
+        spec = self.quant_method.live_weight_plane_spec(self)
+        slots = int(self.compute_slot_count)
+        planes = []
+        for plane in spec.planes:
+            shape, stride, dtype_name, _, storage_alignment = plane.storage_metadata(slots)
+            param = self.get_parameter(plane.name)
+            declared = (getattr(torch, dtype_name), tuple(shape), tuple(stride))
+            if (param.dtype, tuple(param.shape), tuple(param.stride())) != declared:
+                raise ValueError(
+                    f"MoE layer {self.layer_idx}, plane {plane.name!r}: the parameter is not the "
+                    "plane the quant method declares"
+                )
+            kernel_alignment = plane.kernel_metadata(slots)[-1]
+            alignment = math.lcm(int(plane.alignment), storage_alignment, kernel_alignment)
+            planes.append((plane.name, alignment))
+        return planes
+
+    def check_weights_movable(self) -> None:
+        """Raise once the kernel holds views of the weight planes (after its first launch)."""
+        if self._cute_weight_cache:
+            raise RuntimeError(
+                f"MoE layer {self.layer_idx} has launched its kernel: its cute weight views "
+                "hold the current plane addresses, so its planes can no longer move"
+            )
+
+    def decode_time_model(
+        self, expert_bytes: int, rates: Tuple[float, float], *, tile_rows: int
+    ) -> Dict[str, float]:
+        """Parameters of the decode kernels' time model at ``rates`` (``policy.TimeModel``).
+
+        A slot that receives rows streams its expert's ``expert_bytes`` once, at ``rates[0]``
+        bytes/s; a row costs its FC1 and FC2 FLOPs at ``rates[1]`` FLOP/s; every tile of
+        ``tile_rows`` rows (the token tile of the bucket's tactic, ``megamoe_token_tile_rows``) of a slot
+        beyond its first costs a tile of rows, and every such tile of the GPU's busiest slot half a
+        tile more, the serial tail of that slot. Only this structure is the backend's: the rates,
+        the scale and the read cost per slot come from a calibration on the GPU.
+        """
+        bandwidth, peak = rates
+        inner = int(self.expand_intermediate_size_per_partition) + int(
+            self.intermediate_size_per_partition
+        )
+        row_us = 2.0 * self.hidden_size * inner / peak * 1e6
+        return dict(
+            per_active_slot_us=expert_bytes / bandwidth * 1e6,
+            per_extra_tile_us=tile_rows * row_us,
+            per_row_us=row_us,
+            hot_slot_extra_tile_us=tile_rows / 2 * row_us,
+            scale=1.0,
+            tile_rows=int(tile_rows),
+        )
+
+    def _decode_tactic(self, tokens: int) -> Optional[Tuple]:
+        """The tactic of a decode step of ``tokens`` tokens per GPU: the one its bucket's last
+        launch ran, else the default tables', found without a launch; None when the autotuner
+        picks it and no launch has resolved it yet."""
+        from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+        max_t = self._select_launch_max_tokens(tokens)
+        top_k = int(self.routing_method.experts_per_token)
+        key = op.megamoe_launch_key(
+            self.ep_size,
+            top_k,
+            self.compute_slot_count,
+            self.hidden_size,
+            self.intermediate_size_per_partition,
+            max_t,
+            self.combine_format,
+        )
+        launched = op._MEGAMOE_LAUNCHED_TACTICS.get(key)
+        if launched is not None or self.tactic_autotune:
+            self._decode_tactic_source = "a launch" if launched is not None else "no launch yet"
+            return launched
+        self._decode_tactic_source = "the default tables, no launch yet"
+        return op._default_megamoe_tactic_for_problem(
+            sm_version=get_sm_version(),
+            max_tokens_per_rank=max_t,
+            num_tokens=tokens,
+            apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
+            in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_t),
+            combine_format=self.combine_format,
+        )
+
+    def record_decode_launches(self, on: bool) -> None:
+        """Have the MegaMoE launches note the tactic each runs (``on``), which :meth:`_decode_tactic`
+        reads, or stop; off by default, so a launch notes nothing."""
+        from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+        op.record_megamoe_launched_tactics(on)
+
+    def decode_calibration_identity(self, tokens: List[int]) -> Dict[str, object]:
+        """What a calibration of :meth:`decode_time_model` holds for: the kernels' geometry and
+        combine format, and per decode step of each of ``tokens`` tokens per GPU its launch bucket,
+        its tactic (:meth:`_decode_tactic`; ``autotune`` while unresolved) and that tactic's token
+        tile rows (``megamoe_token_tile_rows``: the MMA tile's N times the cluster's N; None while
+        unresolved), and the launch buckets of the ladder (``launch_ladder``), which tell the kernel
+        of a launch of any size. A bucket of more tokens than the largest launch takes runs in no
+        single launch: it has none of them."""
+        from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+        tactics, buckets, tiles = {}, {}, {}
+        for t in tokens:
+            try:
+                buckets[str(int(t))] = int(self._select_launch_max_tokens(int(t)))
+            except RuntimeError:
+                continue
+            tactic = self._decode_tactic(int(t))
+            tactics[str(int(t))] = "autotune" if tactic is None else repr(tactic)
+            tiles[str(int(t))] = None if tactic is None else op.megamoe_token_tile_rows(tactic)
+            chooser = "the autotuner" if self.tactic_autotune else "the default tables"
+            logger.info(
+                f"MegaMoE decode bucket of {t} tokens: tile rows {tiles[str(int(t))]}, tactic of "
+                f"{chooser} from {self._decode_tactic_source}"
+            )
+        identity = dict(
+            backend=type(self).__name__,
+            combine_format=self.combine_format,
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size_per_partition),
+            expand_intermediate_size=int(self.expand_intermediate_size_per_partition),
+            num_experts=int(self.num_experts),
+            top_k=int(self.routing_method.experts_per_token),
+            # The fused FP8 shared expert's kernel variant (the op's unique_id; not its tactic key).
+            shared_expert=None
+            if self._shared_expert is None
+            else [self._shared_expert[k] for k in ("intermediate_size", "gate_up_clamp")],
+            tactics=tactics,
+            launch_buckets=buckets,
+            launch_ladder=[int(bucket) for bucket in self._maxt_buckets],
+            tile_rows=tiles,
+        )
+        # The SM107 plain-TMA SF transport (opt-in; the op's unique_id) is another kernel of the
+        # buckets that take it: named only when one does, so other runs keep their identity.
+        plain = [
+            bucket
+            for bucket in sorted(set(buckets.values()))
+            if get_sm_version() == 107
+            and op._sm107_genphase_sf_plain_transport(self.ep_size, bucket, self.hidden_size)
+        ]
+        if plain:
+            identity["sf_plain_transport"] = plain
+        return identity
+
+    def time_decode_steps(
+        self, tokens: int, steps: List[Callable[[], torch.Tensor]], *, warmup: int, iters: int
+    ) -> Tuple[List[float], float]:
+        """Microseconds per launch of a decode step of ``tokens`` tokens per GPU, per step of
+        ``steps``, and the host microseconds one launch takes to enqueue. Collective over EP.
+
+        A step returns the slot ids (``[tokens, top_k]``) of its launch once the bucket hint is set,
+        as forced routes or through a route op writing :meth:`route_staging`. Each step's launches
+        (hint, routes, ``quantize_input``, ``run_moe`` on a fixed activation) run eagerly: a device
+        sleep covering their enqueue, ``warmup`` launches, then ``iters`` launches between two
+        events. They read the weights and write only this layer's staging and workspaces, which every
+        forward rewrites; the caller times every rank in the same order.
+        """
+        time_steps = self.prepare_time_decode_steps(tokens, self.max_sm_clock_mhz())
+        return time_steps(steps, warmup=warmup, iters=iters)
+
+    @staticmethod
+    def max_sm_clock_mhz() -> int:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(torch.cuda.current_device()))
+            return pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
+        finally:
+            pynvml.nvmlShutdown()
+
+    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
+        """Prepare one phase's seeded activation and scales without launching a collective, and
+        return its ``time_steps(steps, *, warmup, iters, agree=None, probes=None)``."""
+        device = torch.device("cuda", torch.cuda.current_device())
+        top_k = int(self.routing_method.experts_per_token)
+        generator = torch.Generator(device=device)
+        generator.manual_seed(int(self.ep_rank))
+        x = torch.randn((tokens, self.hidden_size), generator=generator, device=device)
+        x = x.to(torch.bfloat16)
+        scales = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+        dtype = self.dtype or torch.bfloat16
+
+        def launch(step: Callable[[], torch.Tensor], agree: Optional[Callable] = None) -> None:
+            self._calibration_launch(tokens, x, scales, dtype, step, agree)
+
+        @torch.inference_mode()
+        def time_steps(steps, *, warmup, iters, agree=None, probes=None):
+            return self._time_decode_launches(
+                launch, steps, warmup, iters, sm_clock_mhz, agree=agree, probes=probes
+            )
+
+        return time_steps
+
+    def _calibration_launch(
+        self,
+        tokens: int,
+        x: torch.Tensor,
+        scales: torch.Tensor,
+        dtype: torch.dtype,
+        step: Callable[[], torch.Tensor],
+        agree: Optional[Callable] = None,
+    ) -> None:
+        """One launch of a calibration step: its host part (bucket hint, the step's routes,
+        ``quantize_input``), then ``run_moe``. With ``agree``, every rank votes once per launch,
+        which raises on every rank if any rank failed: a host part's error instead of launching;
+        else at the launch's last host step before the enqueue (``megamoe_before_enqueue``: after the
+        staging, conversions and allocations of ``run_moe`` and the op's runner build and compile),
+        or a launch's error before it, after the launch. None enters the collective kernel alone. A
+        launch that raises drops what its host part left."""
+        try:
+            self.set_adaptive_launch_tokens(tokens, output_dtype=dtype)
+            failure = None
+            try:
+                ids = step()
+                x_fp4, x_sf = self.quantize_input(x)
+                if self._shared_expert is not None and tokens > 0:  # the fused launch's output
+                    bucket = self._select_launch_max_tokens(tokens)
+                    bufs = self._acquire_buffers(
+                        top_k=ids.shape[-1],
+                        hidden=self.hidden_size,
+                        device=x.device,
+                        output_dtype=dtype,
+                        launch_max_T=bucket,
+                    )
+                    self._prepared_shared_output = self._shared_expert_output(
+                        tokens, bucket, bufs.combine_output
+                    )
+            except Exception as error:  # noqa: BLE001 - voted when agree is given
+                failure = error
+            if failure is not None:
+                if agree is not None:
+                    agree(failure)
+                raise failure
+            context = MoERunContext(
+                token_selected_experts=ids,
+                token_final_scales=scales,
+                x=x_fp4,
+                x_sf=x_sf,
+                output_dtype=dtype,
+            )
+            if agree is None:
+                self.run_moe(context)
+                return
+            voted = []
+
+            def vote(error):  # once per launch, on every rank
+                if not voted:
+                    voted.append(error)
+                    agree(error)
+
+            try:
+                with megamoe_before_enqueue(lambda: vote(None)):
+                    self.run_moe(context)
+            except Exception as error:  # noqa: BLE001 - a failure before the enqueue is voted
+                vote(error)
+                raise
+            vote(None)  # a launch that enqueued no kernel
+        except BaseException:
+            self._drop_launch_preparation()
+            raise
+
+    @staticmethod
+    def _time_decode_launches(
+        launch: Callable,
+        steps: List[Callable],
+        warmup: int,
+        iters: int,
+        sm_clock_mhz: int,
+        *,
+        agree: Optional[Callable] = None,
+        probes: Optional[List[Callable]] = None,
+    ) -> Tuple[List[float], float]:
+        # Untimed launches that build the bucket's staging before the host time is taken: the
+        # first step, or the caller's probes, each with its host part voted by ``agree``.
+        for step in probes or steps[:1]:
+            launch(step, agree)
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        for _ in range(warmup + iters):  # these and the timed launches vote too, outside the events
+            launch(steps[0], agree)
+        host_us = (time.perf_counter() - start) * 1e6 / (warmup + iters)
+        torch.cuda.synchronize()
+        # Twice the enqueue time at the highest clock: the launches queue up behind the sleep.
+        cycles = int(2 * host_us * (warmup + iters) * sm_clock_mhz)
+        events = []
+        for step in steps:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+            torch.cuda._sleep(cycles)
+            for _ in range(warmup):
+                launch(step, agree)
+            start_event.record()
+            for _ in range(iters):
+                launch(step, agree)
+            end_event.record()
+            events.append((start_event, end_event))
+        torch.cuda.synchronize()
+        return [a.elapsed_time(b) * 1e3 / iters for a, b in events], host_us
 
     def _supports_load_balancer(self) -> bool:
         # Both static and dynamic EPLB are supported: the four MegaMoE-
@@ -1076,6 +1723,94 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # ------------------------------------------------------------------
     # Weight lifecycle
     # ------------------------------------------------------------------
+    def _configure_ugpu_localization(self, layout: str) -> None:
+        """Select a die-aware weight layout before any weights or providers exist."""
+        if self._weights_created or self._ugpu_weight_layout != "none":
+            raise RuntimeError("Configure uGPU localization once, before create_weights")
+        if layout not in ("expert_half", "n_split"):
+            raise ValueError(f"MEGAMOE_UGPU_LAYOUT must be expert_half or n_split, got {layout!r}")
+        if not self._supports_ugpu_localization:
+            raise ValueError(
+                f"MEGAMOE_UGPU_LAYOUT={layout} is not supported by {type(self).__name__}; unset it"
+            )
+        if get_sm_version() != 107 or (self.dtype or torch.bfloat16) != torch.bfloat16:
+            raise ValueError(f"MEGAMOE_UGPU_LAYOUT={layout} requires SM107 and BF16 output")
+        if self.combine_format != "bf16" or self.tactic_autotune:
+            raise ValueError(
+                f"MEGAMOE_UGPU_LAYOUT={layout} requires BF16 combine and fixed tactics"
+            )
+        if self.layer_load_balancer is not None or self.ep_size == 1:
+            raise ValueError(
+                f"MEGAMOE_UGPU_LAYOUT={layout} requires static experts and ep_size > 1"
+            )
+        if (
+            layout == "expert_half"
+            and max(self._maxt_buckets) > _SM107_GENPHASE_MAX_TOKENS_PER_RANK
+        ):
+            # Above the generation-phase buckets the generic kernel claims experts in index
+            # order, so with each half of the experts on one die it streams one die's HBM
+            # at a time (up to ~28% slower MoE at 2K tokens/rank on VR200).
+            logger.warning_once(
+                "MEGAMOE_UGPU_LAYOUT=expert_half speeds up MoE steps of at most "
+                f"{_SM107_GENPHASE_MAX_TOKENS_PER_RANK} tokens per rank, but slows larger ones "
+                "(prefill, chunked context) by up to ~28%. Prefer it for decode-only workers; "
+                "use n_split where the model's shapes allow it.",
+                key="megamoe_ugpu_expert_half_prefill",
+            )
+        self._ugpu_weight_layout = layout
+
+    def _install_ugpu_localized_weights(self) -> None:
+        """Move this layer's packed bank into die-local VMM memory, once."""
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Install localized MegaMoE weights before CUDA graph capture")
+        # Map the SM dies now (when the CuTe DSL cannot read them), before any graph capture
+        # builds the die-aware kernel; the result is cached per device.
+        _megamoe_ugpu_die_smid_mask()
+        originals = {name: self._parameters[name] for name in self._UGPU_PACKED_PARAMS}
+        # The die-local bank comes from the driver, while the banks it replaced on earlier
+        # layers sit freed in PyTorch's caching allocator. When cuMemCreate runs out, return them
+        # to the driver and retry once. The device-wide free count cannot predict this (a
+        # 3.3 GiB bank failed with 5.5 GiB free), and loads that fit keep the single
+        # empty_cache() the model loader runs after the post-load walk.
+        try:
+            owner = localize_megamoe_weights(*originals.values(), mode=self._ugpu_weight_layout)
+        except LocalizedAllocationOutOfMemory:
+            torch.cuda.empty_cache()
+            owner = localize_megamoe_weights(*originals.values(), mode=self._ugpu_weight_layout)
+        committed = False
+        try:
+            aliases = (owner.fc1_weight, owner.fc1_weight_sf, owner.fc2_weight, owner.fc2_weight_sf)
+            replacements = [torch.nn.Parameter(alias, requires_grad=False) for alias in aliases]
+            # The placement copies are asynchronous; finish them before setattr
+            # releases the original bank.
+            torch.cuda.synchronize()
+            for name, parameter in zip(self._UGPU_PACKED_PARAMS, replacements):
+                setattr(self, name, parameter)
+            committed = True
+        finally:
+            if not committed:
+                self._parameters.update(originals)
+                owner.close()
+        self._ugpu_weight_owner = owner
+
+    def release_ugpu_localized_weights(self) -> int:
+        """Unmap this layer's localized bank and return its bytes (0 if none).
+
+        Call only when no CUDA graph or pending work can still read the bank.
+        """
+        owner = self._ugpu_weight_owner
+        if owner is None:
+            return 0
+        released = 0
+        for name in self._UGPU_PACKED_PARAMS:
+            parameter = self._parameters[name]
+            released += parameter.numel() * parameter.element_size()
+            empty = torch.empty(0, dtype=parameter.dtype, device=parameter.device)
+            setattr(self, name, torch.nn.Parameter(empty, requires_grad=False))
+        self._ugpu_weight_owner = None
+        owner.close()
+        return released
+
     def _get_quant_method(self):
         if self.quant_config is None or not self.quant_config.layer_quant_mode.has_nvfp4():
             raise NotImplementedError("MegaMoECuteDsl supports NVFP4 quantization only.")
@@ -1102,6 +1837,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         """
         if self._weights_created:
             return
+        # Opt-in uGPU localization. Like MEGAMOE_COMBINE_FORMAT it must be
+        # identical on every rank; only AUTO-loaded weights (no sleep/GMS) are
+        # supported because the bank moves into VMM memory after loading.
+        layout = os.environ.get("MEGAMOE_UGPU_LAYOUT", "none")
+        if layout != "none" and self._ugpu_weight_layout == "none":
+            self._configure_ugpu_localization(layout)
         # Step 1: build-time symmetric memory allocation (multi-rank only).
         # Single-rank degenerate uses local CUDA tensors and skips here.
         if self.ep_size > 1:
@@ -1138,6 +1879,90 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
         return _sm107_use_in_kernel_fc2_reduce(max_tokens_per_rank, self.apply_topk_in_fc1)
 
+    def _kernel_properties(self, max_T: int, world_size: int, slots: Optional[int] = None):
+        """The default kernel's ``MegaMoeKernelProperties`` of bucket ``max_T`` at ``slots`` experts
+        per rank (default: this layer's slot count, ``compute_slot_count``) over ``world_size``
+        ranks."""
+        # Shared-workspace probe lives behind ``IS_MEGAMOE_OP_AVAILABLE``
+        # in cute_dsl_megamoe_custom_op so the import stays lazy.
+        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            query_megamoe_kernel_properties,
+        )
+
+        return query_megamoe_kernel_properties(
+            world_size=world_size,
+            num_topk=self.routing_method.experts_per_token,
+            num_experts_per_rank=self.compute_slot_count if slots is None else int(slots),
+            hidden_size=self.hidden_size,
+            intermediate_size_per_partition=int(self.intermediate_size_per_partition),
+            expand_intermediate_size_per_partition=int(self.expand_intermediate_size_per_partition),
+            max_tokens_per_rank=max_T,
+            apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
+            gate_up_clamp=self.act_clamp,
+            swiglu_alpha=(
+                self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
+            ),
+            swiglu_beta=(
+                self.act_beta if self.activation_type is ActivationType.SwigluBias else None
+            ),
+            situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
+            situ_linear_beta=(
+                self.act_beta if self.activation_type is ActivationType.SiTu else None
+            ),
+            in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
+            combine_format=self.combine_format,
+            ugpu_weight_layout=self._ugpu_weight_layout,
+        )
+
+    def serve_home_slots(self) -> None:
+        """Launch on the home slots alone, as the layer would without a load balancer: the kernel
+        of ``num_experts / ep_size`` experts per rank, on the leading rows of the slot planes
+        (every expert's home slot; the rows after them hold an adaptive balancer's replicas). The
+        caller detaches the balancer from the layer; nothing has launched yet.
+
+        The symmetric workspaces stay. The home kernel can need a larger shared workspace than the
+        kernel of every slot (another default tactic), so a layer whose balancer serves its home
+        slots alone sizes them for the home kernel (:meth:`_alloc_symm_provider`); a provider that
+        holds less than a bucket's home kernel needs raises here, before any launch."""
+        home = self.num_experts // self.ep_size
+        properties = {
+            max_T: self._kernel_properties(max_T, self.ep_size, home)
+            for max_T in self._maxt_buckets
+        }
+        held = getattr(self, "_symm_shared_bytes", {})
+        short = [
+            (max_T, p.shared_workspace_bytes, held[max_T])
+            for max_T, p in properties.items()
+            if max_T in held and p.shared_workspace_bytes > held[max_T]
+        ]
+        if short:
+            raise RuntimeError(
+                f"MegaMoE: the kernel of {home} home slots per rank needs more shared workspace "
+                f"than the symmetric providers hold, (bucket, bytes needed, bytes held): {short}"
+            )
+        self._home_slots = home
+        self._genphase_direct_input_buckets.clear()
+        self._padding_drop_buckets.clear()
+        self._adaptive_router_buckets.clear()
+        for max_T, bucket_properties in properties.items():
+            self._record_bucket_kernel(max_T, bucket_properties)
+
+    def _record_bucket_kernel(self, max_T: int, properties) -> None:
+        """Keep what bucket ``max_T``'s kernel tells the launches (``MegaMoeKernelProperties``)."""
+        if properties.supports_direct_inputs:
+            self._genphase_direct_input_buckets.add(max_T)
+        if properties.masks_invalid_routes:
+            self._padding_drop_buckets.add(max_T)
+        if properties.routes_adaptive:
+            self._adaptive_router_buckets.add(max_T)
+        elif getattr(self.layer_load_balancer, "router_route", None) is not None:
+            logger.info_once(
+                f"[MegaMoECuteDsl] adaptive EPLB: the SM{get_sm_version()} kernel of bucket "
+                f"{max_T} has no adaptive route in its dispatch router, so the bucket's routes go "
+                "through the adaptive EPLB route op",
+                key=("megamoe_no_adaptive_router", max_T),
+            )
+
     def _alloc_symm_provider(self):
         """Build-time symmetric provider allocation. See ``create_weights``.
 
@@ -1150,7 +1975,6 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         """
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
             get_megamoe_symm_provider,
-            query_megamoe_kernel_properties,
         )
 
         if self._ep_pg is None:
@@ -1161,39 +1985,25 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
         top_k = self.routing_method.experts_per_token
         full_T = self._maxt_buckets[-1]
+        has_helpers = self.compute_slot_count > self.expert_size_per_partition
+        scratch_shared_workspace_bytes = 0
         self._profiling_scratch_provider_ref = None
         self._launch_buffers.clear()
+        # A layer whose balancer serves its home slots alone (adaptive EPLB at balance off) only
+        # ever launches the home kernel (serve_home_slots), whose shared workspace can be larger
+        # than the kernel of every slot's: the providers and the tuning scratch hold the home
+        # kernel's. Its bucket properties are recorded again when the layer starts serving them.
+        # A balancing layer keeps the sizes of the kernel of every slot; after a start-up veto,
+        # serve_home_slots switches it only where these providers hold the home kernel's.
+        home_only = bool(getattr(self.layer_load_balancer, "home_slots_only", False))
+        sized_slots = self.num_experts // self.ep_size if home_only else None
+        # The shared workspace each bucket's provider holds, which serve_home_slots checks.
+        self._symm_shared_bytes = {}
         for max_T in self._maxt_buckets:
-            (
-                shared_workspace_bytes,
-                supports_direct_inputs,
-            ) = query_megamoe_kernel_properties(
-                world_size=self.ep_size,
-                num_topk=top_k,
-                num_experts_per_rank=self.compute_slot_count,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=int(self.intermediate_size_per_partition),
-                expand_intermediate_size_per_partition=int(
-                    self.expand_intermediate_size_per_partition
-                ),
-                max_tokens_per_rank=max_T,
-                apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
-                gate_up_clamp=self.act_clamp,
-                swiglu_alpha=(
-                    self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                swiglu_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
-                situ_linear_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SiTu else None
-                ),
-                in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
-                combine_format=self.combine_format,
-            )
-            if supports_direct_inputs:
-                self._genphase_direct_input_buckets.add(max_T)
+            properties = self._kernel_properties(max_T, self.ep_size, sized_slots)
+            shared_workspace_bytes = properties.shared_workspace_bytes
+            self._symm_shared_bytes[max_T] = shared_workspace_bytes
+            self._record_bucket_kernel(max_T, properties)
             provider = get_megamoe_symm_provider(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
@@ -1204,25 +2014,30 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 output_dtype=self.dtype or torch.bfloat16,
                 combine_format=self.combine_format,
                 shared_workspace_bytes=shared_workspace_bytes,
+                ugpu_weight_layout=self._ugpu_weight_layout,
+                num_experts_per_rank=self.compute_slot_count
+                if sized_slots is None
+                else sized_slots,
+                adaptive_route=getattr(self.layer_load_balancer, "router_route", None) is not None,
             )
             self._symm_providers[max_T] = provider
-            # AutoTuner profiling scratch: record only the request kwargs
-            # (full bucket only, matching tuning mode's forced top bucket);
-            # the multi-GiB allocation itself is deferred to the op's
-            # profiling pre-hook via the factory in ``_launch_megamoe_kernel``,
-            # so a process that never tunes never pays it.
-            if max_T == full_T and self.tactic_autotune:
-                self._profiling_scratch_kwargs = dict(
-                    process_group=self._ep_pg,
-                    world_size=self.ep_size,
-                    rank=self.ep_rank,
-                    hidden_size=self.hidden_size,
-                    max_tokens_per_rank=max_T,
-                    num_topk=top_k,
-                    output_dtype=self.dtype or torch.bfloat16,
-                    combine_format=self.combine_format,
-                    shared_workspace_bytes=shared_workspace_bytes,
+            if has_helpers or max_T == full_T:
+                scratch_shared_workspace_bytes = max(
+                    scratch_shared_workspace_bytes, shared_workspace_bytes
                 )
+        if self.tactic_autotune:
+            # A single deferred scratch provider covers all tuned buckets.
+            self._profiling_scratch_kwargs = dict(
+                process_group=self._ep_pg,
+                world_size=self.ep_size,
+                rank=self.ep_rank,
+                hidden_size=self.hidden_size,
+                max_tokens_per_rank=full_T,
+                num_topk=top_k,
+                output_dtype=self.dtype or torch.bfloat16,
+                combine_format=self.combine_format,
+                shared_workspace_bytes=scratch_shared_workspace_bytes,
+            )
         if len(self._maxt_buckets) > 1 and self.ep_rank == 0:
             logger.info(
                 "[MegaMoECuteDsl] adaptive max_tokens_per_rank buckets=%s "
@@ -1269,6 +2084,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if self.quant_method is None:
             self.create_weights()
         super().transform_weights()
+        # Both the model loader and bench_moe reach this after packing.
+        if self._ugpu_weight_layout != "none" and self._ugpu_weight_owner is None:
+            self._install_ugpu_localized_weights()
 
     def cache_derived_state(self) -> None:
         # A weights-removed reader runs materialize -> this hook and never
@@ -1337,14 +2155,29 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         kernel sees the latest dynamic-EPLB migration outcome (once
         that path lands; currently the slots are static).
         """
+        home = self._home_slots  # serve_home_slots: the slot is every tensor's leading axis
+        if home is None:  # the parameters as they are, as without a load balancer
+            return MegaMoECuteDslWeightView(
+                fc1_weight=self.mega_fc1_weight,
+                fc1_weight_sf=self.mega_fc1_weight_sf,
+                fc2_weight=self.mega_fc2_weight,
+                fc2_weight_sf=self.mega_fc2_weight_sf,
+                fc31_alpha=self.fc31_alpha,
+                fc2_alpha=self.fc2_alpha,
+                fc1_norm_const=self.fc1_norm_const,
+            )
+
+        def slots(t: torch.Tensor) -> torch.Tensor:
+            return t[:home]
+
         return MegaMoECuteDslWeightView(
-            fc1_weight=self.mega_fc1_weight,
-            fc1_weight_sf=self.mega_fc1_weight_sf,
-            fc2_weight=self.mega_fc2_weight,
-            fc2_weight_sf=self.mega_fc2_weight_sf,
-            fc31_alpha=self.fc31_alpha,
-            fc2_alpha=self.fc2_alpha,
-            fc1_norm_const=self.fc1_norm_const,
+            fc1_weight=slots(self.mega_fc1_weight),
+            fc1_weight_sf=slots(self.mega_fc1_weight_sf),
+            fc2_weight=slots(self.mega_fc2_weight),
+            fc2_weight_sf=slots(self.mega_fc2_weight_sf),
+            fc31_alpha=slots(self.fc31_alpha),
+            fc2_alpha=slots(self.fc2_alpha),
+            fc1_norm_const=slots(self.fc1_norm_const),
         )
 
     # ------------------------------------------------------------------
@@ -1352,6 +2185,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # ------------------------------------------------------------------
     # The routing launch adds its picks to the warmup placement's counters.
     counts_routes = True
+    # The routing launch returns expert IDs as a tensor of its own, which a replica plan's planner
+    # reads; ``_run_moe`` then stages the planner's slots over whatever IDs the launch staged.
+    replica_plan_fuses_route_quant = True
 
     def _route_quant_fuses(self) -> bool:
         # The fused launch quantizes x as is; a pre-quant scale (AWQ/ARC) must apply first.
@@ -1360,20 +2196,118 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def takes_router_logit_partials(self) -> bool:
         return self._route_quant_fuses()
 
+    def route_from_logit_partials(
+        self,
+        router_logits: Union[torch.Tensor, "RouterLogitPartials"],  # noqa: F821
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sum partial logits in the route kernel; leave adaptive input staging to run_moe."""
+        ids, weights, _ = dsv4_route(
+            router_logits,
+            self.routing_method.e_score_correction_bias,
+            self.routing_method.top_k,
+            self.routing_method.routed_scaling_factor,
+            torch.float32,
+            self.hidden_size,
+        )
+        return ids, weights
+
+    def _router_launch_max_tokens(self, num_tokens: int) -> Optional[int]:
+        """The launch bucket whose kernel gets the routes of a fused route+quant of ``num_tokens``
+        rows, or None: the bucket the fused launch writes, or a generation-phase bucket, which takes
+        them where the fused launch leaves them (``_genphase_direct_input_buckets``)."""
+        if self._active_launch_max_tokens is None or self.tactic_autotune or num_tokens == 0:
+            return None
+        launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
+        return None if num_tokens > launch_max_T else launch_max_T
+
+    def routes_adaptive_in_router(self, num_tokens: int) -> bool:
+        """Whether a launch of ``num_tokens`` rows can take an adaptive balancer's routes as expert
+        ids, mapped to slots and counted by its dispatch router (either router: the one-round push
+        and the metadata push carry the same adaptive route, and so does the SM107 generation-phase
+        token comm): the model's fused route+quant writes the launch bucket, or leaves the routes
+        for a generation-phase bucket, whose kernel has the adaptive route
+        (``_adaptive_router_buckets``). Otherwise the balancer stages the slots itself."""
+        if not IS_CUTLASS_DSL_AVAILABLE or self._slot_of_expert is not None:
+            return False
+        if not self._route_quant_fuses():
+            return False
+        return self._router_launch_max_tokens(num_tokens) in self._adaptive_router_buckets
+
+    def routes_adaptive_in_router_staged(self, num_tokens: int) -> bool:
+        """Whether the dispatch router of the bucket for ``num_tokens`` rows can map and count
+        expert ids staged by a separate routing launch (``routing_method.apply`` or the route-only
+        launch). Unlike :meth:`routes_adaptive_in_router`, this needs no fused route+quant, only a
+        bucket whose kernel has the adaptive route (``_adaptive_router_buckets``)."""
+        if not IS_CUTLASS_DSL_AVAILABLE or self._slot_of_expert is not None:
+            return False
+        bucket = self._router_launch_max_tokens(num_tokens)
+        if bucket is None:
+            return False
+        if bucket not in self._adaptive_router_buckets:
+            logger.info_once(
+                f"[MegaMoECuteDsl] adaptive EPLB: bucket {bucket} has no adaptive route in its "
+                "dispatch router, so the routes of a layer without a fused route+quant go through "
+                "the adaptive EPLB route op there",
+                key=("megamoe_staged_router_fallback", bucket),
+            )
+            return False
+        logger.info_once(
+            f"[MegaMoECuteDsl] adaptive EPLB: bucket {bucket} maps and counts staged expert ids in "
+            "its dispatch router (no fused route+quant needed)",
+            key=("megamoe_staged_router", bucket),
+        )
+        return True
+
+    def set_adaptive_route_launch(self, adaptive_route: tuple, num_tokens: int) -> None:
+        """Hand an adaptive balancer's ``router_route`` to the next launch, whose dispatch router
+        maps and counts the expert ids ``run_moe`` stages for ``num_tokens`` rows: the same launch
+        arguments :meth:`try_fused_route_quant` sets for its own routes. Only after
+        :meth:`routes_adaptive_in_router_staged` held for these rows."""
+        table_row, rows, forwards, enabled, first = adaptive_route
+        self._adaptive_route_launch = (
+            table_row,
+            rows,
+            forwards,
+            enabled,
+            int(num_tokens),
+            first,
+        )
+
     def try_fused_route_quant(
         self,
         x: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: Union[torch.Tensor, RouterLogitPartials],
         route_counters: Optional[RouteCounters] = None,
+        adaptive_route: Optional[tuple] = None,
     ) -> Optional[MoEFusedRouteQuant]:
         """Sqrt-softplus routing and NVFP4 input quantization in one launch, written straight into
         the launch bucket's kernel inputs once the scheduler has chosen the bucket; a static
-        placement's slots go into the bucket and ``route_counters`` get the picks."""
+        placement's slots go into the bucket and ``route_counters`` get the picks. With
+        ``adaptive_route`` (an adaptive balancer's ``router_route``) the bucket keeps the expert ids,
+        which the launch's dispatch router maps and counts (``routes_mapped``). When
+        ``router_logits`` is a ``DeferredRouterGemm``, SM103 fuses the router GEMM into the same
+        launch."""
         if not self._route_quant_fuses():
             return None
         bucket = self._route_quant_bucket(x.shape[0], self.routing_method.top_k, x.device, x.dtype)
+        if adaptive_route is not None and (
+            not self.routes_adaptive_in_router(x.shape[0])
+            or (
+                bucket is None
+                and self._router_launch_max_tokens(x.shape[0])
+                not in self._genphase_direct_input_buckets
+            )
+        ):
+            # A generation-phase bucket takes the expert ids this launch returns; any other bucket
+            # takes them in its staging only.
+            return None
         table = self._slot_of_expert
         shared_target = self._shared_activation_target(x.shape[0])
+        # A bucket whose kernel drops masked routes stages the padding requests' rows as -1 / 0,
+        # as megamoe_stage_routes does on the other paths.
+        word = None
+        if bucket is not None and bucket[0].shape[0] in self._padding_drop_buckets:
+            word = live_rows.current_word(x.device)
         ids, weights, x_fp4, x_sf, _ = dsv4_route_nvfp4_quant(
             router_logits,
             self.routing_method.e_score_correction_bias,
@@ -1387,19 +2321,43 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             replicas=bucket is not None and self._replicated,
             counters=route_counters,
             mxfp8=None if shared_target is None else shared_target[1:],
+            live_row_word=word,
+            native_sm103=self._sm103_lowm_route_quant,
         )
         if shared_target is not None:
             self._shared_quantized = (shared_target[0], x.shape[0])
         if bucket is not None:
             self._prestaged = (bucket[0], ids, weights, x_fp4, x_sf)
+            # The activation rows are in the bucket as quantize_input leaves them, so a launch
+            # given other routes (perfect router, calibrator replay) re-stages only the routes.
+            self._quantized_into = _QuantizedRows(x_fp4, x_sf, bucket[2], x.shape[0])
+        if adaptive_route is not None:
+            table_row, rows, forwards, enabled, first = adaptive_route
+            self._adaptive_route_launch = (
+                table_row,
+                rows,
+                forwards,
+                enabled,
+                int(x.shape[0]),
+                first,
+            )
         return MoEFusedRouteQuant(
-            ids, weights, x_fp4, x_sf, routes_counted=route_counters is not None
+            ids,
+            weights,
+            x_fp4,
+            x_sf,
+            routes_counted=route_counters is not None,
+            routes_mapped=adaptive_route is not None,
         )
 
     def _route_quant_bucket(self, num_tokens: int, top_k: int, device, output_dtype):
-        """The chosen launch bucket's (ids, weights, activation, scales) when the fused launch can
-        write them directly, else None."""
-        if self._active_launch_max_tokens is None or self.tactic_autotune or num_tokens == 0:
+        """The launch bucket's (ids, weights, activation, scales) when the fused launch can write them
+        directly, else None: the hinted bucket, or without a hint (EP1, attention TP) the full bucket,
+        which the next run launches on every rank."""
+        if self.tactic_autotune or num_tokens == 0:
+            return None
+        output_dtype = self._active_launch_output_dtype
+        if output_dtype is None:
             return None
         launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
         if num_tokens > launch_max_T or launch_max_T in self._genphase_direct_input_buckets:
@@ -1440,6 +2398,16 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         HALO-Q/TMA kernel of a replica plan; zero uses the default
         quantization overload.
 
+        With an SF row that needs no padding, the rows are quantized straight
+        into the staging of the bucket the next ``run_moe`` selects: the one
+        ``set_adaptive_launch_tokens`` hinted, or without a hint (EP1, attention
+        TP) the full bucket, once that staging is built (with the same SM
+        reservation), and the returned tensors are views of it. On EP>1 that staging is the
+        symmetric region every same-shape MegaMoE layer shares, so the views
+        hold these rows only until the next MegaMoE ``quantize_input`` or
+        ``run_moe``. That ``run_moe`` raises unless it launches exactly these
+        rows from that staging.
+
         Empty input (``x.shape[0] == 0``) short-circuits to empty NVFP4
         + empty SF without launching a quantization kernel, so the
         ``FusedCommMoEScheduler`` can call ``quantize_input`` uniformly
@@ -1455,19 +2423,34 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
         hidden = x.shape[1]
         sf_cols = megamoe_activation_sf_bytes_per_row(hidden)
-        x_bf16 = x.to(torch.bfloat16).contiguous()
-        if x_bf16.shape[0] == 0:
-            empty_x = torch.empty((0, hidden // 2), dtype=torch.uint8, device=x_bf16.device)
-            empty_sf = torch.empty((0, sf_cols), dtype=torch.uint8, device=x_bf16.device)
+        if x.shape[0] == 0:
+            empty_x = torch.empty((0, hidden // 2), dtype=torch.uint8, device=x.device)
+            empty_sf = torch.empty((0, sf_cols), dtype=torch.uint8, device=x.device)
             return empty_x, empty_sf
-        x_routed = x_bf16
-        fc31_act_scale = getattr(self, "fc31_act_scale", None)
-        if fc31_act_scale is not None:
-            # Product stays bf16, which is what ``fp4_quantize`` below is given
-            # on every other route into it: ``_SUPPORTED_ACTIVATION_DTYPES``
-            # admits bf16 activations only, so ``fc31_act_scale``, created at
-            # ``module.dtype``, is bf16 as well.
-            x_routed = x_bf16 * fc31_act_scale
+        x_bf16 = x.to(torch.bfloat16).contiguous()
+        x_routed = self._activation_to_quantize(x)
+        raw_cols = ceil_div(hidden, 16)
+        # A forward that run_moe stages: quantize straight into the bucket's activation
+        # rows, which run_moe recognizes by address and does not copy again.
+        staged = (
+            self._staging_of_next_run(x_bf16.shape[0], x_bf16.device)
+            if sf_cols == raw_cols
+            else None
+        )
+        if staged is not None:
+            rows = x_bf16.shape[0]
+            x_fp4 = staged.activation[:rows]
+            x_sf = staged.activation_sf[:rows]
+            # Positional, linear scale factors, and the replica plan's SMs left to HALO-Q/TMA.
+            torch.ops.trtllm.fp4_quantize.into(
+                x_routed, self.fc31_input_scale, x_fp4, x_sf, False, reserved_sms
+            )
+            shared_target = self._shared_activation_target(rows)
+            if shared_target is not None:
+                mxfp8_quantize_megamoe(x_bf16, shared_target[1], shared_target[2])
+                self._shared_quantized = (shared_target[0], rows)
+            self._quantized_into = _QuantizedRows(x_fp4, x_sf, staged.activation, rows)
+            return x_fp4, x_sf
         # Leave a replica plan's SMs to its concurrent HALO-Q/TMA kernel. The
         # default overload remains unchanged without a plan.
         if reserved_sms > 0 and _fp4_quantize_has_sm_budget():
@@ -1494,13 +2477,93 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # (== ``megamoe_activation_sf_bytes_per_row``), so
         # 32-aligned-but-not-64-aligned hidden sizes (1568, 1632, 2080)
         # come back 2 bytes short; pad the tail before returning.
-        raw_cols = ceil_div(hidden, 16)
         x_sf_raw = x_sf.view(x_bf16.shape[0], raw_cols)
         if sf_cols == raw_cols:
             return x_fp4, x_sf_raw
         padded_sf = torch.zeros((x_bf16.shape[0], sf_cols), dtype=torch.uint8, device=x_bf16.device)
         padded_sf[:, :raw_cols] = x_sf_raw
         return x_fp4, padded_sf
+
+    def _activation_to_quantize(self, x: torch.Tensor) -> torch.Tensor:
+        """``x`` as the NVFP4 quantization reads it: contiguous bfloat16, times a checkpoint's
+        per-channel pre-quant scale ``fc31_act_scale`` (``[1, hidden]``) if it has one, on which
+        ``fc31_input_scale`` was calibrated."""
+        x_bf16 = x.to(torch.bfloat16).contiguous()
+        fc31_act_scale = getattr(self, "fc31_act_scale", None)
+        if fc31_act_scale is not None:
+            # Product stays bf16, which is what the quantization is given on
+            # every route into it: ``_SUPPORTED_ACTIVATION_DTYPES`` admits bf16
+            # activations only, so ``fc31_act_scale``, created at
+            # ``module.dtype``, is bf16 as well.
+            x_bf16 = x_bf16 * fc31_act_scale
+        return x_bf16
+
+    def supports_fused_prepare(self) -> bool:
+        """Whether ``run_moe`` takes the BF16 activation (``x_sf`` None) and quantizes it in the
+        launch that stages the routes (:meth:`_stage_bf16_inputs`). A layer with a replica plan
+        keeps ``quantize_input``, which leaves SMs to the plan's concurrent HALO-Q/TMA kernel."""
+        balancer = self.layer_load_balancer
+        return hasattr(torch.ops.trtllm, "megamoe_stage_inputs") and (
+            balancer is None
+            or not (balancer.produces_replica_plan or balancer.is_dynamic_routing())
+        )
+
+    def _stage_bf16_inputs(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        route: Optional[Callable[..., torch.Tensor]],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize ``x`` and stage the routes in one launch, into the staging of the bucket the
+        next launch selects: ``megamoe_stage_inputs``, or with ``route`` (a load balancer's,
+        ``MoERunContext.route``) the balancer's route launch, which maps the expert ids
+        ``topk_idx`` to slots there.
+
+        Returns the activation, its scale factors and the routes, which ``_run_moe`` finds staged.
+        Without a staging (inputs read in place, tactic autotuning, SF rows that need padding)
+        the route and the quantization launch apart.
+        """
+        num_tokens, top_k = topk_idx.shape
+        hidden = x.shape[1]
+        staged = None
+        if megamoe_activation_sf_bytes_per_row(hidden) == ceil_div(hidden, 16):
+            staged = self._staging_of_next_run(num_tokens, x.device)
+        if staged is None:
+            if route is not None:
+                topk_idx = route()
+            return (*self.quantize_input(x), topk_idx)
+        bufs = staged
+        x_fp4, x_sf = bufs.activation[:num_tokens], bufs.activation_sf[:num_tokens]
+        quantize = (self._activation_to_quantize(x), self.fc31_input_scale, x_fp4, x_sf)
+        self._quantized_into = _QuantizedRows(x_fp4, x_sf, bufs.activation, num_tokens)
+        shared_target = self._shared_activation_target(num_tokens)
+        if shared_target is not None and num_tokens > 0:
+            mxfp8_quantize_megamoe(
+                x.to(torch.bfloat16).contiguous(), shared_target[1], shared_target[2]
+            )
+            self._shared_quantized = (shared_target[0], num_tokens)
+        if route is not None:
+            return x_fp4, x_sf, route(quantize=quantize)
+        if self._slot_of_expert is not None:
+            topk_idx = self.slots_of_experts(topk_idx)
+        torch.ops.trtllm.megamoe_stage_inputs(
+            *quantize,
+            topk_idx,
+            topk_weights,
+            bufs.topk_idx_local,
+            bufs.topk_weights,
+            live_rows.current_word(x.device)
+            if bufs.topk_idx_local.shape[0] in self._padding_drop_buckets
+            else None,
+        )
+        staged_routes = bufs.topk_idx_local[:num_tokens]
+        # The routes are staged with their gate weights, as a route_staging caller stages them.
+        self._handed_out_route_staging = (staged_routes, bufs.topk_idx_local)
+        # Static IDs have already been mapped above; do not map the staged slots again.
+        if self._slot_of_expert is not None:
+            self._prestaged = (bufs.topk_idx_local, staged_routes, topk_weights, x_fp4, x_sf)
+        return x_fp4, x_sf, staged_routes
 
     def _replica_plan_launch_args(self, replica_plan):
         """Validate and unpack the caller-owned per-forward replica plan."""
@@ -1534,7 +2597,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
 
     def _wait_rebalance_routes(self, replica_plan=None) -> None:
-        """Order route consumers after HALO-Q while leaving setup overlapped."""
+        """Order route consumers after HALO-Q.
+
+        The activation, the gate weights and both tails stage before this wait, overlapping the
+        HALO-Q copy; only the live rows' slot ids stage after it."""
         if replica_plan is not None:
             replica_plan.wait_for_routes()
 
@@ -1555,10 +2621,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         token_final_scales = ctx.token_final_scales
         x_sf = ctx.x_sf
         replica_plan = getattr(ctx, "replica_plan", None)
+        route = getattr(ctx, "route", None)
         output_dtype = ctx.output_dtype
         if output_dtype is None:
             output_dtype = self.dtype or torch.bfloat16
-        if x_sf is None:
+        self._active_launch_output_dtype = output_dtype
+        if x_sf is None and not self.supports_fused_prepare():
             raise ValueError("MegaMoECuteDsl requires x_sf from quantize_input")
 
         # Surface a missing multi-rank symm provider BEFORE the weights
@@ -1590,9 +2658,15 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         topk_weights_f32 = token_final_scales
         if topk_weights_f32.dtype != torch.float32 or not topk_weights_f32.is_contiguous():
             topk_weights_f32 = topk_weights_f32.to(torch.float32).contiguous()
+        if x_sf is None:
+            x, x_sf, token_selected_experts = self._stage_bf16_inputs(
+                x, token_selected_experts, topk_weights_f32, route
+            )
+        elif route is not None:
+            token_selected_experts = route()
 
-        # Routes stay as produced: the staging copy into the kernel's index
-        # buffer widens int32 to its dtype, and it is the first route reader.
+        # Routes stay as produced: the route staging widens int32 to the
+        # kernel's index dtype, and it is the first route reader.
         return self._run_moe(
             x=x,
             x_sf=x_sf,
@@ -1605,6 +2679,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             device=device,
             output_dtype=output_dtype,
             replica_plan=replica_plan,
+            before_launch=getattr(ctx, "before_launch", None),
         )
 
     def _ensure_local_staging(self, *, top_k: int, hidden: int, device, output_dtype, max_T: int):
@@ -1629,7 +2704,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         ``max_T`` so each bucket owns a distinct staging set.
         """
         max_T = int(max_T)
-        cache_key = (max_T, top_k, hidden, str(device), output_dtype)
+        cache_key = _StagingKey(max_T, top_k, hidden, str(device), output_dtype)
         cached = self._local_staging_cache
         if cache_key in cached:
             return cached[cache_key]
@@ -1666,44 +2741,13 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 dtype=torch.bfloat16,
                 device=device,
             )
-            # Shared-workspace probe lives behind ``IS_MEGAMOE_OP_AVAILABLE``
-            # in cute_dsl_megamoe_custom_op so the import stays lazy.
-            from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
-                query_megamoe_kernel_properties,
-            )
-
-            shared_bytes, supports_direct_inputs = query_megamoe_kernel_properties(
-                world_size=1,
-                num_topk=top_k,
-                num_experts_per_rank=self.compute_slot_count,
-                hidden_size=hidden,
-                intermediate_size_per_partition=int(self.intermediate_size_per_partition),
-                expand_intermediate_size_per_partition=int(
-                    self.expand_intermediate_size_per_partition
-                ),
-                max_tokens_per_rank=max_T,
-                apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
-                gate_up_clamp=self.act_clamp,
-                swiglu_alpha=(
-                    self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                swiglu_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
-                situ_linear_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SiTu else None
-                ),
-                in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
-                combine_format=self.combine_format,
-            )
-            if supports_direct_inputs:
-                self._genphase_direct_input_buckets.add(max_T)
+            properties = self._kernel_properties(max_T, 1)
+            self._record_bucket_kernel(max_T, properties)
             # zeros (not empty): the leading counter prefix is an atomic-add
             # target the kernel only tail-resets for the NEXT launch, so the
             # FIRST launch needs it pre-zeroed (one-time; cached per bucket).
             staging["shared_workspace"] = torch.zeros(
-                shared_bytes, dtype=torch.uint8, device=device
+                properties.shared_workspace_bytes, dtype=torch.uint8, device=device
             )
         cached[cache_key] = staging
         return staging
@@ -1806,47 +2850,89 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         num_tokens: int,
         top_k: int,
         stage_activation: bool,
+        stage_weights: bool = True,
         replica_plan=None,
+        live_row_word: Optional[torch.Tensor] = None,
     ) -> None:
         """Copy live rows of the user-domain inputs into the kernel's
-        pre-allocated buffers and refresh the padded tail.
+        pre-allocated buffers and reset the padded tail. ``stage_activation``
+        and ``stage_weights`` are cleared for what a fused route+quant launch
+        already wrote there; under a replica plan that launch writes the gate
+        weights and both tails too, so only the live rows' slot ids stage.
 
         Same code for single-rank (writes land in local CUDA) and
         multi-rank (writes land in symmetric heap regions visible to
         peers). The buffer source is selected upstream by
         :meth:`_acquire_buffers`.
 
-        Tail policy:
+        One op stages the routes of the whole bucket: rows ``[0,
+        num_tokens)`` of ``topk_idx_local`` and ``topk_weights`` get the
+        slot ids (widened to the kernel's index dtype) and gate weights,
+        rows ``[num_tokens, max_T)`` get ``-1`` and ``0.0``. The kernel
+        routes every row whose slot id is valid, and the combine writes
+        one cell per ``(token, k in [0, top_k))`` whatever the id, so
+        both tails are rewritten on every launch. The op depends on
+        ``num_tokens`` alone, so a CUDA graph replay resets rows that an
+        eager launch into the same bucket wrote after the capture.
 
-          * ``topk_idx_local``: always ``-1`` outside live rows, reset
-            over the whole tail on every call. A host-side record of the
-            rows a previous call wrote cannot be trusted: a CUDA graph
-            replays the reset range recorded at capture, after any other
-            graph or eager call. A valid route left in the tail is
-            dispatched, and the SM107 polled top-k reduce, whose grid
-            covers only the live rows, never consumes its combine cells;
-            a later call then reads them as already arrived.
-          * ``topk_weights``: always ``0.0`` outside live rows. The
-            combine kernel writes one cell per
-            ``(token, k in [0, top_k))`` regardless of the
-            ``topk_idx == -1`` mask, so a stale non-zero weight in
-            the tail could corrupt the combine reduction (especially
-            on peer ranks via NVLink). One cheap zero kernel covers
-            it.
+        With ``live_row_word`` (the forward's word, ``moe/live_rows.py``),
+        the op reads it on the device and stages only the leading live
+        rows' routes; the rows of padding requests get ``-1`` and ``0.0``
+        like the tail, so the kernel neither routes nor computes them.
+
+        With a ``replica_plan`` the staging splits around its route wait:
+        the gate weights and both tails before it, the live rows' slot ids
+        (at most ``num_tokens`` rows) after it.
         """
-        max_T = bufs.topk_idx_local.shape[0]
-        if num_tokens < max_T:
-            bufs.topk_idx_local[num_tokens:].fill_(-1)
-        if num_tokens > 0:
-            if stage_activation:
-                bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
-                bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
-            bufs.topk_weights[:num_tokens, :top_k].copy_(topk_weights, non_blocking=True)
-        if num_tokens < max_T:
-            bufs.topk_weights[num_tokens:max_T, :top_k].zero_()
-        if num_tokens > 0:
-            self._wait_rebalance_routes(replica_plan)
-            bufs.topk_idx_local[:num_tokens].copy_(topk_idx, non_blocking=True)
+        if topk_idx.shape[0] != num_tokens:
+            raise ValueError(
+                f"MegaMoECuteDsl staging got {topk_idx.shape[0]} route rows for {num_tokens} tokens"
+            )
+        if stage_activation and num_tokens > 0:
+            bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
+            bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
+        if replica_plan is None:
+            self._wait_rebalance_routes(replica_plan)  # nothing to wait for
+            torch.ops.trtllm.megamoe_stage_routes(
+                topk_idx, topk_weights, bufs.topk_idx_local, bufs.topk_weights, live_row_word
+            )
+            return
+        # A replica plan's HALO-Q kernel rewrites the routes: the gate weights and both tails
+        # stage while it runs, and only the live rows' slot ids wait for its routes.
+        if stage_weights:
+            torch.ops.trtllm.megamoe_stage_routes(
+                topk_idx,
+                topk_weights,
+                bufs.topk_idx_local,
+                bufs.topk_weights,
+                live_row_word,
+                live_ids=False,
+            )
+        self._wait_rebalance_routes(replica_plan)
+        torch.ops.trtllm.megamoe_stage_routes(
+            topk_idx,
+            topk_weights,
+            bufs.topk_idx_local,
+            bufs.topk_weights,
+            live_row_word,
+            rest=False,
+        )
+
+    def _shared_expert_output(
+        self, num_tokens: int, launch_max_T: int, combine_output: torch.Tensor
+    ) -> torch.Tensor:
+        """The output of a fused shared expert launch: the one a calibration launch prepared for it,
+        else a new one. The bucket's combine buffer is overwritten by the next layer, and no add
+        copies the result out of it any more. The kernel ABI requires the output's row count to keep
+        the bucket's divisibility; rows past num_tokens are dropped."""
+        shape = (pad_up(num_tokens, math.gcd(launch_max_T, 128)), 1, combine_output.shape[-1])
+        prepared, self._prepared_shared_output = self._prepared_shared_output, None
+        if prepared is not None and (prepared.shape, prepared.dtype) == (
+            shape,
+            combine_output.dtype,
+        ):
+            return prepared
+        return torch.empty(shape, dtype=combine_output.dtype, device=combine_output.device)
 
     def _launch_megamoe_kernel(
         self,
@@ -1868,6 +2954,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         launch_max_T: int,
         replica_plan=None,
         staged_inputs: bool = False,
+        before_launch=None,
     ) -> torch.Tensor:
         """Launch the fused MegaMoE CuteDSL kernel and return its reduced output.
 
@@ -1878,13 +2965,28 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         :func:`_as_fp8_sf` helpers (the kernel rejects raw uint8 byte
         tensors). ``staged_inputs`` states that activation, activation_sf,
         topk_idx and topk_weights are this bucket's launch buffers, whose cute
-        views the op may then reuse.
+        views the op may then reuse. ``before_launch`` is
+        ``MoERunContext.before_launch``, issued right before the op.
         """
+        generation_tensor = (
+            replica_plan.ready_generation_tensor if replica_plan is not None else None
+        )
+        if generation_tensor is not None:
+            self._parent_graph_bucket = launch_max_T
+            self._wait_rebalance_routes(replica_plan)
+        elif replica_plan is not None and launch_max_T == self._parent_graph_bucket:
+            # Eager requests in the graph's launch bucket share its symmetric
+            # barrier. Keep the same kernel and local phase counter.
+            generation_tensor = self.layer_load_balancer.reuse_graph_generation(
+                replica_plan.ready_generation
+            )
+
         # Hand the symmetric profiling scratch (or a deferred factory) to the
         # op for tuning-mode profiling launches; cleared in the ``finally`` so
         # a later same-process call for a different shape never sees a stale
         # scratch (ownership: see ``_profiling_scratch_provider_ref``).
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            capture_megamoe_unreduced_bf16,
             run_cute_dsl_megamoe_nvfp4_blackwell,
             set_active_megamoe_cute_buffer_cache,
             set_active_megamoe_cute_weight_cache,
@@ -1938,15 +3040,17 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 shared_num_tokens=num_tokens,
                 shared_intermediate_size=self._shared_expert["intermediate_size"],
                 shared_gate_up_clamp=self._shared_expert["gate_up_clamp"],
+                # The shared expert drops the rows the staging dropped from the routes: only the live rows of
+                # the forward's word get its output, so the dropped rows of the result stay zero.
+                shared_live_row_word=(
+                    live_rows.current_word(combine_output.device)
+                    if launch_max_T in self._padding_drop_buckets
+                    else None
+                ),
             )
             if num_tokens > 0:
-                # The bucket's combine buffer is overwritten by the next layer, and no add
-                # copies the result out of it any more. The kernel ABI requires the output's
-                # row count to keep the bucket's divisibility; rows past num_tokens are dropped.
-                combine_output = torch.empty(
-                    (pad_up(num_tokens, math.gcd(launch_max_T, 128)), 1, hidden),
-                    dtype=combine_output.dtype,
-                    device=combine_output.device,
+                combine_output = self._shared_expert_output(
+                    num_tokens, launch_max_T, combine_output
                 )
 
         set_active_megamoe_profiling_scratch(
@@ -1975,6 +3079,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # Quantization, independent staging, output clears, and host setup
         # are already enqueued. The router inside this op first reads routes.
         self._wait_rebalance_routes(replica_plan)
+        if before_launch is not None:
+            before_launch()
         # Eager launches call the op's implementation directly: the custom-op
         # dispatch costs tens of microseconds of host time per layer.
         megamoe_op = (
@@ -1982,12 +3088,47 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             if torch.compiler.is_compiling()
             else run_cute_dsl_megamoe_nvfp4_blackwell
         )
+        defer_slot = self._pending_unreduced_slot
+        if defer_slot is not None and defer_slot[0] is not None:
+            raise RuntimeError(
+                "MegaMoE-CuteDSL: defer_bf16_topk_reduce() supports only a single chunk per "
+                "forward; a second launch arrived after an earlier chunk already skipped "
+                "TopkReduce."
+            )
+        can_capture_unreduced = (
+            defer_slot is not None
+            and not live_rows.in_part_of_the_forward()
+            and not torch.compiler.is_compiling()
+            and num_tokens > 0
+            and self.combine_format == "bf16"
+            and not in_kernel_fc2_reduce
+        )
+        # An adaptive balancer's routes staged as expert ids: the router of this launch maps and counts them.
+        adaptive_route, self._adaptive_route_launch = self._adaptive_route_launch, None
+        adaptive_kwargs = {}
+        if adaptive_route is not None:
+            table_row, rows, forwards, enabled, route_tokens, first = adaptive_route
+            word = (
+                live_rows.current_word(combine_output.device)
+                if launch_max_T in self._padding_drop_buckets
+                else live_rows.all_rows_word(combine_output.device)
+            )
+            adaptive_kwargs = dict(
+                adaptive_route_experts=int(self.num_experts),
+                adaptive_route_tables=table_row,
+                adaptive_route_stats=rows,
+                adaptive_route_forwards=forwards,
+                adaptive_route_stats_enabled=enabled,
+                adaptive_route_live_word=word,
+                adaptive_route_stats_tokens=int(route_tokens),
+                adaptive_route_stats_first=bool(first),
+            )
         set_active_megamoe_cute_weight_cache(self._cute_weight_cache)
         # The provider owns its symmetric regions, so it owns their cute views.
         provider = self._symm_providers.get(launch_max_T) if staged_inputs else None
         set_active_megamoe_cute_buffer_cache(provider.cute_views if provider is not None else None)
         try:
-            megamoe_op(
+            op_kwargs = dict(
                 activation=_as_nvfp4(activation),
                 activation_sf=_as_fp8_sf(activation_sf),
                 topk_idx=topk_idx,
@@ -2032,7 +3173,17 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 helper_expert_count=_S_active,
                 hot_expert_weight_ready_flags=helper_ready_flags,
                 hot_expert_weight_ready_generation=int(helper_ready_generation),
+                ugpu_weight_layout=self._ugpu_weight_layout,
+                hot_expert_weight_ready_generation_tensor=generation_tensor,
+                **adaptive_kwargs,
             )
+            if can_capture_unreduced:
+                with capture_megamoe_unreduced_bf16() as captured:
+                    megamoe_op(**op_kwargs)
+                if defer_slot is not None:
+                    defer_slot[0] = captured[0]
+            else:
+                megamoe_op(**op_kwargs)
         finally:
             # Always clear: a raising op call must not leave the factory
             # global alive (its closure strongly references this module).
@@ -2055,15 +3206,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         hidden: int,
         device,
         output_dtype: torch.dtype,
+        primed_ladders: set,
+        replica_plan=None,
     ) -> None:
-        """Warm-up: launch every other adaptive bucket once with zero live tokens.
+        """Prime the other eager buckets without adding live tokens.
 
-        Each bucket owns a compiled kernel, a local workspace and a one-time
-        barrier fence; serving never autotunes this op, so without this the
-        first chunk landing in a new bucket pays ``cute.compile`` inside a
-        serving iteration on every EP rank at once. Zero live tokens is the
-        existing scheduler-invariant path (``topk_idx == -1`` everywhere); the
-        ladder, the tuning-mode gate and the done-set are rank-identical.
+        Autotuning uses the replica plan's physical weights and READY generation.
+        The profiling hook supplies synthetic routes, and the real zero-row
+        launch leaves the live input and output of the calling bucket alone.
         """
         key = (
             tuple(self._maxt_buckets),
@@ -2083,7 +3233,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             if self._shared_expert is None
             else (self._shared_expert["intermediate_size"], self._shared_expert["gate_up_clamp"]),
         )
-        if key in _MEGAMOE_PRIMED_LADDERS:
+        if self._ugpu_weight_layout != "none":
+            key += (self._ugpu_weight_layout,)
+        if key in primed_ladders:
             return
         primed = []
         self._prime_ladder_buckets(
@@ -2094,8 +3246,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             output_dtype=output_dtype,
             weight_view=weight_view,
             primed=primed,
+            replica_plan=replica_plan,
         )
-        _MEGAMOE_PRIMED_LADDERS.add(key)
+        primed_ladders.add(key)
         if self.ep_rank == 0:
             logger.debug(
                 "[MegaMoECuteDsl] adaptive bucket priming complete: count=%s",
@@ -2112,43 +3265,60 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         output_dtype,
         weight_view,
         primed,
+        replica_plan=None,
     ):
-        """Prime each max-token bucket."""
-        for max_T in self._maxt_buckets:
-            if max_T == live_T:
-                continue
-            bufs = self._acquire_buffers(
-                top_k=top_k,
-                hidden=hidden,
-                device=device,
-                output_dtype=output_dtype,
-                launch_max_T=max_T,
-            )
-            stage_megamoe_inputs(
-                torch.empty((0, top_k), dtype=torch.int32, device=device),
-                torch.empty((0, top_k), dtype=torch.float32, device=device),
-                bufs.topk_idx_local,
-                bufs.topk_weights,
-            )
-            # Bucket priming has no replica plan and therefore compiles the S=0 path.
-            self._launch_megamoe_kernel(
-                activation=bufs.activation,
-                activation_sf=bufs.activation_sf,
-                topk_idx=bufs.topk_idx_local,
-                topk_weights=bufs.topk_weights[:, :top_k],
-                weight_view=weight_view,
-                combine_output=bufs.combine_output,
-                shared_workspace=bufs.shared_workspace,
-                world_size=self.ep_size,
-                local_rank=self.ep_rank,
-                top_k=top_k,
-                hidden=hidden,
-                peer_offsets=bufs.peer_offsets,
-                num_tokens=0,
-                output_dtype=output_dtype,
-                launch_max_T=max_T,
-            )
-            primed.append(max_T)
+        """Prime each max-token bucket. An adaptive route handed to the live launch stays for it:
+        the priming launches of the other buckets carry no route of their own."""
+        adaptive_route, self._adaptive_route_launch = self._adaptive_route_launch, None
+        # A failed priming leaves the forward before its live launch, which drops the route.
+        restored = None
+        try:
+            for max_T in self._maxt_buckets:
+                if max_T == live_T or (
+                    replica_plan is not None and max_T == self._parent_graph_bucket
+                ):
+                    continue
+                bufs = self._acquire_buffers(
+                    top_k=top_k,
+                    hidden=hidden,
+                    device=device,
+                    output_dtype=output_dtype,
+                    launch_max_T=max_T,
+                )
+                # A launch without rows: empty routes, so the op writes -1 and 0 into every row of the
+                # bucket.
+                self._stage_inputs(
+                    bufs=bufs,
+                    x=None,
+                    x_sf=None,
+                    topk_idx=bufs.topk_idx_local.new_empty((0, top_k)),
+                    topk_weights=bufs.topk_weights.new_empty((0, top_k)),
+                    num_tokens=0,
+                    top_k=top_k,
+                    stage_activation=False,
+                )
+                self._launch_megamoe_kernel(
+                    activation=bufs.activation,
+                    activation_sf=bufs.activation_sf,
+                    topk_idx=bufs.topk_idx_local,
+                    topk_weights=bufs.topk_weights,
+                    weight_view=weight_view,
+                    combine_output=bufs.combine_output,
+                    shared_workspace=bufs.shared_workspace,
+                    world_size=self.ep_size,
+                    local_rank=self.ep_rank,
+                    top_k=top_k,
+                    hidden=hidden,
+                    peer_offsets=bufs.peer_offsets,
+                    num_tokens=0,
+                    output_dtype=output_dtype,
+                    launch_max_T=max_T,
+                    replica_plan=replica_plan,
+                )
+                primed.append(max_T)
+            restored = adaptive_route
+        finally:
+            self._adaptive_route_launch = restored
 
     def _run_moe(
         self,
@@ -2164,6 +3334,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         device,
         output_dtype: torch.dtype,
         replica_plan=None,
+        before_launch=None,
     ) -> torch.Tensor:
         """Unified MegaMoE CuteDSL forward: acquire -> stage -> launch.
 
@@ -2181,10 +3352,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         single-rank short-circuits ``num_tokens == 0`` because no peer
         is waiting.
         """
-        # Pick and consume the adaptive bucket; un-hinted callers default to
-        # the full bucket.
-        launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
-        self._active_launch_max_tokens = None
+        if self._ugpu_weight_layout != "none" and (
+            self._ugpu_weight_owner is None or self._ugpu_weight_owner.closed
+        ):
+            raise RuntimeError("Localized MegaMoE launched before its weights were installed")
+        launch_max_T, quantized_into = self._take_launch_preparation()
         if num_tokens > launch_max_T:
             # By construction num_tokens <= max(all_rank_num_tokens) <=
             # launch_max_T; fail loudly rather than desync the barrier.
@@ -2204,14 +3376,26 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     f"{num_tokens}); route + quantize or quantize_input must precede run_moe."
                 )
         if num_tokens == 0 and self.ep_size == 1:
+            self._prestaged = None
+            self._handed_out_route_staging = None
             return torch.empty((0, hidden), dtype=output_dtype, device=device)
 
-        if (
-            self.ep_size > 1
-            and not self.tactic_autotune
-            and _MEGAMOE_PRIME_LADDER
-            and AutoTuner.get().is_tuning_mode
-        ):
+        primed_ladders = None
+        priming_plan = None
+        if self.ep_size > 1:
+            if not self.tactic_autotune and _MEGAMOE_PRIME_LADDER:
+                primed_ladders = _MEGAMOE_PRIMED_LADDERS
+            elif (
+                self.tactic_autotune
+                and replica_plan is not None
+                and replica_plan.ready_generation_tensor is None
+            ):
+                primed_ladders = _MEGAMOE_TUNED_LADDERS.get()
+                priming_plan = replica_plan
+        if primed_ladders is not None and AutoTuner.get().is_tuning_mode:
+            # The ladder launches the fused kernel too (MoERunContext.before_launch).
+            if before_launch is not None:
+                before_launch()
             self._prime_ladder(
                 live_T=launch_max_T,
                 weight_view=weight_view,
@@ -2219,6 +3403,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 hidden=hidden,
                 device=device,
                 output_dtype=output_dtype,
+                primed_ladders=primed_ladders,
+                replica_plan=priming_plan,
             )
 
         bufs = self._acquire_buffers(
@@ -2229,23 +3415,33 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             launch_max_T=launch_max_T,
         )
         prestaged, self._prestaged = self._prestaged, None
+        in_bucket = prestaged is not None and prestaged[0] is bufs.topk_idx_local
         # The fused route+quant launch already wrote exactly these inputs into this bucket, as expert
         # slots when a static placement maps them.
-        inputs_staged = (
-            prestaged is not None
-            and prestaged[0] is bufs.topk_idx_local
-            and all(a is b for a, b in zip((topk_idx, topk_weights, x, x_sf), prestaged[1:]))
+        inputs_staged = in_bucket and all(
+            a is b for a, b in zip((topk_idx, topk_weights, x, x_sf), prestaged[1:])
         )
-        if replica_plan is None and (topk_idx.dtype != torch.int32 or not topk_idx.is_contiguous()):
-            topk_idx = topk_idx.to(torch.int32).contiguous()
-        if self._slot_of_expert is not None and not inputs_staged:
-            topk_idx = self.slots_of_experts(topk_idx)
+        # Under a replica plan the launch wrote the weights, activation and scales there, and the
+        # planner's slots replace the IDs it wrote.
+        payload_staged = (
+            in_bucket
+            and replica_plan is not None
+            and all(a is b for a, b in zip((topk_weights, x, x_sf), prestaged[2:]))
+        )
+        # Validate the handed-out slot view before any conversion can discard its identity.
+        routes_staged = inputs_staged
+        if not inputs_staged or self._handed_out_route_staging is not None:
+            routes_staged = self._routes_staged(bufs, topk_idx, num_tokens, top_k, replica_plan)
+        if not routes_staged:
+            if replica_plan is None and (
+                topk_idx.dtype != torch.int32 or not topk_idx.is_contiguous()
+            ):
+                topk_idx = topk_idx.to(torch.int32).contiguous()
+            if self._slot_of_expert is not None:
+                topk_idx = self.slots_of_experts(topk_idx)
         use_direct_inputs = (
             not inputs_staged
-            and self.ep_size > 1
-            and not self.tactic_autotune
-            and num_tokens == launch_max_T
-            and launch_max_T in self._genphase_direct_input_buckets
+            and self._may_read_inputs_in_place(num_tokens, launch_max_T)
             and x.shape == bufs.activation.shape
             and x_sf.shape == bufs.activation_sf.shape
             and x.is_contiguous()
@@ -2264,8 +3460,41 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             and topk_idx.data_ptr() % 16 == 0
             and topk_weights.data_ptr() % 16 == 0
         )
-        if replica_plan is not None and not use_direct_routing_inputs:
-            # HALO-Q writes a replica plan's routes on its own stream: only their copy waits for it.
+        # quantize_input already quantized into this bucket's staging: x and x_sf are its
+        # leading rows, so there is nothing to copy. The very views it returned need no storage
+        # check.
+        activation_staged = (
+            quantized_into is not None
+            and x is quantized_into.x
+            and x_sf is quantized_into.x_sf
+            and quantized_into.activation is bufs.activation
+        )
+        if not activation_staged:
+            activation_staged = _is_staging_view(
+                x, bufs.activation, num_tokens
+            ) and _is_staging_view(x_sf, bufs.activation_sf, num_tokens)
+            recorded = (
+                None
+                if quantized_into is None
+                else (quantized_into.activation.data_ptr(), quantized_into.rows)
+            )
+            # Both sides decide the bucket: a mismatch would copy the rows again, or launch stale
+            # ones.
+            if not inputs_staged and recorded != (
+                (bufs.activation.data_ptr(), num_tokens) if activation_staged else None
+            ):
+                raise RuntimeError(
+                    f"MegaMoECuteDsl: quantize_input quantized (staging address, rows) "
+                    f"{recorded}, but run_moe launches {num_tokens} rows at {x.data_ptr():#x} "
+                    f"into bucket {launch_max_T}, whose staging is at "
+                    f"{bufs.activation.data_ptr():#x}. Set the bucket hint before quantize_input "
+                    f"and run_moe on its output."
+                )
+        if routes_staged:
+            if not use_direct_inputs and not activation_staged and num_tokens > 0:
+                bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
+                bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
+        elif not use_direct_routing_inputs:
             self._stage_inputs(
                 bufs=bufs,
                 x=x,
@@ -2274,27 +3503,20 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 topk_weights=topk_weights,
                 num_tokens=num_tokens,
                 top_k=top_k,
-                stage_activation=not use_direct_inputs,
+                stage_activation=not use_direct_inputs and not activation_staged,
+                stage_weights=not payload_staged,
                 replica_plan=replica_plan,
-            )
-        elif not use_direct_routing_inputs and not inputs_staged:
-            stage_megamoe_inputs(
-                topk_idx,
-                topk_weights,
-                bufs.topk_idx_local,
-                bufs.topk_weights,
-                x=None if use_direct_inputs else x,
-                x_sf=None if use_direct_inputs else x_sf,
-                act_buffer=bufs.activation,
-                sf_buffer=bufs.activation_sf,
+                live_row_word=(
+                    live_rows.current_word(device)
+                    if launch_max_T in self._padding_drop_buckets
+                    else None
+                ),
             )
         return self._launch_megamoe_kernel(
             activation=x if use_direct_inputs else bufs.activation,
             activation_sf=x_sf if use_direct_inputs else bufs.activation_sf,
             topk_idx=topk_idx if use_direct_routing_inputs else bufs.topk_idx_local,
-            topk_weights=(
-                topk_weights if use_direct_routing_inputs else bufs.topk_weights[:, :top_k]
-            ),
+            topk_weights=topk_weights if use_direct_routing_inputs else bufs.topk_weights,
             weight_view=weight_view,
             combine_output=bufs.combine_output,
             shared_workspace=bufs.shared_workspace,
@@ -2309,6 +3531,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             replica_plan=replica_plan,
             # Direct routing inputs imply direct activation inputs.
             staged_inputs=not use_direct_inputs,
+            before_launch=before_launch,
         )
 
 

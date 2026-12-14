@@ -359,6 +359,40 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, test_name=None):
         }
 
 
+def single_node_disagg_hardware(config, benchmark_mode, hardware_config):
+    """Layout for a disagg config that opts into one node with hardware.single_node.
+
+    Such a job is one node and one pytest task: with DISAGG_SERVING_TYPE unset,
+    test_perf_sanity.py starts the ctx and gen workers on disjoint GPUs of that
+    node, the disagg server and the benchmark itself. Returns None for configs
+    without the flag, which keep the per-role Slurm launch.
+    """
+    if not (config.get("hardware") or {}).get("single_node", False):
+        return None
+    if benchmark_mode != "e2e" or is_gen_only_no_context(benchmark_mode, config):
+        raise ValueError(f"hardware.single_node supports the e2e mode only, not {benchmark_mode!r}")
+    if hardware_config.get("dwdp_size"):
+        raise ValueError("hardware.single_node does not support DWDP context servers")
+    gpus_per_node = hardware_config["gpus_per_node"]
+    worker_gpus = (
+        hardware_config["num_ctx_servers"] * hardware_config["gpus_per_ctx_server"]
+        + hardware_config["num_gen_servers"] * hardware_config["gpus_per_gen_server"]
+    )
+    if worker_gpus > gpus_per_node:
+        raise ValueError(
+            f"hardware.single_node: the workers need {worker_gpus} GPUs but "
+            f"gpus_per_node is {gpus_per_node}"
+        )
+    return {
+        "gpus_per_node": gpus_per_node,
+        "gpus_per_server": worker_gpus,
+        "nodes_per_server": 1,
+        "gpus_per_node_per_server": 1,
+        "total_nodes": 1,
+        "total_gpus": gpus_per_node,
+    }
+
+
 def _join_env(*parts):
     """Space-join non-empty env-var strings (drops falsy entries)."""
     return " ".join(p for p in parts if p)
@@ -960,13 +994,29 @@ def main():
         benchmark_mode,
         test_name=select_pattern,
     )
+    single_node_hardware = (
+        single_node_disagg_hardware(config, benchmark_mode, hardware_config)
+        if runtime_mode == "disaggregated"
+        else None
+    )
+    # The Slurm launch shape: a single-node disagg job launches like an
+    # aggregated one, and test_perf_sanity.py starts the disagg roles itself.
+    launch_mode = runtime_mode
+    if single_node_hardware:
+        hardware_config = single_node_hardware
+        launch_mode = "aggregated"
+        if not args.draft_launch_sh:
+            draft_launch_sh = os.path.join(
+                llm_src, "jenkins", "scripts", "perf", "aggregated", "slurm_launch_draft.sh"
+            )
+        print("Single-node disagg: one node, one pytest task starting every role")
 
     # Generate sbatch params
     sbatch_lines = generate_sbatch_params(args, hardware_config, work_dir)
 
     # Generate srun args
     srun_args_lines = generate_srun_args(
-        args, runtime_mode, timestamp, llm_src, hardware_config, config
+        args, launch_mode, timestamp, llm_src, hardware_config, config
     )
 
     # Generate pytest command
@@ -1092,7 +1142,28 @@ def main():
 
     server_env_vars = ""
     benchmark_env_var = ""
-    if runtime_mode == "disaggregated":
+    if single_node_hardware:
+        # Worker, server and client env vars come from the yaml inside
+        # test_perf_sanity.py, which applies them per role.
+        ucx_tls_cmd = get_ucx_tls_cmd(cluster_name, gpu_type)
+        print(f"UCX env: cluster={cluster_name!r} gpu={gpu_type!r} -> {ucx_tls_cmd!r}")
+        script_prefix_lines.extend(
+            [
+                "export DISAGG_SINGLE_NODE=1",
+                (
+                    f'export pytestCommand="{ucx_tls_cmd} {_extra_inline_prefix}'
+                    "FLASHINFER_JIT_DIR=/tmp/flashinfer_jit_cache HF_HOME=/tmp/hf_home"
+                    f' $PYTEST_COMMON_VARS $PYTEST_COMMAND --junitxml={work_dir}/report.xml"'
+                ),
+                f"export gpusPerNode={hardware_config['gpus_per_node']}",
+                f"export gpusPerNodePerServer={hardware_config['gpus_per_node_per_server']}",
+                f"export totalNodes={hardware_config['total_nodes']}",
+                f"export totalGpus={hardware_config['total_gpus']}",
+                f"export testOutputDir={test_output_dir}",
+            ]
+        )
+        srun_args_lines.append("--container-env=pytestCommand")
+    elif runtime_mode == "disaggregated":
         # Build worker env vars (split into ctx and gen for role-specific
         # settings). get_env_config already merged the shared worker_env_var
         # with any per-role ctx_worker_env_var / gen_worker_env_var from yaml.
@@ -1311,7 +1382,7 @@ def main():
     # The disagg draft calls run_cache_transceiver_precheck; splice in the gate
     # function library ahead of it (single owner: precheck_config).
     gate_content = ""
-    if runtime_mode == "disaggregated":
+    if launch_mode == "disaggregated":
         gate_content = pcfg.gate_library_content(draft_launch_sh, llm_src)
 
     # Combine and write launch script
