@@ -5,11 +5,12 @@
 import json
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
+from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import (
@@ -1325,6 +1326,25 @@ def _build_cold_creator(
     creator._cold_page_codec_provider = None
     creator._cold_page_codec_provider_built = False
     creator._max_seq_len = 1024
+    # The cold-page codec fixture uses a single-rank decoder with no draft cache.
+    creator._mapping = SimpleNamespace(
+        tp_size=1, pp_size=1, cp_size=1, cp_config={}, enable_attention_dp=False
+    )
+    creator._max_kv_tokens_in = None
+    creator._max_num_tokens = creator._max_seq_len
+    creator._max_beam_width = 1
+    creator._speculative_config = None
+    creator._sparse_attention_config = None
+    creator._tokens_per_block = 64
+    creator._unification_max_seq_len = creator._max_seq_len
+    creator._max_batch_size = 1
+    creator._is_disagg = False
+    creator._cache_transceiver_config = None
+    creator._execution_stream = None
+    creator._kv_cache_manager_cls = util_mod.KVCacheManagerV2
+    creator._is_kv_cache_manager_v2 = True
+    creator._disable_overlap_scheduler = True
+    creator._draft_config = None
     creator._kv_cache_config = SimpleNamespace(
         host_cache_size=None,
         disk_cache_size=None,
@@ -1335,10 +1355,37 @@ def _build_cold_creator(
     creator._model_engine = _factory_model_engine(active_kv_quant=active_kv_quant)
     creator._kv_connector_manager = None
     creator._fp8_ctx_mla_kv_len_cap = None
-    creator._is_encoder_decoder = MagicMock(return_value=False)
-    creator._should_create_separate_draft_kv_cache = MagicMock(return_value=False)
-    creator._create_kv_cache_manager = MagicMock(return_value=SimpleNamespace())
-    creator.configure_kv_cache_capacity = MagicMock()
+    creator._is_encoder_decoder = MagicMock(
+        return_value=False,
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._is_encoder_decoder", bound=True
+        )(lambda: DEFAULT),
+    )
+    creator._should_create_separate_draft_kv_cache = MagicMock(
+        return_value=False,
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._should_create_separate_draft_kv_cache",
+            bound=True,
+        )(lambda: DEFAULT),
+    )
+    creator._create_kv_cache_manager = MagicMock(
+        return_value=SimpleNamespace(),
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._create_kv_cache_manager",
+            bound=True,
+        )(
+            lambda estimating_kv_cache=False,
+            kv_cache_config_override=None,
+            cold_page_codec_provider=None,
+            remote_donor=None: DEFAULT
+        ),
+    )
+    creator.configure_kv_cache_capacity = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator.configure_kv_cache_capacity",
+            bound=True,
+        )(lambda py_executor=None, *, preserve_kv_cache_managers=False: DEFAULT)
+    )
     resources = {}
     creator.build_managers(resources, estimating_kv_cache=estimating)
     return resources, creator

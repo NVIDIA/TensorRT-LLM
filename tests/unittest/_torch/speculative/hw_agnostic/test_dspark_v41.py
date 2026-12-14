@@ -718,7 +718,7 @@ def test_v41_draft_uses_smaller_expert_bank_without_changing_target(monkeypatch)
         self._attn_params = {}
 
     monkeypatch.setattr(modeling_dspark.DSv4DSparkDraftModel, "__init__", fake_init)
-    target = SimpleNamespace(
+    target = PretrainedConfig(
         n_routed_experts=384,
         num_experts_per_tok=6,
         dspark_n_routed_experts=128,
@@ -730,7 +730,12 @@ def test_v41_draft_uses_smaller_expert_bank_without_changing_target(monkeypatch)
         candidate_source_layer_id=20,
         candidate_topk_blocks=2048,
     )
-    model = DSv41DSparkDraftModel(SimpleNamespace(pretrained_config=target), {}, 3, 5)
+    model = DSv41DSparkDraftModel(
+        ModelConfig(pretrained_config=target),
+        {},
+        3,
+        5,
+    )
     draft = captured["config"]
     assert (draft.n_routed_experts, draft.num_experts_per_tok) == (128, 3)
     assert (target.n_routed_experts, target.num_experts_per_tok) == (384, 6)
@@ -1055,8 +1060,9 @@ def test_v41_draft_real_config_keeps_outer_and_text_geometry_in_sync(
 
     monkeypatch.setattr(modeling_dspark.DSv4DSparkDraftModel, "__init__", fake_init)
     DSv41DSparkDraftModel(
-        SimpleNamespace(
-            pretrained_config=target, sparse_attention_config=CSA2SparseAttentionConfig()
+        ModelConfig(
+            pretrained_config=target,
+            sparse_attention_config=CSA2SparseAttentionConfig(),
         ),
         {},
         3,

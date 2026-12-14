@@ -9038,7 +9038,6 @@ class TestConfigureParserSpecialTokenDecoding:
 
         import tensorrt_llm.serve.openai_server as server_module
         from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-        from tensorrt_llm.serve.openai_server import OpenAIServer
 
         async def fake_preprocess(**kwargs):
             return [1, 2, 3], SamplingParams()
@@ -9051,7 +9050,7 @@ class TestConfigureParserSpecialTokenDecoding:
             submitted.append(sampling_params)
             raise RuntimeError("stop after submission")
 
-        server = object.__new__(OpenAIServer)
+        server = object.__new__(server_module.OpenAIServer)
         server.model = "test-model"
         server.enable_store = False
         server.use_harmony = False

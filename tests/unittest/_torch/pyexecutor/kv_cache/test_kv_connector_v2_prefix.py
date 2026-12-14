@@ -15,9 +15,10 @@
 """Connector prefix reservation, allocation and legacy final-batch query tests."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
@@ -272,6 +273,7 @@ def make_manager(connector, num_extra_kv_tokens=0, is_draft=False):
     manager.is_draft = is_draft
     manager.is_estimating_kv_cache = False
     manager.tokens_per_block = TOKENS_PER_BLOCK
+    manager._ledger_tokens_per_block = TOKENS_PER_BLOCK
     manager.num_extra_kv_tokens = num_extra_kv_tokens
     manager.kv_cache_map = {}
     manager.enable_block_reuse = True
@@ -292,14 +294,28 @@ def make_manager(connector, num_extra_kv_tokens=0, is_draft=False):
     manager._early_freed_index_requests = set()
     manager.impl = Mock()
     manager.index_mapper = Mock()
-    manager._fill_fresh_kv_pages = Mock()
-    manager._log_window_crossing = Mock()
+    manager._fill_fresh_kv_pages = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._fill_fresh_kv_pages",
+            bound=True,
+        )(lambda request_id: DEFAULT)
+    )
+    manager._log_window_crossing = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._log_window_crossing",
+            bound=True,
+        )(lambda req, kv_cache, pre_capacity, new_capacity, phase: DEFAULT)
+    )
     manager._stream = SimpleNamespace(cuda_stream=0)
     # One layer group, the shape every non-VSWA, non-hybrid model has. The real
     # accessor reads `impl.layer_grouping`, which only a pool allocation fills
     # in, so it is stubbed here rather than bypassed -- `_run_kv_connector_hooks`
     # derives the flat list from this and hands the connector both forms.
-    manager.get_page_indices_by_layer_group = lambda request: [[]]
+    manager.get_page_indices_by_layer_group = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.get_page_indices_by_layer_group",
+        bound=True,
+    )(lambda request: [[]])
     return manager
 
 
@@ -976,10 +992,19 @@ class TestBatchBookkeeping:
         req.context_chunk_size = 64
         kv_cache = FakeKvCache(committed=0, capacity=64)
         manager.kv_cache_map[req.py_request_id] = kv_cache
-        manager.get_page_indices_by_layer_group = lambda request: seen.append(
-            kv_cache.capacity
-        ) or [[]]
 
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_page_indices_by_layer_group",
+            bound=True,
+        )
+        def get_pages(request: FakeRequest) -> list[list[int]]:
+            assert request is req
+            capacity = manager.kv_cache_map[request.py_request_id].capacity
+            seen.append(capacity)
+            return [list(range(capacity // TOKENS_PER_BLOCK))]
+
+        manager.get_page_indices_by_layer_group = get_pages
         manager._run_kv_connector_hooks(scheduled(req))
 
         assert seen == [192]
@@ -987,7 +1012,7 @@ class TestBatchBookkeeping:
         # arrives keeps the hook wired to the accessor the manager actually
         # implements: overriding only the flat one leaves the real accessor to
         # run against a manager with no pools, which raises.
-        assert connector.alloc_by_group == [[[]]]
+        assert connector.alloc_by_group == [[[0, 1, 2, 3, 4, 5]]]
 
 
 class TestReEntryAfterAServe:

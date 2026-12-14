@@ -26,6 +26,7 @@ import torch
 from memory_monitor_test_utils import MB, needs_gpu
 
 from tensorrt_llm._torch.memory.monitor import tagging, triggers
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.logger import logger
 
 
@@ -225,19 +226,16 @@ def test_async_llm_gathers_every_workers_reports():
 @pytest.mark.cpu_only
 def test_every_rank_has_an_entry(monkeypatch):
     from tensorrt_llm._torch.memory.monitor.providers import NOT_MONITORED
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm.executor.base_worker import BaseWorker
 
     # Under MPI without full mode only rank 0 answers; the rest are named.
-    engine = SimpleNamespace(
-        dist=SimpleNamespace(rank=0, world_size=3),
-        _disable_mpi=False,
-        _rank_reporter=None,
-        _memory_monitor_released=False,
-        _memory_monitor_token=None,
-        llm_args=SimpleNamespace(memory_monitor_config=None),
-    )
-    engine.gather_memory_reports = lambda: PyExecutor.gather_memory_reports(engine)
+    engine = object.__new__(PyExecutor)
+    engine.dist = SimpleNamespace(rank=0, world_size=3)
+    engine._disable_mpi = False
+    engine._rank_reporter = None
+    engine._memory_monitor_released = False
+    engine._memory_monitor_token = None
+    engine.llm_args = SimpleNamespace(memory_monitor_config=None)
     monkeypatch.setattr(triggers, "report_now", lambda **kw: None)
     reports = BaseWorker.get_memory_report(SimpleNamespace(engine=engine))
     assert reports[0] == triggers.unavailable_report(

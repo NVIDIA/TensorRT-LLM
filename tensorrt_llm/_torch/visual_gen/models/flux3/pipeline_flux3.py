@@ -12,7 +12,7 @@ import os
 import time
 from contextlib import contextmanager
 from io import BytesIO
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import PIL.Image
@@ -47,6 +47,9 @@ from .transformer_flux3 import (
     Flux3Transformer2DModel,
 )
 from .variants import load_variant_weights
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 
 # Constant timestep shift of the FLUX 3 sampling recipe.
 SCHEDULER_SHIFT = 6.93
@@ -337,7 +340,7 @@ class Flux3Pipeline(BasePipeline):
         self._warmup_reference_keys: Set[tuple] = set()
 
     @classmethod
-    def _check_pipeline_config(cls, config: Any) -> None:
+    def _check_pipeline_config(cls, config: "DiffusionPipelineConfig") -> None:
         """Reject checkpoints and features this pipeline does not support, before weights load."""
         flow_map = bool(getattr(config.primary_pretrained_config, "flow_map", False))
         if flow_map != cls.flow_map:

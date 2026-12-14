@@ -1130,22 +1130,21 @@ def test_deepseek_v4_moe_allreduce_is_mnnvl_eligible(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
 
     mapping = Mapping(world_size=8, tp_size=8, rank=0, gpus_per_node=4)
-    config = SimpleNamespace(
+    config = PretrainedConfig(
         n_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
         n_hash_layers=0,
         vocab_size=16,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
     )
-    model_config = SimpleNamespace(
+    model_config = ModelConfig(
         pretrained_config=config,
         mapping=mapping,
         allreduce_strategy=AllReduceStrategy.AUTO,
         moe_backend="TRTLLM",
         quant_config=QuantConfig(),
         use_cute_dsl_blockscaling_mm=False,
-        extra_attrs={},
     )
     moe = v4.DeepseekV4MoE(
         num_experts=4,

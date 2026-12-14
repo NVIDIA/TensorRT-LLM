@@ -21,6 +21,7 @@ from typing import NoReturn
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.cute_dsl_utils import sm_reserve
 from tensorrt_llm._torch.modules.dwdp import fabric_gather
@@ -225,12 +226,20 @@ def _create(
             release_encoder_profile_output=lambda: None,
             # The serving phase is rebuilt: this test pins the DWDP hand-off, not in-place expansion.
             can_reuse_kv_cache_manager_after_estimation=lambda _resources, _max_seq_len: False,
-            build_managers=lambda _resources, estimating: log.append(
-                ("build_managers", estimating)
+            build_managers=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator.build_managers",
+                bound=True,
+            )(
+                lambda resources, estimating_kv_cache=False: log.append(
+                    ("build_managers", estimating_kv_cache)
+                )
             ),
             # Ends the profiling phase, as KvCacheCreator.configure_kv_cache_capacity does.
             configure_kv_cache_capacity=lambda executor: executor.release_resources(),
-            teardown_managers=lambda _resources: None,
+            teardown_managers=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator.teardown_managers",
+                bound=True,
+            )(lambda resources: None),
             # The startup rollback calls it first, so a failure reports its own error.
             close_remote_donor=lambda _error=None: None,
         )
@@ -239,17 +248,28 @@ def _create(
         given = kwargs["dwdp_manager"], kwargs["dense_dwdp_manager"]
         log.append(("executor", *given))
         executor = object.__new__(PyExecutor)  # with what the creator and _prime_dwdp read
-        executor._metrics, executor.start_worker = {}, lambda: None
+        executor._metrics = {}
+        executor.start_worker = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.start_worker", bound=True
+        )(lambda: None)
         executor._resources_released = False
         executor.peft_cache_config = kwargs["peft_cache_config"]
         executor.dwdp_manager, executor.dense_dwdp_manager = given
 
-        def release_resources() -> None:
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.release_resources",
+            bound=True,
+        )
+        def release_resources(*, preserve_kv_cache_managers: bool = False) -> None:
             """Log the managers ``PyExecutor.release_resources`` would exit."""
             log.append(("release", executor.dwdp_manager, executor.dense_dwdp_manager))
             executor.dwdp_manager = executor.dense_dwdp_manager = None
             executor._resources_released = True
 
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.rebind_resources",
+            bound=True,
+        )
         def rebind_resources(resources: SimpleNamespace) -> None:
             """Bind the serving phase's managers, as ``_initialize_execution`` does."""
             log.append("rebind")
@@ -259,7 +279,10 @@ def _create(
 
         executor.release_resources = release_resources
         executor.rebind_resources = rebind_resources
-        executor.shutdown = lambda: log.append("shutdown")
+        executor.shutdown = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.shutdown",
+            bound=True,
+        )(lambda: log.append("shutdown"))
         return executor
 
     def create_py_executor_resources(**kwargs: object) -> SimpleNamespace:
@@ -295,7 +318,13 @@ def _create(
     )
     for name, fake in fakes.items():
         monkeypatch.setattr(py_executor_creator, name, fake)
-    monkeypatch.setattr(py_executor_creator.Distributed, "get", staticmethod(lambda _: None))
+    monkeypatch.setattr(
+        py_executor_creator.Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: None)
+        ),
+    )
     cuda = dict(
         mem_get_info=lambda: (2 << 30, 4 << 30),
         empty_cache=lambda: None,
