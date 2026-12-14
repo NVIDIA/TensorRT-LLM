@@ -430,7 +430,7 @@ public:
     //! Convenience wrapper returning getLevelPageIndices() for the first compressed GPU level, or all kBadPageIndex
     //! when none is configured.
 
-    //! Moves the requested blocks of `caches` to `dstLevel` along a kAlgorithm / kBoth transition-matrix edge.
+    //! Moves the requested blocks of `caches` to `dstLevel` along a declared transfer route.
     //!
     //! Each cache must be ACTIVE (between steps) or SUSPENDED and not seated in a Batch. `blocks[i]` lists strictly
     //! ascending block ordinals for `caches[i]`. Empty `layerGroups` targets every transferable group for `dstLevel`.

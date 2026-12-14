@@ -17,17 +17,15 @@
 
 #pragma once
 
-// Declarative multi-level cache configuration and compiled transition routing.
+// Declarative multi-level routing compiled directly from KVCacheManagerConfig::cacheTiers.
 //
-// Each entry of KVCacheManagerConfig::levels pairs 1-to-1 with KVCacheManagerConfig::cacheTiers:
-//   - codecIndex: nullopt for native format, or 0-based index into cold_page_codecs
-//   - evict:      ordered eviction destinations (evict[0] = default successor, evict[1..] = alternates)
-//   - transfer:   destinations permitted for explicit transferBlocks() / prefetch()
-//   - restore:    ordered destinations permitted for resume() / prefix reuse restoration
-//   - skipGroups: layer groups that hold no slots at this level
+// Each tier in cacheTiers optionally carries its own storage format (codecIndex), skipped layer
+// groups (skipGroups), and outgoing routes (evict, transfer, restore). When no tier sets any of
+// those fields, KVCM2 uses its legacy linear tier routing unchanged.
 //
-// Pure functions and plain data: config validation, planLayerGroups(), StorageManager, and unit
-// tests share one authoritative compiler.
+// Physical data movement is NOT hardcoded as a closed enum here: each allowed edge (src -> dst)
+// in the matrix is bound at StorageManager construction to an executable transfer handler
+// (raw copy, codec encode/decode, custom (src -> dst) converter, or composed fallback).
 
 #include "kv_cache_manager_v2/common.h"
 
@@ -56,58 +54,45 @@ template <typename Codec>
     return codecs;
 }
 
-//! Declarative specification of one cache level (1-to-1 with KVCacheManagerConfig::cacheTiers).
-struct CacheLevelConfig
+//! Internal view of per-tier multi-level attributes extracted from CacheTierConfig.
+struct TierLevelSpec
 {
-    std::optional<int> codecIndex; //!< nullopt = native format, 0..K-1 = index into cold_page_codecs
-    std::vector<int> evict;        //!< evict[0] = default successor; evict[1..] = alternate targets
-    std::vector<int> transfer;     //!< destinations permitted for explicit transferBlocks() / prefetch()
-    std::vector<int> restore;      //!< ordered destinations permitted on resume() / prefix reuse
-    std::vector<int> skipGroups;   //!< layer groups that allocate no slots at this level
+    CacheTier tier = CacheTier::GPU_MEM;
+    std::optional<int> codecIndex;
+    std::vector<int> evict;
+    std::vector<int> transfer;
+    std::vector<int> restore;
+    std::vector<int> skipGroups;
 
-    bool operator==(CacheLevelConfig const&) const = default;
+    [[nodiscard]] bool hasExplicitFields() const noexcept
+    {
+        return codecIndex.has_value() || !evict.empty() || !transfer.empty() || !restore.empty() || !skipGroups.empty();
+    }
 };
 
-//! Internal physical conversion performed when moving a page between two cache levels.
-enum class LevelConversion : int
-{
-    kRawCopy = 0,   //!< identical physical representation on both sides
-    kEncode = 1,    //!< level 0 -> format f below it (default lossless packer for f=0, codec f-1 for f>0)
-    kDecode = 2,    //!< format f below level 0 -> level 0
-    kTranscode = 3, //!< between two different formats below level 0 (composed decode -> scratch -> encode)
-};
-inline constexpr size_t kNumLevelConversions = 4;
+inline constexpr int kMaxCodecIndex = 126; // ensures format id <= 127 (fits int8_t / bounded cold-layout vector)
 
 [[nodiscard]] constexpr CacheFormat formatOf(std::optional<int> codecIndex) noexcept
 {
     return codecIndex.has_value() ? static_cast<CacheFormat>(*codecIndex + 1) : kNativeFormat;
 }
 
-[[nodiscard]] constexpr LevelConversion conversionBetween(
-    bool srcIsLevel0, CacheFormat srcFormat, bool dstIsLevel0, CacheFormat dstFormat) noexcept
+inline void checkCodecIndex(std::optional<int> codecIndex, std::string const& context)
 {
-    if (srcIsLevel0 && dstIsLevel0)
+    if (codecIndex.has_value() && (*codecIndex < 0 || *codecIndex > kMaxCodecIndex))
     {
-        return LevelConversion::kRawCopy;
+        throw std::invalid_argument(
+            context + ": codec_index must be in [0, " + std::to_string(kMaxCodecIndex) + "] when set");
     }
-    if (srcIsLevel0)
-    {
-        return LevelConversion::kEncode;
-    }
-    if (dstIsLevel0)
-    {
-        return LevelConversion::kDecode;
-    }
-    return srcFormat == dstFormat ? LevelConversion::kRawCopy : LevelConversion::kTranscode;
 }
 
-//! Compiled permissions and physical conversion for one ordered pair (src -> dst).
+//! Compiled route permissions for one ordered pair (src -> dst). Physical execution is bound on the edge
+//! by StorageManager rather than restricted to a closed conversion enum.
 struct CompiledTransition
 {
     bool allowEvict = false;    //!< default or alternate memory-pressure eviction edge
     bool allowTransfer = false; //!< explicit transferBlocks() / prefetch() edge
     bool allowRestore = false;  //!< resume() / prefix-reuse restore edge
-    LevelConversion op = LevelConversion::kRawCopy;
 
     [[nodiscard]] bool isAllowed() const noexcept
     {
@@ -119,41 +104,36 @@ struct CompiledTransition
 
 using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
 
-[[nodiscard]] inline std::vector<CacheFormat> formatsOfLevels(std::vector<CacheLevelConfig> const& levels)
+[[nodiscard]] inline bool hasExplicitLevelSpecs(std::vector<TierLevelSpec> const& specs) noexcept
+{
+    return std::any_of(specs.begin(), specs.end(), [](TierLevelSpec const& s) { return s.hasExplicitFields(); });
+}
+
+[[nodiscard]] inline std::vector<CacheFormat> formatsOfSpecs(std::vector<TierLevelSpec> const& specs)
 {
     std::vector<CacheFormat> formats;
-    formats.reserve(levels.size());
-    for (auto const& lvl : levels)
+    formats.reserve(specs.size());
+    for (auto const& s : specs)
     {
-        if (lvl.codecIndex.has_value() && *lvl.codecIndex < 0)
-        {
-            throw std::invalid_argument("CacheLevelConfig: codec_index must be >= 0 when set");
-        }
-        formats.push_back(formatOf(lvl.codecIndex));
+        checkCodecIndex(s.codecIndex, "CacheTierConfig");
+        formats.push_back(formatOf(s.codecIndex));
     }
     return formats;
 }
 
-//! Validate a declarative level list against cacheTiers. Throws std::invalid_argument.
-inline void validateLevelConfigs(std::vector<CacheTier> const& tiers, std::vector<CacheLevelConfig> const& levels)
+//! Validate explicit per-tier level declarations. Throws std::invalid_argument.
+inline void validateLevelSpecs(std::vector<TierLevelSpec> const& specs)
 {
-    if (levels.size() != tiers.size())
-    {
-        throw std::invalid_argument("KVCacheManagerConfig: levels must have one entry per cache tier");
-    }
     std::set<std::pair<CacheTier, CacheFormat>> seen;
-    for (size_t i = 0; i < tiers.size(); ++i)
+    for (size_t i = 0; i < specs.size(); ++i)
     {
-        auto const& cfg = levels[i];
+        auto const& cfg = specs[i];
         std::string const name = "cache level " + std::to_string(i);
-        if (cfg.codecIndex.has_value() && *cfg.codecIndex < 0)
-        {
-            throw std::invalid_argument(name + ": codec_index must be >= 0 when set");
-        }
+        checkCodecIndex(cfg.codecIndex, name);
         CacheFormat const format = formatOf(cfg.codecIndex);
-        if (tiers[i] == CacheTier::REMOTE)
+        if (cfg.tier == CacheTier::REMOTE)
         {
-            throw std::invalid_argument(name + ": a remote tier cannot be combined with explicit levels");
+            throw std::invalid_argument(name + ": a remote tier cannot be combined with explicit level routes");
         }
         if (i == 0 && format != kNativeFormat)
         {
@@ -167,11 +147,11 @@ inline void validateLevelConfigs(std::vector<CacheTier> const& tiers, std::vecto
         {
             throw std::invalid_argument(name + ": negative layer group id in skip_groups");
         }
-        if (i > 0 && tiers[i] < tiers[i - 1])
+        if (i > 0 && cfg.tier < specs[i - 1].tier)
         {
             throw std::invalid_argument(name + ": cache levels must be ordered GPU, host, disk");
         }
-        if (!seen.emplace(tiers[i], format).second)
+        if (!seen.emplace(cfg.tier, format).second)
         {
             throw std::invalid_argument(
                 name + ": duplicate format " + std::to_string(format) + " within the same hardware tier");
@@ -179,13 +159,13 @@ inline void validateLevelConfigs(std::vector<CacheTier> const& tiers, std::vecto
     }
 }
 
-[[nodiscard]] inline TypedVec<CacheLevel, bool> readInPlaceLevelsOf(
-    std::vector<CacheTier> const& tiers, std::vector<CacheFormat> const& formats)
+[[nodiscard]] inline TypedVec<CacheLevel, bool> readInPlaceLevelsOf(std::vector<TierLevelSpec> const& specs)
 {
-    TypedVec<CacheLevel, bool> flags(CacheLevel{static_cast<int>(tiers.size())}, false);
-    for (size_t i = 1; i < tiers.size() && i < formats.size(); ++i)
+    TypedVec<CacheLevel, bool> flags(CacheLevel{static_cast<int>(specs.size())}, false);
+    for (size_t i = 1; i < specs.size(); ++i)
     {
-        flags[CacheLevel{static_cast<int>(i)}] = (tiers[i] == CacheTier::GPU_MEM && formats[i] != kNativeFormat);
+        flags[CacheLevel{static_cast<int>(i)}]
+            = (specs[i].tier == CacheTier::GPU_MEM && formatOf(specs[i].codecIndex) != kNativeFormat);
     }
     return flags;
 }
@@ -196,34 +176,33 @@ class LevelTransitionMatrix
 public:
     LevelTransitionMatrix() = default;
 
-    LevelTransitionMatrix(std::vector<CacheTier> const& tiers, std::vector<CacheLevelConfig> const& levels,
-        std::vector<CacheFormat> const& labels)
+    LevelTransitionMatrix(std::vector<TierLevelSpec> const& specs, std::vector<CacheFormat> const& legacyLabels = {})
     {
-        size_t const count = tiers.size();
+        size_t const count = specs.size();
         if (count == 0)
         {
             throw std::invalid_argument("transition matrix: no cache level");
         }
-        bool const hasLevels = !levels.empty();
+        bool const explicitMode = hasExplicitLevelSpecs(specs);
         std::vector<CacheFormat> formats;
-        if (hasLevels)
+        if (explicitMode)
         {
-            validateLevelConfigs(tiers, levels);
-            formats = formatsOfLevels(levels);
+            validateLevelSpecs(specs);
+            formats = formatsOfSpecs(specs);
         }
         else
         {
-            if (labels.size() != count)
+            if (!legacyLabels.empty() && legacyLabels.size() != count)
             {
                 throw std::invalid_argument("transition matrix: one format label per cache level");
             }
-            formats = labels;
+            formats = legacyLabels.empty() ? std::vector<CacheFormat>(count, kNativeFormat) : legacyLabels;
         }
 
         mNumLevels = CacheLevel{static_cast<int>(count)};
         mFormats = TypedVec<CacheLevel, CacheFormat>{formats};
         mFormats[kHotLevel] = kNativeFormat;
-        mReadInPlace = hasLevels ? readInPlaceLevelsOf(tiers, formats) : TypedVec<CacheLevel, bool>(mNumLevels, false);
+        mReadInPlace = explicitMode ? readInPlaceLevelsOf(specs) : TypedVec<CacheLevel, bool>(mNumLevels, false);
         for (CacheLevel lv{1}; lv < mNumLevels; ++lv)
         {
             if (mReadInPlace[lv])
@@ -233,28 +212,19 @@ public:
         }
 
         mEntries.assign(count * count, CompiledTransition{});
-        for (CacheLevel src{0}; src < mNumLevels; ++src)
-        {
-            for (CacheLevel dst{0}; dst < mNumLevels; ++dst)
-            {
-                mEntries[index(src, dst)].op
-                    = conversionBetween(src == kHotLevel, mFormats[src], dst == kHotLevel, mFormats[dst]);
-            }
-        }
-
         mPressureSuccessors = LevelSuccessors(mNumLevels, std::nullopt);
         mPressureTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
         mReturnTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
 
-        if (hasLevels)
+        if (explicitMode)
         {
-            compileDeclarativeLevels(levels);
+            compileExplicitSpecs(specs);
         }
         else
         {
             compilePlainTiers();
         }
-        validate(tiers);
+        validate(specs);
     }
 
     [[nodiscard]] CacheLevel numLevels() const noexcept
@@ -325,9 +295,10 @@ public:
         return entry.allowTransfer || entry.allowRestore;
     }
 
-    [[nodiscard]] bool hasTranscodeEdge() const noexcept
+    //! True when any allowed edge connects two non-hot levels holding different formats.
+    [[nodiscard]] bool hasCrossFormatColdEdge() const noexcept
     {
-        return mHasTranscodeEdge;
+        return mHasCrossFormatColdEdge;
     }
 
     [[nodiscard]] std::vector<CacheLevel> chainOf(CacheLevel level) const
@@ -375,7 +346,7 @@ public:
     }
 
 private:
-    void compileDeclarativeLevels(std::vector<CacheLevelConfig> const& levels)
+    void compileExplicitSpecs(std::vector<TierLevelSpec> const& specs)
     {
         auto const registerEdges
             = [&](int s, std::vector<int> const& dsts, char const* field, bool deeperOnly, auto&& onDst)
@@ -404,7 +375,7 @@ private:
 
         for (int s = 0; s < mNumLevels.value(); ++s)
         {
-            auto const& cfg = levels[static_cast<size_t>(s)];
+            auto const& cfg = specs[static_cast<size_t>(s)];
             registerEdges(s, cfg.evict, "evict", /*deeperOnly=*/true,
                 [&](CacheLevel src, CacheLevel dst)
                 {
@@ -436,7 +407,7 @@ private:
                 mPressureSuccessors[src] = next;
                 mPressureTargets[src].push_back(next);
                 mEntries[index(src, next)].allowEvict = true;
-                if (mEntries[index(src, next)].op == LevelConversion::kEncode && mFormats[next] != kNativeFormat)
+                if (src == kHotLevel && mFormats[next] != kNativeFormat)
                 {
                     mEntries[index(src, next)].allowTransfer = true;
                 }
@@ -467,9 +438,9 @@ private:
         }
     }
 
-    void validate(std::vector<CacheTier> const& tiers)
+    void validate(std::vector<TierLevelSpec> const& specs)
     {
-        mHasTranscodeEdge = false;
+        mHasCrossFormatColdEdge = false;
         for (CacheLevel src{0}; src < mNumLevels; ++src)
         {
             for (CacheLevel dst{0}; dst < mNumLevels; ++dst)
@@ -483,7 +454,10 @@ private:
                 {
                     continue;
                 }
-                mHasTranscodeEdge = mHasTranscodeEdge || entry.op == LevelConversion::kTranscode;
+                if (src != kHotLevel && dst != kHotLevel && mFormats[src] != mFormats[dst])
+                {
+                    mHasCrossFormatColdEdge = true;
+                }
                 if (entry.allowRestore && !(dst == kHotLevel || mReadInPlace[dst]))
                 {
                     throw std::invalid_argument("cache level " + std::to_string(src.value()) + " restore -> "
@@ -496,7 +470,6 @@ private:
                     + " has no restore destination: its pages could never be read again");
             }
         }
-        // Writable pages evicted from level 0 along a non-read-in-place compressed chain must be restorable to level 0.
         if (auto first = mPressureSuccessors[kHotLevel];
             first.has_value() && mFormats[*first] != kNativeFormat && !mReadInPlace[*first])
         {
@@ -509,10 +482,9 @@ private:
                 }
             }
         }
-        // Every compressed GPU level must have at least one incoming evict or transfer edge.
         for (CacheLevel dst{1}; dst < mNumLevels; ++dst)
         {
-            if (tiers[toSizeT(dst)] != CacheTier::GPU_MEM || mFormats[dst] == kNativeFormat)
+            if (specs[toSizeT(dst)].tier != CacheTier::GPU_MEM || mFormats[dst] == kNativeFormat)
             {
                 continue;
             }
@@ -547,7 +519,7 @@ private:
     }
 
     CacheLevel mNumLevels{0};
-    bool mHasTranscodeEdge = false;
+    bool mHasCrossFormatColdEdge = false;
     TypedVec<CacheLevel, CacheFormat> mFormats;
     TypedVec<CacheLevel, bool> mReadInPlace;
     std::vector<CacheLevel> mReadInPlaceList;

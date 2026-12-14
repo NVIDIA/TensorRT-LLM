@@ -362,16 +362,11 @@ void KVCacheManagerConfig::validate() const
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
 
-    // Declarative cache levels. Empty preserves legacy tier ordering and behavior.
-    if (!levels.empty())
+    // Validate declarative multi-level routes embedded in cacheTiers (no-op on legacy tiers).
+    auto const specs = extractTierLevelSpecs(cacheTiers);
+    if (hasExplicitLevelSpecs(specs))
     {
-        std::vector<CacheTier> tiers;
-        tiers.reserve(cacheTiers.size());
-        for (auto const& tier : cacheTiers)
-        {
-            tiers.push_back(cacheTierOf(tier));
-        }
-        static_cast<void>(LevelTransitionMatrix(tiers, levels, {}));
+        static_cast<void>(LevelTransitionMatrix(specs));
     }
 
     // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share

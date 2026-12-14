@@ -1178,35 +1178,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .value("REMOTE", kv::CacheTier::REMOTE)
         .export_values();
 
-    // ---- Declarative cache level config (kv_cache_manager_v2/virtualLevels.h) ----
-    nb::class_<kv::CacheLevelConfig>(m, "CacheLevelConfig",
-        "Declarative configuration of one cache level, aligned 1-to-1 with KVCacheManagerConfig.cache_tiers.")
-        .def(
-            "__init__",
-            [](kv::CacheLevelConfig* cfg, std::optional<int> codecIndex, std::vector<int> evict,
-                std::vector<int> transfer, std::vector<int> restore, std::vector<int> skipGroups)
-            {
-                new (cfg) kv::CacheLevelConfig{
-                    codecIndex, std::move(evict), std::move(transfer), std::move(restore), std::move(skipGroups)};
-            },
-            nb::arg("codec_index").none() = std::nullopt, nb::arg("evict") = std::vector<int>{},
-            nb::arg("transfer") = std::vector<int>{}, nb::arg("restore") = std::vector<int>{},
-            nb::arg("skip_groups") = std::vector<int>{})
-        .def_rw("codec_index", &kv::CacheLevelConfig::codecIndex, nb::for_setter(nb::arg("value").none()),
-            "None for native format, or 0-based index into cold_page_codecs.")
-        .def_rw("evict", &kv::CacheLevelConfig::evict,
-            "Eviction destinations: evict[0] is the default successor; evict[1..] are alternate targets.")
-        .def_rw("transfer", &kv::CacheLevelConfig::transfer,
-            "Destinations permitted for explicit transfer_blocks() and prefetch().")
-        .def_rw("restore", &kv::CacheLevelConfig::restore,
-            "Ordered destinations permitted when restoring pages on resume() or prefix reuse.")
-        .def_rw("skip_groups", &kv::CacheLevelConfig::skipGroups, "Layer groups that hold no slots at this level.")
-        .def("__eq__",
-            [](kv::CacheLevelConfig const& self, nb::handle other)
-            { return nb::isinstance<kv::CacheLevelConfig>(other) && self == nb::cast<kv::CacheLevelConfig>(other); })
-        .def("__copy__", [](kv::CacheLevelConfig const& self) { return kv::CacheLevelConfig(self); })
-        .def("__deepcopy__", [](kv::CacheLevelConfig const& self, nb::handle) { return kv::CacheLevelConfig(self); });
-
     nb::enum_<kv::RemoteTransport>(m, "RemoteTransport")
         .value("NIXL", kv::RemoteTransport::kNixl)
         .value("FABRIC", kv::RemoteTransport::kFabric);
@@ -1974,22 +1945,49 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "__init__",
             [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains,
-                std::optional<int64_t> maxHistorySlots) {
-                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, maxHistorySlots};
+                std::optional<int64_t> maxHistorySlots, std::optional<int> codecIndex, std::vector<int> evict,
+                std::vector<int> transfer, std::vector<int> restore, std::vector<int> skipGroups)
+            {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, maxHistorySlots, codecIndex,
+                    std::move(evict), std::move(transfer), std::move(restore), std::move(skipGroups)};
             },
-            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("max_history_slots") = nb::none())
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("max_history_slots") = nb::none(),
+            nb::arg("codec_index") = nb::none(), nb::arg("evict") = std::vector<int>{},
+            nb::arg("transfer") = std::vector<int>{}, nb::arg("restore") = std::vector<int>{},
+            nb::arg("skip_groups") = std::vector<int>{})
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
         .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
         .def_rw("max_history_slots", &kv::GpuCacheTierConfig::maxHistorySlots)
+        .def_rw("codec_index", &kv::GpuCacheTierConfig::codecIndex, nb::for_setter(nb::arg("value").none()))
+        .def_rw("evict", &kv::GpuCacheTierConfig::evict)
+        .def_rw("transfer", &kv::GpuCacheTierConfig::transfer)
+        .def_rw("restore", &kv::GpuCacheTierConfig::restore)
+        .def_rw("skip_groups", &kv::GpuCacheTierConfig::skipGroups)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
     nb::class_<kv::HostCacheTierConfig>(m, "HostCacheTierConfig")
-        .def(nb::init<size_t, std::optional<size_t>, bool>(), nb::arg("quota"), nb::arg("max_quota") = nb::none(),
-            nb::arg("allow_remote_numa_fallback") = true)
+        .def(
+            "__init__",
+            [](kv::HostCacheTierConfig* self, size_t quota, std::optional<size_t> maxQuota,
+                bool allowRemoteNumaFallback, std::optional<int> codecIndex, std::vector<int> evict,
+                std::vector<int> transfer, std::vector<int> restore, std::vector<int> skipGroups)
+            {
+                new (self) kv::HostCacheTierConfig{quota, maxQuota, allowRemoteNumaFallback, codecIndex,
+                    std::move(evict), std::move(transfer), std::move(restore), std::move(skipGroups)};
+            },
+            nb::arg("quota"), nb::arg("max_quota") = nb::none(), nb::arg("allow_remote_numa_fallback") = true,
+            nb::arg("codec_index") = nb::none(), nb::arg("evict") = std::vector<int>{},
+            nb::arg("transfer") = std::vector<int>{}, nb::arg("restore") = std::vector<int>{},
+            nb::arg("skip_groups") = std::vector<int>{})
         .def_rw("quota", &kv::HostCacheTierConfig::quota)
         .def_rw("max_quota", &kv::HostCacheTierConfig::maxQuota)
         .def_rw("allow_remote_numa_fallback", &kv::HostCacheTierConfig::allowRemoteNumaFallback)
+        .def_rw("codec_index", &kv::HostCacheTierConfig::codecIndex, nb::for_setter(nb::arg("value").none()))
+        .def_rw("evict", &kv::HostCacheTierConfig::evict)
+        .def_rw("transfer", &kv::HostCacheTierConfig::transfer)
+        .def_rw("restore", &kv::HostCacheTierConfig::restore)
+        .def_rw("skip_groups", &kv::HostCacheTierConfig::skipGroups)
         .def_prop_ro("tier", &kv::HostCacheTierConfig::tier)
         .def("validate", &kv::HostCacheTierConfig::validate) DEF_COPY(kv::HostCacheTierConfig);
 
@@ -2003,15 +2001,33 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float>(), nb::arg("quota"), nb::arg("path"),
-            nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
-            nb::arg("protected_copy_fraction") = 1.0F)
+        .def(
+            "__init__",
+            [](kv::DiskCacheTierConfig* self, size_t quota, std::string path, int numIoThreads,
+                bool keepCopyAfterRestore, bool writeThrough, float protectedCopyFraction,
+                std::optional<int> codecIndex, std::vector<int> evict, std::vector<int> transfer,
+                std::vector<int> restore, std::vector<int> skipGroups)
+            {
+                new (self) kv::DiskCacheTierConfig{quota, std::move(path), numIoThreads, keepCopyAfterRestore,
+                    writeThrough, protectedCopyFraction, codecIndex, std::move(evict), std::move(transfer),
+                    std::move(restore), std::move(skipGroups)};
+            },
+            nb::arg("quota"), nb::arg("path"), nb::arg("num_io_threads") = 0,
+            nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("codec_index") = nb::none(),
+            nb::arg("evict") = std::vector<int>{}, nb::arg("transfer") = std::vector<int>{},
+            nb::arg("restore") = std::vector<int>{}, nb::arg("skip_groups") = std::vector<int>{})
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
         .def_rw("keep_copy_after_restore", &kv::DiskCacheTierConfig::keepCopyAfterRestore)
         .def_rw("write_through", &kv::DiskCacheTierConfig::writeThrough)
         .def_rw("protected_copy_fraction", &kv::DiskCacheTierConfig::protectedCopyFraction)
+        .def_rw("codec_index", &kv::DiskCacheTierConfig::codecIndex, nb::for_setter(nb::arg("value").none()))
+        .def_rw("evict", &kv::DiskCacheTierConfig::evict)
+        .def_rw("transfer", &kv::DiskCacheTierConfig::transfer)
+        .def_rw("restore", &kv::DiskCacheTierConfig::restore)
+        .def_rw("skip_groups", &kv::DiskCacheTierConfig::skipGroups)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 
@@ -2240,8 +2256,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment,
-                std::vector<kv::CacheLevelConfig> levels)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2272,7 +2287,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->regions = std::move(regions);
                 cfg->hostMemBacking = std::move(hostMemBacking);
                 cfg->coldTypicalStep = std::move(coldTypicalStep);
-                cfg->levels = std::move(levels);
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -2288,13 +2302,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
-            nb::arg("levels") = std::vector<kv::CacheLevelConfig>{})
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
-        .def_rw("levels", &kv::KVCacheManagerConfig::levels,
-            "Declarative multi-level cache configuration, aligned 1-to-1 with cache_tiers. Empty preserves legacy "
-            "tier behavior.")
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
         .def_rw("regions", &kv::KVCacheManagerConfig::regions,
             "Regions, each with a life cycle of its own, numbered after every layer life cycle in declaration "
@@ -3385,27 +3395,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         },
         nb::arg("kv_cache"), nb::arg("layer_group_id"), nb::arg("beam_index") = 0,
         "Full diagnostic page snapshot for white-box tests.");
-
-    mIntrospection.def(
-        "get_conversion_pages",
-        [](kv::KvCacheManager& manager, std::optional<int> layerGroupId)
-        {
-            static constexpr std::pair<char const*, kv::LevelConversion> kOps[]
-                = {{"RAW_COPY", kv::LevelConversion::kRawCopy}, {"ENCODE", kv::LevelConversion::kEncode},
-                    {"DECODE", kv::LevelConversion::kDecode}, {"TRANSCODE", kv::LevelConversion::kTranscode}};
-            std::optional<kv::LayerGroupId> const checkedGroup = layerGroupId.has_value()
-                ? std::optional<kv::LayerGroupId>{checkedLayerGroup(manager, *layerGroupId, "get_conversion_pages")}
-                : std::nullopt;
-            nb::dict result;
-            for (auto const& [name, op] : kOps)
-            {
-                result[name] = checkedGroup.has_value() ? manager.storage().conversionPages(op, *checkedGroup)
-                                                        : manager.storage().conversionPages(op);
-            }
-            return result;
-        },
-        nb::arg("manager"), nb::arg("layer_group_id").none() = std::nullopt,
-        "Pages moved by each internal physical conversion (RAW_COPY, ENCODE, DECODE, TRANSCODE).");
 
     mIntrospection.def(
         "get_level_counters",

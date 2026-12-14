@@ -252,9 +252,6 @@ struct StorageConfig
     // Expansion factor per buffer (for heterogeneous tokens_per_block).
     std::unordered_map<BufferId, int, BufferIdHash> expansion;
 
-    // Declarative multi-level cache configuration (KVCacheManagerConfig::levels); empty when disabled.
-    std::vector<CacheLevelConfig> levels;
-
     // Map each LifeCycleId → its PoolGroupIndex.
     TypedVec<LifeCycleId, PoolGroupIndex> lifeCycleGrouping() const;
 

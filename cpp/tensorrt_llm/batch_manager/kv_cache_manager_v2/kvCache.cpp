@@ -4210,10 +4210,6 @@ std::vector<BlockTransferResult> KvCache::transferBlocks(std::vector<KvCache*> c
         {
             throw std::invalid_argument("transferBlocks: a request is named twice");
         }
-        if (cache->mBatch != nullptr)
-        {
-            throw LogicError("A KvCache in a Batch cannot move its pages; remove it from the Batch first");
-        }
         for (size_t i = 1; i < blocks[index].size(); ++i)
         {
             if (blocks[index][i] <= blocks[index][i - 1])
@@ -4245,6 +4241,10 @@ std::vector<BlockTransferResult> KvCache::transferBlocks(std::vector<KvCache*> c
     }
     for (KvCache const* cache : caches)
     {
+        if (cache->mBatch != nullptr)
+        {
+            throw LogicError("A KvCache in a Batch cannot move its pages; remove it from the Batch first");
+        }
         if (cache->mStatus == Status::CLOSED || cache->mStatus == Status::UNMATERIALIZED)
         {
             throw LogicError("transferBlocks requires an ACTIVE or SUSPENDED KvCache");

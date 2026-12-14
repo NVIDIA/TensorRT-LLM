@@ -337,7 +337,7 @@ public:
         bool moved = false;                 //!< set by transferPages()
     };
 
-    //! The general move of an algorithm (transition kinds kAlgorithm / kBoth; the caller has checked the pairs).
+    //! The general move of an algorithm (transition kinds transfer / evict+transfer; the caller has checked the pairs).
     //! Items are served in the order given; an item whose pages do not all fit at `dstLevel` stays. With
     //! `allowDestinationEviction` lets the destination make room under pressure (its unused pages fall along its
     //! chain, or are dropped where it ends); if that cannot be done, or without it, only free slots are taken. A
@@ -442,7 +442,7 @@ public:
         return mTransitions.at(srcLevel, dstLevel);
     }
 
-    //! Whether prefetch may move a page from `srcLevel` to `dstLevel` (kReturn, kAlgorithm, or kBoth).
+    //! Whether prefetch may move a page from `srcLevel` to `dstLevel` (restore, transfer, or evict+transfer).
     [[nodiscard]] bool prefetchAllowed(CacheLevel srcLevel, CacheLevel dstLevel) const
     {
         return mTransitions.prefetchMay(srcLevel, dstLevel);
@@ -456,8 +456,8 @@ public:
     [[nodiscard]] std::optional<CacheLevel> pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const;
 
     //! The level a committed full page of this life cycle at `level` is locked at when a request takes it back:
-    //! the first kReturn destination of the row that is level 0 or where the life cycle is read in place; `level`
-    //! itself when the page is read there. lockLevel() without a page.
+    //! the first declared restore destination of the row that is level 0 or where the life cycle is read in place;
+    //! `level` itself when the page is read there. lockLevel() without a page.
     [[nodiscard]] CacheLevel returnLevel(CacheLevel level, LifeCycleId lifeCycle) const;
 
     //! Returns whether a request can recover `page` if memory pressure evicts it to `level`.
@@ -466,7 +466,7 @@ public:
     //! pages where recovery is guaranteed; otherwise held pages stay and unreferenced pages are dropped.
     [[nodiscard]] bool comesBackFrom(Page const& page, CacheLevel level) const;
 
-    //! Whether an algorithm's transfer may bring `page` to `dstLevel`: the matrix has a kAlgorithm / kBoth entry
+    //! Whether an algorithm's transfer may bring `page` to `dstLevel`: the matrix has a declared transfer route
     //! for the pair, no request writes the page any more (committed and full), its layer group has slots there,
     //! and, when the caller has it locked, the caller can read it there.
     [[nodiscard]] bool transferAllowed(Page const& page, CacheLevel dstLevel, bool lockedByCaller) const;
@@ -557,7 +557,7 @@ public:
 
     // ---- Level table (virtualLevels.h) ----------------------------------------
 
-    //! Whether KVCacheManagerConfig::levelFormats was given.
+    //! Whether CacheTierConfig::codecIndex was given.
     [[nodiscard]] bool hasVirtualLevels() const noexcept
     {
         return mHasVirtualLevels;
@@ -590,16 +590,17 @@ public:
         return mColdLayouts.size();
     }
 
+    //! Executable page-migration handler bound to one ordered pair (srcLevel -> dstLevel).
+    using EdgeTransferFn = std::function<void(LayerGroupId, PageIndexPair const*, size_t, CUstream)>;
+
+    //! Bind a custom direct transfer/converter on edge (srcLevel -> dstLevel), e.g. GPU 1 (INT4) -> GPU 2 (INT2)
+    //! without passing through level 0. Overrides the default compiled handler for that edge.
+    void registerEdgeTransfer(CacheLevel srcLevel, CacheLevel dstLevel, EdgeTransferFn fn);
+
     //! Whether pages at `level` reside in GPU memory (level 0, or any explicit GPU level).
     [[nodiscard]] bool isDeviceLevel(CacheLevel level) const
     {
         return level == kHotLevel || (mHasVirtualLevels && cacheTier(level) == CacheTier::GPU_MEM);
-    }
-
-    //! Physical conversion for moving a page from `srcLevel` to `dstLevel`.
-    [[nodiscard]] LevelConversion conversion(CacheLevel srcLevel, CacheLevel dstLevel) const
-    {
-        return mTransitions.at(srcLevel, dstLevel).op;
     }
 
     //! Default eviction successor of `level`, or nullopt when there is no default successor.
@@ -614,12 +615,8 @@ public:
         return !mEvictNext.at(level).has_value();
     }
 
-    //! Diagnostic pages each conversion moved since construction, in total or for one layer group.
-    [[nodiscard]] uint64_t conversionPages(LevelConversion op) const;
-    [[nodiscard]] uint64_t conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const;
-
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
-    //! KVCacheManagerConfig::levelSkippedLayerGroups: they have no slots there and their pages pass it by.
+    //! CacheTierConfig::skipGroups: they have no slots there and their pages pass it by.
     [[nodiscard]] bool holdsPoolGroup(CacheLevel level, PoolGroupIndex pgIdx) const
     {
         auto const& skipped = mSkippedPoolGroups.at(level);
@@ -1247,13 +1244,13 @@ private:
     // Whether any page was ever given a pressure target of its own, or a layer group has one (below). Until then the
     // eviction path does not look for one (and is, statement by statement, the path without the feature).
     bool mPressureTargetsInUse{false};
-    // Per level: where its evicted pages fall (the kPressure / kBoth entry of its row of mTransitions), and whether
+    // Per level: where its evicted pages fall (the default eviction successor of its row of mTransitions), and whether
     // some level later in that chain still takes pages (all of them, until remote levels fail).
     LevelSuccessors mEvictNext;
     TypedVec<CacheLevel, bool> mHasLiveSuccessor;
     // Per level: the pool groups that hold no pages there (levelSkippedLayerGroups); an empty list = none.
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, bool>> mSkippedPoolGroups;
-    // Per level and life cycle: the kPagePressure destination its pages take from that level when the successor
+    // Per level and life cycle: the alternate eviction destination its pages take from that level when the successor
     // holds no slots of it (pressureTarget); nullopt = the chain.
     TypedVec<CacheLevel, TypedVec<LifeCycleId, std::optional<CacheLevel>>> mLayerGroupPressureTargets;
 
@@ -1266,9 +1263,22 @@ private:
     //! all (fixed at 0) for a skipped one. The fixed list is empty when the level skips nothing.
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotCount> coldMinSlots(CacheLevel level) const;
     [[nodiscard]] FixedSlotCounts coldFixedSlots(CacheLevel level) const;
-    // Pages moved by each conversion, by the page's own layer group (atomic for lock-free snapshot reads).
-    std::array<std::unique_ptr<std::atomic<uint64_t>[]>, kNumLevelConversions> mConversionPages;
-    size_t mConversionPageCount{0};
+
+    // Compiled executable migration handlers per ordered pair [src * numLevels + dst].
+    std::vector<EdgeTransferFn> mEdgeTransfers;
+    void bindDefaultEdgeTransfers();
+    void submitRawCopyTransfer(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+    void submitHotColdTransfer(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+    void submitComposedTranscode(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+
+    [[nodiscard]] size_t edgeIndex(CacheLevel srcLevel, CacheLevel dstLevel) const noexcept
+    {
+        return toSizeT(srcLevel) * toSizeT(numCacheLevels()) + toSizeT(dstLevel);
+    }
+
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
     std::vector<CacheLevel> mRetiredRemoteLevels;
 

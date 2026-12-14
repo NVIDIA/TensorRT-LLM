@@ -133,16 +133,10 @@ std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config
     LifeCycleRegistry const lifeCycles(config);
     StorageConfig const storage = createStorageConfig(config);
     auto const grouping = storage.lifeCycleGrouping();
-    std::vector<CacheTier> tiers;
-    tiers.reserve(config.cacheTiers.size());
-    for (auto const& tier : config.cacheTiers)
-    {
-        tiers.push_back(cacheTierOf(tier));
-    }
-    bool const hasLevels = !config.levels.empty();
-    auto const formats = hasLevels ? formatsOfLevels(config.levels) : std::vector<CacheFormat>{};
-    auto const inPlaceFlags = hasLevels ? readInPlaceLevelsOf(tiers, formats)
-                                        : TypedVec<CacheLevel, bool>(CacheLevel{static_cast<int>(tiers.size())}, false);
+    auto const specs = extractTierLevelSpecs(config.cacheTiers);
+    bool const hasLevels = hasExplicitLevelSpecs(specs);
+    auto const inPlaceFlags = hasLevels ? readInPlaceLevelsOf(specs)
+                                        : TypedVec<CacheLevel, bool>(CacheLevel{static_cast<int>(specs.size())}, false);
     bool const inPlace = std::any_of(inPlaceFlags.begin(), inPlaceFlags.end(), [](bool v) { return v; });
     auto const readKinds = StorageManager::readInPlaceKinds(lifeCycles, storage.slotDescList, grouping);
     std::vector<bool> readAtAnyInPlace(toSizeT(lifeCycles.size()), false);
@@ -155,7 +149,7 @@ std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config
                 continue;
             }
             std::vector<bool> skipped(toSizeT(lifeCycles.size()), false);
-            for (int const lg : config.levels[static_cast<size_t>(lv.value())].skipGroups)
+            for (int const lg : specs[static_cast<size_t>(lv.value())].skipGroups)
             {
                 if (lg >= 0 && static_cast<size_t>(lg) < skipped.size())
                 {

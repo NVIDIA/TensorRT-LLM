@@ -819,11 +819,6 @@ def get_page_info_detailed(
     return dict(_cpp().get_page_info_detailed(kv_cache, layer_group_id, beam_index))
 
 
-def get_conversion_pages(manager: Any, layer_group_id: int | None = None) -> dict[str, int]:
-    """Pages moved by each internal physical conversion (RAW_COPY, ENCODE, DECODE, TRANSCODE)."""
-    return dict(_cpp().get_conversion_pages(manager, layer_group_id))
-
-
 def get_device_level_moves(manager: Any) -> tuple[int, int]:
     """(demoted, promoted) pages moved between GPU cache levels since construction."""
     from . import CacheTier

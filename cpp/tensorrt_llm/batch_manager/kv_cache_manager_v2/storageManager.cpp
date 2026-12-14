@@ -321,21 +321,16 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     , mHotPoolGroupMapping(config.lifeCycleGrouping())
     , mSwaScratchReuse(std::move(swaScratchReuse))
 {
-    // Storage format of every level, and which cold layouts exist (virtualLevels.h).
-    mHasVirtualLevels = !config.levels.empty();
+    // Extract per-tier multi-level attributes directly from cacheTiers (no separate levels array).
+    auto const levelSpecs = extractTierLevelSpecs(config.cacheTiers);
+    mHasVirtualLevels = hasExplicitLevelSpecs(levelSpecs);
     mLevelFormat = TypedVec<CacheLevel, CacheFormat>(config.cacheTiers.size(), kNativeFormat);
     std::vector<CacheFormat> explicitFormats;
     std::vector<bool> layoutUsed;
     if (mHasVirtualLevels)
     {
-        std::vector<CacheTier> checkTiers;
-        checkTiers.reserve(config.cacheTiers.stdSize());
-        for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
-        {
-            checkTiers.push_back(cacheTierOf(config.cacheTiers[level]));
-        }
-        validateLevelConfigs(checkTiers, config.levels);
-        explicitFormats = formatsOfLevels(config.levels);
+        validateLevelSpecs(levelSpecs);
+        explicitFormats = formatsOfSpecs(levelSpecs);
         CacheFormat maxFormat = kNativeFormat;
         for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
@@ -391,7 +386,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         if (coldPageCodecs.size() > 1)
         {
-            throw std::invalid_argument("Multiple cold-page codecs require KVCacheManagerConfig::levels");
+            throw std::invalid_argument("Multiple cold-page codecs require setting codec_index on cache_tiers entries");
         }
         bool const codecGiven = !coldPageCodecs.empty() && coldPageCodecs[0] != nullptr;
         CacheFormat const legacyFormat = codecGiven ? 1 : kNativeFormat;
@@ -406,19 +401,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mLayerToLifeCycleIds = config.layerToLifeCycleIds();
     mSlotToPageIndices = computeSlotToPageIndices(config);
     mBufferAttr = config.bufferAttributes();
-    // The hot tier is registered up front; the cold tiers follow once the codec has told us
-    // their page sizes. Nothing may read a cold level before then.
+    // Register hot tier first; cold tiers follow after codecs report their page sizes.
     TLLM_CHECK(appendLevelSlotDescList(config.slotDescList) == kHotLevel);
 
-    // The read-in-place GPU levels (every non-hot GPU level with format != kNativeFormat) and the life cycles that
-    // are read there. Known before the cold layouts are grouped: a pool group below level 0 never mixes life cycles
-    // that are read in place with life cycles that are not.
-    std::vector<CacheTier> levelTiers;
-    for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
-    {
-        levelTiers.push_back(cacheTierOf(config.cacheTiers[level]));
-    }
-    mReadInPlaceLevels = mHasVirtualLevels ? readInPlaceLevelsOf(levelTiers, explicitFormats)
+    // Compressed GPU levels read committed attention pages in place.
+    mReadInPlaceLevels = mHasVirtualLevels ? readInPlaceLevelsOf(levelSpecs)
                                            : TypedVec<CacheLevel, bool>(config.cacheTiers.size(), false);
     for (CacheLevel level{1}; level < mReadInPlaceLevels.size(); ++level)
     {
@@ -667,9 +654,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         {
             totalReadQuota += cacheTierQuota(config.cacheTiers[lv]);
             TypedVec<LifeCycleId, bool> lvRead = mReadInPlaceKind;
-            if (mHasVirtualLevels && toSizeT(lv) < config.levels.size())
+            if (mHasVirtualLevels && toSizeT(lv) < levelSpecs.size())
             {
-                for (int layerGroup : config.levels[toSizeT(lv)].skipGroups)
+                for (int layerGroup : levelSpecs[toSizeT(lv)].skipGroups)
                 {
                     if (layerGroup >= 0 && layerGroup < numLifeCycles().value())
                     {
@@ -845,7 +832,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
-            auto const& listed = config.levels[toSizeT(level)].skipGroups;
+            auto const& listed = levelSpecs[toSizeT(level)].skipGroups;
             if (listed.empty())
             {
                 continue;
@@ -922,7 +909,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     std::optional<CacheLevel> algorithmReadLevel;
     if (mHasVirtualLevels)
     {
-        auto const& hotTransfer = config.levels[toSizeT(kHotLevel)].transfer;
+        auto const& hotTransfer = levelSpecs[toSizeT(kHotLevel)].transfer;
         for (CacheLevel const candidate : gpuReadLevels)
         {
             if (std::find(hotTransfer.begin(), hotTransfer.end(), candidate.value()) != hotTransfer.end())
@@ -1043,12 +1030,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
         client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
     }
-    // Compiled transition routing table. Empty config.levels generates legacy plain-tier defaults.
-    mTransitions = LevelTransitionMatrix(levelTiers, config.levels, mLevelFormat.raw());
-    if (mTransitions.hasTranscodeEdge())
+    // Compiled transition routing table and per-edge executable transfer handlers.
+    mTransitions = LevelTransitionMatrix(levelSpecs, mLevelFormat.raw());
+    if (mTransitions.hasCrossFormatColdEdge())
     {
-        // Reserve one level-0 scratch slot per hot pool group so cross-format kTranscode edges can compose
-        // decode(src -> scratch) + encode(scratch -> dst) on any hardware combination without dynamic OOM.
+        // Reserve one level-0 scratch slot per hot pool group for default composed cross-format edges.
         auto& hotStorage = *mLevels[kHotLevel].storage;
         mTranscodeScratchSlots.resize(numPoolGroups(kHotLevel));
         for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(kHotLevel); ++pgIdx)
@@ -1063,6 +1049,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             }
         }
     }
+    bindDefaultEdgeTransfers();
     // Compiled eviction successors and initial live-successor state (remote tiers only exist with legacy linear
     // chains).
     mEvictNext = mTransitions.pressureSuccessors();
@@ -1071,8 +1058,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         mHasLiveSuccessor[lv] = mEvictNext[lv].has_value();
     }
-    // A layer group that has no slots at the successor of a level takes the first kPagePressure destination of that
-    // level's row that holds it: its own pressure route, without a mark on any page (pressureTarget).
+    // A layer group that has no slots at the successor of a level takes the first alternate eviction destination of
+    // that level's row that holds it: its own pressure route, without a mark on any page (pressureTarget).
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
         auto const& targets = mTransitions.pressureTargets(level);
@@ -1116,15 +1103,6 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     if (mHasVirtualLevels)
     {
-        mConversionPageCount = toSizeT(numLifeCycles());
-        for (auto& pages : mConversionPages)
-        {
-            pages = std::make_unique<std::atomic<uint64_t>[]>(mConversionPageCount);
-            for (size_t i = 0; i < mConversionPageCount; ++i)
-            {
-                pages[i].store(0, std::memory_order_relaxed);
-            }
-        }
         mMoveCounters.assign(
             toSizeT(numCacheLevels()) * toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()) * kNumMoveCauses, 0);
         mDropCounters.assign(toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()), 0);
@@ -1136,7 +1114,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             chains += (level == kHotLevel ? "" : "; ") + std::to_string(level.value()) + " " + kTierNames[tierIdx]
                 + ".fmt" + std::to_string(cacheFormat(level)) + " -> "
                 + (mEvictNext[level].has_value() ? std::to_string(mEvictNext[level]->value()) : std::string("drop"));
-            // The pressure entries a page has to name (kPagePressure), after the successor.
+            // The pressure entries a page has to name (alternate eviction targets), after the successor.
             auto const& targets = mTransitions.pressureTargets(level);
             for (size_t i = 1; i < targets.size(); ++i)
             {
@@ -1349,36 +1327,44 @@ void StorageManager::checkPrefetchAllowed(CacheLevel dstLevel, CacheLevel srcLev
     }
 }
 
-uint64_t StorageManager::conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const
+void StorageManager::registerEdgeTransfer(CacheLevel srcLevel, CacheLevel dstLevel, EdgeTransferFn fn)
 {
-    auto const& pages = mConversionPages.at(static_cast<size_t>(op));
-    if (!mHasVirtualLevels)
-    {
-        // Keep the bound check for a caller querying a specific group with counters disabled.
-        (void) mLifeCycles.getAll().at(batchingLayerGroupId);
-        return 0;
-    }
-    size_t const idx = toSizeT(batchingLayerGroupId);
-    if (idx >= mConversionPageCount)
-    {
-        throw std::out_of_range("conversionPages: layer group out of range");
-    }
-    return pages[idx].load(std::memory_order_relaxed);
+    TLLM_CHECK_WITH_INFO(
+        srcLevel >= kHotLevel && srcLevel < numCacheLevels() && dstLevel >= kHotLevel && dstLevel < numCacheLevels(),
+        "registerEdgeTransfer: cache level out of range (%d -> %d)", srcLevel.value(), dstLevel.value());
+    TLLM_CHECK_WITH_INFO(static_cast<bool>(fn), "registerEdgeTransfer: handler must be non-empty");
+    mEdgeTransfers.at(edgeIndex(srcLevel, dstLevel)) = std::move(fn);
 }
 
-uint64_t StorageManager::conversionPages(LevelConversion op) const
+void StorageManager::bindDefaultEdgeTransfers()
 {
-    auto const& pages = mConversionPages.at(static_cast<size_t>(op));
-    if (!pages)
+    size_t const n = toSizeT(numCacheLevels());
+    mEdgeTransfers.assign(n * n, {});
+    for (CacheLevel src{0}; src < numCacheLevels(); ++src)
     {
-        return 0;
+        for (CacheLevel dst{0}; dst < numCacheLevels(); ++dst)
+        {
+            bool const srcIsHot = src == kHotLevel;
+            bool const dstIsHot = dst == kHotLevel;
+            EdgeTransferFn fn;
+            if (srcIsHot != dstIsHot)
+            {
+                fn = [this, dst, src](LayerGroupId lg, PageIndexPair const* pairs, size_t count, CUstream s)
+                { submitHotColdTransfer(dst, src, lg, pairs, count, s); };
+            }
+            else if (srcIsHot || cacheFormat(src) == cacheFormat(dst))
+            {
+                fn = [this, dst, src](LayerGroupId lg, PageIndexPair const* pairs, size_t count, CUstream s)
+                { submitRawCopyTransfer(dst, src, lg, pairs, count, s); };
+            }
+            else
+            {
+                fn = [this, dst, src](LayerGroupId lg, PageIndexPair const* pairs, size_t count, CUstream s)
+                { submitComposedTranscode(dst, src, lg, pairs, count, s); };
+            }
+            mEdgeTransfers[edgeIndex(src, dst)] = std::move(fn);
+        }
     }
-    uint64_t total = 0;
-    for (size_t i = 0; i < mConversionPageCount; ++i)
-    {
-        total += pages[i].load(std::memory_order_relaxed);
-    }
-    return total;
 }
 
 SharedPtr<RemoteMemClient> StorageManager::remoteClientFor(CacheTierConfig const& tier)
@@ -2582,63 +2568,73 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
     PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
 {
     TLLM_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
-    LevelConversion const op = conversion(srcLevel, dstLevel);
-    // Composed cross-format transcode (srcLevel fmt A -> level-0 scratch slot -> dstLevel fmt B).
-    // Recursing through kHotLevel automatically supports every hardware medium combination in stream order.
-    if (op == LevelConversion::kTranscode)
+    auto const& fn = mEdgeTransfers.at(edgeIndex(srcLevel, dstLevel));
+    TLLM_CHECK_WITH_INFO(
+        static_cast<bool>(fn), "No transfer bound for cache levels %d -> %d", srcLevel.value(), dstLevel.value());
+    fn(batchingLayerGroupId, pageIndices, numPages, stream);
+}
+
+void StorageManager::submitComposedTranscode(CacheLevel dstLevel, CacheLevel srcLevel,
+    LayerGroupId batchingLayerGroupId, PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+{
+    PoolGroupIndex const hotPgIdx = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+    TLLM_CHECK_WITH_INFO(hotPgIdx < mTranscodeScratchSlots.size() && mTranscodeScratchSlots[hotPgIdx].hasValidSlot(),
+        "Transcode scratch slot unavailable for pool group %d (%d -> %d)", hotPgIdx.value(), srcLevel.value(),
+        dstLevel.value());
+    auto& scratch = mTranscodeScratchSlots[hotPgIdx];
+    // Order this transcode after any previous user of the shared scratch slot on another stream.
+    if (scratch.readyEvent.handle() != nullptr)
     {
-        PoolGroupIndex const hotPgIdx = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
-        TLLM_CHECK_WITH_INFO(
-            hotPgIdx < mTranscodeScratchSlots.size() && mTranscodeScratchSlots[hotPgIdx].hasValidSlot(),
-            "Transcode scratch slot unavailable for pool group %d (%d -> %d)", hotPgIdx.value(), srcLevel.value(),
-            dstLevel.value());
-        int const scratchSlot = static_cast<int>(mTranscodeScratchSlots[hotPgIdx].slotId().value());
-        for (size_t index = 0; index < numPages; ++index)
-        {
-            PageIndexPair const toScratch{.dst = scratchSlot, .src = pageIndices[index].src};
-            PageIndexPair const fromScratch{.dst = pageIndices[index].dst, .src = scratchSlot};
-            submitMigrationBatch(kHotLevel, srcLevel, batchingLayerGroupId, &toScratch, 1, stream);
-            submitMigrationBatch(dstLevel, kHotLevel, batchingLayerGroupId, &fromScratch, 1, stream);
-        }
-        return;
+        streamWaitEvents(reinterpret_cast<CudaStream>(stream), {scratch.readyEvent.handle()});
     }
-    // The conversion counters are booked by the callers, per page and under the page's own layer group.
+    int const scratchSlot = static_cast<int>(scratch.slotId().value());
+    for (size_t index = 0; index < numPages; ++index)
+    {
+        PageIndexPair const toScratch{.dst = scratchSlot, .src = pageIndices[index].src};
+        PageIndexPair const fromScratch{.dst = pageIndices[index].dst, .src = scratchSlot};
+        submitMigrationBatch(kHotLevel, srcLevel, batchingLayerGroupId, &toScratch, 1, stream);
+        submitMigrationBatch(dstLevel, kHotLevel, batchingLayerGroupId, &fromScratch, 1, stream);
+    }
+    scratch.readyEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(stream));
+}
+
+void StorageManager::submitRawCopyTransfer(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+    PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+{
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
     PoolGroupIndex const dstPgIdx = getPoolGroupIndex(dstLevel, batchingLayerGroupId);
     bool const srcIsHot = srcLevel == kHotLevel;
-    bool const dstIsHot = dstLevel == kHotLevel;
     auto& srcPoolGroup = poolGroup(srcLevel, srcPgIdx);
     auto& dstPoolGroup = poolGroup(dstLevel, dstPgIdx);
-
-    if (srcIsHot == dstIsHot)
+    if (!srcIsHot && (remoteLevel(srcLevel) != nullptr || remoteLevel(dstLevel) != nullptr))
     {
-        if (!srcIsHot && (remoteLevel(srcLevel) != nullptr || remoteLevel(dstLevel) != nullptr))
-        {
-            submitRemoteColdMigration(dstLevel, srcLevel, dstPgIdx, srcPgIdx, pageIndices, numPages, stream);
-            return;
-        }
-        auto const srcSizes = slotSize(srcLevel, srcPgIdx);
-        TLLM_CHECK_DEBUG(srcSizes == slotSize(dstLevel, dstPgIdx));
-        for (PoolIndex poolIdx{0}; poolIdx < srcSizes.size(); ++poolIdx)
-        {
-            std::vector<CopyTask> tasks;
-            tasks.reserve(numPages);
-            for (size_t index = 0; index < numPages; ++index)
-            {
-                tasks.push_back({dstPoolGroup.slotAddress(toSlotId(pageIndices[index].dst)).at(poolIdx),
-                    srcPoolGroup.slotAddress(toSlotId(pageIndices[index].src)).at(poolIdx)});
-            }
-            // Per pool, not per group: a GPU-tier group holds device-backed pools beside
-            // host-backed sparse ones, and the copy engine picks its implementation from
-            // the medium. Taking the group's tier would run a device-to-device kernel over
-            // host pointers -- legal, since the host memory is registered, but tuned for a
-            // bandwidth it does not have.
-            mCopyEngine->transfer(poolMedium(dstLevel, dstPgIdx, poolIdx), poolMedium(srcLevel, srcPgIdx, poolIdx),
-                srcSizes.at(poolIdx), tasks, stream);
-        }
+        submitRemoteColdMigration(dstLevel, srcLevel, dstPgIdx, srcPgIdx, pageIndices, numPages, stream);
         return;
     }
+    auto const srcSizes = slotSize(srcLevel, srcPgIdx);
+    TLLM_CHECK_DEBUG(srcSizes == slotSize(dstLevel, dstPgIdx));
+    for (PoolIndex poolIdx{0}; poolIdx < srcSizes.size(); ++poolIdx)
+    {
+        std::vector<CopyTask> tasks;
+        tasks.reserve(numPages);
+        for (size_t index = 0; index < numPages; ++index)
+        {
+            tasks.push_back({dstPoolGroup.slotAddress(toSlotId(pageIndices[index].dst)).at(poolIdx),
+                srcPoolGroup.slotAddress(toSlotId(pageIndices[index].src)).at(poolIdx)});
+        }
+        mCopyEngine->transfer(poolMedium(dstLevel, dstPgIdx, poolIdx), poolMedium(srcLevel, srcPgIdx, poolIdx),
+            srcSizes.at(poolIdx), tasks, stream);
+    }
+}
 
+void StorageManager::submitHotColdTransfer(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+    PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+{
+    bool const srcIsHot = srcLevel == kHotLevel;
+    PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
+    PoolGroupIndex const dstPgIdx = getPoolGroupIndex(dstLevel, batchingLayerGroupId);
+    auto& srcPoolGroup = poolGroup(srcLevel, srcPgIdx);
+    auto& dstPoolGroup = poolGroup(dstLevel, dstPgIdx);
     if (remoteLevel(srcIsHot ? dstLevel : srcLevel) != nullptr)
     {
         submitRemoteHotMigration(dstLevel, srcLevel, batchingLayerGroupId, pageIndices, numPages, stream);
@@ -2647,11 +2643,8 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
 
     CacheLevel const coldLevel = srcIsHot ? dstLevel : srcLevel;
     PoolGroupIndex const coldPgIdx = srcIsHot ? dstPgIdx : srcPgIdx;
-    // Only a GPU-tier pool is ever host-backed, so for a cold level cacheTier() and
-    // poolMedium() agree.
     CacheTier const coldTier = cacheTier(coldLevel);
     size_t const coldPageBytes = slotSize(coldLevel, coldPgIdx).at(PoolIndex{0});
-    // Native format (0) uses the lossless default codec; compressed formats (f > 0) use configured codec f - 1.
     ColdLayout& layout = coldLayout(coldLevel);
     auto encodeBatch = [this, &layout, batchingLayerGroupId](
                            void* dstBasePtr, PageIndexPair const* indices, size_t count, CUstream batchStream)
@@ -3003,11 +2996,6 @@ void StorageManager::recordDroppedPage(Page const& page, bool belowPriorityThres
 void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
     SlotId srcSlotId, CUstream stream)
 {
-    if (mHasVirtualLevels)
-    {
-        mConversionPages[static_cast<size_t>(conversion(srcLevel, dstLevel))][toSizeT(lifeCycle)].fetch_add(
-            1, std::memory_order_relaxed);
-    }
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
     PageIndexPair const pageIndex{slotIdToPageIndexValue(dstSlotId), slotIdToPageIndexValue(srcSlotId)};
     submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream);
@@ -3445,7 +3433,7 @@ CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) 
     {
         return level; // read where it is
     }
-    // The kReturn entries of the row, in order: a read-in-place GPU level (reached by a plain copy from a deeper
+    // The restore entries of the row, in order: a read-in-place GPU level (reached by a plain copy from a deeper
     // level of the same format) for a life cycle that is read there, else level 0.
     for (CacheLevel const target : mTransitions.returnTargets(level))
     {
@@ -3495,16 +3483,12 @@ std::optional<CacheLevel> StorageManager::pressureTarget(CacheLevel level, LifeC
 
 bool StorageManager::transferAllowed(Page const& page, CacheLevel dstLevel, bool lockedByCaller) const
 {
-    // A page is put only where a request can take it again: at a level from which the matrix leads back to a
-    // level the page's life cycle is locked at. A page of a life cycle that is not read at the read-in-place
-    // level is locked at level 0, so it may be put there only when a cell of the method leads back from there to
-    // level 0 (a request's kReturn entry, or an algorithm's entry); the base default has no such cell.
-    CacheLevel const back = returnLevel(dstLevel, page.lifeCycle);
-    bool const stuckThere = mHasVirtualLevels && dstLevel != kHotLevel && !canLockAt(dstLevel, page.lifeCycle)
-        && !mTransitions.algorithmMay(dstLevel, back) && !mTransitions.at(dstLevel, back).allowRestore;
+    // Only move full committed pages along a declared transfer route into a level that holds this
+    // layer group and can restore the page on resume (or read it in place if currently locked).
+    bool const canRecover = !mHasVirtualLevels || dstLevel == kHotLevel || comesBackFrom(page, dstLevel);
     return page.isCommitted() && static_cast<CommittedPage const&>(page).numTokensInBlock == mTokensPerBlock
         && mTransitions.algorithmMay(page.cacheLevel, dstLevel) && holdsLayerGroup(dstLevel, page.lifeCycle)
-        && !stuckThere && (!lockedByCaller || canLockAt(dstLevel, page.lifeCycle));
+        && canRecover && (!lockedByCaller || canLockAt(dstLevel, page.lifeCycle));
 }
 
 std::vector<LifeCycleId> StorageManager::transferableLayerGroups(CacheLevel dstLevel) const
@@ -4526,13 +4510,13 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
 LayerGroupId StorageManager::getMigrationBatchingLayerGroupId(
     CacheLevel dstLevel, CacheLevel srcLevel, LifeCycleId lifeCycle) const
 {
-    if (conversion(srcLevel, dstLevel) == LevelConversion::kTranscode)
-    {
-        // Different cold formats can group lifecycles differently; batch transcode by actual lifecycle.
-        return lifeCycle;
-    }
     bool const srcIsHot = srcLevel == kHotLevel;
     bool const dstIsHot = dstLevel == kHotLevel;
+    if (!srcIsHot && !dstIsHot && cacheFormat(srcLevel) != cacheFormat(dstLevel))
+    {
+        // Different cold formats can group lifecycles differently; batch cross-format edges by actual lifecycle.
+        return lifeCycle;
+    }
     if (srcIsHot != dstIsHot)
     {
         return coldLayout(srcIsHot ? dstLevel : srcLevel).batchingLayerGroupIds.at(lifeCycle);
@@ -4674,17 +4658,6 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             CUstream const stream = tempStream.get();
             if (!pageIndices.empty())
             {
-                if (mHasVirtualLevels)
-                {
-                    auto const& opPages = mConversionPages[static_cast<size_t>(conversion(srcLevel, dstLevel))];
-                    for (std::size_t i = 0; i < srcPages.size(); ++i)
-                    {
-                        if (!reusedCopy.at(i))
-                        {
-                            opPages[toSizeT(srcPages.at(i)->lifeCycle)].fetch_add(1, std::memory_order_relaxed);
-                        }
-                    }
-                }
                 submitMigrationBatch(
                     dstLevel, srcLevel, batchingLayerGroupId, pageIndices.data(), pageIndices.size(), stream);
             }
@@ -5202,11 +5175,12 @@ TypedVec<PoolGroupIndex, float> StorageManager::getUtilization(
         auto const s = getStatistics(level, pgIdx, localityDomainId);
         if (mHasVirtualLevels && s.total == 0)
         {
-            // No slots: a skipped pool group (none by configuration), or one with a fixed slot count of zero.
-            // Nothing is in use there, and nothing can be: it never holds a resume back.
+            // Skipped pool group allocates zero slots at this level and never blocks resume.
             result.push_back(0.F);
             continue;
         }
+        TLLM_CHECK_WITH_INFO(
+            s.total > 0, "Pool group %d at cache level %d has zero capacity", pgIdx.value(), level.value());
         result.push_back(static_cast<float>(s.unavailable()) / static_cast<float>(s.total));
     }
     return result;
