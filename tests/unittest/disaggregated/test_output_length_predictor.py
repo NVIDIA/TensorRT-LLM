@@ -258,10 +258,11 @@ def test_ridge_refits_on_boundaries_after_min_rows():
 
 
 def test_ridge_mode_never_fits_trees():
-    predictor = olp.OnlineLengthPredictor("ridge", gbm_fitter=_FakeFitter(_good_fit()))
+    fitter = _FakeFitter(_good_fit())
+    predictor = olp.OnlineLengthPredictor("ridge", gbm_fitter=fitter)
     _learn(predictor, olp.GBM_MIN_ROWS, 0.0)
     predictor.predict("x", 1000, 10 * olp.GBM_REFIT_S)
-    assert predictor.gbm_fitter.started == [] and predictor.gbm is None
+    assert fitter.started == [] and predictor.gbm is None
 
 
 def test_tree_fit_goes_live_after_it_returns():

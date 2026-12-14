@@ -891,6 +891,9 @@ def release_undelivered_response(response: Any) -> None:
 
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
+    if TYPE_CHECKING:
+        generation_logits: torch.Tensor | None
+
     py_result_properties = frozenset(
         ('context_logits', 'context_prompt_logprob_rows',
          'context_prompt_last_logprobs', 'generation_logits', 'log_probs',
@@ -1005,9 +1008,27 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
-    # Read-only property exposed by the native base class.
     if TYPE_CHECKING:
+        py_first_gen_tokens: list[int]
+        py_helix_prompt_tail: list[int]
+        py_kv_reuse_poisoned: bool
+        py_mrope_delta_cache_slot: int | None
+        py_mrope_position_delta: torch.Tensor | None
+        py_verify_len: int | None
 
+        # Exposed by the native base class.
+        def _register_child_request(
+            self, child: tensorrt_llm.bindings.internal.batch_manager.LlmRequest
+        ) -> None:
+            ...
+
+        @property
+        def _native_child_requests(
+            self
+        ) -> list[tensorrt_llm.bindings.internal.batch_manager.LlmRequest]:
+            ...
+
+        # Read-only property exposed by the native base class.
         @property
         def kv_cache_retention_config(
                 self) -> "tllm_executor.KvCacheRetentionConfig | None":
@@ -1944,18 +1965,31 @@ def get_mm_items_for_chunk(request: LlmRequest, chunk_start: int,
     return item_indices
 
 
-def get_mm_pending_items(request: LlmRequest) -> List[int]:
-    """Return items the remaining prefill uses whose outputs are not ready.
+def get_mm_pending_items(
+        request: LlmRequest,
+        context_chunk_unit_size: Optional[int] = None) -> List[int]:
+    """Return unready items during local prefill and an empty list otherwise.
 
-    Items wholly inside a confirmed reusable KV prefix or behind completed
-    prefill progress are not pending. Estimated reuse cannot skip encoder work.
+    The search starts at the confirmed prefill position, including reused KV
+    tokens. Estimated reuse cannot skip encoder work.
+
+    Args:
+        request: The request whose encoder items are checked.
+        context_chunk_unit_size: With None, search the remaining prompt.
+            Otherwise use the current chunk size, falling back to one unit
+            when that size is zero after a chunk completes.
     """
     state = request.py_mm_encoder_state
-    if state is None:
+    if state is None or not request.is_context_init_state:
         return []
+    begin = get_mm_context_chunk_start(request)
+    if context_chunk_unit_size is None:
+        end = request.prompt_len
+    else:
+        # A completed chunk resets its size before the next scheduling pass.
+        end = begin + (request.context_chunk_size or context_chunk_unit_size)
     return [
-        item_idx for item_idx in get_mm_items_for_chunk(
-            request, get_mm_context_chunk_start(request), request.prompt_len)
+        item_idx for item_idx in get_mm_items_for_chunk(request, begin, end)
         if not state.item_ready[item_idx]
     ]
 
@@ -1994,13 +2028,9 @@ def release_consumed_mm_items(
 
 
 def is_multimodal_encoder_ready(request: LlmRequest) -> bool:
-    """Return whether this request needs no further MM encoder work.
+    """Return whether all items needed for the current local prefill are ready.
 
-    Readiness is purely a function of the request's encoder item state: a
-    request without one (text-only, precomputed embedding, or a model
-    outside item scheduling) needs no encoder work; otherwise the request
-    is ready once every item its remaining prefill uses has an output
-    (finer-grained progress lives on `MultimodalEncoderRequestState.progress`).
+    Requests outside local prefill or without encoder item state report ready.
     """
     return not get_mm_pending_items(request)
 

@@ -18,6 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeLlmArgs
 
 from tensorrt_llm.commands.serve import main as serve_main
 from tensorrt_llm.executor.checkpoint import (
@@ -70,8 +71,7 @@ def checkpoint_server(tmp_path) -> Iterator[tuple]:
         patch("tensorrt_llm.serve.checkpoint.ExecutorCheckpointBackend", return_value=boundary),
     ):
         server = env.build_openai_server(AggConfig(checkpoint=True))
-        server.checkpoint_ingress = ingress
-        yield env.client(server.app), server.checkpoint_lifecycle, backend, server
+        yield env.client(server.app), server.checkpoint_lifecycle, boundary, server
 
 
 def post_checkpoint(client: TestClient, path: str, payload: dict) -> Response:
@@ -430,10 +430,10 @@ def test_prepare_timeout_keeps_admission_closed_without_inferred_native_failure(
     checkpoint_server, dispatched: bool
 ) -> None:
     """Only proven pre-dispatch failure skips revocation; neither timeout permits serving."""
-    client, lifecycle, boundary, server = checkpoint_server
+    client, lifecycle, boundary, _ = checkpoint_server
     llm = create_autospec(LLM, instance=True, spec_set=True)
     backend = ExecutorCheckpointBackend(llm)
-    backend.ingress = server.checkpoint_ingress
+    backend.ingress = boundary.ingress
     boundary.step.side_effect = backend.step
     boundary.fail_closed.side_effect = backend.fail_closed
     future = Future()
@@ -563,11 +563,11 @@ def test_abort_prevents_late_prepare_dispatch(active) -> None:
 
 @pytest.mark.parametrize("path", ["/start_profile", "/stop_profile", "/v1/messages/batches"])
 def test_unqualified_background_work_is_rejected(checkpoint_server, path) -> None:
-    client, _, backend, server = checkpoint_server
+    client, _, backend, _ = checkpoint_server
     response = client.post(path, json={})
     assert response.status_code == 400
     backend.step.assert_not_called()
-    assert server.checkpoint_ingress.active == 0
+    assert backend.ingress.active == 0
 
 
 @pytest.mark.parametrize("path", ["/v1/completions", "/v1/messages"])
@@ -587,7 +587,7 @@ def test_closed_admission_preserves_error_envelope(checkpoint_server, path) -> N
 
 
 def test_passive_routes_are_owned_by_server(checkpoint_server) -> None:
-    client, lifecycle, _, server = checkpoint_server
+    client, lifecycle, backend, server = checkpoint_server
     lifecycle._cancelled.set()
     server.energy_monitor = SimpleNamespace(get_current_energy=lambda: 42)
     assert client.get("/energy_metrics").json()["total_energy_j"] == 42
@@ -596,12 +596,13 @@ def test_passive_routes_are_owned_by_server(checkpoint_server) -> None:
     # A classified mount passes through, but similarly named generation paths do not.
     assert client.get("/prometheus/metrics/subpath").status_code == 404
     assert client.get("/prometheus/metrics-other").status_code == 503
-    assert server.checkpoint_ingress.active == 0
+    assert backend.ingress.active == 0
 
 
 def test_server_rejects_native_opt_in_without_http_controls(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig())
+        assert isinstance(server.generator.args, FakeLlmArgs)
         server.generator.args.env_overrides = {"TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE": "1"}
         with pytest.raises(ValueError, match="opt-in must match"):
             OpenAIServer(

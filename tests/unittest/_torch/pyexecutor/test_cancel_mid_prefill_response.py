@@ -16,7 +16,12 @@ import pytest
 
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    LlmResponse,
+    SamplingConfig,
+)
 from tensorrt_llm._torch.pyexecutor.perf_metrics_manager import PerfMetricsManager
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
@@ -92,16 +97,15 @@ def _executor():
         inflight_cancel_active=lambda: False,
         request_cancellation=lambda request: False,
     )
-    executor._maybe_attach_ctx_usage = lambda request, response: None
-    executor.enqueued = []
-    executor._enqueue_responses = lambda responses: executor.enqueued.extend(responses)
+    enqueued: list[tuple[int, LlmResponse]] = []
+    executor._enqueue_responses = enqueued.extend
     executor._disagg_pp_termination_handler = None
     executor._do_terminate_request = Mock()
-    return executor
+    return executor, enqueued
 
 
 def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
-    executor = _executor()
+    executor, enqueued = _executor()
     request = _ctx_only_request()
     executor.active_requests = [request]
     executor.canceled_req_ids = [request.py_request_id]
@@ -111,10 +115,12 @@ def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
     assert request.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     returned = executor._handle_responses()
 
-    assert [req_id for req_id, _ in executor.enqueued] == [request.py_request_id]
-    response = executor.enqueued[0][1]
+    assert [req_id for req_id, _ in enqueued] == [request.py_request_id]
+    response = enqueued[0][1]
     assert not response.has_error()
+    assert response.result is not None
     result = response.result.get_result()
+    assert result is not None
     assert result.is_final
     assert list(result.finish_reasons) == [FinishReason.CANCELLED]
     # Dropped from the active set without a free: the save still reads the pages.
