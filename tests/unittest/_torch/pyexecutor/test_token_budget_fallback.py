@@ -18,6 +18,7 @@ test for reading it too early.
 import unittest
 from collections import OrderedDict
 
+from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
     ResourceManager,
@@ -28,6 +29,8 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 class _FakeRequest:
     """Minimal stand-in exposing only the attributes fit_token_budget reads."""
+
+    py_ced_replay: EncoderReplay
 
     _next_id = 0
 
@@ -95,8 +98,6 @@ def _make_manager(max_num_tokens, tokens_per_block, enable_chunked_prefill=True)
 
 
 def test_replay_prefix_is_included_in_post_allocation_budget():
-    from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
-
     req = _FakeRequest(context_current_position=4096, context_chunk_size=904, prompt_len=5000)
     req.py_ced_replay = EncoderReplay(req.py_request_id, 123, 4096, 3968)
     manager = _make_manager(1024, 128)

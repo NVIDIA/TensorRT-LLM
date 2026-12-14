@@ -669,7 +669,9 @@ class TestFluxHuggingFaceComparison(unittest.TestCase):
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_flux1_allclose_to_hf(self):
         """Test TRT-LLM FLUX.1 transformer matches HuggingFace output."""
-        from diffusers import FluxTransformer2DModel as HFFluxTransformer2DModel
+        from diffusers.models.transformers.transformer_flux import (
+            FluxTransformer2DModel as HFFluxTransformer2DModel,
+        )
 
         from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import (
             FluxTransformer2DModel,

@@ -28,7 +28,7 @@ The memory monitor is a prototype and its report format may change.
 
 | Value | Mode | What it does |
 |---|---|---|
-| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. PyTorch allocator failures capture a snapshot by default. |
+| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. The executor samples startup steps for its own failure diagnostics, and PyTorch allocator failures capture a snapshot by default. |
 | `1` (or `full`) | full | Also records startup and reports when it finishes, compares later reports with that point, installs process-wide hooks so that errors from background threads and logged errors are reported too (see [Hooks](#hooks-installed-by-the-monitor)), and enables periodic reports and, with a runtime-control key, `GET /memory_report`. |
 | `0` (or `off`) | off | No reports are produced on their own. |
 
@@ -76,6 +76,17 @@ never reported as a GPU out-of-memory error. A failure that does not say
 which memory ran out -- CUDA's generic `out of memory`, NCCL's
 `unhandled cuda error`, the KV cache manager's `CuOOMError` -- counts as one
 only when the device is nearly full.
+
+During PyTorch executor creation, `oom` and `full` modes sample GPU memory at
+the boundaries of each creation step via NVML (`off` mode skips NVML and uses
+device-wide free memory only). The executor's startup out-of-memory error lists
+completed steps with their net change in GPU memory for this process (NVML). If
+either process reading is unavailable (for example in `off` mode or in a
+container without `--pid=host`; see [Limitations](#limitations)), that step shows
+the change in device-wide usage, which includes other processes. The failed step
+shows device memory available on entry and, when available, process growth up to
+exception handling. Temporary allocations can be freed before either boundary is
+sampled.
 
 In the default `oom` mode, a captured OOM report shows GPU memory usage by
 component. Full mode also records startup, so it can break down usage by
@@ -413,7 +424,10 @@ failure, while unmatched startup OOMs produce no monitor report in default mode
   unwinds, the startup snapshot is withheld to avoid misattribution. Recovered
   failures produce no OOM report. With a large
   `TLLM_RANK_CRASH_HARD_KILL_GRACE` (about 60 s or more), the symmetric-crash
-  probe can outlast the 30 s startup match window.
+  probe can outlast the 30 s startup match window. The executor's own startup
+  out-of-memory `RuntimeError` still lists completed steps in every mode (using
+  per-process NVML deltas in `oom`/`full` modes and device-wide deltas in `off`
+  mode).
 * **The process total needs NVML to see this process.** In a container
   without the host PID namespace (for example `docker run` without
   `--pid=host`) NVML lists host PIDs, and the report falls back to the whole

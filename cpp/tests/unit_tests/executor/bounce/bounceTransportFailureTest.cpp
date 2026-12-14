@@ -29,12 +29,17 @@
 
 #include "bounceTestNixlNode.h"
 
+#include "tensorrt_llm/common/tllmException.h"
+#include "tensorrt_llm/runtime/cudaStream.h"
+
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace b = tensorrt_llm::executor::kv_cache::bounce;
@@ -51,6 +56,11 @@ struct XferControls
     std::atomic<bool> releaseSucceeds{true}; // false -> release() fails (handle retained)
     std::atomic<std::uint64_t> postCount{0};
     std::atomic<std::uint64_t> releaseCount{0};
+    std::promise<void> postEntered;            //!< One-shot signal from the held submission.
+    std::shared_future<void> resumePost;       //!< Releases the held submission, including on a broken promise.
+    std::atomic<bool> deregisterHeld{false};
+    std::promise<void> deregisterEntered;      //!< One-shot signal while shutdown holds the exclusive lifecycle lock.
+    std::shared_future<void> resumeDeregister; //!< Releases the first deregistration before real backend cleanup.
 };
 
 // A TransferStatus driven by XferControls instead of a real backend handle. Unlike
@@ -114,12 +124,60 @@ public:
         kvc::TransferDescs const&, std::string const&, std::optional<kvc::SyncMessage> const&) override
     {
         mCtl->postCount.fetch_add(1, std::memory_order_relaxed);
+        if (mCtl->resumePost.valid())
+        {
+            mCtl->postEntered.set_value();
+            mCtl->resumePost.wait();
+        }
         return std::make_unique<FakeXferStatus>(mCtl);
+    }
+
+    void deregisterRegionImpl(void* base, std::size_t bytes, int deviceId) override
+    {
+        if (mCtl->resumeDeregister.valid() && !mCtl->deregisterHeld.exchange(true))
+        {
+            mCtl->deregisterEntered.set_value();
+            mCtl->resumeDeregister.wait();
+        }
+        kvc::NixlTransferAgent::deregisterRegionImpl(base, bytes, deviceId);
     }
 
 private:
     std::shared_ptr<XferControls> mCtl;
 };
+
+//! Observe ready public-call rejections without waiting on probes queued behind the lifecycle lock.
+template <typename Probe>
+bool waitForShutdownRejection(Probe probe, std::future<void> const& shutdown, std::vector<std::future<bool>>& pending,
+    std::chrono::milliseconds budget)
+{
+    auto constexpr kPollInterval = std::chrono::milliseconds(100);
+    auto const deadline = std::chrono::steady_clock::now() + budget;
+    auto const readyRejection = [&pending]
+    {
+        for (auto& result : pending)
+        {
+            if (result.valid() && result.wait_for(std::chrono::seconds(0)) == std::future_status::ready && result.get())
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        pending.emplace_back(std::async(std::launch::async, probe));
+        if (readyRejection())
+        {
+            return true;
+        }
+        if (shutdown.wait_for(kPollInterval) == std::future_status::ready)
+        {
+            break;
+        }
+    }
+    return readyRejection();
+}
 
 b::BounceConfig cfg(int timeoutMs)
 {
@@ -214,6 +272,170 @@ int countAcks(b::ZmqControlChannel& ch, std::chrono::milliseconds budget, std::u
     return n;
 }
 } // namespace
+
+TEST(BounceTransportFailure, ShutdownRejectionReadyAtDeadline)
+{
+    std::promise<bool> rejection;
+    std::vector<std::future<bool>> pending;
+    pending.emplace_back(rejection.get_future());
+    rejection.set_value(true);
+    std::promise<void> shutdown;
+    auto shutdownResult = shutdown.get_future();
+    EXPECT_TRUE(waitForShutdownRejection([] { return false; }, shutdownResult, pending, std::chrono::milliseconds(0)));
+}
+
+TEST(BounceTransportFailure, ShutdownClosesAdmissionBeforeDraining)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    tensorrt_llm::runtime::CudaStream orderStream;
+    auto const controls = std::make_shared<XferControls>();
+    kvc::BaseAgentConfig config{
+        "shutdownAgent", /*useProgThread=*/true, /*multiThread=*/false, /*useListenThread=*/true};
+    config.agentBufferSizeMb = 2;
+    config.bounceParams["scatter_on_order_stream"] = "1";
+    auto const agent = std::make_unique<FakeXferAgent>(config, controls);
+    config.mName = "shutdownPeer";
+    kvc::NixlTransferAgent peer{config};
+    agent->loadRemoteAgent("shutdownPeer", peer.getLocalAgentDesc());
+    ASSERT_TRUE(agent->peerSupportsBounce("shutdownPeer"));
+    ASSERT_TRUE(agent->setScatterOrderStream(reinterpret_cast<std::uintptr_t>(orderStream.get())));
+    auto const agentDesc = agent->getLocalAgentDesc();
+    auto const connectionInfo = agent->getLocalConnectionInfo();
+    std::vector<char> source(16, 1);
+    std::vector<char> destination(16, 0);
+    kvc::MemoryDescs const sourceDescs{kvc::MemoryType::kDRAM, {kvc::MemoryDesc{source}}};
+    kvc::MemoryDescs const destinationDescs{kvc::MemoryType::kDRAM, {kvc::MemoryDesc{destination}}};
+    kvc::TransferRequest const request{kvc::TransferOp::kWRITE, sourceDescs, destinationDescs, "shutdownPeer"};
+    auto constexpr kWaitBudget = std::chrono::seconds(10);
+    std::promise<void> firstShutdownEntered;
+    std::promise<void> secondShutdownEntered;
+    std::promise<void> streamControlEntered;
+    std::promise<bool> repeatedRegistration;
+    std::promise<void> invalidationEntered;
+    auto firstEntered = firstShutdownEntered.get_future();
+    auto secondEntered = secondShutdownEntered.get_future();
+    auto streamEntered = streamControlEntered.get_future();
+    auto registrationResult = repeatedRegistration.get_future();
+    auto invalidateEntered = invalidationEntered.get_future();
+    std::future<std::unique_ptr<kvc::TransferStatus>> submission;
+    std::future<void> firstShutdown;
+    std::future<void> secondShutdown;
+    std::vector<std::future<bool>> admissionProbes;
+    std::future<bool> clearing;
+    std::future<void> invalidation;
+    std::future<bool> teardownProbe;
+    std::promise<void> resumeSubmission;
+    std::promise<void> resumeTeardown;
+    controls->resumePost = resumeSubmission.get_future().share();
+    controls->resumeDeregister = resumeTeardown.get_future().share();
+    auto posted = controls->postEntered.get_future();
+    auto deregistered = controls->deregisterEntered.get_future();
+    auto const rejectsDescription = [&agent]
+    {
+        try
+        {
+            (void) agent->getLocalAgentDesc();
+        }
+        catch (tensorrt_llm::common::TllmException const& exception)
+        {
+            return std::string(exception.what()).find("getLocalAgentDesc called after shutdown") != std::string::npos;
+        }
+        return false;
+    };
+    submission = std::async(std::launch::async, [&] { return agent->submitTransferRequests(request); });
+    ASSERT_EQ(posted.wait_for(kWaitBudget), std::future_status::ready);
+    firstShutdown = std::async(std::launch::async,
+        [&]
+        {
+            firstShutdownEntered.set_value();
+            agent->shutdown();
+        });
+    secondShutdown = std::async(std::launch::async,
+        [&]
+        {
+            secondShutdownEntered.set_value();
+            agent->shutdown();
+        });
+    EXPECT_EQ(firstEntered.wait_for(kWaitBudget), std::future_status::ready);
+    EXPECT_EQ(secondEntered.wait_for(kWaitBudget), std::future_status::ready);
+    bool const admissionClosed
+        = waitForShutdownRejection(rejectsDescription, firstShutdown, admissionProbes, kWaitBudget);
+    EXPECT_TRUE(admissionClosed);
+    clearing = std::async(std::launch::async,
+        [&]
+        {
+            streamControlEntered.set_value();
+            repeatedRegistration.set_value(
+                agent->setScatterOrderStream(reinterpret_cast<std::uintptr_t>(orderStream.get())));
+            return agent->setScatterOrderStream(0);
+        });
+    invalidation = std::async(std::launch::async,
+        [&]
+        {
+            invalidationEntered.set_value();
+            agent->invalidateRemoteAgent("shutdownPeer");
+        });
+    EXPECT_EQ(streamEntered.wait_for(kWaitBudget), std::future_status::ready);
+    EXPECT_EQ(invalidateEntered.wait_for(kWaitBudget), std::future_status::ready);
+    if (registrationResult.wait_for(std::chrono::seconds(1)) == std::future_status::ready)
+    {
+        EXPECT_TRUE(registrationResult.get());
+    }
+    if (clearing.wait_for(std::chrono::seconds(1)) == std::future_status::ready)
+    {
+        EXPECT_TRUE(clearing.get());
+    }
+    EXPECT_EQ(invalidation.wait_for(std::chrono::seconds(1)), std::future_status::timeout);
+    EXPECT_EQ(firstShutdown.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    EXPECT_EQ(secondShutdown.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    resumeSubmission.set_value();
+    EXPECT_NE(submission.get(), nullptr);
+    EXPECT_EQ(deregistered.wait_for(kWaitBudget), std::future_status::ready);
+    teardownProbe = std::async(std::launch::async, rejectsDescription);
+    auto const probeStatus = teardownProbe.wait_for(kWaitBudget);
+    EXPECT_EQ(probeStatus, std::future_status::ready);
+    if (probeStatus == std::future_status::ready)
+    {
+        EXPECT_TRUE(teardownProbe.get());
+    }
+    EXPECT_EQ(firstShutdown.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    EXPECT_EQ(secondShutdown.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    resumeTeardown.set_value();
+    firstShutdown.get();
+    secondShutdown.get();
+    if (teardownProbe.valid())
+    {
+        EXPECT_TRUE(teardownProbe.get());
+    }
+    if (clearing.valid())
+    {
+        EXPECT_NO_THROW((void) clearing.get());
+    }
+    EXPECT_NO_THROW(invalidation.get());
+    for (auto& probe : admissionProbes)
+    {
+        if (probe.valid())
+        {
+            (void) probe.get();
+        }
+    }
+    EXPECT_NO_THROW(agent->shutdown());
+    EXPECT_NO_THROW(agent->invalidateRemoteAgent("shutdownPeer"));
+    EXPECT_FALSE(agent->setScatterOrderStream(0));
+    EXPECT_FALSE(agent->peerSupportsBounce("shutdownPeer"));
+    EXPECT_THROW(agent->getLocalAgentDesc(), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->registerMemory(sourceDescs), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->deregisterMemory(sourceDescs), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->loadRemoteAgent("shutdownPeer", agentDesc), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->loadRemoteAgent("shutdownPeer", connectionInfo), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->submitTransferRequests(request), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->notifySyncMessage("shutdownPeer", "ready"), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->getNotifiedSyncMessages(), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(agent->checkRemoteDescs("shutdownPeer", destinationDescs), tensorrt_llm::common::TllmException);
+}
 
 // A peer that never GRANTs must fail the request on requestTimeoutMs, not hang. The WANT is
 // DELIVERED to a live ROUTER that no transport ever recv()s on (a "ghost"), so this covers the

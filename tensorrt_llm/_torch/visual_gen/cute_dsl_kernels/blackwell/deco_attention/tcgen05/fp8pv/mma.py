@@ -218,7 +218,7 @@ class MmaRole:
                 # slot [K(i) | V(i-1)] (its full barrier was probed during the previous S0 wait)
                 k_handle = load_kv_consumer.wait_and_advance(kv_tok)
                 v_desc0 = self.v_desc(
-                    v_addr0 + k_handle.index * (2 * self.kv_half_bytes),
+                    v_addr0 + k_handle.index * self.kv_slot_bytes,
                     ones_addr + self.vs_ones_offset(kv_begin + i - 1),
                 )
                 tSrKi = self.qk.k_operand(qk_mma, k_handle.index)
@@ -301,7 +301,7 @@ class MmaRole:
             vm_last = (kv_begin + n_local - 1) >> self.vs_shift
             vm_st = (vm_last - 1) & 1
             v_desc0 = self.v_desc(
-                v_addr0 + v_handle.index * (2 * self.kv_half_bytes),
+                v_addr0 + v_handle.index * self.kv_slot_bytes,
                 ones_addr + self.vs_ones_offset(kv_begin + n_local - 1),
             )
             p0_mma_consumer = self.mma_pv(

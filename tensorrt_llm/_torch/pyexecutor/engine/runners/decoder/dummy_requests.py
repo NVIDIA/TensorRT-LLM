@@ -113,11 +113,16 @@ class DummyRequestFactory:
         chunk_alignment: int | None = None,
         chunk_aligned: bool = False,
         num_context_requests: int | None = None,
+        draft_len: int | None = None,
     ) -> ScheduledRequests | None:
         """Creates a generic dummy ScheduledRequests object for warmup.
 
         ``num_context_requests``, when set, splits the context tokens evenly
         over that many requests instead of following ``least_requests``.
+
+        ``draft_len``, when set, is the draft length the generation requests
+        carry instead of the static one; ``num_tokens`` still counts each of
+        them at the static width.
 
         ``chunk_alignment``, when set, rewrites the context lengths onto one
         side of it, so a kernel specializing on chunk alignment can be primed
@@ -300,7 +305,7 @@ class DummyRequestFactory:
             result,
             max_draft_len=self._config.max_draft_len,
             static_draft_len=static_draft_len,
-            draft_len=static_draft_len,
+            draft_len=static_draft_len if draft_len is None else draft_len,
         )
         return result
 

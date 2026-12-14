@@ -35,6 +35,8 @@ pytestmark = pytest.mark.cpu_only
 class _Metadata:
     """Stand-in exposing the fields the partition helpers touch."""
 
+    locality_domain_enabled: bool
+
     def __init__(self, num_ctx, num_gen, ctx_tokens=(), gen_tokens=(), use_spec_decoding=False):
         self._num_contexts = num_ctx
         self._num_generations = num_gen
