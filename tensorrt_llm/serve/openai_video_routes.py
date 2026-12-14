@@ -13,6 +13,7 @@ is strictly unchanged from the inlined version.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -21,10 +22,10 @@ import traceback
 import uuid
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, AsyncIterator, Optional, Union
 
 from fastapi import Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from tensorrt_llm.logger import logger
@@ -147,6 +148,10 @@ def _release_references(params: VisualGenParams, request: VideoGenerationRequest
     request.extra_params = None
 
 
+def _sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
 class _VideoRoutesMixin:
     """Mixin providing the eight video-generation endpoints.
 
@@ -178,6 +183,10 @@ class _VideoRoutesMixin:
                 path_error = self._reject_disabled_path(request.response_format)
                 if path_error is not None:
                     return path_error
+                if request.stream and request.response_format != "file":
+                    raise ValueError(
+                        "stream=true sends the video inline; response_format must be 'file'."
+                    )
                 params = await self._parse_visual_gen_params(request)
                 request_format = _resolve_tensor_only_format(
                     request.format, params.extra_params, self.generator.extra_param_specs
@@ -187,6 +196,22 @@ class _VideoRoutesMixin:
                     f"Generating video: {video_id} with params: {params_for_log(params)} "
                     f"and prompt: {request.prompt}"
                 )
+                if request.stream:
+                    handle = await asyncio.to_thread(
+                        self.generator.generate_async, request.prompt, params, True
+                    )
+                    _release_references(params, request)
+                    return StreamingResponse(
+                        self._video_stream_events(
+                            video_id,
+                            handle,
+                            request_format,
+                            resolved_encoder_fmt,
+                            request.frame_rate or params.frame_rate,
+                            request_received,
+                        ),
+                        media_type="text/event-stream",
+                    )
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
                 # surface as a 400 rather than a failed job.
@@ -299,6 +324,69 @@ class _VideoRoutesMixin:
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
+    async def _video_stream_events(
+        self,
+        video_id: str,
+        handle: "VisualGenResult",
+        request_format: str,
+        encoder_format: Optional[str],
+        frame_rate: Optional[float],
+        request_received: float,
+    ) -> AsyncIterator[str]:
+        """Server-sent events of a streaming video request.
+
+        One ``video.chunk`` event per part, in order: ``index``, ``num_frames`` (frames in this
+        part; a camera-rig model puts every camera's frames of the part one camera after the
+        other), ``format`` and ``b64_data`` (the part encoded like a whole video in that
+        format). Then ``video.completed`` with ``num_chunks`` and the server ``timings``, or one
+        ``error`` event; the stream ends with ``data: [DONE]``.
+        """
+        loop = asyncio.get_running_loop()
+        index = 0
+        try:
+            async for part in handle:
+                if part.video is None:
+                    continue
+                base = self.media_storage_path / f"{video_id}_part{index}"
+                if is_tensor_format(request_format):
+                    path_in = base.with_suffix(f".{request_format}")
+                    save_kwargs = dict(format=request_format)
+                else:
+                    path_in = base
+                    save_kwargs = dict(
+                        format=encoder_format, frame_rate=part.frame_rate or frame_rate
+                    )
+                path = await loop.run_in_executor(None, lambda: part.save(path_in, **save_kwargs))
+                try:
+                    data = await loop.run_in_executor(None, Path(path).read_bytes)
+                finally:
+                    Path(path).unlink(missing_ok=True)
+                yield _sse_event(
+                    {
+                        "object": "video.chunk",
+                        "id": video_id,
+                        "index": index,
+                        "num_frames": int(part.video.shape[1]),
+                        "format": Path(path).suffix.lstrip("."),
+                        "b64_data": base64.b64encode(data).decode("ascii"),
+                    }
+                )
+                index += 1
+            final = await handle.aresult()
+            total = self._adjusted_steady_clock.now() - request_received
+            yield _sse_event(
+                {
+                    "object": "video.completed",
+                    "id": video_id,
+                    "num_chunks": index,
+                    "timings": build_visual_gen_server_timings(final.metrics, total=total),
+                }
+            )
+        except Exception as exc:
+            logger.error(f"Video stream {video_id} failed: {exc}")
+            yield _sse_event({"object": "error", "id": video_id, "message": str(exc)})
+        yield "data: [DONE]\n\n"
+
     async def _parse_video_generation_request(
         self,
         raw_request: Request,
@@ -400,6 +488,8 @@ class _VideoRoutesMixin:
             path_error = self._reject_disabled_path(request.response_format)
             if path_error is not None:
                 return path_error
+            if request.stream:
+                raise ValueError("stream=true is supported on /v1/videos/sync only.")
 
             params = await self._parse_visual_gen_params(request)
             # Validate the resolved params against the loaded pipeline's

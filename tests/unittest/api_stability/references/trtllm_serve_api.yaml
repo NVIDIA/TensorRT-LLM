@@ -1616,6 +1616,12 @@ models:
         default: file
         status: stable
         required: false
+      stream:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
       format:
         kind: extension
         type: Literal['mp4', 'avi', 'auto', 'safetensors', 'pt']

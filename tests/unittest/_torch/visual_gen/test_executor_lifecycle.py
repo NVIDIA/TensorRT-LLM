@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 import zmq
 from utils.spawn_process import SpawnProcessContext, spawn_process
 
@@ -1504,3 +1505,77 @@ def test_shutdown_defers_sigint_until_worker_is_reaped() -> None:
             "worker_exitcode": -signal.SIGTERM,
         }
         assert scenario.wait() == 0
+
+
+class _StreamExecutor:
+    """Executor stand-in serving one streaming request's responses from a list."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self._event_loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._event_loop.run_forever, daemon=True)
+        self._thread.start()
+
+    async def next_stream_response(self, request_id, timeout=None):
+        return self._responses.pop(0)
+
+    def close(self):
+        self._event_loop.call_soon_threadsafe(self._event_loop.stop)
+        self._thread.join(timeout=10.0)
+
+
+def _stream_responses(error=None):
+    from tensorrt_llm._torch.visual_gen.executor import DiffusionResponse
+    from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+
+    parts = [
+        DiffusionResponse(
+            1, output=PipelineOutput(video=torch.full((1, 2, 4, 4, 3), i)), final=False
+        )
+        for i in range(3)
+    ]
+    final = (
+        DiffusionResponse(1, error_msg=error, error_type="client")
+        if error
+        else DiffusionResponse(1, output=PipelineOutput(denoise=0.5))
+    )
+    return parts + [final]
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_streaming_result_yields_parts_then_resolves(mode):
+    executor = _StreamExecutor(_stream_responses())
+    try:
+        result = VisualGenResult(1, executor, streaming=True)
+        if mode == "async":
+
+            async def collect():
+                return [part async for part in result]
+
+            parts = asyncio.run(collect())
+        else:
+            parts = list(result)
+        assert [int(p.video[0, 0, 0, 0, 0]) for p in parts] == [0, 1, 2]
+        assert result.done
+        final = result.result()
+        assert final.video is None and final.metrics.denoise == 0.5
+    finally:
+        executor.close()
+
+
+def test_streaming_result_raises_the_request_failure_after_its_parts():
+    executor = _StreamExecutor(_stream_responses(error="bad chunk"))
+    try:
+        result = VisualGenResult(1, executor, streaming=True)
+        parts = []
+        with pytest.raises(ValueError, match="bad chunk"):
+            for part in result:
+                parts.append(part)
+        assert len(parts) == 3
+    finally:
+        executor.close()
+
+
+def test_only_a_streaming_result_is_iterable():
+    with pytest.raises(TypeError, match="streaming=True"):
+        iter(VisualGenResult(1, executor=None))

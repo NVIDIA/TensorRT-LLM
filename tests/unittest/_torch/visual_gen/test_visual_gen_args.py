@@ -1249,3 +1249,28 @@ class TestVisualGenInputParsing:
 
         with pytest.raises(ValueError, match="Invalid inputs type"):
             vg.generate_async(inputs=12345)
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_streaming_flag_reaches_the_request_and_the_handle(self, streaming):
+        vg = self._make_visual_gen_with_mock_executor()
+
+        handle = vg.generate_async(inputs="a cat", streaming=streaming)
+
+        req = vg.executor.enqueue_requests.call_args[0][0][0]
+        assert req.streaming is streaming
+        assert handle._streaming is streaming
+
+    def test_streaming_defaults_to_off(self):
+        vg = self._make_visual_gen_with_mock_executor()
+
+        vg.generate_async(inputs="a cat")
+
+        assert vg.executor.enqueue_requests.call_args[0][0][0].streaming is False
+
+    @pytest.mark.parametrize("inputs", [["a cat"], ["a sunset", "a city"]])
+    def test_streaming_a_batch_raises(self, inputs):
+        vg = self._make_visual_gen_with_mock_executor()
+
+        with pytest.raises(ValueError, match="single prompt"):
+            vg.generate_async(inputs=inputs, streaming=True)
+        vg.executor.enqueue_requests.assert_not_called()

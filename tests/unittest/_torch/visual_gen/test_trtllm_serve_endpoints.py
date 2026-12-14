@@ -43,7 +43,11 @@ from test_common.interface_checks import mock_target
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.media.decoding import VideoStreamInfo
-from tensorrt_llm.serve.openai_protocol import ImageGenerationRequest, VideoJob
+from tensorrt_llm.serve.openai_protocol import (
+    ImageGenerationRequest,
+    VideoGenerationRequest,
+    VideoJob,
+)
 from tensorrt_llm.serve.openai_server import OpenAIServer, _normalize_image_output
 from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
@@ -4786,3 +4790,121 @@ class TestPathResponseStartupCheck:
                 server_role=None,
                 metadata_server_cfg=None,
             )
+
+
+# ---------------------------------------------------------------------------
+# Streaming video (stream=true on /v1/videos/sync)
+# ---------------------------------------------------------------------------
+
+
+class _StreamingResult:
+    """A streaming :class:`VisualGenResult` stand-in: parts, then a final output."""
+
+    def __init__(self, parts, error: Optional[BaseException] = None):
+        self._parts = parts
+        self._error = error
+
+    async def _parts_iter(self):
+        for index, part in enumerate(self._parts):
+            if self._error is not None and index == 1:
+                raise self._error
+            yield VisualGenOutput(video=part, frame_rate=8.0)
+
+    def __aiter__(self):
+        return self._parts_iter()
+
+    async def aresult(self):
+        return VisualGenOutput(metrics=_make_dummy_metrics())
+
+
+class _StreamingMockVisualGen(MockVisualGen):
+    def __init__(self, parts, error=None):
+        super().__init__(video_output=_make_dummy_video_tensor())
+        self.parts, self.error, self.streaming_calls = parts, error, []
+
+    def generate_async(self, inputs=None, params=None, streaming=False):
+        self.streaming_calls.append(streaming)
+        result = super().generate_async(inputs=inputs, params=params)
+        return _StreamingResult(self.parts, self.error) if streaming else result
+
+
+def _sse_payloads(text: str) -> list:
+    events = [line[len("data: ") :] for line in text.split("\n") if line.startswith("data: ")]
+    assert events[-1] == "[DONE]"
+    return [json.loads(event) for event in events[:-1]]
+
+
+class TestVideoStreaming:
+    @staticmethod
+    def _client(tmp_path, monkeypatch, error=None):
+        parts = [
+            torch.randint(0, 256, (1, frames, 16, 16, 3), dtype=torch.uint8) for frames in (2, 8, 8)
+        ]
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        return _create_server(_StreamingMockVisualGen(parts, error)), parts
+
+    @staticmethod
+    def _post(client, **body):
+        return client.post(
+            "/v1/videos/sync",
+            json={"prompt": "a road", "size": "64x64", "num_frames": 17, "stream": True, **body},
+        )
+
+    def test_parts_arrive_in_order_and_concatenate_to_the_video(self, tmp_path, monkeypatch):
+        from safetensors.torch import load
+
+        client, parts = self._client(tmp_path, monkeypatch)
+        resp = self._post(client, format="safetensors")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert client.mock_gen.streaming_calls == [True]
+        events = _sse_payloads(resp.text)
+        chunks, done = events[:-1], events[-1]
+        assert [e["object"] for e in chunks] == ["video.chunk"] * 3
+        assert [e["index"] for e in chunks] == [0, 1, 2]
+        assert [e["num_frames"] for e in chunks] == [2, 8, 8]
+        assert {e["format"] for e in chunks} == {"safetensors"}
+        video = torch.cat([load(base64.b64decode(e["b64_data"]))["video"] for e in chunks])
+        assert torch.equal(video, torch.cat(parts, dim=1)[0])
+        assert done["object"] == "video.completed" and done["num_chunks"] == 3
+        assert done["timings"]["denoise"] > 0
+        assert not list(tmp_path.glob("*_part*")), "part files are removed once sent"
+
+    def test_a_failure_mid_stream_ends_with_an_error_event(self, tmp_path, monkeypatch):
+        client, _ = self._client(tmp_path, monkeypatch, error=RuntimeError("guardrail"))
+        events = _sse_payloads(self._post(client, format="safetensors").text)
+        assert [e["object"] for e in events] == ["video.chunk", "error"]
+        assert events[-1]["message"] == "guardrail"
+
+    @pytest.mark.parametrize("value", [True, False, "true", "false", 1, 0])
+    def test_stream_accepts_booleans(self, value):
+        request = VideoGenerationRequest(prompt="a road", stream=value)
+        assert request.stream is (value in (True, "true", 1))
+
+    def test_stream_defaults_to_off(self):
+        assert VideoGenerationRequest(prompt="a road").stream is False
+
+    @pytest.mark.parametrize("value", ["sometimes", 2, [True], {"on": True}, None])
+    def test_stream_rejects_non_booleans(self, value):
+        with pytest.raises(ValidationError, match="stream"):
+            VideoGenerationRequest(prompt="a road", stream=value)
+
+    def test_a_non_boolean_stream_is_a_request_error(self, tmp_path, monkeypatch):
+        client, _ = self._client(tmp_path, monkeypatch)
+        resp = self._post(client, stream="sometimes")
+        assert resp.status_code == 422
+        _assert_llm_envelope(resp.json(), code=422, message_contains="stream")
+        assert client.mock_gen.streaming_calls == []
+
+    def test_stream_false_answers_with_the_whole_video(self, tmp_path, monkeypatch):
+        client, _ = self._client(tmp_path, monkeypatch)
+        resp = self._post(client, stream=False)
+        assert resp.status_code == 200
+        assert not resp.headers["content-type"].startswith("text/event-stream")
+        assert client.mock_gen.streaming_calls == [False]
+
+    def test_stream_needs_the_file_transport_and_the_sync_route(self, tmp_path, monkeypatch):
+        client, _ = self._client(tmp_path, monkeypatch)
+        assert self._post(client, response_format="path").status_code == 400
+        resp = client.post("/v1/videos", json={"prompt": "a road", "stream": True})
+        _assert_llm_envelope(resp.json(), code=400, message_contains="stream=true")

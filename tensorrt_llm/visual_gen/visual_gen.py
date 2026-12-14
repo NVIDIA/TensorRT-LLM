@@ -17,7 +17,7 @@ import itertools
 import secrets
 import sys
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
+from typing import Any, AsyncIterator, Dict, Iterator, List, Literal, Optional, Union
 
 from tensorrt_llm._torch.visual_gen import DiffusionRequest, DiffusionResponse
 from tensorrt_llm._torch.visual_gen.executor import (
@@ -66,6 +66,15 @@ class VisualGenResult:
     - ``handle.aresult(timeout=None)`` — explicit async coroutine; usable
       from any async context (e.g., FastAPI handlers).
     - ``handle.result(timeout=None)`` — blocking call for non-async callers.
+
+    A streaming request (``generate_async(..., streaming=True)``) is also
+    iterable: ``async for part in handle`` (or ``for part in handle``) yields
+    one :class:`VisualGenOutput` per part of the output, in order, as the
+    model produces them, and then ends. Parts carry the media of that part
+    only (e.g. a video part holds its frames, ``[1, T_part, H, W, C]``);
+    concatenating them along the frame axis gives the request's output. The
+    final value (``await handle``) carries the metrics and no media. A failed
+    request raises from the iteration, as from :meth:`aresult`.
     """
 
     def __init__(
@@ -73,12 +82,14 @@ class VisualGenResult:
         request_id: int,
         executor: "DiffusionRemoteClient",
         batch_size: Optional[int] = None,
+        streaming: bool = False,
     ):
         self.request_id = request_id
         self.executor = executor
         # ``None`` means single-prompt; an int means batch and is the
         # number of per-item outputs to fan out from one wire response.
         self._batch_size = batch_size
+        self._streaming = streaming
         self._resolved = None
         self._finished = False
 
@@ -156,7 +167,48 @@ class VisualGenResult:
     def cancel(self):
         raise NotImplementedError("Cancel request (not yet implemented).")
 
+    def __aiter__(self) -> AsyncIterator[VisualGenOutput]:
+        self._require_streaming()
+        return self._aiter_parts()
+
+    def __iter__(self) -> Iterator[VisualGenOutput]:
+        self._require_streaming()
+        return self._iter_parts()
+
     # ----- internals -----
+
+    def _iter_parts(self) -> Iterator[VisualGenOutput]:
+        while not self._finished:
+            future = asyncio.run_coroutine_threadsafe(
+                self.executor.next_stream_response(self.request_id), self.executor._event_loop
+            )
+            part = self._accept_stream_response(future.result())
+            if part is not None:
+                yield part
+
+    def _require_streaming(self) -> None:
+        if not self._streaming:
+            raise TypeError(
+                "Only a streaming request is iterable; use generate_async(..., streaming=True)."
+            )
+
+    async def _aiter_parts(self) -> AsyncIterator[VisualGenOutput]:
+        while not self._finished:
+            future = asyncio.run_coroutine_threadsafe(
+                self.executor.next_stream_response(self.request_id), self.executor._event_loop
+            )
+            part = self._accept_stream_response(await asyncio.wrap_future(future))
+            if part is not None:
+                yield part
+
+    def _accept_stream_response(self, response: "DiffusionResponse") -> Optional[VisualGenOutput]:
+        """A part as a :class:`VisualGenOutput`; the final response resolves the handle."""
+        if not response.final:
+            return to_visual_gen_output(response)
+        self._resolved = self._build_resolved(response)
+        self._finished = True
+        self._resolved_value()  # raises on failure
+        return None
 
     def _build_resolved(self, response: "DiffusionResponse"):
         # Failure class travels on the result object, not on the public
@@ -373,6 +425,7 @@ class VisualGen:
         self,
         inputs: Union[str, List[str]],
         params: Optional[VisualGenParams] = None,
+        streaming: bool = False,
     ) -> VisualGenResult:
         """Async generation. Returns a :class:`VisualGenResult` handle.
 
@@ -384,11 +437,18 @@ class VisualGen:
             inputs: Text prompt or list of prompts.
             params: Single :class:`VisualGenParams` shared by every prompt.
                 A list of params is not yet supported.
+            streaming: Deliver the output in parts as the model produces them
+                (e.g. a causal video model's chunks): iterate the returned
+                handle. Single prompt only; models that do not stream fail the
+                request with a ``ValueError``.
 
         Raises:
-            ValueError: ``inputs`` is empty or contains non-strings.
+            ValueError: ``inputs`` is empty or contains non-strings, or
+                ``streaming`` is set for a list of prompts.
             NotImplementedError: ``params`` is a list.
         """
+        if streaming and not isinstance(inputs, str):
+            raise ValueError("Streaming generation takes a single prompt.")
         if isinstance(params, list):
             raise NotImplementedError(
                 "Per-item params (List[VisualGenParams]) are not supported in this "
@@ -451,13 +511,14 @@ class VisualGen:
             request_id=req_id,
             prompt=prompt,
             params=resolved_params,
+            streaming=streaming,
         )
         # Hand the reference payloads to rank0 through shared memory instead of
         # through the request pickle, which copies every reference byte to
         # cross one process boundary.
         request.refs_to_shm()
         self.executor.enqueue_requests([request])
-        return VisualGenResult(req_id, self.executor, batch_size=batch_size)
+        return VisualGenResult(req_id, self.executor, batch_size=batch_size, streaming=streaming)
 
     def __enter__(self):
         return self

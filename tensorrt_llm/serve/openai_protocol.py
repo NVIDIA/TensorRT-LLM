@@ -2735,6 +2735,16 @@ class VideoGenerationRequest(OpenAIBaseModel):
     # Prompt + transport
     prompt: str
     response_format: Literal["file", "path"] = "file"
+    stream: bool = Field(
+        default=False,
+        description=(
+            "Stream the video in parts as the model generates them (models "
+            "that generate chunk by chunk, e.g. Cosmos3-Nano-Sim-Auto): the "
+            "response is ``text/event-stream`` with one ``video.chunk`` event "
+            "per part (its frames encoded in ``format``, base64), then "
+            "``video.completed``. Only on ``/v1/videos/sync`` with "
+            "``response_format='file'``."),
+    )
     format: Literal["mp4", "avi", "auto", "safetensors", "pt"] = Field(
         default="auto",
         description=(

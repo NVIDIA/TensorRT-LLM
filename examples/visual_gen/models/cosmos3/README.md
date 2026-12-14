@@ -482,8 +482,31 @@ The Cosmos3-Nano-Sim-Auto pipeline runs eager, on 1 GPU or with Ulysses parallel
 memory). It rejects CFG parallelism (there is no unconditional branch), CUDA graphs and
 torch.compile (`pipeline_config` `enable_torch_compile`).
 
-### Long rollouts
+### Long rollouts and streaming
 
 The pipeline VAE-encodes each chunk's control frames when it generates the chunk and decodes the
 chunk's frames as soon as the chunk is final, each camera through its own causal VAE cache, so its
-GPU memory does not grow with `num_frames` apart from the returned video.
+GPU memory does not grow with `num_frames` apart from the returned video (a streaming request does not
+keep the video at all). The cameras' VAE caches stay on the GPU for the whole rollout: on B200 they
+take about 5 GiB for three 480p cameras and 28 GiB for seven 720p cameras. To trade about 10% of the
+generation time for that memory, CPU-offload the VAE (`cpu_offload_config: {enable: true, stages:
+[vae]}`); the caches then wait in pinned host memory between chunks.
+
+A streaming request returns every chunk's frames as soon as they are decoded instead of the whole
+video at the end. In Python, pass `streaming=True` to `generate_async` and iterate the handle; each
+part's `video` is `[1, V * f, H, W, 3]` (the chunk's `f` frames of camera 0, then camera 1, ...), and
+the handle then resolves to an output with the timings and no video:
+
+```python
+handle = visual_gen.generate_async(inputs="", params=params, streaming=True)
+for part in handle:  # or: async for part in handle
+    frames = part.video.view(num_cameras, -1, *part.video.shape[2:])  # [V, f, H, W, 3]
+    ...
+metrics = handle.result().metrics
+```
+
+With `trtllm-serve`, send `"stream": true` to `POST /v1/videos/sync`: the response is
+`text/event-stream` with one `video.chunk` event per chunk (`index`, `num_frames`, `format`, and
+`b64_data`, the chunk encoded in the request `format`), then `video.completed`, or an `error` event,
+and `data: [DONE]`. With the guardrails on, each chunk is checked before it is sent, and a rejected
+chunk ends the stream with an error.
