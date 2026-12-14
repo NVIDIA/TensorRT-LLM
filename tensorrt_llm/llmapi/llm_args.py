@@ -7289,15 +7289,16 @@ class RemoteDonorConfig(StrictBaseModel):
         "(a remainder below one chunk is not donated; the rank logs the size "
         "it donates).")
 
-    min_rank: NonNegativeInt = Field(
+    min_rank: _StrictNonNegativeInt = Field(
         default=0,
         status="prototype",
         description=
-        "Lowest global rank that donates host memory to remote cache levels "
-        "(default 0: all ranks donate). Ranks below this value skip donation "
-        "and automatic host-tier sizing subtracts only donating co-located "
-        "ranks. When using `remote_cache_config.level.expected.num_donors`, "
-        "set it to the count of donating ranks (`>= min_rank`).")
+        "Lowest per-server MPI rank (`mapping.rank`) that donates host memory "
+        "to remote cache levels (default 0: all ranks donate). Ranks below "
+        "this value skip donation and automatic host-tier sizing subtracts "
+        "only donating co-located ranks. When using "
+        "`remote_cache_config.level.expected.num_donors`, set it to the count "
+        "of donating ranks (`mapping.rank >= min_rank`) across all servers.")
 
 
 class RemoteExpectedDonorsConfig(StrictBaseModel):
@@ -7800,7 +7801,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "and enable_kv_pool_rebalance=False; ignored with a warning otherwise.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
-    disagg_gen_prealloc_tokens: NonNegativeInt = Field(
+    disagg_gen_prealloc_tokens: _StrictNonNegativeInt = Field(
         default=0,
         status="prototype",
         description=

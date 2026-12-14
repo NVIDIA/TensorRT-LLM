@@ -152,8 +152,9 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
         directory: Rendezvous directory to use when none is set.
 
     Raises:
-        ValueError: Roles sharing a directory set different transports, or a
-            donor sets an invalid `min_rank`.
+        ValueError: Roles sharing a directory set different transports, a
+            donor sets an invalid `min_rank`, or a job-local remote level
+            without explicit `expected` has 0 donating ranks.
     """
     remote = {}
     for role in ('ctx', 'gen'):
@@ -181,8 +182,6 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
             donor = remote[role].get('donor')
             if donor:
                 min_rank = donor.get('min_rank', 0)
-                if min_rank is None:
-                    min_rank = 0
                 if (isinstance(min_rank, bool) or not isinstance(min_rank, int)
                         or min_rank < 0):
                     raise ValueError(
@@ -195,11 +194,19 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
                          if remote[role].get('level'))
         for role in roles:
             level = remote[role].get('level')
-            if level and num_donors and 'expected' not in level:
-                level['expected'] = {
-                    'num_donors': num_donors,
-                    'claim_size': claim_size
-                }
+            if level and 'expected' not in level:
+                if num_donors:
+                    level['expected'] = {
+                        'num_donors': num_donors,
+                        'claim_size': claim_size
+                    }
+                elif shared == directory:
+                    raise ValueError(
+                        f"remote_cache_config.level for role {role!r} uses "
+                        f"job-local directory {shared!r} with 0 donating ranks "
+                        "(check donor and donor.min_rank); set an external "
+                        "directory or level.expected if donors run outside "
+                        "this job")
 
 
 def calculate_nodes(world_size, num_servers, gpus_per_node):
