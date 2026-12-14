@@ -18,6 +18,7 @@ from _torch.moe.impls._triton_fp8_test_utils import (
 )
 
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_triton_fp8_block_scale import (
+    _invoke_gated_activation_kernel,
     moe_align_block_size,
     run_triton_fp8_block_scale_moe,
 )
@@ -104,3 +105,21 @@ def test_moe_align_block_size_matches_reference(num_experts: int) -> None:
         torch.testing.assert_close(sorted_ids[start : start + count].sort().values, expected_tokens)
         # Padding slots hold the one-past-the-end token index.
         assert (sorted_ids[start + count : end] == flat_ids.numel()).all()
+
+
+@requires_cuda
+@pytest.mark.no_xdist
+def test_gated_activation_rows_past_int32() -> None:
+    """(M - 1) * 2 * INTER = 131087 * 16384 passes INT32_MAX: the last rows of
+    ic1 are read at int64 offsets."""
+    M, inter = 131088, 8192
+    free, _ = torch.cuda.mem_get_info()
+    if free < 10e9:
+        pytest.skip(f"needs 10 GB of free GPU memory, {free / 1e9:.1f} GB free")
+    torch.manual_seed(0)
+    ic1 = torch.randn(M, 2 * inter, dtype=torch.bfloat16, device="cuda")
+    ic2 = torch.empty(M, inter, dtype=torch.bfloat16, device="cuda")
+    _invoke_gated_activation_kernel(ic1, ic2, 0)
+    up, gate = ic1[-4:, :inter].float(), ic1[-4:, inter:].float()
+    expected = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
+    torch.testing.assert_close(ic2[-4:], expected, rtol=1.6e-2, atol=1e-5)
