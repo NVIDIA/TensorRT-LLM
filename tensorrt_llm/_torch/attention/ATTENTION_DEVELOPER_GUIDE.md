@@ -358,7 +358,11 @@ buffer, declare its per-token cost via
 `runtime_workspace_bytes_per_token(model_config, mapping)` (default `0`): the
 estimator reserves it from the KV budget and the scheduler caps the driving sum.
 Keep the declared cost identical to the runtime allocation's when possible, or
-use a documented conservative upper bound. The current instances are the fp8
+use a documented conservative upper bound. Runtime OOM KV-cache borrowing
+(`resize_tensor_with_oom_kv_borrow`) is only a last-resort fallback that logs
+the under-declared site and permanently lowers that rank's KV quota; declare
+capacity-bounded workspaces up front through this contract rather than relying
+on runtime borrowing. The current instances are the fp8
 context-MLA K/V dequant workspace and
 the NVFP4 DSA and DeepSeek-V4 context gather workspaces. They are sized by
 summed attended KV length (`total_kv_len`), which cached prefixes can decouple

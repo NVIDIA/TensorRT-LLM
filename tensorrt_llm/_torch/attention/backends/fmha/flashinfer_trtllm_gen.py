@@ -1090,7 +1090,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             resize_tensor_with_oom_kv_borrow(
                 workspace,
                 (required_workspace_numel,),
-                site="FlashInferTrtllmGenFmha.prepare_workspace",
+                site=f"{type(self).__name__}.prepare_workspace",
             )
 
     def _get_multi_ctas_kv_counter_buffer(self) -> torch.Tensor:

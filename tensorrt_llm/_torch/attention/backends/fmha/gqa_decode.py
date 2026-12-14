@@ -536,7 +536,7 @@ class GqaDecodeFmha(FlashInferTrtllmGenFmha):
             resize_tensor_with_oom_kv_borrow(
                 workspace,
                 (math.ceil(required_bytes / workspace.element_size()),),
-                site="GqaDecodeFmha.prepare_workspace",
+                site=f"{type(self).__name__}._reserve_segment_stats",
             )
             log_tensor_size(
                 "gqa_decode/attention_workspace",

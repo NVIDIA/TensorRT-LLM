@@ -69,6 +69,12 @@ Full mode also reports an error raised on a background thread or logged at
 ERROR level through TensorRT-LLM's Python logger, and keeps post-unwinding
 startup failure diagnostics when a startup failure is unmatched. A failure that
 native code only logs itself is not reported; see [Limitations](#limitations).
+Runtime allocations recovered by KV cache V2 OOM borrowing log a `WARNING`
+naming the allocation site and the reduced GPU KV quota against the pre-borrow
+baseline rather than publishing an `out_of_memory` report (so they do not
+consume `oom_report_interval_s`); if the post-borrow retry still OOMs, the
+original fault's captured allocation and snapshot are preserved for the fatal
+report.
 
 A failure that says it is a host-memory failure (`cudaHostRegister`,
 `cuMemHostAlloc`, pinned memory, the KV cache manager's `HostOOMError`) is

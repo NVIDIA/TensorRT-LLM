@@ -136,7 +136,7 @@ class MsaDecodeFmha(PhasedFmha):
             resize_tensor_with_oom_kv_borrow(
                 workspace,
                 (math.ceil(layout.total_bytes / workspace.element_size()),),
-                site="MsaDecodeFmha.prepare_workspace",
+                site=f"{type(self).__name__}._reserve_dense_workspace",
             )
         self._dense_layout = layout
 
