@@ -221,11 +221,13 @@ def _engine_inputs(
     server = make_stub_openai_server(
         tmp_path, "test-vlm", _TestVlmConfig(), generate_async, tokenizer=tokenizer
     )
+    assert isinstance(server.generator, SimpleNamespace)
     server.generator.input_processor = input_processor
     server.chat_template = server_chat_template
     server.tool_parser = tool_parser
     if tool_parser is not None:
         # A named tool_choice is decoded under a JSON schema.
+        assert isinstance(server.generator.args, SimpleNamespace)
         server.generator.args.guided_decoding_backend = "xgrammar"
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(

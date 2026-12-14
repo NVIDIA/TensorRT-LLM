@@ -415,6 +415,7 @@ def test_the_factory_takes_the_server_role_the_launcher_exports(
             base.maybe_create_moe_load_balancer(model_config, mapping)
         return
     balancer = base.maybe_create_moe_load_balancer(model_config, mapping)
+    assert isinstance(balancer, AdaptiveMoeLoadBalancer)
     assert balancer.generation_steps_only is generation_steps_only
 
 
@@ -641,9 +642,12 @@ def _calibration(bucket_fields=None, **identity) -> str:
     doc = dict(zip(("schema", "version"), module.CALIBRATION))
     doc.update(identity=dict(dict(mine, tactics={"8": "a", "16": "a"}), **identity))
     doc.update(rates=dict(hbm_bytes_per_s=4e12, fp4_dense_flops_per_s=1e16))
-    doc.update(buckets=[dict(tokens=8, scale=0.8, per_active_slot_us=0, route_us=1.5)])
-    doc["buckets"].append(dict(tokens=16, scale=1.1))  # without its own costs: the model's
-    for bucket in doc["buckets"]:
+    buckets = [
+        dict(tokens=8, scale=0.8, per_active_slot_us=0, route_us=1.5),
+        dict(tokens=16, scale=1.1),  # without its own costs: the model's
+    ]
+    doc.update(buckets=buckets)
+    for bucket in buckets:
         bucket.update(bucket_fields or {})
     doc.update(measurement=dict(trtllm_version=tensorrt_llm.__version__))
     return json.dumps(doc)

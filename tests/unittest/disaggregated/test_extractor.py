@@ -24,7 +24,11 @@ from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
     KVRegionExtractorV1,
     build_page_table_from_manager,
 )
-from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    AttentionLayerGroup,
+    CacheKind,
+    MapperKind,
+)
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_global_layer_ids,
     get_layer_byte_ranges,
@@ -198,7 +202,8 @@ def test_build_page_table():
     assert page_table.layer_groups is not None
     assert len(page_table.layer_groups) == get_num_layer_groups(page_table)
     assert len(get_global_layer_ids(page_table.layer_groups[0])) > 0
-    assert page_table.layer_groups[0].kv_head_num_per_rank == num_kv_heads
+    assert isinstance(lg, AttentionLayerGroup)
+    assert lg.kv_head_num_per_rank == num_kv_heads
 
     layer_to_lg = get_layer_to_layer_group(page_table)
     assert layer_to_lg is not None
@@ -252,7 +257,7 @@ def test_layer_group_meta_serialization():
     d = page_table.to_dict()
     restored = KVCachePageTable.from_dict(d)
     restored_lg = restored.layer_groups[0]
-    assert isinstance(restored.layer_groups[0], AttentionLayerGroup)
+    assert isinstance(restored_lg, AttentionLayerGroup)
     assert restored_lg.sliding_window_size == 512
     assert restored_lg.kv_head_num_per_rank == 4
     assert len(restored_lg.local_layers) == 2
@@ -583,6 +588,7 @@ def test_v2_builder_resolves_mixed_precision_high_layer_heads(virtual_layers: bo
     assert [layer.global_layer_id for layer in layer_group.local_layers] == [41, 45]
     assert [get_unique_layers(view) for view in layer_group.pool_views] == [{2}, {3}]
     assert [view.num_kv_heads for view in layer_group.pool_views] == [8, 2]
+    assert isinstance(layer_group, AttentionLayerGroup)
     assert layer_group.sliding_window_size == 128
 
 
@@ -637,6 +643,7 @@ def test_v2_builder_accepts_replicated_only_layer_group_without_head_count() -> 
 
     layer_group = build_page_table_from_manager(manager).layer_groups[0]
 
+    assert isinstance(layer_group, AttentionLayerGroup)
     assert layer_group.kv_head_num_per_rank == 0
     assert len(layer_group.pool_views) == 1
     assert layer_group.pool_views[0].mapper_kind == MapperKind.REPLICATED
@@ -1100,11 +1107,15 @@ def test_v2_builder_describes_recurrent_life_cycle_from_descriptors():
     view_index = {pv.pool_role: idx for idx, pv in enumerate(recurrent.pool_views)}
     conv_idx = view_index[MAMBA_CONV_ROLE]
     ple_idx = view_index[frozenset({str(PLE_NGRAM_CONTEXT)})]
-    assert extractor.extract_slot(2, 0, conv_idx).memory.ptrs.tolist() == [
+    conv_memory = extractor.extract_slot(2, 0, conv_idx).memory
+    assert isinstance(conv_memory, MemRegionGroup)
+    assert conv_memory.ptrs.tolist() == [
         0x10000 + 2 * 256 + 64,
         0x10000 + 2 * 256 + 192,
     ]
-    assert extractor.extract_slot(3, 0, ple_idx).memory.ptrs.tolist() == [0x20000 + 3 * 32]
+    ple_memory = extractor.extract_slot(3, 0, ple_idx).memory
+    assert isinstance(ple_memory, MemRegionGroup)
+    assert ple_memory.ptrs.tolist() == [0x20000 + 3 * 32]
 
     # Attention life cycle is untouched by the recurrent one.
     assert attention.pool_group_idx == 1

@@ -42,6 +42,8 @@ def _make_subclass(*, hf_post_merger_tokens: int = 999):
     """Build a subclass whose token counts come from a mocked HF processor."""
 
     class _Sub(BaseMultimodalInputProcessor):
+        _processor: SimpleNamespace
+
         # ``get_num_multimodal_tokens`` reads ``processor`` via the property;
         # the rest are abstracts the token-counting path doesn't touch.
         @property
