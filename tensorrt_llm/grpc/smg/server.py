@@ -24,6 +24,7 @@ import grpc
 import uvloop
 
 from tensorrt_llm import LLM as PyTorchLLM
+from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
 from tensorrt_llm.logger import logger
 
 from .bindings import trtllm_service_pb2, trtllm_service_pb2_grpc
@@ -48,6 +49,10 @@ def launch_smg_server(
         served_model_name: Model name returned by discovery RPCs. Defaults to
             the model path.
     """
+    # Never write into the caller's mapping; the nested serve_grpc_async()
+    # below edits this copy (or the mapping the pool provisioning yields).
+    llm_args = dict(llm_args)
+    _warn_if_python_protobuf()
     try:
         from grpc_reflection.v1alpha import reflection
     except ModuleNotFoundError as e:
@@ -131,7 +136,7 @@ def launch_smg_server(
     # server.
     from tensorrt_llm.commands.serve import _provision_kv_cache_pool
 
-    with _provision_kv_cache_pool(llm_args):
+    with _provision_kv_cache_pool(llm_args) as llm_args:
         uvloop.run(serve_grpc_async())
 
 

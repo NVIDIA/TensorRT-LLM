@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import pytest
-from test_disaggregated import enforce_aiperf_error_rate
+from defs.common import enforce_aiperf_error_rate
 
 
 def _record(error: Optional[dict[str, Any]] = None) -> dict[str, Any]:

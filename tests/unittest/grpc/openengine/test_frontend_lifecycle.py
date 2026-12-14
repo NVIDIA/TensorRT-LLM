@@ -16,6 +16,8 @@ from unittest.mock import Mock
 import grpc
 import pytest
 
+pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
+
 from tensorrt_llm.grpc.openengine import server as openengine_server
 from tensorrt_llm.grpc.openengine.bindings import lifecycle_pb2 as lifecycle
 from tensorrt_llm.grpc.openengine.bindings import openengine_pb2_grpc as rpc
@@ -145,7 +147,7 @@ import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.grpc.openengine import server
 
 root = Path(sys.argv[1])

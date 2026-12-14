@@ -32,8 +32,13 @@ contributions back to the home rank.
 Persistent handle: ``Group.create_handle`` is called ONCE (first dispatch);
 subsequent dispatches call ``handle.update(topk_idx, ...)`` to rebind routing.
 CUDA-graph capture is supported once the handle exists.
+Pooled capture must use nccl_window_graph_capture / nccl_window_graph_owner. Missing
+ownership and invalid lease cleanup intentionally trigger pool lifecycle diagnostics.
+Release warmup leases before capture to make their windows reusable; supported
+NCCL runtimes can register additional windows during capture when needed.
 """
 
+from enum import Enum
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
@@ -42,10 +47,17 @@ import torch
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization import QuantMode
 
 from .base import Communication
 
 _NCCL_RUNTIME_ERRORS = (RuntimeError, OSError)
+
+
+class _TransportMode(Enum):
+    BF16 = "bf16"
+    FP8 = "fp8"
+    NVFP4 = "nvfp4"
 
 
 class NcclEP(Communication):
@@ -61,39 +73,31 @@ class NcclEP(Communication):
         top_k: int = 8,
         quant_config: Optional[QuantConfig] = None,
         use_low_precision_combine: bool = False,
-    ):
+    ) -> None:
         super().__init__(mapping)
 
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import is_nccl_ep_installed
-
-        if not is_nccl_ep_installed():
-            raise RuntimeError("nccl-ep is not installed.")
+        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
+            _ep_comm_key,
+            get_nccl_ep_unavailable_reason,
+            is_nccl_ep_installed,
+        )
 
         self.num_slots = num_slots
         self.num_experts = num_slots
         self.hidden_size = hidden_size
         self.num_local_experts = num_slots // self.ep_size
         self.max_top_k = top_k
-        self.quant_config = quant_config
         # DS-FP8 uses BF16 transport; the local backend quantizes it.
         self.uses_internal_fp8_dispatch = False
-        self.use_external_fp8 = self._has_fp8_qdq()
-        self.use_external_nvfp4 = self._has_nvfp4()
-        if self.uses_internal_fp8_dispatch or self.use_external_fp8 or self.use_external_nvfp4:
-            from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import nccl_ep_supports_version
+        self._requested_low_precision_combine = use_low_precision_combine
+        # Singleton NCCL EP context: owns the EP group, RDMA buffers, and
+        # persistent OUTPUT Tensor descriptors. Allocate it lazily on first
+        # dispatch because full-model construction runs under MetaInitMode,
+        # which redirects torch.empty to the meta device even when a CUDA
+        # device is passed explicitly.
 
-            if not nccl_ep_supports_version("0.2"):
-                raise RuntimeError("NCCL-EP quantized dispatch requires libnccl_ep >= 0.2.")
-
-        if self.use_external_nvfp4 and hidden_size % 256 != 0:
-            raise RuntimeError(
-                "NCCL-EP NVFP4 dispatch requires hidden_size divisible by 256 "
-                "for 16-byte token and scale rows."
-            )
-
-        self.use_low_precision_combine = (
-            use_low_precision_combine and self.supports_low_precision_combine()
-        )
+        self._ctx = None
+        self.set_quant_config(quant_config)
 
         self.max_tokens_per_rank = (
             max_num_tokens
@@ -102,18 +106,61 @@ class NcclEP(Communication):
         )
         self.max_recv_tokens = self.ep_size * self.max_tokens_per_rank
 
-        # Singleton NCCL EP context: owns the EP group, RDMA buffers, and
-        # persistent OUTPUT Tensor descriptors. Allocate it lazily on first
-        # dispatch because full-model construction runs under MetaInitMode,
-        # which redirects torch.empty to the meta device even when a CUDA
-        # device is passed explicitly.
-        self._ctx = None
-
         # Persistent dispatch handle. Created on first dispatch via
         # group.create_handle; reused thereafter via handle.update so
         # subsequent dispatches are CUDA-graph-safe.
         self._handle = None  # nccl.ep.Handle | None
         self._dispatch_state: dict = {}
+
+        # Validate local arguments before retaining any native communicator.
+        self._comm_key = _ep_comm_key(mapping)
+        if not is_nccl_ep_installed(mapping):
+            raise RuntimeError(f"NCCL EP unavailable: {get_nccl_ep_unavailable_reason(mapping)}")
+
+    def set_quant_config(self, quant_config: Optional[QuantConfig]) -> None:
+        """Apply a layer's resolved format before allocating its communication context."""
+        quant_mode = quant_config.layer_quant_mode if quant_config is not None else QuantMode(0)
+        has_fp8 = quant_mode.has_fp8_qdq()
+        has_nvfp4 = quant_mode.has_nvfp4()
+        mode = (
+            _TransportMode.NVFP4
+            if has_nvfp4
+            else _TransportMode.FP8
+            if has_fp8
+            else _TransportMode.BF16
+        )
+        fallback_reason = None
+        if has_fp8 or has_nvfp4:
+            from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import nccl_ep_supports_version
+
+            if not nccl_ep_supports_version("0.2"):
+                fallback_reason = "quantized dispatch requires libnccl_ep >= 0.2"
+        if has_nvfp4 and self.hidden_size % 256 != 0:
+            fallback_reason = "NVFP4 dispatch requires hidden_size divisible by 256"
+        if fallback_reason is not None:
+            mode = _TransportMode.BF16
+        if self._ctx is not None and mode != self._transport_mode:
+            raise RuntimeError(
+                "Cannot change NCCL-EP transport format after context initialization."
+            )
+        if fallback_reason is not None:
+            logger.warning(
+                f"NCCL-EP {fallback_reason}; falling back to BF16 transport "
+                "with quantization after dispatch."
+            )
+        self._transport_mode = mode
+
+    @property
+    def use_external_fp8(self) -> bool:
+        return self._transport_mode is _TransportMode.FP8
+
+    @property
+    def use_external_nvfp4(self) -> bool:
+        return self._transport_mode is _TransportMode.NVFP4
+
+    @property
+    def use_low_precision_combine(self) -> bool:
+        return self._requested_low_precision_combine and self.supports_low_precision_combine()
 
     @staticmethod
     def is_platform_supported() -> bool:
@@ -137,12 +184,6 @@ class NcclEP(Communication):
     def supports_low_precision_combine(self) -> bool:
         """Return whether the experimental LL NVFP4 combine path is available."""
         return self.use_external_nvfp4 and self.hidden_size % 512 == 0
-
-    def _has_fp8_qdq(self) -> bool:
-        return self.quant_config is not None and self.quant_config.layer_quant_mode.has_fp8_qdq()
-
-    def _has_nvfp4(self) -> bool:
-        return self.quant_config is not None and self.quant_config.layer_quant_mode.has_nvfp4()
 
     def _get_context(self):
         if self._ctx is None:
@@ -302,9 +343,10 @@ class NcclEP(Communication):
         topk_nd = Tensor(topk_idx_dev)
         dispatch_outputs = ctx.dispatch_outputs
         window_tokens = None
-        # CUDA graph capture requires stable context-owned output addresses.
-        # Eager dispatch keeps the operation-scoped NCCL-window allocation.
-        if ctx.zerocopy_enabled and not torch.cuda.is_current_stream_capturing():
+        # Capture requires an explicit NCCL window graph-pool owner. The pool
+        # intentionally diagnoses missing ownership and invalid lease cleanup;
+        # graph ownership retains these windows until graph teardown.
+        if ctx.zerocopy_enabled:
             window_tokens, actual_kind, window_handle = (
                 torch.ops.trtllm.allocate_output_with_nccl_window(
                     ctx.output_tokens_buf,
@@ -496,11 +538,12 @@ class NcclEP(Communication):
         self._dispatch_state = {}
         return combine_output
 
-    def destroy(self):
-        """Release per-instance NCCL EP resources (handle).
+    def destroy(self) -> None:
+        """Release resources during coordinated teardown on all EP ranks.
 
         NcclEpContext is shared across instances and released through a
-        refcounted cache.
+        refcounted cache. This also releases any pending communicator shared by
+        strategies with the same EP membership and CUDA device.
         """
         if self._handle is not None:
             try:
@@ -509,9 +552,13 @@ class NcclEP(Communication):
                 logger.warning(f"Handle.destroy error during destroy: {e}")
             self._handle = None
 
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import release_nccl_ep_context
+        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
+            release_nccl_ep_context,
+            release_pending_nccl_ep_comm,
+        )
 
         if self._ctx is not None:
             release_nccl_ep_context(self._ctx)
         self._ctx = None
+        release_pending_nccl_ep_comm(self._comm_key)
         self._dispatch_state = {}

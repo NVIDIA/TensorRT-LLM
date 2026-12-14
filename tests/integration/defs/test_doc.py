@@ -21,9 +21,11 @@ from urllib.parse import unquote, urlparse
 import pytest
 import requests
 from requests.adapters import HTTPAdapter
-from requests.packages.urllib3.util.retry import Retry
+from urllib3.util.retry import Retry
 
+# pyrefly: ignore [missing-attribute]
 requests.packages.urllib3.disable_warnings(
+    # pyrefly: ignore [missing-attribute]
     requests.packages.urllib3.exceptions.InsecureRequestWarning
 )
 

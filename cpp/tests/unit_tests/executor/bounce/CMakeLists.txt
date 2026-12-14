@@ -13,78 +13,171 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-# Unit tests for the NIXL bounce-buffer v2 KV-cache transfer. The code under
-# test lives in tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/; the
-# bounce core .cpp files are compiled directly into each test (they are also
-# built into the NIXL wrapper for production). Three tiers, each independently
-# gated: - pure-logic / GPU tests  (no NIXL, no zmq, no network) - control-plane
-# tests     (need zmq + the fetched cppzmq header) - real-NIXL e2e tests (need
-# NIXL_ROOT + zmq; two real agents, real RDMA)
+# Bounce tests cover host logic, CUDA execution, ZeroMQ control channels and
+# real NIXL transport. Transport tests require NIXL_ROOT and ZeroMQ.
 set(BOUNCE_DIR
     ${PROJECT_SOURCE_DIR}/tensorrt_llm/executor/cache_transmission/nixl_utils/bounce
 )
 
 # ---- Pure-logic + GPU unit tests (no NIXL / zmq / network) ----
-add_gtest(creditSchedulerTest creditSchedulerTest.cpp)
-target_sources(creditSchedulerTest PRIVATE ${BOUNCE_DIR}/CreditScheduler.cpp
-                                           ${BOUNCE_DIR}/BuddyAllocator.cpp)
-add_gtest(bounceTransferPlanTest bounceTransferPlanTest.cpp)
-target_sources(bounceTransferPlanTest
-               PRIVATE ${BOUNCE_DIR}/BounceTransferPlan.cpp)
-add_gtest(bounceMessageCodecTest bounceMessageCodecTest.cpp)
-target_sources(bounceMessageCodecTest PRIVATE ${BOUNCE_DIR}/BounceMessage.cpp)
+add_tllm_gtest(
+  creditSchedulerTest
+  OWNER
+  executor
+  SOURCES
+  creditSchedulerTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_core
+  LABELS
+  "unit;executor;bounce;host")
+add_tllm_gtest(
+  bounceTransferPlanTest
+  OWNER
+  executor
+  SOURCES
+  bounceTransferPlanTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_core
+  LABELS
+  "unit;executor;bounce;host")
+add_tllm_gtest(
+  bounceMessageCodecTest
+  OWNER
+  executor
+  SOURCES
+  bounceMessageCodecTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_core
+  LABELS
+  "unit;executor;bounce;host")
 # Header-only: knob resolution (agent_bounce_params dict > TRTLLM_NIXL_BOUNCE_*
 # env > default), byte-size suffixes, garbage fallback, derived-timeout
 # invariants.
-add_gtest(bounceConfigTest bounceConfigTest.cpp)
-add_gtest(buddyAllocatorTest buddyAllocatorTest.cpp)
-target_sources(buddyAllocatorTest PRIVATE ${BOUNCE_DIR}/BuddyAllocator.cpp)
+add_tllm_gtest(
+  bounceConfigTest
+  OWNER
+  executor
+  SOURCES
+  bounceConfigTest.cpp
+  LINK_LIBRARIES
+  tllm::common_logging
+  LABELS
+  "unit;executor;host")
+add_tllm_gtest(
+  buddyAllocatorTest
+  OWNER
+  executor
+  SOURCES
+  buddyAllocatorTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_core
+  LABELS
+  "unit;executor;bounce;host")
 # GPU test: execution-context pool (stream/event/scratch/hostPinned)
 # acquire/release.
-add_gtest(execPoolTest execPoolTest.cpp)
-target_sources(execPoolTest PRIVATE ${BOUNCE_DIR}/ExecPool.cpp)
+add_tllm_gtest(
+  execPoolTest
+  OWNER
+  executor
+  SOURCES
+  execPoolTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_cuda
+  LABELS
+  "unit;executor;bounce;gpu")
 # GPU test: gather/scatter CUDA kernel round-trip (needs a CUDA device to run).
-add_gtest(gatherScatterKernelTest gatherScatterKernelTest.cpp)
-target_sources(gatherScatterKernelTest
-               PRIVATE ${BOUNCE_DIR}/GatherScatterKernel.cu)
+add_tllm_gtest(
+  gatherScatterKernelTest
+  OWNER
+  executor
+  SOURCES
+  gatherScatterKernelTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_cuda
+  LABELS
+  "unit;executor;bounce;gpu")
 # GPU test: shared data-arena alloc / address mapping / shutdown.
-add_gtest(bounceArenaTest bounceArenaTest.cpp)
-target_sources(bounceArenaTest PRIVATE ${BOUNCE_DIR}/BounceArena.cpp)
+add_tllm_gtest(
+  bounceArenaTest
+  OWNER
+  executor
+  SOURCES
+  bounceArenaTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_bounce_arena
+  LABELS
+  "unit;executor;bounce;gpu")
 
-# ---- Control-plane unit test — needs only zmq (+ the fetched cppzmq header),
-# no NIXL. ZMQ_FOUND is reused by the real-NIXL block below. ----
-find_package(PkgConfig)
-if(PKG_CONFIG_FOUND)
-  pkg_check_modules(ZMQ libzmq)
-endif()
-# Both zmq tiers need libzmq AND the fetched cppzmq header: without the latter
-# the sources compile-fail on zmq.hpp even though libzmq itself was found.
-if(ZMQ_FOUND AND EXISTS ${CMAKE_BINARY_DIR}/_deps/cppzmq-src)
+# ---- Control-plane unit test: ZeroMQ and cppzmq, without NIXL. ----
+if(TARGET tllm_executor_bounce_control)
   set(BOUNCE_CPPZMQ_AVAILABLE TRUE)
+  add_tllm_gtest(
+    zmqControlChannelTest
+    OWNER
+    executor
+    SOURCES
+    zmqControlChannelTest.cpp
+    LINK_LIBRARIES
+    tllm::executor_bounce_control
+    LABELS
+    "unit;executor;bounce;host")
 else()
   set(BOUNCE_CPPZMQ_AVAILABLE FALSE)
-endif()
-if(BOUNCE_CPPZMQ_AVAILABLE)
-  add_gtest(zmqControlChannelTest zmqControlChannelTest.cpp)
-  target_sources(
-    zmqControlChannelTest PRIVATE ${BOUNCE_DIR}/ZmqControlChannel.cpp
-                                  ${BOUNCE_DIR}/BounceMessage.cpp)
-  target_include_directories(
-    zmqControlChannelTest PRIVATE ${CMAKE_BINARY_DIR}/_deps/cppzmq-src
-                                  ${ZMQ_INCLUDE_DIRS})
-  target_link_libraries(zmqControlChannelTest PRIVATE ${ZMQ_LIBRARIES})
 endif()
 
 # ---- Real-NIXL tests (need NIXL_ROOT). The bounce DATA PLANE is always real
 # NIXL — there is no loopback fake — so every test that drives the reactor
-# (transport, failure-path, e2e) lives here, sharing one source set + the
+# (transport, failure-path, e2e) lives here, using the production components and
 # bounceTestNixlNode.h helpers. ----
 if(NIXL_ROOT)
   # The reactor tests also need zmq for the control plane (cppzmq is fetched
-  # when NIXL is on); all of them share this source set + include/link sets.
-  # Same gate as the zmq-only tier above.
+  # when NIXL is on); all of them share these include/link dependencies. Same
+  # gate as the zmq-only tier above.
   if(BOUNCE_CPPZMQ_AVAILABLE)
-    set(BOUNCE_REACTOR_SRCS
+    set(BOUNCE_TEST_INCS ${CMAKE_BINARY_DIR}/_deps/cppzmq-src)
+    set(BOUNCE_TEST_LIBS tensorrt_llm_nixl_wrapper NIXL::nixl
+                         ${NIXL_BUILD_LIBRARY} PkgConfig::TLLM_BOUNCE_ZMQ)
+
+    # Reactor tests use the production component or its instrumented variant.
+    function(add_bounce_reactor_test name src)
+      cmake_parse_arguments(ARG "INSTRUMENTED" "" "" ${ARGN})
+      if(ARG_INSTRUMENTED)
+        set(reactor tllm::executor_bounce_reactor_tsan)
+      else()
+        set(reactor tllm::executor_bounce_reactor)
+      endif()
+      add_tllm_gtest(
+        ${name}
+        OWNER
+        executor
+        SOURCES
+        ${src}
+        LINK_LIBRARIES
+        ${reactor}
+        ${BOUNCE_TEST_LIBS}
+        LABELS
+        "unit;executor;bounce;integration;gpu")
+      target_include_directories(${name} PRIVATE ${BOUNCE_TEST_INCS})
+    endfunction()
+
+    # End-to-end transport over real RDMA (gather -> RDMA write -> scatter +
+    # credit recycling), byte-exact.
+    add_bounce_reactor_test(bounceTransportTest bounceTransportTest.cpp)
+    target_link_libraries(bounceTransportTest PRIVATE CUDA::cuda_driver)
+
+    # Boundary, failure-path, and concurrency tests.
+    add_bounce_reactor_test(bounceTransportFailureTest
+                            bounceTransportFailureTest.cpp)
+
+    # Optional ThreadSanitizer variant of the reactor concurrency test. The
+    # bounce component and test are instrumented; the production NIXL wrapper,
+    # common helpers, and CUDA runtime are left uninstrumented. Enable with
+    # -DBOUNCE_TSAN=ON and use suppressions for CUDA/driver/runtime frames.
+    option(BOUNCE_TSAN
+           "Build a ThreadSanitizer variant of the bounce reactor test" OFF)
+    if(BOUNCE_TSAN)
+      add_library(
+        tllm_executor_bounce_reactor_tsan STATIC EXCLUDE_FROM_ALL
         ${BOUNCE_DIR}/BounceTransport.cpp
         ${BOUNCE_DIR}/BounceTransferPlan.cpp
         ${BOUNCE_DIR}/BuddyAllocator.cpp
@@ -94,43 +187,32 @@ if(NIXL_ROOT)
         ${BOUNCE_DIR}/ExecPool.cpp
         ${BOUNCE_DIR}/GatherScatterKernel.cu
         ${BOUNCE_DIR}/ZmqControlChannel.cpp)
-    set(BOUNCE_TEST_INCS ${CMAKE_BINARY_DIR}/_deps/cppzmq-src
-                         ${ZMQ_INCLUDE_DIRS})
-    set(BOUNCE_TEST_LIBS tensorrt_llm_nixl_wrapper NIXL::nixl
-                         ${NIXL_BUILD_LIBRARY} ${ZMQ_LIBRARIES})
-
-    # One reactor test target: the bounce sources compiled in, plus the shared
-    # include/link sets.
-    function(add_bounce_reactor_test name src)
-      add_gtest(${name} ${src})
-      target_sources(${name} PRIVATE ${BOUNCE_REACTOR_SRCS})
-      target_include_directories(${name} PRIVATE ${BOUNCE_TEST_INCS})
-      target_link_libraries(${name} PRIVATE ${BOUNCE_TEST_LIBS})
-    endfunction()
-
-    # End-to-end transport over real RDMA (gather -> RDMA write -> scatter +
-    # credit recycling), byte-exact.
-    add_bounce_reactor_test(bounceTransportTest bounceTransportTest.cpp)
-
-    # Boundary, failure-path, and concurrency tests.
-    add_bounce_reactor_test(bounceTransportFailureTest
-                            bounceTransportFailureTest.cpp)
-
-    # Optional ThreadSanitizer variant of the reactor concurrency test. The
-    # bounce sources + the test are instrumented; the shared libtensorrt_llm
-    # (linked for the logger) and CUDA runtime are left uninstrumented (TSan
-    # partial-instrumentation mode). Enable with -DBOUNCE_TSAN=ON and run with a
-    # suppressions file that ignores CUDA/driver/libtllm frames.
-    option(BOUNCE_TSAN
-           "Build a ThreadSanitizer variant of the bounce reactor test" OFF)
-    if(BOUNCE_TSAN)
-      add_bounce_reactor_test(bounceTransportTsanTest
-                              bounceTransportFailureTest.cpp)
+      add_library(tllm::executor_bounce_reactor_tsan ALIAS
+                  tllm_executor_bounce_reactor_tsan)
+      target_link_libraries(
+        tllm_executor_bounce_reactor_tsan
+        PUBLIC tllm::common_cuda tllm::executor_transfer_agent NIXL::nixl
+               PkgConfig::TLLM_BOUNCE_ZMQ Threads::Threads
+        PRIVATE tllm::kv_cache_legacy)
+      target_include_directories(tllm_executor_bounce_reactor_tsan SYSTEM
+                                 PUBLIC ${BOUNCE_TEST_INCS})
+      target_compile_features(tllm_executor_bounce_reactor_tsan
+                              PUBLIC cxx_std_20)
       target_compile_options(
-        bounceTransportTsanTest
-        PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=thread -g>
+        tllm_executor_bounce_reactor_tsan
+        PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wno-error -fsanitize=thread -g>
                 $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fsanitize=thread>)
-      target_link_options(bounceTransportTsanTest PRIVATE -fsanitize=thread)
+      target_link_options(tllm_executor_bounce_reactor_tsan INTERFACE
+                          -fsanitize=thread)
+      set_target_properties(
+        tllm_executor_bounce_reactor_tsan
+        PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 20
+                   CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+
+      add_bounce_reactor_test(bounceTransportTsanTest
+                              bounceTransportFailureTest.cpp INSTRUMENTED)
+      target_compile_options(bounceTransportTsanTest PRIVATE -fsanitize=thread
+                                                             -g)
     endif()
 
     # Production-path e2e: bounce engaged via
@@ -138,10 +220,21 @@ if(NIXL_ROOT)
     # wrapper; this test only uses the public agent API (the zmq include is
     # needed only because the shared bounceTestNixlNode.h helpers pull in
     # ZmqControlChannel.h at compile time).
-    add_gtest(bounceAgentE2ETest bounceAgentE2ETest.cpp)
+    add_tllm_gtest(
+      bounceAgentE2ETest
+      OWNER
+      executor
+      SOURCES
+      bounceAgentE2ETest.cpp
+      LINK_LIBRARIES
+      tllm::executor_transfer_agent
+      tllm::common_cuda
+      tensorrt_llm_nixl_wrapper
+      NIXL::nixl
+      ${NIXL_BUILD_LIBRARY}
+      Threads::Threads
+      LABELS
+      "unit;executor;bounce;integration;gpu")
     target_include_directories(bounceAgentE2ETest PRIVATE ${BOUNCE_TEST_INCS})
-    target_link_libraries(
-      bounceAgentE2ETest PRIVATE tensorrt_llm_nixl_wrapper NIXL::nixl
-                                 ${NIXL_BUILD_LIBRARY})
   endif()
 endif()
