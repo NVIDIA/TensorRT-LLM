@@ -50,8 +50,8 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     mamba_effective_tp_size,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import BufferMapping, canonical_dtype
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
