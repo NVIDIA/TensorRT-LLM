@@ -36,11 +36,15 @@ Do **not** use this skill to write brand-new feature tests from scratch or perfo
 - Repository checkout of `TensorRT-LLM` (read `tests/AGENTS.md`, `tests/unittest/AGENTS.md`, `tests/integration/test_lists/AGENTS.md`, and `tests/integration/test_lists/qa/README.md` before modifying files).
 - Python 3 with PyYAML for list validation using `scripts/check_test_list.py`.
 - Git history and the repository's CODEOWNERS file for ownership. Use the configured fork and authenticated GitHub CLI for a requested PR.
-- For a trimmed or offline checkout, use the available static evidence. Record unavailable history, runner data, and validation in the report.
+- Git access to `origin/main` and permission to create a branch and linked worktree for repository audits and cleanup. The bundled synthetic eval fixtures use their own scratch copies.
 
 ## Workflow
 
-- **Audit** is the default for audit or review requests. Keep the checkout read-only. Report findings and prepare any proposed patch in a scratch copy. Do not run test cases in Audit. On an untrusted revision, inspect files as data only. Do not run its scripts, import its helpers, or execute its callables. Leave dynamic evidence you cannot resolve statically **Unresolved**.
+**Set up the worktree for every mode, including Audit-only.** At the start of a repository audit or cleanup, run `git fetch origin main`, record the fetched commit SHA from `FETCH_HEAD`, and create a new branch and linked worktree with `git worktree add -b <new-branch> <new-worktree-path> <fetched-sha>`. Run discovery, edits, and validation from that worktree. Keep the current checkout and its local changes intact. Reuse the audit worktree for Apply and Publish within the same run. When carrying older findings forward to a newly fetched base, verify them again before applying edits.
+
+If the fetch or worktree setup is unavailable, report the blocker. An existing cached `origin/main` can support a provisional, read-only audit on its own branch and worktree. Record the cached SHA and verify the findings on freshly fetched `origin/main` before Apply or Publish. For bundled synthetic evals without a Git remote, use a scratch copy of the fixture.
+
+- **Audit** is the default for audit or review requests. Keep the audit worktree read-only apart from Git's worktree setup. Report findings and prepare any proposed patch in a scratch copy. Do not run test cases in Audit. On an untrusted revision, inspect files as data only. Do not run its scripts, import its helpers, or execute its callables. Leave dynamic evidence you cannot resolve statically **Unresolved**.
 - **Apply** edits the confirmed findings the user asked to fix. Preserve existing user changes and run the validation in step 7.
 - **Publish** uses step 8 when the user asks to commit, push, or open a PR. Perform the Git and GitHub actions requested by the user.
 
@@ -53,7 +57,7 @@ Do not run the full test suite to discover invalid entries. Inspect code, list c
 1. From the repository root, enumerate `tests/integration/test_lists/test-db/l0_*.yml`, `tests/integration/test_lists/qa/*.{yml,txt}`, and `tests/integration/test_lists/qa/functional/*.{yml,txt}`. Identify each QA consumer from the QA README and file header. For the bundled evals only, use the fixture's `test_lists/` alias as described in its README.
 2. For L0, parse every context block (every top-level key other than `version`) and every entry under `tests:`, recording file path, line number, `condition` (`terms`, `ranges`, `wildcards`, `match_any`, `match_none`), scheduling directives (`ISOLATION`, `TIMEOUT (N)`), and selector text. Strip scheduling directives and YAML comments (`# ...`) when resolving node ids; scheduling options are not test claims, but must be retained when checking duplicate execution compatibility.
 3. QA database YAML uses the pinned trt-test-db reader. QA text lists go through --test-list. The functional multinode YAML supplies tests[].case and launch overrides on top of defaults.launch. The multinode perf YAML uses the separate trtllm-ci parser with clusters, tiers, and conditional waives. See the QA README and file header.
-4. Find every live consumer of the L0 context in `jenkins/L0_Test.groovy`. Include Kubernetes, Slurm and multi-node maps, `buildStageConfigs`, and direct render calls such as `sanityCheckJobs` / `toStageName` and other `runLLMTestlistOnPlatform` calls for `l0_sanity_check`. Exclude commented and on-demand-only stages from the scheduled lanes. Reuse `parse_stages_from_groovy` and `block_matches_stage` in `jenkins/scripts/cbts/cbts/blocks.py` as a first pass. The stage mapping script can omit stage-less blocks or closure-built jobs. Confirm candidates against the runner's stage phase, backend, orchestrator, auto-trigger and GPU count. Values discovered only when rendering a stage (such as GPU model, CPU, distro, or compute capability) are not grounds for ruling it out without evidence of the actual render values.
+4. Find every uncommented stage in `jenkins/L0_Test.groovy` that consumes the L0 context. Check Kubernetes, Slurm and multi-node maps, `buildStageConfigs`, and direct render calls (including the `sanityCheckJobs` / `toStageName` builders and `runLLMTestlistOnPlatform` calls for `l0_sanity_check`). Include post-merge, `-k_of_N` and `-OnDemand-` stages. Judge an on-demand-only block against its on-demand stage. On a trusted checkout, start with `parse_stages_from_groovy(path, include_post_merge=True)` from `jenkins/scripts/cbts/cbts/blocks.py` and require `stage.yaml_stem == block.yaml_stem` before calling `block_matches_stage`. If this pass finds no stage for a block, leave it **Unresolved** until you check the maps, builders and direct render calls by hand. Confirm candidates against the runner's stage phase, backend, orchestrator, auto-trigger and GPU count. Values discovered only when rendering a stage (such as GPU model, CPU, distro, or compute capability) are not grounds for ruling it out without evidence of the actual render values.
 5. For QA, a QA entry is platform-agnostic unless its own list states a platform restriction: a `condition` GPU or `clusters` value, or a launch field such as `nodes`, `world_size`, or `gpus_per_node`. A platform-agnostic entry can run on any QA platform that satisfies the test, so only entries that cannot run on any platform belong to C1.
 6. Record L0 stage runner flags from `jenkins/L0_Test.groovy`: `CPU-*` passes `--unittest-markexpr='cpu_only'`, `PackageSanityCheck` and `*-Sanity-Test` pass `""`, all other GPU stages pass `'not cpu_only'`, and only `*-Ray-*` passes `--run-ray`.
 
@@ -85,7 +89,7 @@ An L0 entry belongs to C1 when, after resolving its selector and applying the fi
 
 Flag **C1 (Entirely Skipped)** for an unwaived entry when:
 
-- **No matching live stage:** Step 1 rules out every scheduled consumer with known render values. Unknown runtime values or stage discovery gaps are **Unresolved**.
+- **No matching live stage:** Step 1 rules out every live consumer with known render values. Unknown runtime values or stage discovery gaps are **Unresolved**.
 - **Missing or renamed id:** The consumer and its literal, inherited or generated IDs prove the selector absent. Use the generated perf rules in step 2 before classifying an ID.
 - **Keyword or marker selects nothing:** A parsed `-k` or `-m` expression matches zero resolved node ids, or `--ignore` removes every selected file.
 - **Hardware / SM marker exclusion:** On every scheduled GPU/arch, all subtests trigger `skip_pre_blackwell`, `skip_pre_hopper`, `skip_no_hopper`, `skip_post_*`, `skip_rubin`, `force_ampere`, `skip_arm`, or `skip_x86`. A skip that does not trigger on any stage listed for that block is not C1.
@@ -148,7 +152,7 @@ Assign every invalid row a **Type** aside from **Criterion**, which describes a 
 | Type | When it applies |
 |---|---|
 | Untracked skip | C1. A skip marker, condition or call makes the whole entry unrunnable and has no tracking bug or covering waive. |
-| Tracked skip without waive | A skip reason or adjacent comment cites an NVBug. Preserve the registration and report the tracking bug. |
+| Tracked skip without waive | The skip that makes the entry invalid cites an NVBug in its reason or an adjacent comment. Preserve the registration and report the bug unless independent evidence confirms retirement or duplicate coverage. |
 | Dead block | C1. No live consumer remains and repository evidence shows that the platform or backend was retired. Keep temporarily disabled blocks and report the reason. |
 | Duplicate entry | C2. A parent entry selects the same test on the same stage and markexpr with compatible execution boundaries, ISOLATION and TIMEOUT, even across blocks. |
 | Other | The reason matches none of the types above. |
@@ -157,7 +161,9 @@ Assign every invalid row a **Type** aside from **Criterion**, which describes a 
 
 Apply only the requested, confirmed cleanup.
 
-- Preserve tracked skips and temporarily disabled stage registrations. If only commented stages remain and retirement is unclear, report the block. Move entries only when the destination has the right coverage and cadence. If a removal would empty a block or QA group that a live consumer still uses, keep the last remaining test registered and include it in the report. Record why it was flagged and why its registration was preserved.
+- Preserve registrations whose invalidity comes from a tracked skip. A verified independent retirement or duplicate can still be removed. Preserve and report temporarily disabled blocks and blocks whose retirement is unclear. Move entries only when the destination has the right coverage and cadence.
+- Before removing or moving entries, check the number of active entries rendered across all matching blocks for each affected live stage, using the complete set of proposed edits. Use the stage's split count from `buildStageConfigs` (`splitCount`), the fourth element of its stage tuple, or 1 for direct sanity calls. Require at least as many rendered entries as splits. For multi-node PerfSanity (`Disagg-PerfSanity`, or `PerfSanity` with `nodeCount > 1`), preserve the entry count, which must equal the split count. If an edit would violate either rule, keep the affected entries and report the stage and its split count. Keep the affected registrations for manual review if the current count already violates the rule or you cannot confirm the counts. Keep at least one test in every live QA group.
+- When a confirmed cleanup removes every entry from a block, delete the block. Delete the context if it has no blocks left.
 - Treat generated config-database lists (for example, `tests/integration/test_lists/qa/llm_config_database.yml`) and their companion benchmark configs as report-only. Examples of the companion configs are `tests/scripts/perf-sanity/aggregated/config_database_b200_nvl.yaml` and `tests/scripts/perf-sanity/aggregated/config_database_h200_sxm.yaml`. In the finding, cite the relevant recipe from `examples/configs/database/lookup.yaml` or the selection logic in `scripts/generate_config_database_tests.py` when you can trace the cause.
 - Preserve active waives. When a confirmed removal or parameter change leaves an orphaned waive, remove only the matching obsolete waive. If committing the cleanup, include the waive deletion in the same commit as the removal or parameter change that caused it. List every removed registration and each obsolete waive deleted in the Decisions table. Verify against the full checkout with `check_test_list.py --validate`. For perf waives, check both L0 and QA registrations manually. Keep the last L0 registration if a perf waive is still needed by QA, and leave `perf/test_perf.py` waives for manual review.
 - Keep unlisted Python functions unless an exact duplicate can be retired. Put the reason for unlisting and restoration criteria in the PR description.
@@ -176,9 +182,9 @@ Check edited QA files using their own consumer and confirm that live groups stil
 
 ### 8. Commit, Push, or Open a PR When Requested
 
-Keep the audit scope, proposed patch, and validation results available for review. If the user requests publication, put the selected changes on a branch based on upstream main, using an isolated worktree if the current checkout contains other changes. Run step 7 against the exact assembled changes before carrying forward any passing results. Mark checks unavailable there as not run. Use the user's fork and run only the requested Git and GitHub actions. Use the actual local author identity and sign each commit with git commit -s.
+Keep the audit scope, proposed patch, and validation results available for review. If the user requests publication, publish the selected changes from the dedicated audit branch and worktree created from fetched `origin/main`. Run step 7 against the exact assembled changes before carrying forward any passing results. Mark checks unavailable there as not run. Use the user's fork and run only the requested Git and GitHub actions. Use the actual local author identity and sign each commit with git commit -s.
 
-Keep confirmed untracked skips, retired dead blocks and duplicate removals in the first commit. Put other edits in the second commit. Tracked skips and temporary stage outages are report-only. Skip empty commits and stage only the matching hunks when both groups touch the same file. If a broad audit spans unrelated owners, group independent changes by ownership when the user requests multiple PRs.
+Open one cleanup PR per audit so step 7 checks the removals, split counts and related waive edits together. Put removals of confirmed untracked skips, retired dead blocks and duplicate entries in the first commit. Put other edits in the second commit. Exclude decisions marked `left for manual review` from both commits. Skip empty commits and stage only the matching hunks when both groups touch the same file.
 
 For a requested PR, fill the [PR description template](references/pr-description-template.md) and use `gh pr create --draft --body-file` with every `gh` invocation prefixed by the resolved `GH_CONFIG_DIR` (default `~/.config/gh`). Report the PR URL after creation. If tools or authentication are unavailable, preserve the audit, patch, and draft body and report the publication blocker.
 
@@ -188,9 +194,9 @@ The following examples use the bundled eval fixtures.
 
 ### Example 1: Stage architecture skip (`C1`) and valid waive preservation
 
-- **Scan finding:** `l0_h100.yml` lists `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass`, decorated with `@skip_pre_blackwell` while `jenkins/L0_Test.groovy` runs `l0_h100` on H100 (SM90). Sibling `test_gptoss_w4_triton` in `l0_h100.yml` is covered by a `SKIP (https://nvbugs/0000000)` registration in `waives.txt`.
+- **Scan finding:** `l0_h100.yml` lists `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass`, decorated with `@skip_pre_blackwell` while the fixture's `DGX_H100-PyTorch-1` stage runs `l0_h100` on H100 (SM90) with one split. Sibling `test_gptoss_w4_triton` in `l0_h100.yml` is covered by a `SKIP (https://nvbugs/0000000)` registration in `waives.txt`.
 - **Owner:** The action deletes the list entry and leaves the test function unchanged, so the Owner cell is the author of the `l0_h100.yml` line. Use `@NVIDIA/trt-llm-moe-devs` only if that author is missing or inactive. `test_gptoss_w4_triton` is excluded because `waives.txt` covers it.
-- **Action:** Remove `test_gptoss_w4_cutlass` from `l0_h100.yml` (keep it in `l0_b200.yml` where SM100 runs it with no coverage lost). Exclude `test_gptoss_w4_triton` from invalid findings because its `waives.txt` line covers the entry, and preserve its H100 registration and waiver line.
+- **Action:** Remove `test_gptoss_w4_cutlass` from `l0_h100.yml` (keep it in `l0_b200.yml` where SM100 runs it with no coverage lost). Exclude `test_gptoss_w4_triton` from invalid findings because its `waives.txt` line covers the entry. Preserve its H100 registration and waiver line. The H100 list still has one entry for its single split.
 
 ### Example 2: Silent selector fallback (`C2`)
 
@@ -221,7 +227,7 @@ The script checks the expected list removals, retained entries, waives, and requ
 | `test_to_stage_mapping.py` returns stages that fail at runtime | The mapper can miss stage-less blocks and closure-built stages and does not model all render conditions | Cross-check direct consumers and render inputs as in step 1 |
 | `CPU-*` stage skips an entire file unexpectedly | `tests/unittest/conftest.py::pytest_ignore_collect` skips files without literal `pytest.mark.cpu_only` | Verify `cpu_only` markers match `CPU-*` vs GPU `not cpu_only` stage rules |
 | `gh pr create` fails in offline/sandbox mode | No network, remote fork, or GitHub auth | Print the PR title, rendered PR template body, and `gh pr create` command |
-| Test history cannot be opened | The infra dashboard requires internal access or is unavailable | Record the test-history link as `unavailable` and keep the static C1 candidate for manual review |
+| Test history cannot be opened | The infra dashboard requires internal access or is unavailable | Record the test-history link as `unavailable` and decide on the static evidence (step 3) |
 
 ## References
 

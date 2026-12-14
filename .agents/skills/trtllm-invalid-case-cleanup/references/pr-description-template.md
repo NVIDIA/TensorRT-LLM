@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Title: `[None][test] Invalid L0 and QA test clean up`
 
-Replace `None` with a JIRA or NVBug id when one exists. Open a draft PR with this command. `GITHUB_USERNAME` is `GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh api user --jq .login`. `BRANCH` is `${GITHUB_USERNAME}/invalid-case-cleanup`, already pushed to the fork remote. `gh pr create` prints the PR URL; report that URL back. Fill every section of the body; write `none` rather than deleting a section.
+Replace `None` with a JIRA or NVBug id when one exists. Open a draft PR with this command. `GITHUB_USERNAME` is `GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh api user --jq .login`. `BRANCH` is `${GITHUB_USERNAME}/invalid-case-cleanup`, already pushed to the fork remote. If that branch already has an open cleanup PR, report its URL and stop before pushing. `gh pr create` prints the PR URL; report that URL back. Fill every section of the body; write `none` rather than deleting a section.
 
 ```bash
 GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
@@ -22,7 +22,7 @@ GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
 ```markdown
 ## Summary
 
-<Two or three sentences summarizing the audited scope (full L0/QA scan or specific list/subsystem), how many invalid entries/tests were cleaned up under Condition 1 (entirely skipped) and Condition 2 (claim mismatch / undocumented escape or fallback / test entry duplicate), and the two commits inspected. First commit: Untracked skip, retired Dead block, and Duplicate entry. Tracked skips and temporary stage outages are report-only. Second commit: Other. Write `none` for an empty commit.>
+<Two or three sentences summarizing the audited scope (full L0/QA scan or specific list/subsystem), how many invalid entries/tests were cleaned up under Condition 1 (entirely skipped) and Condition 2 (claim mismatch / undocumented escape or fallback / test entry duplicate), and the two commits inspected. Summarize the removals of untracked skips, retired dead blocks, and duplicate entries in the first commit and the remaining edits in the second. Exclude decisions marked `left for manual review` from both commits. Write `none` for an empty commit.>
 
 ## How the cases were found
 
@@ -51,6 +51,7 @@ GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
 - [ ] `pytest --collect-only -q` on every touched test file (unlisted ids still collect)
 - [ ] `pre-commit run --files <changed files>`
 - [ ] Targeted CPU list-contract tests with a matching build, when applicable
+- [ ] Rendered entry counts checked against affected live L0 split counts, including the exact count for multi-node PerfSanity
 - [ ] Edited QA lists validated with their consumer and live group contents checked, when applicable
 - For removals or moves: request explicit CPU L0 coverage (for example, `/bot run --disable-cbts --stage-list "CPU-Generic-*"` after the normal run).
 - Report each result against the assembled publication tree. Record missing checks below.
@@ -68,4 +69,4 @@ Writing rules:
 - List every removed registration and each obsolete waive deleted in the Decisions table. Keep each waive deletion in the commit with the removal or parameter change that caused it.
 - Name the list-line author when the action deletes or edits the list entry, and the test-function author when the action changes the test, each with a short SHA (no raw email addresses). Use the CODEOWNERS team only when git history is absent or that author is missing or inactive.
 - State remaining coverage explicitly (`<stage>` + `<test>`, or **lost**); a smaller list alone does not prove equal coverage.
-- Use up to two cleanup commits per requested PR. Group independent changes by owner when publishing separate PRs. The first commit contains **Untracked skip**, retired **Dead block**, and **Duplicate entry**. The second commit contains **Other**. Name both commits in the summary, or write `none` when a group is empty.
+- Use one PR per audit with up to two cleanup commits. Put removals of **Untracked skip**, retired **Dead block**, and **Duplicate entry** cases in the first commit and the remaining edits in the second. Decisions marked `left for manual review` enter neither commit. Name the commits in the summary and write `none` for an empty group.
