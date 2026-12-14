@@ -1249,7 +1249,10 @@ class TestExtensionHooks:
         assert extension.render_prompt(request) is None
         assert extension.output_mode() is serving_extensions.OutputMode.TEXT
         assert extension.allows_required_tool_choice() is False
-        assert extension.serialize_tool(request.tools[0]) == _WEATHER_TOOL
+        assert extension.serialize_tool(request.tools[0]) == {
+            "type": "function",
+            "function": {**_WEATHER_TOOL["function"], "description": None},
+        }
         assert extension.dynamic_tools(request.messages) == []
         assert (
             extension.prompt_tokens_excluded_from_usage(
@@ -1288,14 +1291,29 @@ class TestExtensionHooks:
     def test_a_tool_is_dumped_with_only_the_fields_the_client_set(
         self, model_type, function
     ) -> None:
-        """No unset field reaches the template as ``null``; every set one does, as sent."""
+        """Unset ``strict`` never leaks as ``null``; generic Jinja keeps ``description`` key."""
         tool = {"type": "function", "function": function}
         extension = serving_extensions.get_serving_extension(model_type)
+        expected_fn = dict(function)
+        if model_type in (None, "nemotron_h") and "description" not in expected_fn:
+            expected_fn["description"] = None
 
-        assert extension.serialize_tool(_chat_request(tools=[tool]).tools[0]) == tool
+        assert extension.serialize_tool(_chat_request(tools=[tool]).tools[0]) == {
+            "type": "function",
+            "function": expected_fn,
+        }
 
-    @pytest.mark.parametrize("model_type", [None, "deepseek_v41", "kimi_k3"])
-    def test_a_null_optional_field_is_left_out_like_an_unset_one(self, model_type) -> None:
+    @pytest.mark.parametrize(
+        "model_type, expected_extra",
+        [
+            pytest.param(None, {"description": None}, id="generic"),
+            pytest.param("deepseek_v41", {}, id="deepseek_v41"),
+            pytest.param("kimi_k3", {}, id="kimi_k3"),
+        ],
+    )
+    def test_a_null_optional_field_is_left_out_like_an_unset_one(
+        self, model_type, expected_extra
+    ) -> None:
         sent = {
             "type": "function",
             "function": {
@@ -1309,15 +1327,15 @@ class TestExtensionHooks:
 
         assert extension.serialize_tool(_chat_request(tools=[sent]).tools[0]) == {
             "type": "function",
-            "function": {"name": "read", "parameters": _READ_PARAMETERS},
+            "function": {"name": "read", "parameters": _READ_PARAMETERS, **expected_extra},
         }
 
     @pytest.mark.parametrize(
-        "model_type, dumped_parameters",
+        "model_type, dumped_defaults",
         [
-            # Chat templates read ``tool.function.parameters`` by name and fail when it is missing.
-            pytest.param(None, {"parameters": None}, id="generic"),
-            pytest.param("nemotron_h", {"parameters": None}, id="nemotron_h"),
+            # Chat templates read ``parameters`` / ``description`` by name and fail on Undefined.
+            pytest.param(None, {"description": None, "parameters": None}, id="generic"),
+            pytest.param("nemotron_h", {"description": None, "parameters": None}, id="nemotron_h"),
             # These checkpoints' own renderers print each tool as JSON, as the client declared it.
             pytest.param("deepseek_v41", {}, id="deepseek_v41"),
             pytest.param("kimi_k3", {}, id="kimi_k3"),
@@ -1325,14 +1343,14 @@ class TestExtensionHooks:
     )
     @pytest.mark.parametrize("sent", [{}, {"parameters": None}], ids=["unset", "null"])
     def test_a_tool_without_parameters_is_dumped_for_its_renderer(
-        self, model_type, dumped_parameters, sent
+        self, model_type, dumped_defaults, sent
     ) -> None:
         tool = {"type": "function", "function": {"name": "noop", **sent}}
         extension = serving_extensions.get_serving_extension(model_type)
 
         assert extension.serialize_tool(_chat_request(tools=[tool]).tools[0]) == {
             "type": "function",
-            "function": {"name": "noop", **dumped_parameters},
+            "function": {"name": "noop", **dumped_defaults},
         }
 
     def test_load_builtin_extensions_keeps_its_private_alias(self) -> None:
@@ -1415,9 +1433,8 @@ class TestExtensionHooks:
 
     def test_deepseek_v41_dumps_a_tool_without_a_namespace_unchanged(self, deepseek_v41) -> None:
         tool = _chat_request(tools=[_WEATHER_TOOL]).tools[0]
-        generic = serving_extensions.get_serving_extension(None)
 
-        assert deepseek_v41.serialize_tool(tool) == generic.serialize_tool(tool)
+        assert deepseek_v41.serialize_tool(tool) == _WEATHER_TOOL
 
     def test_other_models_get_a_namespaced_tool_as_a_plain_function(self) -> None:
         from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam

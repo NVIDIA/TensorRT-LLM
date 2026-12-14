@@ -114,15 +114,20 @@ class ServingExtension:
     def serialize_tool(self, tool) -> Dict[str, Any]:
         """Dump one request tool into the dict handed to the chat template.
 
-        An optional field the client left unset or ``null`` (``strict``,
-        ``description``) is omitted rather than dumped as ``null``, which a
-        template that prints tools as JSON would show the model. ``parameters``
-        is always there, ``null`` for a tool declared without any: templates
-        read it by name (``tool.function.parameters | tojson``) and fail when
-        it is missing. Every field the client set, such as ``strict``, is kept,
-        and ``parameters`` is passed through as sent.
+        Optional fields that are not read unconditionally by generic Jinja
+        templates (such as ``strict``) are omitted when unset or ``null`` so
+        they do not leak into rendered tool JSON. ``parameters`` and
+        ``description`` are always preserved (``null`` when unset): generic
+        Jinja templates read them by name (e.g. ``tool.function.parameters |
+        tojson`` or ``tool.function.description | tojson``) and fail with an
+        ``Undefined`` serialization error when missing. Every field the client
+        set is kept as sent.
         """
-        unset = {name for name, value in tool.function if value is None and name != "parameters"}
+        unset = {
+            name
+            for name, value in tool.function
+            if value is None and name not in ("parameters", "description")
+        }
         return tool.model_dump(exclude={"function": unset})
 
     def validate_tools(self, tools: Optional[List[Any]]) -> None:

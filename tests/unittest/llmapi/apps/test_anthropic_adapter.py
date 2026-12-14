@@ -571,6 +571,8 @@ def test_a_converted_tool_reaches_the_template_with_only_the_declared_fields(dec
     function = {"name": "read"}
     if "description" in declared:
         function["description"] = declared["description"]
+    elif model_type is None:
+        function["description"] = None
     function["parameters"] = _READ_SCHEMA
     if "strict" in declared:
         function["strict"] = declared["strict"]
