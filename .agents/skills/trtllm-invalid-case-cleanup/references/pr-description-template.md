@@ -22,12 +22,12 @@ GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
 ```markdown
 ## Summary
 
-<Two or three sentences summarizing the audited scope (full L0/QA scan or specific list/subsystem), how many invalid entries/tests were cleaned up under Condition 1 (entirely skipped) and Condition 2 (claim mismatch / undocumented escape or fallback / test entry duplicate), and the two commits inspected. Summarize the removals of untracked skips, retired dead blocks, and duplicate entries in the first commit and the remaining edits in the second. Exclude decisions marked `left for manual review` from both commits. Write `none` for an empty commit.>
+<Two or three sentences summarizing the audited scope (full L0/QA scan or specific list/subsystem), how many invalid entries/tests were cleaned up under Condition 1 (entirely skipped) and Condition 2 (claim mismatch / undocumented escape or fallback / test entry duplicate), and the two commits inspected. Summarize the removals of untracked skips, retired dead blocks, and duplicate entries in the first commit and the remaining edits in the second. Exclude edits for entries marked **Unresolved** or **Cleanup Deferred** from both commits. Write `none` for an empty commit.>
 
 ## How the cases were found
 
 - **Scope:** <Lists and subsystems actually inspected (for example `tests/integration/test_lists/test-db/l0_*.yml`, `tests/integration/test_lists/qa/**`, or a specific list/subsystem), resolved against `jenkins/L0_Test.groovy` (for L0), QA launch/consumer configs (for QA), `tests/integration/test_lists/waives.txt`, test code, and product source.>
-- **Condition 1 (C1, Entirely skipped):** Verified whether at least 1 subtest per entry executes by the specific entry on the corresponding platform (`--unittest-markexpr`, `--run-ray`, markers, fixtures, waives, CTest/GTest wrappers, perf sanity). Record history and the skip start date. Keep candidates with a credible passing result on their own scheduled lane registered and report them under Unresolved for manual review, with the static evidence and run link. Count fully waived entries separately.
+- **Condition 1 (C1, Entirely skipped):** Verified whether at least 1 subtest per entry executes by the specific entry on the corresponding platform (`--unittest-markexpr`, `--run-ray`, markers, fixtures, waives, CTest/GTest wrappers, perf sanity). Record history and the skip start date. Keep candidates with a credible passing result on their own scheduled lane registered and mark **Unresolved**, with the static evidence and run link. Count fully waived entries separately.
 - **Condition 2 (Claim mismatch, escape path, silent fallback, or 100% duplicate):** Traced claims (node id, params, docstrings, comments) through test bodies and source selectors/validators to confirm the claimed path runs without silent bypass or fallback, and that the entry is not the same leaf as a sibling test or a narrower entry already selected by a file or directory entry on the same stage and markexpr with compatible execution boundaries, ISOLATION, and TIMEOUT.
 - **Ownership:** A deleted or edited list entry names the list-line author. A test edit names the test-function author. Both actions name both authors. No raw email addresses. Use the CODEOWNERS team (last match wins across test and source paths) only when a line author is missing or inactive.
 
@@ -35,11 +35,27 @@ GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
 
 | # | Entry or test | Criterion | Type | Owner | Why it is invalid (evidence) | Change | Coverage afterwards |
 |---|---|---|---|---|---|---|---|
-| 1 | `<node id or list entry>` | C1 / C2 | `<Type from the skill report>` | `<list entry or test>: <name> (<sha>)`; or `@NVIDIA/trt-llm-...` when that author is missing or inactive | `<what the test claims or schedule expects> vs <what happens>`, `path/to/file.py:<line>`. History: `<link or unavailable>`. Skipped since: `<date or no tracked start>` | removed from `l0_x.yml` / moved to `l0_y.yml` / fixed / unlisted / obsolete waive removed / left for manual review | still runs on `<stage>` via `<test>`; or **lost** |
+| 1 | `<node id or list entry>` | C1 / C2 | `<Type from the skill report>` | `<list entry or test>: <name> (<sha>)`; or `@NVIDIA/trt-llm-...` when that author is missing or inactive | `<what the test claims or schedule expects> vs <what happens>`, `path/to/file.py:<line>`. History: `<link or unavailable>`. Skipped since: `<date or no tracked start>` | removed from `l0_x.yml` / moved to `l0_y.yml` / fixed / unlisted / obsolete waive removed | still runs on `<stage>` via `<test>`; or **lost** |
 
-## Unchanged on purpose / Unresolved
+## Manual Review
 
-- `<entry>`: <why it passed C1/C2 (for example documented fallback test), or why it stays unresolved without target hardware>.
+Use the step 6 report format. Include one row per distinct entry and name every repeating block. Write `none` under an empty heading.
+
+### Unresolved
+
+| Entry and list locations | Stages or QA lanes | Criterion and evidence | Reason for review | Owner | Next step |
+|---|---|---|---|---|---|
+| <selector and list locations> | <affected lanes and settings> | <suspected criterion, exact file:line, and run links if applicable> | <missing or conflicting evidence> | <CODEOWNERS team> | <evidence needed to decide validity> |
+
+### Cleanup Deferred
+
+| Entry and list locations | Stages or QA lanes | Criterion and evidence | Reason for review | Owner | Next step |
+|---|---|---|---|---|---|
+| <selector and list locations> | <affected lanes and settings> | <confirmed criterion and type, exact file:line, and run links if applicable> | <safeguard blocking cleanup> | <CODEOWNERS team> | <action needed to proceed> |
+
+## Unchanged on purpose
+
+- `<entry>`: <why it passed C1 and C2, or why it remains Waived>.
 
 ## Test placement
 
@@ -69,4 +85,4 @@ Writing rules:
 - List every removed registration and each obsolete waive deleted in the Decisions table. Keep each waive deletion in the commit with the removal or parameter change that caused it.
 - Name the list-line author when the action deletes or edits the list entry, and the test-function author when the action changes the test, each with a short SHA (no raw email addresses). Use the CODEOWNERS team only when git history is absent or that author is missing or inactive.
 - State remaining coverage explicitly (`<stage>` + `<test>`, or **lost**); a smaller list alone does not prove equal coverage.
-- Use one PR per audit with up to two cleanup commits. Put removals of **Untracked skip**, retired **Dead block**, and **Duplicate entry** cases in the first commit and the remaining edits in the second. Decisions marked `left for manual review` enter neither commit. Name the commits in the summary and write `none` for an empty group.
+- Use one PR per audit with up to two cleanup commits. Put removals of **Untracked skip**, retired **Dead block**, and **Duplicate entry** cases in the first commit and the remaining edits in the second. Exclude edits for entries marked **Unresolved** or **Cleanup Deferred** from both commits. Name the commits in the summary and write `none` for an empty group.
