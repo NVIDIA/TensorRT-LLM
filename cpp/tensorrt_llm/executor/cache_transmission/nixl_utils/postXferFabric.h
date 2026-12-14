@@ -105,6 +105,9 @@ struct CudaDriverOps
     CUresult (*memRelease)(CUmemGenericAllocationHandle handle){nullptr};
     CUresult (*launchBatchCopy)(
         CUdeviceptr* dsts, CUdeviceptr* srcs, std::size_t* sizes, std::size_t count, CUstream stream){nullptr};
+    //! Optional test hook invoked by the worker right after acquiring the worker mutex and
+    //! before acquiring `mStateMutex` during peer import publication. Unused (nullptr) in production.
+    void (*onBeforeImportPublishLock)(){nullptr};
 
     //! Return the process-wide table backed by the real CUDA 13.0+ driver API.
     [[nodiscard]] static CudaDriverOps const& realOps() noexcept;
@@ -133,9 +136,10 @@ public:
     PostXferFabricTransport& operator=(PostXferFabricTransport const&) = delete;
 
     //! Idempotently fence new submissions, request the background worker to cancel pending imports
-    //! and drain the copy stream within the bounded grace (`mWorkerShutdownTimeoutMs`), and release
-    //! all peer mappings and events once copy-stream quiescence is proven (even if the worker had to
-    //! be detached; the primary context stays retained while a detached worker may still use it).
+    //! and drain the copy stream within the bounded grace (`mWorkerShutdownTimeoutMs`), probe
+    //! copy-stream quiescence non-blockingly via the shutdown fence event, and release all peer
+    //! mappings and events once quiescence is proven (even if the worker had to be detached; the
+    //! primary context stays retained until the worker thread actually exits).
     void shutdown() noexcept;
 
     //! Inspect newly registered local VRAM regions and record those backed by CUDA VMM allocations
@@ -190,9 +194,10 @@ public:
     //! Retire an event whose status object was destroyed before completion was confirmed.
     void retireInFlightEvent(CUevent event) noexcept;
 
-    //! Synchronize the copy stream without holding `mStateMutex` or `mStreamMutex` across the
-    //! driver wait. Returns true only when `cuStreamSynchronize` succeeded (or no copies were submitted).
-    [[nodiscard]] bool tryDrainCopyStream() noexcept;
+    //! Non-blocking post-shutdown quiescence check using the transport's shutdown fence event.
+    //! Never calls `cuStreamSynchronize` on the caller thread. Returns true once every batch
+    //! launched prior to `shutdown()` is proven complete on `mCopyStream`.
+    [[nodiscard]] bool checkShutdownQuiesced() noexcept;
 
     //! Non-blockingly request the background worker to drain `mCopyStream` up to at least `targetSeq`.
     //! Must never be called while holding `mStateMutex`.
@@ -204,7 +209,8 @@ public:
     //! True once `shutdown()` has been initiated (new submissions are fenced).
     [[nodiscard]] bool isShutdown() const noexcept;
 
-    //! True only once `shutdown()` (or a later drain retry) has proven the copy stream drained.
+    //! True only once `shutdown()` (or a later post-shutdown quiescence check / worker drain) has
+    //! proven the copy stream drained.
     [[nodiscard]] bool isStreamDrained() const noexcept;
 
     //! True once the background worker thread has finished executing `workerLoop`.
@@ -218,11 +224,13 @@ private:
     struct WorkerContext;
 
     PostXferFabricTransport(std::string agentName, int deviceId, CUdevice cuDevice, CUcontext cuContext,
-        CUstream copyStream, CudaDriverOps const* ops, std::int64_t workerShutdownTimeoutMs);
+        CUstream copyStream, CUevent shutdownFenceEvent, CudaDriverOps const* ops,
+        std::int64_t workerShutdownTimeoutMs);
 
     void startWorker();
     static void workerLoop(
         std::weak_ptr<PostXferFabricTransport> weakSelf, std::shared_ptr<WorkerContext> ctx) noexcept;
+    [[nodiscard]] bool tryDrainCopyStream() noexcept;
     void drainAndReleaseOnShutdown() noexcept;
     void detachPeerLocked(std::string const& peerName) noexcept;
     void reapDetachedPeers() noexcept;
@@ -244,12 +252,13 @@ private:
     std::atomic<bool> mHasSubmittedCopies{false};
     std::atomic<std::uint64_t> mSubmitSeq{0};
     std::atomic<std::uint64_t> mDrainedSeq{0};
-    std::atomic<bool> mWorkerDetached{false};
     std::atomic<std::uint32_t> mActiveStreamSyncs{0};
     bool mResourcesReleased{false};
 
     mutable std::mutex mDrainMutex;
     mutable std::mutex mStreamMutex;
+    CUevent mShutdownFenceEvent{nullptr};
+    bool mShutdownFenceRecorded{false};
     std::vector<CUevent> mAllEvents;
     std::vector<CUevent> mFreeEvents;
     std::vector<CUevent> mPendingReapEvents;

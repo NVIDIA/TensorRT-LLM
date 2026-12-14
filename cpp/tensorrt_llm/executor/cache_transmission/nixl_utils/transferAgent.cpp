@@ -1665,8 +1665,7 @@ bool NixlTransferAgent::isFabricD2dEnabled() const noexcept
 
 bool NixlTransferAgent::isFabricD2dQuiesced() const noexcept
 {
-    return mPostXferFabric == nullptr || mPostXferFabric->isStreamDrained()
-        || (mPostXferFabric->isShutdown() && mPostXferFabric->tryDrainCopyStream());
+    return mPostXferFabric == nullptr || mPostXferFabric->isStreamDrained() || mPostXferFabric->checkShutdownQuiesced();
 }
 
 bool NixlTransferAgent::peerSupportsFabricD2d(std::string const& name) const

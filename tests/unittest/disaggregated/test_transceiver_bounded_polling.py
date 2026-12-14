@@ -1240,31 +1240,33 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
     sender._loaded_remote_agents_lock = threading.Lock()
     sender._loaded_remote_agents = {"gen_inst1", "gen_inst2"}
     sender._remote_agent_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
-    sender._deferred_remote_agents = {"gen_inst1": (b"d1", 0.0), "gen_inst2": (b"d2", 0.0)}
+    sender._deferred_remote_agents = {"gen_inst2": (b"d2", 0.0)}
     sender._peer_load_failures = {"gen_inst1": 1, "gen_inst2": 1}
     sender._peer_rebuild_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
-    sender._peer_transfer_counts = {"gen_inst1": 1}
+    sender._peer_transfer_counts = {}
     sender._deregistering_peers = set()
+    req1 = (SimpleNamespace(remote_name="gen_inst1"),)
 
     # Active lease on gen_inst1 defers invalidation and fences new leases, even from a new send_id.
-    sender._deregister_peer_rank(
-        b"reconnected_id1", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]
-    )
-    assert "gen_inst1" not in sender._remote_agent_descriptors
-    assert "gen_inst1" not in sender._deferred_remote_agents
-    assert "gen_inst1" not in sender._peer_load_failures
-    assert "gen_inst1" not in sender._peer_rebuild_descriptors
-    assert "gen_inst1" in sender._deregistering_peers
-    sender._agent.invalidate_remote_agent.assert_not_called()
-    with pytest.raises(_TransferNotSubmittedError, match="deregistering"):
-        with sender._peer_transfers((SimpleNamespace(remote_name="gen_inst1"),)):
-            pass
-    # Simulate in-flight lease finishing.
-    with sender._loaded_remote_agents_lock:
-        sender._peer_transfer_counts.pop("gen_inst1")
-        sender._finalize_deregistered_peer_locked("gen_inst1")
+    with sender._peer_transfers(req1):
+        sender._deferred_remote_agents["gen_inst1"] = (b"d1", 0.0)
+        sender._deregister_peer_rank(
+            b"reconnected_id1", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]
+        )
+        assert "gen_inst1" not in sender._remote_agent_descriptors
+        assert "gen_inst1" not in sender._deferred_remote_agents
+        assert "gen_inst1" not in sender._peer_load_failures
+        assert "gen_inst1" not in sender._peer_rebuild_descriptors
+        assert "gen_inst1" in sender._deregistering_peers
+        sender._agent.invalidate_remote_agent.assert_not_called()
+        with pytest.raises(_TransferNotSubmittedError, match="deregistering"):
+            with sender._peer_transfers(req1):
+                pass
+    # Exiting the outer lease automatically invalidates the departed peer without manual cleanup.
     sender._agent.invalidate_remote_agent.assert_called_once_with("gen_inst1")
     assert "gen_inst1" not in sender._loaded_remote_agents
+    assert "gen_inst1" not in sender._deregistering_peers
+    assert "gen_inst1" not in sender._peer_transfer_counts
 
     # Even while _agent_failed is True, deregistration prunes descriptors so recovery won't replay.
     sender._agent_failed = True
