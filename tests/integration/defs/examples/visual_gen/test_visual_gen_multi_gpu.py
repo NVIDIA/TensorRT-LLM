@@ -501,6 +501,7 @@ def test_wan22_t2v_lpips_against_golden_tp(
     )
 
 
+@pytest.mark.skip_less_device(4)
 def test_wan22_t2v_ce_lpips_against_golden(
     _visual_gen_deps: object,
     tmp_path: Path,

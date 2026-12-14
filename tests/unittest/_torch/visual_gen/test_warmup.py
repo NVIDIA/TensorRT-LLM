@@ -748,16 +748,38 @@ class TestWarmupPhasing:
     def test_ce_multi_rank_autotune_reuses_eager_pass(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert (
-            self._count_passes(
-                monkeypatch,
-                enable_autotune=True,
-                world_size=2,
-                cuda_graph_enable=True,
-                ce_enabled=True,
-            )
-            == 2
+        import tensorrt_llm._torch.visual_gen.pipeline as pmod
+
+        pipe = _make_stub_pipeline(CompilationConfig(resolutions=[(480, 832)], num_frames=[33]))
+        pipe.pipeline_config.torch_compile.enable_autotune = True
+        pipe.pipeline_config.cuda_graph.enable = True
+        pipe._ulysses_ce_context = MagicMock(needs_eager_warmup=True)
+        runner = MagicMock(allow_capture=True)
+        pipe._cuda_graph_runners = {"transformer": runner}
+        autotune_active = False
+        seen = []
+
+        @contextlib.contextmanager
+        def fake_autotune(**kwargs):
+            nonlocal autotune_active
+            autotune_active = True
+            try:
+                yield
+            finally:
+                autotune_active = False
+
+        pipe._run_warmup_pass = lambda shapes, steps: seen.append(
+            (runner.allow_capture, autotune_active)
         )
+        monkeypatch.setattr(pmod, "autotune", fake_autotune)
+        monkeypatch.setattr(pmod, "_VisualGenAutotuneDist", lambda amap: object())
+        monkeypatch.setattr(pmod.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(pmod.dist, "get_world_size", lambda: 2)
+
+        pipe.warmup()
+
+        assert seen == [(False, True), (True, False)]
+        assert runner.allow_capture is True
 
     @pytest.mark.cpu_only
     def test_ce_native_fallback_does_not_add_eager_pass(
