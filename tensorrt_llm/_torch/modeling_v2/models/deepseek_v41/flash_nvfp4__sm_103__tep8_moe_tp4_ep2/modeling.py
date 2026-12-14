@@ -69,6 +69,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     fp4_block_scale_moe_runner,
@@ -93,6 +94,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_remote_tail import (
+    SOURCE,
+    csa2_remote_tail_floors,
+    csa2_remote_tail_mode,
+    csa2_remote_tail_policy,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
     csa2_rope_table,
 )
@@ -113,6 +120,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_gate_
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_history_slots import (
     EngramHistorySlots,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_image_rows import (
+    engram_image_rows,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_lookback_hash import (
     MAX_ROWS as ENGRAM_HASH_MAX_ROWS,
 )
@@ -122,6 +132,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_lookb
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     ShardedFp8MultiHeadEmbedding,
     engram_table_mxfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_image import (
+    dsv4_route_nvfp4_quant_image,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (
     dsv4_route_nvfp4_quant,
@@ -150,6 +163,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_coeffic
     hc_fma_fits,
     hc_fma_state,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_collapse import hc_collapse
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_lowm import (
     hc_lamport_workspace,
     hc_split_enabled,
@@ -171,6 +185,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_map
     hc_pre_mapping,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import step_hooks
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model import (
+    DeepseekV41ImageModel,
+    refuse_image_request,
+    refuse_image_step,
+)
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
@@ -183,23 +202,19 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..image_input import refuse_image_request, refuse_image_step
 from ..limits import checkpoint_dir, tep8_refused
 from ..loaders import load_head
-from ..swa_tables import engine_swa_tables
-from . import weights as _weights
-from .attention import StepCtx, _Attention
-from .ops.engram.engram_ll_allgather import (
+from ..ops.engram.engram_ll_allgather import (
     engram_ll_allgather,
     ll_allgather_takes,
     ll_allgather_workspace,
 )
-from .ops.engram.engram_ll_allgather_pair import (
+from ..ops.engram.engram_ll_allgather_pair import (
     ENGRAM_SIDE_MAX_PROGRAMS,
     engram_ll_allgather_pair,
     ll_allgather_pair_takes,
 )
-from .ops.moe.dsv4_route_tables import (
+from ..ops.moe.dsv4_route_tables import (
     ROUTING_TABLE_TILES,
     dsv4_route_nvfp4_quant_tables,
     dsv4_route_tables,
@@ -209,7 +224,10 @@ from .ops.moe.dsv4_route_tables import (
     routing_tables_fit,
     table_permutation,
 )
-from .ops.moe.shared_expert_lowm import shared_expert_lowm, shared_expert_lowm_serves
+from ..ops.moe.shared_expert_lowm import shared_expert_lowm, shared_expert_lowm_serves
+from ..swa_tables import engine_swa_tables
+from . import weights as _weights
+from .attention import StepCtx, _Attention
 
 _BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
 _SHARED_TILE = (
@@ -534,6 +552,7 @@ class _Moe(nn.Module):
 
         self.gate_weight = buf(cfg.n_routed_experts, h, dtype=torch.bfloat16)
         self.gate_bias = buf(cfg.n_routed_experts, dtype=f32)
+        self.register_parameter("gate_bias_vl", None)
         self.fc1_w = buf(e, 2 * i, h // 2, dtype=u8)
         self.fc1_s = buf(e, 2 * i, h // _SF_VEC, dtype=f8)
         self.fc2_w = buf(e, h, i // 2, dtype=u8)
@@ -617,14 +636,31 @@ class _Moe(nn.Module):
                 self._table_tile[n] = used
         return [out[0], out[1], perm], topk_w
 
-    def _run(self, chunk: torch.Tensor, finalize: bool, xq=None):
-        if routing_tables_fit(chunk.shape[0], self.local, self.cfg.n_routed_experts):
+    def _run(
+        self, chunk: torch.Tensor, finalize: bool, xq=None, image: Optional[torch.Tensor] = None
+    ):
+        if image is None and routing_tables_fit(
+            chunk.shape[0], self.local, self.cfg.n_routed_experts
+        ):
             return self._run_on_tables(chunk, finalize, xq)
         # Routing and the NVFP4 quantization of the rows in one launch (row-major scales, as the runner reads them).
         logits = dsv4_router_logits(chunk, self.gate_weight)
-        topk_ids, topk_w, xq, xsf = dsv4_route_nvfp4_quant(
-            logits, self.gate_bias, chunk, self.g1, self.topk, self.cfg.routed_scaling_factor
-        )
+        if image is not None:
+            assert self.gate_bias_vl is not None, "an image step needs the vision routing bias"
+            topk_ids, topk_w, xq, xsf = dsv4_route_nvfp4_quant_image(
+                logits,
+                self.gate_bias,
+                self.gate_bias_vl,
+                image,
+                chunk,
+                self.g1,
+                self.topk,
+                self.cfg.routed_scaling_factor,
+            )
+        else:
+            topk_ids, topk_w, xq, xsf = dsv4_route_nvfp4_quant(
+                logits, self.gate_bias, chunk, self.g1, self.topk, self.cfg.routed_scaling_factor
+            )
         w = self._window
         out = fp4_block_scale_moe_runner(
             None, None, xq, xsf.reshape(-1).view(torch.float8_e4m3fn),
@@ -637,11 +673,11 @@ class _Moe(nn.Module):
         )  # fmt: skip
         return out, topk_w
 
-    def _experts(self, x: torch.Tensor) -> torch.Tensor:
-        parts = [
-            self._run(chunk, True)[0][0]
-            for chunk in torch.split(x, _moe_chunk_sizes(x.shape[0]), dim=0)
-        ]
+    def _experts(self, x: torch.Tensor, image: Optional[torch.Tensor] = None) -> torch.Tensor:
+        sizes = _moe_chunk_sizes(x.shape[0])
+        chunks = torch.split(x, sizes, dim=0)
+        imgs = (None,) * len(chunks) if image is None else torch.split(image, sizes, dim=0)
+        parts = [self._run(chunk, True, image=im)[0][0] for chunk, im in zip(chunks, imgs)]
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def experts_unfinalized(self, x: torch.Tensor, xq=None):
@@ -652,9 +688,11 @@ class _Moe(nn.Module):
         out, topk_w = self._run(x, False, xq)
         return out[0], topk_w, out[2]
 
-    def forward(self, x: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, all_rank_num_tokens, image: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         return self._experts(
-            x.contiguous()
+            x.contiguous(), image
         )  # this rank's partial sum: the layer's all-reduce completes it
 
 
@@ -807,13 +845,23 @@ class _Layer(nn.Module):
             return self.shared(x, fp8), None
         fork, done = self._events["shared"]
         fork.record()
+        if fp8 is not None:
+            for t in fp8:
+                t.record_stream(self._shared_stream)
         with torch.cuda.stream(self._shared_stream):
             fork.wait()
             out = self.shared(x, fp8)
             done.record()
         return out, done
 
-    def _ffn(self, x: torch.Tensor, all_rank_num_tokens, unfinalized: bool, xq=None):
+    def _ffn(
+        self,
+        x: torch.Tensor,
+        all_rank_num_tokens,
+        unfinalized: bool,
+        xq=None,
+        image: Optional[torch.Tensor] = None,
+    ):
         """This rank's partial sum of the routed and shared experts (both are split over the tensor-parallel
         group), reduced by the next boundary; with `unfinalized` the routed rows are left uncombined."""
         shared, done = self._shared_overlapped(x)
@@ -821,7 +869,7 @@ class _Layer(nn.Module):
             fc2, scales, perm = self.moe.experts_unfinalized(x, xq)
             routed = None
         else:
-            routed = self.moe(x, all_rank_num_tokens)
+            routed = self.moe(x, all_rank_num_tokens, image)
         if done is not None:
             torch.cuda.current_stream().wait_event(done)
         if unfinalized:
@@ -1007,6 +1055,7 @@ class _Layer(nn.Module):
         engram: "_EngramStep",
         spec_metadata=None,
         capture_rows=None,
+        image: Optional[torch.Tensor] = None,
     ) -> _HcState:
         """`st` -> the state after this layer (deferred when the next boundary can take the FFN's post update).
         `capture_rows`: in the decoder half of a bounded replay, the step rows the state's rows are (the draft's
@@ -1037,15 +1086,16 @@ class _Layer(nn.Module):
             if (
                 kv_shard is not None
             ):  # looked up and projected ahead of this layer (`ModelingV2Core._run_layers`)
-                residual = self.engram.forward_precomputed(
+                gated = self.engram.forward_precomputed(
                     residual, kv_shard, engram.gather, self.engram.events[1]
                 )
             else:
-                residual = self.engram(
+                gated = self.engram(
                     residual,
                     engram.ids[:, self.engram.hash_index],
                     attn_metadata.all_rank_num_tokens,
                 )
+            residual = gated if image is None else engram_image_rows(gated, residual, image)
         a_event = None
         if split:
             partial = deferred and st.allreduce is not None
@@ -1115,8 +1165,10 @@ class _Layer(nn.Module):
             residual, f_pre, f_post, f_comb, h, f_event = self._boundary(
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
             )
-        unfinalized = lamport is not None
-        x = self._ffn(h, attn_metadata.all_rank_num_tokens, unfinalized, xq if split else None)
+        unfinalized = lamport is not None and image is None
+        x = self._ffn(
+            h, attn_metadata.all_rank_num_tokens, unfinalized, xq if split else None, image
+        )
         # Leave the partial sum and the post update to the next boundary (or the stream close).
         return _HcState(
             residual, f_pre, f_post, f_comb, x,
@@ -1225,15 +1277,30 @@ class ModelingV2Core(DecoderModel):
         self._uniform_rows = None
         self._prefill = PrefillTarget()
         self._decode = DecodeTarget()
+        self.serves_images = False
         # Bounded decoder replay (stock's policy, `csa2_replay_policy`). The executor reads these names to decide
         # whether the cache manager's private decoder pages and the replay plan apply to this model.
         self.decoder_replay_split, self.decoder_replay_window = csa2_replay_policy(
             cfg, model_config, captures=True
         )
         self.ced_kv_precompute = self.decoder_replay_split is not None
+        self.disagg_remote_tail_replay, self.disagg_context_only = csa2_remote_tail_policy(
+            model_config, self.decoder_replay_split
+        )
+        assert not self.disagg_context_only, (
+            "context-only decoder weight skipping is the dep2 target's"
+        )
         self.encoder_replay_enabled = csa2_encoder_replay_enabled(
             model_config.max_num_tokens, self.decoder_replay_window, self.ced_kv_precompute
         )
+
+    def serve_images(self) -> None:
+        """Called by the image model (`DeepseekV41ImageModel`) before the weights load: allocate `gate_bias_vl`."""
+        self.serves_images = True
+        for layer in self.layers:
+            layer.moe.gate_bias_vl = nn.Parameter(
+                torch.empty_like(layer.moe.gate_bias), requires_grad=False
+            )
 
     # ---- weights: see weights.py ---------------------------------------------------
     def load(self, weights: dict) -> None:
@@ -1484,7 +1551,12 @@ class ModelingV2Core(DecoderModel):
     def _forward(
         self, attn_metadata, input_ids, position_ids, inputs_embeds, lora_params, **kwargs
     ) -> torch.Tensor:
-        assert input_ids is not None and inputs_embeds is None
+        assert input_ids is not None, (
+            "the raw token ids (the Engram hashes them), with or without image embeddings"
+        )
+        if inputs_embeds is not None:
+            assert self.serves_images, "image embeddings require DeepseekV41ImageModel in front"
+            kwargs["inputs_embeds"] = inputs_embeds
         # MV2-EXCEPTION(modelcore): the JIT compiles need the forward's device and stream outside any capture, which
         # the first (warm-up) forward is; each helper runs once per process and device and returns at once after.
         csa2_mxfp8_gemm_prewarm(
@@ -1561,7 +1633,8 @@ class ModelingV2Core(DecoderModel):
         """Embedding, the 40 Hyper-Connection layers and the final norm; `ctx` fixes how the
         indexer reads its keys (exact span per request, or device-side lengths)."""
         n = step.n
-        x, pre_mix, prologue_done = self._prologue(step, input_ids)
+        embeds, image = kwargs.get("inputs_embeds"), kwargs.get("image_mask")
+        x, pre_mix, prologue_done = self._prologue(step, input_ids, embeds)
         engram = _EngramStep(None, {}, self.ll_gather)
         projections = self._engram_launch(engram, step, input_ids)
         if engram.ids is None:  # the Engram layers look up in place: hashed here
@@ -1590,10 +1663,18 @@ class ModelingV2Core(DecoderModel):
         st = _HcState(x, pre_mix)
         rows = None  # the step rows the decoder half runs, when the replay compacts them
         saved_counts = attn_metadata.all_rank_num_tokens
+        mode = csa2_remote_tail_mode(attn_metadata)
         try:
             for i, layer in enumerate(self.layers):
+                if mode is not None and i == self.decoder_replay_split:
+                    if mode == SOURCE:
+                        out = self._finish_source(layer, st, ctx)
+                        break
+                    st, ctx = self._enter_remote_tail(layer, st, ctx, attn_metadata)
                 if plan is not None and i == self.decoder_replay_split:
                     st, ctx, rows = self._enter_decoder(layer, st, ctx, plan, attn_metadata)
+                    if image is not None and rows is not None:
+                        image = image.index_select(0, rows)
                     if (
                         rows is not None and rows.numel() == 0
                     ):  # no row of the step runs the decoder half (every rank holds the same rows: no peer to join)
@@ -1601,7 +1682,7 @@ class ModelingV2Core(DecoderModel):
                         break
                 for project in projections.get(i, ()):
                     project()
-                st = layer(st, ctx, attn_metadata, engram, spec_metadata, rows)
+                st = layer(st, ctx, attn_metadata, engram, spec_metadata, rows, image)
             else:
                 out = self._close(st)
         finally:
@@ -1619,12 +1700,41 @@ class ModelingV2Core(DecoderModel):
         closed = self.layers[-1].fused_close(st, self.norm)
         if closed is not None:
             return closed
+        x = self._resolve(st)
+        h = hc_pre(x, st.pre_mix)
+        return flashinfer_rmsnorm(h, self.norm, self.norm_eps)
+
+    def _resolve(self, st: _HcState) -> torch.Tensor:
+        """The stream materialized (a deferred FFN post update applied)."""
         st.wait_coefficients()
         x = st.residual
         if st.deferred:
             x = hc_post_mapping(st.reduced_x_prev(), x, st.post, st.comb)
-        h = hc_pre(x, st.pre_mix)
-        return flashinfer_rmsnorm(h, self.norm, self.norm_eps)
+        return x
+
+    def _finish_source(self, layer, st: _HcState, ctx: StepCtx) -> torch.Tensor:
+        """A remote-tail source at the replay boundary: publish GLOBAL KV and index keys, return collapsed stream."""
+        x = self._resolve(st)
+        if x.shape[0] == 0:
+            return x.new_empty(0, x.shape[-1])
+        collapsed = hc_collapse(x, st.pre_mix) if x.is_contiguous() else hc_pre(x, st.pre_mix)
+        if not ctx.paged:
+            layer.attn.publish_global(
+                flashinfer_rmsnorm(collapsed, layer.attn_norm, layer.norm_eps), ctx
+            )
+        return collapsed
+
+    def _enter_remote_tail(self, layer, st: _HcState, ctx: StepCtx, attn_metadata):
+        """A remote-tail destination at the replay boundary: publish GLOBAL rows and apply per-request SWA floors."""
+        x = self._resolve(st)
+        layer.publish_global(x, st.pre_mix, ctx)
+        floors = csa2_remote_tail_floors(
+            list(attn_metadata.csa2_remote_tail_starts), int(attn_metadata.num_contexts), ctx.nreq
+        )
+        floors = maybe_pin_memory(floors).to(x.device, non_blocking=True)
+        if ctx.floor is not None:
+            floors = torch.maximum(ctx.floor, floors)
+        return _HcState(x, st.pre_mix), dataclasses.replace(ctx, published=True, floor=floors)
 
     def _enter_decoder(self, layer, st: _HcState, ctx: StepCtx, plan, attn_metadata):
         """The bounded-replay boundary, stock's `_enter_bounded_replay`: the decoder row counts (under attention DP,
@@ -1677,7 +1787,9 @@ class ModelingV2Core(DecoderModel):
         )  # fmt: skip
         return _HcState(x, pre_mix), dctx, rows
 
-    def _prologue(self, step: "_Step", input_ids: torch.Tensor):
+    def _prologue(
+        self, step: "_Step", input_ids: torch.Tensor, embeds: Optional[torch.Tensor] = None
+    ):
         """The step's embedding and stacked residual `[n, hc, d]`, and layer 0's `pre_mix` `[n, hc]`. A marked uniform
         step (`hash_positions` is not `positions`) launches the embedding and the stack on the prologue stream from the
         mark (the built-in `_PrologueFork`) and returns the done event the model stream joins before layer 0;
@@ -1687,8 +1799,8 @@ class ModelingV2Core(DecoderModel):
         if pre_mix is None:
             pre_mix = torch.zeros(n, self.hc, dtype=torch.float32, device=input_ids.device)
             pre_mix[:, 0] = 1.0
-        if step.hash_positions is step.positions:
-            h = token_embedding(self.embed_tokens, input_ids)
+        if embeds is not None or step.hash_positions is step.positions:
+            h = token_embedding(self.embed_tokens, input_ids) if embeds is None else embeds
             return h.unsqueeze(1).repeat(1, self.hc, 1), pre_mix, None
         stream = self._prologue_stream
         stream.wait_event(self._prologue_start)
@@ -1868,6 +1980,7 @@ def _context_spans(step: "_Step", attn_metadata) -> list:
     return (torch.stack([step.positions[b - 1] for _, b in step.bounds]).long() + 1).tolist()
 
 
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class PrefillTarget:
     """The general case: context rows (chunks), a mixed batch, or any step too wide for the paged indexer."""
 
@@ -1881,6 +1994,7 @@ class PrefillTarget:
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget:
     """Generation-only steps: lengths stay on the device (CUDA-graph safe), paged indexer kernel."""
 
@@ -1894,17 +2008,20 @@ class DecodeTarget:
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in model's step-loop hooks (`step_hooks`), the speculative set when DSpark runs."""
         return step_hooks(getattr(self, "spec_config", None))
 
     def __init__(self, model_config: ModelConfig):
-        model_config = text_model_config(model_config)
         # what routing declines (`limits.tep8_refused`), for a construction routing did not see: `auto` then falls back
         refused = tep8_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 tep8 target does not implement: {'; '.join(refused)}")
+        model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         assert cfg is not None
         # The inherited shell builds the DSpark draft model and its worker from
@@ -1931,13 +2048,12 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         ):
             required = spec_metadata._requires_all_context_logits
         kwargs["all_token_states_required"] = required
-        refuse_image_step(kwargs.get("multimodal_params"))
+        refuse_image_step(kwargs.get("multimodal_params"), self.model.serves_images)
         return super().forward(*args, return_context_logits=return_context_logits, **kwargs)
 
     def validate_request(self, request) -> None:
-        """Engine hook at admission: this target serves text only, so a context request with image input is refused
-        (`image_input.refuse_image_request`)."""
-        refuse_image_request(request)
+        """Engine hook at admission: a context request with image input needs the image model in front."""
+        refuse_image_request(request, self.model.serves_images)
 
     def prepare_adp_inputs(
         self, attn_metadata, *, all_token_states_required: bool, requests=None
@@ -1971,3 +2087,10 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     def post_load_weights(self) -> None:
         super().post_load_weights()
         self.model.post_load()
+
+
+class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images(DeepseekV41ImageModel):
+    """Image + text requests on the tep8 target: the family's image encoder in front of
+    `ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2` (`vision/image_model.py`)."""
+
+    TEXT_TARGET = ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2

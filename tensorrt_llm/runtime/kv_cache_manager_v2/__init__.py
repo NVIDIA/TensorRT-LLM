@@ -85,6 +85,7 @@ CacheTier = _cpp.CacheTier
 # Level table: storage format ID per cache level (0 = NATIVE_FORMAT, 1..K = compressed formats).
 NATIVE_FORMAT = _cpp.NATIVE_FORMAT
 LevelConversion = _cpp.LevelConversion
+LevelQuotaPolicy = _cpp.LevelQuotaPolicy
 # Transition matrix (who may take each ordered pair of levels) and the general transfer of an algorithm.
 TransitionKind = _cpp.TransitionKind
 VirtualLevelLayout = _cpp.VirtualLevelLayout
@@ -157,6 +158,7 @@ class _KVCacheManagerConfigFieldSpec:
     level_formats: object = None
     transition_cells: object = None
     level_skipped_layer_groups: object = None
+    level_quota_policy: object = None
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -284,6 +286,7 @@ __all__ = [
     "KVCacheManager",
     "KVCacheManagerConfig",
     "LevelConversion",
+    "LevelQuotaPolicy",
     "TransitionKind",
     "BlockTransferStatus",
     "VirtualLevelLayout",

@@ -741,7 +741,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     TLLM_LOG_INFO(
                         "KVCacheManagerV2: level 0 reserves %zu bytes for layer groups never read in place; "
                         "remaining %zu compressible bytes split hot=%zu / compressed_gpu=%zu",
-                        nonReadBytes, compressibleBudget, newHotQuota, newReadQuota);
+                        nonReadBytes, compressibleBudget, newHotQuota - nonReadBytes, newReadQuota);
                 }
             }
             size_t const curHot = roundUp(cacheTierQuota(hotTierConfig), gpuGranularity);
@@ -752,9 +752,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 assignedReadTotal -= moved;
                 distributeReadQuota(assignedReadTotal);
                 TLLM_LOG_INFO(
-                    "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place: "
-                    "%zu bytes of compressed GPU quota move to level 0",
-                    moved);
+                    "KVCacheManagerV2: level 0 minimum slot requirements need %zu bytes, current quota %zu bytes; "
+                    "moving %zu bytes from compressed GPU levels",
+                    needed, curHot, moved);
             }
         }
     }

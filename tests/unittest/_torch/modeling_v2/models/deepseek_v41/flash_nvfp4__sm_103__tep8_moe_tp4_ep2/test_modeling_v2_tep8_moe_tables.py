@@ -28,16 +28,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "moe"))  # _fp4_moe
 from _v41_util import DEV, gen_for  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.moe.dsv4_route_tables import (  # noqa: E402,E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (  # noqa: E402
+    dsv4_route_nvfp4_quant,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_tables import (  # noqa: E402,E501
     dsv4_route_nvfp4_quant_tables,
     dsv4_route_tables,
     dynamic_ep_applies,
     fp4_moe_runner_tables,
     routing_table_max_ctas,
     table_permutation,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (  # noqa: E402
-    dsv4_route_nvfp4_quant,
 )
 
 pytestmark = pytest.mark.skipif(

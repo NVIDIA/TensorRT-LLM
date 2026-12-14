@@ -94,8 +94,15 @@ class LevelConversion(enum.Enum):
 
     RAW_COPY = 0  # same format on both sides
     ENCODE = 1  # level 0 -> format f below it (lossless pack for f=0, registered codec for f>0)
-    DECODE = 2  # format f below level 0 -> level 0 (lossless unpack for f=0, registered codec for f>0)
+    DECODE = (
+        2  # format f below level 0 -> level 0 (lossless unpack for f=0, registered codec for f>0)
+    )
     UNSUPPORTED = 3  # between two different formats below level 0: refused
+
+class LevelQuotaPolicy(enum.Enum):
+    """Policy for redistributing physical quota between cache levels after construction."""
+
+    FIXED = 0  # quotas stay fixed after construction (explicit suspended-cache resize remains available)
 
 class TransitionKind(enum.Enum):
     """Who may take an ordered pair of cache levels (one entry of the transition matrix)."""
@@ -171,11 +178,16 @@ CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 
 class MmItemContext:
-    def __init__(self, digest: bytes, uuid: str | None = None) -> None: ...
+    def __init__(
+        self, digest: bytes, uuid: str | None = None, prompt_embed: bool = False
+    ) -> None: ...
     @property
     def digest(self) -> bytes: ...
     @property
     def uuid(self) -> str | None: ...
+    # Keys a prompt-embedding row: hashed like any digest, but KV cache events treat it as text.
+    @property
+    def prompt_embed(self) -> bool: ...
 
 TokenIdExt = Union[TokenId, bytes, MmItemContext]
 
@@ -675,24 +687,21 @@ class KVCacheManagerConfig:
     # Rounds each match candidate down to a multiple of this; must divide
     # tokens_per_block. 1 keeps token-granular reuse.
     reuse_match_alignment: int = 1
-    # Level table: the precision of each entry of cache_tiers, same length and order. Empty (default) = off:
-    # every level below the first uses the one cold-page codec of the manager, as before. When set: entry 0 is
-    # HIGH; a hardware group (GPU, host, disk; in this order) holds at most one HIGH level followed by one LOW
-    # level; HIGH levels below the first store pages losslessly; LOW levels store what the cold-page codec
-    # produces (a LOW level needs a codec, and a codec needs a LOW level: ValueError otherwise). The LOW level of
-    # the GPU group is read in place (``_KVCache.get_first_read_in_place_page_indices``).
+    # Virtual level formats matching cache_tiers in length and order. Empty (default) disables the level table.
+    # When set: entry 0 is native format (0); deeper format-0 levels store pages losslessly; format f > 0 uses
+    # configured codec f - 1. Any number of distinct formats may coexist per hardware tier (ordered GPU, host, disk).
+    # Non-zero formats on GPU are read in place (see _KVCache.get_level_page_indices).
     level_formats: list[int] = ...
-    # The cells of the transition matrix a method defines, (src_level, dst_level, kind), applied in order on top
-    # of the base default (needs level_precisions). Empty = the base default alone, which is valid only for a
-    # list without a LOW level. PRESSURE / BOTH makes dst the level the pages of src fall into (the cell that was
-    # the successor is no longer defined); taking it away from that level leaves src without one. PAGE_PRESSURE
-    # adds a pressure destination that only a page that names it takes (set_block_eviction_target).
+    # Method-defined transition matrix entries (src_level, dst_level, kind) layered over the base default (requires
+    # level_formats). PRESSURE / BOTH sets the eviction successor for src_level; PAGE_PRESSURE adds an alternate
+    # pressure destination taken by pages marked via set_block_eviction_target() or by layer groups that have no
+    # slots at the default successor.
     transition_cells: list[tuple[int, int, TransitionKind]] = ...
-    # Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
-    # (the level's bytes go to its other groups) and their pages evicted from a level above pass on to the next
-    # level of the chain. Empty (default), or one list per tier with an empty first list; layer groups that share
-    # a pool group at that level are listed together. The sizing of every other level is unchanged.
+    # Per cache tier, layer groups that allocate no slots at that level and pass through on eviction. Empty (default)
+    # or one list per tier with an empty first list.
     level_skipped_layer_groups: list[list[int]] = ...
+    # Policy for redistributing physical quota between cache levels after construction (FIXED only).
+    level_quota_policy: LevelQuotaPolicy = ...
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -978,31 +987,28 @@ class _KVCache:
         beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
         valid_only: bool = False,
     ) -> Iterator[int]: ...
+    def get_level_page_indices(
+        self,
+        level: CacheLevel,
+        layer_group_id: LayerGroupId,
+        beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
+    ) -> list[int]:
+        """Slot indices of blocks currently locked at GPU cache level ``level``; -1 for all other blocks."""
+        ...
+
     def get_first_read_in_place_page_indices(
         self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
     ) -> list[int]:
-        """Slot indices, at the read-in-place cache level, of the blocks this request reads there.
-
-        -1 for every other block. Those blocks have no hot page: their base page index is -1.
-        """
+        """Convenience wrapper returning ``get_level_page_indices()`` for the first compressed GPU level."""
         ...
 
     def set_block_eviction_target(
         self,
         blocks: list[int],
-        level: CacheLevel | None,
+        target_level: CacheLevel | None,
         layer_group_ids: list[LayerGroupId] | None = None,
     ) -> int:
-        """Write the pressure target of the pages of these blocks.
-
-        The pressure target is the level such a page goes to when memory pressure takes it out of the level it is
-        in, instead of that level's successor. ``level=None`` clears it. A page takes the target only when the
-        transition matrix has a pressure entry (PRESSURE, BOTH or PAGE_PRESSURE) from the page's own level to
-        ``level`` and its layer group has slots there; other pages are left as they are. The mark stays through
-        suspend / resume, the commit of the block and every move that keeps the precision; a move that changes the
-        precision clears it. Nothing moves. Returns the number of pages changed. IndexError: no such level or layer
-        group; ValueError: no row of the matrix has a pressure entry into ``level``.
-        """
+        """Override the eviction target level for the named blocks without moving data (None restores default)."""
         ...
 
     def resize_with_incoming_blocks(
@@ -1010,23 +1016,9 @@ class _KVCache:
         capacity: int | None,
         history_length: int | None,
         incoming_blocks: Sequence[Sequence[int]],
+        dst_level: CacheLevel | None = None,
     ) -> bool:
-        """``resize(capacity, history_length)`` for a request whose blocks arrive from a peer.
-
-        Used on the generation side of disaggregated serving. ``in_place_blocks[layer_group_id]``: the block
-        ordinals, strictly ascending, whose page of that layer group arrives in the format of the read-in-place
-        level (the list may be shorter than the number of layer groups; with nothing named this is ``resize``). A
-        named page is reserved at the read-in-place level: uncommitted, locked by this request, no bytes yet, never
-        a slot at level 0 (its base page index is -1, ``get_first_read_in_place_page_indices`` has its slot, ``get_page_info``
-        shows ``level`` = the read-in-place level and ``committed`` False). It stays through suspend / resume,
-        ``commit`` makes it an ordinary committed page at the same level, ``close`` releases it. Each level is asked
-        for its own pages only and makes room with its own eviction. A named block is a full block inside
-        ``history_length`` that the request has not committed, of a layer group read in place; the block a prefix
-        match ended in may be named: its private level-0 copy is given up and ``num_committed_tokens`` goes back to
-        the block boundary. Returns False when a level has no room: nothing changed. ``ValueError`` /
-        ``IndexError``: a block or layer group that cannot be named; ``LogicError``: no read-in-place level, a
-        request that is not active, is in a Batch, has more than one beam or has SWA scratch reuse on.
-        """
+        """Disaggregated-decode variant of ``resize()`` reserving incoming compressed blocks at ``dst_level``."""
         ...
 
     def get_page_info(self, layer_group_id: LayerGroupId, beam_index: int = 0) -> dict[str, Any]:
@@ -2101,12 +2093,16 @@ class KVCacheManager:
         """The GPU cache level whose committed attention pages requests read where they are, or None."""
         ...
 
-    def get_in_place_pool_base_address(self, layer_group_id: LayerGroupId) -> MemAddress:
-        """Address of slot 0 of the read-in-place level's pool for a layer group (raises without such a level)."""
+    def get_in_place_pool_base_address(
+        self, layer_group_id: LayerGroupId, level: CacheLevel | None = None
+    ) -> MemAddress:
+        """Address of slot 0 of a read-in-place GPU pool (defaults to first in-place level)."""
         ...
 
-    def get_in_place_page_bytes(self, layer_group_id: LayerGroupId) -> int:
-        """Bytes of one page (the codec's cold-page blob of one block) at the read-in-place level."""
+    def get_in_place_page_bytes(
+        self, layer_group_id: LayerGroupId, level: CacheLevel | None = None
+    ) -> int:
+        """Bytes of one page at a read-in-place GPU level (defaults to first in-place level)."""
         ...
 
     def holds_layer_group(self, level: CacheLevel, layer_group_id: LayerGroupId) -> bool:
@@ -2132,15 +2128,15 @@ class KVCacheManager:
         ...
 
     def migration_op(self, src_level: CacheLevel, dst_level: CacheLevel) -> LevelConversion:
-        """What moving a page from src_level to dst_level does to its bytes."""
+        """Byte transformation applied when moving a page from src_level to dst_level."""
         ...
 
     def can_convert(self, src_level: CacheLevel, dst_level: CacheLevel) -> bool:
-        """False only between two different formats below level 0."""
+        """False only for cross-format moves between two non-level-0 levels."""
         ...
 
     def eviction_successor(self, level: CacheLevel) -> CacheLevel | None:
-        """The level the pages evicted from this level fall into, or None when they are dropped."""
+        """Default eviction successor of this level, or None when there is no default successor."""
         ...
 
     def pressure_target(self, level: CacheLevel, layer_group_id: LayerGroupId) -> int | None:
@@ -2155,7 +2151,7 @@ class KVCacheManager:
         ...
 
     def device_level_moves(self) -> tuple[int, int]:
-        """(demoted, promoted): pages moved GPU high -> GPU low and GPU low -> GPU high since construction.
+        """(demoted, promoted): pages moved to deeper vs shallower GPU cache levels since construction.
 
         Neither offloads nor onboards. Always (0, 0) without a level table.
         """
@@ -2206,7 +2202,7 @@ class KVCacheManager:
         self,
         reuse_scope: ReuseScope,
         input_tokens: Any,
-        level: CacheLevel | None,
+        target_level: CacheLevel | None,
         layer_group_ids: list[LayerGroupId] | None = None,
     ) -> int:
         """``_KVCache.set_block_eviction_target`` for the pages of the reuse tree along the match of a prompt."""
@@ -2285,6 +2281,9 @@ class KVCacheManager:
     def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
+    def set_gil_fast_path(self, enabled: bool) -> None: ...
+    @property
+    def gil_fast_path(self) -> bool: ...
     def get_life_cycle_pool_group_indices(
         self, cache_level: CacheLevel = ...
     ) -> list[PoolGroupIndex]: ...
@@ -2379,6 +2378,128 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
+    def set_host_drop_hook(
+        self, callback: Callable[[list[tuple[bytes, int, int, int, int]]], None] | None
+    ) -> None:
+        """Hand the committed pages the last host-memory level drops to `callback`; None removes it.
+
+        `callback` gets one list per drop, of `(key, life_cycle, num_tokens, address, bytes)`
+        tuples: the radix block key, the page's life cycle, the tokens it holds, and the host
+        address and size in bytes of its cold-page form. `address` is valid only during the call.
+
+        The hook runs synchronously on the evicting thread, inside eviction and under the
+        manager's exclusive lock, and delays the eviction for as long as it runs. It must not
+        call the manager: `set_host_drop_hook()` and `host_drop_ring()` raise if called from it,
+        and other methods are not guarded. An exception it raises is logged and
+        counted in `host_drop_stats()["errors"]`, and eviction goes on. `shutdown()` removes the
+        hook; until then the manager holds a reference to `callback`, so a hook that refers back
+        to its owner keeps both alive. Ignored once `host_drop_ring()` is set up.
+        """
+        ...
+    def host_drop_ring(
+        self,
+        ring_bytes: int,
+        prefer_kernel: bool = True,
+        lossless: bool = False,
+        lossless_max_wait_s: float = 2.0,
+        lossless_chunk: int = 64,
+    ) -> tuple[int, int, int, bool]:
+        """Set up the pinned ring the last host-memory level copies its drops into.
+
+        Returns `(address, slot_bytes, num_slots, kernel_copy)`. The ring holds as many slots as
+        fit in `ring_bytes`, but never fewer than 16: `host_drop_ring(0)`, or any size under 16
+        slots, still allocates 16, so the ring can exceed `ring_bytes`. From then on the hook is
+        no longer called: each dropped committed page is copied into a free slot on a dedicated
+        stream, and the consumer gets it from `drain_host_drops()`. A page that finds no free
+        slot is dropped without a hand-off and counted in `ring_full`.
+
+        With `lossless`, capacity eviction waits for released slots instead, `lossless_chunk` at
+        a time. All waits share a budget: within any interval of twice `lossless_max_wait_s`
+        (finite, in (0, 60]), they total at most `lossless_max_wait_s`; while it is spent, pages
+        are dropped without waiting. The wait holds the manager's exclusive lock and releases the
+        GIL. Forced eviction (resize, defragmentation) and pages destroyed outside eviction never
+        wait, and can still count in `ring_full` with budget left.
+
+        `prefer_kernel=False` forces the host-callback copy; `kernel_copy` says which one runs.
+        A repeated call must pass the same arguments and returns the same ring. Must not be
+        called from inside a manager callback.
+
+        At `shutdown()` the ring closes: `drain_host_drops()` returns nothing more, records not
+        yet drained move from `handed` to `ring_full`, and shutdown waits up to 5 s for every
+        drained slot to be released. If some are still held, the ring is leaked rather than
+        freed under a reader. Releasing a drained slot after that is a no-op, so a consumer
+        should release what it holds and stop draining before shutting the manager down.
+        """
+        ...
+    def drain_host_drops(self, max_records: int = 4096) -> list[tuple[bytes, int, int, int, int]]:
+        """Ring records whose copies completed, oldest first: `(key, life_cycle, num_tokens, slot, bytes)`.
+
+        Slot `slot` of the ring holds the page's `bytes` bytes until it is released.
+        `max_records` is a soft cap: a batch is never split, so one call may return more. Runs on
+        any thread, without the manager's lock, and never waits for it. Empty once the ring is
+        closed or the manager is poisoned.
+
+        Between this call and `release_host_drop_slots()` the consumer must not take the
+        manager's lock or call a manager method that does, since an evicting thread may hold it
+        while waiting for slots. That includes finalizers: dropping the last reference to an
+        open `KVCacheManager`-owned object such as an unclosed `_KVCache` or a
+        `PlannedDropHandle` takes the lock, and a garbage-collection pass on the consumer thread
+        can run one. Closed caches do not take it.
+        """
+        ...
+    def release_host_drop_slots(self, slots: Sequence[int]) -> None:
+        """Return drained ring slots once their contents are consumed.
+
+        Each slot must have come from `drain_host_drops()` and is released once; otherwise the
+        call raises and releases none of `slots`. Once the ring is closed, drained slots are
+        released and anything else is ignored. Runs without the manager's lock.
+        """
+        ...
+    def host_drop_stats(self) -> dict[str, int]:
+        """Cumulative hand-off counters, in pages. Lock-free.
+
+        Keys: `handed`, `ring_full`, `errors`, and for a lossless ring `waits`, `wait_ns` and
+        `timeouts`.
+        """
+        ...
+    def cold_page_bytes(self, layer_group_id: int) -> int:
+        """Bytes of one page of the layer group as the cold-page codec encodes it; 0 if unknown."""
+        ...
+    def cold_page_index_location(self, layer_group_id: int) -> int:
+        """Where the codec reads page-index pairs: 0 host memory, 1 device memory, -1 unknown."""
+        ...
+    def encode_cold_pages(
+        self,
+        layer_group_id: int,
+        dst_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Encode hot pages with the cold-page codec into caller-owned memory.
+
+        ``page_indices`` addresses ``num_pages`` int32 ``(dst, src)`` pairs in the memory
+        ``cold_page_index_location`` names: ``src`` is a hot page slot, ``dst`` a slot at
+        ``dst_base``, ``cold_page_bytes`` wide. Lock-free (takes no API lock and touches no cache
+        level). Caller contract: serialize calls (codec is not reentrant), use only while the
+        manager has no cold tier of its own and never after ``shutdown()``, keep device index
+        arrays alive until ``cuda_stream`` completes, and pass only in-range indices (out-of-range
+        indices are undefined behavior).
+        """
+        ...
+    def decode_cold_pages(
+        self,
+        layer_group_id: int,
+        src_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Decode pages at ``src_base`` (``src`` slots) into hot page slots (``dst``).
+
+        Shares the same lock-free caller contract as ``encode_cold_pages``.
+        """
+        ...
     def clamp_max_seq_len_for_mem(self, batch_size: int, token_num_upper_bound: int) -> int: ...
     def is_read_in_place_layer_group(self, layer_group_id: LayerGroupId) -> bool:
         """Whether committed full pages of this layer group are read at the read-in-place level."""

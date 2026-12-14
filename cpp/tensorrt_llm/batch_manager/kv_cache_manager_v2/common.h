@@ -59,17 +59,15 @@ enum class CacheTier : int
     REMOTE = 3,
 };
 
-//! Precision class of a cache level (level table, virtualLevels.h). A page in a HIGH level holds exactly what the
-//! first level holds; a page in a LOW level holds what the cold-page codec given to the manager produced.
-enum class CachePrecision : int
-{
-    HIGH = 0,
-    LOW = 1,
-};
-inline constexpr size_t kNumCachePrecisions = 2;
+//! Storage format identifier of a cache level (virtualLevels.h). Format 0 (kNativeFormat) is the uncompressed/native
+//! representation (level 0 holds native multi-pool pages; deeper format-0 levels pack them losslessly). Formats
+//! 1, 2, ... identify arbitrary caller-defined compressed/transformed representations (e.g. NVFP4, 2-bit, TurboQuant,
+//! block-level compression), each backed by its registered cold-page codec.
+using CacheFormat = int;
+inline constexpr CacheFormat kNativeFormat = 0;
 
-//! The hardware a cache level sits on, derived from its CacheTier. With a level table, a group holds at most one
-//! HIGH level followed by one LOW level, and the groups come in this order.
+//! The hardware a cache level sits on, derived from its CacheTier. Hardware groups are ordered GPU, host, storage;
+//! a hardware group can hold any number of virtual levels with distinct CacheFormat values.
 enum class LevelMemory : int
 {
     GPU = 0,
@@ -84,11 +82,11 @@ constexpr LevelMemory levelMemoryOf(CacheTier tier) noexcept
                                       : LevelMemory::STORAGE;
 }
 
-//! A virtual level: a cache level with a precision, on the memory of its tier.
+//! A virtual level: a cache level with a storage format, on the memory of its tier.
 struct VirtualLevel
 {
     LevelMemory memory = LevelMemory::GPU;
-    CachePrecision precision = CachePrecision::HIGH;
+    CacheFormat format = kNativeFormat;
 };
 
 // PageIndexMode — how converted page indices relate to layers within a layer group.

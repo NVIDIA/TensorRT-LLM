@@ -98,6 +98,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from ... import cute_dsl_utils
 from ...build_pool import process_built
 from ...kernel_builder import KernelBuilder
 from .utils import TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents, griddepcontrol_wait
@@ -2829,13 +2830,22 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
 
 
 @functools.cache
+def _num_sms_for_device(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
 def _num_sms() -> int:
-    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return _num_sms_for_device(torch.cuda.current_device())
 
 
 @functools.cache
+def _max_active_clusters_for_device(device_index: int, cluster_size: int) -> int:
+    with cute_dsl_utils.ensure_cuda_context(device_index):
+        return utils.HardwareInfo(device_index).get_max_active_clusters(cluster_size)
+
+
 def _max_active_clusters(cluster_size: int) -> int:
-    return utils.HardwareInfo().get_max_active_clusters(cluster_size)
+    return _max_active_clusters_for_device(torch.cuda.current_device(), cluster_size)
 
 
 def mma_n_for(m: int) -> int:
@@ -3185,11 +3195,9 @@ def _device_capability(device_index: int) -> tuple:
 
 def _is_supported_device(device_index: int) -> bool:
     """SM100 / SM103; SM107 only with a Rubin-capable CuTe DSL."""
-    from ...cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
-
     capability = _device_capability(device_index)
     return capability in ((10, 0), (10, 3)) or (
-        capability == (10, 7) and IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        capability == (10, 7) and cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE
     )
 
 
@@ -3271,10 +3279,7 @@ def nvfp4_out_tactic(m: int, n: int, k: int) -> "LowMTactic | MidMTactic | None"
 
 
 @functools.cache
-def _rule_split(n: int, k: int, mid: bool) -> int:
-    """Cluster split-K of the low-M (``mid``: mid-M) kernel for an ``[N, K]`` weight without
-    measured tactics: the largest split whose clusters are all resident, whose grid stays
-    within the kernel's fraction of the SMs and whose CTAs keep its minimum K slice."""
+def _rule_split_for_device(device_index: int, n: int, k: int, mid: bool) -> int:
     kt_total = k // CTA_K
     n_tiles = _ceil_div(n, MMA_M)
     fraction, min_k_tiles = (
@@ -3292,8 +3297,23 @@ def _rule_split(n: int, k: int, mid: bool) -> int:
     return split
 
 
-@functools.cache
+def _rule_split(n: int, k: int, mid: bool) -> int:
+    """Cluster split-K of the low-M (``mid``: mid-M) kernel for an ``[N, K]`` weight without
+    measured tactics: the largest split whose clusters are all resident, whose grid stays
+    within the kernel's fraction of the SMs and whose CTAs keep its minimum K slice."""
+    return _rule_split_for_device(torch.cuda.current_device(), n, k, mid)
+
+
+_rule_split.cache_clear = _rule_split_for_device.cache_clear
+
+
 def default_tactic(m: int, n: int, k: int) -> LowMTactic:
+    """Deterministic low-M tactic for ``(M, N, K)``: measured table first, the rule otherwise."""
+    return _default_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _default_tactic_for_device(device_index: int, m: int, n: int, k: int) -> LowMTactic:
     """Deterministic low-M tactic for ``(M, N, K)``: measured table first, the rule otherwise."""
     mma_n = mma_n_for(m)
     tuned = _tables().low_m_tuned.get((_tile_n(n), k, mma_n))
@@ -3339,8 +3359,12 @@ def default_tactic(m: int, n: int, k: int) -> LowMTactic:
     return tactic
 
 
-@functools.cache
 def gated_tactic(m: int, n: int, k: int) -> LowMTactic:
+    return _gated_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _gated_tactic_for_device(device_index: int, m: int, n: int, k: int) -> LowMTactic:
     """:func:`default_tactic` with room for the gate ring: the activation ring (and with it the
     gate ring) shortened to whole quantization groups until the weight ring keeps the rule's
     minimum depth, and the weight ring shortened if it still does not fit.
@@ -3366,8 +3390,12 @@ def gated_tactic(m: int, n: int, k: int) -> LowMTactic:
     return best
 
 
-@functools.cache
 def _gated_tactic_fits(m: int, n: int, k: int) -> bool:
+    return _gated_tactic_fits_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _gated_tactic_fits_for_device(device_index: int, m: int, n: int, k: int) -> bool:
     try:
         gated_tactic(m, n, k)
     except ValueError:
@@ -3375,8 +3403,13 @@ def _gated_tactic_fits(m: int, n: int, k: int) -> bool:
     return True
 
 
-@functools.cache
 def default_mid_tactic(m: int, n: int, k: int) -> MidMTactic:
+    """Deterministic mid-M tactic: measured table first, the rule otherwise."""
+    return _default_mid_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _default_mid_tactic_for_device(device_index: int, m: int, n: int, k: int) -> MidMTactic:
     """Deterministic mid-M tactic: measured table first, the rule otherwise."""
     mma_n = mid_mma_n_for(m)
     tables = _tables()
@@ -3582,8 +3615,14 @@ def _run_mid(x, w, w_scale, out, tactic: MidMTactic, use_pdl: bool, nvfp4=None) 
 _PQ_MIN_A_STAGES = 6
 
 
-@functools.cache
 def default_prequantized_tactic(m: int, n: int, k: int) -> MidMTactic:
+    return _default_prequantized_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _default_prequantized_tactic_for_device(
+    device_index: int, m: int, n: int, k: int
+) -> MidMTactic:
     """The low-M kernel's ``mma_n`` and split-K for ``(M, N, K)`` (same bits) and the deepest
     weight ring that fits next to the activation ring of the prequantized kernel. The activation
     ring holds every K tile of the CTA unless that leaves fewer than ``_PQ_MIN_A_STAGES`` weight

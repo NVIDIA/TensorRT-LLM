@@ -24,7 +24,7 @@ from torch import nn
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import env_switch, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -49,6 +49,43 @@ from .spec_tail_kernels import (
     store_context_latents,
 )
 from .vocab_parallel import VocabParallelHead, VocabShardedLogits
+
+
+def _block_counts_are_full_rows(draft_kv_cache_manager) -> bool:
+    """Whether every row of the draft block table counts full in ``_ctx_block_counts``.
+
+    ``KVCacheManagerV2.copy_batch_block_offsets`` fills the table with one
+    ``copyBatchBlockOffsetsToDevice`` launch, which writes ``BAD_PAGE_INDEX`` as
+    0 and every page as ``scale * index`` (kvCacheManagerV2Utils.cu), so no entry
+    is negative and every row's count is the table width. A subclass that
+    overrides the copy, or the per-layer page-table path, may leave placeholders
+    negative, so neither counts as full.
+    """
+    return (
+        isinstance(draft_kv_cache_manager, KVCacheManagerV2)
+        and type(draft_kv_cache_manager).copy_batch_block_offsets
+        is KVCacheManagerV2.copy_batch_block_offsets
+        and not getattr(draft_kv_cache_manager, "_use_per_layer_page_tables", True)
+    )
+
+
+def host_counted_block_width(attn_metadata) -> Optional[int]:
+    """Width of each row of ``draft_kv_cache_block_offsets`` that the drafter's refresh counts, when the host can
+    tell; else None.
+
+    ``_refresh_ctx_block_tables`` counts one past the last entry ``>= 0`` in each row. When the draft manager's copy
+    leaves no negative entry (``_block_counts_are_full_rows``) and the host and device rows have equal width, that
+    count is the row width. Any other writer returns None, where only the device knows the count.
+    """
+    offsets = getattr(attn_metadata, "draft_kv_cache_block_offsets", None)
+    manager = getattr(attn_metadata, "draft_kv_cache_manager", None)
+    if offsets is None or not _block_counts_are_full_rows(manager):
+        return None
+    host = getattr(manager, "host_kv_cache_block_offsets", None)
+    if host is None or host.dim() != 4 or offsets.dim() != 4 or host.size(-1) != offsets.size(-1):
+        return None
+    return int(offsets.size(-1))
+
 
 # Backends that keep the draft's private context K/V in a paged HND pool.
 # They share the pool layout, page table and paged append op
@@ -737,6 +774,8 @@ class DFlashSpecMetadata(SpecMetadata):
                     position = int(self.host_position_ids[row_starts[row]])
                     worker._seed_generation_slot(slot, position, updates, bases)
             worker._write_ctx_len(updates, bases)
+            if self.is_cuda_graph and self.is_warmup and worker._ctx_unified_cache:
+                worker._reseed_warmup_generation_slots(self)
 
             # Route unknown request IDs (cuda graph padding or warmup dummies)
             # to dummy slot to avoid corrupting real request's context. A
@@ -879,11 +918,32 @@ class DFlashWorker(SpecWorkerBase):
     # preparation that reads _ctx_block_tables directly sets it False and
     # numbers every slot from 0.
     _ctx_reads_rebased_view = True
+    # Whether the context store builds its per-row allocation on the host where the host knows it
+    # (enable_host_ctx_alloc, called by the model that owns the worker). Off, it is read back from the device.
+    _host_ctx_alloc_enabled = False
     # Whether the bound draft pool releases pages behind a sliding window, and
     # how many tokens it keeps below each window (kv_cache_manager_v2's
     # draft_slot_trail_tokens). Set in _lazy_init_ctx_buffers.
     _ctx_pool_windowed = False
     _ctx_pool_trail = 0
+
+    # A model's opt-ins (the enable_* methods): lean glue, and its one-launch
+    # replacements of stock steps (None keeps the stock lines). Class-level so
+    # workers built without __init__ take the stock lines.
+    _lean_glue = False
+    _fused_ctx_store = None
+    _fused_prefill_store = None
+    _fused_block_refresh = None
+    _fused_drafter_inputs = None
+    _fused_ctx_advance = None
+    _fused_kv_rewind = None
+    # The arming model's log tag while its fused store / advance take the int32 accept counts (None: int64).
+    _int32_accept_counts = None
+    # Width of the draft block table last decoded, and whether every row of
+    # it counts full (see _ctx_alloc_tokens): then the per-request allocation
+    # the prefill store caps at is known on the host, with no device sync.
+    _ctx_table_width = 0
+    _ctx_counts_full_row = False
 
     def __init__(
         self,
@@ -1379,6 +1439,7 @@ class DFlashWorker(SpecWorkerBase):
             0, (num_slots + 1) * max_blocks, max_blocks, dtype=torch.int32, device="cuda"
         )
         self._ctx_block_counts = torch.zeros(num_slots, dtype=torch.long, device="cuda")
+        self._ctx_counts_full_row = _block_counts_are_full_rows(mgr)
         logger.info(
             f"DFlash: ctx block tables {tuple(self._ctx_block_tables.shape)}, "
             f"pool_idx={self._ctx_pool_idx}, divisor={self._ctx_block_divisor}, "
@@ -1429,6 +1490,25 @@ class DFlashWorker(SpecWorkerBase):
         # is taken before the clamp erases the placeholders; it is informative
         # only on the python V2 backend, the cpp one already mapped
         # BAD_PAGE_INDEX to 0.
+        self._ctx_table_width = int(src.shape[-1])
+        # A target's one-launch refresh (enable_fused_block_refresh) is taken
+        # only where every row counts full (_block_counts_are_full_rows): its
+        # count of entries >= 0 is then the extent decode_draft_block_table
+        # writes, and no per-layer block offset applies.
+        if (
+            self._fused_block_refresh is not None
+            and self._ctx_counts_full_row
+            and self._ctx_block_offset == 0
+            and self._fused_block_refresh(
+                src,
+                self._ctx_pool_idx,
+                num_seqs,
+                self._ctx_block_divisor,
+                self._ctx_block_tables,
+                self._ctx_block_counts,
+            )
+        ):
+            return True
         decode_draft_block_table(
             src[self._ctx_pool_idx, :num_seqs, 0],
             self._ctx_block_divisor,
@@ -1462,6 +1542,9 @@ class DFlashWorker(SpecWorkerBase):
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
     ):
         self._validate_draft_attention_backend(draft_model)
+        # Read before any fallback below drops the manager: the scheduler pairs
+        # the two pools on this flag whatever the drafter ends up reading.
+        joins_reuse = bool(getattr(draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False))
         self._ctx_unified_cache = self._reads_shared_manager_offsets(
             draft_kv_cache_manager, attn_metadata
         )
@@ -1516,6 +1599,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables_read = None
         self._ctx_block_counts = None
         self._paged_latent_prepare = False
+        self._ctx_reuse_addressable = False
 
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
         # max_position_embeddings does not: K3's drafter advertises 1048576,
@@ -1735,22 +1819,11 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_v_buf = (
                 torch.zeros(kv_shape, dtype=dtype, device="cuda") if kv_factor == 2 else None
             )
+        # Marked inited only once the check passes, so a forward that survives
+        # the error repeats it rather than serving unreadable prefixes.
+        self._check_ctx_reuse_addressable(joins_reuse)
         self._ctx_buf_inited = True
-
-        joint_fallback = not self._ctx_reuse_addressable and getattr(
-            draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False
-        )
-        if joint_fallback:
-            # Every fallback above (shape mismatch, stride mismatch, pool layer
-            # count) logs its own reason and then costs only memory -- except
-            # this one, where the scheduler goes on matching prefixes the
-            # drafter can no longer read. Silent, and it looks exactly like the
-            # unpaired build in every metric but acceptance length.
-            logger.warning(
-                "DFlash: the draft KV cache manager joins block reuse but the drafter "
-                "fell back to a private ctx arena, so a reused prefix's drafter K/V "
-                "stays unreachable and acceptance length drops as if unpaired."
-            )
+        joint_fallback = not self._ctx_reuse_addressable and joins_reuse
         self._report_prefix_reuse(cache_manager, joint_fallback)
 
         logger.info(
@@ -1816,6 +1889,37 @@ class DFlashWorker(SpecWorkerBase):
             f"{name}: KV-cache block reuse is on and {why}: {loss}",
             key="dflash_prefix_reuse_report",
         )
+
+    def _check_ctx_reuse_addressable(self, joins_reuse: bool) -> None:
+        """Flag a drafter that cannot read a reused prefix's K/V from its paired pool.
+
+        Every fallback in _lazy_init_ctx_buffers (no draft block offsets, shape
+        or stride mismatch, pool layer count) logs its own reason and then costs
+        only memory -- except under a paired draft pool, where the scheduler
+        goes on matching prefixes the drafter can no longer read. That shows in
+        no metric but acceptance length, so helix context parallelism raises
+        rather than serve at a silently lower acceptance rate.
+        """
+        if self._ctx_reuse_addressable or not joins_reuse:
+            return
+        message = (
+            f"{type(self).__name__}: the draft KV cache manager joins block reuse but "
+            "the drafter fell back to a private ctx arena, so a reused prefix's "
+            "drafter K/V stays unreachable and acceptance length drops as if unpaired."
+        )
+        # The worker gets the mapping repurpose_helix_cp_to_tp() returns, which
+        # drops cp_size to 1 and keeps the Helix CP size in helix_repurposed_cp_size.
+        if self.mapping is not None and (
+            self.mapping.has_cp_helix() or self.mapping.helix_repurposed_cp_size > 1
+        ):
+            raise ValueError(
+                f"{message} Helix context parallelism with block reuse needs the drafter "
+                "to read the draft KV cache manager's pool, but it fell back to a private "
+                f"context arena (attention backend {self._dflash_attention_backend}; any "
+                "fallback reason is logged above). Set kv_cache_config.enable_block_reuse=False "
+                "to run without reuse."
+            )
+        logger.warning(message)
 
     def _ctx_paged_index_args(self):
         """(kv_indices, kv_indptr) for the append op, and what ``rows`` means.
@@ -1975,11 +2079,233 @@ class DFlashWorker(SpecWorkerBase):
             clear(slot)
         return self._req_to_slot[req_id]
 
+    # MV2-EXCEPTION(op): DFlashWorker.enable_* (window-capped decode, fused AR + norm, fc split, lean glue, fused
+    # context store / prefill store / context advance, int32 accept counts, forward indices, QK norm + RoPE (+ append),
+    # attention PDL, drafter inputs, KV rewind, block refresh) - the M3.1 targets' DSpark workers turn their family's
+    # fused drafter ops on through these per-instance methods at load; the shared worker and drafter have no protected
+    # method around each stock site that a model-owned subclass could override. A worker that calls none keeps every
+    # stock path.
+    def enable_window_capped_decode(self, draft_model, max_batch: int) -> None:
+        """Bound the drafter's windowed block decode max_seq_len by the window (batches of at most ``max_batch``
+        requests; 0 = off, the default). See DFlashForCausalLM._decode_max_seq_len."""
+        if hasattr(draft_model, "_dflash_window_cap_max_batch"):
+            draft_model._dflash_window_cap_max_batch = int(max_batch)
+
+    def enable_fused_ar_norm(self, draft_model, enabled: bool = True) -> bool:
+        """Fuse each drafter layer's row-parallel all-reduce (o_proj, down_proj) with the add + RMSNorm after it. Off
+        by default. Returns whether it is on: it needs a TP group, no block convolutions, plain (non-Gemma) RMSNorms and
+        Linears that own their all-reduce."""
+        if not hasattr(draft_model, "_dflash_fused_ar_norm"):
+            return False
+        draft_model._dflash_fused_ar_norm = False
+        model = getattr(draft_model, "model", None)
+        layers = list(getattr(model, "layers", []) or [])
+        if (
+            not enabled
+            or self.mapping.tp_size <= 1
+            or not layers
+            or getattr(draft_model, "has_block_conv", False)
+        ):
+            return False
+        norms = [model.norm] + [
+            n for layer in layers for n in (layer.input_layernorm, layer.post_attention_layernorm)
+        ]
+        linears = [m for layer in layers for m in (layer.self_attn.o_proj, layer.mlp.down_proj)]
+        if any(getattr(n, "use_gemma", False) or getattr(n, "weight", None) is None for n in norms):
+            return False
+        if any(getattr(m, "all_reduce", None) is None for m in linears):
+            return False
+        draft_model._dflash_fused_ar_norm = True
+        return True
+
+    def enable_fused_ar_norm_op(self, draft_model, op) -> bool:
+        """Install a target's one-launch all-reduce + add + RMSNorm for the fused AR + norm (None, the default, keeps
+        each Linear's own fused all-reduce). Only while the fused AR + norm is on (enable_fused_ar_norm).
+
+        ``op(partial, residual, norm_weight, eps)`` must return (normed, residual + reduced) under the fused AR + norm's
+        contract (the reduced sum is not rounded before the add), identical on every TP rank, or None for
+        operands it does not take (decided by shapes / layouts only, so every rank agrees), and then the Linear's
+        all-reduce runs."""
+        if not hasattr(draft_model, "_dflash_fused_ar_norm_op"):
+            return False
+        draft_model._dflash_fused_ar_norm_op = (
+            op if getattr(draft_model, "_dflash_fused_ar_norm", False) else None
+        )
+        return draft_model._dflash_fused_ar_norm_op is not None
+
+    def enable_fc_tp_split(self, draft_model, enabled: bool = True) -> bool:
+        """Split the drafter's replicated fc row-parallel over the TP group: each rank reads 1/TP of its weight, and one
+        fp32 all-reduce sums the partials. Off by default; collective (every rank, outside capture). Returns whether it
+        is on: it needs a TP group, no attention DP, a plain fc, an input width the TP size divides and a draft model
+        that reads the split (``_dflash_fc_split``)."""
+        fc = getattr(draft_model, "fc", None)
+        if fc is None or not hasattr(draft_model, "_dflash_fc_split"):
+            return False
+        draft_model._dflash_fc_split = None
+        tp, rank = self.mapping.tp_size, self.mapping.tp_rank
+        if (
+            not enabled
+            or tp <= 1
+            or getattr(self.mapping, "enable_attention_dp", False)
+            or getattr(fc, "bias", None) is not None
+        ):
+            return False
+        k = fc.weight.shape[1]
+        if k % tp:
+            return False
+        from tensorrt_llm.functional import AllReduceStrategy
+
+        from ..distributed import AllReduce
+
+        ks = k // tp
+        shard = fc.weight.detach()[:, rank * ks : (rank + 1) * ks].contiguous()
+        # MNNVL by name, with the fp32 dtype it needs to set up: its one-shot / two-shot kernels sum the partials in
+        # rank order, so every rank gets the same bits. AUTO would leave the choice to the autotuned all-reduce,
+        # whose tactic is picked per process start.
+        draft_model._dflash_fc_split = (
+            rank * ks,
+            (rank + 1) * ks,
+            shard,
+            AllReduce(mapping=self.mapping, strategy=AllReduceStrategy.MNNVL, dtype=torch.float32),
+        )
+        return True
+
     def _get_ctx_paged_append(self) -> Callable[..., None]:
         """flashinfer paged append, shared by the TRTLLM and FA4 backends."""
         if self._ctx_paged_append is None:
             self._ctx_paged_append = get_dflash_paged_append()
         return self._ctx_paged_append
+
+    def enable_lean_glue(self, draft_model, enabled: bool = True) -> None:
+        """Skip the drafter's copies whose consumer reads strided views (worker and draft model); off by default.
+        The values are bitwise the same; only the copies go."""
+        self._lean_glue = bool(enabled)
+        if hasattr(draft_model, "_dflash_lean_glue"):
+            draft_model._dflash_lean_glue = bool(enabled)
+
+    def enable_fused_ctx_store(self, store) -> bool:
+        """Install a target's one-launch context K / V store (None, the default, keeps the stock path).
+
+        ``store(draft_model, projected, positions, num_accepted, request_rows, cols, block_table, kv_buf,
+        tokens_per_request)`` must write exactly what precompute_context_kv + the accept mask + _store_context_kv_paged
+        write, and return False (writing nothing) for a drafter or cache it does not reproduce. It is first called with
+        ``cols`` None and the keywords ``capacity_counts`` (bound pool: pages per block-table row) / ``max_col`` (the
+        private arena's last column), to derive each row's column from its position as the stock clamp does."""
+        self._fused_ctx_store = store
+        return store is not None
+
+    def enable_fused_prefill_store(self, store) -> bool:
+        """Install a target's per-chunk prefill context K / V store (None, the default, keeps the stock path).
+
+        ``store(draft_model, projected, start, end, row, block_table, kv_buf)`` must write exactly what
+        ``precompute_context_kv(projected, arange(start, end))`` + ``_store_context_kv_paged(k, v, full(row),
+        arange(start, end))`` write for one context chunk (``projected``: its ``end - start`` fc + hidden_norm'd rows;
+        ``row``: its block-table row; the stock caller has already checked ``end`` against the row's allocation), and
+        return False (writing nothing) for a drafter or cache it does not reproduce. It runs after the target's
+        decoder body, outside any capture (breakable prefill CUDA graphs capture only the layer forward); a store must
+        still decline, not allocate, if it ever finds the stream capturing."""
+        self._fused_prefill_store = store
+        return store is not None
+
+    def enable_fused_ctx_advance(self, advance) -> bool:
+        """Install a target's one-launch context advance + read view on a bound draft pool (None, the default, keeps
+        the stock path).
+
+        ``advance(slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot, block_counts, base_pages, tables,
+        tables_read, page_size, block_size)`` must leave ``ctx_len`` and ``tables_read[rows]`` exactly as
+        _advance_ctx_len and the read view below do and return the advertised context lengths, or None (writing
+        nothing) for a layout it does not reproduce."""
+        self._fused_ctx_advance = advance
+        return advance is not None
+
+    def enable_int32_accept_counts(self, tag: Optional[str]) -> bool:
+        """Hand the generation rows' accept counts to the installed fused context store and advance as the int32
+        tensor they arrive in (None, the default, keeps the int64 copy).
+
+        Both fused ops must read int32 and int64 counts alike (the same integers), so this is taken only with both
+        installed; any stock path below converts on first use. ``tag`` names the arming target in its engagement
+        line."""
+        if tag is None or self._fused_ctx_store is None or self._fused_ctx_advance is None:
+            self._int32_accept_counts = None
+            return False
+        self._int32_accept_counts = tag
+        return True
+
+    def enable_fused_forward_indices(self, draft_model, indices) -> bool:
+        """Install a target's one-launch index prelude for the draft model's paged block decode (None, the default,
+        keeps the stock lines).
+
+        ``indices(num_ctx, batch_idx, query_positions, block_size, pages_per_slot, page_size)`` must return the int32
+        (cache_seqlens, cache_batch_idx, seq_lens_after, kv_indptr, kv_last_page_len, append_positions,
+        query_positions_flat) exactly as the stock lines of dflash_forward compute them, or None for a layout it does
+        not reproduce."""
+        if not hasattr(draft_model, "_dflash_fused_indices"):
+            return False
+        draft_model._dflash_fused_indices = indices
+        return indices is not None
+
+    def enable_fused_qk_norm_rope(self, draft_model, fused) -> bool:
+        """Install a target's one-launch q / k RMSNorm + RoPE for the draft model's flashinfer-RoPE branch (None, the
+        default, keeps the stock lines).
+
+        ``fused(qkv, q_size, kv_size, head_dim, q_norm, k_norm, positions, cos_sin_cache, is_neox)`` must return new
+        (q, k) exactly as the stock q_norm / k_norm + flashinfer RoPE lines leave them, or None for a layout it does
+        not reproduce."""
+        if not hasattr(draft_model, "_dflash_fused_qk_norm_rope"):
+            return False
+        draft_model._dflash_fused_qk_norm_rope = fused
+        return fused is not None
+
+    def enable_fused_qk_norm_rope_append(self, draft_model, fused) -> bool:
+        """Install a target's one-launch q / k RMSNorm + RoPE that also appends the block's K / V into the layer's
+        paged cache, for the draft model's flashinfer-RoPE branch on the TRTLLM backend (None, the default, keeps the
+        stock lines).
+
+        ``fused(qkv, q_size, kv_size, head_dim, q_norm, k_norm, positions, cos_sin_cache, is_neox, paged_kv_cache,
+        append_batch_indices, append_positions, kv_indices, kv_indptr)`` must return new (q, k) exactly as
+        ``enable_fused_qk_norm_rope``'s op does AND leave the cache exactly as flashinfer's append_paged_kv_cache of
+        that K / V would; or return None (nothing computed or written), and the stock lines run."""
+        if not hasattr(draft_model, "_dflash_fused_qk_norm_rope_append"):
+            return False
+        draft_model._dflash_fused_qk_norm_rope_append = fused
+        return fused is not None
+
+    def enable_attention_pdl(self, draft_model, enabled: bool) -> bool:
+        """Launch the draft model's TRTLLM-backend block attention (trtllm-gen decode / context) with programmatic
+        dependent launch: the same kernel and inputs, launched to overlap the previous kernel's tail (it waits for that
+        grid before reading). Off by default."""
+        if not hasattr(draft_model, "_dflash_attn_pdl"):
+            return False
+        draft_model._dflash_attn_pdl = bool(enabled)
+        return draft_model._dflash_attn_pdl
+
+    def enable_fused_drafter_inputs(self, inputs) -> bool:
+        """Install a target's one-launch drafter step inputs (None, the default, keeps the stock path).
+
+        ``inputs(embed_tokens, accepted_tokens, num_accepted, slots, ctx_len, max_ctx, mask_token_id,
+        trained_mask_embedding, block_size, tokens_per_request)`` must return exactly the stock (bonus,
+        query_position_ids, ctx_position_ids, noise block) of prepare_1st_drafter_inputs' generation branch, or None
+        (computing nothing) for an embedding or layout it does not reproduce."""
+        self._fused_drafter_inputs = inputs
+        return inputs is not None
+
+    def enable_fused_kv_rewind(self, rewind) -> bool:
+        """Install a target's one-launch draft-forward KV bookkeeping (None, the default, keeps the stock lines).
+
+        ``rewind(num_accepted, kv_lens, nc, bs)`` must leave ``kv_lens[nc:bs]`` incremented by one and return the
+        tensor ``1 - num_accepted[nc:bs]`` (the same values and dtype), exactly as _prepare_kv_for_draft_forward's
+        two lines, or None (writing nothing) for operands it does not take."""
+        self._fused_kv_rewind = rewind
+        return rewind is not None
+
+    def enable_fused_block_refresh(self, refresh) -> bool:
+        """Install a target's one-launch block-table refresh (None, the default, keeps the stock path).
+
+        ``refresh(offsets, pool_idx, num_seqs, divisor, tables, counts)`` must write exactly what
+        _refresh_ctx_block_tables writes into ``tables[:num_seqs]`` and ``counts[:num_seqs]``, and return False
+        (writing nothing) for a layout it does not reproduce."""
+        self._fused_block_refresh = refresh
+        return refresh is not None
 
     def _store_context_kv_paged(
         self,
@@ -2012,9 +2338,11 @@ class DFlashWorker(SpecWorkerBase):
         positions_i32 = positions.to(torch.int32)
         kv_indices, kv_indptr = self._ctx_paged_index_args()
         for layer_idx in range(k.size(1)):
+            # Lean glue: flashinfer's append is stride-aware (last dim contiguous), so the per-layer slices go
+            # in as views; the values written are bitwise the same.
             append_paged_kv_cache(
-                append_key=k[:, layer_idx].contiguous(),
-                append_value=v[:, layer_idx].contiguous(),
+                append_key=k[:, layer_idx] if self._lean_glue else k[:, layer_idx].contiguous(),
+                append_value=v[:, layer_idx] if self._lean_glue else v[:, layer_idx].contiguous(),
                 batch_indices=rows_i32,
                 positions=positions_i32,
                 paged_kv_cache=self._ctx_kv_buf[layer_idx],
@@ -2047,11 +2375,22 @@ class DFlashWorker(SpecWorkerBase):
     ):
         """Adjust kv_lens_cuda so the draft model sees correct RoPE positions."""
         if hasattr(attn_metadata, "kv_lens_cuda"):
-            self._kv_rewind_amount = 1 - num_accepted_tokens[num_contexts:batch_size]
+            # A target's one-launch bookkeeping: the same rewind amount and kv_lens increment as the lines below.
+            fused = (
+                self._fused_kv_rewind(
+                    num_accepted_tokens, attn_metadata.kv_lens_cuda, num_contexts, batch_size
+                )
+                if self._fused_kv_rewind is not None and batch_size > num_contexts
+                else None
+            )
+            if fused is not None:
+                self._kv_rewind_amount = fused
+            else:
+                self._kv_rewind_amount = 1 - num_accepted_tokens[num_contexts:batch_size]
             self._kv_rewind_nc = num_contexts
             self._kv_rewind_bs = batch_size
 
-            if batch_size > num_contexts:
+            if fused is None and batch_size > num_contexts:
                 attn_metadata.kv_lens_cuda[num_contexts:batch_size] += 1
             self._kv_rewind_pending = True
 
@@ -2073,12 +2412,13 @@ class DFlashWorker(SpecWorkerBase):
             attn_metadata.kv_lens_cuda[nc:bs].clamp_(min=0)
 
     def _reseed_warmup_generation_slots(self, spec_metadata: "DFlashSpecMetadata") -> None:
-        """Seed every generation row's slot from this batch's positions; warmup only.
+        """Seed every generation row's slot from this batch's positions; CUDA-graph warmup only.
 
-        Only CUDA-graph warmup runs a graph batch eagerly. Its dummy requests reuse
-        ids across batches, so a slot keeps the previous batch's length -- which the
-        replay after each capture advances for good -- while this batch may give the
-        same id far fewer pages. A unified cache's allocation check then traps.
+        The warmup's dummy requests reuse ids across graph batches, so a slot keeps
+        the previous batch's length -- which the replay after each capture advances
+        for good -- while this batch may give the same id far fewer pages. A unified
+        cache's allocation check then traps. Run by prepare(), so the seeds are in
+        place for the batch's eager forwards, its capture and the replay after it.
         """
         request_ids = spec_metadata.request_ids or []
         num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
@@ -2153,6 +2493,41 @@ class DFlashWorker(SpecWorkerBase):
         if self._saved_ctx_base is not None:
             self._ctx_base_pages.copy_(self._saved_ctx_base)
 
+    # MV2-EXCEPTION(op): DFlashWorker.enable_host_ctx_alloc - the M3.1 targets turn the host-side drafter context
+    # allocation on for their own worker at load (m31_engine_features.arm_at_load); the computation sits in the shared
+    # worker's _ctx_alloc_tokens, and the targets that build this worker through the shared one-model speculative model
+    # own no subclass of it. Off by default.
+    def enable_host_ctx_alloc(self, enabled: bool = True) -> bool:
+        """Build the context store's per-row allocation on the host where it is known (called at load
+        by the model that owns this worker); off by default. ``TRTLLM_DFLASH_DISABLE_HOST_CTX_ALLOC=1``
+        keeps the device read-back. Returns whether it is on."""
+        killed = env_switch("TRTLLM_DFLASH_DISABLE_HOST_CTX_ALLOC") is True
+        self._host_ctx_alloc_enabled = bool(enabled) and not killed
+        return self._host_ctx_alloc_enabled
+
+    def _ctx_alloc_tokens(self, attn_metadata, num_contexts: int) -> List[int]:
+        """Tokens addressable through each context row of the block table.
+
+        That is ``_ctx_block_counts[:num_contexts] * page_size``, read back from the
+        device: a device sync once per context chunk, so the host waits for the
+        target's whole chunk forward. With ``enable_host_ctx_alloc`` the list is
+        built on the host when the host can tell what the refresh counted: every
+        row counts full (``_block_counts_are_full_rows``), or the draft block
+        table comes from the manager's shared-page-table copy
+        (``host_counted_block_width``).
+        """
+        if self._host_ctx_alloc_enabled:
+            width = None
+            if self._ctx_counts_full_row and self._ctx_table_width > 0:
+                width = self._ctx_table_width
+            elif not self._ctx_unified_cache:
+                # A unified cache decodes the target's own offsets, which this
+                # host check does not describe.
+                width = host_counted_block_width(attn_metadata)
+            if width is not None:
+                return [width * self._ctx_page_size] * num_contexts
+        return (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
+
     def _store_prefill_context(
         self,
         draft_model,
@@ -2200,20 +2575,30 @@ class DFlashWorker(SpecWorkerBase):
         # One tolist() for the whole loop: the lengths themselves come from
         # _ctx_len_host, so the loop body below stays sync-free.
         ctx_alloc = (
-            (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
+            self._ctx_alloc_tokens(attn_metadata, num_contexts)
             if self._ctx_block_tables is not None
             else None
         )
+        # A target's per-chunk fused store (enable_fused_prefill_store): paged caches only; the stock lines run for
+        # any chunk it declines. With it installed, the chunk's position copy is made only where it is read (no
+        # host_pos), so the loop launches nothing per chunk beyond the store itself.
+        fused_prefill = self._fused_prefill_store if self._ctx_paged else None
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
             chunk_proj = ctx_proj[offset : offset + slen].detach()
-            chunk_pos = position_ids[offset : offset + slen].long().detach()
+            chunk_pos = (
+                None
+                if fused_prefill is not None
+                else position_ids[offset : offset + slen].long().detach()
+            )
 
             if slen == 0:
                 first_pos = 0
             elif host_pos is not None:
                 first_pos = int(host_pos[offset])
+            elif chunk_pos is None:
+                first_pos = int(position_ids[offset].item())
             else:
                 first_pos = chunk_pos[0].item()
 
@@ -2288,6 +2673,22 @@ class DFlashWorker(SpecWorkerBase):
                 )
                 chunk_proj_cast = chunk_proj[:actual].to(cache_dtype)
                 ctx_len_updates[slot] = end
+                # Manager block tables are keyed by batch position, the
+                # private arena's by slot. See _ctx_paged_index_args.
+                if fused_prefill is not None and fused_prefill(
+                    draft_model,
+                    chunk_proj_cast,
+                    cur,
+                    end,
+                    i if self._ctx_block_tables is not None else slot,
+                    self._ctx_block_tables
+                    if self._ctx_block_tables is not None
+                    else self._ctx_page_table,
+                    self._ctx_kv_buf,
+                ):
+                    self._after_context_chunk(req_id, slot, end)
+                    offset += slen
+                    continue
                 # Precompute post-norm/post-RoPE K,V for this prefill chunk
                 # so decode iters can read without re-projecting.
                 #
@@ -2411,12 +2812,6 @@ class DFlashWorker(SpecWorkerBase):
         ):
             # New buffers clear request slots; seed them before generation.
             spec_metadata.prepare()
-        if (
-            self._ctx_unified_cache
-            and spec_metadata.is_cuda_graph
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            self._reseed_warmup_generation_slots(spec_metadata)
         # Before any store: prefill and decode both address pages through it.
         # Returning False here means an empty batch -- the missing-offsets case
         # raises inside, with the metadata type in the message.
@@ -2511,6 +2906,14 @@ class DFlashWorker(SpecWorkerBase):
 
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
+                if hasattr(draft_model, "_dflash_cache_rows"):
+                    # Lean glue: in bound mode the cache rows are the contiguous
+                    # gen rows, so the block table is a slice.
+                    draft_model._dflash_cache_rows = (
+                        (num_contexts, num_contexts + num_gens)
+                        if self._lean_glue and self._ctx_block_tables is not None
+                        else None
+                    )
                 hidden_states_out = self._draft_block_forward(
                     draft_model,
                     attn_metadata,
@@ -2530,13 +2933,21 @@ class DFlashWorker(SpecWorkerBase):
                 # Which block slots carry them is a drafter-family convention,
                 # resolved through _draft_slot_ids.
                 block_size = self._compute_block_size
-                gen_gather_ids = self._draft_slot_ids(draft_model, num_gens, block_size, K)
-                # Shields only the last request: at block_size == K with
-                # shift_label off, slots run 1..K, so every request reads the
-                # next one's slot 0 and the last overruns. Degrades, never raises.
-                gen_gather_ids = gen_gather_ids.clamp(max=hidden_states_out.shape[0] - 1)
-
-                gen_hidden_states = hidden_states_out[gen_gather_ids]
+                if (
+                    self._lean_glue
+                    and self._draft_slots_are_identity(draft_model, block_size, K)
+                    and hidden_states_out.shape[0] == num_gens * block_size
+                ):
+                    # Lean glue: under shift_label with block_size == K the slot
+                    # ids are arange(num_gens * K), so the gather is the identity.
+                    gen_hidden_states = hidden_states_out
+                else:
+                    gen_gather_ids = self._draft_slot_ids(draft_model, num_gens, block_size, K)
+                    # Shields only the last request: at block_size == K with
+                    # shift_label off, slots run 1..K, so every request reads the
+                    # next one's slot 0 and the last overruns. Degrades, never raises.
+                    gen_gather_ids = gen_gather_ids.clamp(max=hidden_states_out.shape[0] - 1)
+                    gen_hidden_states = hidden_states_out[gen_gather_ids]
                 vocab_parallel = self._vocab_parallel
                 if (
                     vocab_parallel is not None
@@ -2552,17 +2963,30 @@ class DFlashWorker(SpecWorkerBase):
                     )
                     vocab_size = vocab_parallel.head.vocab_size
                 else:
-                    gen_logits = draft_model.logits_processor(
-                        gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                    # A model's one-launch head + refinement, or None for the
+                    # stock lines below.
+                    gen_logits = self._try_fused_draft_head_and_refine(
+                        draft_model,
+                        gen_hidden_states,
+                        attn_metadata,
+                        inputs,
+                        spec_metadata,
+                        num_gens,
+                        K,
                     )
-                    # The drafter shares the target's LM head but not its logits
-                    # processor, so apply the transform its config declares,
-                    # before any refinement: a DSpark Markov bias is added to
-                    # the transformed logits.
-                    gen_logits = draft_model.apply_draft_logit_transform(gen_logits)
+                    logits_refined = gen_logits is not None
+                    if gen_logits is None:
+                        gen_logits = draft_model.logits_processor(
+                            gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                        )
+                        # The drafter shares the target's LM head but not its logits
+                        # processor, so apply the transform its config declares,
+                        # before any refinement: a DSpark Markov bias is added to
+                        # the transformed logits.
+                        gen_logits = draft_model.apply_draft_logit_transform(gen_logits)
 
-                    vocab_size = gen_logits.shape[-1]
-                    gen_logits = gen_logits.reshape(num_gens, K, vocab_size)
+                        vocab_size = gen_logits.shape[-1]
+                        gen_logits = gen_logits.reshape(num_gens, K, vocab_size)
 
                     gen_draft_tokens, vocab_size = self._sample_block_draft_tokens(
                         draft_model,
@@ -2572,6 +2996,7 @@ class DFlashWorker(SpecWorkerBase):
                         spec_metadata,
                         num_contexts,
                         batch_size,
+                        logits_refined=logits_refined,
                     )
 
                 # Opt-in confidence-calibration recording (env-gated). The
@@ -2726,6 +3151,26 @@ class DFlashWorker(SpecWorkerBase):
         """
         return dflash_draft_slot_ids(num_gens, block_size, num_draft_tokens, False, device="cuda")
 
+    def _draft_slots_are_identity(
+        self, draft_model, block_size: int, num_draft_tokens: int
+    ) -> bool:
+        """Whether :meth:`_draft_slot_ids` is ``arange(num_gens * block_size)``.
+
+        Never for plain DFlash, whose slots run 1..K.
+        """
+        return False
+
+    def _try_fused_draft_head_and_refine(
+        self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+    ):
+        """A model's one-launch draft head and block refinement, or None (the stock lines run).
+
+        Returns the ``[num_gens, k, vocab]`` block logits exactly as the logits processor,
+        ``apply_draft_logit_transform`` and :meth:`_refine_block_logits` give them for
+        ``hidden``. A worker subclass of a model that ships such a kernel overrides it.
+        """
+        return None
+
     def _draft_block_embedding(
         self,
         draft_model,
@@ -2781,6 +3226,7 @@ class DFlashWorker(SpecWorkerBase):
         spec_metadata: SpecMetadata,
         num_contexts: int,
         batch_size: int,
+        logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
         """Turn the raw ``[num_gens, K, vocab]`` block logits into ``[num_gens, K]`` int32 drafts.
 
@@ -2788,10 +3234,13 @@ class DFlashWorker(SpecWorkerBase):
         Plain DFlash refines the logits (:meth:`_refine_block_logits`, the
         DFlash 2 candidate scorers) and draws every position with the shared
         block sampler; a family whose positions condition on the previous
-        draft overrides this (``DSparkWorker``).
+        draft overrides this (``DSparkWorker``). ``logits_refined`` marks
+        logits a model's fused head already refined
+        (:meth:`_try_fused_draft_head_and_refine`), so the refinement is skipped.
         """
         num_gens, K = gen_logits.shape[:2]
-        gen_logits = self._refine_block_logits(draft_model, gen_logits, inputs, spec_metadata)
+        if not logits_refined:
+            gen_logits = self._refine_block_logits(draft_model, gen_logits, inputs, spec_metadata)
 
         # DFlash 2: replace the independent per-position picks with one
         # coherent path through the block (absent for plain DFlash).
@@ -3022,28 +3471,51 @@ class DFlashWorker(SpecWorkerBase):
             )
 
             K_plus_1 = K + 1
-
-            bonus_idx = (gen_num_accepted - 1).clamp_min(0).long().unsqueeze(1)
-            bonus = gen_accepted_tokens.gather(1, bonus_idx).squeeze(1).long()
-
-            ctx_len_gen = self._ctx_len[slots]
-            j_block = torch.arange(query_tokens_per_req, dtype=torch.long, device="cuda")
             offsets_kp1 = torch.arange(K_plus_1, dtype=torch.long, device="cuda")
 
-            # _ctx_len is clamped to _max_ctx only AFTER this step's accepted
-            # tokens are folded in (see the update below), so the running length
-            # used here has to be clamped on its own -- otherwise a request that
-            # already sits at the ceiling indexes num_accepted positions past
-            # any position the sequence can legitimately reach.
-            ctx_len_now = (ctx_len_gen + gen_num_accepted.long()).clamp_(max=self._max_ctx)
-            query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
-            ctx_position_ids = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
-
-            noise_embed_2d = self._draft_block_embedding(
-                draft_model, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
+            # A model's one-launch step inputs (enable_fused_drafter_inputs): the
+            # same bonus, positions and noise block as the stock lines below.
+            fused_inputs = (
+                self._fused_drafter_inputs(
+                    draft_model.draft_model_full.model.embed_tokens,
+                    gen_accepted_tokens,
+                    gen_num_accepted,
+                    slots,
+                    self._ctx_len,
+                    self._max_ctx,
+                    mask_token_id,
+                    trained_mask_embedding,
+                    query_tokens_per_req,
+                    K_plus_1,
+                )
+                if self._fused_drafter_inputs is not None
+                else None
             )
+            if fused_inputs is not None:
+                bonus, query_position_ids, ctx_position_ids, noise_embed_2d = fused_inputs
+                ctx_len_gen = None
+            else:
+                bonus_idx = (gen_num_accepted - 1).clamp_min(0).long().unsqueeze(1)
+                bonus = gen_accepted_tokens.gather(1, bonus_idx).squeeze(1).long()
+
+                ctx_len_gen = self._ctx_len[slots]
+                j_block = torch.arange(query_tokens_per_req, dtype=torch.long, device="cuda")
+
+                # _ctx_len is clamped to _max_ctx only AFTER this step's accepted
+                # tokens are folded in (see the update below), so the running length
+                # used here has to be clamped on its own -- otherwise a request that
+                # already sits at the ceiling indexes num_accepted positions past
+                # any position the sequence can legitimately reach.
+                ctx_len_now = (ctx_len_gen + gen_num_accepted.long()).clamp_(max=self._max_ctx)
+                query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
+                ctx_position_ids = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
+
+                noise_embed_2d = self._draft_block_embedding(
+                    draft_model, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
+                )
 
             # Accumulate new accepted features into context buffers
+            fused_num_ctx = None
             if has_target_features:
                 gen_start = attn_metadata.num_ctx_tokens
                 # The K+1 target rows per gen req are the full set we need to project.
@@ -3055,60 +3527,138 @@ class DFlashWorker(SpecWorkerBase):
                     # row; the newly committed token itself has no target row yet.
                     projected_rows = projected_to_store.reshape(num_gens, K_plus_1, -1)
                     lilicorr_anchor = last_accepted_hidden(projected_rows, gen_num_accepted)
-                gen_num_accepted_long = gen_num_accepted.long()
-                col_idx = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
-                write_mask = offsets_kp1.unsqueeze(0) < gen_num_accepted_long.unsqueeze(1)
-                if self._ctx_block_tables is not None:
-                    # Bound by what the manager handed THIS request: the masked
-                    # entries below are still written (fixed-size, for graph
-                    # safety) and a placeholder page resolves to another's.
-                    gen_capacity = self._ctx_block_counts[gen_rows_out] * self._ctx_page_size
-                    col_idx = torch.minimum(col_idx, (gen_capacity - 1).unsqueeze(1)).clamp_(min=0)
-                else:
-                    col_idx = col_idx.clamp(max=self._max_ctx - 1)
-
-                # Fixed-size writes for CUDA graph compatibility:
-                # Write ALL entries but zero out invalid ones. Invalid
-                # writes land at clamped column indices beyond valid
-                # _ctx_len range, so they're harmless.
-                slot_flat = slots.unsqueeze(1).expand(-1, K + 1).reshape(-1)
-                col_flat = col_idx.reshape(-1)
-                proj_flat = projected_to_store  # already [num_gens*(K+1), proj_dim]
-                pos_flat = ctx_position_ids.long().reshape(-1)
-                mask_1d = write_mask.reshape(-1)
-
-                # Fast path: store the pre-projected/pre-RoPE'd K/V.
-                # dflash_forward reads these directly via cache_batch_idx.
-                cache_dtype = (
-                    self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
-                )
-                k_new, v_new = draft_model.precompute_context_kv(
-                    proj_flat.to(cache_dtype), pos_flat
-                )
-                mask_bc = mask_1d.view(-1, 1, 1, 1).to(k_new.dtype)
-                k_new.mul_(mask_bc)
-                if v_new is not None:
-                    v_new.mul_(mask_bc)
-                slot_long = slot_flat.long()
-                col_long = col_flat.long()
-                if self._ctx_paged:
+                # enable_int32_accept_counts: the fused store / advance take the
+                # int32 counts as they are; the stock lines convert on first use.
+                int32_counts = self._int32_accept_counts is not None
+                fused_counts = gen_num_accepted if int32_counts else gen_num_accepted.long()
+                gen_num_accepted_long = None if int32_counts else fused_counts
+                # A model's fused store (enable_fused_ctx_store) first derives each
+                # row's column from its position itself (the stock clamp below), so
+                # the column glue runs only when it declines.
+                fused_stored = False
+                if self._fused_ctx_store is not None and self._ctx_paged:
+                    bound = self._ctx_block_tables is not None
+                    fused_stored = self._fused_ctx_store(
+                        draft_model,
+                        projected_to_store.to(self._ctx_kv_buf[0].dtype),
+                        ctx_position_ids.long().reshape(-1),
+                        fused_counts,
+                        gen_rows_out if bound else slots,
+                        None,
+                        self._ctx_block_tables if bound else self._ctx_page_table,
+                        self._ctx_kv_buf,
+                        K + 1,
+                        capacity_counts=self._ctx_block_counts if bound else None,
+                        max_col=None if bound else self._max_ctx - 1,
+                    )
+                if not fused_stored:
+                    if gen_num_accepted_long is None:
+                        gen_num_accepted_long = gen_num_accepted.long()
+                    if ctx_len_gen is None:
+                        ctx_len_gen = self._ctx_len[slots]
+                    col_idx = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
+                    write_mask = offsets_kp1.unsqueeze(0) < gen_num_accepted_long.unsqueeze(1)
                     if self._ctx_block_tables is not None:
-                        # Batch positions of the gen requests, matching the
-                        # per-request block table's row order.
-                        rows_long = gen_rows_out.unsqueeze(1).expand(-1, K + 1).reshape(-1)
+                        # Bound by what the manager handed THIS request: the masked
+                        # entries below are still written (fixed-size, for graph
+                        # safety) and a placeholder page resolves to another's.
+                        gen_capacity = self._ctx_block_counts[gen_rows_out] * self._ctx_page_size
+                        col_idx = torch.minimum(col_idx, (gen_capacity - 1).unsqueeze(1)).clamp_(
+                            min=0
+                        )
                     else:
-                        rows_long = slot_long
-                    self._store_context_kv_paged(k_new, v_new, rows_long, col_long)
-                else:  # VANILLA DFlash backend (FlashAttention)
-                    self._ctx_k_buf[slot_long, :, col_long] = k_new
-                    if v_new is not None:
-                        self._ctx_v_buf[slot_long, :, col_long] = v_new
+                        col_idx = col_idx.clamp(max=self._max_ctx - 1)
 
-                self._advance_ctx_len(slots, gen_num_accepted_long)
+                    # Fixed-size writes for CUDA graph compatibility:
+                    # Write ALL entries but zero out invalid ones. Invalid
+                    # writes land at clamped column indices beyond valid
+                    # _ctx_len range, so they're harmless.
+                    slot_flat = slots.unsqueeze(1).expand(-1, K + 1).reshape(-1)
+                    col_flat = col_idx.reshape(-1)
+                    proj_flat = projected_to_store  # already [num_gens*(K+1), proj_dim]
+                    pos_flat = ctx_position_ids.long().reshape(-1)
+                    mask_1d = write_mask.reshape(-1)
 
-            num_ctx_per_req_t = self._ctx_len[slots]
+                    # Fast path: store the pre-projected/pre-RoPE'd K/V.
+                    # dflash_forward reads these directly via cache_batch_idx.
+                    cache_dtype = (
+                        self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+                    )
+                    # The fused store with the stock columns: the K / V epilogue,
+                    # the accept mask and the paged write in one launch.
+                    fused_stored = (
+                        self._fused_ctx_store is not None
+                        and self._ctx_paged
+                        and self._fused_ctx_store(
+                            draft_model,
+                            proj_flat.to(cache_dtype),
+                            pos_flat,
+                            gen_num_accepted_long,
+                            gen_rows_out if self._ctx_block_tables is not None else slots,
+                            col_flat,
+                            self._ctx_block_tables
+                            if self._ctx_block_tables is not None
+                            else self._ctx_page_table,
+                            self._ctx_kv_buf,
+                            K + 1,
+                        )
+                    )
+                    if not fused_stored:
+                        k_new, v_new = draft_model.precompute_context_kv(
+                            proj_flat.to(cache_dtype), pos_flat
+                        )
+                        mask_bc = mask_1d.view(-1, 1, 1, 1).to(k_new.dtype)
+                        k_new.mul_(mask_bc)
+                        if v_new is not None:
+                            v_new.mul_(mask_bc)
+                        slot_long = slot_flat.long()
+                        col_long = col_flat.long()
+                        if self._ctx_paged:
+                            if self._ctx_block_tables is not None:
+                                # Batch positions of the gen requests, matching the
+                                # per-request block table's row order.
+                                rows_long = gen_rows_out.unsqueeze(1).expand(-1, K + 1).reshape(-1)
+                            else:
+                                rows_long = slot_long
+                            self._store_context_kv_paged(k_new, v_new, rows_long, col_long)
+                        else:  # VANILLA DFlash backend (FlashAttention)
+                            self._ctx_k_buf[slot_long, :, col_long] = k_new
+                            if v_new is not None:
+                                self._ctx_v_buf[slot_long, :, col_long] = v_new
+
+                # A model's one-launch advance + read view (enable_fused_ctx_advance):
+                # the stock lines' context lengths and read rows, or None. Not for a
+                # unified cache, whose read also checks the allocation below.
+                if (
+                    self._fused_ctx_advance is not None
+                    and self._ctx_block_tables is not None
+                    and not self._ctx_unified_cache
+                ):
+                    fused_num_ctx = self._fused_ctx_advance(
+                        slots,
+                        gen_rows_out,
+                        fused_counts,
+                        self._ctx_len,
+                        self._max_ctx,
+                        self._dummy_slot,
+                        self._ctx_block_counts,
+                        self._ctx_base_pages,
+                        self._ctx_block_tables,
+                        self._ctx_block_tables_read,
+                        self._ctx_page_size,
+                        block_size,
+                    )
+                if fused_num_ctx is None:
+                    if gen_num_accepted_long is None:
+                        gen_num_accepted_long = gen_num_accepted.long()
+                    self._advance_ctx_len(slots, gen_num_accepted_long)
+
+            # A model's fused advance (above) already gave the read lengths and rows.
+            num_ctx_per_req_t = self._ctx_len[slots] if fused_num_ctx is None else fused_num_ctx
             ctx_page_table = self._ctx_page_table
-            if self._ctx_block_tables is not None:
+            if fused_num_ctx is not None:
+                ctx_page_table = self._ctx_block_tables_read
+            elif self._ctx_block_tables is not None:
                 # The write above clamps columns to the request's allocation, so
                 # a context that outruns it has its tail written over the last
                 # valid slot. Truncate what is advertised to match, or the read

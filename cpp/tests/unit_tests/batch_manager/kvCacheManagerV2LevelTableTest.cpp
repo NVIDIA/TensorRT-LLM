@@ -1478,6 +1478,75 @@ TEST(KvCacheManagerV2TransitionTest, CountersSayWhatMovedAndWhy)
     EXPECT_EQ(f.levelsOf(first), std::vector<int>(6, -1));
 }
 
+TEST(KvCacheManagerV2TransitionTest, LockedFullGpuLoFallsThroughDirectlyToHost)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // Cold-page chain: gpu.hi (0) -> gpu.lo (1) -> host.lo (2). When every gpu.lo slot is locked by active
+    // readers, memory pressure on gpu.hi bypasses gpu.lo and encodes directly to host.lo (MoveCause::kFallThrough)
+    // in one codec pass without disturbing active gpu.lo readers.
+    LevelTableFixture f({Lv::kGpuHi, Lv::kGpuLo, Lv::kHostLo}, std::nullopt, makeGpuLoSmall);
+    auto const lifeCycle = LevelTableFixture::kLifeCycle;
+    CacheLevel const gpuLo = f.at(Lv::kGpuLo);
+    CacheLevel const hostLo = f.at(Lv::kHostLo);
+    int const lowSlots = static_cast<int>(f.totalSlots(gpuLo));
+    ASSERT_GE(lowSlots, 3);
+
+    // Fill every slot of gpu.lo with locked pages held by an active reader.
+    Sequence holdSeq;
+    auto holder = f.write(holdSeq, 10, lowSlots);
+    std::vector<int> lowBlockIndices(lowSlots);
+    for (int i = 0; i < lowSlots; ++i)
+    {
+        lowBlockIndices[i] = i;
+    }
+    ASSERT_EQ(transfer({holder.get()}, {lowBlockIndices}, gpuLo), (Results{std::vector<Tr>(lowSlots, Tr::kMoved)}));
+    ASSERT_EQ(f.freeSlots(gpuLo), 0);
+    auto const holderSlotsBefore = holder->getLevelPageIndices(gpuLo, lifeCycle);
+
+    // Commit a separate sequence at gpu.hi and release it so its pages are evictable.
+    Sequence victimSeq;
+    f.write(victimSeq, 20, 4)->close();
+
+    uint64_t const encBefore = f.storage->conversionPages(LevelConversion::kEncode);
+    uint64_t const rawBefore = f.storage->conversionPages(LevelConversion::kRawCopy);
+    uint64_t const ftBefore = f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kFallThrough);
+    uint64_t const prBefore = f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kPressure);
+
+    // Pressure on gpu.hi while gpu.lo is 100% locked must encode directly 0 -> 2 as kFallThrough.
+    f.pressure(kHotLevel);
+    EXPECT_EQ(f.levelsOf(victimSeq), (std::vector<int>(4, hostLo.value())));
+    EXPECT_EQ(f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kFallThrough) - ftBefore, 4U);
+    EXPECT_EQ(f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kPressure) - prBefore, 0U);
+    EXPECT_EQ(f.storage->conversionPages(LevelConversion::kEncode) - encBefore, 4U);
+    EXPECT_EQ(f.storage->conversionPages(LevelConversion::kRawCopy) - rawBefore, 0U);
+    // Active gpu.lo reader keeps its exact slots undisturbed.
+    EXPECT_EQ(holder->getLevelPageIndices(gpuLo, lifeCycle), holderSlotsBefore);
+
+    holder->close();
+}
+
+TEST(KvCacheManagerV2TransitionTest, LevelQuotaPolicyAndMaxHistorySlotsValidation)
+{
+    KVCacheManagerConfig cfg;
+    cfg.tokensPerBlock = 32;
+    cfg.cacheTiers = {GpuCacheTierConfig{16UL << 20}, HostCacheTierConfig{16UL << 20}};
+    cfg.layers = {AttentionLayerConfig{LayerId{0}, {BufferConfig{Role::kKey, 1024}}}};
+    EXPECT_EQ(cfg.levelQuotaPolicy, LevelQuotaPolicy::kFixed);
+    EXPECT_NO_THROW(cfg.validate());
+
+    cfg.levelQuotaPolicy = static_cast<LevelQuotaPolicy>(1);
+    EXPECT_THROW(cfg.validate(), std::invalid_argument);
+    cfg.levelQuotaPolicy = LevelQuotaPolicy::kFixed;
+
+    auto& hotGpu = std::get<GpuCacheTierConfig>(cfg.cacheTiers[0]);
+    hotGpu.maxHistorySlots = 0;
+    EXPECT_THROW(cfg.validate(), std::invalid_argument);
+    hotGpu.maxHistorySlots = -4;
+    EXPECT_THROW(cfg.validate(), std::invalid_argument);
+    hotGpu.maxHistorySlots = 16;
+    EXPECT_NO_THROW(cfg.validate());
+}
+
 uint64_t movedBy(StorageManager const& storage, CacheLevel src, CacheLevel dst, MoveCause cause)
 {
     uint64_t pages = 0;

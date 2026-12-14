@@ -130,8 +130,10 @@ protected:
         ASSERT_EQ(cudaStreamCreate(&mStream), cudaSuccess);
 
         // allocate device memory
-        size_t expertLoadFactorSize = param.expertCount * sizeof(float);
-        size_t expertTokenCountSize = param.expertCount * mStatisticInfo.rawDataWindowSize * sizeof(int);
+        // Each buffer is followed by a guard region the kernels must leave untouched.
+        size_t expertLoadFactorSize = (param.expertCount + kGuardCount) * sizeof(float);
+        size_t expertTokenCountSize
+            = (param.expertCount * mStatisticInfo.rawDataWindowSize + kGuardCount) * sizeof(int);
         size_t gatheredIdsSize = param.maxTokenCountPerRank * param.epSize * param.topK * sizeof(int);
 
         ASSERT_EQ(cudaMalloc(&mDeviceEnabled, sizeof(int)), cudaSuccess);
@@ -226,6 +228,11 @@ protected:
     }
 
 protected:
+    // Elements past the end of each statistic buffer that the test checks stay unchanged: a whole
+    // window of the largest expert count and a whole block of the load factor kernel.
+    static constexpr int kGuardCount = 1024;
+    static constexpr int kGuardValue = 0x7f7f7f7f;
+
     // the members for testing
     MoeLoadBalanceMetaInfo mMetaInfo;
     MoeLoadBalanceStatisticInfo mStatisticInfo;
@@ -272,6 +279,13 @@ TEST_P(MoeLoadBalanceStatisticKernelTest, TestStatistics)
     ASSERT_EQ(cudaMemcpy(mDeviceExpertTokenCount, mHostExpertTokenCount.data(),
                   mHostExpertTokenCount.size() * sizeof(int), cudaMemcpyHostToDevice),
         cudaSuccess);
+    std::vector<int> guard(kGuardCount, kGuardValue);
+    ASSERT_EQ(cudaMemcpy(mDeviceExpertLoadFactor + param.expertCount, guard.data(), kGuardCount * sizeof(int),
+                  cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(mDeviceExpertTokenCount + mHostExpertTokenCount.size(), guard.data(),
+                  kGuardCount * sizeof(int), cudaMemcpyHostToDevice),
+        cudaSuccess);
 
     // set the enabled flag
     int enabled = 1;
@@ -307,6 +321,21 @@ TEST_P(MoeLoadBalanceStatisticKernelTest, TestStatistics)
     {
         EXPECT_EQ(mHostExpertTokenCount[i], mExpectedExpertTokenCount[i]) << "Expert " << i << " token count mismatch";
     }
+
+    // verify that nothing was written past either buffer
+    std::vector<int> loadFactorGuard(kGuardCount);
+    std::vector<int> tokenCountGuard(kGuardCount);
+    ASSERT_EQ(cudaMemcpy(loadFactorGuard.data(), mDeviceExpertLoadFactor + param.expertCount, kGuardCount * sizeof(int),
+                  cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(tokenCountGuard.data(), mDeviceExpertTokenCount + mHostExpertTokenCount.size(),
+                  kGuardCount * sizeof(int), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    for (int i = 0; i < kGuardCount; ++i)
+    {
+        EXPECT_EQ(loadFactorGuard[i], kGuardValue) << "Load factor written " << i << " past the end";
+        EXPECT_EQ(tokenCountGuard[i], kGuardValue) << "Token count written " << i << " past the end";
+    }
 }
 
 // instantiate the parameterized tests
@@ -331,8 +360,17 @@ INSTANTIATE_TEST_SUITE_P(MoeLoadBalanceStatisticKernelTests, MoeLoadBalanceStati
             /* maxTokenCountPerRank */ 512,
             /* isFirstStage */ false,
             /* isLastStage */ true,
-            /* decayFactor */ 0.95f} // can add more test scenarios
-        ));
+            /* decayFactor */ 0.95f},
+        // the first stage at the DeepSeek-R1 expert count, whose window shift spans a whole window
+        MoeLoadBalanceTestParam{/* expertCount */ 256,
+            /* topK */ 8,
+            /* epRank */ 0,
+            /* epSize */ 4,
+            /* slotCountPerRank */ 72,
+            /* maxTokenCountPerRank */ 64,
+            /* isFirstStage */ true,
+            /* isLastStage */ true,
+            /* decayFactor */ 0.9f}));
 
 class MoeLoadBalanceRouteKernelTest : public ::testing::TestWithParam<MoeLoadBalanceTestParam>
 {

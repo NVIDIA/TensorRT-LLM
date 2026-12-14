@@ -98,6 +98,7 @@ from tensorrt_llm._torch.custom_ops import BufferKind
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE, sm_reserve
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
@@ -121,6 +122,7 @@ from tensorrt_llm._torch.utils import (
 )
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -1785,6 +1787,13 @@ class K3KDALinearAttention(nn.Module):
                 suffix += 1
             kda_layers[self.layer_idx_str] = weakref.ref(self)
             self.register_to_config = True
+
+    def validate_breakable_cuda_graph(self) -> None:
+        """Check, before the breakable CUDA graph captures, what its KDA core break needs
+        (ModelEngine calls it on every registered KDA layer). The constructor admits only the
+        layer shape the kernels run, so the fused projections and kernel constants of
+        ``finalize_decode_weights`` are what remains."""
+        self._require_finalized()
 
     # ------------------------------------------------------------------
     # Post-load weight preparation.
@@ -5496,6 +5505,12 @@ class KimiK3DefaultForCausalLM(
 _KV_BALANCED_ADMISSION = K3Dep16KvBalancedAdmission()
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """Breakable prefill CUDA graphs (``eager_on_graph`` around KDA and MLA cores)."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class ModelingV2KimiK3Nvfp4Sm107Dep16(KimiK3DefaultWeights, PreTrainedModel):
     """Kimi K3 NVFP4 on SM107, dep16.
 

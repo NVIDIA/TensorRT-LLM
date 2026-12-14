@@ -252,8 +252,8 @@ struct StorageConfig
     // Expansion factor per buffer (for heterogeneous tokens_per_block).
     std::unordered_map<BufferId, int, BufferIdHash> expansion;
 
-    // KVCacheManagerConfig::levelPrecisions, indexed by level; empty when the level table is off.
-    TypedVec<CacheLevel, CachePrecision> levelPrecisions;
+    // KVCacheManagerConfig::levelFormats, indexed by level; empty when the level table is off.
+    TypedVec<CacheLevel, CacheFormat> levelFormats;
     // KVCacheManagerConfig::transitionCells.
     std::vector<LevelTransitionCell> transitionCells;
     // KVCacheManagerConfig::levelSkippedLayerGroups; empty, or one list per level.

@@ -431,11 +431,12 @@ TAIL_FORK_A1_FIRST = (
     TAIL_FORK and not TAIL_FORK_AFTER_A1 and m31_enabled("TAIL_FORK_ISSUE_AFTER_VERIFY_GATHER")
 )
 # DRAFT_FC_SHARD (opt-in, TRTLLM_M31_ENABLE_DRAFT_FC_SHARD=1; ops/gemm/m31_fc_shard): the drafter's replicated fc as
-# this rank's 3072-column shard (mv2_minimax_m3::minimax_m31_fc_shard_gemm at the full fc's pinned cuBLASLt algo) + an
-# all-gather in rank order, bit for bit the full fc (the module's own forward) at its row counts (the draft-length
-# verify rows of batches 1..MAX_FAST_BATCH up to TAIL_FORK_MAX_ROWS) by its boot self-check (probes at each of those row
-# counts; a difference at one of them keeps the stock fc at that row count, on every rank). Inside the fork it halves
-# each rank's fc weight read and CTAs (less contention with A1 and the verify sampling). Read at import.
+# this rank's 3072-column shard (mv2_minimax_m3::minimax_m31_fc_shard_gemm at the cuBLASLt algo the full fc takes on
+# this GPU) + an all-gather in rank order, bit for bit the full fc (the module's own forward) at its row counts (the
+# draft-length verify rows of batches 1..MAX_FAST_BATCH up to TAIL_FORK_MAX_ROWS) by its boot self-check (probes at each
+# of those row counts; no matching config at one of them keeps the stock fc at that row count, on every rank). Inside
+# the fork it halves each rank's fc weight read and CTAs (less contention with A1 and the verify sampling). Read at
+# import.
 FC_SHARD16 = m31_enabled("DRAFT_FC_SHARD")
 # TAIL_FC_GATHER (with DRAFT_FC_SHARD, inside the fork): the shards' all-gather as one multicast launch (catalog
 # allgather_f32 on the bf16 [rows, 3072] shard viewed as fp32 [rows, 1536]: the int32 words copied as is, in rank order
@@ -765,7 +766,6 @@ class _DraftA1Logits(nn.Module):
 _WORKER_HOOKS = (
     "enable_lean_glue",
     "enable_window_capped_decode",
-    "enable_full_slot_arena",
     "enable_fc_tp_split",
     "enable_fused_ar_norm",
     "enable_fused_ar_norm_op",
@@ -1632,7 +1632,6 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
         # bitwise: the TRTLLM-Gen tile / KV split changes, not the keys read).
         s5_max_batch = s5_max_batch_for(k) if m31_enabled("DRAFT_WINDOW_CAPPED_DECODE") else 0
         self.enable_window_capped_decode(draft_model, s5_max_batch)
-        self.enable_full_slot_arena()
         # DRAFT_FC_TP_SPLIT (opt-in): the drafter's replicated fc split row-parallel with one fp32 all-reduce (not
         # bitwise: the partial-sum order changes). Collective.
         s2 = self.enable_fc_tp_split(draft_model, m31_enabled("DRAFT_FC_TP_SPLIT"))

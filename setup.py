@@ -237,6 +237,7 @@ package_data += [
     'evaluate/lm_eval_tasks/**/*',
     'schemas/*.json',
     'usage/schemas/*.json',
+    '_torch/modeling_v2/models/minimax_m3/m31_tuning/**/*.json',
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
@@ -359,7 +360,8 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
             filename[len(prefix):]):
         return True
     if filename.startswith(
-        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/")):
+        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/",
+         "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/")):
         return filename.endswith(".json")
     return filename.startswith((
         "tensorrt_llm/grpc/openengine/_generated/",
@@ -1188,7 +1190,7 @@ if (nccl_extensions_root / "nccl").is_dir():
     )
     package_dirs["nccl"] = str(nccl_extensions_root / "nccl")
     nccl_extensions_package_data = {
-        "nccl.ep": ["lib/*.so", "include/**/*"],
+        "nccl.ep": ["lib/*.so", "lib/cu*/libnccl_ep.so.0", "include/**/*"],
         "nccl._extensions.bindings": ["*.so", "_internal/*.so"],
         "nccl._extensions.bindings._internal": ["*.so"],
     }
@@ -1239,6 +1241,7 @@ setup(
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.14",
     ],
     distclass=BinaryDistribution,
     cmdclass={"build_py": BuildPy},

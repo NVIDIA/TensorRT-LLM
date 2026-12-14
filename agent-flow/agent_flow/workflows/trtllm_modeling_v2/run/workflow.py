@@ -48,13 +48,16 @@ from ..agents.roles import PACKAGED_SKILLS_DIR, resolve_role_agents
 from ..agents.slots import AgentGate, Priority, turn_priority
 from ..agents.turns import InProcessTurnExecutor, TurnRequest, TurnTimeout
 from ..checks import boot as boot_checks
-from ..checks import check_runtime
+from ..checks import check_runtime, e2e
 from ..checks import verdict as check_result
+from ..checks.eval_score import ACCURACY_CORE
 from ..infra.compute.commands import CommandExecutor
 from ..infra.compute.environment import RunEnvironment
 from ..infra.files import write_text_atomic
 from ..infra.git import CommitPolicy, git_output
-from ..spec.task_schema import load_and_validate_task_yaml
+from ..spec import verification as verification_mod
+from ..spec.task_schema import load_and_validate_task_yaml, members_for, widest_world_size
+from ..spec.variants import variants
 from . import orchestrator as orchestrator_mod
 from .execution.handoff import current_decision
 from .execution.tasks import ExecutionStage, _start_with_the_survey
@@ -73,6 +76,7 @@ from .startup import bootstrap
 from .startup import primers as primers_mod
 from .startup.bootstrap import HOST_FACTS_FILENAME, TROUBLESHOOTING_HINT
 from .validation import contract as contract_mod
+from .validation.completion import JUDGE_EDITS_FILENAME
 
 #: How many tasks run at once: the CLI's --max-parallel-tasks default.
 DEFAULT_MAX_PARALLEL_TASKS = orchestrator_mod.DEFAULT_MAX_PARALLEL_TASKS
@@ -139,7 +143,7 @@ class TrtllmModelingV2Workflow:
         event_window_s: float = DEFAULT_EVENT_WINDOW_S,
         primers: bool = True,
     ) -> None:
-        self.workspace = Path(workspace)
+        self.workspace = Path(workspace).resolve()
         self.event_window_s = event_window_s
         # The planner's, kernel writers' and assemblers' turns start as forks of one
         # briefing session per role (run/startup/primers.py); off, each starts afresh.
@@ -202,6 +206,7 @@ class TrtllmModelingV2Workflow:
                 "graph.yaml",
                 "graph.proposed.yaml",
                 contract_mod.STATUS_FILENAME,
+                JUDGE_EDITS_FILENAME,
                 # A fresh survey gets its own review.
                 "survey_review.md",
             ):
@@ -633,7 +638,7 @@ class TrtllmModelingV2Workflow:
             committed = self._committed_blobs(repo, head)
             if committed is None:
                 return ""
-            keep = gate_inputs(self.task_data, repo)
+            keep = self._gate_inputs(repo)
             blobs = {
                 path: blob
                 for path, blob in committed.items()
@@ -667,6 +672,26 @@ class TrtllmModelingV2Workflow:
             return "", ""
         marker = self._commit_marker(commits.pop(), reads)
         return (ident, marker) if marker else ("", "")
+
+    def _judge_digest(self, check: contract_mod.Check, commit: str | None = None) -> str:
+        """Content digest of the extra-check files judging ``check`` at ``commit`` (or HEAD)."""
+        if not check.extra_checks:
+            return ""
+        preflight = getattr(self, "_preflight", None)
+        if preflight is None or not getattr(preflight, "target_rel", ""):
+            return ""
+        repo = str(self.task_data.get("trtllm_repo_path") or "")
+        if not repo:
+            return ""
+        rev = commit or self._head() or None
+        return e2e.extra_checks_digest(
+            repo,
+            preflight.family,
+            preflight.target_rel,
+            check.extra_checks,
+            commit=rev,
+            case=e2e.case_id(check.unit, check.gate, check.member),
+        )
 
     def _verdict_holds(self, verdict: contract_mod.Verdict, workspace: Path | None = None) -> bool:
         """Whether ``verdict`` holds on the target as it is.
@@ -709,6 +734,14 @@ class TrtllmModelingV2Workflow:
 
     # ------------------------------------------------------------------ helpers
 
+    def _gate_inputs(self, repo: str | Path) -> frozenset[str]:
+        world = self.environment.world_size if self.environment else 1
+        preflight = self._preflight
+        target = (
+            (preflight.family, preflight.target_rel) if preflight and preflight.target_rel else None
+        )
+        return gate_inputs(self.task_data, repo, world_size=world, target=target)
+
     def _uncommitted_gate_inputs(self, repo: str) -> list[str] | None:
         """The files a gate reads that the checkout holds uncommitted; ``None`` when git cannot say.
 
@@ -722,7 +755,7 @@ class TrtllmModelingV2Workflow:
         )
         if dirt is None:
             return None
-        keep = gate_inputs(self.task_data, repo)
+        keep = self._gate_inputs(repo)
         return sorted(
             {
                 path
@@ -775,7 +808,7 @@ class TrtllmModelingV2Workflow:
                 yaml.safe_dump(self.task_data, sort_keys=False, allow_unicode=True),
                 encoding="utf-8",
             )
-        state = WorkflowState(task_path=str(self.task_path))
+        state = WorkflowState(task_path=str(self.task_path), starting_commit=self._head())
         self._checkpoint(state)
         return state
 
@@ -967,10 +1000,14 @@ class TrtllmModelingV2Workflow:
                 record["cells"][name] = {"sha": sha, "at": now}
             best = record["best"] or {}
             moved = len(holding) >= int(best.get("cells") or 0) and best.get("sha") != sha
-            if moved:
-                ref = self._point_branch(
-                    "best", sha, f"trtllm-modeling-v2: {len(holding)} of {len(owed)} cells passed"
-                )
+            if moved or (sha == best.get("sha") and len(holding) > int(best.get("cells") or 0)):
+                ref = best.get("ref")
+                if moved:
+                    ref = self._point_branch(
+                        "best",
+                        sha,
+                        f"trtllm-modeling-v2: {len(holding)} of {len(owed)} cells passed",
+                    )
                 record["best"] = {"sha": sha, "cells": len(holding), "ref": ref, "at": now}
             contract_mod.save_cells(self.workspace, record)
         if anew:
@@ -1066,30 +1103,75 @@ def gate_relevant(path: str, *, keep: Collection[str] = (), denied: Sequence[str
     return not (path.startswith(UNGATED_PREFIXES) or path.lower().endswith(UNGATED_SUFFIXES))
 
 
-def gate_inputs(task_data: Mapping[str, Any], repo: str | Path) -> frozenset[str]:
-    """The files a gate reads whole under the ungated paths, relative to the checkout.
+def gate_inputs(
+    task_data: Mapping[str, Any],
+    repo: str | Path,
+    *,
+    world_size: int = 1,
+    target: tuple[str, str] | None = None,
+) -> frozenset[str]:
+    """The files a check reads whole under the ungated paths, relative to the checkout.
 
-    The image a multimodal boot sends
-    when the spec names none, and every file inside the checkout that a
-    gate-facing block of the spec names (:data:`GATE_INPUT_BLOCKS`): an
-    options file, a prompts file, an image, a script in a command, and the
-    accuracy anchor tables.
+    The image a multimodal boot sends when the spec names none, and every file
+    inside the checkout that a gate-facing block of the spec names
+    (:data:`GATE_INPUT_BLOCKS`): an options file, a prompts file, an image, a
+    script in a command, and the accuracy anchor tables; the file of each pytest
+    test ``verification`` names; and what a test of datasets runs: the tree's
+    runner, ``accuracy_core``, the benchmarks' references and the current target's
+    generated e2e test, cases and extra checks (``checks/e2e.py``).
     """
     root = Path(repo)
-    keep = {boot_checks.DEFAULT_BOOT_IMAGE}
+    keep = {
+        boot_checks.DEFAULT_BOOT_IMAGE,
+        e2e.RUNNER_MODULE,
+        e2e.SHARED_EXTRA_CHECKS,
+        ACCURACY_CORE,
+    }
+    keep |= {f"{e2e.REFERENCES_DIR}/{name}.yaml" for name in verification_mod.BENCHMARKS}
     for block in GATE_INPUT_BLOCKS:
         for word in _path_words(task_data.get(block)):
             path = _in_checkout(word, root)
             if path is not None:
                 keep.add(path)
+    for (feature, _), entry in verification_mod.entries(task_data).items():
+        nodes = entry.get("pytest")
+        for node in [nodes] if isinstance(nodes, str) else nodes or ():
+            test_file = (
+                str(node).partition("::")[0].replace(verification_mod.FEATURE_PLACEHOLDER, feature)
+            )
+            paths = [test_file]
+            if verification_mod.MEMBER_PLACEHOLDER in test_file:
+                members = entry.get("members")
+                if not members or members in ("all", ["all"]):
+                    variant = variants(task_data).get(feature)
+                    unit = (variant.get("unit") or "core") if variant is not None else feature
+                    members = (variant or {}).get("members") or members_for(
+                        task_data, unit, widest_world_size(task_data, world_size)
+                    )
+                paths = [
+                    test_file.replace(verification_mod.MEMBER_PLACEHOLDER, member)
+                    for member in ([members] if isinstance(members, str) else members)
+                ]
+            for name in paths:
+                path = _in_checkout(name, root, must_exist=False)
+                if path is not None:
+                    keep.add(path)
+        deployment = entry.get("deployment")
+        if isinstance(deployment, Mapping):
+            for word in deployment.values():
+                path = _in_checkout(str(word), root, must_exist=False)
+                if path is not None:
+                    keep.add(path)
+    if target:
+        keep.update(e2e.generated_paths(*target), e2e.extra_check_files(*target))
     return frozenset(keep)
 
 
-def _in_checkout(name: str, root: Path) -> str | None:
+def _in_checkout(name: str, root: Path, *, must_exist: bool = True) -> str | None:
     """``name``, a path absolute or relative to ``root``, as a file in the checkout; else ``None``."""
     candidate = Path(name) if os.path.isabs(name) else root / name
     try:
-        if candidate.is_file():
+        if not must_exist or candidate.is_file():
             return candidate.resolve().relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
         pass
