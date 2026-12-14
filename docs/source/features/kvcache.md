@@ -716,12 +716,15 @@ still recompute-pause a victim when needed. Context-path preemption is unchanged
 
 `TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS` controls this wait:
 
-- **Unset:** wait without a limit when the manager has a cache tier below GPU
+- **Unset:** at each allocation failure, wait without a limit when the pool
+  that ran out of pages has a currently usable cache tier below GPU
   and attention DP is disabled. Attention-DP pools use immediate recompute-pause
   to avoid withholding reclaim that would restore the decode batch. In a GPU-only
   pool, do not wait: suspension cannot reclaim GPU pages there.
   This includes `host_cache_size=0`, GPU-only aggregated Helix, and connectors
-  whose page-address registration requires a GPU-only pool.
+  whose page-address registration requires a GPU-only pool. Target and draft
+  pools are checked separately; a retired remote-only tier no longer permits
+  waiting by default.
 - **Negative integer:** explicitly wait without a limit, including in attention-DP
   and GPU-only pools. This can reduce the decode batch when suspended requests
   retain their pages, so use it only after measuring the workload.
@@ -736,8 +739,12 @@ still recompute-pause a victim when needed. Context-path preemption is unchanged
 
 The setting is parsed once when the scheduler is constructed. Empty or
 non-integer values raise an error naming the variable. The startup log reports
-the effective bound (`unbounded` for negative values), and debug logs report each
+`auto` when unset or the explicit bound (`unbounded` for negative values), and debug logs report each
 wait and its count. Disabling recompute pause also disables this wait.
+
+Waiting or suspending KV does not release a resident LoRA adapter. Its pages
+remain reserved before context admission, without consuming forward-pass token
+or request budgets; contexts using the same adapter can share that reservation.
 
 Waiting trades less re-prefill work for potentially smaller decode batches.
 Attention-DP/MTP workloads can prefer earlier recompute-pause even with a host

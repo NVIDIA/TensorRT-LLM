@@ -643,6 +643,7 @@ def make_peft_cache_manager(max_device_pages, pages_per_task=1):
     mgr = Mock()
     mgr.max_device_pages = max_device_pages
     mgr.determine_num_pages.return_value = pages_per_task
+    mgr.is_task_cached_device.return_value = False
     return mgr
 
 
@@ -1264,6 +1265,26 @@ class TestKVCacheFailuresGen:
         assert ids(out.recompute_paused_requests) == [99]
         mgr.free_resources.assert_called_once_with(reqs[2])
 
+    @pytest.mark.parametrize("max_wait_iters", [None, -1])
+    def test_wait_policy_follows_retired_cache_tier(self, max_wait_iters: int | None) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        mgr.has_cache_tier_below_gpu = False
+        mgr.can_evict = False
+        out = sched.schedule_request(reqs, set())
+        if max_wait_iters is None:
+            assert ids(out.generation_requests) == [0, 1]
+            assert ids(out.recompute_paused_requests) == [99]
+            mgr.free_resources.assert_called_once_with(reqs[2])
+        else:
+            assert ids(out.generation_requests) == [0]
+            assert out.recompute_paused_requests == []
+            mgr.free_resources.assert_not_called()
+
     @pytest.mark.parametrize(("max_wait_iters", "wait_passes"), [(None, 0), (-1, None), (2, 2)])
     def test_attention_dp_recompute_pause_wait_policy(
         self, max_wait_iters: int | None, wait_passes: int | None
@@ -1719,25 +1740,31 @@ class TestKVCacheFailuresGen:
         assert recompute_pause_state.victim_indices == set()
         mgr.free_resources.assert_not_called()
 
-    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self):
+    @pytest.mark.parametrize("generation_ahead", [False, True])
+    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self, generation_ahead):
         """When the draft pool refuses, a suspended request whose target pages
         sit below GPU still holds draft pages on GPU, so it is torn down."""
         current = make_gen_request(0)
         suspended_tail = make_gen_request(1)
         mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
         mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
-        draft_calls = []
+        freed_request_ids = set()
 
         def draft_alloc(req):
-            draft_calls.append(req.py_request_id)
-            return len(draft_calls) > 1
+            return req.py_request_id == 2 or 1 in freed_request_ids
 
-        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=draft_alloc)
+        draft_mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=draft_alloc, has_cache_tier_below_gpu=False
+        )
+        draft_mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.py_request_id)
         sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
 
-        out = sched.schedule_request([current, suspended_tail], set())
+        reqs = [current, suspended_tail]
+        if generation_ahead:
+            reqs.insert(0, make_gen_request(2))
+        out = sched.schedule_request(reqs, set())
 
-        assert ids(out.generation_requests) == [0]
+        assert ids(out.generation_requests) == ([2, 0] if generation_ahead else [0])
         assert ids(out.recompute_paused_requests) == [1]
         draft_mgr.free_resources.assert_called_once_with(suspended_tail)
 
@@ -3704,6 +3731,32 @@ class TestDeadlockDetection:
 
 
 class TestPEFT:
+    @pytest.mark.parametrize("resident_id", [1, 99])
+    def test_waiting_generation_keeps_resident_peft_claims(self, resident_id):
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: req.py_request_id == 0, can_evict=True
+        )
+        peft = make_peft_cache_manager(max_device_pages=1)
+        peft.is_task_cached_device.side_effect = lambda task_id: task_id == 10
+        sched = make_scheduler(mgr, max_batch_size=3, max_num_tokens=3, peft_cache_manager=peft)
+        generation = [
+            make_gen_request(request_id, lora_task_id=10 if request_id == resident_id else None)
+            for request_id in (0, 1, 99)
+        ]
+        context = [
+            make_ctx_request(2, 1, lora_task_id=10),
+            make_ctx_request(3, 1),
+            make_ctx_request(4, 1, lora_task_id=5),
+        ]
+
+        out = sched.schedule_request([*context, *generation], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert set(ids(out.context_requests)) == {2, 3}
+        assert set(ids(out.paused_requests)) == {1, 99}
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
     @pytest.mark.parametrize("retained_adapter", [None, 0, 1])
     @pytest.mark.parametrize("pending_termination", [False, True])
     def test_executor_defers_lora_while_cancelled_request_retains_adapter(
