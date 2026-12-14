@@ -1629,6 +1629,7 @@ def test_target_encoded_plane_flows_through_spec_geometry_and_estimation():
         ("qwen4", torch.bfloat16),
         ("kimi", torch.float32),
         ("glm", torch.float32),
+        ("shortcut", torch.float32),
     ],
 )
 def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, expected_auto_dtype):
@@ -1644,6 +1645,90 @@ def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, exp
     ssm_planes = spec.planes_for_role(MambaRole.SSM_STATE)
     assert len(ssm_planes) == 2
     assert all(plane.dtype == expected_auto_dtype for plane in ssm_planes)
+
+
+@pytest.mark.cpu_only
+def test_registered_model_keeps_checkpoint_policy_without_a_dtype_override(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    class CustomGlm(DecoderModelForCausalLM):
+        get_recurrent_state_spec = staticmethod(Glm5NextForCausalLM.get_recurrent_state_spec)
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "CustomGlm", CustomGlm)
+    config = _text_config("glm", architecture="CustomGlm")
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model, "float16")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+    with pytest.raises(ValueError, match="GLM5-next KDA recurrent-state cache supports float32"):
+        validate_and_set_mamba_ssm_cache_dtype(model, "int8")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_wrapper_uses_the_selected_text_models_cache_dtype(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    class CustomGdn(Qwen3NextForCausalLM):
+        @staticmethod
+        def get_recurrent_state_dtype(pretrained_config, requested_dtype, stochastic_rounding):
+            return requested_dtype or torch.float32
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "CustomGdn", CustomGdn)
+    config = _wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
+    config.text_config.architectures = ["CustomGdn"]
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model, "auto")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+    spec = model.get_recurrent_state_spec()
+    assert spec is not None
+    assert resolve_mamba_base_geometry(spec, model.mapping).ssm_state_dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_kimi_wrapper_rejects_stochastic_rounding_before_updating_the_cache():
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _wrapper_config("KimiK3ForConditionalGeneration", mirrored=False)
+    config.text_config.mamba_ssm_cache_dtype = "bfloat16"
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model_config, "auto")
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+    with pytest.raises(ValueError, match="mamba_ssm_stochastic_rounding is not supported"):
+        validate_and_set_mamba_ssm_cache_dtype(model_config, "bfloat16", True)
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+    validate_and_set_mamba_ssm_cache_dtype(model_config, "bfloat16")
+    spec = model_config.get_recurrent_state_spec()
+    assert spec is not None
+    assert resolve_mamba_base_geometry(spec, model_config.mapping).ssm_state_dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("family", ["kimi", "glm", "shortcut"])
+def test_recurrent_dtype_before_architecture_resolution(family):
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_auto_ssm_cache_dtype
+
+    config = _text_config(family)
+    config.architectures = None
+    assert resolve_auto_ssm_cache_dtype(config, torch.float16) == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_glm_wrapper_normalizes_the_cache_dtype_only_at_load_time():
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        effective_mamba_ssm_cache_dtype,
+        validate_and_set_mamba_ssm_cache_dtype,
+    )
+
+    config = _wrapper_config("Glm5NextForConditionalGeneration", mirrored=False)
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    assert effective_mamba_ssm_cache_dtype(model_config, "float16") == torch.float16
+    validate_and_set_mamba_ssm_cache_dtype(model_config, "float16")
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
 
 @pytest.mark.cpu_only

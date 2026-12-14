@@ -111,6 +111,14 @@ Rules:
   `quant_config.mamba_ssm_cache_dtype`, which `validate_and_set_mamba_ssm_cache_dtype` sets from
   the KV cache configuration while the model config is loaded. A reader that runs before that
   gets the family's default dtype, so it uses the layer kinds only.
+
+  The loader and cache parameter builder both call the model's
+  `get_recurrent_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)`.
+  The hook validates explicit requests and chooses the default when `requested_dtype` is
+  `None`. Returning `None` lets the checkpoint's cache dtype, then its model dtype, decide.
+  A VLM forwards to its text backbone. A family's `routing.py` can register a default policy
+  by checkpoint model type with `@recurrent_state_dtypes`. It applies when the architecture
+  has no override, including older model classes and checkpoints without an architecture name.
 - **`None` is not "no recurrent layers".** The hook returns `None` for an architecture that has no
   recurrent layers at all. A recurrent architecture whose configuration selects none returns a
   declaration without `RECURRENT` layers; it has no plane, so it carries no geometry.

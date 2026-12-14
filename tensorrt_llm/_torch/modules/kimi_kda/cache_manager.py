@@ -2286,6 +2286,19 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         self.on_state_transfer_complete(request_ids)
 
 
+def get_kimi_state_dtype(
+    config, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
+    """Only the linear-attention variant stores KDA state."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import is_kimi_linear
+
+    if not is_kimi_linear(config):
+        return requested_dtype
+    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(config)
+    validate_kimi_state_cache_dtype(dtype, stochastic_rounding)
+    return dtype
+
+
 def resolve_kimi_ssm_cache_dtype(config) -> torch.dtype:
     """Default KDA state to FP32; BF16 requires an explicit cache configuration.
 
@@ -2390,6 +2403,7 @@ __all__ = [
     "create_kda_replay_state",
     "get_kda_replay_num_spec",
     "get_kimi_cache_params",
+    "get_kimi_state_dtype",
     "kda_mtp_replay_unsupported_reason",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",

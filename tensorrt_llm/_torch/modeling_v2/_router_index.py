@@ -69,6 +69,8 @@ def without_feature_checks() -> Iterator[None]:
 
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
@@ -171,6 +173,33 @@ def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)
+
+
+# The cache dtype can be queried before the checkpoint has an architecture name.
+_RECURRENT_STATE_DTYPES: dict[
+    str, Callable[[Any, torch.dtype | None, bool], torch.dtype | None]
+] = {}
+
+
+def recurrent_state_dtypes(*model_types: str):
+    """Register a checkpoint family's policy for models without their own dtype override."""
+
+    def register(policy):
+        for model_type in model_types:
+            assert model_type not in _RECURRENT_STATE_DTYPES, f"Duplicate policy for {model_type}"
+            _RECURRENT_STATE_DTYPES[model_type] = policy
+        return policy
+
+    return register
+
+
+def get_recurrent_state_dtype_policy(config):
+    """Find a family's policy before selecting a deployment target."""
+    model_type = getattr(config, "model_type", None)
+    if not model_type:
+        return None
+    registered_routes()
+    return _RECURRENT_STATE_DTYPES.get(model_type)
 
 
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}

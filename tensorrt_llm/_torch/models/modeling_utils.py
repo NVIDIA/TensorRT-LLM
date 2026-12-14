@@ -949,6 +949,19 @@ class DecoderModelForCausalLM(nn.Module,
         return False
 
     @staticmethod
+    def get_recurrent_state_dtype(
+            pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+            stochastic_rounding: bool) -> Optional[torch.dtype]:
+        """Keep the checkpoint family's policy when the model has no override."""
+        from ..modeling_v2._router_index import get_recurrent_state_dtype_policy
+
+        policy = get_recurrent_state_dtype_policy(pretrained_config)
+        if policy is not None:
+            return policy(pretrained_config, requested_dtype,
+                          stochastic_rounding)
+        return requested_dtype
+
+    @staticmethod
     def get_recurrent_kv_cache_manager_cls(
             pretrained_config: Any) -> Optional[type]:
         """Return the V2 cache manager class of the model's recurrent family.
@@ -1445,6 +1458,16 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     if not architectures:
         return None
     return get_registered_model_class(architectures[0])
+
+
+def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool) -> Optional[torch.dtype]:
+    """Apply the registered model's cache policy, leaving None for the caller's auto fallback."""
+    model_cls = resolve_model_class(pretrained_config)
+    policy = getattr(model_cls, "get_recurrent_state_dtype",
+                     DecoderModelForCausalLM.get_recurrent_state_dtype)
+    return policy(pretrained_config, requested_dtype, stochastic_rounding)
 
 
 def _resolve_recurrent_state_spec_provider(

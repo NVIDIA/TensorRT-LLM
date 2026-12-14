@@ -49,6 +49,7 @@ from ..attention.backends.sparse.glm_kpool import (
     glm_kpool_cache_row_dim,
 )
 from ..attention.backends.utils import create_attention
+from ..configs.glm5_next import get_glm5_next_state_dtype
 from ..distributed import AllReduceStrategy
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
@@ -613,6 +614,8 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     def get_preferred_transceiver_runtime(cls, pretrained_config=None) -> str:
         """Use Python NIXL to transfer the hybrid cache, including recurrent state."""
         return "PYTHON"
+
+    get_recurrent_state_dtype = staticmethod(get_glm5_next_state_dtype)
 
     @staticmethod
     def get_recurrent_state_spec(
