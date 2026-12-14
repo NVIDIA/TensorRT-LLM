@@ -48,7 +48,6 @@ from multinode_utils import (
     wait_for_signal,
 )
 
-from tensorrt_llm._utils import get_sm_version
 
 if TYPE_CHECKING:
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
@@ -740,8 +739,7 @@ def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.timeout(12000)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(180000)
-@pytest.mark.skipif(get_sm_version() != 103, reason="MiniMax M3.1 Flash stress QA targets GB300")
 def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
-    """QA stress coverage for the built-in MiniMax M3.1 Flash path on GB300."""
+    """QA stress coverage for the built-in MiniMax M3.1 Flash path."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
