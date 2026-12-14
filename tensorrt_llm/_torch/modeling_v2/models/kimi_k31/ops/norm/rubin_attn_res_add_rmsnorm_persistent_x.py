@@ -86,6 +86,19 @@ def _cells() -> tuple[Cell, ...]:
                     ),
                 )
             )
+    for name, n, flags in (
+        ("MoE fold", 9, dict(addend=True, addend2=True)),
+        ("FP32 router", 2, dict(addend=True, f32=True)),
+        ("FP32 router at a block boundary", 3, dict(f32=True)),
+    ):
+        cells.append(
+            Cell(
+                why=f"DEP28 B32 k5, {name}",
+                spec=dict(
+                    tokens=192, candidates=n, hidden=_HIDDEN, eps=_EPS, two_row_ctas=True, **flags
+                ),
+            )
+        )
     return tuple(cells)
 
 
@@ -98,6 +111,7 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
     - ``f32``: ``output_f32 = output.float()``;
     - ``mx``: ``(codes, scales)`` = ``mxfp8_quantize(output, True, 32)`` (0, 1, or 2 addends, without ``f32``);
     - ``grid_cap``: min(SMs, rows) CTAs.
+    - With two_row_ctas at 192 rows and PDL, 96 CTAs release dependents after input reads.
 
     Returns :class:`AttnResX`. Flag sets the kernel is built for: none, addend, addend + addend2, f32 with or
     without addend, and mx with 0, 1, or 2 addends.
@@ -131,6 +145,7 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
         f32: bool = False,
         mx: bool = False,
         grid_cap: bool = False,
+        two_row_ctas: bool = False,
     ) -> AttnResX:
         return AttnResX(
             *_launch(
@@ -146,6 +161,7 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
                 f32,
                 mx,
                 grid_cap,
+                two_row_ctas,
             )
         )
 
@@ -164,6 +180,7 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
         f32: bool = False,
         mx: bool = False,
         grid_cap: bool = False,
+        two_row_ctas: bool = False,
     ) -> AttnResX:
         """Today's calls: the bf16 add(s) as torch rounds them, the persistent mix's reference, ``.float()`` and
         the catalog quantizer's reference. ``grid_cap`` places CTAs only."""
@@ -210,6 +227,7 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
         f32: bool = False,
         mx: bool = False,
         grid_cap: bool = False,
+        two_row_ctas: bool = False,
     ) -> None:
         assert prefix.dim() == 2 and prefix.shape[1] == _HIDDEN and prefix.dtype == torch.bfloat16
         assert block.dim() == 3 and block.shape[1:] == prefix.shape and 2 <= block.shape[0] + 1 <= 9

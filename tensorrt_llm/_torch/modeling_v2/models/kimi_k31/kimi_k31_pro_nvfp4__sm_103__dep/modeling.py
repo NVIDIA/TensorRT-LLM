@@ -68,6 +68,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import 
     mxfp8_quantize,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import (
+    FROZEN_PP4_MOE_EP_SIZES,
     dsa_model_defaults,
     text_config_of,
 )
@@ -135,7 +136,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear impor
     low_m_choice,
     plan_choice,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import k31_low_m_plan
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+    K31_LOW_M_PLAN_DEP_D1,
+    k31_low_m_plan,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.moe_residual_add import (
     k31_moe_residual_add,
 )
@@ -245,6 +249,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_mtp_verify import kda_mtp_verify
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_prefill import kda_prefill
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_prefill_conv import (
+    PP_KDA_CHUNK_CAPS,
     kda_packed_prefill_conv,
     kda_prefill_conv,
     kda_retained_prefill_conv,
@@ -314,7 +319,7 @@ from tensorrt_llm.quantization import QuantAlgo
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.host_embedding import HostEmbedding
 from ..ops.attention.dep_mla_ctx_q_fp8 import dep_mla_ctx_q_fp8, dep_mla_ctx_q_fp8_and_pad_pe
-from ..ops.attention.dep_paged_topk import dep_paged_topk, fused_remap_enabled
+from ..ops.attention.dep_paged_topk import DepGenerationTopK, dep_paged_topk, fused_remap_enabled
 from ..ops.comm.adp_vocab_parallel_head import DEFAULT_MAX_ROWS as _ADP_EXCHANGE_ROWS
 from ..ops.comm.adp_vocab_parallel_head import (
     build_top32_kernels,
@@ -350,7 +355,9 @@ from ..ops.spec import dflash2_ctx_methods as _dflash2_ctx_methods
 from ..ops.spec import exact_block_verify
 from ..ops.spec.zero_padding_rows import k31_copy_zero_padding_rows
 from . import weights as target_weights
+from .kernels.attention.prefill_mla_query import write_prefill_mla_query
 from .ops.attention.mla_nope_fp8 import dep24_mla_nope_fp8
+from .ops.attention.verify_index_schedule import refresh_long_verify_schedule
 from .ops.common import jit_prewarm, pp_prefill, pp_runtime
 from .ops.gemm import kda_verify_group, tray_weights
 from .ops.gemm.ctx_cublas_mxfp8 import (
@@ -365,6 +372,7 @@ from .ops.moe.dep_nvfp4_megamoe import (
     publish_dspark_real_rows,
     real_rows_buffer,
 )
+from .ops.moe.latent_up_prefetch import dep28_latent_up_prefetch
 from .weights import PROJECTOR_PREFIX, VISION_TOWER_PREFIX
 
 # TRTLLM_K31_NV_PREWARM_ALL / TRTLLM_K31_NV_JIT_WATCH (default off): the serving-path JIT watcher and the warmup
@@ -430,6 +438,35 @@ def _kda_decode_rows(tensor: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 # K31KDALinearAttention: the KDA layer on this layout's kernels.
 # ---------------------------------------------------------------------------
+
+
+def _local_generation_profile(
+    mapping: Mapping, moe_ep: int, *, zero_eplb: bool, tp_sizes: tuple[int, ...] = (24, 28)
+) -> bool:
+    """Full-row SM103 generation on equal attention-DP and expert groups."""
+    return (
+        zero_eplb
+        and mapping.enable_attention_dp
+        and mapping.pp_size == 1
+        and mapping.tp_size in tp_sizes
+        and mapping.tp_size == moe_ep
+        and disagg_role() == "generation"
+    )
+
+
+def _wide_shared_verify_enabled(
+    model_config: ModelConfig, ep_size: int, early_router: bool
+) -> bool:
+    """Opt in to split staging and a smaller expert grid on regular k5 B34–B36 graphs."""
+    # Off by default. Enable to reserve SMs for the shared MLP on a CP1 EP24 generation worker.
+    return (
+        early_router
+        and ep_size == 24
+        and model_config.mapping.cp_size == 1
+        and os.environ.get("TRTLLM_K31_NV_EP24_WIDE_SHARED_VERIFY") == "1"
+        and model_config.use_cuda_graph
+        and model_config.spec_config.spec_dec_mode.is_dspark()
+    )
 
 
 def _k31_decode_plan(mapping) -> Optional[dict]:
@@ -736,6 +773,7 @@ class K31KDALinearAttention(nn.Module):
     _verify_op = kda_mtp_verify
     VERIFY_KERNEL_KWARGS: dict = {}
     _pp_retained_conv = False
+    _pp_prefill_gate_overlap_rows = range(0)
     _k31_local_kda_ctx = False
     VERIFY_KERNEL_KWARGS = {"state_evict_last": True}
 
@@ -995,6 +1033,16 @@ class K31KDALinearAttention(nn.Module):
         packed_conv, onorm_g = self._prefill_qkvg(x, x2d)
         # Fresh requests start from zero recurrent state; the packed convolution clears their conv rows itself.
         rows = x2d.shape[0]
+        overlap_gates = (
+            bool(self._pp_prefill_gate_overlap_rows)
+            and not torch.compiler.is_compiling()
+            and rows in self._pp_prefill_gate_overlap_rows
+            and 1 <= num_prefills <= 4
+            and self._projection_aux_stream is not None
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if overlap_gates:
+            self._projection_fork_event.record()
         local_context = self._k31_local_kda_ctx and self.num_heads == 96 and num_prefills <= 5
         large_context = local_context and (
             rows == 4096 or 8160 <= rows <= 8192 or 12256 <= rows <= 12288
@@ -1018,7 +1066,7 @@ class K31KDALinearAttention(nn.Module):
         checkpoint = getattr(mamba_metadata, "kda_checkpoint", None)
         if checkpoint is not None:
             checkpoint.store_conv(packed_conv, conv_pool, slot_indices, has_init)
-        q, k, v = conv(
+        conv_args = (
             packed_conv,
             self._packed_conv_weight,
             conv_pool,
@@ -1027,7 +1075,19 @@ class K31KDALinearAttention(nn.Module):
             has_init,
             max_seqlen,
         )
-        beta, g = self._project_gate_inputs(x)
+        if overlap_gates:
+            (q, k, v), (beta, g) = maybe_execute_in_parallel(
+                lambda: conv(*conv_args),
+                lambda: self._project_gate_inputs(x),
+                self._projection_fork_event,
+                self._projection_join_event,
+                self._projection_aux_stream,
+                allow_eager=True,
+                fork_recorded_by_fn0=True,
+            )
+        else:
+            q, k, v = conv(*conv_args)
+            beta, g = self._project_gate_inputs(x)
         prefill = self._prefill_kernel if checkpoint is None else checkpoint.prefill
         o = prefill(
             q,
@@ -1534,8 +1594,10 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
     _mxfp8_lowm: bool = True
 
     _share_verify_quant = False
+    _share_verify_quant_204 = False
     _share_packed_conv = False
     _keep_wide_gate_weight = True
+    _pp_packed_gnq = False
 
     def __init__(
         self,
@@ -1546,6 +1608,7 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         extra_attrs: Optional[dict] = None,
         max_batch_size: Optional[int] = None,
         num_drafts: Optional[int] = None,
+        frozen_ep: int | None = None,
     ) -> None:
         assert mapping is None or mapping.enable_attention_dp, (
             "the Kimi K3.1 DEP target's KDA layer runs attention DP"
@@ -1640,15 +1703,34 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         # Load-time switch (CODE_RULES ModelCore): default on; set TRTLLM_K31_MXFP8_LOWM=0 to disable
         # custom SM103 MXFP8 low-M / verify-group kernels when bisecting against cuBLAS/reference GEMMs.
         self._mxfp8_lowm = mxfp8_lowm_enabled()
-        self._verify_group_min_rows = kda_verify_group.group_min_rows()
-        self._verify_group_wide_rows = kda_verify_group.group_wide_rows(
-            mapping.tp_size if mapping is not None else 1
+        frozen_ep = frozen_ep if self._tray_mapping is None else None
+        self._pipelined_group_verify = kda_verify_group.narrow_k5_profile(
+            mapping, frozen_ep, max_batch_size, num_drafts
+        )
+        self._panel_qkvg = (
+            self._pipelined_group_verify
+            and self._mxfp8_lowm
+            and self._tray_mapping is None
+            and max_batch_size is not None
+            and max_batch_size <= 8
+        )
+        self._panel_oproj = (
+            self._pipelined_group_verify and self._mxfp8_lowm and self._tray_mapping is None
+        )
+        if self._pipelined_group_verify:
+            self._verify_op = functools.partial(
+                kda_mtp_verify, wide_k5=True, stream_wide_state=True
+            )
+        self._verify_group_min_rows, self._verify_group_wide_rows = (
+            kda_verify_group.replicated_row_limits(mapping, frozen_ep, max_batch_size, num_drafts)
         )
         self._verify_group_wide_logged = False
         self._verify_group_mapping = (
             mapping
             if mapping is not None
-            and kda_verify_group.enabled_for_tp(mapping.tp_size, mapping.gpus_per_node)
+            and kda_verify_group.enabled_for_tp(
+                mapping.tp_size, mapping.gpus_per_node, frozen_ep=frozen_ep
+            )
             and mapping.pp_size == mapping.cp_size == 1
             and mapping.gpus_per_node % kda_verify_group.GROUP_SIZE == 0
             and disagg_role() == "generation"
@@ -1728,21 +1810,73 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
             getattr(model_config.spec_config, "max_draft_len", None) == 5
             and getattr(self, "_tray_mapping", None) is None
         )
+        self._share_verify_quant_204 = model_config.mapping.tp_size == 24
+        self._panel_qkvg = (
+            self._share_verify_quant
+            and model_config.mapping.tp_size == 28
+            and limit == 192
+            and self._mxfp8_lowm
+            and self._verify_group_mapping is None
+        )
+
+    def invalidate_decode_weights(self) -> None:
+        """Drop local fused views before a refit. Published tray allocations must be reused."""
+        if self._tray_mapping is None:
+            self._qkvg_proj_weight = self._qkvg_proj_scale = None
+        self._bfa_proj_weight = self._bfa_proj_scale = self._bfa_bf16_weight = None
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        if state_dict:
+            self.invalidate_decode_weights()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def finalize_decode_weights(self) -> None:
         """Fuse MXFP8 [q | k | v | g] and [f_a | b] locally (1-way), materialize lossless BF16
         ``[f_a | b]`` weights for ``M > 256`` gate projections, and swizzle o_proj scales.
         """
-        if self.q_proj.weight.device.type != "cuda":
+        if not self.q_proj.weight.is_cuda:
             return
         with torch.no_grad():
             projections = (self.q_proj, self.k_proj, self.v_proj, self.g_proj)
+            if self._panel_qkvg and self._qkvg_proj_weight is not None:
+                from ..kernels.gemm.mxfp8_lowm_gemm import is_weight_panels
+
+                if (
+                    is_weight_panels(self._qkvg_proj_weight)
+                    and all(is_weight_panels(proj.weight) for proj in projections)
+                    and is_weight_panels(self.o_proj.weight)
+                    and self.o_proj.swizzled_scale is not None
+                ):
+                    return
             self.o_proj.finalize_weights()
+            if getattr(self, "_panel_oproj", False):
+                from ..kernels.gemm.mxfp8_lowm_gemm import (
+                    is_full_sm103,
+                    pack_mxfp8_weight_panels_inplace,
+                )
+
+                if is_full_sm103(self.o_proj.weight.get_device()):
+                    pack_mxfp8_weight_panels_inplace(self.o_proj.weight)
             tray = None
             if self._tray_mapping is None:
                 self._qkvg_proj_weight, self._qkvg_proj_scale = merge_mxfp8_projection_weights(
                     projections
                 )
+                if self._panel_qkvg:
+                    from ..kernels.gemm.mxfp8_lowm_gemm import (
+                        is_full_sm103,
+                        pack_mxfp8_weight_panels_inplace,
+                    )
+
+                    if is_full_sm103(self._qkvg_proj_weight.get_device()):
+                        pack_mxfp8_weight_panels_inplace(
+                            self._qkvg_proj_weight, aliases=tuple(p.weight for p in projections)
+                        )
+                        pack_mxfp8_weight_panels_inplace(self.o_proj.weight)
             else:
                 tray = tray_weights.TrayWeights.get(self._tray_mapping, self._k31_extra_attrs)
                 owned = projections[tray.rank]
@@ -1785,6 +1919,9 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
                         if self._tray_mapping is not None
                         else self._verify_group_wide_rows,
                         group=tray.group if tray is not None else None,
+                        row_owned_qkvg=self._pipelined_group_verify
+                        and self._k31_verify_pdl
+                        and self._tray_mapping is None,
                         wide_tile=kda_verify_group.WIDE_TILE
                         if self._tray_mapping is None
                         and self._verify_group_wide_rows > kda_verify_group.MAX_ROWS
@@ -1906,6 +2043,10 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
             not batch
             or rows % batch
             or not 5 <= rows // batch <= 8
+            or (
+                getattr(group, "verify_metadata_width", 32) == 40
+                and (counts is None or len(counts) != 40)
+            )
             or (counts is not None and any(n != rows for n in counts))
         ):
             return super()._forward_impl(hidden_states, attn_metadata, output)
@@ -1926,10 +2067,15 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
         x2d = hidden_states[:rows]
         _, x, _ = self._verify_rows(x2d, steps, cache)
+        qkvg_weight = (
+            (self.q_proj, self.k_proj, self.v_proj, self.g_proj)[group.rank].weight
+            if self._panel_qkvg
+            else self._qkvg_proj_weight.chunk(kda_verify_group.GROUP_SIZE)[group.rank]
+        )
         qkvg, (beta, forget_gate) = _k31_verify_projection_pair(
             lambda: group.project(
                 x2d,
-                self._qkvg_proj_weight.chunk(kda_verify_group.GROUP_SIZE)[group.rank],
+                qkvg_weight,
                 self._qkvg_proj_scale.chunk(kda_verify_group.GROUP_SIZE)[group.rank],
             ),
             lambda: self._project_gate_inputs(x),
@@ -1946,11 +2092,17 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         core = self._k31_verify_kernel(
             self._verify_kwargs(projections, rows, steps, cache, cache.temporal, slots),
             self._k31_verify_pdl,
+            pipelined_group=self._pipelined_group_verify and steps == 6 and 4 <= batch <= 10,
         )
         return self._store_core(core, None)
 
     def _k31_verify_kernel(
-        self, verify_args: dict, use_pdl: bool, mx_pdl: bool = False
+        self,
+        verify_args: dict,
+        use_pdl: bool,
+        mx_pdl: bool = False,
+        *,
+        pipelined_group: bool = False,
     ) -> torch.Tensor:
         """``kda_mtp_verify(**verify_args, use_pdl=use_pdl, **VERIFY_KERNEL_KWARGS)``; with
         TRTLLM_K31_NV_MXFP8_FUSED_QUANT (``oproj``), where the two-CTA kernel runs and o_proj will run its
@@ -1959,7 +2111,7 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         dependent (same bits), so the o_proj GEMM streams its weights while the verify runs.
         """
         request = self._k31_oproj_mx_request(verify_args)
-        if request is None:
+        if request is None and not pipelined_group:
             return self._verify_op(**verify_args, use_pdl=use_pdl, **self.VERIFY_KERNEL_KWARGS)
         use_pdl = use_pdl or mx_pdl
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_v2 import (
@@ -1967,9 +2119,14 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         )
 
         core = k31_kda_mtp_verify_impl(
-            **verify_args, use_pdl=use_pdl, **self.VERIFY_KERNEL_KWARGS, mx_out=request
+            **verify_args,
+            use_pdl=use_pdl,
+            **self.VERIFY_KERNEL_KWARGS,
+            mx_out=request,
+            pipelined_group=pipelined_group,
         )
-        self._k31_pending_o_mx = (core, *request)
+        if request is not None:
+            self._k31_pending_o_mx = (core, *request)
         return core
 
     def _k31_oproj_mx_request(self, verify_args: dict) -> Optional[tuple]:
@@ -2006,7 +2163,9 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
                 and core.numel() == rows.numel()
                 and rows.is_contiguous()
             ):
-                out = _mxq().run_mid(codes, scales, sf_blocks, weight, scale, rows)
+                out = _mxq().run_mid(
+                    codes, scales, sf_blocks, weight, scale, rows, use_pdl=self._k31_verify_pdl
+                )
                 if out is not None:
                     if not self._k31_o_mx_logged:
                         self._k31_o_mx_logged = True
@@ -2127,7 +2286,9 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
                 and tuple(rows.shape) == tuple(x2.shape)
                 and x2.is_contiguous()
             ):
-                out = _mxq().run_mid(codes, scales, sf_blocks, weight, scale, x2)
+                out = _mxq().run_mid(
+                    codes, scales, sf_blocks, weight, scale, x2, use_pdl=self._k31_verify_pdl
+                )
                 if out is not None:
                     if not self._k31_mx_logged:
                         self._k31_mx_logged = True
@@ -2157,7 +2318,9 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         # Both mid-M GEMMs quantize the same BF16 rows when the preceding mix supplied no codes.
         if (
             self._share_verify_quant
-            and 160 < num_rows <= 192
+            and (
+                160 < num_rows <= 192 or (self._share_verify_quant_204 and leading_shape == (34, 6))
+            )
             and num_rows == x2.shape[0]
             and self._k31_pending_mx is None
             and self._mxfp8_lowm
@@ -2166,7 +2329,7 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
                 x2, weight, scale, self._bfa_proj_weight, self._bfa_proj_scale
             )
         ):
-            codes, scales = dep24_verify_quant(x2)
+            codes, scales = dep24_verify_quant(x2, use_pdl=self._k31_verify_pdl)
             if (
                 self._projection_aux_stream is not None
                 and not torch.cuda.is_current_stream_capturing()
@@ -2176,7 +2339,9 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
             blocks = (num_rows + 127) // 128
 
             def project(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
-                projected = _mxq().run_mid(codes, scales, blocks, w, sf)
+                projected = _mxq().run_mid(
+                    codes, scales, blocks, w, sf, use_pdl=self._k31_verify_pdl
+                )
                 assert projected is not None
                 return projected.reshape(*leading_shape, -1)
 
@@ -2335,7 +2500,12 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         xr = o.reshape(-1, self.head_dim)
         g_out = onorm_g.view(-1, self.num_heads, self.head_dim)
         q, sf = gated_rmsnorm_mxfp8(
-            xr, g_out, self.o_norm.weight, self.o_norm.variance_epsilon, "sigmoid"
+            xr,
+            g_out,
+            self.o_norm.weight,
+            self.o_norm.variance_epsilon,
+            "sigmoid",
+            packed_quant=self._pp_packed_gnq and 8128 <= g_out.shape[0] <= 8192,
         )
         if not self._fz1_gnq_logged:
             self._fz1_gnq_logged = True
@@ -2397,20 +2567,45 @@ _MLA_MASK_CAUSAL = 1
 class DepIndexer(K31Indexer):
     paged_topk = dep_paged_topk
 
-    def configure_paged_generation(self, mapping: Mapping, moe_ep: int, wide_k5: bool) -> None:
+    def configure_paged_generation(
+        self,
+        mapping: Mapping,
+        moe_ep: int,
+        wide_k5: bool,
+        *,
+        scratch=None,
+        regular_k5: bool = False,
+    ) -> None:
         """Select the FP8 generation sampler for this rank's expert-parallel layout."""
         if self.use_fp4 or self.index_topk != 2048:
             return
         if wide_k5 and fused_remap_enabled(default=True):
-            self.paged_topk = functools.partial(dep_paged_topk, wide_k5=True)
+            # Refine complete finite crossing bins from the 512-thread row-split staged list
+            # on regular DEP28 B28..B32 generation decode graphs.
+            staged_final_bin = (
+                regular_k5
+                and scratch is not None
+                and mapping.tp_size == moe_ep == 28
+                and mapping.pp_size == mapping.cp_size == 1
+                and mapping.enable_attention_dp
+                and disagg_role() == "generation"
+            )
+            if staged_final_bin:
+                jit_prewarm.prewarm_dep28_staged_gvr()
+            self.paged_topk = DepGenerationTopK(
+                wide_k5=True,
+                scratch=scratch,
+                split_widest_rows=mapping.tp_size == 28,
+                staged_final_bin=staged_final_bin,
+            )
         elif (
-            mapping.tp_size in (16, 20, 32)
+            mapping.tp_size in (16, 20, 28, 32, 40)
             and moe_ep == mapping.tp_size
             and mapping.enable_attention_dp
             and mapping.pp_size == 1
             and disagg_role() == "generation"
         ):
-            self.paged_topk = functools.partial(dep_paged_topk, page_balanced_k5=True)
+            self.paged_topk = DepGenerationTopK(wide_k5=False)
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
@@ -2455,6 +2650,7 @@ class DepMLAAttention(K31MLAAttention):
         quant_q_buffer: Optional[torch.Tensor] = None,
         quant_scale_qkv: Optional[torch.Tensor] = None,
         sparse_attn_indices: Optional[torch.Tensor] = None,
+        context_output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if quant_scale_qkv is None:
             return super().forward(
@@ -2481,7 +2677,9 @@ class DepMLAAttention(K31MLAAttention):
         if not is_generation and attention_input_type != AttentionInputType.context_only:
             raise ValueError("the MLA attention runs context-only or generation-only calls")
         metadata.use_paged_context_fmha = False
-        output = q.new_empty((q.size(0), self.num_heads * self.kv_lora_rank))
+        output = context_output
+        if output is None:
+            output = q.new_empty((q.size(0), self.num_heads * self.kv_lora_rank))
         if cu_q_seqlens is None:
             cu_q_seqlens = metadata.cu_q_seqlens
         if cu_kv_seqlens is None:
@@ -2671,8 +2869,11 @@ class K31MLA(nn.Module):
 
     dsa_deferred_q_b: Optional[DeferredQB] = None
 
+    _dep28_grouped_output = False
     _dep24_fp8_query = False
     _dep24_fp8_query_pdl = False
+    _low_m_fp8_query = False
+    _refresh_long_verify_schedule = False
 
     def __init__(
         self,
@@ -2828,13 +3029,29 @@ class K31MLA(nn.Module):
         self.num_heads_tp = self.num_heads // tp_size
         # Query heads of the absorbed MQA backend (padded, see padded_attention_heads).
         self.num_heads_attn = padded_attention_heads(self.num_heads_tp)
+        pp4_context = pp_prefill.uses_pp4_attention(config)
         self._prepare_fp8_ctx_q = (
             dtype == torch.bfloat16
             and self.mapping.enable_attention_dp
-            and self.mapping.tp_size in (8, 9, 16, 20, 24, 28, 32)
+            and (pp4_context or self.mapping.tp_size in (8, 9, 16, 20, 24, 28, 32))
             and disagg_role() != "generation"
             and (self.num_heads_tp, self.num_heads_attn, self.kv_lora_rank, self.qk_rope_head_dim)
             == (96, 128, 512, 64)
+        )
+        self._index_before_ctx_q = pp4_context and (
+            pp_prefill.resolved_moe_ep_size(self.mapping) == 8 or config.moe_load_balancer is None
+        )
+        self._fuse_pp4_prefill_query = (
+            pp4_context
+            and config.moe_load_balancer is None
+            and self._prepare_fp8_ctx_q
+            and sparse_params.indexer_k_dtype == "fp8"
+            and self.qk_nope_head_dim == 128
+        )
+        self._fuse_near_full_10k_query = (
+            self._fuse_pp4_prefill_query
+            and pp_prefill.resolved_moe_ep_size(self.mapping) == 10
+            and config.max_num_tokens == 10240
         )
 
         if rms_norm_eps is None:
@@ -2934,6 +3151,7 @@ class K31MLA(nn.Module):
                 24,
                 28,
                 32,
+                40,
             )
             self.mqa.indexer._dep_fp4_prefill = (
                 self.mqa.indexer.use_fp4
@@ -3237,10 +3455,18 @@ class K31MLA(nn.Module):
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
             prepare_nope = (
-                self._dep24_fp8_query
-                and 120 < num_tokens <= 192
-                and num_tokens == 6 * num_seqs
+                num_tokens == 6 * num_seqs
                 and not getattr(attn_metadata, "is_ragged_verify", False)
+                and (
+                    (
+                        self._dep24_fp8_query
+                        and (
+                            120 < num_tokens <= 192
+                            or (num_tokens in (204, 210, 216) and self.mapping.tp_size == 24)
+                        )
+                    )
+                    or (self._low_m_fp8_query and 0 < num_tokens <= 96)
+                )
             )
             query_quant_scale = None
             if prepare_nope:
@@ -3366,37 +3592,75 @@ class K31MLA(nn.Module):
         if not hasattr(self, "k_b_proj_trans"):
             raise RuntimeError("MLA absorption requires k_b_proj_trans")
 
-        # fused_q contains 1) the result of the following bmm with shape [num_tokens, num_heads, kv_lora_rank]
-        # 2) rope(q_pe) with shape [num_tokens, num_heads, qk_rope_head_dim]. rope is applied inside AttentionOp
+        # Native RoPE reads the BF16 positions before sparse attention consumes the FP8 query.
         quantize_query = (
             self._prepare_fp8_ctx_q and latent_cache is not None and self.mqa.has_fp8_kv_cache
         )
         pack_pe = quantize_query and 4096 <= num_tokens <= 12288
+        if (
+            pack_pe
+            and self._index_before_ctx_q
+            and not attn_metadata.is_cuda_graph
+            and kwargs.get("sparse_attn_indices") is None
+        ):
+            # The indexer scores its own projected inputs. It only needs the row count from q.
+            # Release its FP32 logits before allocating the absorbed query and attention output.
+            kwargs["sparse_attn_indices"] = self.mqa.sparse_attn_predict(
+                q, attn_metadata, False, kwargs.get("sparse_backend_args")
+            )
         # The FP8 pack writes zeros for the 32 padding heads without reading their BF16 rows.
         fused_q = self._new_fused_q(q, num_tokens, zero_padding=not pack_pe)
-        if self.k_b_proj_trans.dtype == torch.bfloat16:
-            # [num_heads, num_tokens, self.qk_nope_head_dim]
-            q_nope_t = q_nope.transpose(0, 1)
-            # [num_heads, num_tokens, self.kv_lora_rank]
+        if self.k_b_proj_trans.dtype != torch.bfloat16:
+            raise NotImplementedError(f"Missing bmm impl for dtype: {self.k_b_proj_trans.dtype}.")
+        fuse_query = (
+            self._fuse_pp4_prefill_query
+            and pack_pe
+            and not torch.compiler.is_compiling()
+            and (
+                num_tokens <= 8192
+                or (self._fuse_near_full_10k_query and 10176 <= num_tokens <= 10240)
+            )
+            and self.mqa.kv_scale_orig_quant is not None
+            and not attn_metadata.is_cuda_graph
+            and attn_metadata.num_ctx_tokens == attn_metadata.num_tokens
+            and not torch.is_grad_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+            and q.is_contiguous()
+            and self.k_b_proj_trans.is_contiguous()
+        )
+        if not fuse_query:
             q_nope_out = fused_q[:, : self.num_heads_tp, : self.kv_lora_rank].transpose(0, 1)
-
-            # [num_heads, num_tokens, self.qk_nope_head_dim] x [num_heads, kv_lora_rank, qk_nope_head_dim]
-            # -> [num_heads, num_tokens, kv_lora_rank] -> [num_tokens, num_heads, kv_lora_rank]
-            # The output of bmm is written directly into fused_q
             self._bmm_bf16_out(
-                q_nope_t,
+                q_nope.transpose(0, 1),
                 self.k_b_proj_trans,
                 self.k_b_proj_trans.transpose(1, 2),
                 q_nope_out,
             )
-        else:
-            raise NotImplementedError(f"Missing bmm impl for dtype: {self.k_b_proj_trans.dtype}.")
 
         if num_tokens and quantize_query:
             # The context RoPE kernel fills the remaining FP8 query columns while appending KV.
             quant_q = torch.empty_like(fused_q, dtype=torch.float8_e4m3fn)
             if pack_pe:
-                q_pe_attn = dep_mla_ctx_q_fp8_and_pad_pe(quant_q, fused_q, q_pe)
+                if fuse_query:
+                    q_pe_attn = fused_q[..., self.kv_lora_rank :]
+                    write_prefill_mla_query(q_nope, self.k_b_proj_trans, q_pe, quant_q, q_pe_attn)
+                else:
+                    q_pe_attn = dep_mla_ctx_q_fp8_and_pad_pe(quant_q, fused_q, q_pe)
+                if (
+                    self._index_before_ctx_q
+                    and (8128 <= num_tokens <= 8192 or (fuse_query and num_tokens > 8192))
+                    and self.mqa.kv_scale_orig_quant is not None
+                    and not attn_metadata.is_cuda_graph
+                    and not torch.is_grad_enabled()
+                    and not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    # RoPE reads the BF16 positional columns before FMHA reads the separate
+                    # FP8 query on this stream. The private BF16 buffer can hold FMHA's output.
+                    width = self.num_heads_attn * self.kv_lora_rank
+                    kwargs["context_output"] = fused_q.view(-1)[: num_tokens * width].view(
+                        num_tokens, width
+                    )
             else:
                 q_pe_attn = self._padded_q_pe(q_pe)
                 dep_mla_ctx_q_fp8(quant_q, fused_q)
@@ -3479,6 +3743,13 @@ class K31MLA(nn.Module):
             and o_proj.all_reduce is None
             and low_m_choice(plan, attn_output, o_proj.weight) is not None
         ):
+            if (
+                self._dep28_grouped_output
+                and attn_output.shape == (192, 12288)
+                and o_proj.weight.shape == (7168, 12288)
+                and not torch.is_grad_enabled()
+            ):
+                return k31_grouped_bf16_linear(attn_output, o_proj.weight, groups=56)
             # The layout plans this o_proj (attention DP: a plain GEMM, no reduction in it).
             return k31_low_m_linear(attn_output, o_proj.weight, plan, True)
         return self.o_proj(attn_output)
@@ -3494,7 +3765,9 @@ class K31MLA(nn.Module):
             and self._dep24_fp8_query
             and self.register_to_config
             and self.use_output_gate
-            and x.shape in ((180, 7168), (192, 7168))
+            and x.ndim == 2
+            and x.shape[1] == 7168
+            and x.shape[0] in range(150, 193, 6)
             and x.shape[0] == 6 * metadata.num_seqs
             and x.is_cuda
             and x.dtype == torch.bfloat16
@@ -3514,7 +3787,7 @@ class K31MLA(nn.Module):
         def attend():
             prefix = (
                 k31_grouped_bf16_linear(hidden_states, weight[:-gate_rows], groups=4)
-                if hidden_states.shape[0] == 180 and not torch.is_grad_enabled()
+                if hidden_states.shape[0] in range(150, 192, 6) and not torch.is_grad_enabled()
                 else k31_low_m_linear(
                     hidden_states, weight[:-gate_rows], self._k31_low_m_plan, True
                 )
@@ -3567,6 +3840,8 @@ class K31MLA(nn.Module):
         hidden_states: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
+        if self._refresh_long_verify_schedule:
+            refresh_long_verify_schedule(attn_metadata)
         if self._can_split_output_gate(hidden_states, attn_metadata):
             return self._attention_with_split_gate(position_ids, hidden_states, attn_metadata)
         if self.register_to_config:
@@ -4034,6 +4309,9 @@ class K31Nvfp4MoE(nn.Module):
     """Kimi K3.1 latent MoE block with NVFP4 A4W4 MegaMoE routed experts and MXFP8/BF16 shared experts."""
 
     _early_fp32_router = False
+    _prefetch_latent_up = False
+    _narrow_fp32_router = False
+    _wide_shared_verify = False
     _k31_low_m_plan = None
     _pp_shared_overlap = False
 
@@ -4082,6 +4360,7 @@ class K31Nvfp4MoE(nn.Module):
             e_score_correction_bias=lambda gate=self.gate: gate.e_score_correction_bias,
             routed_scaling_factor=self.gate.routed_scaling_factor,
             overlap_shared_expert=self._pp_shared_overlap,
+            split_wide_step=self._pp_shared_overlap and model_config.max_num_tokens == 10240,
         )
         self._use_megamoe = True
         self._route_stream = aux_stream_dict.get(AuxStreamType.MoeChunkingOverlap)
@@ -4113,6 +4392,18 @@ class K31Nvfp4MoE(nn.Module):
             tp_size=1 if attention_dp else None,
             reduce_output=use_shared_tp,
             allreduce_strategy=model_config.allreduce_strategy,
+        )
+        self.shared_experts._shared_verify = (
+            self.routed_experts.slots_per_rank in (23, 28)
+            and _local_generation_profile(
+                model_config.mapping,
+                self.routed_experts.ep_size,
+                zero_eplb=self.routed_experts.layer_load_balancer is None,
+                tp_sizes=(32, 40),
+            )
+            and getattr(model_config.spec_config, "max_draft_len", None) == 5
+            and self.shared_experts._mxfp8_lowm
+            and get_env_enable_pdl()
         )
         self.shared_expert_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self.moe_main_event = torch.cuda.Event()
@@ -4147,13 +4438,25 @@ class K31Nvfp4MoE(nn.Module):
             else "nvfp4"
         )
         self._early_fp32_router = (
-            self._fused_head_profile == "nvfp4_dep24"
-            and model_config.mapping.pp_size == 1
-            and disagg_role() == "generation"
-            and model_config.mapping.enable_attention_dp
+            (self.routed_experts.ep_size, self.routed_experts.slots_per_rank)
+            in ((24, 38), (28, 32))
+            and _local_generation_profile(
+                model_config.mapping,
+                self.routed_experts.ep_size,
+                zero_eplb=self.routed_experts.layer_load_balancer is None,
+            )
             and self.gate.weight.dtype == torch.float32
             and getattr(model_config.spec_config, "max_draft_len", None) == 5
         )
+        self._narrow_fp32_router = (
+            self.shared_experts._shared_verify and self.gate.weight.dtype == torch.float32
+        )
+        if self._narrow_fp32_router and self._k31_low_m_plan is not None:
+            self._k31_low_m_plan = K31_LOW_M_PLAN_DEP_D1
+        self._wide_shared_verify = _wide_shared_verify_enabled(
+            model_config, self.routed_experts.ep_size, self._early_fp32_router
+        )
+        self.routed_experts.wide_shared_verify = self._wide_shared_verify
         if self._fused_head:
             logger.info_once(
                 f"Kimi K3.1 NVFP4 DEP MoE head: router + latent down in one launch "
@@ -4165,7 +4468,9 @@ class K31Nvfp4MoE(nn.Module):
         """FP32 router logits."""
         if (
             self._early_fp32_router
-            and hidden_states.shape in ((144, 7168), (180, 7168), (192, 7168))
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 7168
+            and hidden_states.shape[0] in range(132, 193, 6)
             and hidden_states.dtype == torch.float32
             and self.gate.weight.dtype == torch.float32
             and torch.backends.cuda.matmul.allow_tf32
@@ -4176,7 +4481,7 @@ class K31Nvfp4MoE(nn.Module):
             and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled("cuda")
         ):
-            if hidden_states.shape[0] == 144:
+            if hidden_states.shape[0] <= 144:
                 from .ops.moe.verify_fp32_router import dep24_verify_fp32_router
 
                 return dep24_verify_fp32_router(hidden_states, self.gate.weight)
@@ -4188,6 +4493,31 @@ class K31Nvfp4MoE(nn.Module):
                     hidden_states.shape[0]
                 ):
                     return dep24_split_router(hidden_states, self.gate.weight, scratch)
+        if (
+            hidden_states.ndim == 2
+            and 33 <= hidden_states.shape[0] <= 48
+            and hidden_states.shape[1] == 7168
+            and self.gate.weight.dtype == torch.float32
+            and self.gate.weight.shape == (896, 7168)
+            and torch.backends.cuda.matmul.allow_tf32
+            and hidden_states.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled("cuda")
+        ):
+            m = hidden_states.shape[0]
+            pad_key = "k31_fp32_router_pad64"
+            pad_buf = self._k31_extra_attrs.get(pad_key)
+            if (
+                pad_buf is None
+                or pad_buf.device != hidden_states.device
+                or pad_buf.shape != (64, 7168)
+            ):
+                if torch.cuda.is_current_stream_capturing():
+                    return self.gate.compute_logits(hidden_states)
+                pad_buf = torch.zeros((64, 7168), dtype=torch.float32, device=hidden_states.device)
+                self._k31_extra_attrs[pad_key] = pad_buf
+            pad_buf[:m].copy_(hidden_states)
+            return F.linear(pad_buf, self.gate.weight)[:m]
         return self.gate.compute_logits(hidden_states)
 
     def _routed_projection(
@@ -4202,7 +4532,9 @@ class K31Nvfp4MoE(nn.Module):
             if (
                 self._early_fp32_router
                 and projection is self.routed_expert_down_proj
-                and hidden_states.shape in ((180, 7168), (192, 7168))
+                and hidden_states.ndim == 2
+                and hidden_states.shape[1] == 7168
+                and hidden_states.shape[0] in range(162, 193, 6)
                 and projection.weight.dtype == torch.bfloat16
                 and projection.weight.shape == (3584, 7168)
                 and hidden_states.is_contiguous()
@@ -4210,6 +4542,12 @@ class K31Nvfp4MoE(nn.Module):
                 and not torch.is_grad_enabled()
             ):
                 return k31_grouped_bf16_linear(hidden_states, projection.weight)
+            if (
+                self._narrow_fp32_router
+                and projection is self.routed_expert_up_proj
+                and 65 <= hidden_states.shape[0] <= 80
+            ):
+                return k31_fused_a_gemm(hidden_states, projection.weight.t())
             if low_m_choice(self._k31_low_m_plan, hidden_states, projection.weight) is not None:
                 return k31_low_m_linear(
                     hidden_states, projection.weight, self._k31_low_m_plan, True
@@ -4281,12 +4619,39 @@ class K31Nvfp4MoE(nn.Module):
         return Mapping.from_dict(mapping_dict)
 
     def post_load_weights(self) -> None:
-        if (
-            isinstance(self.shared_experts, K31Mxfp8SituMLP)
-            and self.shared_experts.gate_up_proj.swizzled_scale is None
-            and self.shared_experts.gate_up_proj.weight.is_cuda
-        ):
-            self.shared_experts.finalize_weights()
+        self._prefetch_latent_up = False
+        shared = self.shared_experts
+        if not isinstance(shared, K31Mxfp8SituMLP) or not shared.gate_up_proj.weight.is_cuda:
+            return
+        gate = shared.gate_up_proj
+        if gate.swizzled_scale is None or shared.down_proj.swizzled_scale is None:
+            shared.finalize_weights()
+        pack_dep28_gate = (
+            gate.swizzled_scale is not None
+            and self._early_fp32_router
+            and self.routed_experts.ep_size == 28
+            and self.routed_experts._max_num_tokens == 192
+            and shared._mxfp8_lowm
+        )
+        pack_shared_verify = (
+            gate.swizzled_scale is not None
+            and shared.down_proj.swizzled_scale is not None
+            and shared._shared_verify
+            and shared._mxfp8_lowm
+        )
+        if pack_dep28_gate or pack_shared_verify:
+            from ..kernels.gemm.mxfp8_lowm_gemm import (
+                is_full_sm103,
+                pack_mxfp8_weight_panels_inplace,
+            )
+
+            if is_full_sm103(gate.weight.get_device()):
+                pack_mxfp8_weight_panels_inplace(gate.weight)
+                if pack_dep28_gate:
+                    jit_prewarm.prewarm_dep28_latent_up(gate.weight.get_device())
+                    self._prefetch_latent_up = True
+                if pack_shared_verify and shared._down_weight_padded is None:
+                    pack_mxfp8_weight_panels_inplace(shared.down_proj.weight)
 
     def forward(
         self,
@@ -4296,11 +4661,16 @@ class K31Nvfp4MoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         shared_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        wide_shared_verify: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run NVFP4 MegaMoE routed experts alongside MXFP8 or BF16 shared experts."""
         identity = hidden_states
+        shared_destination = None
 
         def shared_forward() -> torch.Tensor:
+            if shared_destination is not None:
+                mx = shared_mx if shared_mx is not None else mxfp8_quantize_activation(identity)
+                return self.shared_experts.forward_prequantized(*mx, out=shared_destination)
             if shared_mx is not None:
                 return self.shared_experts.forward_prequantized(*shared_mx)
             return self.shared_experts.low_m_forward(identity)
@@ -4312,11 +4682,23 @@ class K31Nvfp4MoE(nn.Module):
             and not torch.compiler.is_compiling()
         )
 
+        wide_shared = (
+            wide_shared_verify
+            and self._wide_shared_verify
+            and parallel_route
+            and self.shared_expert_stream is not None
+            and torch.cuda.is_current_stream_capturing()
+            and self.routed_experts.can_overlap_wide_verify(
+                hidden_states.shape[0], all_rank_num_tokens
+            )
+        )
         separated = None
         if (
             self._early_fp32_router
             and parallel_route
-            and hidden_states.shape in ((144, 7168), (180, 7168), (192, 7168))
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 7168
+            and (hidden_states.shape[0] in range(126, 193, 6) or wide_shared)
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and self.routed_expert_down_proj.weight.shape == (3584, 7168)
@@ -4348,7 +4730,7 @@ class K31Nvfp4MoE(nn.Module):
             and parallel_route
             and hidden_states.ndim == 2
             and 120 < hidden_states.shape[0] <= 192
-            and hidden_states.shape[0] not in (180, 192)
+            and hidden_states.shape[0] not in range(162, 193, 6)
         ):
             early_logits = self._router_logits(
                 hidden_states if router_input is None else router_input
@@ -4401,11 +4783,23 @@ class K31Nvfp4MoE(nn.Module):
                 logits = self._router_logits(hidden_states)
                 routed_in = self._routed_projection(hidden_states, self.routed_expert_down_proj)
             if expert_ready_event is not None:
+                if (
+                    self.routed_experts._context_consume_norm
+                    and routed_in.dtype == torch.bfloat16
+                    and 8128 <= routed_in.shape[0] <= max_rows <= 8192
+                    and not torch.is_grad_enabled()
+                    and not _needs_module_call(self.routed_experts)
+                ):
+                    normalized = self.routed_experts.run_normalized_context(
+                        routed_in, logits, max_rows, self.routed_expert_norm, expert_ready_event
+                    )
+                    return self._routed_projection(normalized, self.routed_expert_up_proj)
                 y = self.routed_experts(
                     routed_in,
                     logits,
                     all_rank_num_tokens=all_rank_num_tokens,
                     expert_ready_event=expert_ready_event,
+                    prepared_bucket=separated[0] if separated is not None else None,
                 )
             elif separated is not None:
                 y = self.routed_experts(
@@ -4427,7 +4821,7 @@ class K31Nvfp4MoE(nn.Module):
             else 0
         )
         eager_overlap = False
-        expert_ready_event = None
+        expert_ready_event = self.moe_main_event if wide_shared and separated is not None else None
         if first_overlap_row:
             max_rows = (
                 max(all_rank_num_tokens)
@@ -4439,20 +4833,38 @@ class K31Nvfp4MoE(nn.Module):
                 and not torch.compiler.is_compiling()
                 and not torch.cuda.is_current_stream_capturing()
             )
-            if eager_overlap and 8128 <= max_rows <= 8192:
+            if eager_overlap and max_rows >= 8128:
                 # Earlier shared GEMMs can occupy the SMs needed to launch MegaMoE.
                 expert_ready_event = self.moe_main_event
+                if (
+                    self.routed_experts.layer_load_balancer is None
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape[0] >= 8128
+                    and not torch.is_grad_enabled()
+                    and self.shared_experts.accepts_context_mx(hidden_states)
+                ):
+                    # The main stream consumes the result after the join. Allocating it here
+                    # lets that stream reuse it as soon as its consumer has been enqueued.
+                    shared_destination = hidden_states.new_empty(
+                        hidden_states.shape, dtype=torch.bfloat16
+                    )
+        shared_reserved_full_192 = (
+            separated is not None
+            and hidden_states.shape[0] == 192
+            and separated[0].max_tokens == 192
+            and separated[0].wsf_e4_tactic.shared_expert_clusters == 2
+        )
         if (
             separated is not None
-            and hidden_states.shape[0] in (144, 180)
+            and (hidden_states.shape[0] in range(126, 192, 6) or shared_reserved_full_192)
             and self._route_stream is not None
             and self.shared_expert_stream is not None
         ):
             fork, latent_ready = self._route_events
             fork.record()
-            # For the partial 192-row bucket, let routing publish its indices before
-            # the shared MLP competes with the two independent producers.
-            route_first = hidden_states.shape[0] == 180
+            # Let routing publish its indices before the shared MLP competes with the two
+            # independent producers on the 192-row bucket (partial or cluster-reserved full).
+            route_first = hidden_states.shape[0] > 160
             latent_started = False
             shared_started = False
             latent_joined = False
@@ -4475,6 +4887,10 @@ class K31Nvfp4MoE(nn.Module):
                     shared_started = True
                     try:
                         shared_out = shared_forward()
+                        if shared_reserved_full_192 and self._prefetch_latent_up:
+                            # The expert stream still has the top-k reduction and normalization
+                            # to finish before it reads this projection.
+                            dep28_latent_up_prefetch(self.routed_expert_up_proj.weight)
                     finally:
                         self.moe_shared_event.record()
                 latent_ready.wait()
@@ -4571,6 +4987,7 @@ class K31Nvfp4DecoderLayer(nn.Module):
 
     _k31_pending_out = False
     _dep24_persistent_moe_mix = False
+    _dep28_two_row_mix = False
 
     def __init__(
         self,
@@ -4587,11 +5004,11 @@ class K31Nvfp4DecoderLayer(nn.Module):
         self.tp_size = model_config.mapping.tp_size
         _, resolved_moe_ep = K31Nvfp4MoE._select_moe_tp_ep(model_config.mapping)
         self._dep24_persistent_moe_mix = (
-            self.tp_size == 24
-            and resolved_moe_ep == 24
-            and model_config.mapping.pp_size == 1
-            and getattr(model_config, "moe_load_balancer", None) is None
-            and disagg_role() == "generation"
+            _local_generation_profile(
+                model_config.mapping,
+                resolved_moe_ep,
+                zero_eplb=getattr(model_config, "moe_load_balancer", None) is None,
+            )
             and _persistent_x_available()
         )
         dtype = torch.bfloat16
@@ -4602,6 +5019,7 @@ class K31Nvfp4DecoderLayer(nn.Module):
         if self.is_kda == is_mla:
             raise ValueError(f"Kimi K3.1 layer {layer_idx} must be exactly one of KDA/MLA")
 
+        pp4_context = pp_prefill.uses_pp4_attention(model_config)
         if self.is_kda:
             self.linear_attn = K31Nvfp4DepKDALinearAttention(
                 cfg,
@@ -4613,16 +5031,24 @@ class K31Nvfp4DecoderLayer(nn.Module):
                 num_drafts=model_config.spec_config.max_draft_len
                 if model_config.spec_config
                 else None,
+                frozen_ep=resolved_moe_ep if model_config.moe_load_balancer is None else None,
             )
             if isinstance(self.linear_attn, K31Nvfp4DepKDALinearAttention):
                 self.linear_attn._pp_retained_conv = (
-                    model_config.mapping.pp_size == 4
-                    and resolved_moe_ep in (8, 9)
-                    and model_config.mapping.enable_attention_dp
-                    and model_config.max_num_tokens == 8192
+                    pp4_context
+                    and model_config.max_num_tokens in PP_KDA_CHUNK_CAPS
                     and not model_config.use_cuda_graph
-                    and disagg_role() == "context"
                 )
+                if (
+                    self.linear_attn._pp_retained_conv
+                    and pp_prefill.resolved_moe_ep_size(model_config.mapping) in (6, 7, 8, 10)
+                    and model_config.max_num_tokens in (8192, 10240)
+                    and model_config.moe_load_balancer is None
+                    and cfg.hidden_size == 7168
+                ):
+                    cap = model_config.max_num_tokens
+                    self.linear_attn._pp_prefill_gate_overlap_rows = range(cap - 64, cap + 1)
+                    self.linear_attn._pp_packed_gnq = cap == 8192
                 if self._dep24_persistent_moe_mix:
                     self.linear_attn.configure_dep24_verify(model_config)
                 self.linear_attn._tray_exchange_first = (
@@ -4636,40 +5062,59 @@ class K31Nvfp4DecoderLayer(nn.Module):
                 model_config=model_config,
                 aux_stream_dict=aux_stream_dict,
             )
-            self.self_attn._dep24_fp8_query = (
-                self._dep24_persistent_moe_mix
-                and getattr(model_config.spec_config, "max_draft_len", None) == 5
+            can_pack_query = (
+                getattr(model_config.spec_config, "max_draft_len", None) == 5
                 and self.self_attn.dtype == torch.bfloat16
                 and self.self_attn.mqa.indexer is not None
                 and not self.self_attn.mqa.indexer.use_fp4
                 and (self.self_attn.num_heads_tp, self.self_attn.num_heads_attn) == (96, 128)
                 and (self.self_attn.kv_lora_rank, self.self_attn.qk_rope_head_dim) == (512, 64)
             )
+            self.self_attn._dep24_fp8_query = can_pack_query and self._dep24_persistent_moe_mix
+            self.self_attn._dep28_grouped_output = (
+                self.self_attn._dep24_fp8_query and self.tp_size == 28
+            )
+            self.self_attn._low_m_fp8_query = (
+                can_pack_query
+                and self.self_attn._dep24_fp8_query_pdl
+                and _local_generation_profile(
+                    model_config.mapping,
+                    resolved_moe_ep,
+                    zero_eplb=getattr(model_config, "moe_load_balancer", None) is None,
+                    tp_sizes=(28, 32, 40),
+                )
+            )
             if self.self_attn._dep24_fp8_query:
                 self.self_attn.configure_output_gate_overlap(
                     aux_stream_dict.get(AuxStreamType.MoeChunkingOverlap)
                 )
+            self.self_attn._refresh_long_verify_schedule = (
+                self.self_attn._low_m_fp8_query
+                and model_config.mapping.tp_size in (32, 40)
+                and model_config.max_batch_size in (5, 6)
+                and self.self_attn.mqa.has_fp8_kv_cache
+                and layer_idx + 1 == min(cfg.linear_attn_config["full_attn_layers"])
+            )
             indexer = self.self_attn.mqa.indexer
             if indexer is not None:
                 indexer.configure_paged_generation(
                     model_config.mapping, resolved_moe_ep, self._dep24_persistent_moe_mix
                 )
-            if disagg_role() == "context" and model_config.mapping.tp_size in (
-                8,
-                9,
-                16,
-                20,
-                24,
-                28,
-                32,
+            if pp4_context or (
+                disagg_role() == "context"
+                and model_config.mapping.tp_size in (8, 9, 16, 20, 24, 28, 32)
             ):
                 indexer = self.self_attn.mqa.indexer
                 if indexer is not None and not indexer.use_fp4 and indexer.index_topk == 2048:
-                    pp4_context = (
-                        model_config.mapping.pp_size == 4 and model_config.mapping.tp_size in (8, 9)
-                    )
                     indexer.split_midrange_prefill_mqa = pp4_context
                     indexer.balance_prefill_page_samples = pp4_context
+                    indexer.use_prefill_radix_remap = (
+                        pp4_context
+                        and resolved_moe_ep in (6, 7, 8, 10)
+                        and model_config.mapping.tp_size == resolved_moe_ep
+                        and model_config.max_num_tokens == 8192
+                        and model_config.moe_load_balancer is None
+                    )
                     indexer.prefill_topk_sfac64_full_chunk = pp4_context
                     indexer.prefetch_long_topk_rows = True
                     indexer.prefill_topk_sfac128 = True
@@ -4707,6 +5152,27 @@ class K31Nvfp4DecoderLayer(nn.Module):
                 low_m_plan=_k31_decode_plan(model_config.mapping),
             )
 
+        if not self.is_kda and (indexer := self.self_attn.mqa.indexer) is not None:
+            scratch = (
+                self.block_sparse_moe.routed_experts.router_scratch
+                if self._dep24_persistent_moe_mix
+                and self.is_moe
+                and self.block_sparse_moe is not None
+                else None
+            )
+            indexer.configure_paged_generation(
+                model_config.mapping,
+                resolved_moe_ep,
+                self._dep24_persistent_moe_mix,
+                scratch=scratch,
+                regular_k5=(
+                    (model_config.max_batch_size or 0) >= 28
+                    and model_config.spec_config is not None
+                    and model_config.spec_config.spec_dec_mode.is_dspark()
+                    and model_config.spec_config.max_draft_len == 5
+                ),
+            )
+
         self.input_layernorm = K31RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, dtype=dtype)
         self.post_attention_layernorm = K31RMSNorm(
             cfg.hidden_size, eps=cfg.rms_norm_eps, dtype=dtype
@@ -4715,6 +5181,13 @@ class K31Nvfp4DecoderLayer(nn.Module):
         self.attn_res_block_size = cfg.attn_res_block_size
         if self.attn_res_block_size is None:
             raise ValueError("Kimi K3.1 runtime expects attn_res_block_size to be set")
+        self._dep28_two_row_mix = (
+            self._dep24_persistent_moe_mix
+            and self.tp_size == 28
+            and model_config.max_num_tokens == 192
+            and getattr(model_config.spec_config, "max_draft_len", None) == 5
+            and jit_prewarm.prewarm_dep28_attn_res(layer_idx, self.attn_res_block_size)
+        )
         self.self_attention_res_norm = K31RMSNorm(
             cfg.hidden_size, eps=cfg.rms_norm_eps, dtype=dtype
         )
@@ -5200,10 +5673,24 @@ class K31Nvfp4ForCausalLM(DecoderModelForCausalLM[K31Nvfp4TextModel, Any]):
 
     def load_draft_weights(self, weights: Dict, weight_mapper=None) -> None:
         """The drafter checkpoint into :class:`DraftModel`, then the target's embedding and LM head shared with it."""
-        if self.model_config.mapping.has_pp() and not self.model_config.mapping.is_last_pp_rank():
+        mapping = self.model_config.mapping
+        if mapping.has_pp() and not mapping.is_last_pp_rank():
             return
         self.draft_model.load_weights(weights=weights, weight_mapper=weight_mapper)
         self.draft_model.load_weights_from_target_model(self)
+        if (
+            pp_prefill.is_pp4_context(mapping)
+            and (
+                pp_prefill.resolved_moe_ep_size(mapping) == 8
+                or self.model_config.moe_load_balancer is None
+            )
+            and self.spec_config.spec_dec_mode.is_dspark()
+            and os.environ.get("TRTLLM_K31_PP_COMPACT_DRAFT") == "1"
+        ):
+            # Context workers project the captured target states into draft K/V. The
+            # feed-forward layers only run when a generation worker proposes a draft.
+            for layer in self.draft_model.model.layers:
+                remove_weights(layer.mlp)
 
     def set_guided_decoder(self, guided_decoder) -> bool:
         if hasattr(self.spec_worker, "set_guided_decoder"):
@@ -6189,6 +6676,7 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
     _k31_tray_draft_head_enabled: bool = True
 
     _k31_publish_real_rows: bool = True
+    _low_m_verify_mask = False
 
     def __init__(
         self,
@@ -6202,14 +6690,14 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
     ):
         super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
         self._k31_allow_tray_head = not online_eplb or mapping.tp_size in (16, 32)
-        self._dep24_masked_markov = (
-            not online_eplb
-            and mapping.enable_attention_dp
-            and mapping.tp_size == 24
-            and mapping.pp_size == 1
-            and spec_config.max_draft_len == 5
-            and disagg_role() == "generation"
+        masked_verify = spec_config.max_draft_len == 5 and _local_generation_profile(
+            mapping,
+            K31Nvfp4MoE._select_moe_tp_ep(mapping)[1],
+            zero_eplb=not online_eplb,
+            tp_sizes=(24, 28, 32, 40),
         )
+        self._dep24_masked_markov = masked_verify and mapping.tp_size in (24, 28)
+        self._low_m_verify_mask = masked_verify and mapping.tp_size in (28, 32, 40)
         self._k31_tray_head_group: Optional[Mapping] = None
         # Load-time switch (CODE_RULES ModelCore): default on; set TRTLLM_K31_DEP_DRAFT_HEAD_VP=0
         # to disable tray-sharded vocab-parallel drafter LM head on DEP16/32.
@@ -6311,11 +6799,13 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
         slots = getattr(spec_metadata, "batch_slot_ids", None)
         dummy = getattr(spec_metadata, "dummy_slot_row", 0)
         if (
-            self._dep24_masked_markov
+            (
+                (self._low_m_verify_mask and 5 <= batch_size <= 16)
+                or (self._dep24_masked_markov and 20 <= batch_size <= 32)
+            )
             and packed_verify
             and num_contexts == 0
             and rows_per_request == 6
-            and 20 <= batch_size <= 32
             and dummy > 0
             and slots is not None
             and not getattr(spec_metadata, "is_ragged_verify", False)
@@ -6355,7 +6845,7 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
             not logits_refined
             and self._dep24_masked_markov
             and num_contexts == 0
-            and 23 <= batch_size <= 32
+            and (23 <= batch_size <= 32 or (34 <= batch_size <= 36 and self.mapping.tp_size == 24))
             and gen_logits.shape == (batch_size, 5, 163840)
             and gen_logits.is_cuda
             and gen_logits.dtype == torch.float32
@@ -6460,6 +6950,8 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
             draft_model, fused_dspark.K31DepGqaDSparkForCausalLM
         ):
             draft_model._dep24_grouped_wide = True
+            draft_model._group_wide_k5_heads = self.mapping.tp_size == 24
+            draft_model._dep28_grouped_output = self.mapping.tp_size == 28
         if (
             os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
             and self._k31_allow_tray_head
@@ -6524,7 +7016,18 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
     def _block_verify(self, spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset):
         if self._k31_fused_verify:
             out = exact_block_verify.dep_block_verify(
-                self, spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset
+                self,
+                spec_metadata,
+                draft_tokens,
+                draft_probs,
+                target_probs,
+                seed,
+                offset,
+                wide_k5=(
+                    34 <= draft_tokens.shape[0] <= 36
+                    and self._dep24_masked_markov
+                    and self.mapping.tp_size == 24
+                ),
             )
             if out is not None:
                 if not self._k31_fused_verify_logged:
@@ -6617,7 +7120,7 @@ class K31DFlashWorker(
             os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
             and self.mapping is not None
             and (
-                self.mapping.tp_size == 32
+                self.mapping.tp_size in (32, 40)
                 or (self.mapping.tp_size == 16 and not self._k31_adp_enabled())
             )
             and os.environ.get("TRTLLM_K31_TRAY_VOCAB_HEAD", "1") != "0"
@@ -7146,6 +7649,7 @@ class K31DFlashWorker(
             return None
         if (
             all_toks is None
+            or (world == 40 and len(all_toks) != world)
             or all_toks[group_base : group_base + gsize]
             != [b * (spec.runtime_draft_len + 1)] * gsize
         ):
@@ -7153,8 +7657,8 @@ class K31DFlashWorker(
         if (
             getattr(self, "_dep24_masked_markov", False)
             and gsize == 4
-            and ((width == 6 and rows in (144, 180, 192)) or (width == 5 and rows == 160))
-        ):
+            and ((width == 6 and 20 < b <= 32) or (width == 5 and 24 < b <= 32))
+        ) or (gsize == 8 and width in (5, 6) and 10 <= b <= 16):
             return k31_adp_vocab_logits(
                 hidden, head.weight, group, [rows] * gsize, group_columns=True
             )
@@ -7752,13 +8256,11 @@ class K31DFlashWorker(
                     # safety) and a placeholder page resolves to another's.
                     gen_capacity = self._ctx_block_counts[gen_rows_out] * self._ctx_page_size
                     col_idx = torch.minimum(col_idx, (gen_capacity - 1).unsqueeze(1)).clamp_(min=0)
-                if self._ctx_block_tables is None:
-                    col_idx = col_idx.clamp(max=self._max_ctx - 1)
+                else:
+                    # The private arena includes a full verification block of slack.
+                    # Give rejected rows distinct positions past the last accepted row.
+                    col_idx = col_idx.clamp(max=self._max_ctx + self._compute_block_size - 1)
 
-                # Fixed-size writes for CUDA graph compatibility:
-                # Write ALL entries but zero out invalid ones. Invalid
-                # writes land at clamped column indices beyond valid
-                # _ctx_len range, so they're harmless.
                 slot_flat = slots.unsqueeze(1).expand(-1, K + 1).reshape(-1)
                 col_flat = col_idx.reshape(-1)
                 proj_flat = projected_to_store  # already [num_gens*(K+1), proj_dim]
@@ -8475,6 +8977,7 @@ def _run_dep_layer(
                     pending.shared,
                     valid_block_residual,
                     *operands,
+                    two_row_ctas=layer._dep28_two_row_mix,
                 )
                 mixed = (res.updated, res.output)
         if mixed is None:
@@ -8523,20 +9026,28 @@ def _run_dep_layer(
 
     router_input = None
     shared_mx = None
-    if (
-        layer._dep24_persistent_moe_mix
-        and layer.is_moe
-        and hidden_states.is_cuda
-        and layer.block_sparse_moe is not None
-        and layer.block_sparse_moe._early_fp32_router
-        and layer.block_sparse_moe._route_events is not None
-        and do_multi_stream()
-        and not torch.compiler.is_compiling()
-        and 120 < hidden_states.shape[0] <= 192
-        and (
-            _k31_mix_persistent(hidden_states.shape[0], num_snapshots + 1)
-            or hidden_states.shape[0] in (144, 180)
+    moe = layer.block_sparse_moe if layer.is_moe else None
+    use_router = persistent_router = False
+    if moe is not None and hidden_states.is_cuda:
+        rows = hidden_states.shape[0]
+        if layer._dep24_persistent_moe_mix and moe._early_fp32_router and 120 < rows <= 192:
+            persistent_router = _k31_mix_persistent(rows, num_snapshots + 1)
+            use_router = persistent_router or rows in range(126, 192, 6)
+        elif getattr(moe, "_narrow_fp32_router", False):
+            use_router = rows in range(6, 97, 6) and 1 <= num_snapshots <= 8
+        use_router = (
+            use_router
+            and moe._route_events is not None
+            and do_multi_stream()
+            and not torch.compiler.is_compiling()
         )
+
+    if use_router or (
+        fuse_shared_mx
+        and moe is not None
+        and moe._shared_mxfp8
+        and moe.shared_experts.accepts_context_mx(hidden_states)
+        and not _needs_module_call(moe)
     ):
         prefix = hidden_states if prefix_sum is None else prefix_sum
         addend = None if prefix_sum is None else hidden_states
@@ -8547,7 +9058,13 @@ def _run_dep_layer(
             layer.mlp_res_norm,
             layer.post_attention_layernorm,
         )
-        if (
+        if not use_router:
+            fused_shared = pp_prefill.try_pp_post_attn_shared_mx(
+                prefix, addend, valid_block_residual, operands
+            )
+            if fused_shared is not None:
+                prefix_sum, hidden_states, shared_mx = fused_shared
+        elif (
             operands is not None
             and (
                 addend is None
@@ -8563,37 +9080,21 @@ def _run_dep_layer(
                 for tensor in (prefix, valid_block_residual, *operands[:3])
             )
         ):
-            if not _k31_mix_persistent(hidden_states.shape[0], num_snapshots + 1):
+            if not persistent_router:
                 from .ops.norm.router_rows import dep24_router_rows
 
                 mix = dep24_router_rows(prefix, addend, valid_block_residual, *operands)
             else:
                 mix = rubin_attn_res_add_rmsnorm_persistent_x(
-                    prefix, addend, None, valid_block_residual, *operands, f32=True
+                    prefix,
+                    addend,
+                    None,
+                    valid_block_residual,
+                    *operands,
+                    f32=True,
+                    two_row_ctas=layer._dep28_two_row_mix,
                 )
             prefix_sum, hidden_states, router_input = mix.updated, mix.output, mix.output_f32
-    elif (
-        fuse_shared_mx
-        and layer.is_moe
-        and layer.block_sparse_moe is not None
-        and layer.block_sparse_moe._shared_mxfp8
-        and layer.block_sparse_moe.shared_experts.accepts_context_mx(hidden_states)
-        and not _needs_module_call(layer.block_sparse_moe)
-    ):
-        prefix = hidden_states if prefix_sum is None else prefix_sum
-        addend = None if prefix_sum is None else hidden_states
-        operands = _k31_mix_operands(
-            prefix,
-            valid_block_residual,
-            layer.mlp_res_proj,
-            layer.mlp_res_norm,
-            layer.post_attention_layernorm,
-        )
-        fused_shared = pp_prefill.try_pp_post_attn_shared_mx(
-            prefix, addend, valid_block_residual, operands
-        )
-        if fused_shared is not None:
-            prefix_sum, hidden_states, shared_mx = fused_shared
 
     if router_input is None and shared_mx is None:
         if prefix_sum is None:
@@ -8629,6 +9130,17 @@ def _run_dep_layer(
         elif router_input is not None:
             routed_out, shared_out = layer.block_sparse_moe(
                 hidden_states, counts, return_parts=True, router_input=router_input
+            )
+        elif (
+            getattr(layer.block_sparse_moe, "_wide_shared_verify", False)
+            and not torch.compiler.is_compiling()
+            and attn_metadata.num_contexts == 0
+            and not getattr(attn_metadata, "is_ragged_verify", False)
+            and attn_metadata.seq_lens.shape[0] in (34, 35, 36)
+            and hidden_states.shape[0] == 6 * attn_metadata.seq_lens.shape[0]
+        ):
+            routed_out, shared_out = layer.block_sparse_moe(
+                hidden_states, counts, return_parts=True, wide_shared_verify=True
             )
         else:
             routed_out, shared_out = layer.block_sparse_moe(
@@ -8949,12 +9461,34 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
     kda_midchunk_snapshots = True
+    kda_prefill_reuse_alignment = 16
     supports_periodic_conversation_snapshots = True
     moe_impls_honored = frozenset({"trtllm.cutedsl_megamoe.nvfp4"})
     draft_moe_impls_honored = frozenset()
+    supports_contiguous_dsa_prefill = True
     runtime_hooks = jit_prewarm.late_compile_hooks(
         replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31PerfDSABackend)
     )
+
+    @staticmethod
+    def kda_short_prefill_rows(model_config: ModelConfig) -> int:
+        """Width of a short continuation that can reuse the preceding retained checkpoint."""
+        mapping = model_config.mapping
+        if (
+            mapping.pp_size == 4
+            and mapping.tp_size in (4, 5)
+            and pp_prefill.resolved_moe_ep_size(mapping) == mapping.tp_size
+            and mapping.cp_size == 1
+            and mapping.enable_attention_dp
+            and model_config.moe_load_balancer is None
+            and getattr(model_config.sparse_attention_config, "indexer_k_dtype", None) == "fp8"
+            and model_config.max_num_tokens == 8192
+            and not model_config.use_cuda_graph
+            and disagg_role() == "context"
+            and mxfp8_lowm_enabled()
+        ):
+            return 512
+        return 0
 
     def __init__(
         self,
@@ -9140,12 +9674,141 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
 
     def post_load_weights(self) -> None:
         mapping = self.model_config.mapping
+        if not mapping.has_pp() and mapping.tp_size in (24, 28) and disagg_role() == "generation":
+            worker = self.spec_worker
+            if (
+                isinstance(worker, K31Nvfp4DepDSparkWorker)
+                and worker._dep24_masked_markov
+                and worker.spec_config.use_rejection_sampling
+                and torch.cuda.is_available()
+            ):
+                jit_prewarm.prewarm_dep_markov(self.model_config.max_batch_size)
+                if (
+                    mapping.tp_size == 24
+                    and worker._k31_fused_verify
+                    and worker.spec_config.rejection_sample_method == "block"
+                ):
+                    jit_prewarm.prewarm_dep24_verify(self.model_config.max_batch_size)
+        if (
+            not mapping.has_pp()
+            and mapping.tp_size in (32, 40)
+            and disagg_role() == "generation"
+            and torch.cuda.is_available()
+        ):
+            device = torch.device("cuda", torch.cuda.current_device())
+            if (
+                self.model_config.max_num_tokens is not None
+                and self.model_config.max_num_tokens >= 33
+                and "k31_fp32_router_pad64" not in self.model_config.extra_attrs
+            ):
+                self.model_config.extra_attrs["k31_fp32_router_pad64"] = torch.zeros(
+                    (64, 7168), dtype=torch.float32, device=device
+                )
+            worker = self.spec_worker
+            if (
+                isinstance(worker, K31Nvfp4DepDSparkWorker)
+                and worker.spec_config.max_draft_len == 5
+                and self.model_config.max_batch_size is not None
+                and 5 <= self.model_config.max_batch_size <= 16
+            ):
+                if jit_prewarm.prewarm_enabled():
+                    from ..kernels.gemm.mxfp8_lowm_gemm import is_weight_panels
+
+                    for layer in self.modules():
+                        if not isinstance(layer, K31Nvfp4DepKDALinearAttention):
+                            continue
+                        group = layer._verify_group
+                        if group is not None and group.qkvg_owner_ptrs is not None:
+                            jit_prewarm.prewarm_qkvg_row_owners(
+                                layer._verify_group_min_rows,
+                                min(group.max_rows, self.model_config.max_batch_size * 6),
+                                panels=is_weight_panels(layer.q_proj.weight),
+                            )
+                            break
+                for page_size in dict.fromkeys(
+                    (64, int(getattr(worker, "_ctx_page_size", 64) or 64))
+                ):
+                    jit_prewarm.prewarm_narrow_dspark_swa(self.draft_model, page_size=page_size)
         if mapping.has_pp() and disagg_role() == "context" and torch.cuda.is_available():
+            is_pp4_attn = pp_prefill.uses_pp4_attention(self.model_config)
+            is_frozen_pp4_moe = (
+                mapping.pp_size == 4
+                and mapping.enable_attention_dp
+                and pp_prefill.resolved_moe_ep_size(mapping) in FROZEN_PP4_MOE_EP_SIZES
+            )
+            if (
+                (pp_prefill.is_pp4_context(mapping) or is_pp4_attn or is_frozen_pp4_moe)
+                and self.model_config.moe_load_balancer is None
+                and self.model._hidden_size == 7168
+            ):
+                if mapping.is_last_pp_rank() and isinstance(
+                    self.spec_worker, K31Nvfp4DepDSparkWorker
+                ):
+                    jit_prewarm.prewarm_pp_dspark_accept(
+                        self.spec_worker.spec_config.max_draft_len,
+                        getattr(self.spec_worker, "force_num_accepted_tokens", None),
+                    )
+                warm_upper_rows = (
+                    self.model_config.max_num_tokens == 8192
+                    and pp_prefill.resolved_moe_ep_size(mapping) in FROZEN_PP4_MOE_EP_SIZES
+                )
+                jit_prewarm.prewarm_pp_attn_res(
+                    self.model._pp_layer_indices,
+                    self.model._attn_res_block_size,
+                    warm_coefficients=warm_upper_rows,
+                )
+                if warm_upper_rows and mapping.tp_size == 10 and jit_prewarm.prewarm_enabled():
+                    jit_prewarm.prewarm_pp_ep10_prefill(
+                        torch.device("cuda", torch.cuda.current_device())
+                    )
+                if warm_upper_rows:
+                    jit_prewarm.prewarm_pp_persistent_post_add(
+                        self.model._pp_layer_indices, self.model._attn_res_block_size
+                    )
+                mla = next(
+                    (module for module in self.model.modules() if isinstance(module, K31MLA)), None
+                )
+                if mla is not None:
+                    jit_prewarm.prewarm_pp_single_row_mla(mla)
+                jit_prewarm.prewarm_pp_indexer_topk(
+                    module for module in self.model.modules() if isinstance(module, DepIndexer)
+                )
+                if self.model_config.max_num_tokens in (8192, 10240):
+                    for module in self.model.modules():
+                        if (
+                            isinstance(module, K31Nvfp4Mxfp8SituMLP)
+                            and module._situ_table is not None
+                        ):
+                            jit_prewarm.prewarm_pp_shared_situ(
+                                module._situ_table, warm_bf16=not mapping.is_first_pp_rank()
+                            )
+                            break
+            if any(
+                isinstance(module, K31MLA)
+                and module._fuse_pp4_prefill_query
+                and module.mqa.has_fp8_kv_cache
+                and module.mqa.kv_scale_orig_quant is not None
+                for module in self.model.modules()
+            ):
+                jit_prewarm.prewarm_pp_mla_query()
             pp_runtime.prewarm_pp_context_kernels(
                 getattr(self, "config", None),
                 fused_gnq=bool(pp_prefill.kda_fused_gnq_rows(mapping)),
+                packed_gnq=any(
+                    isinstance(module, K31Nvfp4DepKDALinearAttention)
+                    and module._pp_packed_gnq
+                    and isinstance(module.o_norm.weight, torch.Tensor)
+                    and module.o_norm.weight.dtype == torch.bfloat16
+                    for module in self.model.modules()
+                ),
                 prefill_mix=self.model._pp_prefill_mix,
                 shared_mx=self.model._pp_shared_mx,
+                pp4_prefill_max_rows=(
+                    (self.model_config.max_num_tokens or 0)
+                    if self.model_config.moe_load_balancer is None
+                    and (pp_prefill.is_pp4_context(mapping) or is_frozen_pp4_moe)
+                    else 0
+                ),
             )
 
 

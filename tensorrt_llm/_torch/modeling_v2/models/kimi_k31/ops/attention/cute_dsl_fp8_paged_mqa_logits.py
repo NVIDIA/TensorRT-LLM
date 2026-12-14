@@ -304,28 +304,19 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
 cute_dsl_fp8_paged_mqa_logits = CuteDslFp8PagedMqaLogits()
 
 
-_PDL_KERNELS: dict = {}
+_NATIVE_KERNELS: dict = {}
 
 
-def _compiled_pdl(
-    page: int,
-    num_heads: int,
-    head_dim: int,
-    next_n: int,
-    num_sms: int,
-    release_for_key_shard: bool = False,
+def compile_native_logits(
+    page: int, num_heads: int, head_dim: int, next_n: int, num_sms: int, kernel_type, *, pdl: bool
 ):
-    """Compile the FP8 score pipeline and its dependent-grid release schedule."""
-    key = (page, num_heads, head_dim, next_n, num_sms, release_for_key_shard)
-    compiled = _PDL_KERNELS.get(key)
+    """Compile the native, unsplit FP8 score tile for a caller-owned, row-pitched output."""
+    key = (page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl)
+    compiled = _NATIVE_KERNELS.get(key)
     if compiled is not None:
         return compiled
     import cutlass
     import cutlass.cute as cute
-
-    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import (
-        FP8MQALogitsKernel,
-    )
 
     n_tile = next_n * num_heads
     kv_fake = cute.runtime.make_fake_tensor(
@@ -349,11 +340,6 @@ def _compiled_pdl(
     sm_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int(), 2), stride_order=(1, 0)
     )
-    kernel_type = FP8MQALogitsKernel
-    if release_for_key_shard:
-        from ...kernels.attention.early_fp8_score_on_key_shard import K31KeyShardFp8LogitsKernel
-
-        kernel_type = K31KeyShardFp8LogitsKernel
     kernel = kernel_type(
         block_kv=_COMPUTE_BLOCK_KV,
         phys_block_kv=page,
@@ -367,7 +353,7 @@ def _compiled_pdl(
         epi_dtype=cutlass.Float32,
         acc_dtype=cutlass.Float32,
         output_dtype=cutlass.Float32,
-        pdl=True,
+        pdl=pdl,
     )
     compiled = cute.compile(
         kernel,
@@ -383,8 +369,30 @@ def _compiled_pdl(
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
-    _PDL_KERNELS[key] = compiled
+    _NATIVE_KERNELS[key] = compiled
     return compiled
+
+
+def _compiled_pdl(
+    page: int,
+    num_heads: int,
+    head_dim: int,
+    next_n: int,
+    num_sms: int,
+    release_for_key_shard: bool = False,
+):
+    """Compile the FP8 score pipeline and its dependent-grid release schedule."""
+    if release_for_key_shard:
+        from ...kernels.attention.early_fp8_score_on_key_shard import K31KeyShardFp8LogitsKernel
+
+        kernel_type = K31KeyShardFp8LogitsKernel
+    else:
+        from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import (
+            FP8MQALogitsKernel,
+        )
+
+        kernel_type = FP8MQALogitsKernel
+    return compile_native_logits(page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl=True)
 
 
 class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):

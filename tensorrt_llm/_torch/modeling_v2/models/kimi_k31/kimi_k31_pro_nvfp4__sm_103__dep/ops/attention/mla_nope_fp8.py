@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare the unit-scale FP8 query for SM103 DEP24 MLA generation."""
+"""Prepare the unit-scale FP8 query for SM103 NVFP4 DEP generation."""
 
 import torch
 
@@ -12,9 +12,13 @@ class Dep24MlaNopeFp8(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(why="single-request k5 graph", spec=dict(rows=6)),
         Cell(why="narrow k5 graph", spec=dict(rows=138)),
         Cell(why="wide k5 graph", spec=dict(rows=180)),
         Cell(why="full wide graph", spec=dict(rows=192)),
+        Cell(why="wide DEP24 verification", spec=dict(rows=204)),
+        Cell(why="35-request DEP24 verification", spec=dict(rows=210)),
+        Cell(why="36-request DEP24 verification", spec=dict(rows=216)),
     )
 
     def __call__(

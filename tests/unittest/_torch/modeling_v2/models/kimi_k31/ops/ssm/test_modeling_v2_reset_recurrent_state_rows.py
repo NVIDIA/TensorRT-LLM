@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the Kimi K3.1 reset_recurrent_state_rows entry: every pool row, bit for bit, against the
-reference on a same-layout copy."""
+"""Verify recurrent-state reset across every pool row against a same-layout reference."""
 
 import pytest
 import torch
@@ -21,13 +20,12 @@ from ._kda_ops_util import (
 )
 
 __extra_import_path__ = ["../../../..", "../.."]
-from _k31_utils import sample_cells  # noqa: E402
 from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 pytestmark = requires_sm103
 
-#: A boundary and a typical cell of ``reset_recurrent_state_rows.CELLS``.
-_CELLS = sample_cells(reset_recurrent_state_rows.CELLS, size_key="pool_slots")[:2]
+# The field recipe and each general pool layout share the same zeroing contract.
+_CELLS = reset_recurrent_state_rows.CELLS
 
 
 def _pools(spec, gen):

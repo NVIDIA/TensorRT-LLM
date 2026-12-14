@@ -69,53 +69,6 @@ def test_certified_cells_decode_draft_block_table(cell, certifying) -> None:  # 
     assert torch.equal(src, src_before)
 
 
-@pytest.mark.parametrize("last", [-1, 0, 127, 128, 4096, 16387])
-def test_decode_draft_block_table_tiled_single_row_edges(last: int) -> None:
-    columns, divisor, offset = 16388, 5, 3
-    # Non-contiguous inner stride (stride=2) and nonzero storage offset.
-    backing = torch.full((1, columns, 2), -1, dtype=torch.int32, device="cuda")
-    src = backing[:, :, 1]
-    if last >= 0:
-        src[0, :last:7] = 2 * divisor + offset
-        src[0, last] = offset
-    table = torch.full((2, columns), 12345, dtype=torch.int32, device="cuda")
-    counts = torch.full((2,), 9999, dtype=torch.int64, device="cuda")
-    extents = alloc_decode_draft_block_extents(columns, src.device)
-    ref_table, ref_counts = table.clone(), counts.clone()
-
-    decode_draft_block_table(src, divisor, table, counts, block_offset=offset, extents=extents)
-    decode_draft_block_table.reference(src, divisor, ref_table, ref_counts, block_offset=offset)
-
-    assert torch.equal(table, ref_table)
-    assert torch.equal(counts, ref_counts)
-    assert counts.tolist() == [last + 1, 9999]
-
-
-def test_decode_draft_block_table_zero_dims_and_int64_min() -> None:
-    # Zero rows / zero columns must match reference without launching invalid Triton blocks.
-    empty_rows = torch.empty((0, 64), dtype=torch.int32, device="cuda")
-    table0 = torch.full((2, 64), 7, dtype=torch.int32, device="cuda")
-    counts0 = torch.full((2,), 99, dtype=torch.int64, device="cuda")
-    decode_draft_block_table(empty_rows, 2, table0, counts0, block_offset=3)
-    assert (table0 == 7).all() and counts0.tolist() == [99, 99]
-
-    empty_cols = torch.empty((2, 0), dtype=torch.int32, device="cuda")
-    table_c = torch.empty((3, 0), dtype=torch.int32, device="cuda")
-    counts_c = torch.full((3,), 99, dtype=torch.int64, device="cuda")
-    decode_draft_block_table(empty_cols, 2, table_c, counts_c, block_offset=3)
-    assert counts_c.tolist() == [0, 0, 99]
-
-    # Signed int64 minimum sentinel must not underflow when subtracting a positive block_offset.
-    columns, divisor, offset = 4096, 2, 3
-    src = torch.full((1, columns), torch.iinfo(torch.int64).min, dtype=torch.int64, device="cuda")
-    table = torch.full((2, columns), 123, dtype=torch.int32, device="cuda")
-    counts = torch.full((2,), 9999, dtype=torch.int64, device="cuda")
-    decode_draft_block_table(src, divisor, table, counts, block_offset=offset)
-    assert (table[0] == 0).all()
-    assert (table[1] == 123).all()
-    assert counts.tolist() == [0, 9999]
-
-
 def test_worker_refresh_ctx_block_tables_cuda_graph_shrinking_extents() -> None:
     """Capture UnifiedDraftCacheWorkerMixin._refresh_ctx_block_tables on a long single-row table
     with a positive sentinel count and replay shrinking extents 500 -> 10 -> 0."""

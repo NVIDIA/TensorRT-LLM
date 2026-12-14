@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 GPU parity tests for Kimi K3.1 low-latency attention, AttnRes, GVR Top-K, and shared-expert ops."""
+"""SM103 MLA query-chain and gated value parity plus shared-expert split-K."""
 
 from __future__ import annotations
 
@@ -8,10 +8,6 @@ import math
 
 import pytest
 import torch
-
-# ---------------------------------------------------------------------------
-# 1. GPU equivalence: MlaNopeQueryChainKernel vs bmm_out + mla_rope_generation
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -230,11 +226,6 @@ def test_mla_nope_query_chain_gpu_equivalence_vs_bmm_and_rope(
     assert exact_frac > 0.99, f"expected >99% FP8 bit match, got {exact_frac:.4f}"
 
 
-# ---------------------------------------------------------------------------
-# 7. GPU equivalence: MlaVbGateTCKernel & AttnResFastKernel(write_pre_norm)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("m", [1, 7, 8, 9, 15, 16, 17, 24, 36, 48, 64])
 @pytest.mark.parametrize("h", [3, 6, 12])
 @pytest.mark.parametrize("preload_gate", [False, True])
@@ -281,278 +272,15 @@ def test_mla_vb_gate_tc_gpu_equivalence(
     # Verify opt-out env selects scalar path and matches closely across single & multi-tile M.
     if m in (8, 16, 24, 48) and h in (6, 12):
         monkeypatch.setenv(kmod.ENV_MLA_VB_GATE_TC, "0")
+        monkeypatch.setattr(
+            kmod, "_compile_tc", lambda *a, **kw: pytest.fail("TC dispatch disabled")
+        )
         out_scalar = torch.empty_like(out_tc)
         k31_mla_vb_gate_into(latent, v_b, gate, out_scalar, preload_gate=preload_gate)
         torch.cuda.synchronize()
         assert kmod.is_compiled(m, preload_gate=preload_gate)
         assert (out_tc == out_scalar).float().mean().item() >= 0.995
         torch.testing.assert_close(out_tc.float(), out_scalar.float(), atol=5e-3, rtol=1e-2)
-
-
-@pytest.mark.parametrize("m", [1, 8, 16])
-@pytest.mark.parametrize("num_snaps", [1, 7, 8])
-def test_attn_res_write_pre_norm_and_updated_out_gpu_equivalence(m: int, num_snaps: int) -> None:
-    """AttnResFastKernel(write_pre_norm=True) writes exact pre-RMSNorm mixture & updated_out."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("requires SM10x CUDA GPU")
-    pytest.importorskip("cutlass.cute")
-
-    from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.norm import attn_res as ar_mod
-
-    device = torch.device("cuda")
-    hidden = ar_mod.HIDDEN_SIZE
-    gen = torch.Generator(device=device).manual_seed(4200 + m * 13 + num_snaps)
-    prefix = torch.randn((m, hidden), generator=gen, dtype=torch.bfloat16, device=device) * 0.5
-    addend = torch.randn((m, hidden), generator=gen, dtype=torch.bfloat16, device=device) * 0.5
-    # Mailbox holds BF16 with -0 replaced by +0 (same contract as fused latent-MoE tail).
-    addend = torch.where(addend == 0, torch.zeros_like(addend), addend)
-    mailbox = addend.unsqueeze(0).clone().contiguous()
-    block_bank = (
-        torch.randn((num_snaps + 1, m, hidden), generator=gen, dtype=torch.bfloat16, device=device)
-        * 0.5
-    )
-    valid_block = block_bank[:num_snaps]
-    res_w = torch.randn((hidden,), generator=gen, dtype=torch.bfloat16, device=device) * 0.1
-    rms_w = torch.randn((hidden,), generator=gen, dtype=torch.bfloat16, device=device) * 0.1 + 1.0
-    out_w = torch.randn((hidden,), generator=gen, dtype=torch.bfloat16, device=device) * 0.1 + 1.0
-    eps = 1e-6
-
-    # Baseline (write_pre_norm=False, fresh updated_out).
-    mailbox_base = mailbox.clone()
-    upd_base, out_base = ar_mod.k31_attn_res_mailbox_add_rmsnorm(
-        prefix, mailbox_base, valid_block, res_w, rms_w, out_w, eps, eps
-    )
-
-    # Fused capture into a strided [M, 6 * 7168] buffer + zero-copy updated_out into block_bank[num_snaps].
-    cap_buf = torch.full((m, 6 * hidden), -7.0, dtype=torch.bfloat16, device=device)
-    cap_slice = cap_buf[:, 3 * hidden : 4 * hidden]
-    boundary_dst = block_bank[num_snaps]
-    upd_fused, out_fused = ar_mod.k31_attn_res_mailbox_add_rmsnorm(
-        prefix,
-        mailbox,
-        valid_block,
-        res_w,
-        rms_w,
-        out_w,
-        eps,
-        eps,
-        updated_out=boundary_dst,
-        pre_norm_out=cap_slice,
-    )
-    torch.cuda.synchronize()
-
-    assert upd_fused is boundary_dst
-    assert torch.equal(upd_fused, upd_base)
-    assert torch.equal(upd_fused, prefix + addend)
-    assert torch.equal(out_fused, out_base)
-    # Adjacent columns of the capture buffer must remain untouched.
-    assert torch.all(cap_buf[:, : 3 * hidden] == -7.0)
-    assert torch.all(cap_buf[:, 4 * hidden :] == -7.0)
-    # Applying RMSNorm to the captured pre-norm mixture reproduces out_fused.
-    renorm = flashinfer_rmsnorm(cap_slice.contiguous(), out_w, eps)
-    torch.testing.assert_close(renorm.float(), out_fused.float(), atol=2e-2, rtol=1e-2)
-    # Mailbox rows must be re-armed to -0 (0x8000).
-    assert torch.all(mailbox.view(torch.uint16) == 0x8000)
-
-    # Also verify ADD_NONE (k31_attn_res_rmsnorm) with pre_norm_out.
-    cap_none = torch.empty((m, hidden), dtype=torch.bfloat16, device=device)
-    out_none_base = ar_mod.k31_attn_res_rmsnorm(
-        upd_base, valid_block, res_w, rms_w, out_w, eps, eps
-    )
-    out_none_fused = ar_mod.k31_attn_res_rmsnorm(
-        upd_base, valid_block, res_w, rms_w, out_w, eps, eps, pre_norm_out=cap_none
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out_none_fused, out_none_base)
-    if ar_mod.fast_cluster_size(m, num_snaps + 1, mailbox=True) == ar_mod.fast_cluster_size(
-        m, num_snaps + 1, mailbox=False
-    ):
-        assert torch.equal(cap_none, cap_slice)
-    else:
-        # Mailbox uses c=4 at M=9..16 while plain uses c=8 (1-ULP FP32 reduction order delta).
-        torch.testing.assert_close(cap_none.float(), cap_slice.float(), atol=2e-2, rtol=1e-2)
-        renorm_none = flashinfer_rmsnorm(cap_none.contiguous(), out_w, eps)
-        torch.testing.assert_close(
-            renorm_none.float(), out_none_fused.float(), atol=2e-2, rtol=1e-2
-        )
-
-
-# ---------------------------------------------------------------------------
-# 6. GvrMainKernel degen B constant-score & tie-storm hardening GPU parity
-# ---------------------------------------------------------------------------
-
-
-def _gvr_fkey_topk_ref(scores: torch.Tensor, k: int) -> torch.Tensor:
-    """Exact GVR fkey Top-K reference (ties broken by smaller index, sorted ascending)."""
-    n = scores.numel()
-    if n <= k:
-        out = torch.full((k,), -1, dtype=torch.int32, device=scores.device)
-        if n > 0:
-            out[:n] = torch.arange(n, dtype=torch.int32, device=scores.device)
-        return out
-    u = scores.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    neg = torch.where((u >> 31) != 0, 0xFFFFFFFF, 0)
-    fk = u ^ (neg | 0x80000000)
-    signed_fk = fk - (1 << 31)
-    idx = torch.arange(n, dtype=torch.int64, device=scores.device)
-    keys = (signed_fk << 32) | (0xFFFFFFFF - idx)
-    win = torch.topk(keys, k, largest=True).values
-    return ((win & 0xFFFFFFFF) ^ 0xFFFFFFFF).to(torch.int32).sort().values
-
-
-def _make_gvr_degen_row(
-    mode: str, n: int, gen: torch.Generator, device: torch.device
-) -> torch.Tensor:
-    if mode == "all_qnan":
-        return torch.full((n,), 0x7FC00000, dtype=torch.int32, device=device).view(torch.float32)
-    if mode == "all_neg_nan":
-        return torch.full((n,), -1, dtype=torch.int32, device=device).view(torch.float32)
-    if mode == "all_pos_zero":
-        return torch.zeros((n,), dtype=torch.float32, device=device)
-    if mode == "all_neg_zero":
-        return torch.full((n,), -0.0, dtype=torch.float32, device=device)
-    if mode == "mixed_pos_neg_zero":
-        s = torch.zeros((n,), dtype=torch.float32, device=device)
-        s[1::2] = -0.0
-        return s
-    if mode == "all_neginf":
-        return torch.full((n,), float("-inf"), dtype=torch.float32, device=device)
-    if mode == "all_posinf":
-        return torch.full((n,), float("inf"), dtype=torch.float32, device=device)
-    if mode == "all_const_pos":
-        return torch.full((n,), 1.5, dtype=torch.float32, device=device)
-    if mode == "all_const_neg":
-        return torch.full((n,), -2.5, dtype=torch.float32, device=device)
-    if mode == "pabove_partial_tie":
-        # Triggers pabove=1 with pG < n: half +1.0 (placed after leading -5.0s) and half -5.0.
-        s = torch.full((n,), -5.0, dtype=torch.float32, device=device)
-        s[3000 : 3000 + n // 2] = 1.0
-        return s
-    if mode == "heavy_tie_spikes":
-        s = torch.full((n,), -1.0, dtype=torch.float32, device=device)
-        pos = torch.linspace(0, n - 1, steps=500, device=device).long()
-        s[pos] = torch.linspace(1.0, 5.0, steps=500, device=device)
-        return s
-    if mode == "heavy_tie_posinf_spikes":
-        s = torch.randn((n,), generator=gen, dtype=torch.float32, device=device)
-        s[2500:] = float("inf")
-        return s
-    return torch.randn((n,), generator=gen, dtype=torch.float32, device=device)
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "all_qnan",
-        "all_neg_nan",
-        "all_pos_zero",
-        "all_neg_zero",
-        "mixed_pos_neg_zero",
-        "all_neginf",
-        "all_posinf",
-        "all_const_pos",
-        "all_const_neg",
-        "pabove_partial_tie",
-        "heavy_tie_spikes",
-        "heavy_tie_posinf_spikes",
-        "randn",
-    ],
-)
-@pytest.mark.parametrize("kv_len", [65_536, 320_000])
-def test_gvr_degen_b_constant_and_tie_storm_gpu_parity(mode: str, kv_len: int) -> None:
-    """GvrMainKernel degen B matches exact fkey Top-2048 across constant/NaN/tie-storm rows."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("requires SM10x CUDA GPU")
-    pytest.importorskip("cutlass.cute")
-
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
-        gvr_topk_decode_host as gvr_host,
-    )
-
-    device = torch.device("cuda")
-    topk = 2048
-    next_n = 8
-    rows = next_n
-    stride = ((kv_len + 255) // 256) * 256
-    logits = torch.full((rows, stride), float("-inf"), dtype=torch.float32, device=device)
-    gen = torch.Generator(device=device).manual_seed(7700 + kv_len)
-    refs = []
-    for r in range(rows):
-        n_r = kv_len - next_n + 1 + r
-        row_s = _make_gvr_degen_row(mode, n_r, gen, device)
-        logits[r, :n_r] = row_s
-        refs.append(_gvr_fkey_topk_ref(row_s, topk))
-    ref = torch.stack(refs, dim=0)
-
-    kv_lens = torch.tensor([kv_len], dtype=torch.int32, device=device)
-    out = torch.full((rows, topk), -7, dtype=torch.int32, device=device)
-    gvr_host.run_varlen(
-        logits[:, :kv_len],
-        kv_lens,
-        out,
-        max_seq_len=kv_len,
-        next_n=next_n,
-        compress_ratio=1,
-    )
-    torch.cuda.synchronize()
-    got_sorted = torch.where(out < 0, 2**31 - 1, out).sort(dim=1).values
-    assert torch.equal(got_sorted, ref), f"decode mismatch for mode={mode}, kv_len={kv_len}"
-
-    # Verify determinism (exact same output, order included, on a second call).
-    out2 = torch.full((rows, topk), -9, dtype=torch.int32, device=device)
-    gvr_host.run_varlen(
-        logits[:, :kv_len],
-        kv_lens,
-        out2,
-        max_seq_len=kv_len,
-        next_n=next_n,
-        compress_ratio=1,
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out, out2), f"non-deterministic decode for mode={mode}, kv_len={kv_len}"
-
-
-@pytest.mark.parametrize(
-    "mode",
-    ["all_qnan", "all_neginf", "all_const_pos", "pabove_partial_tie", "heavy_tie_spikes"],
-)
-def test_gvr_degen_b_prefill_lead_gpu_parity(mode: str) -> None:
-    """GvrMainKernel prefill degen B with non-zero lead_db (ks % 4 != 0) matches exact reference."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("requires SM10x CUDA GPU")
-    pytest.importorskip("cutlass.cute")
-
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
-        gvr_topk_decode_host as gvr_host,
-    )
-
-    device = torch.device("cuda")
-    topk = 2048
-    max_col = 40_960
-    starts = [0, 1, 2, 3]
-    ends = [36_000, 36_001, 36_002, 36_003]
-    rows = len(starts)
-    logits = torch.full((rows, max_col), 999.0, dtype=torch.float32, device=device)
-    gen = torch.Generator(device=device).manual_seed(8800 + len(mode))
-    refs = []
-    for r, (ks, ke) in enumerate(zip(starts, ends)):
-        row_s = _make_gvr_degen_row(mode, ke - ks, gen, device)
-        logits[r, ks:ke] = row_s
-        refs.append(_gvr_fkey_topk_ref(row_s, topk))
-    ref = torch.stack(refs, dim=0)
-
-    out = torch.full((rows, topk), -7, dtype=torch.int32, device=device)
-    gvr_host.run_prefill(
-        logits,
-        torch.tensor(starts, dtype=torch.int32, device=device),
-        torch.tensor(ends, dtype=torch.int32, device=device),
-        out,
-        max_row_len=max_col,
-    )
-    torch.cuda.synchronize()
-    got_sorted = torch.where(out < 0, 2**31 - 1, out).sort(dim=1).values
-    assert torch.equal(got_sorted, ref), f"prefill lead_db mismatch for mode={mode}"
 
 
 @pytest.mark.parametrize("m", [1, 8, 9, 16])

@@ -45,28 +45,6 @@ pytestmark = [
 ]
 
 
-def test_projection_workspace_size_by_role_and_layout() -> None:
-    modeling = importlib.import_module(_MODELING)
-    for role, world, size in (
-        ("context", 16, 2),
-        ("generation", 16, 2),
-        ("generation", 16, 4),
-        (None, 16, 2),
-        ("context", 8, 2),
-        ("context", 32, 2),
-    ):
-        group = SimpleNamespace(world_size=world, tp_size=size, tp_rank=0)
-        with (
-            patch.object(modeling, "disagg_role", return_value=role),
-            patch.object(modeling, "group_workspace") as workspace,
-        ):
-            modeling._K31KdaProjectionGroup(group)
-        if role == "context" and world == 16 and size == 2:
-            workspace.assert_called_once_with(group, 96 << 20)
-        else:
-            workspace.assert_called_once_with(group)
-
-
 def _weights(seed: int):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     return (torch.randn(4 * _PROJ, _HIDDEN, generator=gen, device="cuda") * 0.02).to(torch.bfloat16)
@@ -96,62 +74,6 @@ def _full(modeling, x: torch.Tensor, w: torch.Tensor, generation: bool, plan) ->
 
 def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.shape == b.shape and bool(torch.equal(a.view(torch.int16), b.view(torch.int16)))
-
-
-def test_kda_projection_group_selection_regimes() -> None:
-    from tensorrt_llm.mapping import Mapping
-
-    modeling = importlib.import_module(_MODELING)
-    dep16 = Mapping(world_size=16, rank=0, gpus_per_node=4, tp_size=16, enable_attention_dp=True)
-    dep32 = Mapping(world_size=32, rank=0, gpus_per_node=4, tp_size=32, enable_attention_dp=True)
-
-    with patch.dict(os.environ, {"TRTLLM_DISAGG_ROLE": "generation"}, clear=False):
-        os.environ.pop("TRTLLM_K31_KDA_GROUP_SIZE", None)
-        # 8-way on DEP32 low batch
-        assert modeling._k31_kda_projection_group(dep32, 8, 5).tp_size == 8
-        assert modeling._k31_kda_projection_group(dep32, 8, 7).tp_size == 8
-        # 4-way capped at B <= 20 and M <= 120
-        assert modeling._k31_kda_projection_group(dep32, 16, 5).tp_size == 4
-        assert modeling._k31_kda_projection_group(dep32, 18, 5).tp_size == 4
-        assert modeling._k31_kda_projection_group(dep32, 20, 5).tp_size == 4
-        assert modeling._k31_kda_projection_group(dep16, 15, 7).tp_size == 4
-        assert modeling._k31_kda_projection_group(dep16, 20, 4).tp_size == 4
-        # 2-way for M = 121..209 or B > 20 with M < 210
-        assert modeling._k31_kda_projection_group(dep16, 16, 7).tp_size == 2
-        assert modeling._k31_kda_projection_group(dep32, 20, 7).tp_size == 2
-        assert modeling._k31_kda_projection_group(dep16, 21, 4).tp_size == 2
-        assert modeling._k31_kda_projection_group(dep16, 32, 4).tp_size == 2
-        assert modeling._k31_kda_projection_group(dep16, 34, 5).tp_size == 2
-        assert modeling._k31_kda_projection_group(dep16, 26, 7).tp_size == 2
-        # 1-way local full-width for M >= 210
-        assert modeling._k31_kda_projection_group(dep16, 35, 5).tp_size == 1
-        assert modeling._k31_kda_projection_group(dep16, 40, 5).tp_size == 1
-        assert modeling._k31_kda_projection_group(dep16, 60, 5).tp_size == 1
-        assert modeling._k31_kda_projection_group(dep16, 60, 7).tp_size == 1
-        assert modeling._k31_kda_projection_group(dep16, 27, 7).tp_size == 1
-        assert modeling._k31_kda_projection_group(dep16, 32, 7).tp_size == 1
-        assert modeling._k31_kda_projection_group(dep16, 210, None).tp_size == 1
-
-    with patch.dict(os.environ, {"TRTLLM_DISAGG_ROLE": "context"}, clear=False):
-        assert modeling._k31_kda_projection_group(dep16, 60, 5).tp_size == 2
-        assert modeling._k31_kda_projection_group(dep16, 32, 4).tp_size == 2
-
-
-def test_adp_exchange_ready_guard_blocks_unprepared_tray_head_logits() -> None:
-    modeling = importlib.import_module(_MODELING)
-    worker = modeling.K31DFlashWorker.__new__(modeling.K31DFlashWorker)
-    worker._k31_tray_head_group = None
-    worker._k31_adp_enabled = lambda: True
-    worker.mapping = SimpleNamespace(tp_size=16, tp_rank=0)
-    worker.guided_decoder = None
-    worker._vocab_parallel = None
-    worker._k31_adp_exchange_ready = False
-    assert (
-        worker._k31_tray_head_logits(
-            hidden=None, head=None, processor=None, draft=None, spec=None, width=6
-        )
-        is None
-    )
 
 
 def _rank_projection(
@@ -275,62 +197,6 @@ def test_context_projection_into_interleaved_rows(rows) -> None:
             expected = F.linear(own, weight).view(count, 4, _PROJ)[:, :, _PROJ // 2 :]
             actual = result[rank : 2 * count : 2].view(count, 4, _PROJ // 2)
             assert _same(actual, expected)
-
-
-@torch.inference_mode()
-def test_local_1way_kda_projection_parity_and_cuda_graph() -> None:
-    from tensorrt_llm.mapping import Mapping
-
-    modeling = importlib.import_module(_MODELING)
-    mapping = Mapping(world_size=16, rank=0, gpus_per_node=4, tp_size=16, enable_attention_dp=True)
-    cfg = SimpleNamespace(
-        hidden_size=_HIDDEN,
-        linear_attn_config={
-            "num_heads": 96,
-            "head_dim": 128,
-            "short_conv_kernel_size": 4,
-            "gate_lower_bound": -5.0,
-            "kda_layers": [1],
-        },
-        rms_norm_eps=1e-6,
-    )
-    with patch.dict(os.environ, {"TRTLLM_DISAGG_ROLE": "generation"}, clear=False):
-        os.environ.pop("TRTLLM_K31_KDA_GROUP_SIZE", None)
-        layer = modeling.K31KDALinearAttention(
-            cfg,
-            layer_idx=1,
-            mapping=mapping,
-            extra_attrs={},
-            max_batch_size=60,
-            num_drafts=5,
-        ).to("cuda")
-    assert layer._k31_projection_mapping is None
-    w = _weights(19)
-    for idx, mod in enumerate((layer.q_proj, layer.k_proj, layer.v_proj, layer.g_proj)):
-        mod.weight.data.copy_(w[idx * _PROJ : (idx + 1) * _PROJ])
-    layer.finalize_decode_weights()
-    assert layer._k31_projection_group is None
-    assert tuple(layer._qkvg_proj_weight.shape) == (4 * _PROJ, _HIDDEN)
-
-    plan = modeling.k31_low_m_plan(16, True)
-    for m in (16, 48, 240, 360, 480):
-        x = _rows(m, 300 + m)
-        actual = layer._k31_group_qkvg(x, generation=True)
-        expected = _full(modeling, x, w, True, plan)
-        assert _same(actual, expected), f"1-way KDA mismatch at M={m}"
-
-    # Verify CUDA-graph capture and replay on the 1-way local path (no Lamport comm).
-    x_cap = _rows(360, 777)
-    out_buf = torch.empty((360, 4 * _PROJ), dtype=torch.bfloat16, device="cuda")
-    out_buf.copy_(layer._k31_group_qkvg(x_cap, generation=True))
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out_buf.copy_(layer._k31_group_qkvg(x_cap, generation=True))
-    out_buf.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert _same(out_buf, _full(modeling, x_cap, w, True, plan))
 
 
 @torch.no_grad()

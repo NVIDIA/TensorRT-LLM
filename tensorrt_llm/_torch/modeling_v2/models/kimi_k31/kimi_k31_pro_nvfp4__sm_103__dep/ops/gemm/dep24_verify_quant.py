@@ -14,6 +14,7 @@ class Dep24VerifyQuant(OpWrapper):
     CELLS = (
         Cell(why="thirty k5 requests", spec=dict(rows=180)),
         Cell(why="full wide k5 graph", spec=dict(rows=192)),
+        Cell(why="34 local DEP24 k5 requests", spec=dict(rows=204)),
     )
 
     @staticmethod
@@ -28,7 +29,7 @@ class Dep24VerifyQuant(OpWrapper):
         from .mx_prequant import mid_layout
 
         m, k = x.shape
-        if not (160 < m <= 192 and k == 7168):
+        if k != 7168 or not (160 < m <= 192 or m == 204):
             return False
         blocks = (m + 127) // 128
         return all(
@@ -36,11 +37,11 @@ class Dep24VerifyQuant(OpWrapper):
             for w, scales in ((first_weight, first_scale), (second_weight, second_scale))
         )
 
-    def __call__(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def __call__(
+        self, rows: torch.Tensor, *, use_pdl: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         import cuda.bindings.driver as cuda
         import cutlass
-
-        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
         from ....kernels.gemm import mxfp8_lowm_gemm as g
         from .mx_prequant import alloc
@@ -48,7 +49,7 @@ class Dep24VerifyQuant(OpWrapper):
         m, k = rows.shape
         blocks = (m + 127) // 128
         codes, scales = alloc(m, k, blocks, rows.device)
-        g._compiled_mid_quant(k, blocks, get_env_enable_pdl())(
+        g._compiled_mid_quant(k, blocks, use_pdl)(
             g._gmem_ptr(cutlass.BFloat16, rows),
             g._gmem_ptr(cutlass.Float8E4M3FN, codes),
             g._gmem_ptr(cutlass.Uint8, scales),
@@ -57,19 +58,23 @@ class Dep24VerifyQuant(OpWrapper):
         )
         return codes, scales
 
-    def is_valid(self, rows: torch.Tensor) -> None:
+    def is_valid(self, rows: torch.Tensor, *, use_pdl: bool = True) -> None:
         if (
             rows.ndim != 2
             or rows.shape[1] != 7168
-            or not 160 < rows.shape[0] <= 192
+            or not (160 < rows.shape[0] <= 192 or rows.shape[0] == 204)
             or rows.dtype != torch.bfloat16
             or not rows.is_cuda
             or not rows.is_contiguous()
             or rows.data_ptr() % 16
         ):
-            raise ValueError("Expected contiguous, 16-byte-aligned CUDA BF16 rows [161..192, 7168]")
+            raise ValueError(
+                "Expected contiguous, 16-byte-aligned CUDA BF16 [M, 7168] with M=161..192 or 204"
+            )
 
-    def reference(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def reference(
+        self, rows: torch.Tensor, *, use_pdl: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         m, k = rows.shape
         values = rows.float().reshape(m, k // 32, 32)
         peak = values.abs().amax(dim=-1).clamp_min(1.0e-4)

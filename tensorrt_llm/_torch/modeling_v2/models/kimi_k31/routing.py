@@ -80,6 +80,7 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
+from .config import FROZEN_PP4_MOE_EP_SIZES
 from .ops.spec.dspark_config import (
     dspark_backbone_config,
     dspark_checkpoint_config,
@@ -139,6 +140,10 @@ _SM103_TEP_LAYOUTS = frozenset(
 _SM103_MEGAMOE_DEP_LAYOUTS = frozenset((True, ep, 1, ep) for ep in (20, 24, 28))
 _SM103_DEP_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS | {(True, 16, 1, 16)}
 _SM103_NVFP4_TRAY_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS
+# EP4 and EP8 already route with either index-key dtype in every supported PP layout.
+_SM103_NVFP4_PP4_CONTEXT_LAYOUTS = frozenset(
+    (True, ep, 1, ep) for ep in FROZEN_PP4_MOE_EP_SIZES if ep not in (4, 8)
+)
 _SM103_NVFP4_DEP_LAYOUTS = frozenset(
     {
         (True, 2, 1, 2),  # DEP2, EP2 (PP functional verification)
@@ -1802,14 +1807,45 @@ def route(
     layout = _layout(model_config.mapping)
     placement = llm_args.moe_config.load_balancer
     online_slots = None
-    nvfp4_tray = sm103_nvfp4 and layout in _SM103_NVFP4_TRAY_LAYOUTS
-    if sm103_nvfp4 and layout in _SM103_NVFP4_DEP_LAYOUTS:
+    nvfp4_tray = sm103_nvfp4 and (
+        layout in _SM103_NVFP4_TRAY_LAYOUTS
+        or (
+            layout == (True, 40, 1, 40)
+            and model_config.mapping.pp_size == 1
+            and model_config.mapping.cp_size == 1
+            and model_config.mapping.gpus_per_node == 4
+            and placement is None
+            and server_role() == "generation"
+            and dspark
+            and spec_config is not None
+            and spec_config.max_draft_len == 5
+            and getattr(spec_config, "use_rejection_sampling", False) is True
+            and str(getattr(spec_config, "rejection_sample_method", "")).lower() == "block"
+            and llm_args.max_batch_size is not None
+            and llm_args.max_batch_size <= 16
+            and kv_algo == QuantAlgo.FP8
+            and index_k == "fp8"
+            and not llm_args.moe_config.use_low_precision_moe_combine
+            and str(llm_args.moe_config.backend).upper() == "MEGAMOE_CUTEDSL"
+        )
+        or (
+            layout in _SM103_NVFP4_PP4_CONTEXT_LAYOUTS
+            and model_config.mapping.pp_size == 4
+            and placement is None
+            and server_role() == "context"
+        )
+    )
+    nvfp4_dep_layout = sm103_nvfp4 and (layout in _SM103_NVFP4_DEP_LAYOUTS or nvfp4_tray)
+    if nvfp4_dep_layout:
+        kda = getattr(text, "linear_attn_config", None) or {}
+        if kda.get("short_conv_kernel_size", 4) != 4:
+            raise NoTarget("SM103 NVFP4 DEP requires linear_attn_config.short_conv_kernel_size=4")
         if placement is not None:
             raise NoTarget(
                 "SM103 NVFP4 DEP runs without an MoE load balancer (Zero-EPLB); drop moe_config.load_balancer"
             )
         if nvfp4_tray and index_k != "fp8":
-            raise NoTarget("SM103 NVFP4 DEP20/DEP24/DEP28 require indexer_k_dtype='fp8'")
+            raise NoTarget(f"SM103 NVFP4 DEP{layout[-1]} requires indexer_k_dtype='fp8'")
     elif not sm103_nvfp4:
         reclaim = any(
             os.environ.get(flag) == "1"
@@ -1879,8 +1915,7 @@ def route(
         and llm_args.moe_config.load_balancer is None
     )
     nvfp4_dep_perf = (
-        sm103_nvfp4
-        and layout in _SM103_NVFP4_DEP_LAYOUTS
+        nvfp4_dep_layout
         and model_config.mapping.pp_size in _SM103_NVFP4_DEP_PP_SIZES
         and model_config.mapping.cp_size == 1
         and llm_args.moe_config.load_balancer is None
@@ -1953,7 +1988,8 @@ def route(
             return ModelingV2KimiK31ProNvfp4Sm103Dep
         raise NoTarget(
             f"NVFP4 on sm_103 requires FP8 KV cache and one of the SM103 DEP8/DEP16/DEP20/DEP24/DEP28/DEP32 "
-            f"or TEP8/TEP16/TEP32 layouts (got layout={layout}, bf16_latents={bf16_latents})"
+            f"or TEP8/TEP16/TEP32 layouts, or a PP4 context worker with DEP4–12 "
+            f"(got layout={layout}, bf16_latents={bf16_latents})"
         )
     if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents:
         if layout in _SM103_TEP_LAYOUTS:

@@ -167,11 +167,148 @@ def test_periodic_conversation_snapshot_gate_and_priority():
     req.prompt_len = 36865
     req.expect_snapshot_points = [8192, 12288, 16384, 32768, 35841, 36865]
     cb = mgr._context_priority_callback(req)
+    # With priority_stride=2 and prompt >= 32768: endpoint=55 > branch(12288)=45 >
+    # from_start(8192)/stride(32768)=35 > odd_16k(16384)/from_end(35841)=29 (< offload floor 30).
     assert [cb((p - 1) // 64, ssm_lc) for p in req.expect_snapshot_points] == [
         35,
-        34,
-        34,
+        45,
+        29,
         35,
-        34,
-        35,
+        29,
+        55,
     ]
+    # Short subagent prompts (< 32768) preserve their sole periodic anchor at 16384 (priority 35),
+    # and sliding-window draft blocks inherit the exact priority of their covering SSM checkpoint.
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
+
+    sub_req = SimpleNamespace(
+        is_dummy=False,
+        prompt_len=24576,
+        expect_snapshot_points=[8192, 16384, 23552, 24576],
+    )
+    sub_cb = mgr._context_priority_callback(sub_req)
+    assert sub_cb(16384 // 64 - 1, ssm_lc) == 35
+    assert sub_cb(24576 // 64 - 1, ssm_lc) == 55
+    draft_lc = AttnLifeCycle(2048, 0)
+    full_lc = AttnLifeCycle(None, 0)
+    assert cb(35841 // 64, full_lc) == PAGE_PRIORITY_DEFAULT
+    assert sub_cb(24576 // 64 - 1, draft_lc) == 55
+    assert sub_cb(16384 // 64 - 1, draft_lc) == 35
+    assert sub_cb(16384 // 64 - 1, full_lc) == 35
+    # Higher odd periodic snapshots (e.g. 49152 = 3 * 16384) stay L0-only (< offload floor 30).
+    assert cb(49152 // 64 - 1, ssm_lc) == 29
+
+    # With BT16 prefill reuse alignment enabled on context-only requests, an unaligned
+    # terminal SSM page with no shared interior checkpoint cannot be reused as a BT16
+    # restart point; drop it below cold-tier offload priority while keeping the preceding
+    # full-block fallback snapshot at endpoint priority (above periodic checkpoints).
+    mgr._kda_prefill_reuse_alignment = 16
+    req.is_context_only_request = True
+    req.prompt_len = 36865
+    req.expect_snapshot_points = [8192, 16384, 32768, 35840, 36864, 36865]
+    cb = mgr._context_priority_callback(req)
+    assert cb((36864 - 1) // 64, ssm_lc) == 55
+    assert cb((36865 - 1) // 64, ssm_lc) == 0
+    assert cb((35840 - 1) // 64, ssm_lc) == 29
+    # Interior checkpoint sharing end_block preserves endpoint priority.
+    req.prompt_len = 36895
+    req.expect_snapshot_points = [8192, 16384, 32768, 35840, 36864, 36880, 36895]
+    cb = mgr._context_priority_callback(req)
+    assert cb((36895 - 1) // 64, ssm_lc) == 55
+    # Aligned terminals retain endpoint priority.
+    req.prompt_len = 36864
+    req.expect_snapshot_points = [8192, 16384, 32768, 35840, 36864]
+    cb = mgr._context_priority_callback(req)
+    assert cb((36864 - 1) // 64, ssm_lc) == 55
+
+    # Regression (P1): after prepare_context_cache moves interior points into
+    # py_kda_internal_points before resize_context freezes AttnLifeCycle (draft)
+    # priorities, the callback must union expect_snapshot_points | py_kda_internal_points.
+    stripped = SimpleNamespace(
+        is_dummy=False,
+        is_context_only_request=True,
+        prompt_len=36865,
+        expect_snapshot_points=[8192, 12288, 16384, 32768, 35840, 36864, 36865],
+        py_kda_internal_points=None,
+    )
+    cb_stripped = mgr._context_priority_callback(stripped)
+    stripped.py_kda_internal_points = [8192, 12288, 16384, 32768, 35840, 36864]
+    stripped.expect_snapshot_points = [36865]
+    assert cb_stripped((36864 - 1) // 64, draft_lc) == 55
+    assert cb_stripped((12288 - 1) // 64, draft_lc) == 45
+    assert cb_stripped((12288 - 1) // 64, ssm_lc) == 45
+    assert cb_stripped((32768 - 1) // 64, draft_lc) == 35
+    assert cb_stripped((36865 - 1) // 64, draft_lc) == 29
+
+
+@pytest.mark.cpu_only
+def test_try_commit_blocks_preserves_fixed_periodic_and_from_start_anchors():
+    """Skipping unaligned terminal commits must NOT fire when fallback lands on a fixed
+    periodic (16384/32768) or from_start (8192) anchor, lest save_drop_plan drop it."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_midchunk import (
+        KdaMidchunkCacheMixin,
+    )
+    from tensorrt_llm.llmapi.llm_args import BlockReuseConfig, KvCacheConfig, MambaStateConfig
+
+    class _SuperBase:
+        def __init__(self):
+            self.super_calls = []
+
+        def try_commit_blocks(self, request, kv_cache=None):
+            self.super_calls.append(request.prompt_len)
+
+        def _mark_context_position_as_history(self, request, kv_cache):
+            kv_cache.history_length = request.prompt_len
+
+    class _Mgr(KdaMidchunkCacheMixin, _SuperBase):
+        pass
+
+    mgr = _Mgr()
+    mgr._midchunk_enabled = True
+    mgr.is_draft = False
+    mgr.enable_block_reuse = True
+    mgr.mapping = SimpleNamespace(pp_size=4)
+    mgr.tokens_per_block = 64
+    mgr._kda_prefill_reuse_alignment = 16
+    mgr._kda_short_prefill_rows = 0
+    mgr.conversation_manager = object()
+    mgr.kv_cache_config = KvCacheConfig(
+        enable_block_reuse=True,
+        block_reuse_config=BlockReuseConfig(policy="per_conversation", drop_extended_turns=True),
+        mamba_state_config=MambaStateConfig(
+            periodic_snapshot_interval=16384,
+            additional_snapshot_offsets_from_start=[8192],
+            additional_snapshot_offsets_from_end=[0, 1024],
+        ),
+    )
+
+    def run_case(prompt_len):
+        fallback = prompt_len - prompt_len % 64
+        stopped = []
+        kv = SimpleNamespace(
+            num_committed_tokens=fallback,
+            history_length=fallback,
+            stop_committing=lambda: stopped.append(prompt_len),
+        )
+        req = SimpleNamespace(
+            py_request_id=prompt_len,
+            is_dummy_request=False,
+            is_context_only_request=True,
+            context_remaining_length=0,
+            prompt_len=prompt_len,
+            expect_snapshot_points=[fallback, prompt_len],
+            py_kda_internal_points=None,
+        )
+        mgr.kv_cache_map = {prompt_len: kv}
+        mgr.try_commit_blocks(req, kv)
+        return bool(stopped)
+
+    # Fixed periodic (16384) and from_start (8192) fallbacks MUST delegate to super().
+    assert run_case(16401) is False
+    assert run_case(8200) is False
+    assert mgr.super_calls == [16401, 8200]
+    # Non-fixed fallback (16960) skips unreusable terminal commit cleanly.
+    assert run_case(17001) is True
+    assert mgr.super_calls == [16401, 8200]

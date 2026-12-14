@@ -5,7 +5,7 @@ SM103).
 
 The vocab-parallel LM head under attention DP (``kimi_k31_pro_mxfp4__sm_103__dep/ops/comm/adp_vocab_parallel_head``)
 moves rows twice per call: every rank's hidden rows to every rank (an all-gather), and each rank's vocab-shard results
-of every rank's rows back to that rank (an all-to-all). Both kernels here store 16-byte vectors straight into the peers'
+of every rank's rows back to that rank (an all-to-all). Push kernels store 16-byte vectors directly into the peers'
 regions of one symmetric workspace (``McastGPUBuffer``) through the peers' unicast mappings and publish with a
 system-scope fence followed by a relaxed flag store, as the family's MoE all-to-all does (``moe_a2a``):
 
@@ -17,6 +17,10 @@ system-scope fence followed by a relaxed flag store, as the family's MoE all-to-
   ``[p * col_bytes, (p + 1) * col_bytes)`` of row ``r`` of rank ``j``'s return region ``[R, W * col_bytes]``: the
   owner's rows of the full-vocab result, in vocab order. The grid's last CTA publishes; every CTA then waits for every
   rank's flag and, with ``widen``, converts this rank's ``rows`` BF16 rows to FP32 into the output.
+
+* pull return: each rank's GEMM writes directly into its own return region. After publication,
+  each CTA reads its owner's rows from one shard and widens them directly into the FP32 output.
+  The next gather waits for every reader before any GEMM can overwrite a shard.
 
 Copies only: the rows arrive bit for bit. The epoch is a call counter in the workspace that every CTA reads at its
 start and the grid's last CTA advances once every rank has published, so CUDA-graph replays need no host state; flags
@@ -180,7 +184,12 @@ class AdpReturnKernel:
     """All-to-all of ``[W * R, col_bytes]`` shard results into the owners' ``[R, W * col_bytes]`` return regions,
     and with ``widen`` the owner's ``rows`` BF16 rows converted to FP32 into ``out``."""
 
-    def __init__(self, world: int, col_bytes: int, widen: bool, threads: int = THREADS):
+    def __init__(
+        self, world: int, col_bytes: int, widen: bool, threads: int = THREADS, pull: bool = False
+    ):
+        if pull and (not widen or world != 4):
+            raise ValueError("Logit pull requires four peers and a widened FP32 output")
+        self.pull = pull
         if not 2 <= world <= MAX_WORLD or col_bytes % 16:
             raise ValueError(f"world {world} / column bytes {col_bytes} not served")
         self.W, self.CB, self.CV, self.widen, self.threads = (
@@ -232,26 +241,41 @@ class AdpReturnKernel:
         gtid = bidx * self.threads + tid
         nthreads = nblk * self.threads
         per_owner = R * CV
-        # Item i: owner (rank + 1 + i // per_owner) % W, its row r, vector v: consecutive threads store consecutive
-        # vectors of one owner's row; the ranks start on different owners.
-        for i in cutlass.range(gtid, W * per_owner, nthreads, unroll=1):
-            jj = i // per_owner
-            rem = i - jj * per_owner
-            r = rem // CV
-            v = rem - r * CV
-            j = (rank + 1 + jj) % W
-            w = ld_v4(local + (Int64(j) * Int64(R) + Int64(r)) * CB + Int64(v) * 16)
-            peer = ld_nc_u64(peers + Int64(j) * 8)
-            st_v4(
-                peer + roff + Int64(r) * (W * CB) + Int64(rank) * CB + Int64(v) * 16,
-                w[0],
-                w[1],
-                w[2],
-                w[3],
-            )
+        if cutlass.const_expr(not self.pull):
+            # Store consecutive vectors of one owner's row. Ranks start on different owners.
+            for i in cutlass.range(gtid, W * per_owner, nthreads, unroll=1):
+                jj = i // per_owner
+                rem = i - jj * per_owner
+                r = rem // CV
+                v = rem - r * CV
+                j = (rank + 1 + jj) % W
+                w = ld_v4(local + (Int64(j) * Int64(R) + Int64(r)) * CB + Int64(v) * 16)
+                peer = ld_nc_u64(peers + Int64(j) * 8)
+                st_v4(
+                    peer + roff + Int64(r) * (W * CB) + Int64(rank) * CB + Int64(v) * 16,
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                )
         ticket = _publish(base, peers, rank, epoch, nblk, tid, sitem, RCOUNT, RFLAGS, W)
         _wait(base, epoch, tid, RFLAGS, W)
-        if cutlass.const_expr(self.widen):
+        if cutlass.const_expr(self.pull):
+            # Every shard has nblk / W CTAs. Read the same row range from each peer.
+            shard = bidx % W
+            peer = ld_nc_u64(peers + Int64(shard) * 8)
+            src = peer + roff + Int64(rank) * Int64(R) * CB
+            for i in cutlass.range(
+                (bidx // W) * self.threads + tid, rows * CV, nthreads // W, unroll=1
+            ):
+                r = i // CV
+                v = i - r * CV
+                w = ld_cg_v4(src + Int64(i) * 16)
+                f = [bf16x2_to_f32x2(w[e]) for e in range(4)]
+                o = out + Int64(r * W * CV + shard * CV + v) * 32
+                st_v4(o, f[0][0], f[0][1], f[1][0], f[1][1])
+                st_v4(o + 16, f[2][0], f[2][1], f[3][0], f[3][1])
+        elif cutlass.const_expr(self.widen):
             region = base + roff
             for i in cutlass.range(gtid, rows * (W * CV), nthreads, unroll=1):
                 w = ld_cg_v4(region + Int64(i) * 16)
@@ -262,6 +286,11 @@ class AdpReturnKernel:
         if ticket == nblk - 1:
             if tid == 0:
                 st_relaxed_u32(base + Int64(EPOCH * 4), epoch)
+
+
+AdpReturnKernel.kernel.set_name_prefix(
+    AdpReturnKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 def _stream() -> cuda.CUstream:
@@ -287,11 +316,13 @@ def compiled_gather(world: int, row_bytes: int, threads: int = THREADS):
 
 
 @functools.cache
-def compiled_return(world: int, col_bytes: int, widen: bool, threads: int = THREADS):
+def compiled_return(
+    world: int, col_bytes: int, widen: bool, threads: int = THREADS, *, pull: bool = False
+):
     """The return kernel for ``world`` ranks, shard rows of ``col_bytes`` and ``widen``, compiled once per process."""
     a = Int64(1 << 20)
     return cute.compile(
-        AdpReturnKernel(world, col_bytes, widen, threads),
+        AdpReturnKernel(world, col_bytes, widen, threads, pull),
         a,
         a,
         a,

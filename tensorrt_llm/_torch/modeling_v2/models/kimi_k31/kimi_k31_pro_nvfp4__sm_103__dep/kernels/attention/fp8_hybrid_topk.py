@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm.deep_gemm import get_num_sms
+from tensorrt_llm.logger import logger
 
 from ....kernels.attention.gvr_topk_decode_host import prewarm_long_prefill, run_prefill
 from ....kernels.attention.prefill_mqa_schedule import prefill_mqa_schedule
@@ -380,7 +381,10 @@ class HybridTopK:
             or any(t.device != q.device for t in (w, k, k_scale, out))
             or not (
                 (rows in (4096, 8192, 12288) and _MIN_KEYS <= keys <= 262144)
-                or (7168 <= rows <= 8192 and 131072 <= keys <= 524288)
+                or (10176 <= rows <= 10240 and _MIN_KEYS <= keys <= 352256)
+                or (7168 <= rows <= 8192 and 106496 <= keys <= 524288)
+                or (3584 <= rows <= 6144 and 196608 <= keys <= 600 * 1024)
+                or (6144 < rows < 7168 and 196608 <= keys <= 352256)
             )
             or prefix < 0
             or prefix + rows > keys
@@ -502,5 +506,6 @@ def prewarm_hybrid_topk(device: torch.device) -> Optional[HybridTopK]:
             out = torch.empty((4096, _TOP_K), device=device, dtype=torch.int32)
             runner.run(q, w, k, s, out, _MIN_KEYS - 4096)
         return runner
-    except Exception:
+    except (RuntimeError, ValueError, ImportError) as error:
+        logger.warning(f"Kimi FP8 hybrid top-k prewarm failed on {device} ({error!r})")
         return None

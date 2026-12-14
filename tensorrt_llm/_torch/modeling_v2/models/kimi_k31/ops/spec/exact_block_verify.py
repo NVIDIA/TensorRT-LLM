@@ -8,15 +8,15 @@ step at K = 6: the lowbias32 hash of ``counter_uniforms`` alone is about 120 int
 kernels on one-block grids, and ``block_acceptance_thresholds`` / ``block_verify`` add about 18
 launches per draft position. On a DEP decode step these run serially at about 2 us each.
 
-:func:`exact_block_verify` runs the same arithmetic in four Triton launches plus the torch row sums
-of the look-ahead residuals and the engine's own sampler call, and returns the same bits:
+:func:`exact_block_verify` computes the same thresholds and log-weights and uses the engine's
+seeded sampler:
 
 * Every floating-point operation is the one the torch path performs, on the same operands and in
   the same order. The kernels are compiled without FMA contraction (``enable_fp_fusion=False``:
   each torch launch rounds on its own) and with libdevice's non-flush-to-zero ``expf`` / ``logf`` /
   ``fdiv_rn`` (``enable_reflect_ftz=False``: the ATen kernels keep subnormals).
-* The look-ahead residual masses are still summed by ``torch.sum`` over contiguous ``[B, V]`` FP32
-  rows: the same reduction kernel, so the same summation order.
+* The SM103 K5 path fuses the residual with the qualified ATen row-reduction tree and keeps only
+  the native per-warp partial sums. Other reduction geometries use ``torch.sum`` on the FP32 rows.
 * The acceptance uniforms are the integer lowbias32 hash of ``counter_uniforms`` (exact by
   construction). The emitted token is drawn by the caller's ``sample_emitted_logits`` (the engine's
   seeded sampler, unchanged) from the bit-identical ``log`` of the same weights.
@@ -36,39 +36,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-_MASK32 = tl.constexpr(0xFFFFFFFF)
-_UNIFORM_DOMAIN = tl.constexpr(0x5BD1E995)
-_INV_2POW32 = tl.constexpr(2.3283064365386963e-10)
+from ...kernels.spec import block_verify as kernels
 
-
-@triton.jit
-def _mix_u32(values):
-    """lowbias32 hash over uint32 values (matches ``block_verification._lowbias32``)."""
-    x = values ^ (values >> 16)
-    x = x * tl.constexpr(0x7FEB352D)
-    x = x ^ (x >> 15)
-    x = x * tl.constexpr(0x846CA68B)
-    return x ^ (x >> 16)
-
-
-@triton.jit
-def _counter_uniform_f64(seed_i64, offset_i64, draw_u32):
-    """Exact bit-for-bit match of ``block_verification.counter_uniforms`` for one draw index."""
-    s_lo = (seed_i64 & _MASK32).to(tl.uint32)
-    s_hi = ((seed_i64 >> 32) & _MASK32).to(tl.uint32)
-    o_lo = (offset_i64 & _MASK32).to(tl.uint32)
-    o_hi = ((offset_i64 >> 32) & _MASK32).to(tl.uint32)
-    key = _mix_u32((s_lo.to(tl.uint64) ^ _UNIFORM_DOMAIN).to(tl.uint32))
-    key = _mix_u32(key ^ s_hi)
-    key = _mix_u32(key ^ o_lo)
-    key = _mix_u32(key ^ o_hi)
-    bits = _mix_u32(_mix_u32(key ^ draw_u32.to(tl.uint32)))
-    return (bits.to(tl.float64) + 0.5) * _INV_2POW32
-
-
-#: Opt-in switch (default off: engine torch path): run block verification in four bit-identical
-#: Triton launches. Read once per worker; set to ``1`` (or legacy ``TRTLLM_K31_NV_DEP_FUSED_VERIFY=1``)
-#: on SM103 DEP generation workers to eliminate ~300 small torch launches per step.
+#: Enable fused block verification on SM103 DEP generation workers.
 ENV = "TRTLLM_K31_DEP_FUSED_VERIFY"
 _ENV_ALIAS = "TRTLLM_K31_NV_DEP_FUSED_VERIFY"
 
@@ -78,13 +48,12 @@ BLOCK_V = 4096
 MAX_DRAFTS = 16
 #: Vocab ids must stay below 2**24 (as for the TEP sharded verify).
 MAX_VOCAB = 1 << 24
-_FLT_MAX = tl.constexpr(3.4028234663852886e38)
 
 #: Compile options that make Triton's arithmetic match the base path's ATen kernels bit for bit.
 EXACT_OPTIONS = dict(enable_fp_fusion=False, enable_reflect_ftz=False)
 
-#: How the look-ahead masses are summed: "rows" runs one ``torch.sum`` per draft position over a
-#: contiguous ``[B, V]`` slice, exactly the call the base path makes.
+#: "rows" uses the summation order of a contiguous [B, V] FP32 reduction per draft position.
+#: The specialized kernel reproduces those native partial sums for its qualified geometry.
 SUM_MODE = "rows"
 
 
@@ -95,35 +64,6 @@ def enabled() -> bool:
         if val is not None:
             return val.strip().lower() in ("1", "true", "yes", "on")
     return False
-
-
-@triton.jit
-def _clamp_max0(x):
-    """``torch.clamp(x, max=0.0)``: NaN passes through, else ``min(x, 0)``."""
-    return tl.where(x != x, x, tl.minimum(x, 0.0))
-
-
-@triton.jit
-def _clamp_min0(x):
-    """``Tensor.clamp_min(0.0)``: NaN passes through, else ``max(x, 0)``."""
-    return tl.where(x != x, x, tl.maximum(x, 0.0))
-
-
-@triton.jit
-def _log_ratio(tp_b, dp_b, dt_b, stp_j, sdp_j, V, j):
-    """``log_ratio[b, j]`` of ``block_acceptance_thresholds`` (after its ``nan_to_num``)."""
-    tok = tl.load(dt_b + j).to(tl.int64)
-    tok = tl.minimum(tl.maximum(tok, 0), V - 1)
-    p_x = tl.load(tp_b + j * stp_j + tok)
-    q_x = tl.load(dp_b + j * sdp_j + tok)
-    lr = libdevice.log(p_x) - libdevice.log(q_x)
-    lr = tl.where(q_x > 0.0, lr, float("-inf"))
-    # torch.nan_to_num(nan=-inf): NaN -> -inf, +inf -> FLT_MAX, -inf -> -FLT_MAX.
-    return tl.where(
-        lr != lr,
-        float("-inf"),
-        tl.where(lr == float("inf"), _FLT_MAX, tl.where(lr == float("-inf"), -_FLT_MAX, lr)),
-    )
 
 
 @triton.jit
@@ -162,11 +102,13 @@ def _lookahead_kernel(
         running = tl.full((), 0.0, tl.float32)
         log_w_prev = tl.full((), 0.0, tl.float32)
         for j in tl.static_range(K):
-            running = _clamp_max0(running + _log_ratio(tp_b, dp_b, dt_b, stp_j, sdp_j, V, j))
+            running = kernels._clamp_max0(
+                running + kernels._log_ratio(tp_b, dp_b, dt_b, stp_j, sdp_j, V, j)
+            )
             log_w_prev = tl.where(jr - 1 == j, running, log_w_prev)
         w_prev = libdevice.exp(log_w_prev)
         p = tl.load(tp_b + jr.to(tl.int64) * stp_j + offs, mask=m, other=0.0)
-        r = _clamp_min0(p * w_prev - q)
+        r = kernels._clamp_min0(p * w_prev - q)
         tl.store(res_ptr + ((jr - 1).to(tl.int64) * B + b) * V + offs, r, mask=m)
 
 
@@ -214,7 +156,9 @@ def _accept_kernel(
     h_vec = tl.zeros([KP], dtype=tl.float32)
     accepted = tl.full((), 0, tl.int32)
     for j in tl.static_range(K):
-        running = _clamp_max0(running + _log_ratio(tp_b, dp_b, dt_b, stp_j, sdp_j, V, j))
+        running = kernels._clamp_max0(
+            running + kernels._log_ratio(tp_b, dp_b, dt_b, stp_j, sdp_j, V, j)
+        )
         w_j = libdevice.exp(running)
         w_vec = tl.where(koffs == j, w_j, w_vec)
         if j < K - 1:
@@ -230,7 +174,7 @@ def _accept_kernel(
         else:
             h_j = w_j
         h_vec = tl.where(koffs == j, h_j, h_vec)
-        u_j = _counter_uniform_f64(seed, offset, tl.full((), j, tl.uint32))
+        u_j = kernels._counter_uniform_f64(seed, offset, tl.full((), j, tl.uint32))
         accepted = tl.where(u_j <= h_j.to(tl.float64), j + 1, accepted)
 
     L = accepted
@@ -243,7 +187,7 @@ def _accept_kernel(
     m = offs < V
     p = tl.load(tp_b + L.to(tl.int64) * stp_j + offs, mask=m, other=0.0)
     q = tl.load(dp_b + Lc.to(tl.int64) * sdp_j + offs, mask=m, other=0.0)
-    res = tl.where(is_bonus, p, _clamp_min0(w_prev * p - q))
+    res = tl.where(is_bonus, p, kernels._clamp_min0(w_prev * p - q))
     any_pos = tl.max(((res > 0.0) & m).to(tl.int32), axis=0)
     any_nan = tl.max(((res != res) & m).to(tl.int32), axis=0)
     tl.store(eflag_ptr + b * NCH + c, (any_pos | (any_nan << 1)).to(tl.int8))
@@ -292,7 +236,7 @@ def _emit_weights_kernel(
     m = offs < V
     p = tl.load(tp_ptr + b * stp_b + L.to(tl.int64) * stp_j + offs, mask=m, other=0.0)
     q = tl.load(dp_ptr + b * sdp_b + Lc.to(tl.int64) * sdp_j + offs, mask=m, other=0.0)
-    res = tl.where(is_bonus, p, _clamp_min0(w_prev * p - q))
+    res = tl.where(is_bonus, p, kernels._clamp_min0(w_prev * p - q))
     weights = tl.where(usable, res, p)
     tl.store(out_ptr + b * V + offs, libdevice.log(weights), mask=m)
 
@@ -347,8 +291,11 @@ def serves(
         and draft_probs.dtype == torch.float32
         and target_probs.stride(-1) == 1
         and draft_probs.stride(-1) == 1
-        and seed.is_cuda
-        and offset.is_cuda
+        and draft_probs.device
+        == target_probs.device
+        == draft_tokens.device
+        == seed.device
+        == offset.device
         and seed.dim() == 1
         and offset.dim() == 1
         and seed.numel() >= batch
@@ -360,29 +307,125 @@ def serves(
     )
 
 
-def exact_block_verify(
-    draft_tokens: torch.Tensor,
-    draft_probs: torch.Tensor,
-    target_probs: torch.Tensor,
-    seed: torch.Tensor,
-    offset: torch.Tensor,
-    sample_emitted_logits: Callable[[torch.Tensor], torch.Tensor],
-    return_thresholds: bool = False,
-) -> tuple[torch.Tensor, ...]:
-    """``block_verify(draft_tokens, draft_probs, target_probs, counter_uniforms(seed, offset, K),
-    sample_emitted=lambda w: sample_emitted_logits(w.log()))``, bit for bit.
+def _row_sum_plan(
+    batch: int, drafts: int, vocab: int, device: torch.device, *, wide_k5: bool = False
+) -> Optional[tuple[int, int]]:
+    # ATen's FP32 reduction order is private and can change between PyTorch builds.
+    wide_batch = wide_k5 and 34 <= batch <= 36
+    if not (
+        (4 <= batch <= 16 or 20 <= batch <= 32 or wide_batch)
+        and drafts == 5
+        and vocab == 163840
+        and SUM_MODE == "rows"
+        and str(torch.__version__).startswith("2.15.0a0+fd23299d96.")
+    ):
+        return None
+    props = torch.cuda.get_device_properties(device)
+    if (props.major, props.minor) != (10, 3):
+        return None
+    from ...kernels.spec.dflash2_block_verify import torch_row_sum_plan
 
-    Args:
-        draft_tokens: ``[B, K]`` int32/int64 draft ids.
-        draft_probs: ``[B, K, V]`` FP32 proposal rows (unit stride over the vocab).
-        target_probs: ``[B, K + 1, V]`` FP32 target rows (unit stride over the vocab).
-        seed, offset: ``[>= B]`` integer RNG state of each request's acceptance slot.
-        sample_emitted_logits: ``[B, V]`` log-weights -> ``[B]`` ids: the engine's sampler.
-        return_thresholds: also return ``h`` ``[B, K]`` FP32 (testing).
-    Returns:
-        ``accepted_tokens`` ``[B, K + 1]`` int32 and ``num_accepted_tokens`` ``[B]`` int32.
-    """
-    assert serves(draft_tokens, draft_probs, target_probs, seed, offset)
+    plan = torch_row_sum_plan(
+        batch, vocab, props.multi_processor_count, props.max_threads_per_multi_processor
+    )
+    if plan is None:
+        return None
+    if 4 <= batch <= 7:
+        return (20, 4) if plan == (128, 4, 20) else None
+    if 8 <= batch <= 15:
+        return (20, 8) if plan == (64, 8, 20) else None
+    supported_slices = (17, 18) if wide_batch else (19, 20)
+    if plan[:2] != (32, 16) or plan[2] not in supported_slices:
+        return None
+    return (plan[2], 16)
+
+
+def _row_sum_slices(
+    batch: int, drafts: int, vocab: int, device: torch.device, *, wide_k5: bool = False
+) -> int:
+    plan = _row_sum_plan(batch, drafts, vocab, device, wide_k5=wide_k5)
+    return 0 if plan is None else plan[0]
+
+
+def _prepare_from_partials(
+    draft_tokens, draft_probs, target_probs, seed, offset, slices, reduce_rows: Optional[int] = None
+):
+    batch, drafts = draft_tokens.shape
+    vocab = target_probs.size(-1)
+    strides = (*target_probs.stride()[:2], *draft_probs.stride()[:2])
+    parts = 4
+    if reduce_rows is None:
+        reduce_rows = 4 if 4 <= batch <= 7 else (8 if 8 <= batch <= 15 else 16)
+    prefix = target_probs.new_empty((batch, drafts))
+    partials = target_probs.new_empty((batch, drafts, slices, reduce_rows))
+    flags = target_probs.new_empty((batch, drafts, slices, parts), dtype=torch.uint8)
+    lengths = target_probs.new_empty((batch,), dtype=torch.int32)
+    prev_weights = target_probs.new_empty((batch,))
+    usable = target_probs.new_empty((batch,), dtype=torch.uint8)
+    thresholds = target_probs.new_empty((batch, drafts))
+    logits = target_probs.new_empty((batch, vocab))
+    kernels.prefix_weights[(batch,)](
+        target_probs,
+        draft_probs,
+        draft_tokens,
+        prefix,
+        *strides,
+        draft_tokens.stride(0),
+        vocab,
+        drafts,
+        num_warps=1,
+        **EXACT_OPTIONS,
+    )
+    kernels.residual_partials[(slices * parts, drafts, batch)](
+        target_probs,
+        draft_probs,
+        prefix,
+        partials,
+        flags,
+        *strides,
+        vocab,
+        drafts,
+        slices,
+        parts,
+        reduce_rows,
+        num_warps=4,
+        **EXACT_OPTIONS,
+    )
+    kernels.accept_partials[(batch,)](
+        partials,
+        flags,
+        prefix,
+        seed,
+        offset,
+        lengths,
+        prev_weights,
+        usable,
+        thresholds,
+        drafts,
+        slices,
+        parts,
+        reduce_rows,
+        num_warps=1,
+        **EXACT_OPTIONS,
+    )
+    kernels.emit_log_weights[(triton.cdiv(vocab, 1024), batch)](
+        target_probs,
+        draft_probs,
+        lengths,
+        prev_weights,
+        usable,
+        logits,
+        *strides,
+        vocab,
+        drafts,
+        1024,
+        num_warps=4,
+        **EXACT_OPTIONS,
+    )
+    return lengths, thresholds, logits
+
+
+def _prepare_from_rows(draft_tokens, draft_probs, target_probs, seed, offset):
     batch, num_drafts = draft_tokens.shape
     vocab = target_probs.shape[-1]
     device = target_probs.device
@@ -477,6 +520,48 @@ def exact_block_verify(
         num_warps=8,
         **EXACT_OPTIONS,
     )
+    return accepted_len, thresholds, log_weights
+
+
+def exact_block_verify(
+    draft_tokens: torch.Tensor,
+    draft_probs: torch.Tensor,
+    target_probs: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+    sample_emitted_logits: Callable[[torch.Tensor], torch.Tensor],
+    return_thresholds: bool = False,
+    *,
+    wide_k5: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """``block_verify(draft_tokens, draft_probs, target_probs, counter_uniforms(seed, offset, K),
+    sample_emitted=lambda w: sample_emitted_logits(w.log()))``, bit for bit.
+
+    Args:
+        draft_tokens: ``[B, K]`` int32/int64 draft ids.
+        draft_probs: ``[B, K, V]`` FP32 proposal rows (unit stride over the vocab).
+        target_probs: ``[B, K + 1, V]`` FP32 target rows (unit stride over the vocab).
+        seed, offset: ``[>= B]`` integer RNG state of each request's acceptance slot.
+        sample_emitted_logits: ``[B, V]`` log-weights -> ``[B]`` ids: the engine's sampler.
+        return_thresholds: also return ``h`` ``[B, K]`` FP32 (testing).
+        wide_k5: allow the DEP24 reduction plans for 34 to 36 requests.
+    Returns:
+        ``accepted_tokens`` ``[B, K + 1]`` int32 and ``num_accepted_tokens`` ``[B]`` int32.
+    """
+    assert serves(draft_tokens, draft_probs, target_probs, seed, offset)
+    batch, num_drafts = draft_tokens.shape
+    vocab = target_probs.shape[-1]
+    device = target_probs.device
+    plan = _row_sum_plan(batch, num_drafts, vocab, device, wide_k5=wide_k5)
+    if plan is not None:
+        slices, reduce_rows = plan
+        accepted_len, thresholds, log_weights = _prepare_from_partials(
+            draft_tokens, draft_probs, target_probs, seed, offset, slices, reduce_rows
+        )
+    else:
+        accepted_len, thresholds, log_weights = _prepare_from_rows(
+            draft_tokens, draft_probs, target_probs, seed, offset
+        )
     emitted = sample_emitted_logits(log_weights)
     if emitted.dim() != 1 or emitted.numel() != batch or emitted.stride(0) != 1:
         emitted = emitted.reshape(batch).contiguous()
@@ -488,7 +573,7 @@ def exact_block_verify(
         emitted,
         accepted_tokens,
         num_accepted,
-        sdt_b,
+        draft_tokens.stride(0),
         vocab,
         K=num_drafts,
         KP1=triton.next_power_of_2(num_drafts + 1),
@@ -508,6 +593,8 @@ def dep_block_verify(
     target_probs: torch.Tensor,
     seed: torch.Tensor,
     offset: torch.Tensor,
+    *,
+    wide_k5: bool = False,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """``SpecWorkerBase._block_verify(worker, ...)`` through :func:`exact_block_verify`, or None
     where it does not serve the inputs (the caller then runs the torch path).
@@ -532,7 +619,13 @@ def dep_block_verify(
         )
 
     return exact_block_verify(
-        draft_tokens, draft_probs, target_probs, seed, offset, sample_emitted_logits
+        draft_tokens,
+        draft_probs,
+        target_probs,
+        seed,
+        offset,
+        sample_emitted_logits,
+        wide_k5=wide_k5,
     )
 
 

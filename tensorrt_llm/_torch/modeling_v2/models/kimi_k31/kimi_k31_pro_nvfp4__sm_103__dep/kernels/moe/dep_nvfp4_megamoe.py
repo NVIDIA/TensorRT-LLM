@@ -18,8 +18,10 @@ Decode-tactic environment knobs (buckets <= 512 tokens/rank):
 
 * ``TRTLLM_K31_NV_EP16_20_MOE_N128=1`` selects N128 on filled DEP16/20 generation buckets
   listed in ``_EP16_20_MOE_N128_BUCKETS``. Other round or flag settings keep their own tactic.
-* ``TRTLLM_K31_NV_EP24_MOE_N128=1`` uses the 128-token MMA tile on the 80, 108, 120 and 138
+* ``TRTLLM_K31_NV_EP24_MOE_N128=1`` uses the 128-token MMA tile on the 56, 80, 108, 120, 132 and 138
   one-round generation buckets with 38 expert slots per rank at EP24.
+* ``TRTLLM_K31_NV_EP32_MOE_N128=1`` uses the 128-token MMA tile at 56 and 80 rows on EP32.
+  Frozen generation with packed E4 scales also uses this tile at terminal 60, 72, 84 and 96 rows.
 
 Prefill environment knobs (buckets > 512 tokens/rank):
 * ``TRTLLM_K31_NV_CTX_MOE_TACTIC`` (default ``1``: ``token_back=epi_warps,evict=0``; ``0`` selects
@@ -64,6 +66,8 @@ from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div
+
+from ....config import FROZEN_PP4_MOE_EP_SIZES
 
 if IS_CUTLASS_DSL_AVAILABLE:
     import cuda.bindings.driver as cuda
@@ -117,7 +121,7 @@ _EP16_20_MOE_N128_BUCKETS = {
     (20, 46): (120, 138, 160),
 }
 _EP24_MOE_N128_ENV = "TRTLLM_K31_NV_EP24_MOE_N128"
-_EP32_MOE_N128_ENV = "TRTLLM_K31_NV_EP32_MOE_N128"
+EP32_MOE_N128_ENV = "TRTLLM_K31_NV_EP32_MOE_N128"
 
 # Prefill (> 512 tokens/rank) tactic, chunk size, and ring-buffer overrides.
 # Defaults: tactic=1, chunk=auto, ring=auto. Set at load time to override prefill MegaMoE tiling
@@ -463,12 +467,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
             wsf_e4: bool = False,
             decode_scale_window: int = 8,
             weight_panels: bool = False,
+            prefill_k96: bool = False,
         ) -> None:
             self._weight_panels = weight_panels
             self._decode_scale_window = decode_scale_window
             self._enable_one_round = enable_one_round
             self._pf_experts = pf_experts
             self._wsf_e4 = wsf_e4
+            self._prefill_k96 = prefill_k96
             super().__init__(problem, impl)
 
         def _validate_ring_workspace(self) -> None:
@@ -498,6 +504,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self._decode_scale_window if self.max_tokens_per_rank <= 512 else 4,
                     self._weight_panels,
                 )
+                if self._prefill_k96:
+                    from .dep_nvfp4_ultra import UltraRoutedMainloop
+
+                    mainloop = UltraRoutedMainloop(mainloop)
             if self._pf_experts > 0:
                 mainloop = _PrefetchingMainloop(
                     mainloop,
@@ -515,6 +525,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             n = super().name()
             if self._wsf_e4:
                 n += "_wsfe4"
+                if self._prefill_k96:
+                    n += "_k96"
             if self._weight_panels:
                 n += "_wpanel"
             return f"{n}_k31pf{self._pf_experts}" if self._pf_experts > 0 else n
@@ -643,6 +655,7 @@ class Nvfp4MegaMoeTactic:
     shared_expert_clusters: int = 0
     decode_scale_window: int = 8
     weight_panels: bool = False
+    prefill_k96: bool = False
 
 
 def one_round_max_tokens() -> int:
@@ -668,18 +681,18 @@ def token_in_flag_batch_override(max_tokens: int) -> Optional[int]:
     if not raw:
         return None
     try:
-        if ":" in raw:
-            table = {}
-            for item in raw.split(","):
-                bucket, batch = item.split(":")
-                table[int(bucket)] = int(batch)
-            value = table.get(int(max_tokens))
-        else:
-            value = int(raw)
+        pairs = (
+            [tuple(map(int, item.split(":"))) for item in raw.split(",")]
+            if ":" in raw
+            else [(max_tokens, int(raw))]
+        )
+        if any(len(pair) != 2 for pair in pairs):
+            raise ValueError
     except ValueError as e:
         raise ValueError(f"{_TOKEN_IN_FLAG_BATCH_ENV}={raw}: expected N or B:N[,B:N...]") from e
-    if value is not None and not 1 <= value <= 32:
+    if any(not 1 <= batch <= 32 for _, batch in pairs):
         raise ValueError(f"{_TOKEN_IN_FLAG_BATCH_ENV}={raw}: a flag batch must be in [1, 32]")
+    value = dict(pairs).get(max_tokens)
     return value
 
 
@@ -802,14 +815,14 @@ def select_tactic(
             or (
                 one_rd
                 and (world_size, local_experts) == (24, 38)
-                and max_tokens in (56, 80, 108, 120, 138)
+                and max_tokens in (56, 80, 108, 120, 132, 138)
                 and os.environ.get(_EP24_MOE_N128_ENV) == "1"
             )
             or (
                 one_rd
-                and (world_size, local_experts) == (32, 28)
+                and (world_size, local_experts) in ((32, 28), (40, 23))
                 and max_tokens in (56, 80)
-                and os.environ.get(_EP32_MOE_N128_ENV) == "1"
+                and os.environ.get(EP32_MOE_N128_ENV) == "1"
             )
         ):
             from ....ops.attention.dsa_prefill_share import disagg_role
@@ -855,6 +868,18 @@ def _wsf_e4_tactic(max_tokens: int, tactic: Nvfp4MegaMoeTactic) -> Nvfp4MegaMoeT
         # setting changes the shared workspace layout or the order of the MMA K steps.
         return dataclasses.replace(tactic, epi_flag_batches=(1, 1), fc2_tma_stages=1)
     return tactic
+
+
+def _four_cta_prefill_tactic(tactic: Nvfp4MegaMoeTactic) -> Nvfp4MegaMoeTactic:
+    """Multicast activations across four CTAs while preserving the routed SM budget."""
+    pair_capacity, *_ = _launch_cluster_configuration((2, 1, 1), None, 103)
+    quad_capacity, *_ = _launch_cluster_configuration((4, 1, 1), None, 103)
+    routed_quads, remainder = divmod(pair_capacity - tactic.shared_expert_clusters, 2)
+    if remainder or not 0 < routed_quads < quad_capacity:
+        return tactic
+    return dataclasses.replace(
+        tactic, cluster_shape_mn=(4, 1), shared_expert_clusters=quad_capacity - routed_quads
+    )
 
 
 def _build_kernel(
@@ -934,6 +959,7 @@ def _build_kernel(
         wsf_e4=wsf_e4,
         decode_scale_window=tactic.decode_scale_window,
         weight_panels=wsf_e4 and tactic.weight_panels,
+        prefill_k96=wsf_e4 and tactic.prefill_k96,
     )
     registers = tactic.non_epilogue_registers
     if registers is None and (wsf_e4 or (world_size, local_experts) in _EPLB_O2_LAYOUTS):
@@ -979,6 +1005,8 @@ class Nvfp4MegaMoeWorkspace(NamedTuple):
     #: TRTLLM_K31_NV_CTX_MOE_RING: steps over chunk_tokens rows run in chunks of the widest bucket.
     wide_steps: bool = False
     full_decode_bucket: Optional[Nvfp4MegaMoeBucket] = None
+    wide_shared_bucket: Optional[Nvfp4MegaMoeBucket] = None
+    wide_full_shared_bucket: Optional[Nvfp4MegaMoeBucket] = None
 
 
 def build_nvfp4_megamoe_workspace(
@@ -999,6 +1027,8 @@ def build_nvfp4_megamoe_workspace(
     overlap_shared_expert: bool = False,
     online_eplb: bool = False,
     allow_weight_panels: bool = False,
+    packed_scale_workspace: bool = False,
+    wide_shared_verify: bool = False,
 ) -> Nvfp4MegaMoeWorkspace:
     """Collectively allocate symmetric NVFP4 MegaMoE buckets in ladder order."""
     is_prefill = max_num_tokens > 512
@@ -1075,14 +1105,23 @@ def build_nvfp4_megamoe_workspace(
     if overlap_shared_expert and device.type == "cuda":
         sm_count = torch.cuda.get_device_properties(device).multi_processor_count
         launchable_clusters = sm_count // 2
+    request_prefill_k96 = (
+        (ep_size == 4 or 6 <= ep_size <= 12)
+        and os.environ.get("TRTLLM_K31_PP_PREFILL_K96") == "1"
+        and os.environ.get("TRTLLM_K31_NV_WSF_E4") != "0"
+    )
     can_reserve_shared = launchable_clusters is None or launchable_clusters > 16
     overlap_shared_expert = overlap_shared_expert and can_reserve_shared
-    ep8_overlap = (
+    frozen_pp4_layout = (
+        zero_eplb
+        and ep_size in FROZEN_PP4_MOE_EP_SIZES
+        and num_local_experts == ceil_div(896, ep_size)
+    )
+    full_step_overlap = (
         overlap_shared_expert
-        and ep_size == 8
         and (
-            (zero_eplb and num_local_experts == 112)
-            or (not zero_eplb and num_local_experts in (113, 114))
+            frozen_pp4_layout
+            or (not zero_eplb and ep_size == 8 and num_local_experts in (113, 114))
         )
         and (hidden, intermediate, top_k) == (3584, 3072, 16)
         and max_num_tokens == 8192
@@ -1093,14 +1132,14 @@ def build_nvfp4_megamoe_workspace(
         and not prefill_tactic_overrides()
     )
     if (
-        ep8_overlap
+        full_step_overlap
         and _HAS_TMP_BUFFER
         and hasattr(BlackwellInferenceMegaMoE, "minimum_ring_token_blocks")
         and os.environ.get(_CTX_MOE_RING_ENV, "").strip() != "0"
     ):
         ring_plan = (8192, 2048, 8192, 64)
         ring_rows, ring_blocks, ctx_ring = 8192, 64, True
-    elif ep8_overlap:
+    elif full_step_overlap:
         ladder += (8192,)
     if ctx_ring and ring_rows > chunk_tokens:
         # Keep the small-step ladder. Only a full context step (any step over chunk_tokens rows with
@@ -1121,16 +1160,32 @@ def build_nvfp4_megamoe_workspace(
     else:
         shared_clusters = 0
 
-    dep24_decode = (
+    narrow_panel_generation = (
         not is_prefill
         and zero_eplb
         and pp_size == 1
-        and (ep_size, num_local_experts, hidden, intermediate, top_k) == (24, 38, 3584, 3072, 16)
+        and allow_weight_panels
+        and 1 <= max_num_tokens <= 48
+        and (ep_size, num_local_experts) in ((32, 28), (40, 23))
+        and (hidden, intermediate, top_k) == (3584, 3072, 16)
     )
-    if dep24_decode:
+    if narrow_panel_generation:
         from ....ops.attention.dsa_prefill_share import disagg_role
 
-        dep24_decode = disagg_role() == "generation"
+        narrow_panel_generation = disagg_role() == "generation"
+
+    compact_generation = (
+        not is_prefill
+        and zero_eplb
+        and pp_size == 1
+        and (ep_size, num_local_experts) in ((24, 38), (28, 32))
+        and (hidden, intermediate, top_k) == (3584, 3072, 16)
+    )
+    if compact_generation:
+        from ....ops.attention.dsa_prefill_share import disagg_role
+
+        compact_generation = disagg_role() == "generation"
+
     planned = []
     max_tmp_bytes = 0
     # Ring plans ring buckets from ring_plan[1] up; TRTLLM_K31_NV_CTX_MOE_RING rings every prefill-tactic bucket
@@ -1139,8 +1194,35 @@ def build_nvfp4_megamoe_workspace(
     ring_from = 1024 if wide_steps else (ring_plan[1] if ring_plan is not None else chunk_tokens)
     for max_t in ladder:
         tactic = select_tactic(max_t, ep_size, num_local_experts, top_k=top_k)
-        if dep24_decode:
-            if allow_weight_panels and 1 <= max_num_tokens <= 192:
+        if (
+            packed_scale_workspace
+            and ep_size in (28, 32, 40)
+            and (max_t == max_num_tokens or (ep_size == 28 and max_t == 80))
+            and tactic.one_round
+        ):
+            tactic = dataclasses.replace(tactic, mma_tiler_mnk=(256, 128, 256))
+        if (
+            packed_scale_workspace
+            and allow_weight_panels
+            and zero_eplb
+            and pp_size == 1
+            and not is_prefill
+            and (ep_size, num_local_experts) in ((32, 28), (40, 23))
+            and (hidden, intermediate, top_k) == (3584, 3072, 16)
+        ):
+            tactic = dataclasses.replace(tactic, weight_panels=True, non_epilogue_registers=104)
+            if tactic.one_round and tactic.mma_tiler_mnk[1] == 128:
+                tactic = dataclasses.replace(tactic, decode_scale_window=14, pf_experts=16)
+        if narrow_panel_generation:
+            tactic = dataclasses.replace(tactic, weight_panels=True, decode_scale_window=14)
+        if compact_generation:
+            if ep_size == 28 and max_t == 120 and tactic.one_round:
+                tactic = dataclasses.replace(tactic, mma_tiler_mnk=(256, 128, 256))
+            if ep_size == 28 and max_t == 192 and not tactic.one_round:
+                tactic = dataclasses.replace(tactic, non_epilogue_registers=104, pf_experts=16)
+            if allow_weight_panels and (
+                1 <= max_num_tokens <= 192 or (ep_size, max_num_tokens) == (24, 204)
+            ):
                 # The E4 weight producer consumes this layout for every rung of this workspace.
                 tactic = dataclasses.replace(tactic, weight_panels=True)
             if (
@@ -1150,8 +1232,22 @@ def build_nvfp4_megamoe_workspace(
                 tactic = dataclasses.replace(tactic, decode_scale_window=14)
                 if max_t == 192:
                     tactic = dataclasses.replace(tactic, schedule_policy=("phase_interleave", 12))
+            elif (
+                ep_size == 28
+                and max_t == max_num_tokens == 192
+                and tactic.one_round
+                and tactic.weight_panels
+                and can_reserve_shared
+            ):
+                # Fit both FCs in one scale-load window and reserve two 2-SM clusters for the
+                # shared MLP alongside the one-round routed expert kernel.
+                tactic = dataclasses.replace(
+                    tactic,
+                    decode_scale_window=14,
+                    shared_expert_clusters=2,
+                )
 
-        if ep8_overlap and max_t == 8192:
+        if full_step_overlap and max_t == 8192:
             tactic = dataclasses.replace(
                 tactic,
                 shared_expert_clusters=shared_clusters,
@@ -1160,7 +1256,7 @@ def build_nvfp4_megamoe_workspace(
             )
         if (
             (zero_eplb and (ep_size, num_local_experts) in ((20, 45), (24, 38), (28, 32)))
-            or (ep8_overlap and not zero_eplb)
+            or (full_step_overlap and not zero_eplb)
             or (ring_plan is not None and ep_size == 9 and num_local_experts in (101, 102))
         ):
             tactic = dataclasses.replace(tactic, non_epilogue_registers=104)
@@ -1177,6 +1273,21 @@ def build_nvfp4_megamoe_workspace(
                 and max_num_tokens == max_t == 8192
             ):
                 tactic = dataclasses.replace(tactic, shared_expert_clusters=shared_clusters)
+            if (
+                frozen_pp4_layout
+                and (
+                    (ep_size == 4 and packed_scale_workspace)
+                    or 6 <= ep_size <= 11
+                    or (ep_size == 12 and request_prefill_k96)
+                )
+                and max_num_tokens == max_t == 8192
+                and blocks == 64
+                and tactic.shared_expert_clusters == 16
+                and device.type == "cuda"
+            ):
+                tactic = _four_cta_prefill_tactic(tactic)
+                if tactic.cluster_shape_mn == (4, 1) and request_prefill_k96:
+                    tactic = dataclasses.replace(tactic, prefill_k96=True)
         kernel = _build_kernel(
             ep_size, num_local_experts, hidden, intermediate, top_k, max_t, situ, tactic
         )
@@ -1287,6 +1398,7 @@ def build_nvfp4_megamoe_workspace(
         prefill = ", ".join(
             f"{max_t}:{tactic.token_back_mode}/evict{int(tactic.weight_evict_first)}/tif{tactic.token_in_flag_batch}"
             f"/fc2s{tactic.fc2_tma_stages}/n{tactic.mma_tiler_mnk[1]}/ring{tactic.ring_token_blocks}"
+            f"/cga{tactic.cluster_shape_mn[0]}x{tactic.cluster_shape_mn[1]}/shared{tactic.shared_expert_clusters}"
             for max_t, tactic, *_ in planned
             if max_t > 512
         )
@@ -1300,13 +1412,54 @@ def build_nvfp4_megamoe_workspace(
         )
     full_decode_bucket = None
     for bucket in buckets:
-        if bucket.max_tokens == 192 and bucket.wsf_e4_tactic.decode_scale_window == 14:
-            # The fully occupied rung needs fewer prefetched experts. Both launch plans
+        if bucket.max_tokens != 192:
+            continue
+        tactic = bucket.wsf_e4_tactic
+        if not tactic.one_round and tactic.decode_scale_window == 14:
+            # The fully occupied 3-round rung needs fewer prefetched experts. Both launch plans
             # use the same symmetric regions, flags and local counters.
             full_decode_bucket = bucket._replace(
-                wsf_e4_tactic=dataclasses.replace(bucket.wsf_e4_tactic, pf_experts=12)
+                wsf_e4_tactic=dataclasses.replace(tactic, pf_experts=12)
             )
-            break
+        elif (
+            compact_generation
+            and ep_size == 28
+            and tactic.one_round
+            and tactic.shared_expert_clusters == 2
+            and tactic.token_in_flag_batch == 1
+        ):
+            # Batch the FC1 and FC2 completion flags in pairs only at full occupancy.
+            full_decode_bucket = bucket._replace(
+                wsf_e4_tactic=dataclasses.replace(tactic, epi_flag_batches=(2, 2))
+            )
+        break
+    wide_shared_bucket = None
+    wide_full_shared_bucket = None
+    terminal = buckets[-1]
+    if (
+        wide_shared_verify
+        and compact_generation
+        and ep_size == 24
+        and allow_weight_panels
+        and rungs is None
+        and max_num_tokens in (204, 210, 216)
+        and not terminal.wsf_e4_tactic.one_round
+        and terminal.wsf_e4_tactic.token_in_flag_batch == 1
+    ):
+        wide_shared_bucket = terminal._replace(
+            wsf_e4_tactic=dataclasses.replace(
+                terminal.wsf_e4_tactic,
+                decode_scale_window=14,
+                pf_experts=12,
+                shared_expert_clusters=2,
+            )
+        )
+        if max_num_tokens == 216:
+            wide_full_shared_bucket = wide_shared_bucket._replace(
+                wsf_e4_tactic=dataclasses.replace(
+                    wide_shared_bucket.wsf_e4_tactic, shared_expert_clusters=3
+                )
+            )
     return Nvfp4MegaMoeWorkspace(
         buckets=tuple(buckets),
         ep_rank=ep_rank,
@@ -1318,9 +1471,13 @@ def build_nvfp4_megamoe_workspace(
         chunk_tokens=chunk_tokens,
         situ=situ,
         group=group,
-        wide_step_tokens=8192 if ep8_overlap else (ring_plan[0] if ring_plan is not None else 0),
+        wide_step_tokens=8192
+        if full_step_overlap
+        else (ring_plan[0] if ring_plan is not None else 0),
         wide_steps=wide_steps,
         full_decode_bucket=full_decode_bucket,
+        wide_shared_bucket=wide_shared_bucket,
+        wide_full_shared_bucket=wide_full_shared_bucket,
     )
 
 
@@ -1522,9 +1679,10 @@ def run_bucket(
         or output.dtype != torch.bfloat16
         or output.device != bucket.combine_output.device
         or not output.is_contiguous()
+        or output.data_ptr() % 32
     ):
         raise ValueError(
-            "MegaMoE output must be a complete contiguous BF16 chunk on the bucket device"
+            "MegaMoE output must be a complete 32-byte aligned contiguous BF16 chunk on the bucket device"
         )
     _fence_if_needed(bucket, ws.ep_size, ws.group)
     to_cute, to_cute_ptr, SymBufferHost, cute_mod = _load_cute_launch_helpers()

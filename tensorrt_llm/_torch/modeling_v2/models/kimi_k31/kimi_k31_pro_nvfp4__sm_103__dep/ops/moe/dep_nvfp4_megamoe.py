@@ -17,17 +17,21 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
 from tensorrt_llm._torch.route_capture import get_active_route_capture
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from ....config import PP4_PREFILL_EP_SIZES
 from ....ops.moe.fabric_host_weights import FabricHostWeights, LocalHostWeights
 from ....ops.moe.routing_statistic import record_expert_statistic
 from ...kernels.moe.dep_nvfp4_megamoe import (
+    EP32_MOE_N128_ENV,
     Nvfp4MegaMoeWorkspace,
     build_nvfp4_megamoe_workspace,
+    one_round_max_tokens,
     precompile_workspace,
     run_bucket,
     select_bucket,
@@ -431,7 +435,7 @@ class Dep24StagePart(OpWrapper):
         Cell(
             why="independent routing and activation", spec=dict(rows=rows, experts=896, hidden=3584)
         )
-        for rows in (144, 180, 192)
+        for rows in (*range(126, 193, 6), 204, 210, 216)
     )
     note = "The two calls read independent producer outputs and write disjoint bucket buffers."
 
@@ -538,6 +542,7 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         e_score_correction_bias: Callable[[], torch.Tensor],
         routed_scaling_factor: float,
         overlap_shared_expert: bool = False,
+        split_wide_step: bool = False,
     ) -> None:
         super().__init__()
         self.mapping = mapping
@@ -551,8 +556,11 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         self.routed_scaling_factor = float(routed_scaling_factor)
         self.quant_kind = "nvfp4"
         self._model_attrs = model_config.extra_attrs
+        self._context_consume_norm = False
         self._max_num_tokens = int(model_config.max_num_tokens)
         self._overlap_shared_expert = overlap_shared_expert
+        self._split_wide_step = split_wide_step
+        self.wide_shared_verify = False
         self.shared_overlap_min_rows = 0
 
         self.ep_size = mapping.moe_ep_size
@@ -566,20 +574,15 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         self._padded_ep_size = 0
         config = getattr(model_config, "moe_load_balancer", None)
         self._online_eplb = getattr(config, "layer_updates_per_iter", 0) > 0
-        # 1:1 identity placement with layer_updates_per_iter == 0 and no redundant slots
-        # needs no engine load balancer (matching moe_load_balancer_mode == None).
-        use_identity_no_balancer = (
-            config is not None
-            and config.mode == "standard"
-            and config.layer_updates_per_iter == 0
-            and config.initial_global_assignments is None
-            and config.num_slots == num_experts
-            and num_experts % self.ep_size == 0
-        )
-        if config is None or use_identity_no_balancer:
+        if config is None:
             per_rank, remainder = divmod(num_experts, self.ep_size)
             if remainder:
-                if num_experts != 896 or self.ep_size not in (20, 24):
+                if num_experts != 896 or not (
+                    self.ep_size in PP4_PREFILL_EP_SIZES
+                    or self.ep_size in (20, 24)
+                    or (self.ep_size == 40 and mapping.pp_size == 1 and mapping.enable_attention_dp)
+                    or (self.ep_size == 5 and mapping.pp_size == 4)
+                ):
                     raise ValueError(
                         f"Unsupported NVFP4 expert partition: {num_experts} experts over EP{self.ep_size}"
                     )
@@ -594,11 +597,11 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
 
             if (
                 config.mode != "standard"
-                or config.layer_updates_per_iter < 0
+                or not self._online_eplb
                 or config.initial_global_assignments is not None
             ):
                 raise ValueError(
-                    "Kimi NVFP4 MegaMoE requires standard EPLB (layer_updates_per_iter >= 0) with default initial slots"
+                    "Kimi NVFP4 MegaMoE requires online updates and default initial slots for EPLB"
                 )
             if (
                 self.ep_size <= 1
@@ -874,9 +877,42 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
 
     def cache_derived_state(self) -> None:
         self._finalize_weight_scales()
+        from ....ops.attention.dsa_prefill_share import disagg_role
+
+        packed_scale_workspace = (
+            self._wsf_e4 is True
+            and (self.hidden_size, self.intermediate_size, self.top_k) == (3584, 3072, 16)
+            and self.layer_load_balancer is None
+            and (
+                (
+                    self._overlap_shared_expert
+                    and self.mapping.pp_size == 4
+                    and (self.ep_size, self.slots_per_rank, self._max_num_tokens) == (4, 224, 8192)
+                )
+                or (
+                    self.mapping.pp_size == 1
+                    and (
+                        (
+                            (self.ep_size, self.slots_per_rank) == (28, 32)
+                            and self._max_num_tokens in (60, 72, 80, 84, 96)
+                        )
+                        or (
+                            (self.ep_size, self.slots_per_rank) in ((32, 28), (40, 23))
+                            and self._max_num_tokens in (60, 72, 78, 84, 96)
+                            and os.environ.get(EP32_MOE_N128_ENV) == "1"
+                        )
+                    )
+                    and self._max_num_tokens <= one_round_max_tokens()
+                    and disagg_role() == "generation"
+                )
+            )
+        )
         key = (
             "k31_nvfp4_megamoe_ws_shared" if self._overlap_shared_expert else "k31_nvfp4_megamoe_ws"
         )
+        if packed_scale_workspace:
+            # The MMA tile determines the routed workspace layout.
+            key += "_packed_scales"
         if key not in self._model_attrs:
             pg = _megamoe_ep_group(self.mapping) if self.ep_size > 1 else None
             self._model_attrs[key] = build_nvfp4_megamoe_workspace(
@@ -887,7 +923,7 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
                 self.hidden_size,
                 self.intermediate_size,
                 self.top_k,
-                self._max_num_tokens,
+                8192 if self._split_wide_step else self._max_num_tokens,
                 self.mega_fc1_weight.device,
                 situ=self.caps,
                 zero_eplb=self.layer_load_balancer is None,
@@ -895,6 +931,8 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
                 overlap_shared_expert=self._overlap_shared_expert,
                 online_eplb=self._online_eplb,
                 allow_weight_panels=True,
+                packed_scale_workspace=packed_scale_workspace,
+                wide_shared_verify=self.wide_shared_verify,
             )
         ws = self._model_attrs[key]
         if (
@@ -917,7 +955,11 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
                     tiled_slots.add(slot_key)
             self._tiled_decode_weights = True
         if ws.buckets[-1].tactic.shared_expert_clusters:
-            self.shared_overlap_min_rows = 8128 if self.ep_size == 8 else ws.chunk_tokens + 1
+            self.shared_overlap_min_rows = (
+                8128
+                if self.ep_size == 8 or self.layer_load_balancer is None
+                else ws.chunk_tokens + 1
+            )
         precompile_workspace(
             ws,
             self.mega_fc1_weight,
@@ -928,7 +970,22 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             self.fc2_alpha,
             self.fc1_norm_const,
         )
+        if self._wsf_e4 and ws.wide_shared_bucket is not None:
+            from ..common.jit_prewarm import prewarm_dep24_wide_shared_verify
+
+            prewarm_dep24_wide_shared_verify(ws, self)
         self._workspace = ws
+        self._context_consume_norm = (
+            self._overlap_shared_expert
+            and self._max_num_tokens == 8192
+            and self.ep_size in (6, 7, 8, 10)
+            and self._padded_ep_size == (self.ep_size if 896 % self.ep_size else 0)
+            and self.layer_load_balancer is None
+            and self._wsf_e4
+            and ws.buckets[-1].wsf_e4_tactic.prefill_k96
+            and ws.wide_step_tokens == ws.buckets[-1].max_tokens == 8192
+            and self.shared_overlap_min_rows == 8128
+        )
 
     def _load_from_state_dict(
         self,
@@ -949,15 +1006,40 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             unexpected_keys,
             error_msgs,
         )
-        if f"{prefix}mega_fc1_weight" in state_dict or f"{prefix}mega_fc2_weight" in state_dict:
+        replaced = {
+            idx
+            for idx, name in enumerate(("mega_fc1_weight", "mega_fc2_weight"))
+            if prefix + name in state_dict
+        }
+        if replaced:
             self._tiled_decode_weights = False
-            tiled_slots = getattr(self, "_tiled_decode_slots", None)
-            if tiled_slots is not None:
-                tiled_slots.clear()
+            # A partial refit leaves the other plane in panel order.
+            self._tiled_decode_slots = {
+                key for key in getattr(self, "_tiled_decode_slots", ()) if key[0] not in replaced
+            }
             self._workspace = None
+            self._context_consume_norm = False
             weight_cache = getattr(self, "_weight_cache", None)
             if weight_cache is not None:
                 weight_cache.clear()
+
+    def run_normalized_context(
+        self,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        max_rows: int,
+        norm: nn.Module,
+        expert_ready_event: torch.cuda.Event,
+    ) -> torch.Tensor:
+        # The native reduction writes every row to the symmetric bucket. Consume its live
+        # prefix on the producer stream before the next layer can reuse that storage.
+        result = self._run_chunk(
+            x.contiguous(),
+            router_logits.contiguous(),
+            max_rows,
+            expert_ready_event=expert_ready_event,
+        )
+        return flashinfer_rmsnorm(result, norm.weight, norm.variance_epsilon)
 
     def _run_chunk(
         self,
@@ -980,6 +1062,20 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         balancer = self.layer_load_balancer
         decode = self._decode_eplb if first and last and chunk_max_rows <= 512 else None
         stage_bucket = bucket
+        if (
+            expert_ready_event is not None
+            and prepared_bucket is bucket
+            and ws.wide_shared_bucket is not None
+            and bucket.max_tokens == ws.wide_shared_bucket.max_tokens
+            and self._wsf_e4
+        ):
+            expert_ready_event.record()
+            expert_ready_event = None
+            bucket = (
+                ws.wide_full_shared_bucket
+                if chunk_max_rows == 216 and ws.wide_full_shared_bucket is not None
+                else ws.wide_shared_bucket
+            )
         if balancer is not None:
             if first and self._sync_eplb_wait and not torch.cuda.is_current_stream_capturing():
                 enabled = _start_context_weight_wait(
@@ -1018,7 +1114,7 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             capture = get_active_route_capture()
             record_live = (
                 balancer is None
-                and self.ep_size in (20, 24, 28)
+                and self.ep_size in (20, 24, 28, 40)
                 and ExpertStatistic.should_record()
             )
             if self._padded_ep_size and (capture is not None or record_live):
@@ -1072,6 +1168,20 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         """Per-launch storage shared across buckets, available before the expert GEMM."""
         return self._workspace.buckets[-1].tmp_buffer if self._workspace is not None else None
 
+    def can_overlap_wide_verify(self, rows: int, counts: Optional[list[int]]) -> bool:
+        ws = self._workspace
+        return (
+            ws is not None
+            and ws.wide_shared_bucket is not None
+            and self._wsf_e4
+            and (rows in (204, 210) or (rows == 216 and ws.wide_full_shared_bucket is not None))
+            and rows <= ws.wide_shared_bucket.max_tokens
+            and (ws.wide_shared_bucket.max_tokens != 210 or rows == 210)
+            and counts is not None
+            and len(counts) == ws.ep_size
+            and all(n == rows for n in counts)
+        )
+
     def decode_staging(self, rows, counts):
         ws = self._workspace
         maximum = max(counts) if counts is not None else rows
@@ -1116,6 +1226,13 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         expert_ready_event: Optional[torch.cuda.Event] = None,
         prepared_bucket=None,
     ) -> torch.Tensor:
+        if self._padded_ep_size == 40:
+            if all_rank_num_tokens is not None and len(all_rank_num_tokens) != 40:
+                raise ValueError("DEP40 expert token counts must describe all 40 ranks")
+            if x.shape[0] > self._max_num_tokens or (
+                all_rank_num_tokens is not None and max(all_rank_num_tokens) > self._max_num_tokens
+            ):
+                raise ValueError("DEP40 token rows exceed the frozen verification workspace")
         if self._workspace is None:
             self.cache_derived_state()
         ws = self._workspace
@@ -1123,6 +1240,9 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         router_logits = router_logits.contiguous()
         rows = x.shape[0]
         max_rows = max(all_rank_num_tokens) if all_rank_num_tokens is not None else rows
+        if self._padded_ep_size == 40 and all_rank_num_tokens is None:
+            # Each rank must enter the same collective rung when global counts are absent.
+            max_rows = self._max_num_tokens
         if max_rows <= ws.chunk_tokens:
             real_rows = self._model_attrs.get(REAL_ROWS_KEY) if max_rows <= 512 else None
             return self._run_chunk(
@@ -1149,7 +1269,11 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             use_wide = (
                 ws.wide_step_tokens > ws.chunk_tokens
                 and max_rows >= self.shared_overlap_min_rows
-                and (max_rows == ws.wide_step_tokens or max_rows <= ws.buckets[-1].max_tokens)
+                and (
+                    self._split_wide_step
+                    or max_rows == ws.wide_step_tokens
+                    or max_rows <= ws.buckets[-1].max_tokens
+                )
             )
             chunk = ws.buckets[-1].max_tokens if use_wide else ws.chunk_tokens
         for start in range(0, max_rows, chunk):

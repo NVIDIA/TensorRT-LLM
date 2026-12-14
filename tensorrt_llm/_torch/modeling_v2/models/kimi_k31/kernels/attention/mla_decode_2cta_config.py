@@ -46,6 +46,8 @@ class MlaDecodeConfig:
 
     # Architecture.  Dense MLA uses 512 latent channels plus 64 RoPE channels;
     # the throughput path uses one 2-CTA cluster per M128 tile.
+    # Zero uses the caller's per-query sparse lengths. Generation derives them from each request.
+    generation_verify_len: int = 0
     latent_dim: int = 512
     rope_dim: int = 64
     num_mma_ctas: int = 2

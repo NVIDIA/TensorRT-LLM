@@ -19,6 +19,7 @@ disaggregated context serving with zero outside-``modeling_v2/`` engine modifica
 from __future__ import annotations
 
 import datetime
+import itertools
 import os
 import time as _time
 from collections import Counter
@@ -30,7 +31,14 @@ from functools import wraps
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
+    _PP_ONBOARD_SIDE_STREAM,
+)
 from tensorrt_llm.logger import logger
+
+# Monotonic pass counter rotated once per PP>1 lookahead proposal pass so consecutive
+# passes bind to disjoint side CUDA streams without head-of-line blocking promoted batches.
+_PP_ONBOARD_PASS_COUNTER = itertools.count(1)
 
 # Module-level hook configuration refreshed at every `install_pp_disagg_pipeline_overlap_hooks`
 # call so hook closures never read `os.environ` per step while remaining isolated across
@@ -47,7 +55,13 @@ _PP_RUNTIME_CFG: dict[str, int | bool] = {
 
 _PP_ADMISSION_SCHEDULER = ContextVar("k31_pp_admission_scheduler", default=None)
 _PP_LOOKAHEAD = ContextVar("k31_pp_lookahead", default=None)
+_PP_SRPT_REQUESTS = ContextVar("k31_pp_srpt_requests", default=None)
 _CURRENT_PY_EXECUTOR = ContextVar("k31_current_py_executor", default=None)
+
+
+def _is_pp_phase_timing_rank(rank: int, tp_rank: int) -> bool:
+    """Sample the reference ranks and the tensor-parallel leader on each pipeline stage."""
+    return tp_rank == 0 or 0 <= rank <= 10 or rank in (16, 18, 24, 27)
 
 
 def _has_real_pp(obj) -> bool:
@@ -62,13 +76,65 @@ def _has_real_pp(obj) -> bool:
     return isinstance(pp_size, int) and pp_size > 1
 
 
+def _prewarm_pp_kv_stream_pool(cache, config, mapping) -> None:
+    """Initialize the native page-lock event-merge streams with an empty batch."""
+    if os.environ.get("TRTLLM_K31_PP_PREWARM_KV_STREAM_POOL") != "1":
+        return
+
+    from .pp_prefill import is_pp4_context
+
+    if not is_pp4_context(mapping) or any(
+        getattr(layer, "sparse_cache", None) is not None for layer in config.layers
+    ):
+        return
+
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import Batch, HostCacheTierConfig
+
+    # Host-tier managers propagate allocation failures through the joint startup vote.
+    if not any(isinstance(tier, HostCacheTierConfig) for tier in config.cache_tiers):
+        return
+
+    # An empty batch borrows one stream from the same pool as page-lock retirement.
+    # It owns no cache handles, index tables or pages.
+    Batch(
+        cache,
+        torch.cuda.current_stream().cuda_stream,
+        index_tables=[],
+        max_batch_size=1,
+        max_blocks_per_seq=1,
+    )
+    logger.info("Kimi PP KV stream pool ready on rank %d", mapping.rank)
+
+
+def _pp_pool_quota_bytes(
+    counts: dict[str, int], slot_sizes: dict[str, tuple[int, ...]], grain: int
+) -> int:
+    """Round each physical pool's slot allocation independently."""
+    return sum(
+        ((counts[role] * size + grain - 1) // grain) * grain
+        for role, sizes in slot_sizes.items()
+        for size in sizes
+    )
+
+
 def _align_pp_pool_level(
-    cache, level, dist, read_counts, role_caps: dict[str, int] | None = None
+    cache,
+    level,
+    dist,
+    read_counts,
+    role_caps: dict[str, int] | None = None,
+    *,
+    read_hot_layout: Callable[[int], tuple[int, dict[str, tuple[int, ...]]] | None] | None = None,
 ) -> None:
     """Find a common physical slot vector without releasing pages we may have to buy back."""
+    hot_layout = None
     try:
         initial = read_counts(level)
+        quota = int(cache.get_quota(level))
+        if read_hot_layout is not None:
+            hot_layout = read_hot_layout(level)
     except Exception:
+        # Even a rank with no usable layout must participate in the status vote.
         initial = {}
     peers = dist.pp_allgather(initial)
     if (
@@ -79,11 +145,22 @@ def _align_pp_pool_level(
         raise RuntimeError(f"Kimi PP pool roles disagree at level {level}: {peers}")
     caps = role_caps or {}
     ceiling = {k: min(row[k] for row in peers) for k in initial}
-    quota = int(cache.get_quota(level))
     current = initial
     grain = 2 << 20
+    hot_sizes = {}
+    if hot_layout is not None:
+        gpu_grain, hot_sizes = hot_layout
+        if (
+            gpu_grain > 0
+            and hot_sizes.keys() == initial.keys()
+            and all(sizes and all(size > 0 for size in sizes) for sizes in hot_sizes.values())
+            and _pp_pool_quota_bytes(initial, hot_sizes, gpu_grain) == quota
+        ):
+            grain = gpu_grain
+        else:
+            hot_sizes = {}
     previous = None
-    for _ in range(1024):
+    for round_index in range(1024):
         target = {
             k: min(ceiling[k], caps.get(k, ceiling[k]), *(row[k] for row in peers)) for k in initial
         }
@@ -96,6 +173,14 @@ def _align_pp_pool_level(
                 ceiling,
                 current,
             )
+            if hot_sizes:
+                logger.info(
+                    "Kimi PP GPU pool alignment rank=%d grain=%d rounds=%d caps=%s",
+                    dist.rank,
+                    grain,
+                    round_index,
+                    caps,
+                )
             return
 
         # Each stage descends its own quota ladder. A peer that crosses a rounding
@@ -104,14 +189,21 @@ def _align_pp_pool_level(
         excess = {k: n - target[k] for k, n in current.items() if n > target[k]}
         ok = True
         if excess:
-            estimates = []
-            for k, delta in excess.items():
-                if previous and previous[1][k] > current[k]:
-                    estimates.append(delta * (previous[0] - quota) // (previous[1][k] - current[k]))
-                else:
-                    estimates.append(delta * quota // current[k])
-            decrease = max(grain, (max(estimates) * 9 // 10 // grain) * grain)
-            trial = max(0, quota - decrease)
+            if hot_sizes:
+                # A stage can have enough KV slots and one excess SSM slot. Charge the
+                # target its actual pools so trimming SSM does not discard a KV rung.
+                trial = min(quota - grain, _pp_pool_quota_bytes(target, hot_sizes, grain))
+            else:
+                estimates = []
+                for k, delta in excess.items():
+                    if previous and previous[1][k] > current[k]:
+                        estimates.append(
+                            delta * (previous[0] - quota) // (previous[1][k] - current[k])
+                        )
+                    else:
+                        estimates.append(delta * quota // current[k])
+                decrease = max(grain, (max(estimates) * 9 // 10 // grain) * grain)
+                trial = max(0, quota - decrease)
             if trial <= 0:
                 ok = False
             else:
@@ -564,6 +656,182 @@ def _schedule_pp_fallback(scheduler, requests, inflight, schedule):
     return out
 
 
+def _bound_pp_prefix_search(planner, scheduler=None) -> None:
+    """Optimize PrefixWaitPlanner for PP>1 context serving.
+
+    1. Binary-search the longest present chained digest before reverse scan.
+    2. Keep an owner visible in ``_owners`` until its KV cache actually commits
+       its blocks (or finishes history / leaves ``kv_cache_map`` / finishes under
+       ``VIRTUAL_STOP``), closing the PP>1 ``pp_size``-iteration gap between
+       scheduling the last chunk and committing it in ``update_context_resources``.
+    3. Recognize already-planned uncommitted snapshot points on in-flight PP
+       owners when ``request_prefix_snapshot`` returns ``False`` solely because
+       the owner's chunk was already allocated, and always run a fresh
+       ``probe_context_reuse`` inside ``_owner_to_wait_for`` so waiters never
+       observe stale TTL-cached depths.
+    4. Skip full-prompt Python ``blake2b`` fingerprinting for warm returning
+       requests whose positively probed uncached suffix is smaller than
+       ``_min_gain_tokens``, and slice via ``memoryview`` without per-unit
+       ``.tobytes()`` copies.
+    """
+    import hashlib
+
+    find_owner = planner._owner_to_wait_for
+    orig_is_candidate = planner._is_candidate
+    orig_drop_finished = planner._drop_finished_owners
+
+    @wraps(orig_is_candidate)
+    def is_candidate(req):
+        if not orig_is_candidate(req):
+            return False
+        if scheduler is not None:
+            probes = getattr(scheduler, "_reuse_probes", None)
+            if probes is not None:
+                reusable = probes.get(req.py_request_id)
+                if (
+                    reusable is not None
+                    and reusable > 0
+                    and req.prompt_len - 1 - reusable < planner._min_gain_tokens
+                ):
+                    return False
+        return True
+
+    def fingerprints_of(req):
+        request_id = req.py_request_id
+        cached = planner._fingerprints.get(request_id)
+        if cached is not None:
+            return cached
+        tokens = req.get_tokens_view(0)
+        unit = planner._unit_tokens
+        num_units = max(len(tokens) - 1, 0) // unit
+        if num_units == 0:
+            planner._fingerprints[request_id] = []
+            return []
+        array = np.asarray(tokens[: num_units * unit], dtype=np.int32)
+        view = memoryview(array).cast("B")
+        unit_bytes = unit * array.itemsize
+        scope = repr((req.lora_task_id, req.cache_salt)).encode()
+        digest = hashlib.blake2b(scope, digest_size=16).digest()
+        fingerprints = []
+        blake2b = hashlib.blake2b
+        for offset in range(0, num_units * unit_bytes, unit_bytes):
+            h = blake2b(digest, digest_size=16)
+            h.update(view[offset : offset + unit_bytes])
+            digest = h.digest()
+            fingerprints.append(digest)
+        planner._fingerprints[request_id] = fingerprints
+        return fingerprints
+
+    @wraps(orig_drop_finished)
+    def drop_finished():
+        kv_cache_map = planner._kv_cache_manager.kv_cache_map
+        finished = []
+        for request_id, owner in list(planner._owners.items()):
+            kv = kv_cache_map.get(request_id)
+            if kv is None or getattr(owner, "is_finished", False):
+                finished.append(request_id)
+                continue
+            if owner.context_remaining_length == 0:
+                prompt_len = int(getattr(owner, "prompt_len", 0) or 0)
+                block = max(1, int(getattr(kv, "tokens_per_block", 64) or 64))
+                floor_len = (prompt_len // block) * block
+                committed = int(getattr(kv, "num_committed_tokens", 0) or 0)
+                history_len = int(getattr(kv, "history_length", 0) or 0)
+                if (
+                    committed >= floor_len
+                    or (prompt_len > 0 and history_len >= prompt_len)
+                    or not getattr(kv, "is_active", True)
+                ):
+                    finished.append(request_id)
+        for request_id in finished:
+            planner._owners.pop(request_id, None)
+            for digest in planner._fingerprints.pop(request_id, ()):
+                owner_ids = planner._owners_by_digest.get(digest)
+                if owner_ids is not None:
+                    owner_ids.discard(request_id)
+                    if not owner_ids:
+                        planner._owners_by_digest.pop(digest, None)
+
+    @wraps(find_owner)
+    def find(req, fingerprints, pass_owners):
+        live = planner._owners_by_digest
+        if not fingerprints or (fingerprints[0] not in live and fingerprints[0] not in pass_owners):
+            return None
+        if fingerprints[-1] not in live and fingerprints[-1] not in pass_owners:
+            # Both owner maps contain every preceding unit of each stored prefix.
+            lo, hi = 1, len(fingerprints) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if fingerprints[mid] in live or fingerprints[mid] in pass_owners:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            fingerprints = fingerprints[:lo]
+        mgr = planner._kv_cache_manager
+        orig_probe = mgr.probe_context_reuse
+        orig_req_snap = mgr.request_prefix_snapshot
+        fresh_reusable = [0]
+
+        def _capture_fresh_probe(target):
+            val = orig_probe(target)
+            if target.py_request_id == req.py_request_id:
+                fresh_reusable[0] = int(val or 0)
+            return val
+
+        def _pp_request_prefix_snapshot(owner, shared):
+            if orig_req_snap(owner, shared):
+                return True
+            kv = mgr.kv_cache_map.get(owner.py_request_id)
+            if (
+                kv is None
+                or not getattr(kv, "is_active", True)
+                or getattr(owner, "is_finished", False)
+            ):
+                return False
+            prompt_len = int(getattr(owner, "prompt_len", 0) or 0)
+            history_len = int(getattr(kv, "history_length", 0) or 0)
+            if prompt_len > 0 and history_len >= prompt_len:
+                return False
+            block = max(1, int(getattr(mgr, "tokens_per_block", 64) or 64))
+            align = max(1, int(getattr(mgr, "_kda_prefill_reuse_alignment", 1) or 1))
+            point = (int(shared) // block) * block
+            if point <= 0:
+                return False
+            pts = set(_pp_snapshot_points(owner))
+            waiter_pts = (getattr(mgr, "_waiter_snapshot_points", None) or {}).get(
+                owner.py_request_id
+            )
+            if waiter_pts:
+                pts.update(waiter_pts)
+            floor_len = (prompt_len // block) * block
+            if floor_len > 0:
+                pts.add(floor_len)
+            committed = int(getattr(kv, "num_committed_tokens", 0) or 0)
+            reusable_val = fresh_reusable[0]
+            limit = mgr.context_reuse_claim_limit(req)
+            if limit is not None:
+                reusable_val = min(reusable_val, limit)
+            return any(
+                p % align == 0
+                and committed < p <= point
+                and p - reusable_val >= planner._min_gain_tokens
+                for p in pts
+            )
+
+        mgr.probe_context_reuse = _capture_fresh_probe
+        mgr.request_prefix_snapshot = _pp_request_prefix_snapshot
+        try:
+            return find_owner(req, fingerprints, pass_owners)
+        finally:
+            mgr.probe_context_reuse = orig_probe
+            mgr.request_prefix_snapshot = orig_req_snap
+
+    planner._is_candidate = is_candidate
+    planner._fingerprints_of = fingerprints_of
+    planner._drop_finished_owners = drop_finished
+    planner._owner_to_wait_for = find
+
+
 def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     """Schedule the forward and reserve a separate budget of next-step admissions."""
     from tensorrt_llm._torch.pyexecutor.llm_request import get_draft_token_length
@@ -714,6 +982,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     shares = scheduler._starved_ctx_shares(starved, budget)
     held = sum(shares)
     budget.hold(held, len(starved))
+    lookahead_pass = next(_PP_ONBOARD_PASS_COUNTER)
     for late, group in ((False, others), (True, starved)):
         if late:
             budget.release(held, len(starved))
@@ -732,7 +1001,16 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 continue
             # Lookahead must never evict work selected for this forward. Native
             # prepare and resize check both the index mapper and actual KV pools.
-            action, cost, _ = scheduler._try_schedule_context(req, budget, _no_pp_preemption, cap)
+            # Onboard each lookahead pass on its own side CUDA stream from the
+            # manager's ring so L1/L2->L0 transfers overlap with this forward
+            # pass without head-of-line blocking already-promoted batches.
+            side_token = _PP_ONBOARD_SIDE_STREAM.set(lookahead_pass)
+            try:
+                action, cost, _ = scheduler._try_schedule_context(
+                    req, budget, _no_pp_preemption, cap
+                )
+            finally:
+                _PP_ONBOARD_SIDE_STREAM.reset(side_token)
             if action is ScheduleAction.STOP:
                 break
             if action is not ScheduleAction.SCHEDULED:
@@ -1636,7 +1914,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
         from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import ADPRouter
-        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SerializableSchedulerOutput
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+            SerializableSchedulerOutput,
+            drop_decoder_context_requests_waiting_for_encoder_output,
+        )
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
     except Exception:
         return
@@ -1860,7 +2141,16 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             # (which runs once per init right after remote-tier prep) can synchronize all
             # PP stages before healthy peers enter `_allocate_cache_pools`.
             self._k31_pre_alloc_init_error = error
-            return orig_report_unstarted(self, error)
+            try:
+                return orig_report_unstarted(self, error)
+            except (OSError, ValueError) as report_error:
+                if not _PP_RUNTIME_CFG["pipeline_overlap"] or not _has_real_pp(
+                    getattr(self, "mapping", None)
+                ):
+                    raise
+                # Resolving the donor directory can itself fail. Keep the original
+                # initialization failure for the PP vote before pool allocation.
+                logger.warning(f"Kimi PP could not publish the donor failure ({report_error!r})")
 
         def _k31_build_manager_config(
             self,
@@ -1937,7 +2227,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
 
             from tensorrt_llm._torch.distributed import Distributed
             from tensorrt_llm._utils import mpi_world_size
-            from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+            from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, StorageStatistics
 
             if mapping.world_size > mpi_world_size():
                 return orig_alloc_pools(
@@ -2013,6 +2303,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     raise alloc_exc
                 raise RuntimeError("Kimi PP initial KV pool allocation failed on another PP stage")
 
+            level_counts = {lvl for _, _, lvl in (votes or ())}
+            if len(level_counts) != 1:
+                if cache is not None:
+                    cache.shutdown()
+                raise RuntimeError(
+                    f"Kimi PP cache tier count mismatch across stages: {sorted(level_counts)}"
+                )
+
             all_ssm_caps = [cap for _, cap, _ in votes]
             if any(c is not None and c <= 0 for c in all_ssm_caps):
                 try:
@@ -2040,19 +2338,35 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     return "ssm"
                 return "kv"
 
-            def _pg_role_totals(lvl_obj) -> dict[str, int]:
+            def _pg_by_role(lvl_obj: int) -> dict[str, StorageStatistics]:
                 stats_cur = cache.get_storage_statistics(lvl_obj)
                 lc_to_pg = [int(p) for p in cache.get_life_cycle_pool_group_indices(lvl_obj)]
                 pg_roles: dict[int, set[str]] = {}
                 for lc_i, pg_i in enumerate(lc_to_pg):
                     pg_roles.setdefault(pg_i, set()).add(_lc_role(lc_i))
-                out: dict[str, int] = {}
+                out: dict[str, StorageStatistics] = {}
                 for pg_i, s in enumerate(stats_cur):
                     key = "+".join(sorted(pg_roles.get(pg_i, {f"pg{pg_i}"})))
                     if key in out:
                         return {}
-                    out[key] = int(s.total)
+                    out[key] = s
                 return out
+
+            def _pg_role_totals(lvl_obj: int) -> dict[str, int]:
+                return {role: int(group.total) for role, group in _pg_by_role(lvl_obj).items()}
+
+            def _hot_layout(lvl_obj: int) -> tuple[int, dict[str, tuple[int, ...]]] | None:
+                from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+                    _gpu_alloc_granularity,
+                )
+
+                if getattr(cache, "num_locality_domains", 1) != 1 or not config.cache_tiers:
+                    return None
+                sizes = {
+                    role: KVCacheManagerV2._stats_slot_sizes(group)
+                    for role, group in _pg_by_role(lvl_obj).items()
+                }
+                return _gpu_alloc_granularity(config.cache_tiers[0].quota), sizes
 
             try:
                 for lvl_idx in range(num_levels):
@@ -2062,7 +2376,9 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         dist,
                         _pg_role_totals,
                         role_caps=lvl0_caps if lvl_idx == 0 else None,
+                        read_hot_layout=_hot_layout if lvl_idx == 0 else None,
                     )
+                _prewarm_pp_kv_stream_pool(cache, config, mapping)
             except Exception:
                 try:
                     cache.shutdown()
@@ -2332,6 +2648,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         orig_from_sched = SerializableSchedulerOutput.from_scheduler_result
         orig_pp_sched_prop = PyExecutor._pp_schedule_and_propagate
         orig_v2_sched_req = KVCacheV2Scheduler.schedule_request
+        orig_srpt_clock = KVCacheV2Scheduler._advance_ctx_srpt_clock
         orig_update_context = PyExecutor._update_v2_context_resources
 
         def _k31_update_context(self, scheduled_batch):
@@ -2429,11 +2746,17 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             check = _PP_ADMISSION_SCHEDULER.set(self.scheduler if active else None)
             if active and not hasattr(self.scheduler, "_k31_pp_seq_slots"):
                 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+                from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
+                    PrefixWaitPlanner,
+                )
 
                 sequence = self.resource_manager.get_resource_manager(
                     ResourceManagerType.SEQ_SLOT_MANAGER
                 )
                 self.scheduler._k31_pp_seq_slots = sequence.slot_manager
+                planner = getattr(self.scheduler, "_prefix_wait_planner", None)
+                if type(planner) is PrefixWaitPlanner and self.dist.is_first_pp_rank:
+                    _bound_pp_prefix_search(planner, self.scheduler)
             if active:
                 self.scheduler._k31_pp_executor = self
             ahead = _PP_LOOKAHEAD.set(
@@ -2482,11 +2805,20 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             _set_pp_snapshot_points(req, sorted(set(points).union(_pp_snapshot_points(req))))
             return ScheduleAction.SCHEDULED, tokens, not last
 
+        def _k31_srpt_clock(self, active_requests):
+            pending = _PP_SRPT_REQUESTS.get()
+            if pending is not None and pending[0] is self:
+                active_requests = drop_decoder_context_requests_waiting_for_encoder_output(
+                    pending[1]
+                )
+            return orig_srpt_clock(self, active_requests)
+
         def _k31_v2_schedule_request(self, active_requests, inflight_request_ids):
             if not _PP_RUNTIME_CFG["pipeline_overlap"]:
                 return orig_v2_sched_req(self, active_requests, inflight_request_ids)
             forced = getattr(self, "_k31_pp_forced_batch", None)
             if forced is None:
+                clock_requests = active_requests
                 if getattr(self, "_k31_pp_votes", None):
                     _finish_pp_admissions(self, record_rejected=True)
                     active_requests = [
@@ -2508,13 +2840,22 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         and self.peft_cache_manager is None
                         and self.cross_kv_cache_manager is None
                     ):
-                        out = _schedule_pp_context(
-                            self,
-                            active_requests,
-                            inflight_request_ids,
-                            orig_v2_sched_req,
-                            proposals,
-                        )
+                        # The native scheduler executes resident work. Its aging clock also needs the
+                        # fresh proposals and requests waiting for a pipeline admission vote.
+                        mark = None
+                        if getattr(self, "_ctx_srpt_max_wait_passes", 0) > 0:
+                            mark = _PP_SRPT_REQUESTS.set((self, clock_requests))
+                        try:
+                            out = _schedule_pp_context(
+                                self,
+                                active_requests,
+                                inflight_request_ids,
+                                orig_v2_sched_req,
+                                proposals,
+                            )
+                        finally:
+                            if mark is not None:
+                                _PP_SRPT_REQUESTS.reset(mark)
                     else:
                         out = _schedule_pp_fallback(
                             self, active_requests, inflight_request_ids, orig_v2_sched_req
@@ -2657,144 +2998,160 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 return self._prepare_context_pair(req)
 
             try:
+                proposal_pass = next(_PP_ONBOARD_PASS_COUNTER) if proposal_ids else 0
                 for req in ctx_reqs:
                     rid = int(req.request_id)
-                    lookup_points = getattr(scheduled_batch, "_k31_ctx_lookup_points", {}).get(rid)
-                    info = forced_chunks.get(rid)
-                    if info is not None:
-                        s0_pos, s0_chunk, s0_snaps = info
-                    else:
-                        s0_pos = int(req.context_current_position)
-                        s0_chunk = int(req.context_chunk_size) if req.is_context_init_state else 1
-                        s0_snaps = ()
-                    if not req.is_context_init_state:
-                        raise RuntimeError(
-                            f"PP downstream follower state mismatch for req {rid}: "
-                            f"state={req.state} expected CONTEXT_INIT (s0_pos={s0_pos}, s0_chunk={s0_chunk})"
+                    side_token = (
+                        _PP_ONBOARD_SIDE_STREAM.set(proposal_pass) if rid in proposal_ids else None
+                    )
+                    try:
+                        lookup_points = getattr(scheduled_batch, "_k31_ctx_lookup_points", {}).get(
+                            rid
                         )
-                    plan = getattr(req, "_k31_pp_reserved_chunk", None)
-                    if plan is not None:
-                        if (s0_pos, s0_chunk) != plan[:2] or req.context_current_position != s0_pos:
-                            raise RuntimeError(f"PP reserved chunk changed for request {rid}")
-                        req.context_chunk_size = s0_chunk
-                        _set_pp_snapshot_points(req, s0_snaps)
-                        continue
-                    prepared = False
-                    for _attempt in range(17):
-                        if _prepare_with_points(req, lookup_points):
-                            prepared = True
-                            break
-                        if _attempt == 16 or not _try_reclaim_for_follower(rid):
-                            break
-                    if not prepared:
-                        if rid in admissions:
-                            refused.add(rid)
+                        info = forced_chunks.get(rid)
+                        if info is not None:
+                            s0_pos, s0_chunk, s0_snaps = info
+                        else:
+                            s0_pos = int(req.context_current_position)
+                            s0_chunk = (
+                                int(req.context_chunk_size) if req.is_context_init_state else 1
+                            )
+                            s0_snaps = ()
+                        if not req.is_context_init_state:
+                            raise RuntimeError(
+                                f"PP downstream follower state mismatch for req {rid}: "
+                                f"state={req.state} expected CONTEXT_INIT (s0_pos={s0_pos}, s0_chunk={s0_chunk})"
+                            )
+                        plan = getattr(req, "_k31_pp_reserved_chunk", None)
+                        if plan is not None:
+                            if (s0_pos, s0_chunk) != plan[
+                                :2
+                            ] or req.context_current_position != s0_pos:
+                                raise RuntimeError(f"PP reserved chunk changed for request {rid}")
+                            req.context_chunk_size = s0_chunk
+                            _set_pp_snapshot_points(req, s0_snaps)
                             continue
-                        raise RuntimeError(
-                            f"PP downstream follower failed to prepare KV for req {rid} "
-                            f"(s0_pos={s0_pos}, s0_chunk={s0_chunk})"
-                        )
-                    # Guard against a follower holding a deeper cached prefix than Stage 0:
-                    # re-claim capped strictly to s0_pos so every PP stage runs the exact same
-                    # [s0_pos, s0_pos + s0_chunk) slice.
-                    if int(req.context_current_position) > int(s0_pos):
-                        from tensorrt_llm._torch.pyexecutor.llm_request import (
-                            rewind_context_after_cache_drop,
-                        )
-
-                        old_pos = int(req.context_current_position)
-                        self._free_kv_caches(req)
-                        rewind_context_after_cache_drop(req, self.kv_cache_manager.tokens_per_block)
-                        tight_cap = max(int(s0_pos), 0)
-                        caps[rid] = tight_cap
-                        re_ok = False
+                        prepared = False
                         for _attempt in range(17):
                             if _prepare_with_points(req, lookup_points):
-                                re_ok = True
+                                prepared = True
                                 break
                             if _attempt == 16 or not _try_reclaim_for_follower(rid):
                                 break
-                        if re_ok and int(req.context_current_position) > int(s0_pos):
-                            self._free_kv_caches(req)
-                            rewind_context_after_cache_drop(
-                                req, self.kv_cache_manager.tokens_per_block
-                            )
-                            caps[rid] = 0
-                            re_ok = _prepare_with_points(req, lookup_points)
-                        if not re_ok:
+                        if not prepared:
                             if rid in admissions:
                                 refused.add(rid)
                                 continue
                             raise RuntimeError(
-                                f"PP downstream follower failed to re-claim capped KV for req {rid} "
-                                f"(old_pos={old_pos} > s0_pos={s0_pos}, s0_chunk={s0_chunk})"
+                                f"PP downstream follower failed to prepare KV for req {rid} "
+                                f"(s0_pos={s0_pos}, s0_chunk={s0_chunk})"
                             )
-                        logger.warning(
-                            "Kimi K3.1 PP4 follower reclaimed req %d from local_pos=%d -> %d "
-                            "(matching s0_pos=%d, s0_chunk=%d)",
-                            rid,
-                            old_pos,
-                            int(req.context_current_position),
-                            s0_pos,
-                            s0_chunk,
-                        )
-                    if int(req.context_current_position) != int(s0_pos):
-                        if rid in admissions:
-                            # The claim stays pinned until every stage agrees on this admission.
-                            continue
-                        raise RuntimeError(
-                            f"PP downstream follower position mismatch for req {rid}: "
-                            f"local_pos={req.context_current_position} != s0_pos={s0_pos} "
-                            f"(s0_chunk={s0_chunk}); aborting before silent wrong-slice forward"
-                        )
-                    _set_pp_snapshot_points(req, s0_snaps)
-                    if int(req.context_remaining_length) < int(s0_chunk):
-                        raise RuntimeError(
-                            f"PP downstream follower chunk mismatch for req {rid}: "
-                            f"local_pos={req.context_current_position} rem={req.context_remaining_length} "
-                            f"< s0_chunk={s0_chunk} (s0_pos={s0_pos}); aborting before NCCL hang"
-                        )
-                    target_chunk = max(int(s0_chunk), 1)
-                    req.context_chunk_size = target_chunk
-                    resize_tokens = target_chunk
-                    if req.is_last_context_chunk:
-                        draft_len = get_draft_token_length(req)
-                        if draft_len > 0:
-                            resize_tokens += draft_len
-                    allocated = False
-                    reprepared = True
-                    for _attempt in range(17):
-                        if reprepared and self._try_allocate_context(req, resize_tokens):
-                            allocated = True
-                            break
-                        if _attempt == 16 or not _try_reclaim_for_follower(rid):
-                            break
-                        reprepared = bool(_prepare_with_points(req, lookup_points))
-                        if not reprepared:
-                            continue
+                        # Guard against a follower holding a deeper cached prefix than Stage 0:
+                        # re-claim capped strictly to s0_pos so every PP stage runs the exact same
+                        # [s0_pos, s0_pos + s0_chunk) slice.
+                        if int(req.context_current_position) > int(s0_pos):
+                            from tensorrt_llm._torch.pyexecutor.llm_request import (
+                                rewind_context_after_cache_drop,
+                            )
+
+                            old_pos = int(req.context_current_position)
+                            self._free_kv_caches(req)
+                            rewind_context_after_cache_drop(
+                                req, self.kv_cache_manager.tokens_per_block
+                            )
+                            tight_cap = max(int(s0_pos), 0)
+                            caps[rid] = tight_cap
+                            re_ok = False
+                            for _attempt in range(17):
+                                if _prepare_with_points(req, lookup_points):
+                                    re_ok = True
+                                    break
+                                if _attempt == 16 or not _try_reclaim_for_follower(rid):
+                                    break
+                            if re_ok and int(req.context_current_position) > int(s0_pos):
+                                self._free_kv_caches(req)
+                                rewind_context_after_cache_drop(
+                                    req, self.kv_cache_manager.tokens_per_block
+                                )
+                                caps[rid] = 0
+                                re_ok = _prepare_with_points(req, lookup_points)
+                            if not re_ok:
+                                if rid in admissions:
+                                    refused.add(rid)
+                                    continue
+                                raise RuntimeError(
+                                    f"PP downstream follower failed to re-claim capped KV for req {rid} "
+                                    f"(old_pos={old_pos} > s0_pos={s0_pos}, s0_chunk={s0_chunk})"
+                                )
+                            logger.warning(
+                                "Kimi K3.1 PP4 follower reclaimed req %d from local_pos=%d -> %d "
+                                "(matching s0_pos=%d, s0_chunk=%d)",
+                                rid,
+                                old_pos,
+                                int(req.context_current_position),
+                                s0_pos,
+                                s0_chunk,
+                            )
                         if int(req.context_current_position) != int(s0_pos):
                             if rid in admissions:
-                                break
+                                # The claim stays pinned until every stage agrees on this admission.
+                                continue
                             raise RuntimeError(
-                                f"PP downstream follower position mismatch after retry for req {rid}: "
+                                f"PP downstream follower position mismatch for req {rid}: "
                                 f"local_pos={req.context_current_position} != s0_pos={s0_pos} "
                                 f"(s0_chunk={s0_chunk}); aborting before silent wrong-slice forward"
                             )
                         _set_pp_snapshot_points(req, s0_snaps)
+                        if int(req.context_remaining_length) < int(s0_chunk):
+                            raise RuntimeError(
+                                f"PP downstream follower chunk mismatch for req {rid}: "
+                                f"local_pos={req.context_current_position} rem={req.context_remaining_length} "
+                                f"< s0_chunk={s0_chunk} (s0_pos={s0_pos}); aborting before NCCL hang"
+                            )
+                        target_chunk = max(int(s0_chunk), 1)
                         req.context_chunk_size = target_chunk
                         resize_tokens = target_chunk
                         if req.is_last_context_chunk:
                             draft_len = get_draft_token_length(req)
                             if draft_len > 0:
                                 resize_tokens += draft_len
-                    if not allocated:
-                        if rid in admissions:
-                            refused.add(rid)
-                            continue
-                        raise RuntimeError(
-                            f"PP downstream follower failed to allocate {resize_tokens} KV tokens "
-                            f"for req {rid} (s0_pos={s0_pos}, s0_chunk={s0_chunk})"
-                        )
+                        allocated = False
+                        reprepared = True
+                        for _attempt in range(17):
+                            if reprepared and self._try_allocate_context(req, resize_tokens):
+                                allocated = True
+                                break
+                            if _attempt == 16 or not _try_reclaim_for_follower(rid):
+                                break
+                            reprepared = bool(_prepare_with_points(req, lookup_points))
+                            if not reprepared:
+                                continue
+                            if int(req.context_current_position) != int(s0_pos):
+                                if rid in admissions:
+                                    break
+                                raise RuntimeError(
+                                    f"PP downstream follower position mismatch after retry for req {rid}: "
+                                    f"local_pos={req.context_current_position} != s0_pos={s0_pos} "
+                                    f"(s0_chunk={s0_chunk}); aborting before silent wrong-slice forward"
+                                )
+                            _set_pp_snapshot_points(req, s0_snaps)
+                            req.context_chunk_size = target_chunk
+                            resize_tokens = target_chunk
+                            if req.is_last_context_chunk:
+                                draft_len = get_draft_token_length(req)
+                                if draft_len > 0:
+                                    resize_tokens += draft_len
+                        if not allocated:
+                            if rid in admissions:
+                                refused.add(rid)
+                                continue
+                            raise RuntimeError(
+                                f"PP downstream follower failed to allocate {resize_tokens} KV tokens "
+                                f"for req {rid} (s0_pos={s0_pos}, s0_chunk={s0_chunk})"
+                            )
+                    finally:
+                        if side_token is not None:
+                            _PP_ONBOARD_SIDE_STREAM.reset(side_token)
                 return SchedulerOutput(
                     encoder_requests=[],
                     context_requests=ctx_reqs,
@@ -2870,7 +3227,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 return others, starved
             return others + starved[max_starved:], starved[:max_starved]
 
-        def _k31_uncached_tokens(self, req):
+        def _k31_uncached_tokens(self, req, *, local_only: bool = False) -> int:
             """Cache per-request ``probe_context_reuse`` across scheduler passes for a short
             window (default 16 iters, env ``TRTLLM_K31_PROBE_CACHE_ITERS``) on Stage-0 PP>1
             context schedulers."""
@@ -2878,12 +3235,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 not _has_real_pp(getattr(self.kv_cache_manager, "mapping", None))
                 or not _PP_RUNTIME_CFG["context_role"]
             ):
-                return orig_uncached_tokens(self, req)
+                return orig_uncached_tokens(self, req, local_only=local_only)
             if getattr(req, "_k31_pp_reserved_chunk", None):
                 return 0
-            remaining = req.context_remaining_length
             if not req.is_first_context_chunk:
-                return remaining
+                return req.context_remaining_length
             rid = req.py_request_id
             if rid in self._reuse_probes:
                 reusable = self._reuse_probes[rid]
@@ -2894,9 +3250,19 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     cache = {}
                     self._k31_probe_ttl_cache = cache
                 now_it = getattr(self, "_sched_iter", 0)
-                if ttl > 1:
+                planner = getattr(self, "_prefix_wait_planner", None)
+                is_waiter = planner is not None and rid in getattr(planner, "_wait_passes", ())
+                min_gain = int(getattr(planner, "_min_gain_tokens", 4096) or 4096)
+                if ttl > 1 and not is_waiter:
                     entry = cache.get(rid)
-                    if entry is not None and (now_it - entry[0]) < ttl:
+                    if entry is not None and (
+                        (now_it - entry[0]) < ttl
+                        or (
+                            entry[1] is not None
+                            and entry[1] > 0
+                            and getattr(req, "prompt_len", 0) - entry[1] < min_gain
+                        )
+                    ):
                         reusable = entry[1]
                     else:
                         reusable = self.kv_cache_manager.probe_context_reuse(req)
@@ -2906,15 +3272,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             stale = [k for k, v in cache.items() if v[0] <= cutoff]
                             for k in stale:
                                 cache.pop(k, None)
-                    self._reuse_probes[rid] = reusable
                 else:
-                    return orig_uncached_tokens(self, req)
-            if reusable is None:
-                return remaining
-            limit = self.kv_cache_manager.context_reuse_claim_limit(req)
-            if limit is not None:
-                reusable = min(reusable, limit)
-            return remaining - min(max(reusable - req.context_current_position, 0), remaining)
+                    return orig_uncached_tokens(self, req, local_only=local_only)
+            if reusable is not None:
+                limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+                if limit is not None:
+                    reusable = min(reusable, limit)
+            self._reuse_probes[rid] = reusable
+            return orig_uncached_tokens(self, req, local_only=local_only)
 
         def _k31_fail_scheduler_requests(self, scheduled_batch):
             # Fresh reservations carry their own column-local completion vote.
@@ -2996,6 +3361,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         PyExecutor._revert_unexecuted_alloc = _k31_revert_alloc
         PyExecutor._fail_scheduler_requests = _k31_fail_scheduler_requests
         KVCacheV2Scheduler._try_schedule_context = _k31_try_context
+        KVCacheV2Scheduler._advance_ctx_srpt_clock = _k31_srpt_clock
         KVCacheV2Scheduler.schedule_request = _k31_v2_schedule_request
         KVCacheV2Scheduler._uncached_tokens = _k31_uncached_tokens
         KVCacheV2Scheduler._split_starved_ctx = _k31_split_starved_ctx
@@ -3206,23 +3572,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             _acc(self, "canq", (_time.perf_counter() - t0) * 1000.0)
             st = self._k31_pt_stats
             st["n"] += 1
-            if st["n"] >= 100 and getattr(self.dist, "rank", -1) in (
-                0,
-                1,
-                2,
-                3,
-                4,
-                5,
-                6,
-                7,
-                8,
-                9,
-                10,
-                16,
-                18,
-                24,
-                27,
-            ):
+            if st["n"] >= 100 and _is_pp_phase_timing_rank(self.dist.rank, self.dist.tp_rank):
                 n = st["n"]
                 logger.info(
                     "[K31_PP_PHASE][RANK %d] iter=%d avg_ms(n=%d): fetch=%.1f(m=%.0f) "
@@ -3269,8 +3619,38 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         PyExecutor._k31_pp_phase_timing_patched = True
 
 
+# Each row selects a distinct cuBLAS kernel for the token-major 96-head value projection on SM103.
+# fmt: off
+_PP_VALUE_BMM_ROWS = (
+    1, 9, 17, 33, 49, 65, 81, 97, 129, 145, 177, 193, 209, 241, 257, 273, 289, 321, 337,
+    353, 385, 401, 433, 481, 497, 529, 577, 593, 625, 673, 689, 769, 785, 817, 865, 961,
+    977, 1057, 1073, 1089, 1153, 1169, 1201, 1249, 1281, 1329, 1345, 1361, 1393, 1409,
+    1537, 1553, 1569, 1617, 1633, 1697, 1969, 1985, 2049, 2113, 2401, 2465, 2817, 4097,
+    5873,
+)
+# fmt: on
+
+
+def _prewarm_pp_value_bmm(weight: torch.Tensor, max_rows: int) -> None:
+    """Warm the token-major input and output descriptors used by sparse MLA value absorption."""
+    rows = tuple(n for n in _PP_VALUE_BMM_ROWS if n <= max_rows)
+    if not rows:
+        return
+    latent = weight.new_zeros((rows[-1], 128, 512))[:, :96]
+    output = weight.new_empty((rows[-1], 96, 128))
+    value = weight.transpose(1, 2)
+    for n in rows:
+        torch.bmm(latent[:n].transpose(0, 1), value, out=output[:n].transpose(0, 1))
+
+
 def prewarm_pp_context_kernels(
-    config=None, *, fused_gnq: bool = False, prefill_mix: bool = False, shared_mx: bool = False
+    config=None,
+    *,
+    fused_gnq: bool = False,
+    packed_gnq: bool = False,
+    prefill_mix: bool = False,
+    shared_mx: bool = False,
+    pp4_prefill_max_rows: int = 0,
 ) -> None:
     """Precompile and load large-context Triton/CuTe kernels on every PP rank at startup.
 
@@ -3280,11 +3660,6 @@ def prewarm_pp_context_kernels(
     module loads on all ranks.
     """
     try:
-        import cuda.bindings.driver as _cuda
-
-        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm import (
-            kda_packed_prefill_conv as _kpc,
-        )
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.reset_recurrent_state_rows import (
             reset_recurrent_state_rows as _reset_ssm,
         )
@@ -3316,6 +3691,8 @@ def prewarm_pp_context_kernels(
         _reset_ssm(ssm, slots, has_init, large_context=False)
         _reset_ssm(ssm, slots, has_init, large_context=True)
         _reset_ssm(ssm, slots, has_init, conv, large_context=False)
+        if pp4_prefill_max_rows:
+            _jp.prewarm_pp_kda_reset(ssm, slots, has_init)
         del ssm, conv, slots, has_init
 
         # 2. Prewarm rms_norm_gated_token_major for large_context=False and True.
@@ -3325,15 +3702,11 @@ def prewarm_pp_context_kernels(
         for lc in (False, True):
             _rms_gated(x, z, w, 1e-5, gate_activation="sigmoid", large_context=lc)
         del x, z, w
+        if pp4_prefill_max_rows:
+            _jp.prewarm_pp_kda_output_norm(device, pp4_prefill_max_rows)
 
         if fused_gnq:
-            from ....kernels.ssm.gated_rmsnorm_mxfp8 import gated_rmsnorm_mxfp8
-
-            # Match the packed gate stride and the non-PDL grid used by the 8K context step.
-            x = torch.zeros((256 * heads, hd), dtype=torch.bfloat16, device=device)
-            packed = x.new_zeros((256, 4 * heads, hd))
-            gated_rmsnorm_mxfp8(x, packed[:, 3 * heads :], x.new_ones(hd), 1e-5)
-            del x, packed
+            _jp.prewarm_pp_kda_gnq(device, packed_gnq)
 
         if prefill_mix:
             from ....ops.norm.rubin_attn_res_add_rmsnorm_persistent_x import (
@@ -3363,15 +3736,9 @@ def prewarm_pp_context_kernels(
                         mx=True,
                     )
 
-        # 3. Prewarm CuTe DSL kda_packed_prefill_conv for 4096, 8192 & 12288-token contexts (1..5 reqs).
+        # 3. Compile the packed convolution for one to five requests at every supported width.
         if torch.cuda.get_device_capability(device) == (10, 3):
-            stream = _cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-            for _tok_cap in (4096, 8192, 12288):
-                for reqs in (1, 2, 3, 4, 5):
-                    for warps in (1, 2) if reqs >= 3 else (1,):
-                        key = (device, _tok_cap, reqs, warps)
-                        if key not in _kpc._kernels:
-                            _kpc._kernels[key] = _kpc._compile(_tok_cap, reqs, warps, stream)
+            _jp.prewarm_packed_conv(launch=_jp.prewarm_enabled())
 
         # 4. Prewarm FP8 MLA context Q pack / fill Triton kernels (_prepare_fp8_ctx_q).
         _fq = torch.zeros((8, 128, 576), dtype=torch.bfloat16, device=device)
@@ -3404,6 +3771,13 @@ def prewarm_pp_context_kernels(
             _o2 = torch.empty((_bmm_heads, _m, _bmm_v), dtype=torch.bfloat16, device=device)
             torch.bmm(_o1, _bmm_w2, out=_o2)
             del _a1, _o1, _o2
+        warm_pp4_rows = (
+            0 < pp4_prefill_max_rows <= 10240
+            and torch.cuda.get_device_capability(device) == (10, 3)
+            and torch.cuda.get_device_properties(device).multi_processor_count == 152
+        )
+        if warm_pp4_rows and (_bmm_heads, _bmm_nope, _bmm_lora, _bmm_v) == (96, 128, 512, 128):
+            _prewarm_pp_value_bmm(_bmm_w1, pp4_prefill_max_rows)
         del _bmm_w1, _bmm_w2
 
         # 7. Prewarm cuBLASLt block-scaled MXFP8 GEMMs (_scaled_mm) across all DEP shapes.
@@ -3427,6 +3801,8 @@ def prewarm_pp_context_kernels(
                     _x = torch.zeros((_m, _k), dtype=torch.bfloat16, device=device)
                     _cm8.nv_mxfp8_project(_x, _w, _ws)
                     del _x
+                if warm_pp4_rows and (_n, _k) == (49152, 7168):
+                    _cm8.prewarm_qkvg_row_families(_w, _ws, pp4_prefill_max_rows)
                 del _w, _ws
 
         # 8. Prewarm CuTe DSL R128c4 MXFP8 activation quant, low/mid-M MXFP8 (incl.
@@ -3437,24 +3813,24 @@ def prewarm_pp_context_kernels(
         _jp.prewarm_flashinfer_ctx(_dep_shapes_set)
         _jp.prewarm_gvr_prefill()
 
-        import cutlass as _cutlass
-
-        from tensorrt_llm._torch.attention.kernels.blackwell.kimi_k3_kda import (
-            kda_chunked_bt16 as _kda_bt16,
+        from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops import (
+            _compile_prefill as _compile_kda_prefill_base,
+        )
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.rubin_kda_prefill_ops import (
+            _compile_prefill as _compile_kda_prefill,
         )
 
-        for _has_ckpt, _bt_mode in ((False, "auto"), (False, "engine"), (True, None)):
-            _kda_bt16.compile(
-                dtype=_cutlass.BFloat16,
-                state_dtype=_cutlass.Float32,
-                gate_dtype=_cutlass.BFloat16,
-                safe_gate=True,
-                has_state_in=True,
-                has_state_out=True,
-                has_state_ckpt=_has_ckpt,
-                has_state_indices=True,
-                has_checkpoint_state_indices=_has_ckpt,
-                mode=_bt_mode,
+        gate_lower_bound = -5.0
+        lin_cfg = getattr(config, "linear_attn_config", None)
+        if lin_cfg is None and hasattr(config, "text_config"):
+            lin_cfg = getattr(config.text_config, "linear_attn_config", None)
+        if isinstance(lin_cfg, dict) and lin_cfg.get("gate_lower_bound") is not None:
+            gate_lower_bound = float(lin_cfg["gate_lower_bound"])
+        for _bt_mode in ("auto", "engine"):
+            _compile_kda_prefill_base(device, torch.float32, gate_lower_bound, _bt_mode)
+        for _indexed in (False, True):
+            _compile_kda_prefill(
+                device, torch.float32, gate_lower_bound, indexed_checkpoints=_indexed
             )
 
         torch.cuda.current_stream(device).synchronize()

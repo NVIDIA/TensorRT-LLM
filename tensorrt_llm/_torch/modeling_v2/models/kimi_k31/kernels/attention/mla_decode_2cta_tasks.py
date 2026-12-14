@@ -569,11 +569,18 @@ def create_softmax_task(
     def sparse_softmax_schedule(tmem_s, tmem_corr, smem_p, page_offsets, work_queue=None):
         capture_softmax(tmem_s, tmem_corr, smem_p, work_queue, page_offsets)
 
-    schedule_result = (
-        sparse_softmax_schedule(tmem_s, tmem_corr, smem_p, page_offsets)
-        if work_queue is None
-        else sparse_softmax_schedule(tmem_s, tmem_corr, smem_p, page_offsets, work_queue)
-    )
+    @schedule
+    def generation_softmax_schedule(tmem_s, tmem_corr, smem_p, work_queue):
+        capture_softmax(tmem_s, tmem_corr, smem_p, work_queue, None)
+
+    if page_offsets is None:
+        schedule_result = generation_softmax_schedule(tmem_s, tmem_corr, smem_p, work_queue)
+    elif work_queue is None:
+        schedule_result = sparse_softmax_schedule(tmem_s, tmem_corr, smem_p, page_offsets)
+    else:
+        schedule_result = sparse_softmax_schedule(
+            tmem_s, tmem_corr, smem_p, page_offsets, work_queue
+        )
 
     src = [tmem_s]
     if page_offsets is not None:

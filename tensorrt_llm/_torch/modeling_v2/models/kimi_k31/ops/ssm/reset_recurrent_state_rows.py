@@ -71,7 +71,8 @@ class ResetRecurrentStateRows(OpWrapper):
     )
     note = """
     One Triton launch over requests and contiguous row tiles. Each tile has
-    8192 elements for large DEP contexts and 256 otherwise. Stores zeros with
+    8192 elements for large contexts and for up to five full-width FP32 KDA rows
+    on SM103 with no convolution reset, and 256 otherwise. Stores zeros with
     the pool's dtype into each selected row; nothing else is read or
     written. Rows must be contiguous within a slot (V-first [H, V, K] state,
     [3D, W - 1] convolution window); the slot stride may be padded, as the V2

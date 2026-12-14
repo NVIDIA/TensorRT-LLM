@@ -17,6 +17,7 @@ targets' (``rubin_dsa_metadata.py``).
 from __future__ import annotations
 
 import contextlib
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, List, Optional
 
@@ -29,6 +30,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import build_req_idx_per_token
 from tensorrt_llm._torch.attention.backends.trtllm import TokenMajorGenView, TrtllmAttentionMetadata
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import PP4_PREFILL_EP_SIZES
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.fp4_paged_mqa_logits import (
     fp4_fast_topk_enabled as _fp4_fast_topk_enabled,
 )
@@ -45,6 +47,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.fp8_index
     fp8_indexer_slot_mapping,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_prefill_share
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dep_indexer_graph import (
+    DEP_INDEXER_VARIANT,
+    MIN_LONG_KEYS,
+    MIN_LONG_TAIL,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_cache import (
     is_dsa_cache_manager,
 )
@@ -98,6 +105,10 @@ def _align_up(nbytes: int, align: int = _VEC_SLAB_ALIGN) -> int:
     return (nbytes + align - 1) // align * align
 
 
+def _pp4_indexer_layout(mapping) -> bool:
+    return getattr(mapping, "pp_size", 1) == 4 and mapping.tp_size in PP4_PREFILL_EP_SIZES
+
+
 def _slab_view(slab: torch.Tensor, offset: int, nbytes: int, dtype: torch.dtype) -> torch.Tensor:
     return slab[offset : offset + nbytes].view(dtype)
 
@@ -137,6 +148,8 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         self._cached_req_idx_gen = None
         self.num_ctx_mla_kv_tokens = 0
         self.host_max_gen_kv_len = 0
+        self._dep_long_indexer_step = False
+        self._dep_long_indexer_variant: Optional[int] = None
         self._radix_rows_per_sequence = 1
         self._dev_vec_h2d_slab = None
         self._host_vec_h2d_slab = None
@@ -151,6 +164,14 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         self._host_block_table_dirty = {}
         self._k31_key_shard_variant: Optional[int] = None
         TrtllmAttentionMetadata.__init__(self, *args, **kwargs)
+        self.prefill_share_policy = (
+            dsa_prefill_share.PrefillSharePolicy.from_env()
+            if self._k31_perf and self.mapping.enable_attention_dp
+            else None
+        )
+        self.coalesce_shared_prefill = (
+            _pp4_indexer_layout(self.mapping) and os.getenv("TRTLLM_K31_PP_COALESCE_DSA") == "1"
+        )
         sparse_metadata_params = self.sparse_metadata_params
         if not isinstance(sparse_metadata_params, DSAMetadataParams):
             raise ValueError("DSA sparse attention metadata params are not set")
@@ -199,6 +220,11 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         self._k31_key_shard = KeyShardDecode.create(self) if self._k31_perf else None
 
     def set_decode_graph_variant(self, name: str, value: Optional[int]) -> None:
+        if name == DEP_INDEXER_VARIANT:
+            if value not in (None, 0, 1):
+                raise ValueError(f"Invalid {name} graph value {value!r}")
+            self._dep_long_indexer_variant = value
+            return
         if name == KEY_SHARD_GRAPH_VARIANT:
             manager = getattr(self, "kv_cache_manager", None)
             bounded_fp8 = (
@@ -218,6 +244,8 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         super().set_decode_graph_variant(name, value)
 
     def decode_graph_variant(self, name: str) -> Optional[int]:
+        if name == DEP_INDEXER_VARIANT:
+            return getattr(self, "_dep_long_indexer_variant", None)
         if name == KEY_SHARD_GRAPH_VARIANT:
             return getattr(self, "_k31_key_shard_variant", None)
         return super().decode_graph_variant(name)
@@ -369,11 +397,13 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
                     return
                 use_remap = self.shared_topk_indices is None
                 early_rel = _short_row_early_release_enabled() and use_remap
-                if any(
-                    _is_short_row_topk_compiled(
-                        self.num_sparse_topk, short_next_n, use_remap, early_rel, pdl
-                    )
-                    for pdl in (True, False)
+                # The DEP indexer disables PDL. A warm TEP variant cannot serve its graph.
+                if _is_short_row_topk_compiled(
+                    self.num_sparse_topk,
+                    short_next_n,
+                    use_remap,
+                    early_rel,
+                    not self.mapping.enable_attention_dp,
                 ):
                     return
             gen_range = slice(self.num_ctx_tokens, self.num_tokens)
@@ -658,7 +688,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             key_shard_active = key_shard is not None and key_shard.next_n > 0
             if not key_shard_active:
                 use_dsl = self.use_cute_dsl_paged_mqa_logits
-                # The perf targets build the schedule with the CuTe DSL kernel (same output, in place).
+                # The perf targets write the paged MQA schedule into its persistent buffer.
                 get_paged_mqa_logits_metadata = (
                     paged_mqa_schedule if self._k31_perf else _get_paged_mqa_logits_metadata
                 )
@@ -884,8 +914,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
                 self.indexer_k_cache_block_offsets.is_cuda
                 and not capture_graph
                 and self._k31_perf
-                and self.mapping.pp_size == 4
-                and self.mapping.tp_size in (8, 9)
+                and _pp4_indexer_layout(self.mapping)
                 and not getattr(self.kv_cache_manager, "use_fp4", False)
                 and self.indexer_head_dim == self.indexer_quant_block_size == 128
                 and self._tokens_per_block == 64
@@ -1527,7 +1556,14 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
 
         if self.num_generations > 0:
             self.max_gen_seq_len = self.seq_lens[self.num_contexts : self.num_seqs].max().item()
-            self.host_max_gen_kv_len = int(kv_lens[self.num_contexts : self.num_seqs].max().item())
+            generation_lengths = kv_lens[self.num_contexts : self.num_seqs]
+            self.host_max_gen_kv_len = int(generation_lengths.max().item())
+            self._dep_long_indexer_step = (
+                self._k31_perf
+                and 20 <= self.num_generations <= 32
+                and self.host_max_gen_kv_len >= MIN_LONG_TAIL
+                and int(generation_lengths.sum()) >= MIN_LONG_KEYS
+            )
             vec_mode = getattr(self, "_prepare_vec_h2d_mode", "immediate")
             if vec_mode == "skip":
                 return
@@ -1557,6 +1593,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         else:
             self.max_gen_seq_len = 0
             self.host_max_gen_kv_len = 0
+            self._dep_long_indexer_step = False
 
     def prepare_for_indices_conversion(self):
         vec_mode = getattr(self, "_prepare_vec_h2d_mode", "immediate")

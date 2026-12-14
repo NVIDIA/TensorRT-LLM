@@ -13,6 +13,7 @@ separate Q, the latent cache appended in the op, no FlashMLA, no sinks, no paged
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, List, Optional
 
 import torch
@@ -29,6 +30,16 @@ from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_append_paged_kv_
     mla_rope_append_paged_kv_assign_q,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.identity_rope import (
+    get_identity_rope_table,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dep_indexer_graph import (
+    is_nvfp4_dep_module,
+    resolve_dep_indexer_graph_variant,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dep_sparse_mla import (
+    try_dep_sparse_mla,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import (
     K31Indexer,
     transform_local_topk_and_prepare_pool_view,
@@ -40,7 +51,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata 
     K31DSAtrtllmAttentionMetadata,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params import k31_dsa_params
+from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.functional import RotaryScalingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -109,6 +122,11 @@ class K31PerfDSABackend(K31DSABackend):
         )
         if key_shard_variant is not None:
             variants.append(key_shard_variant)
+        dep_indexer_variant = resolve_dep_indexer_graph_variant(
+            kv_cache_manager, mapping, allow_capture_passes=not variants
+        )
+        if dep_indexer_variant is not None and any(is_nvfp4_dep_module(m) for m in model.modules()):
+            variants.append(dep_indexer_variant)
         return variants
 
 
@@ -138,6 +156,8 @@ def _skip_correction_threshold(threshold: float) -> float:
 def _write_identity_rope_values(cos_sin: torch.Tensor) -> None:
     """Overwrite an interleaved (cos, sin) table with cos = 1, sin = 0: the MLA rope kernels' rotation becomes a
     copy (K3.1 is NoPE). The write reaches device memory before any other stream reads the table."""
+    if hasattr(cos_sin, "_k31_identity_mapping"):
+        return
     flat = cos_sin.reshape(-1)
     with torch.no_grad():
         flat[0::2] = 1.0
@@ -166,6 +186,7 @@ class K31MLAAttention:
     is_mla_enable = True
     is_nope = True
 
+    _dep_sparse_target = False
     indexer_cls = K31Indexer
     paged_generation_topk = False
 
@@ -223,7 +244,22 @@ class K31MLAAttention:
         # The rope table the MLA rope kernels read: the shape of the configured RoPE, identity values.
         self.position_embedding_type = int(pos_embd_params.type)
         self.rope_params = pos_embd_params.rope
-        self.rotary_inv_freq, self.rotary_cos_sin = self.rope_params.create_rope_const_params()
+        self._dep_sparse_target = is_nvfp4_dep_module(self)
+        self._identity_rope_tables = None
+        if (
+            self._dep_sparse_target
+            and self._k31_perf
+            and self.rope_params.dim == 64
+            and self.rope_params.duplicate_data
+            and self.rope_params.scale_type == RotaryScalingType.none
+            and self.rope_params.max_positions >= 131072
+        ):
+            attrs = get_model_extra_attrs()
+            if attrs is not None:
+                # Captured pointers stay valid across growth and layer replacement. The
+                # executor clears the model's graphs before releasing model-owned objects.
+                self._identity_rope_tables = attrs.setdefault("k31_dep_identity_rope_tables", {})
+        self.rotary_inv_freq, self.rotary_cos_sin = self._identity_rope_constants()
         if self.rotary_cos_sin is None:
             raise RuntimeError("the Kimi K3.1 MLA needs a RoPE table shape (rope dim > 0)")
         _write_identity_rope_values(self.rotary_cos_sin)
@@ -283,17 +319,30 @@ class K31MLAAttention:
             return manager.k31_latent_pointer_table(self.get_local_layer_idx(metadata))
         return default
 
+    def _identity_rope_constants(self):
+        rope = self.rope_params
+        if self._identity_rope_tables is not None:
+            table = get_identity_rope_table(
+                self._identity_rope_tables, rope.max_positions, rope.dim
+            )
+            if table is not None:
+                # Inverse frequencies of the unscaled recipe are independent of position count.
+                inverse, _ = replace(rope, max_positions=1).create_rope_const_params()
+                return inverse, table
+        return rope.create_rope_const_params()
+
     def ensure_rope_table_size(self, required_max_positions: int) -> None:
         """Grow the identity rope table to ``required_max_positions`` (the rope kernels index it up to the longest
         sequence); a regenerated table is rewritten to identity values."""
         rope = self.rope_params
-        if required_max_positions <= rope.max_positions:
-            return
         floats_per_position = rope.dim * (2 if rope.duplicate_data else 1)
         table_max_positions = self.rotary_cos_sin.numel() // floats_per_position
+        # Peers can share RopeParams; growing a peer does not resize this Tensor.
+        if required_max_positions <= min(rope.max_positions, table_max_positions):
+            return
         rope.max_positions = max(rope.max_positions, table_max_positions, required_max_positions)
         if required_max_positions > table_max_positions:
-            self.rotary_inv_freq, self.rotary_cos_sin = rope.create_rope_const_params()
+            self.rotary_inv_freq, self.rotary_cos_sin = self._identity_rope_constants()
         _write_identity_rope_values(self.rotary_cos_sin)
 
     def mla_rope_append_paged_kv_assign_q(
@@ -386,6 +435,7 @@ class K31MLAAttention:
             or getattr(indexer, "_dep_fp4_prefill", False),
             sort_partial_prefill=getattr(indexer, "sort_partial_prefill", False),
             sort_partial_prefill_12k=getattr(indexer, "sort_partial_prefill_12k", False),
+            radix_remap=getattr(indexer, "_prefill_radix_remap", None),
         )
         return topk_indices_global
 
@@ -476,6 +526,23 @@ class K31MLAAttention:
                 mla_bmm2_scale,
             ):
                 return output
+        if (
+            is_generation
+            and self._dep_sparse_target
+            and self.has_fp8_kv_cache
+            and self.skip_correction_threshold == 0
+            and try_dep_sparse_mla(
+                metadata,
+                local_layer_idx,
+                quant_q_buffer,
+                sparse_attn_indices,
+                mla_bmm1_scale,
+                mla_bmm2_scale,
+                output,
+            )
+        ):
+            return output
+
         thop_attention(
             q=q,
             k=None,

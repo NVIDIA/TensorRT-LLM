@@ -28,6 +28,9 @@ that kept its own chunk takes none. Each indexer layer then:
 3. all-gathers the Top-K rows scored for other owners; each owner writes its chunks' rows into the layer's Top-K
    buffer, the rows of the pieces it scored itself directly (``finish_shared_indexer``).
 
+``TRTLLM_K31_PP_COALESCE_DSA=1`` groups each taker's FP8 rows into contiguous runs within the owner tile on
+PP4 x EP6–12. The row budget of each taker and the owner's Top-K tier stay fixed across grouping.
+
 Query rows are independent, and every piece runs with the Top-K plan of its whole owner tile (``tier_rows``), so
 the rows come back bit for bit as the owner alone would write them. A step shares nothing unless every rank runs a
 context indexer in it (no rank skips it, none runs a CUDA graph or a query split); the plan is a host function of
@@ -47,7 +50,7 @@ skip takers scored.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import torch
@@ -223,6 +226,35 @@ def _piece_cost(rows: int, keys: int) -> int:
     return -(-rows // _LOGITS_ROW_BLOCK) * _LOGITS_ROW_BLOCK * keys
 
 
+def _coalesce_fp8_pieces(entries: List[ShareEntry], pieces: List[SharePiece]) -> List[SharePiece]:
+    """Assign contiguous rows within each owner tile, keeping every rank's row budget and GVR tier."""
+    coalesced = []
+    i = 0
+    while i < len(pieces):
+        first = pieces[i]
+        end = first.lo + first.tier
+        rows_by_rank: dict[int, int] = {}
+        while i < len(pieces) and pieces[i].entry == first.entry and pieces[i].lo < end:
+            piece = pieces[i]
+            rows_by_rank[piece.rank] = rows_by_rank.get(piece.rank, 0) + piece.hi - piece.lo
+            i += 1
+        # Budget 2 GiB of FP32 scores per launch before row-stride padding.
+        # A single 512-row block is the minimum scoring unit.
+        keys = entries[first.entry].keys
+        blocks = max(1, (2 << 30) // (4 * keys * _LOGITS_ROW_BLOCK))
+        max_rows = min(2048, blocks * _LOGITS_ROW_BLOCK)
+        lo = first.lo
+        for rank, count in rows_by_rank.items():
+            for start in range(lo, lo + count, max_rows):
+                coalesced.append(
+                    SharePiece(
+                        first.entry, start, min(start + max_rows, lo + count), first.tier, rank
+                    )
+                )
+            lo += count
+    return coalesced
+
+
 def assign_pieces(
     entries: List[ShareEntry], work: Sequence[int], world: int, piece_rows: int
 ) -> List[SharePiece]:
@@ -260,7 +292,7 @@ def _metadata_shares(metadata: "K31DSAtrtllmAttentionMetadata") -> bool:
         and mapping.enable_attention_dp
         and mapping.tp_size > 1
         and not mapping.has_cp_helix()
-        and disagg_role() != "generation"
+        and not _policy(metadata).generation
     )
 
 
@@ -271,17 +303,57 @@ def _level_ints(name: str, default: str, n: int) -> List[int]:
     return vals
 
 
-def _level_gather_pairs(nbytes: int) -> int:
+@dataclass(frozen=True)
+class PrefillSharePolicy:
+    """Settings shared by the producer and consumer of an ADP descriptor."""
+
+    generation: bool
+    slots: int
+    min_keys: int
+    min_rows: int
+    skip_takers: bool
+    imbalance: float
+    max_recv_bytes: int
+    min_gain: int
+    gather_cost: tuple[int, ...]
+    output_cost: tuple[int, ...]
+
+    @classmethod
+    def from_env(cls) -> PrefillSharePolicy:
+        level = share_level_enabled()
+        return cls(
+            generation=disagg_role() == "generation",
+            slots=share_slots(),
+            min_keys=share_min_keys(),
+            min_rows=share_min_rows(),
+            skip_takers=skip_takers(),
+            imbalance=_share_imbalance(),
+            max_recv_bytes=int(
+                os.environ.get("TRTLLM_K31_DSA_SHARE_MAX_RECV_BYTES", str(512 << 20))
+            ),
+            min_gain=_level_min_gain() if level else 0,
+            gather_cost=tuple(_level_ints(_LEVEL_ENV + "_GATHER", "301,200000000,2169,274", 4))
+            if level
+            else (),
+            output_cost=tuple(_level_ints(_LEVEL_ENV + "_OUT", "52,8192,304", 3)) if level else (),
+        )
+
+
+def _policy(metadata: "K31DSAtrtllmAttentionMetadata") -> PrefillSharePolicy:
+    return getattr(metadata, "prefill_share_policy", None) or PrefillSharePolicy.from_env()
+
+
+def _level_gather_pairs(nbytes: int, policy: PrefillSharePolicy) -> int:
     if nbytes <= 0:
         return 0
-    fixed, knee, p1, p2 = _level_ints(_LEVEL_ENV + "_GATHER", "301,200000000,2169,274", 4)
+    fixed, knee, p1, p2 = policy.gather_cost
     return fixed * _PAIRS_UNIT + min(nbytes, knee) * p1 // 1000 + max(0, nbytes - knee) * p2 // 1000
 
 
-def _level_out_pairs(rows_out: int) -> int:
+def _level_out_pairs(rows_out: int, policy: PrefillSharePolicy) -> int:
     if rows_out <= 0:
         return 0
-    fixed, row_bytes, p = _level_ints(_LEVEL_ENV + "_OUT", "52,8192,304", 3)
+    fixed, row_bytes, p = policy.output_cost
     return fixed * _PAIRS_UNIT + rows_out * row_bytes * p // 1000
 
 
@@ -324,7 +396,12 @@ def _level_bytes(entries: List[ShareEntry], use_fp4: bool) -> int:
 
 
 def build_plan_level(
-    columns: Sequence[Sequence[int]], rank: int, local_chunks: List[int], use_fp4: bool = False
+    columns: Sequence[Sequence[int]],
+    rank: int,
+    local_chunks: List[int],
+    use_fp4: bool = False,
+    *,
+    policy: PrefillSharePolicy | None = None,
 ) -> Optional[SharePlan]:
     """Water-level DSA prefill-share planner (CD1): finds the lowest common level of indexer work
     achievable across attention-DP ranks, shedding tail 512-row pieces from overloaded ranks while
@@ -333,7 +410,8 @@ def build_plan_level(
     if world <= 1 or not all(columns[0]):
         return None
     base = [int(w) * _PAIRS_UNIT for w in columns[1]]
-    slots = share_slots()
+    policy = policy or PrefillSharePolicy.from_env()
+    slots = policy.slots
     offers: dict = {}
     for r in range(world):
         mine = []
@@ -345,10 +423,10 @@ def build_plan_level(
             offers[r] = sorted(mine, key=lambda t: (-t[2], t[0]))
     top = max(base)
     lo = -(-sum(base) // world)
-    min_gain = _level_min_gain()
+    min_gain = policy.min_gain
     if not offers or top - lo < min_gain:
         return None
-    max_recv_bytes = int(os.environ.get("TRTLLM_K31_DSA_SHARE_MAX_RECV_BYTES", str(512 << 20)))
+    max_recv_bytes = policy.max_recv_bytes
 
     def room(level: int):
         shed = _level_shed(offers, base, level)
@@ -356,9 +434,9 @@ def build_plan_level(
             return None
         kept, entries, give = shed
         nbytes = _level_bytes(entries, use_fp4)
-        if max_recv_bytes > 0 and len(entries) > 1 and nbytes > max_recv_bytes:
+        if max_recv_bytes > 0 and nbytes > max_recv_bytes:
             return None
-        start = _level_gather_pairs(nbytes)
+        start = _level_gather_pairs(nbytes, policy)
         cap = sum(max(0, level - max(k, start)) for k in kept)
         need = sum(_piece_cost(hi_ - lo_, entries[i].keys) for i, lo_, hi_, _ in give)
         return shed if cap >= need else None
@@ -378,7 +456,7 @@ def build_plan_level(
     kept, entries, give = best
     if not give:
         return None
-    start = _level_gather_pairs(_level_bytes(entries, use_fp4))
+    start = _level_gather_pairs(_level_bytes(entries, use_fp4), policy)
     load = [max(k, start) for k in kept]
     cost = [_piece_cost(hi_ - lo_, entries[i].keys) for i, lo_, hi_, _ in give]
     rank_of = [0] * len(give)
@@ -389,7 +467,7 @@ def build_plan_level(
         load[r] += cost[j]
     reached = max(max(kept), max(load[r] for r in set(rank_of)))
     rows_out = sum(hi_ - lo_ for _, lo_, hi_, _ in give)
-    if top - (reached + _level_out_pairs(rows_out)) < min_gain:
+    if top - (reached + _level_out_pairs(rows_out, policy)) < min_gain:
         return None
     pieces = [
         SharePiece(i, lo_, hi_, tier, rank_of[j]) for j, (i, lo_, hi_, tier) in enumerate(give)
@@ -414,7 +492,8 @@ def build_plan_level(
 def local_descriptors(metadata: "K31DSAtrtllmAttentionMetadata") -> Tuple[List[int], List[int]]:
     """This rank's [eligible, work, rows0, keys0, rows1, keys1, ...] and the offered chunk indices. ``eligible``:
     0 (the rank vetoes the share), ``_FULL`` or ``_TAKER`` (its context rows skip the indexer; no work, no offers)."""
-    slots = share_slots()
+    policy = _policy(metadata)
+    slots = policy.slots
     chunks = metadata.indexer_prefill_chunks or []
     runs_context = (
         metadata.num_contexts > 0
@@ -427,11 +506,11 @@ def local_descriptors(metadata: "K31DSAtrtllmAttentionMetadata") -> Tuple[List[i
     elif not metadata.skip_indexer_for_ctx_reqs:
         eligible = _FULL
     else:
-        eligible = _TAKER if skip_takers() else 0
+        eligible = _TAKER if policy.skip_takers else 0
     cands = []
     work = 0
     if eligible == _FULL:
-        min_keys, min_rows = share_min_keys(), share_min_rows()
+        min_keys, min_rows = policy.min_keys, policy.min_rows
         for i, c in enumerate(chunks):
             rows = c.token_end - c.token_start
             keys = c.k_token_end - c.k_token_start
@@ -454,22 +533,29 @@ def local_descriptors(metadata: "K31DSAtrtllmAttentionMetadata") -> Tuple[List[i
 
 
 def build_plan(
-    columns: Sequence[Sequence[int]], rank: int, local_chunks: List[int], use_fp4: bool = False
+    columns: Sequence[Sequence[int]],
+    rank: int,
+    local_chunks: List[int],
+    use_fp4: bool = False,
+    *,
+    coalesce_fp8: bool = False,
+    policy: PrefillSharePolicy | None = None,
 ) -> Optional[SharePlan]:
     """The step's plan from the exchanged descriptor columns (``columns[i][r]`` = count ``i`` of rank ``r``);
     ``use_fp4``: the layer's index keys are FP4 (the gathered bytes per key and row)."""
-    if share_level_enabled():
-        return build_plan_level(columns, rank, local_chunks, use_fp4=use_fp4)
+    policy = policy or PrefillSharePolicy.from_env()
+    if policy.gather_cost:
+        return build_plan_level(columns, rank, local_chunks, use_fp4=use_fp4, policy=policy)
     world = len(columns[0])
     if world <= 1 or not all(columns[0]):
         return None
     work = columns[1]
-    bar = _share_imbalance() * sum(work) / world
+    bar = policy.imbalance * sum(work) / world
     entries = []
     for r in range(world):
         if work[r] <= bar:
             continue
-        for s in range(share_slots()):
+        for s in range(policy.slots):
             rows, keys = columns[2 + 2 * s][r], columns[3 + 2 * s][r]
             if rows > 0:
                 entries.append(ShareEntry(r, s, int(rows), int(keys)))
@@ -477,21 +563,25 @@ def build_plan(
         return None
     # Cap total gathered staging payload (default 512 MiB) so large DEP32 Q12288 prefill chunks
     # do not fragment cross-stream HBM and stall all ranks in allocator reclamation.
-    max_recv_bytes = int(os.environ.get("TRTLLM_K31_DSA_SHARE_MAX_RECV_BYTES", str(512 << 20)))
-    if max_recv_bytes > 0 and len(entries) > 1:
+    max_recv_bytes = policy.max_recv_bytes
+    if max_recv_bytes > 0:
         by_work = sorted(entries, key=lambda e: (e.rows * e.keys, -e.owner, -e.slot), reverse=True)
         kept = []
         used = 0
         for e in by_work:
             b = e.keys * _SHARE_KEY_BYTES[use_fp4] + e.rows * _SHARE_ROW_BYTES[use_fp4]
-            if kept and used + b > max_recv_bytes:
+            if used + b > max_recv_bytes:
                 continue
             kept.append(e)
             used += b
+        if not kept:
+            return None
         kept.sort(key=lambda e: (e.owner, e.slot))
         entries = kept
     owned_slots = [e.slot for e in entries if e.owner == rank]
     pieces = assign_pieces(entries, work, world, _SHARE_PIECE_ROWS)
+    if coalesce_fp8 and not use_fp4:
+        pieces = _coalesce_fp8_pieces(entries, pieces)
     logger.info_once(
         f"DSA prefill share active: {len(entries)} chunk(s) over {world} ranks "
         f"(rows x keys {[(e.rows, e.keys) for e in entries]}), {len(pieces)} piece(s) on ranks "
@@ -526,7 +616,7 @@ class ShareStats:
         work = columns[1]
         bar = _SHARE_IMBALANCE * sum(work) / world
         due = any(
-            work[r] > bar and any(columns[2 + 2 * s][r] > 0 for s in range(share_slots()))
+            work[r] > bar and any(columns[2 + 2 * s][r] > 0 for s in range((len(columns) - 2) // 2))
             for r in range(world)
         )
         row = dict.fromkeys(self.FIELDS, 0)
@@ -571,12 +661,306 @@ def _stats() -> Optional[ShareStats]:
     return _STATS if _STATS.every > 0 else None
 
 
+# Contiguous suffixes select the same per-query Top-K tier as the complete owner tile.
+_CONTIGUOUS_READY = 4
+_SUFFIX_READY = 8
+_CONTIGUOUS_ROWS = 128
+_CONTIGUOUS_CALL_PAIRS = 8 << 20
+_CONTIGUOUS_INPUT_LIMIT = 160 << 20
+_CONTIGUOUS_OUTPUT_LIMIT = 96 << 20
+
+
+def contiguous_prefill_deployment(model_config, sparse, cache_config) -> bool:
+    """Fix the supported SM103 NVFP4 context layout when the model's cache manager is created."""
+    mapping = model_config.mapping
+    config = model_config.pretrained_config
+    text = getattr(config, "text_config", None) or config
+    if not (
+        disagg_role() == "context"
+        and share_level_enabled()
+        and not any(
+            os.environ.get(_LEVEL_ENV + suffix) for suffix in ("_GATHER", "_OUT", "_MIN_GAIN")
+        )
+        and os.environ.get("TRTLLM_THROWAWAY_TOPK", "0") == "0"
+        and os.environ.get("TRTLLM_THROWAWAY_TOPK_SHARED", "0") == "0"
+        and not share_out_pull_enabled()
+        and os.environ.get("TRTLLM_K31_PP_COALESCE_DSA") == "1"
+        and mapping.pp_size == 4
+        and mapping.tp_size == mapping.moe_ep_size
+        and mapping.tp_size in (6, 7, 8, 10)
+        and mapping.cp_size == 1
+        and mapping.enable_attention_dp
+        and model_config.max_num_tokens == 8192
+        and model_config.moe_load_balancer is None
+        and text.hidden_size == 7168
+        and getattr(cache_config, "dtype", None) == "fp8"
+        and sparse.indexer_k_dtype == "fp8"
+        and (sparse.index_n_heads, sparse.index_head_dim, sparse.index_topk) == (32, 128, 2048)
+        and torch.cuda.is_available()
+    ):
+        return False
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_indexer
+
+    try:
+        limit = int(os.environ.get("TRTLLM_K31_DSA_SHARE_MAX_RECV_BYTES", str(512 << 20)))
+        min_keys = share_min_keys()
+    except ValueError:
+        return False
+    if (
+        min_keys != 98304
+        or 0 < limit < _CONTIGUOUS_INPUT_LIMIT
+        or dsa_indexer._INDEXER_MQA_LOGITS_ELEM_BUDGET != 1 << 30
+    ):
+        return False
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return (device.major, device.minor, device.multi_processor_count) == (
+        10,
+        3,
+        152,
+    ) and dsa_indexer.get_num_sms() == 152
+
+
+def _prefill_share_vote(metadata, eligible: int) -> int:
+    """Vote for changing owner cuts or just redistributing already shared rows."""
+    manager = getattr(metadata, "kv_cache_manager", None)
+    if not (
+        eligible in (_FULL, _TAKER)
+        and getattr(manager, "contiguous_dsa_prefill", False) is True
+        and getattr(manager, "tokens_per_block", 0) == 64
+        and getattr(metadata, "coalesce_shared_prefill", False)
+        and not metadata.is_cuda_graph
+        and 0 < metadata.num_ctx_tokens == metadata.num_tokens <= 8192
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return 0
+    chunks = metadata.indexer_prefill_chunks or []
+    # A full lane without chunk descriptors runs unmeasured local work.
+    if eligible == _FULL and not chunks:
+        return 0
+    if (
+        eligible == _TAKER
+        or metadata.num_ctx_tokens < 8128
+        or not 1 <= len(chunks) == metadata.num_contexts <= 4
+    ):
+        return _SUFFIX_READY
+    for chunk in chunks:
+        rows = chunk.token_end - chunk.token_start
+        keys = chunk.k_token_end - chunk.k_token_start
+        if not (
+            rows > 0
+            and 16384 <= keys <= 139264
+            and getattr(chunk, "kv_prefix_len", None) == keys - rows
+            and (keys - rows) % 64 == 0
+        ):
+            return _SUFFIX_READY
+    return _CONTIGUOUS_READY
+
+
+def _contiguous_level_plan(
+    columns: Sequence[Sequence[int]], local_chunks: List[int], original: SharePlan
+) -> SharePlan:
+    """Move a contiguous suffix of a long request while preserving its original selector tiers."""
+    world = original.world
+    if world not in (6, 7, 8, 10) or original.keep_rows is None or len(columns) != 14:
+        return original
+    work = [int(value) * _PAIRS_UNIT for value in columns[1]]
+    original_max = max(work)
+    target = (sum(work) + world - 1) // world
+    entries: List[ShareEntry] = []
+    # (entry, first row, limit row, original tile length, key count).
+    offers: List[Tuple[int, int, int, int, int]] = []
+    for owner in range(world):
+        slots = sorted(range(6), key=lambda s: (-columns[3 + 2 * s][owner], s))
+        for slot in slots:
+            rows = int(columns[2 + 2 * slot][owner])
+            keys = int(columns[3 + 2 * slot][owner])
+            excess = work[owner] - target
+            if not rows or not keys or excess <= _CONTIGUOUS_ROWS * (keys // 3):
+                continue
+            row_groups = max(1, round(excess / (keys * _CONTIGUOUS_ROWS)))
+            given = min(rows, row_groups * _CONTIGUOUS_ROWS)
+            if given < 64:
+                continue
+            kept = rows - given
+            if 0 < kept < 32 and keys < 131072:
+                return original
+            entry = len(entries)
+            entries.append(ShareEntry(owner, slot, given, keys, kept))
+            work[owner] -= given * keys
+            tile = owner_tile(rows, keys)
+            start = kept
+            while start < rows:
+                tile_start = start // tile * tile
+                end = min(tile_start + tile, rows)
+                offers.append((entry, start - kept, end - kept, end - tile_start, keys))
+                start = end
+
+    if not offers:
+        return original
+    # Helpers score at most 2048 rows. A changed owner call must keep the same
+    # dense selector as its unsplit request, including the raw order for ties.
+    old_heads = {(e.owner, e.slot): e.row0 for e in original.entries}
+    new_heads = {(e.owner, e.slot): e.row0 for e in entries}
+    for owner, slot in old_heads.keys() | new_heads.keys():
+        rows = int(columns[2 + 2 * slot][owner])
+        kept_before = old_heads.get((owner, slot), rows)
+        kept_after = new_heads.get((owner, slot), rows)
+        if kept_before != kept_after and (
+            4096 in (kept_before, kept_after) or max(kept_before, kept_after) >= 7168
+        ):
+            return original
+
+    # Match the normal packed input format, including native part alignment, and the INT32 output.
+    packed_bytes = sum(_entry_layout(e.rows, e.keys, 128, 4096, 128)[1] for e in entries)
+    returned_bytes = sum(e.rows for e in entries) * 8192
+    if packed_bytes > _CONTIGUOUS_INPUT_LIMIT or returned_bytes > _CONTIGUOUS_OUTPUT_LIMIT:
+        return original
+
+    pieces: List[SharePiece] = []
+    for index, start, limit, tier, keys in sorted(
+        offers, key=lambda part: (-(part[2] - part[1]) * part[4], part[0], part[1])
+    ):
+        helpers = [r for r in range(world) if r != entries[index].owner]
+        while start < limit:
+            helper = min(helpers, key=work.__getitem__)
+            room = max(_CONTIGUOUS_ROWS, (target + _CONTIGUOUS_CALL_PAIRS - work[helper]) // keys)
+            count = max(
+                _CONTIGUOUS_ROWS,
+                (room + _CONTIGUOUS_ROWS // 2) // _CONTIGUOUS_ROWS * _CONTIGUOUS_ROWS,
+            )
+            remaining = limit - start
+            if remaining <= count + _CONTIGUOUS_ROWS // 2:
+                count = remaining
+            count = min(count, 2048, max(1, (2 << 30) // (keys * 4)), remaining)
+            # A short midrange launch selects DeepGEMM's unscheduled scorer specialization.
+            if count < 32 and keys < 131072:
+                return original
+            padded_rows = (count + 3) // 4 * 4
+            key_stride = (keys + 511) // 256 * 256
+            schedule_words = 2 * (padded_rows // 4) + 3 * 152
+            if (padded_rows * key_stride + schedule_words) * 4 > 2 << 30:
+                return original
+            pieces.append(SharePiece(index, start, start + count, tier, helper))
+            work[helper] += count * keys + _CONTIGUOUS_CALL_PAIRS
+            start += count
+
+    if max(work) >= original_max:
+        return original
+    pieces.sort(key=lambda piece: (piece.entry, piece.lo))
+    owned = [e for e in entries if e.owner == original.rank]
+    return SharePlan(
+        world,
+        original.rank,
+        entries,
+        [local_chunks[e.slot] for e in owned],
+        pieces,
+        [e.row0 for e in owned],
+    )
+
+
+def _balance_long_suffixes(
+    columns: Sequence[Sequence[int]], plan: SharePlan, policy: PrefillSharePolicy
+) -> SharePlan:
+    """Reassign only rows already shared by the level plan, within their original query tiles.
+
+    Keeping the same owners, slots and cuts preserves hybrid Top-K eligibility, the input
+    gather and the total return bytes. Only the helpers' return counts can change.
+    """
+    if (
+        plan.world != 10
+        or len(columns) != 14
+        or plan.keep_rows is None
+        or sum(e.rows for e in plan.entries) * 8192 > _CONTIGUOUS_OUTPUT_LIMIT
+        or any(e.keys < 98304 or e.keys > 1 << 20 for e in plan.entries)
+    ):
+        return plan
+
+    # Estimate work in equivalent query-key pairs. Short
+    # helper pieces use dense scoring, while large retained heads can run
+    # the paired FP8 filter. The estimates affect placement only.
+    row_cost = 24 << 10
+    call_cost = 16 * _PAIRS_UNIT
+    kept = {(e.owner, e.slot): e.row0 for e in plan.entries}
+    load = [int(pairs) * _PAIRS_UNIT for pairs in columns[1]]
+    for rank, pairs in enumerate(columns[1]):
+        if not pairs:
+            continue
+        # Work for unoffered chunks is already in the exchanged pair count.
+        # Charge their share of an 8K lane for the row-wise Top-K pass too.
+        local_rows = 8192
+        for slot in range(6):
+            rows = int(columns[2 + 2 * slot][rank])
+            if not rows:
+                break
+            keys = int(columns[3 + 2 * slot][rank])
+            head = kept.get((rank, slot), rows)
+            local_rows -= rows - head
+            if not head:
+                continue
+            load[rank] += call_cost
+            if (
+                (head in (4096, 8192) and 98304 <= keys <= 262144)
+                or (7168 <= head <= 8192 and 106496 <= keys <= 524288)
+                or (3584 <= head <= 6144 and 196608 <= keys <= 614400)
+                or (6144 < head < 7168 and 196608 <= keys <= 352256)
+            ):
+                load[rank] += head * (keys * 2 // 3 + (52 << 10) - keys - row_cost)
+        load[rank] += local_rows * row_cost
+    spans = []
+    for i, entry in enumerate(plan.entries):
+        load[entry.owner] -= entry.rows * entry.keys
+        rows = entry.row0 + entry.rows
+        tile = owner_tile(rows, entry.keys)
+        # The first suffix can start inside a tile. Its tier includes the retained head.
+        for base in range(entry.row0 // tile * tile, rows, tile):
+            end = min(base + tile, rows)
+            lo = max(0, base - entry.row0)
+            hi = end - entry.row0
+            spans.append((-(hi - lo) * (entry.keys + row_cost), i, lo, hi, end - base))
+
+    start = _level_gather_pairs(_level_bytes(plan.entries, False), policy)
+    load = [max(start, value) for value in load]
+    previous = load.copy()
+    for piece in plan.pieces:
+        rows = piece.hi - piece.lo
+        previous[piece.rank] += rows * (plan.entries[piece.entry].keys + row_cost) + call_cost
+    target = (sum(previous) + plan.world - 1) // plan.world
+    pieces = []
+    for _, i, lo, hi, tier in sorted(spans):
+        entry = plan.entries[i]
+        # Bound each padded FP32 score matrix and its schedule to 2 GiB.
+        stride = (entry.keys + 511) // 256 * 256
+        limit = ((1 << 29) - 3 * 152) // (4 * stride + 2) * 4
+        limit = min(2048, limit // _CONTIGUOUS_ROWS * _CONTIGUOUS_ROWS)
+        helpers = [r for r in range(plan.world) if r != entry.owner]
+        while lo < hi:
+            rank = min(helpers, key=load.__getitem__)
+            room = (target - load[rank] - call_cost) // (entry.keys + row_cost)
+            units = max(1, (room + _CONTIGUOUS_ROWS // 2) // _CONTIGUOUS_ROWS)
+            count = min(limit, units * _CONTIGUOUS_ROWS, hi - lo)
+            if hi - lo <= limit and hi - lo - count <= 96:
+                count = hi - lo
+            # Keep small, midrange pieces on the scheduled MQA path.
+            if entry.keys < 131072 and count < 32:
+                return plan
+            pieces.append(SharePiece(i, lo, lo + count, tier, rank))
+            load[rank] += count * (entry.keys + row_cost) + call_cost
+            lo += count
+
+    if max(load) + _CONTIGUOUS_CALL_PAIRS >= max(previous):
+        return plan
+    pieces.sort(key=lambda p: (p.entry, p.lo))
+    return replace(plan, pieces=pieces)
+
+
 def offer_counts(metadata: "K31DSAtrtllmAttentionMetadata") -> List[int]:
     """The counts this rank appends to the attention-DP exchange: none unless sharing is on."""
     metadata.indexer_share_plan = None
     if not _metadata_shares(metadata):
         return []
     desc, metadata._share_local_chunks = local_descriptors(metadata)
+    desc[0] |= _prefill_share_vote(metadata, desc[0])
     return desc
 
 
@@ -587,16 +971,37 @@ def take_plan(
     sharing is on."""
     if not _metadata_shares(metadata):
         return columns
-    n = num_descriptor_counts()
+    policy = _policy(metadata)
+    n = 2 + 2 * policy.slots
+    offers = columns[-n:]
+    eligible = offers[0]
+    contiguous = all(value == (_FULL | _CONTIGUOUS_READY) for value in eligible)
+    ready = _CONTIGUOUS_READY | _SUFFIX_READY
+    suffix = all(
+        value in (_FULL | _CONTIGUOUS_READY, _FULL | _SUFFIX_READY, _TAKER | _SUFFIX_READY)
+        for value in eligible
+    )
+    if any(value & ready for value in eligible):
+        offers = [[value & ~ready for value in eligible], *offers[1:]]
     metadata.indexer_share_plan = build_plan(
-        columns[-n:],
+        offers,
         metadata.mapping.tp_rank,
         getattr(metadata, "_share_local_chunks", []),
         use_fp4=bool(getattr(metadata.kv_cache_manager, "use_fp4", False)),
+        coalesce_fp8=getattr(metadata, "coalesce_shared_prefill", False),
+        policy=policy,
     )
+    if contiguous and metadata.indexer_share_plan is not None:
+        metadata.indexer_share_plan = _contiguous_level_plan(
+            offers, metadata._share_local_chunks, metadata.indexer_share_plan
+        )
+    elif suffix and metadata.indexer_share_plan is not None:
+        metadata.indexer_share_plan = _balance_long_suffixes(
+            offers, metadata.indexer_share_plan, policy
+        )
     stats = _stats()
     if stats is not None:
-        line = stats.note(columns[-n:], metadata.indexer_share_plan)
+        line = stats.note(offers, metadata.indexer_share_plan)
         if line is not None and metadata.mapping.tp_rank == 0:
             logger.info(line)
     return columns[:-n]
@@ -1011,12 +1416,36 @@ def finish_shared_indexer(
     topk_indices_buffer: torch.Tensor,
 ) -> None:
     """Steps 2-3 of the module docstring (a collective over the attention-DP group)."""
-    plan, layouts, contrib, recv = pending.plan, pending.layouts, pending.contrib, pending.recv
-    world, me = plan.world, plan.rank
     dev = topk_indices_buffer.device
     main = torch.cuda.current_stream(dev)
     main.wait_event(pending.done)
-    recv.record_stream(main)
+    reuse_on_side = (
+        pending.plan.world == 8
+        and metadata.mapping.pp_size == 4
+        and not metadata.is_cuda_graph
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if not reuse_on_side:
+        pending.recv.record_stream(main)
+    try:
+        _score_received_chunks(indexer, metadata, pending, topk_indices_buffer)
+    finally:
+        if reuse_on_side:
+            # All reads of recv and its views have been enqueued on main. The gather stream
+            # can reuse the allocation behind this wait, including after a partial forward.
+            _side_stream(dev).wait_stream(main)
+
+
+def _score_received_chunks(
+    indexer: "K31Indexer",
+    metadata: "K31DSAtrtllmAttentionMetadata",
+    pending: PendingShare,
+    topk_indices_buffer: torch.Tensor,
+) -> None:
+    """Score this rank's pieces and return the selected rows to their owners."""
+    plan, layouts, contrib, recv = pending.plan, pending.layouts, pending.contrib, pending.recv
+    world, me = plan.world, plan.rank
+    dev = topk_indices_buffer.device
     starts = [sum(contrib[:r]) for r in range(world)]
     seen = [0] * world
     views = []
@@ -1068,7 +1497,10 @@ def finish_shared_indexer(
     # CX1 out-pull path: same decision on every rank (pure function of the shared plan).
     outpull = None
     if (
-        share_out_pull_enabled()
+        # A lazy MNNVL communicator split needs the entire world. Pipeline
+        # stages enter this path at different times and use the TP gather.
+        getattr(metadata.mapping, "pp_size", 1) == 1
+        and share_out_pull_enabled()
         and any(rows_per_rank)
         and max(rows_per_rank) * 4 * k <= share_out_pull_slot_bytes()
     ):

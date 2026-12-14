@@ -7,8 +7,8 @@ Under attention DP the ranks run in lockstep, so one rank compiling a CuTe DSL k
 stalls every other rank at the next collective. Several kernels of the context path compile one variant per
 runtime shape class, on first use:
 
-- the packed KDA prefill convolution (``kernels/ssm/kda_packed_prefill_conv``): one variant per (tokens in
-  {4096, 8192, 12288}, requests 1-5, warps 1 or 2): 24 variants;
+- the packed KDA prefill convolution (``kernels/ssm/kda_packed_prefill_conv``): eight variants for one to five
+  requests and one or two warps. Each is launched on short inputs to initialize its device library;
 - the native MXFP8 low-M / mid-M GEMM (``kernels/gemm/mxfp8_lowm_gemm``): per projection (N, K), one kernel per
   tactic that ``select_lowm_tactic`` / ``select_preq_tactic`` picks for M = 1..256, plus the mid-M activation quant
   per (K, scale blocks);
@@ -43,9 +43,16 @@ import dataclasses
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    import torch
+
+    from ...modeling import K31MLA, DepIndexer
 
 ENV_PREWARM = "TRTLLM_K31_NV_PREWARM_ALL"
 ENV_WATCH = "TRTLLM_K31_NV_JIT_WATCH"
@@ -221,38 +228,457 @@ class PrewarmState:
 
 PREWARM = PrewarmState()
 
-#: Token counts and request counts the packed KDA prefill convolution serves (try_packed_prefill_conv).
-PACKED_CONV_TOKENS = (4096, 8192, 12288)
+#: Maximum request count served by the packed KDA prefill convolution.
 PACKED_CONV_MAX_REQUESTS = 5
 #: Largest context step (tokens per rank) the R128c4 activation quant configs are enumerated for.
 QUANT_MAX_ROWS = 16384
 
 
-def packed_conv_variants() -> List[Tuple[int, int, int]]:
-    """Every (tokens, requests, warps) ``try_packed_prefill_conv`` can compile: two warps only from 3 requests."""
+def packed_conv_variants() -> List[Tuple[int, int]]:
+    """Every (requests, warps) specialization of the packed KDA convolution."""
     return [
-        (tokens, requests, warps)
-        for tokens in PACKED_CONV_TOKENS
+        (requests, warps)
         for requests in range(1, PACKED_CONV_MAX_REQUESTS + 1)
         for warps in ((1, 2) if requests >= 3 else (1,))
     ]
 
 
-def prewarm_packed_conv() -> int:
+def prewarm_pp_kda_reset(
+    state: torch.Tensor, slots: torch.Tensor, has_initial_states: torch.Tensor
+) -> None:
+    """Load the recurrent reset kernels for PP4 pools with a multiple of 16 slots."""
+    from ....kernels.ssm.reset_recurrent_state_rows import _reset_recurrent_state_rows_kernel
+
+    # Zero valid slots has the serving pool's Triton alignment and masks every store.
+    # A single tile loads each binary without allocating a full aligned pool at startup.
+    for tile in (256, 8192):
+        _reset_recurrent_state_rows_kernel[(1, 1)](
+            state,
+            state,
+            slots,
+            has_initial_states,
+            state.stride(0),
+            0,
+            0,
+            state[0].numel(),
+            0,
+            False,
+            tile,
+        )
+
+
+def prewarm_pp_ep10_prefill(device: torch.device) -> None:
+    """Load both retained convolution programs and the FP8 indexer page gather."""
+    import torch
+
+    from ....ops.attention.gather_k_cache_paged import k31_gather_k_cache_paged
+    from ....ops.ssm.kda_prefill_conv import kda_retained_prefill_conv
+
+    # The boundary and interior programs are selected only for full-width context chunks.
+    rows, width = 8192, 96 * 128
+    packed = torch.zeros((rows, 4 * width), dtype=torch.bfloat16, device=device)
+    weight = packed.new_zeros((3 * width, 4))
+    state = packed.new_zeros((1, 3 * width, 3))
+    starts = torch.tensor([0, rows], dtype=torch.int32, device=device)
+    slots = torch.zeros(1, dtype=torch.int32, device=device)
+    has_init = torch.zeros(1, dtype=torch.bool, device=device)
+    kda_retained_prefill_conv(packed, weight, state, starts, slots, has_init, rows)
+
+    # Token count and layer stride are dynamic. One key in a 64-token page fixes the layout.
+    page = torch.zeros((1, 64, 1, 132), dtype=torch.uint8, device=device)
+    key = torch.zeros(1, dtype=torch.int64, device=device)
+    scale = torch.full_like(key, 64 * 128)
+    k31_gather_k_cache_paged(page, key, scale, 0, 1, 128)
+
+
+def prewarm_pp_kda_gnq(device: torch.device, packed_gnq: bool) -> None:
+    """Load the scalar GNQ and the eligible packed 8K PP4 specialization."""
+    import torch
+
+    from ....kernels.ssm.gated_rmsnorm_mxfp8 import gated_rmsnorm_mxfp8
+
+    # Match the packed gate stride and the non-PDL grid used by the 8K context step.
+    x = torch.zeros((256 * 96, 128), dtype=torch.bfloat16, device=device)
+    packed = x.new_zeros((256, 4 * 96, 128))
+    gate = packed[:, 3 * 96 :]
+    weight = x.new_ones(128)
+    gated_rmsnorm_mxfp8(x, gate, weight, 1e-5)
+    if packed_gnq:
+        gated_rmsnorm_mxfp8(x, gate, weight, 1e-5, packed_quant=True)
+
+
+def prewarm_pp_kda_output_norm(device: torch.device, max_rows: int) -> None:
+    """Load the BF16 gated RMSNorm kernels used by small and large PP4 context steps."""
+    import torch
+
+    from ....kernels.ssm.rms_norm_gated import rms_norm_gated_token_major
+
+    heads, head_dim = 96, 128
+    # Four-row CTAs at one token fit in one wave. Sixteen-row CTAs at 32 tokens fill the GPU.
+    variants = ((1, False), (32, True)) if max_rows >= 4096 else ((1, False),)
+    weight = torch.ones(head_dim, dtype=torch.bfloat16, device=device)
+    for tokens, large_context in variants:
+        core = weight.new_zeros((tokens * heads, head_dim))
+        gate = weight.new_zeros((tokens, 4, heads, head_dim))[:, 3]
+        rms_norm_gated_token_major(
+            core, gate, weight, 1e-5, gate_activation="sigmoid", large_context=large_context
+        )
+
+
+def prewarm_pp_attn_res(
+    layer_indices: list[int], block_size: int, *, warm_coefficients: bool = False
+) -> None:
+    """Load the local PP stage's small-row BF16 AttnRes kernels before peer communication."""
+    import torch
+
+    from ....kernels.norm.attn_res import run_attn_res
+
+    # A new block snapshots the incoming residual after mixing the first layer's input.
+    first, last = layer_indices[0], layer_indices[-1]
+    incoming = 1 + (first + block_size - 1) // block_size
+    final = min(9, 2 + last // block_size)
+    if final < max(2, incoming):
+        return
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    # At an incoming block boundary only the read-only mix uses the old snapshot count.
+    local_modes = {
+        count: (0,) if count == incoming and first % block_size == 0 else (0, 1, 2)
+        for count in range(max(2, incoming), final + 1)
+    }
+    # Up to sixteen rows use eight CTAs per token; the next row uses four.
+    launches = [
+        (rows, count, mode)
+        for rows in (1, 17)
+        for count, modes in local_modes.items()
+        for mode in modes
+    ]
+    if warm_coefficients:
+        from ....kernels.norm.attn_res import (
+            REG_CAP_MIN_TOKENS,
+            _default_pdl,
+            _supports_verify_register_cap,
+        )
+
+        if (
+            REG_CAP_MIN_TOKENS is None
+            and _default_pdl()
+            and _supports_verify_register_cap(device.index)
+        ):
+            # Prefix coefficients become active at 120 rows. Above 148, the five- and
+            # six-candidate read-only mixes and all five-candidate add modes use the register cap.
+            coefficient_launches = (
+                (120, 4, 1),
+                (120, 5, 1),
+                (120, 6, 1),
+                (120, 6, 2),
+                (149, 5, 0),
+                (149, 5, 1),
+                (149, 5, 2),
+                (149, 6, 0),
+                (185, 6, 1),
+            )
+            launches.extend(
+                (rows, count, mode)
+                for rows, count, mode in coefficient_launches
+                if mode in local_modes.get(count, ())
+            )
+
+    max_rows = max(rows for rows, _, _ in launches)
+    prefix = torch.zeros((max_rows, 7168), dtype=torch.bfloat16, device=device)
+    bank_rows = max((count - 1) * rows for rows, count, _ in launches)
+    bank = prefix.new_zeros((bank_rows * 7168,))
+    weight = prefix.new_ones(7168)
+    output, updated = torch.empty_like(prefix), torch.empty_like(prefix)
+    for rows, count, mode in launches:
+        x = prefix[:rows]
+        block = bank[: (count - 1) * x.numel()].view(count - 1, rows, 7168)
+        run_attn_res(
+            x,
+            (x,) * mode,
+            block,
+            weight,
+            weight,
+            weight,
+            1e-5,
+            1e-5,
+            output[:rows],
+            updated[:rows] if mode else None,
+        )
+
+
+def prewarm_pp_persistent_post_add(layer_indices: list[int], block_size: int) -> None:
+    """Load the stage's BF16 post-add variants without enrolling a shape for CUDA graph capture."""
+    import torch
+
+    from ....kernels.norm import rubin_attn_res_persistent_x as kernel
+
+    device = torch.cuda.current_device()
+    if not kernel._default_pdl() or not kernel._full_sm103(device):
+        return
+    first = max(3, 2 + layer_indices[0] // block_size)
+    last = min(9, 2 + layer_indices[-1] // block_size)
+    if first > last:
+        return
+    prefix = torch.zeros((1, 7168), device=device, dtype=torch.bfloat16)
+    addend = torch.zeros_like(prefix)
+    bank = prefix.new_zeros((last - 1, 1, 7168))
+    weight = prefix.new_ones(7168)
+    output, updated = torch.empty_like(prefix), torch.empty_like(prefix)
+    for count in range(first, last + 1):
+        kernel.run_persistent_x(
+            prefix,
+            addend,
+            None,
+            bank[: count - 1],
+            weight,
+            weight,
+            weight,
+            1e-5,
+            1e-5,
+            output=output,
+            updated=updated,
+            use_pdl=True,
+            release_after_inputs=True,
+        )
+
+
+def prewarm_pp_single_row_mla(attn: K31MLA) -> None:
+    """Load the contiguous Q/KV norm and output-gate variants used by one-row PP context."""
+    import torch
+
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from ....kernels.activation.sigmoid_gate_mul import k31_sigmoid_gate_mul
+    from ....kernels.norm import q_norm_release
+
+    q_norm = attn.q_a_layernorm
+    kv_norm = attn.kv_a_layernorm
+    if (
+        attn._k31_low_m_plan is None
+        or not get_env_enable_pdl()
+        or q_norm.weight.dtype != torch.bfloat16
+        or kv_norm.weight.dtype != torch.bfloat16
+    ):
+        return
+    with torch.inference_mode():
+        # A one-row slice of the packed projection is contiguous even when its row stride is wider.
+        q = q_norm.weight.new_zeros((1, attn.q_lora_rank))
+        if q_norm_release.can_use(q, q_norm.weight):
+            q_norm_release.k31_rmsnorm_release(q, q_norm.weight, q_norm.variance_epsilon)
+        kv = kv_norm.weight.new_zeros((1, attn.kv_lora_rank))
+        attn._kv_a_layernorm(kv)
+        if attn.use_output_gate:
+            output = kv.new_zeros((1, attn.attention_output_hidden_size))
+            k31_sigmoid_gate_mul(output, output)
+
+
+def prewarm_pp_indexer_topk(indexers: Iterable[DepIndexer]) -> None:
+    """Load the native prefill Top-K function used by one-key DSA windows."""
+    import torch
+
+    from ....ops.attention.indexer_topk_prefill import INDEX_TOPK, indexer_topk_prefill
+
+    for indexer in indexers:
+        if not indexer.use_fp4 and indexer.index_topk == INDEX_TOPK:
+            device = indexer.weights_proj.weight.device
+            if device.type == "cuda":
+                break
+    else:
+        return
+    logits = torch.zeros((1, 512), dtype=torch.float32, device=device)[:, :1]
+    starts = torch.zeros(1, dtype=torch.int32, device=device)
+    ends = torch.ones_like(starts)
+    indices = starts.new_empty((1, INDEX_TOPK))
+    indexer_topk_prefill(logits, starts, ends, indices, INDEX_TOPK)
+
+
+def prewarm_pp_mla_query() -> None:
+    """Load the aligned and ragged FP8 query launches before PP peers start exchanging packets."""
+    import torch
+
+    from ...kernels.attention.prefill_mla_query import write_prefill_mla_query
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    source = torch.zeros((16, 96, 192), dtype=torch.bfloat16, device=device)
+    weight = source.new_zeros((96, 512, 128))
+    positions = source.new_empty((16, 128, 576))
+    query = torch.empty_like(positions, dtype=torch.float8_e4m3fn)
+    for rows in (15, 16):
+        nope, pe = source[:rows].split((128, 64), dim=-1)
+        write_prefill_mla_query(nope, weight, pe, query[:rows], positions[:rows, :, 512:])
+
+
+def prewarm_pp_shared_situ(table: torch.Tensor, *, warm_bf16: bool) -> None:
+    """Load the shared experts' context SiTU kernels on their finalized table's device."""
+    import torch
+
+    from ....kernels.activation.situ_and_mul import situ_and_mul
+    from ....kernels.activation.situ_and_mul_mxfp8 import situ_and_mul_mxfp8
+
+    # Triton specializes on rows equal to one, alignment and the optional lookup table.
+    gate_up = table.new_zeros((144, 2 * 6144), dtype=torch.bfloat16)
+    for rows in (1, 16, 17):
+        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0)
+        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, table=table)
+    # Shared verification uses a separate block size. Its scale-padding flag
+    # depends on the final 128-row tile as well as the requested store mode.
+    for rows, pad in ((128, False), (129, False), (129, True), (144, True)):
+        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, zero_padding=pad)
+    if warm_bf16:
+        situ_and_mul(gate_up[:1], 4.0, 25.0)
+
+
+def prewarm_dep_markov(max_batch_size: Optional[int]) -> None:
+    """Load DSpark k5 sampler variants across reachable wide and partial batches."""
+    if max_batch_size is not None and max_batch_size < 23:
+        return
+
+    import torch
+
+    from ...kernels.spec.masked_markov import (
+        _LOCAL_BLOCK_V,
+        GREEDY_TEMPERATURE_THRESHOLD,
+        _masked_markov_local,
+        _PairExchange,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    vocab = 163840
+    upper = min(max_batch_size, 36) if max_batch_size is not None else 36
+    # Use a 2-element int64 buffer so step offsets cover both 16B-aligned
+    # (even batch / even step) and 8B-aligned (odd batch at odd step) pointers.
+    off_buf = torch.empty(2, dtype=torch.int64, device=device)
+    off_ptrs = (off_buf[:1], off_buf[1:2])
+
+    seen = set()
+    for batch in range(23, upper + 1):
+        layout = _PairExchange(None, 1, 0).layout(batch, vocab, device)
+        splits, chunk = layout.splits, layout.chunk
+        stats_stride = 4 * splits
+        # Only the full k5 batch specializes the loop stride. Other batches
+        # share a kernel when their alignment classes match.
+        fixed_chunk = chunk if batch == 32 else 0
+        for off_idx, offsets in enumerate(off_ptrs if batch % 2 else off_ptrs[:1]):
+            for dummy_slot in (32, 33):
+                sig = (
+                    fixed_chunk,
+                    chunk % 16 == 0,
+                    stats_stride % 16 == 0,
+                    off_idx,
+                    dummy_slot % 16 == 0,
+                )
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                _masked_markov_local.warmup(
+                    torch.float32,
+                    5 * vocab,
+                    torch.bfloat16,
+                    vocab,
+                    torch.float32,
+                    5 * vocab,
+                    torch.int64,
+                    vocab,
+                    chunk,
+                    torch.float32,
+                    torch.int64,
+                    offsets,
+                    GREEDY_TEMPERATURE_THRESHOLD,
+                    torch.float32,
+                    stats_stride,
+                    torch.float32,
+                    dummy_slot,
+                    BLOCK=_LOCAL_BLOCK_V,
+                    FIXED_CHUNK=fixed_chunk,
+                    num_warps=8,
+                    maxnreg=128 if fixed_chunk else 80,
+                    grid=(batch, splits),
+                )
+
+
+def prewarm_dep24_verify(max_batch_size: Optional[int]) -> None:
+    """Load the native-order K5 reductions for the reachable wide DEP24 batches."""
+    if max_batch_size is not None and max_batch_size < 34:
+        return
+
+    import torch
+
+    from ....ops.spec import exact_block_verify
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    drafts, vocab = 5, 163840
+    upper = min(max_batch_size, 36) if max_batch_size is not None else 36
+    slices = {
+        exact_block_verify._row_sum_slices(batch, drafts, vocab, device, wide_k5=True)
+        for batch in range(34, upper + 1)
+    }
+    slices.discard(0)
+    if not slices:
+        return
+
+    # Batch is a launch-grid dimension. One real row loads the same variants with
+    # the production probability strides and a small temporary allocation.
+    target = torch.full((1, drafts + 1, vocab), 1.0 / vocab, dtype=torch.float32, device=device)
+    draft = target.new_full((1, drafts, vocab), 1.0 / vocab)
+    tokens = torch.zeros((1, drafts), dtype=torch.int32, device=device)
+    # Native rejection sampling slices its int64 seed buffer at the first
+    # generation request and allocates a fresh, aligned int64 offset tensor.
+    seeds = torch.zeros(2, dtype=torch.int64, device=device)
+    offset = torch.zeros(1, dtype=torch.int64, device=device)
+    for count in sorted(slices):
+        for start in (0, 1):
+            exact_block_verify._prepare_from_partials(
+                tokens, draft, target, seeds[start : start + 1], offset, count
+            )
+
+
+def prewarm_packed_conv(*, launch: bool = True) -> int:
+    """Compile the request-count specializations and optionally load them on the current device."""
     import cuda.bindings.driver as cuda
     import torch
 
     from ....kernels.ssm import kda_packed_prefill_conv as conv
 
     device = torch.device("cuda", torch.cuda.current_device())
-    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+    current_stream = torch.cuda.current_stream(device)
+    stream = cuda.CUstream(current_stream.cuda_stream)
     count = 0
     with torch.cuda.device(device):
-        for tokens, requests, warps in packed_conv_variants():
-            key = (device, tokens, requests, warps)
+        variants = packed_conv_variants()
+        for requests, warps in variants:
+            key = (device, requests, warps)
             if key not in conv._kernels:
-                conv._kernels[key] = conv._compile(tokens, requests, warps, stream)
+                conv._kernels[key] = conv._compile(requests, warps, stream)
                 count += 1
+        if launch:
+            # TVM FFI initializes the device library on the first invocation. Use one
+            # live row per request before PP sends/receives can be in flight on this device.
+            n = PACKED_CONV_MAX_REQUESTS
+            src = torch.zeros((n, 4 * conv._DIM), dtype=torch.bfloat16, device=device)
+            weight = src.new_zeros((3 * conv._DIM, 4))
+            state = src.new_zeros((1, 3 * conv._DIM, 3))
+            starts = torch.arange(n + 1, dtype=torch.int32, device=device)
+            slots = torch.full((n,), -1, dtype=torch.int32, device=device)
+            has_init = torch.zeros(n, dtype=torch.bool, device=device)
+            outputs = [src.new_empty((n, conv._HEADS, 128)) for _ in range(3)]
+            for requests, warps in variants:
+                kernel = conv._kernels[(device, requests, warps)]
+                q, k, v = (out[:requests].unsqueeze(0) for out in outputs)
+                kernel(
+                    src[:requests],
+                    weight,
+                    state,
+                    starts[: requests + 1],
+                    slots[:requests],
+                    has_init[:requests],
+                    q,
+                    k,
+                    v,
+                    1,
+                    stream,
+                )
+            current_stream.synchronize()
     return count
 
 
@@ -269,21 +695,49 @@ def mxfp8_variants(
 
     pdl = mx.get_env_enable_pdl()
     out: Dict[Tuple[str, tuple], None] = {}
-    for n, k in sorted(shapes):
+    panels = mx.recorded_panel_shapes()
+    # When shared gate_up (12288, 7168) is panel-packed while KDA QKVG (49152, 7168) stays
+    # row-major, the four-peer KDA verify group still launches row-major (12288, 7168) shards.
+    keep_row_major_qkvg_shard = (49152, 7168) in shapes and (49152, 7168) not in panels
+    for n, k in sorted(shapes | panels):
         for m in range(1, mx.MAX_M + 1):
-            tactic = mx.select_lowm_tactic(m, n, k)
-            if isinstance(tactic, mx.Mxfp8MidMTactic):
-                out[("mid_quant", (k, mx._sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl))] = None
-                out[("mid", (n, k, tactic, pdl, False))] = None
+            base_tactic = mx.select_lowm_tactic(m, n, k)
+            tactics = [base_tactic]
+            sv_tactic = mx.select_shared_verify_tactic(m, n, k)
+            if sv_tactic is not None:
+                tactics.append(sv_tactic)
+            candidates = []
+            if (n, k) in panels:
+                candidates.extend(mx.panel_tactic(t, n, k) for t in tactics)
+                if (n, k) == (12288, 7168) and keep_row_major_qkvg_shard:
+                    candidates.append(base_tactic)
             else:
-                out[("low", (n, k, tactic, pdl, False))] = None
-    for n, k in sorted(prequantized):
+                candidates.extend(tactics)
+            for tactic in candidates:
+                if isinstance(tactic, mx.Mxfp8MidMTactic):
+                    out[("mid_quant", (k, mx._sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl))] = (
+                        None
+                    )
+                    out[("mid", (n, k, tactic, pdl, False))] = None
+                else:
+                    out[("low", (n, k, tactic, pdl, False))] = None
+    preq_shapes = set(prequantized)
+    if (7168, 6144) in shapes or (7168, 6144) in panels:
+        preq_shapes.add((7168, 6144))
+    for n, k in sorted(preq_shapes):
         for m in range(1, mx.MAX_M + 1):
             tactic = mx.select_preq_tactic(m, n, k)
+            if (n, k) in panels:
+                tactic = mx.panel_tactic(tactic, n, k)
             if isinstance(tactic, mx.Mxfp8MidMTactic):
                 out[("mid", (n, k, tactic, pdl, True))] = None
             else:
                 out[("low", (n, k, tactic, pdl, True))] = None
+            sv_tactic = mx.select_shared_verify_preq_tactic(m, n, k)
+            if sv_tactic is not None:
+                if (n, k) in panels:
+                    sv_tactic = mx.panel_tactic(sv_tactic, n, k)
+                out[("low", (n, k, sv_tactic, pdl, True))] = None
     return list(out)
 
 
@@ -337,6 +791,83 @@ def prewarm_flashinfer_ctx(shapes: Set[Tuple[int, int]]) -> int:
         del w, ws, act, act_scale
     torch.cuda.synchronize()
     return WATCH.before + WATCH.late - before
+
+
+def prewarm_pp_dspark_accept(draft_len: int, forced: float | None) -> None:
+    """Load both token dtypes for five-draft DSpark with fractional forced acceptance."""
+    if draft_len != 5 or forced is None or not 2.0 < forced < 3.0:
+        return
+
+    import torch
+
+    from tensorrt_llm._torch.speculative.fused_accept import fused_strict_accept
+    from tensorrt_llm._torch.speculative.interface import (
+        _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
+        _FORCE_ACCEPT_RNG_POOL_SIZE,
+        _FORCE_ACCEPT_RNG_SLOT_STRIDE,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    draft = torch.empty((0, draft_len), dtype=torch.int32, device=device)
+    # The fractional kernel increments its counter even on a context-only invocation.
+    pool = torch.zeros(_FORCE_ACCEPT_RNG_POOL_SIZE, dtype=torch.float32, device=device)
+    counter = torch.zeros(1, dtype=torch.int64, device=device)
+    force = (
+        3,
+        draft_len + 1,
+        forced - 2.0,
+        pool,
+        counter,
+        _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
+        _FORCE_ACCEPT_RNG_SLOT_STRIDE,
+        pool.numel(),
+    )
+    # The sampler returns int32 tokens for sampled rows and int64 for a gathered greedy argmax.
+    for dtype in (torch.int32, torch.int64):
+        target = torch.zeros(1, dtype=dtype, device=device)
+        fused_strict_accept(target, draft, num_contexts=1, batch_size=1, force=force)
+
+
+def prewarm_dep28_latent_up(device_index: int) -> None:
+    """Build the per-device weight prefetch kernel before B32 graph capture."""
+    from ...kernels.moe.latent_up_prefetch import compile_latent_up_prefetch
+
+    compile_latent_up_prefetch(device_index)
+
+
+def prewarm_dep28_attn_res(layer: int, block_size: int) -> bool:
+    """Compile the DEP28 k5 mix for this layer's snapshot count and residual inputs."""
+    import torch
+
+    from ....kernels.norm import rubin_attn_res_persistent_x as kernel
+
+    if (
+        not torch.cuda.is_available()
+        or not kernel._default_pdl()
+        or not kernel._full_sm103(torch.cuda.current_device())
+    ):
+        return False
+    if layer > 0:
+        # The pre-attention fold sees the previous layer's bank. The post-attention
+        # router sees the new snapshot and has no prefix addend at a block boundary.
+        before = 2 + (layer - 1) // block_size
+        after = 2 + layer // block_size
+        has_addend = layer % block_size != 0
+        kernel._compiled(before, True, True, False, False, True, True)
+        kernel._compiled(after, has_addend, False, True, False, True, True)
+        # Partial batches use the original grid for both persistent mixes at these depths.
+        if before >= 7:
+            kernel._compiled(before, True, True, False, False, True, False)
+        if after >= 7:
+            kernel._compiled(after, has_addend, False, True, False, True, False)
+    return True
+
+
+def prewarm_dep28_staged_gvr() -> None:
+    """Warm the shared DEP28 B28..B32 kernel even when full JIT prewarm is off."""
+    from ....kernels.attention.guarded_paged_topk import prewarm_staged_final_bin
+
+    prewarm_staged_final_bin()
 
 
 def prewarm_gvr_prefill() -> int:
@@ -458,6 +989,149 @@ def _record_builders() -> None:
         _RECORDERS.append((module, name, recorder, complete))
 
 
+def prewarm_qkvg_row_owners(min_rows: int, max_rows: int, *, panels: bool) -> None:
+    """Precompile the direct four-peer stores, whose output pitch is part of the key."""
+    from ....kernels.gemm import mxfp8_lowm_gemm as mx
+    from ..gemm.kda_verify_group import GROUP_SIZE, QKVG_OWNER_ROWS
+
+    n, k = 12288, 7168
+    for rows in QKVG_OWNER_ROWS:
+        if not min_rows <= rows <= max_rows:
+            continue
+        tactic = mx.select_lowm_tactic(GROUP_SIZE * rows, n, k)
+        if panels:
+            tactic = mx.panel_tactic(tactic, n, k)
+        assert isinstance(tactic, mx.Mxfp8MidMTactic) and tactic.split_k == 1
+        mx._compiled_mid_kernel(n, k, tactic, True, False, rows)
+
+
+def prewarm_narrow_dspark_swa(draft_model, page_size: int = 64) -> None:
+    """Compile the six-head (HPC=6, M=32) B5/B6 DSpark SWA Triton specialization at startup."""
+    import torch
+
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from ....ops.spec.k31_dspark_gqa_ops import (
+        DSPARK_SWA_MAX_WINDOW,
+        K31DSparkSwaScratch,
+        k31_dspark_swa_attn,
+        resolve_swa_tactic,
+    )
+
+    if (
+        draft_model is None
+        or not getattr(draft_model, "_k31_swa_attn_enabled", False)
+        or getattr(draft_model, "_swa_hpc_override", False)
+        or page_size <= 0
+        or (page_size & (page_size - 1)) != 0
+    ):
+        return
+    layers = getattr(getattr(draft_model, "model", None), "layers", None)
+    if not layers or len(layers) != 5:
+        return
+    attn = layers[0].self_attn
+    num_heads = getattr(attn, "num_heads", 0)
+    num_kv_heads = getattr(attn, "num_key_value_heads", 0)
+    head_dim = getattr(attn, "head_dim", 0)
+    if (num_heads, num_kv_heads, head_dim) != (96, 16, 64):
+        return
+    windows = []
+    for layer_idx in range(len(layers)):
+        _, window_size = draft_model._resolve_block_attention(layer_idx)
+        window_left = int(window_size[0])
+        if 0 <= window_left < DSPARK_SWA_MAX_WINDOW and window_left not in windows:
+            windows.append(window_left)
+    qualified = []
+    for window_left in windows:
+        hpc_v, m_pad, _, bn_v, tiles_v, nsplit, warps_v = resolve_swa_tactic(
+            num_heads, num_kv_heads, head_dim, 5, 5, window_left + 1
+        )
+        if (hpc_v, m_pad, bn_v, tiles_v, nsplit, warps_v) == (3, 16, 256, 1, 8, 4):
+            qualified.append((window_left, bn_v, tiles_v, nsplit, warps_v))
+    if not qualified:
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    has_qk_norm = bool(getattr(draft_model, "_has_qk_norm", False)) or all(
+        hasattr(layer.self_attn, "q_norm") and hasattr(layer.self_attn, "k_norm")
+        for layer in layers
+    )
+    norm_w = torch.ones((head_dim,), dtype=torch.bfloat16, device=device) if has_qk_norm else None
+    qkv = torch.zeros(
+        (5, (num_heads + 2 * num_kv_heads) * head_dim), dtype=torch.bfloat16, device=device
+    )
+    cos_sin = torch.zeros((16, head_dim), dtype=torch.float32, device=device)
+    positions = torch.arange(5, dtype=torch.int32, device=device)
+    kv_cache = torch.zeros(
+        (1, 2, num_kv_heads, page_size, head_dim), dtype=torch.bfloat16, device=device
+    )
+    seq_lens = torch.tensor([5], dtype=torch.int32, device=device)
+    block_pages = torch.full((5,), -1, dtype=torch.int32, device=device)
+    block_offsets = torch.arange(5, dtype=torch.int32, device=device)
+    out = torch.empty((5, num_heads, head_dim), dtype=torch.bfloat16, device=device)
+    max_nsplit = max(nsplit for _, _, _, nsplit, _ in qualified)
+    scratch = K31DSparkSwaScratch(1, num_heads, head_dim, max_nsplit, device, max_m=32)
+    use_pdl = get_env_enable_pdl()
+    # Cover both 16-aligned and non-16-aligned block_tables stride(0) / max_pages specializations.
+    for window_left, bn_v, tiles_v, _nsplit, warps_v in qualified:
+        for max_pages in (16, 2):
+            block_tables = torch.zeros((1, max_pages), dtype=torch.int32, device=device)
+            k31_dspark_swa_attn(
+                qkv,
+                norm_w,
+                norm_w,
+                cos_sin,
+                positions,
+                kv_cache,
+                block_tables,
+                seq_lens,
+                block_pages,
+                block_offsets,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                block_size=5,
+                window_left=window_left,
+                eps=1e-6,
+                k_eps=1e-6,
+                scale=head_dim**-0.5,
+                out=out,
+                scratch=scratch,
+                use_pdl=use_pdl,
+                block_n=bn_v,
+                tiles=tiles_v,
+                hpc=6,
+                num_warps=warps_v,
+            )
+
+
+def prewarm_dep24_wide_shared_verify(workspace, experts) -> None:
+    """Compile the guarded E4 expert and both local stage producers when frozen weights are ready."""
+    import torch
+
+    from ...kernels.moe import dep_nvfp4_stage as stage
+    from ...kernels.moe.dep_nvfp4_megamoe import precompile_workspace
+
+    bucket = workspace.wide_shared_bucket
+    buckets = (bucket,)
+    if workspace.wide_full_shared_bucket is not None:
+        buckets += (workspace.wide_full_shared_bucket,)
+    precompile_workspace(
+        workspace._replace(buckets=buckets, full_decode_bucket=None),
+        experts.mega_fc1_weight,
+        experts.mega_fc1_weight_sf,
+        experts.mega_fc2_weight,
+        experts.mega_fc2_weight_sf,
+        experts.fc1_alpha,
+        experts.fc2_alpha,
+        experts.fc1_norm_const,
+    )
+    id_type = stage.Int32 if bucket.topk_idx.dtype == torch.int32 else stage.Int64
+    for part in (stage._ROUTE_ONLY, stage._QUANT_ONLY):
+        stage._compiled_stage(
+            3584, stage._QUANT_ROWS, True, id_type, experts._padded_ep_size, part, False
+        )
+
+
 def prewarm_completions() -> int:
     """Build the completed keys of every recorded builder, then put the builders back."""
     count = 0
@@ -468,7 +1142,11 @@ def prewarm_completions() -> int:
                     builder = getattr(module, target)
                     builder = builder.fn if isinstance(builder, KeyRecorder) else builder
                     before = _cache_size(builder)
-                    builder(*args)
+                    try:
+                        builder(*args)
+                    except (RuntimeError, ValueError, TypeError) as error:
+                        logger.warning(f"[K31 prewarm] {target} key {args!r} failed ({error!r})")
+                        continue
                     count += _cache_size(builder) - before
     finally:
         for module, name, recorder, _ in _RECORDERS:

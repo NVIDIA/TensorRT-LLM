@@ -79,7 +79,16 @@ def reset_recurrent_state_rows(
     if conv_states is not None and conv_states.stride(0) < conv_state_size:
         raise ValueError("convolution state rows must not overlap")
 
-    block_size = 8192 if large_context else 256
+    # Reset work follows the FP32 state-row size, independent of the prompt length.
+    large_tiles = large_context or (
+        num_requests <= 5
+        and conv_states is None
+        and recurrent_states.shape[1:] == (96, 128, 128)
+        and recurrent_states.dtype == torch.float32
+        and recurrent_states.is_cuda
+        and torch.cuda.get_device_capability(recurrent_states.device) == (10, 3)
+    )
+    block_size = 8192 if large_tiles else 256
     grid = (
         num_requests,
         triton.cdiv(max(recurrent_state_size, conv_state_size), block_size),

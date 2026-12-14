@@ -39,6 +39,7 @@ def _masked_markov_local(
     zero_row,
     dummy_slot,
     BLOCK: tl.constexpr,
+    FIXED_CHUNK: tl.constexpr,
 ):
     req = tl.program_id(0)
     pad = tl.load(slots + req) == dummy_slot
@@ -51,7 +52,7 @@ def _masked_markov_local(
         out_stride,
         slots,
         vocab,
-        chunk,
+        FIXED_CHUNK if FIXED_CHUNK else chunk,
         temperatures,
         seed,
         offset,
@@ -82,6 +83,18 @@ def masked_markov_chain(
     # Preserve the full-vocabulary sampler's split boundaries and FP32 reduction tree.
     layout = _PairExchange(None, 1, 0).layout(batch, vocab, device)
     splits, chunk = layout.splits, layout.chunk
+    # The full k5 batch has eight equal splits. A static loop stride keeps the
+    # running Gumbel winners and softmax statistics in registers.
+    fixed_chunk = (
+        chunk
+        if (batch, steps, vocab) == (32, 5, 163840)
+        and slots.dtype == torch.int64
+        and w2.dtype == torch.bfloat16
+        and rank == 512
+        and w2.is_contiguous()
+        and not w2.requires_grad
+        else 0
+    )
     zero_row = logits.new_zeros(vocab)
     embedding = w1.new_empty((batch, rank))
     stats = logits.new_empty((batch, 4 * splits))
@@ -105,7 +118,17 @@ def masked_markov_chain(
         num_warps=4,
     )
     for step in range(steps):
-        bias = F.linear(embedding, w2)
+        if fixed_chunk:
+            # Group 128 adjacent vocabulary rows per GEMM and share the embedding.
+            groups = vocab // 128
+            bias = w2.new_empty((batch, vocab))
+            torch.bmm(
+                embedding.expand(groups, -1, -1),
+                w2.view(groups, 128, rank).transpose(1, 2),
+                out=bias.view(batch, groups, 128).transpose(0, 1),
+            )
+        else:
+            bias = F.linear(embedding, w2)
         base = logits[:, step]
         proposal = probs[:, step]
         _masked_markov_local[(batch, splits)](
@@ -128,7 +151,8 @@ def masked_markov_chain(
             dummy_slot,
             BLOCK=_LOCAL_BLOCK_V,
             num_warps=8,
-            maxnreg=80,
+            FIXED_CHUNK=fixed_chunk,
+            maxnreg=128 if fixed_chunk else 80,
         )
         _markov_sample_reduce_kernel[(batch,)](
             stats,

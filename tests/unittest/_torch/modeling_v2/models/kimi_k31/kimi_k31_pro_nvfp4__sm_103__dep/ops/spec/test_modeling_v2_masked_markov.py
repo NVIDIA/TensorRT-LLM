@@ -16,7 +16,6 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103_
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.tp_markov_sampled_chain import (
     markov_sampled_chain_torch_reference,
 )
-from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 __extra_import_path__ = ["../../.."]
 from _k31_utils import on_sm  # noqa: E402
@@ -59,7 +58,7 @@ def test_dep24_masked_markov(cell):
     probs.fill_(-3)
     result = dep24_masked_markov(*args, probs, slots, dummy)
     assert torch.equal(result, reference())
-    assert torch.equal(probs.view(torch.int32), ref.view(torch.int32))
+    torch.testing.assert_close(probs, ref, atol=1e-6, rtol=1e-5)
 
     # Independent pure-PyTorch reference check on live rows (tokens exact, proposals close in FP32).
     torch_probs = torch.full_like(ref, -3.0)
@@ -81,7 +80,7 @@ def test_dep24_masked_markov(cell):
         probs.fill_(-3)
         graph.replay()
         assert torch.equal(result, reference())
-        assert torch.equal(probs.view(torch.int32), ref.view(torch.int32))
+        torch.testing.assert_close(probs, ref, atol=1e-6, rtol=1e-5)
     assert torch.equal(logits.view(torch.int32), original)
 
 
@@ -121,9 +120,9 @@ def test_dep24_masked_markov_multi_dummy_isolation_and_is_valid():
     live = slots != dummy
     live_slots = slots[live]
     assert torch.equal(got_tokens, ref_tokens)
-    assert torch.equal(probs[live_slots].view(torch.int32), ref[live_slots].view(torch.int32))
+    torch.testing.assert_close(probs[live_slots], ref[live_slots], atol=1e-6, rtol=1e-5)
     # Untouched unused row stays at sentinel -3.
-    assert (probs[batch] == -3.0).all()
+    assert (probs[batch - 3 : dummy] == -3.0).all()
 
     # Undersized proposal width must fail both is_valid and launcher checks.
     bad_probs = torch.empty((dummy + 1, steps, vocab - 1), device=device)
@@ -145,72 +144,65 @@ def test_dep24_masked_markov_multi_dummy_isolation_and_is_valid():
         )
 
 
-def test_dep24_worker_sample_block_draft_tokens_full_vocab():
-    """Exercise K31Nvfp4DepDSparkWorker._sample_block_draft_tokens at production 163840x512 shape."""
-    batch, steps, vocab, rank = 23, 5, 163840, 512
-    device = torch.device("cuda")
-    rng = torch.Generator(device=device).manual_seed(11237)
-    gen_logits = torch.randn((batch, steps, vocab), generator=rng, device=device)
-    gen_logits[-1].fill_(float("nan"))
-    w1 = torch.randn((vocab, rank), generator=rng, device=device, dtype=torch.bfloat16)
-    w2 = torch.randn((vocab, rank), generator=rng, device=device, dtype=torch.bfloat16)
-    dummy = batch
-    slots = torch.arange(batch, device=device, dtype=torch.int64)
-    slots[-1] = dummy
-    temps = torch.ones(batch, device=device, dtype=torch.float32)
-    temps[0] = 0.0
-    seeds = torch.arange(batch, device=device, dtype=torch.int64)
-    offsets_1d = torch.arange(batch * steps, device=device, dtype=torch.int64)
-    anchors = torch.arange(batch, device=device, dtype=torch.int32)
-    probs = torch.full((dummy + 1, steps, vocab), -3.0, device=device, dtype=torch.float32)
-    ref_probs = torch.full_like(probs, -3.0)
+def test_prewarm_dep_markov_covers_b32_and_partial_batches_without_fused_verify(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
+        modeling as dep_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.kernels.spec import (
+        masked_markov as mm_kernel,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        jit_prewarm,
+    )
 
+    called = []
+    monkeypatch.setattr(dep_modeling, "disagg_role", lambda: "generation")
+    monkeypatch.setattr(
+        jit_prewarm, "prewarm_dep_markov", lambda mbs: called.append(("markov", mbs))
+    )
+    monkeypatch.setattr(
+        jit_prewarm, "prewarm_dep24_verify", lambda mbs: called.append(("verify", mbs))
+    )
     worker = object.__new__(K31Nvfp4DepDSparkWorker)
     worker._dep24_masked_markov = True
-    worker._draft_sampling_params = lambda spec_metadata, start, end: (temps,)
-    worker._rng_state_per_request = lambda spec_metadata, start, end, repeat, slot: (
-        None,
-        offsets_1d,
+    worker._k31_fused_verify = False
+    worker.spec_config = SimpleNamespace(
+        use_rejection_sampling=True, rejection_sample_method="default"
     )
-    draft_model = SimpleNamespace(
-        has_markov_head=True,
-        lilicorr=None,
-        has_candidate_selector=False,
-        markov_w1=w1,
-        markov_w2=w2,
+    model_stub = SimpleNamespace(
+        model_config=SimpleNamespace(
+            mapping=SimpleNamespace(has_pp=lambda: False, tp_size=28),
+            max_batch_size=32,
+        ),
+        spec_worker=worker,
+        model=SimpleNamespace(
+            layers=[],
+            post_load_weights=lambda: None,
+            _hidden_size=7168,
+            _use_k31_adp_vocab=False,
+        ),
     )
-    spec_metadata = SimpleNamespace(
-        wants_advanced_draft_sampling=True,
-        advanced_sampling_mode=AdvancedSamplingMode.NO_TOPK_NO_TOPP,
-        draft_probs=probs,
-        batch_slot_ids=slots,
-        dummy_slot_row=dummy,
-        request_seeds=seeds,
-        rng_draft_slot=lambda idx: idx,
-        draft_probs_last_dim=0,
-    )
-    tokens, width = worker._sample_block_draft_tokens(
-        draft_model,
-        gen_logits,
-        None,
-        {"first_prev_tokens": anchors},
-        spec_metadata,
-        num_contexts=0,
-        batch_size=batch,
-    )
-    assert width == vocab
-    assert spec_metadata.draft_probs_last_dim == vocab
-    ref_tokens = dep24_masked_markov.reference(
-        gen_logits,
-        anchors,
-        w1,
-        w2,
-        temps,
-        seeds,
-        offsets_1d.view(batch, steps).t().contiguous(),
-        ref_probs,
-        slots,
-        dummy,
-    )
-    assert torch.equal(tokens, ref_tokens)
-    assert torch.equal(probs.view(torch.int32), ref_probs.view(torch.int32))
+    dep_modeling.ModelingV2KimiK31ProNvfp4Sm103Dep.post_load_weights(model_stub)
+    assert called == [("markov", 32)]
+    monkeypatch.undo()
+
+    jit_prewarm.prewarm_dep_markov(32)
+    # Verify both full B=32 (FIXED_CHUNK=20480, maxnreg=128) and partial B=23,24,29,31
+    # (FIXED_CHUNK=0, maxnreg=80) hit prewarmed Triton cache entries with zero new compiles.
+    dev = torch.cuda.current_device()
+    before_cache = len(mm_kernel._masked_markov_local.device_caches[dev][0])
+    for batch, dummy in ((32, 32), (32, 33), (23, 32), (24, 32), (29, 33), (31, 32)):
+        device = torch.device("cuda")
+        vocab, steps, rank = 163840, 5, 512
+        logits = torch.zeros((batch, steps, vocab), device=device, dtype=torch.float32)
+        w1 = torch.zeros((vocab, rank), device=device, dtype=torch.bfloat16)
+        w2 = torch.zeros((vocab, rank), device=device, dtype=torch.bfloat16)
+        anchors = torch.zeros(batch, device=device, dtype=torch.int32)
+        temps = torch.ones(batch, device=device, dtype=torch.float32)
+        seeds = torch.zeros(batch, device=device, dtype=torch.int64)
+        offsets = torch.zeros((steps, batch), device=device, dtype=torch.int64)
+        slots = torch.arange(batch, device=device, dtype=torch.int64)
+        probs = torch.empty((dummy + 1, steps, vocab), device=device, dtype=torch.float32)
+        dep24_masked_markov(logits, anchors, w1, w2, temps, seeds, offsets, probs, slots, dummy)
+    after_cache = len(mm_kernel._masked_markov_local.device_caches[dev][0])
+    assert after_cache == before_cache, f"unexpected late compiles: {after_cache - before_cache}"

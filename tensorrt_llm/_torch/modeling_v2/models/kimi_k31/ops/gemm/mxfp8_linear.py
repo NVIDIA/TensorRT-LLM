@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.activation.situ_and_mul_mxfp8 import (
     situ_and_mul_mxfp8,
 )
@@ -71,9 +72,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.mxfp8_lowm_gemm import (
         can_run_mxfp8_lowm,
         can_run_mxfp8_preq,
+        clear_mxfp8_weight_panels,
+        is_weight_panels,
         mxfp8_lowm_enabled,
         run_mxfp8_lowm_gemm,
         run_mxfp8_lowm_prequantized,
+        select_shared_verify_preq_tactic,
+        select_shared_verify_tactic,
+        unpack_mxfp8_weight_panels,
     )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.mxfp8_quantize_r128c4 import (
         mxfp8_quantize_r128c4,
@@ -231,6 +237,8 @@ def mxfp8_gemm_prequantized(
             return run_mxfp8_lowm_prequantized(act, act_scale, weight, weight_scale)
         from tensorrt_llm._torch.autotuner import AutoTuner
 
+        if IS_CUTLASS_DSL_AVAILABLE:
+            weight = unpack_mxfp8_weight_panels(weight)
         tuning = not torch.compiler.is_compiling() and AutoTuner.get().is_tuning_mode
         if not tuning:
             fi_out = _run_flashinfer_ctx_gemm(act, act_scale, weight, weight_scale)
@@ -245,7 +253,9 @@ def mxfp8_gemm_prequantized(
     return rubin_mxfp8_gemm(act, weight, act_scale, weight_scale)
 
 
-def mxfp8_project(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def mxfp8_project(
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, *, shared_verify: bool = False
+) -> torch.Tensor:
     """``x @ weight.T`` over the leading dims of ``x`` for an E4M3 weight and its R128c4 scales."""
     rows = x.reshape(-1, x.shape[-1])
     if rows.shape[0] == 0:
@@ -257,7 +267,12 @@ def mxfp8_project(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) ->
             and not torch.compiler.is_compiling()
             and can_run_mxfp8_lowm(rows_c, weight, scale)
         ):
-            out = run_mxfp8_lowm_gemm(rows_c, weight, scale)
+            tactic = (
+                select_shared_verify_tactic(rows_c.shape[0], *weight.shape)
+                if shared_verify
+                else None
+            )
+            out = run_mxfp8_lowm_gemm(rows_c, weight, scale, tactic=tactic)
         else:
             act, act_scale = mxfp8_quantize_activation(rows_c)
             out = mxfp8_gemm_prequantized(act, act_scale, weight, scale)
@@ -275,7 +290,8 @@ def merge_mxfp8_projection_weights(
     Each module's ``weight.data`` is repointed to its row slice of the fused E4M3 tensor, and the
     stacked scales are relaid to flat R128c4 order.
     """
-    weights = [module.weight.data.view(torch.uint8) for module in modules]
+    # A partial refit can leave some of the previous fused tensor's slices in panel order.
+    weights = [module.row_major_weight().view(torch.uint8) for module in modules]
     scales = [module.weight_scale.data for module in modules]
     padding = (-sum(weight.shape[0] for weight in weights)) % pad_rows_to
     if padding:
@@ -286,6 +302,8 @@ def merge_mxfp8_projection_weights(
     for module in modules:
         rows = module.weight.shape[0]
         module.weight.data = fused[offset : offset + rows]
+        if IS_CUTLASS_DSL_AVAILABLE:
+            clear_mxfp8_weight_panels(module.weight)
         offset += rows
     if fused.is_cuda and not torch.cuda.is_current_stream_capturing():
         _alpha(fused.device)
@@ -343,6 +361,34 @@ class K31Mxfp8Linear(nn.Module):
         )
         self.swizzled_scale: Optional[torch.Tensor] = None
 
+    def row_major_weight(self) -> torch.Tensor:
+        """Return the checkpoint layout, including for a slice of a fused projection."""
+        if IS_CUTLASS_DSL_AVAILABLE:
+            return unpack_mxfp8_weight_panels(self.weight)
+        return self.weight
+
+    def invalidate_weights(self) -> None:
+        """Discard derived state before copying a new row-major weight."""
+        if IS_CUTLASS_DSL_AVAILABLE:
+            clear_mxfp8_weight_panels(self.weight)
+        self.swizzled_scale = None
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if IS_CUTLASS_DSL_AVAILABLE and is_weight_panels(self.weight):
+            destination[prefix + "weight"] = self.row_major_weight()
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        if prefix + "weight" in state_dict:
+            self.invalidate_weights()
+        elif prefix + "weight_scale" in state_dict:
+            self.swizzled_scale = None
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def finalize_weights(self) -> None:
         """Relay the loaded row-major scales to the GEMM's R128c4 order on the weight's device."""
         if self.out_features % MXFP8_N_MULTIPLE:
@@ -371,6 +417,8 @@ class K31Mxfp8SituMLP(nn.Module):
     """
 
     _mxfp8_lowm: bool = True
+    _situ_pdl: Optional[bool] = None
+    _shared_verify: bool = False
     _shared_front_fold: bool = True
     _bf16_decode_max_rows: int = 0
 
@@ -425,6 +473,7 @@ class K31Mxfp8SituMLP(nn.Module):
         #   for M <= 256 (decode/verify) while keeping M > 256 (prefill) on MXFP8. Set
         #   TRTLLM_K31_NV_TEP_SHARED_BF16_MAX_ROWS=0 at load time to revert to MXFP8 for bisection.
         self._mxfp8_lowm = mxfp8_lowm_enabled()
+        self._situ_pdl = get_env_enable_pdl()
         self._shared_front_fold = mxfp8_shared_front_fold_enabled()
         raw_bf16_rows = os.environ.get("TRTLLM_K31_NV_TEP_SHARED_BF16_MAX_ROWS", "").strip()
         self._bf16_decode_max_rows = (
@@ -490,7 +539,7 @@ class K31Mxfp8SituMLP(nn.Module):
         if k_down == 768:
             return m >= 33
         if k_down == 6144:
-            return m >= 64
+            return m >= 64 or (self._shared_verify and m in range(18, 61, 6))
         return m >= 33
 
     def activation(self, gate_up: torch.Tensor) -> torch.Tensor:
@@ -536,7 +585,12 @@ class K31Mxfp8SituMLP(nn.Module):
             if self.down_proj.all_reduce is not None and reduce:
                 out = allreduce_module(out, self.down_proj.all_reduce, FUSION_NONE, None, None)
             return out
-        gate_up = mxfp8_project(rows, self.gate_up_proj.weight, self.gate_up_proj.swizzled_scale)
+        gate_up = mxfp8_project(
+            rows,
+            self.gate_up_proj.weight,
+            self.gate_up_proj.swizzled_scale,
+            shared_verify=self._shared_verify,
+        )
         if (
             get_sm_version() == 103
             and IS_CUTLASS_DSL_AVAILABLE
@@ -555,18 +609,35 @@ class K31Mxfp8SituMLP(nn.Module):
                     gate_up,
                     self.beta,
                     self.linear_beta,
-                    zero_padding=(m % 64 != 0),
+                    zero_padding=False,
+                    use_pdl=self._situ_pdl,
                     d_pad=d_pad,
                 )
-                out = run_mxfp8_lowm_prequantized(xq, xs, down_w, self.down_proj.swizzled_scale)
+                preq_tactic = (
+                    select_shared_verify_preq_tactic(
+                        m, self.down_proj.out_features, self.down_proj.in_features
+                    )
+                    if self._shared_verify and self._down_weight_padded is None
+                    else None
+                )
+                out = run_mxfp8_lowm_prequantized(
+                    xq, xs, down_w, self.down_proj.swizzled_scale, tactic=preq_tactic
+                )
             elif m > MXFP8_LOWM_MAX_M and self.down_proj.in_features % 128 == 0:
-                xq, xs = situ_and_mul_mxfp8(gate_up, self.beta, self.linear_beta, zero_padding=True)
+                xq, xs = situ_and_mul_mxfp8(
+                    gate_up, self.beta, self.linear_beta, zero_padding=True, use_pdl=self._situ_pdl
+                )
                 out = mxfp8_gemm_prequantized(
                     xq, xs, self.down_proj.weight, self.down_proj.swizzled_scale
                 )
             else:
                 act = situ_and_mul(gate_up, self.beta, self.linear_beta)
-                out = mxfp8_project(act, self.down_proj.weight, self.down_proj.swizzled_scale)
+                out = mxfp8_project(
+                    act,
+                    self.down_proj.weight,
+                    self.down_proj.swizzled_scale,
+                    shared_verify=self._shared_verify,
+                )
         else:
             act = situ_and_mul(gate_up, self.beta, self.linear_beta)
             out = mxfp8_project(act, self.down_proj.weight, self.down_proj.swizzled_scale)

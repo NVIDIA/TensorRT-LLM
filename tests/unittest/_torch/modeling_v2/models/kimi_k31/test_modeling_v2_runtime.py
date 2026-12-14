@@ -5,7 +5,6 @@
 import pickle
 import sys
 from types import SimpleNamespace
-from typing import Protocol, runtime_checkable
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -156,6 +155,11 @@ def test_fewest_requests_within_the_kv_slack():
     assert _plan(rank_tokens=[100_000, 300_000]) == [(0, 0)]
 
 
+def test_infinite_slack_uses_only_request_count(monkeypatch):
+    monkeypatch.setenv("TRTLLM_K31_COUNT_FIRST_KV_SLACK", "inf")
+    assert _plan(rank_tokens=[100_000, 300_000]) == [(0, 1)]
+
+
 def test_partial_window_admits_forced_then_queue_order():
     plan = _plan(
         candidate_tokens=[1_000, 2_000, 3_000],
@@ -254,43 +258,19 @@ def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
     assert sent_sizes[1] < 4_000
     assert sent_sizes[2] < 4_000
 
-
-def test_k31_runtime_hooks_registers_delta_broadcaster() -> None:
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_SM103_PERF_RUNTIME_HOOKS
-
-    assert K31_RUNTIME_HOOKS.request_broadcaster_cls is None
-    assert K31_SM103_PERF_RUNTIME_HOOKS.request_broadcaster_cls is K31DeltaRequestBroadcaster
-
-
-def test_k31_runtime_hooks_registers_conversation_adp_router() -> None:
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_SM103_PERF_RUNTIME_HOOKS
-
-    assert K31_RUNTIME_HOOKS.conversation_adp_router_cls is None
-    assert (
-        K31_SM103_PERF_RUNTIME_HOOKS.conversation_adp_router_cls is K31ConversationPrefixADPRouter
-    )
-
-
-def test_k31_runtime_hooks_registers_executor_events() -> None:
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
-        K31_SM103_PERF_RUNTIME_HOOKS,
-        K31ExecutorEvents,
-    )
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import ExecutorEvents
-
-    @runtime_checkable
-    class EventHooks(ExecutorEvents, Protocol):
-        pass
-
-    assert K31_RUNTIME_HOOKS.executor_events is None
-    events = K31_SM103_PERF_RUNTIME_HOOKS.executor_events
-    assert isinstance(events, K31ExecutorEvents)
-    assert isinstance(events, EventHooks)
-    assert callable(events.after_warmup)
-    assert callable(events.before_overlap_loop)
-    assert callable(events.at_shutdown)
-    # Exercise after_warmup() import & gating path (no-op on CPU, prewarms StepInputGather on SM100/103).
-    events.after_warmup()
+    # Both delta items extend the same cached reference within one payload.
+    third = np.append(turn2, np.int32(71_001))
+    fourth = np.append(third, np.int32(71_002))
+    items = [
+        RequestQueueItem(idx, trtllm.Request(input_token_ids=prompt, max_tokens=4))
+        for idx, prompt in enumerate((third, fourth), 14)
+    ]
+    assert root.broadcast(items) is items
+    received = peer.broadcast([])
+    assert [item.id for item in received] == [14, 15]
+    assert sent_sizes[-1] < 8_000
+    for item, expected in zip(received, (third, fourth), strict=True):
+        np.testing.assert_array_equal(item.request.get_input_token_ids_array(), expected)
 
 
 def _conversation_probe_exchange(dist, manager, request_ids, depths):

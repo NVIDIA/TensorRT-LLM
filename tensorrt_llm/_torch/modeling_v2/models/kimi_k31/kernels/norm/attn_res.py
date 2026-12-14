@@ -79,8 +79,6 @@ MIN_CANDIDATES, MAX_CANDIDATES = 2, 12
 #: ``bf16(residual + bf16(routed + shared))`` (the MoE residual update).
 ADD_NONE, ADD_PREFIX, ADD_MOE = 0, 1, 2
 
-#: Programmatic dependent launch unless TRTLLM_ENABLE_PDL=0 (the stack-wide switch).
-_USE_PDL = get_env_enable_pdl()
 #: Early trigger row limit (0: never; the Kimi K3.1 attention-TP decode servers set it at model build): calls
 #: of at most that many rows release the dependent grid right after ``griddepcontrol.wait`` instead
 #: of after the last store, so the next kernel (a decode projection or the MoE head) can become resident and stream
@@ -152,8 +150,19 @@ def attn_res_lamport_multigroup_enabled() -> bool:
 
 
 @functools.cache
+def _default_pdl() -> bool:
+    return get_env_enable_pdl()
+
+
+@functools.cache
 def _is_sm103(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 3)
+
+
+@functools.cache
+def _supports_verify_register_cap(device_index: int) -> bool:
+    properties = torch.cuda.get_device_properties(device_index)
+    return (properties.major, properties.minor, properties.multi_processor_count) == (10, 3, 152)
 
 
 def lamport_finish_groups(
@@ -328,6 +337,18 @@ def _bar_sync(barrier_id: int, num_threads: int, *, loc=None, ip=None):
 @dsl_user_op
 def _bar_arrive(barrier_id: int, num_threads: int, *, loc=None, ip=None):
     _asm_se(None, [], f"bar.arrive {barrier_id}, {num_threads};", "", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _sts_f32(addr, value, *, loc=None, ip=None):
+    _asm_se(
+        None,
+        [_iv(addr, loc=loc, ip=ip), _fv(value, loc=loc, ip=ip)],
+        "st.shared.f32 [$0], $1;",
+        "r,f",
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -844,6 +865,65 @@ def _reduce_multigroup_v4(
 # ---------------------------------------------------------------------------
 
 
+@cute.jit
+def _snapshot_weights(
+    lane, snap_smem, mbar_smem, eps, k: cutlass.Constexpr, parts: cutlass.Constexpr
+):
+    """Return the snapshot maximum, partition sum, and this lane's softmax weight."""
+    nvals = 2 * k
+    _mbar_wait_cluster(mbar_smem)
+
+    # Snapshot totals (lane n < k), logits and the snapshot part of the softmax.
+    logit = _neg_flt_max()
+    if lane < k:
+        tot_sq = _zero_f32()
+        tot_dot = _zero_f32()
+        for j in cutlass.range_constexpr(parts):
+            tot_sq = _add(tot_sq, _lds_f32(snap_smem + (j * nvals + 2 * lane) * 4))
+            tot_dot = _add(tot_dot, _lds_f32(snap_smem + (j * nvals + 2 * lane + 1) * 4))
+        logit = _mul_ftz(tot_dot, _rsigma(tot_sq, eps))
+    snap_max = _warp_max(logit)
+    weight = _zero_f32()
+    if lane < k:
+        weight = _ex2_scaled(_add(logit, -snap_max))
+    snap_sum = _warp_sum(weight)
+    return snap_max, snap_sum, weight
+
+
+@cute.jit
+def _prefix_weights(lane, last_smem, mbar_smem, eps, snap_max, snap_sum, parts: cutlass.Constexpr):
+    """Combine the new prefix logit with the snapshot partition."""
+    _mbar_wait_cluster(mbar_smem + 8)
+    part_sq = _zero_f32()
+    part_dot = _zero_f32()
+    if lane < parts:
+        part_sq = _lds_f32(last_smem + lane * 8)
+        part_dot = _lds_f32(last_smem + lane * 8 + 4)
+    tot = _warp_transpose_sum([part_sq, part_dot], lane)
+    tot_sq = _shfl_idx(tot, 0)
+    tot_dot = _shfl_idx(tot, 16)
+    last_logit = _mul_ftz(tot_dot, _rsigma(tot_sq, eps))
+
+    # Softmax over all candidates: p_n = exp(logit_n - m_s) * a / den, p_last = b / den.
+    new_max = _max_ftz(snap_max, last_logit)
+    a = _ex2_scaled(_add(snap_max, -new_max))
+    b = _ex2_scaled(_add(last_logit, -new_max))
+    inv = _rcp_ftz(_fma(snap_sum, a, b))
+    scale = _mul_ftz(a, inv)
+    p_last = _mul_ftz(b, inv)
+    return scale, p_last
+
+
+@cute.jit
+def _mixed_rms(lane, outsq_smem, mbar_smem, out_eps, parts: cutlass.Constexpr):
+    _mbar_wait_cluster(mbar_smem + 16)
+    part = _zero_f32()
+    if lane < parts:
+        part = _lds_f32(outsq_smem + lane * 4)
+    out_rs = _rsigma(_warp_sum(part), out_eps)
+    return out_rs
+
+
 class AttnResFastKernel:
     """Vectorized variant: a cluster of ``c`` CTAs per token, one 16-byte vector per thread.
 
@@ -878,6 +958,8 @@ class AttnResFastKernel:
         mx_out: bool = False,
         wide_output: bool = False,
         projection_is_prefix: bool = False,
+        publish_weights: bool = False,
+        compact_verify: bool = False,
     ):
         if not MIN_CANDIDATES <= num_candidates <= MAX_CANDIDATES:
             raise ValueError(f"num_candidates={num_candidates} not in [2, 12]")
@@ -951,6 +1033,7 @@ class AttnResFastKernel:
         self.early_trigger = (early_trigger or self.pre_poll_trigger) and use_pdl
         self.write_pre_norm = write_pre_norm
         self.wide_output = wide_output
+        self.publish_weights = publish_weights
         # MXFP8 copy of the output (E4M3 codes + UE8M0 scales of every 32 elements, the mid-M MXFP8
         # GEMM's activation layout, the bits of its Mxfp8MidQuantKernel). Its three addresses travel in
         # the Lamport / pre-norm arguments, which this variant does not use.
@@ -959,6 +1042,8 @@ class AttnResFastKernel:
         ):
             raise ValueError("mx_out excludes the Lamport addend and the pre-norm output")
         self.mx_out = mx_out
+        self.defer_operand_loads = compact_verify
+        self.buffered_snapshots = 2 if compact_verify and num_candidates == 6 else 0
         self.n = num_candidates
         self.k = num_candidates - 1
         self.c = cluster
@@ -983,7 +1068,7 @@ class AttnResFastKernel:
             self.helper_threads = 0
             self.threads = self.g_threads
             self.slots_per_group = finish_world
-            self.raw_smem_words = 0
+            self.raw_smem_words = self.g_threads * 4 * self.buffered_snapshots
         # Snapshot statistics (sq, dot) per warp, padded to a power of two for the transpose sum.
         self.nvals = 2 * self.k
         self.width = 1 << (self.nvals - 1).bit_length()
@@ -1011,18 +1096,18 @@ class AttnResFastKernel:
         stream: cuda.CUstream,
     ):
         parts, nvals = self.parts, self.nvals
-        if cutlass.const_expr(self.poll_groups > 1):
+        if cutlass.const_expr(self.raw_smem_words > 0):
             raw_words = self.raw_smem_words
 
             @cute.struct
-            class SharedStorageMG:
+            class SharedStorageWithRaw:
                 snap: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, parts * nvals], 16]
                 last: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, parts * 2], 16]
                 outsq: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, parts], 16]
                 mbar: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 4], 16]
                 raw: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, raw_words], 16]
 
-            self.shared_storage = SharedStorageMG
+            self.shared_storage = SharedStorageWithRaw
         else:
 
             @cute.struct
@@ -1091,7 +1176,7 @@ class AttnResFastKernel:
         outsq_smem = storage.outsq.data_ptr().toint()
         mbar_smem = storage.mbar.data_ptr().toint()
         raw_smem = Int32(0)
-        if cutlass.const_expr(self.poll_groups > 1):
+        if cutlass.const_expr(self.raw_smem_words > 0):
             raw_smem = storage.raw.data_ptr().toint()
 
         token = bidx // c
@@ -1267,16 +1352,24 @@ class AttnResFastKernel:
         # ---- prologue: everything that does not depend on the previous grid ----
         res_w = unpack(load(res_addr + col, True))
         rms_w = unpack(load(rms_addr + col, True))
-        out_w = load(out_w_addr + col, True)
+        out_w = []
+        if cutlass.const_expr(not self.defer_operand_loads):
+            out_w = load(out_w_addr + col, True)
         plane = Int64(m) * (HIDDEN_SIZE * 2)
         snaps = [load(block_addr + plane * n + row + col, True) for n in range(k)]
         prefix = []
-        if cutlass.const_expr(self.add_mode != ADD_NONE and not self.projection_is_prefix):
+        if cutlass.const_expr(
+            self.add_mode != ADD_NONE
+            and not self.projection_is_prefix
+            and not self.defer_operand_loads
+        ):
             prefix = load(layer_addr + row + col, True)
         q = [_mul_ftz(res_w[e], rms_w[e]) for e in range(8)]
 
         stats = []
         for n in cutlass.range_constexpr(k):
+            if cutlass.const_expr(n < self.buffered_snapshots):
+                _sts_v4_b32(raw_smem + (n * self.g_threads + tidx) * 16, *snaps[n])
             s_f = unpack(snaps[n])
             sq = _zero_f32()
             dot = _zero_f32()
@@ -1305,26 +1398,35 @@ class AttnResFastKernel:
             if pair_idx < k:
                 for step in cutlass.range_constexpr(c // pair_lanes):
                     _st_async_v2_f32(slot, sub2 + step * pair_lanes, mbar_smem, pair_sq, pair_dot)
-        _mbar_wait_cluster(mbar_smem)
-
-        # Snapshot totals (lane n < k), logits and the snapshot part of the softmax.
-        logit = _neg_flt_max()
-        if lane < k:
-            tot_sq = _zero_f32()
-            tot_dot = _zero_f32()
-            for j in cutlass.range_constexpr(parts):
-                tot_sq = _add(tot_sq, _lds_f32(snap_smem + (j * nvals + 2 * lane) * 4))
-                tot_dot = _add(tot_dot, _lds_f32(snap_smem + (j * nvals + 2 * lane + 1) * 4))
-            logit = _mul_ftz(tot_dot, _rsigma(tot_sq, eps))
-        snap_max = _warp_max(logit)
-        weight = _zero_f32()
-        if lane < k:
-            weight = _ex2_scaled(_add(logit, -snap_max))
-        snap_sum = _warp_sum(weight)
+        if cutlass.const_expr(self.publish_weights):
+            # Each CTA already has every warp partial. Warp zero reduces them and reuses their
+            # storage after the cluster has finished publishing snapshot statistics.
+            if warp == 0:
+                peak, total, local_weight = _snapshot_weights(
+                    lane, snap_smem, mbar_smem, eps, k, parts
+                )
+                if lane < k:
+                    _sts_f32(snap_smem + lane * 4, local_weight)
+                if lane == 0:
+                    _sts_f32(snap_smem + k * 4, peak)
+                    _sts_f32(snap_smem + (k + 1) * 4, total)
+            _bar_sync(5, self.g_threads)
+            snap_max = _lds_f32(snap_smem + k * 4)
+            snap_sum = _lds_f32(snap_smem + (k + 1) * 4)
+            weight = _zero_f32()
+            if lane < k:
+                weight = _lds_f32(snap_smem + lane * 4)
+        else:
+            snap_max, snap_sum, weight = _snapshot_weights(
+                lane, snap_smem, mbar_smem, eps, k, parts
+            )
         premix = [_zero_f32() for _ in range(8)]
         for n in cutlass.range_constexpr(k):
             w_n = _shfl_idx(weight, n)
-            s_f = unpack(snaps[n])
+            if cutlass.const_expr(n < self.buffered_snapshots):
+                s_f = unpack(_lds_v4_b32(raw_smem + (n * self.g_threads + tidx) * 16))
+            else:
+                s_f = unpack(snaps[n])
             for e in cutlass.range_constexpr(8):
                 premix[e] = _fma(w_n, s_f[e], premix[e])
 
@@ -1535,6 +1637,8 @@ class AttnResFastKernel:
             if cutlass.const_expr(self.projection_is_prefix):
                 x = addend
             else:
+                if cutlass.const_expr(self.defer_operand_loads):
+                    prefix = load(layer_addr + row + col, True)
                 pre = unpack(prefix)
                 if cutlass.const_expr(self.add_rn):
                     x = [_round_bf16(_add(pre[e], addend[e])) for e in range(8)]
@@ -1543,6 +1647,8 @@ class AttnResFastKernel:
         elif cutlass.const_expr(self.add_mode == ADD_MOE):
             routed = unpack(load(add_addr + row + col, False))
             shared = unpack(load(add2_addr + row + col, False))
+            if cutlass.const_expr(self.defer_operand_loads):
+                prefix = load(layer_addr + row + col, True)
             pre = unpack(prefix)
             x = [
                 _round_bf16(_add(pre[e], _round_bf16(_add(routed[e], shared[e])))) for e in range(8)
@@ -1570,24 +1676,21 @@ class AttnResFastKernel:
                 pair,
                 pair_dot,
             )
-        _mbar_wait_cluster(mbar_smem + 8)
-        part_sq = _zero_f32()
-        part_dot = _zero_f32()
-        if lane < parts:
-            part_sq = _lds_f32(last_smem + lane * 8)
-            part_dot = _lds_f32(last_smem + lane * 8 + 4)
-        tot = _warp_transpose_sum([part_sq, part_dot], lane)
-        tot_sq = _shfl_idx(tot, 0)
-        tot_dot = _shfl_idx(tot, 16)
-        last_logit = _mul_ftz(tot_dot, _rsigma(tot_sq, eps))
-
-        # Softmax over all candidates: p_n = exp(logit_n - m_s) * a / den, p_last = b / den.
-        new_max = _max_ftz(snap_max, last_logit)
-        a = _ex2_scaled(_add(snap_max, -new_max))
-        b = _ex2_scaled(_add(last_logit, -new_max))
-        inv = _rcp_ftz(_fma(snap_sum, a, b))
-        scale = _mul_ftz(a, inv)
-        p_last = _mul_ftz(b, inv)
+        if cutlass.const_expr(self.publish_weights):
+            if warp == 0:
+                snapshot_scale, last_weight = _prefix_weights(
+                    lane, last_smem, mbar_smem, eps, snap_max, snap_sum, parts
+                )
+                if lane == 0:
+                    _sts_f32(snap_smem + (k + 2) * 4, snapshot_scale)
+                    _sts_f32(snap_smem + (k + 3) * 4, last_weight)
+            _bar_sync(5, self.g_threads)
+            scale = _lds_f32(snap_smem + (k + 2) * 4)
+            p_last = _lds_f32(snap_smem + (k + 3) * 4)
+        else:
+            scale, p_last = _prefix_weights(
+                lane, last_smem, mbar_smem, eps, snap_max, snap_sum, parts
+            )
         mixed = [_round_bf16(_fma(p_last, x[e], _mul_ftz(scale, premix[e]))) for e in range(8)]
         out_sq = _zero_f32()
         for e in cutlass.range_constexpr(8):
@@ -1595,12 +1698,18 @@ class AttnResFastKernel:
         out_sq = _warp_sum(out_sq)
         if lane < c:
             _st_async_b32(outsq_smem + (rank * warps + warp) * 4, lane, mbar_smem + 16, out_sq)
-        _mbar_wait_cluster(mbar_smem + 16)
-        part = _zero_f32()
-        if lane < parts:
-            part = _lds_f32(outsq_smem + lane * 4)
-        out_rs = _rsigma(_warp_sum(part), out_eps)
+        if cutlass.const_expr(self.publish_weights):
+            if warp == 0:
+                inv_rms = _mixed_rms(lane, outsq_smem, mbar_smem, out_eps, parts)
+                if lane == 0:
+                    _sts_f32(snap_smem + (k + 4) * 4, inv_rms)
+            _bar_sync(5, self.g_threads)
+            out_rs = _lds_f32(snap_smem + (k + 4) * 4)
+        else:
+            out_rs = _mixed_rms(lane, outsq_smem, mbar_smem, out_eps, parts)
 
+        if cutlass.const_expr(self.defer_operand_loads):
+            out_w = load(out_w_addr + col, True)
         w_out = unpack(out_w)
         y = [_mul_ftz(_round_bf16(_mul_ftz(mixed[e], out_rs)), w_out[e]) for e in range(8)]
         words = [_pack_bf16x2(y[2 * i], y[2 * i + 1]) for i in range(4)]
@@ -1719,14 +1828,14 @@ def fast_cluster_size(
     return 8 if num_tokens <= max_c8 else 4
 
 
-#: Register cap of the vectorized kernel's four-CTA build from ``REG_CAP_MIN_TOKENS`` tokens on (0: never; the Kimi
-#: K3.1 attention-TP decode servers set it at model build), for five or more candidates: 56 registers keep five
-#: 224-thread CTAs per SM, so up to 184 tokens' clusters are resident at once. Uncapped, those builds take 66-128
-#: registers (74-148 resident tokens) and a larger grid runs a second wave whose whole prologue follows the wait. The
-#: cap changes the register allocation only (the same instructions, so the same results).
+#: With 56 registers, five 224-thread CTAs fit per SM. The four-CTA clusters for up to 184
+#: tokens can run in one wave. The uncapped builds for larger candidate counts use 66–128
+#: registers per thread and fit 74–148 tokens in one wave. Attention-TP servers can set the row
+#: limit at model build. Zero disables the cap. With no override, reg_cap selects the local
+#: SM103 verify shapes.
 REG_CAP = 56
 REG_CAP_MIN_CANDIDATES = 5
-REG_CAP_MIN_TOKENS = 0
+REG_CAP_MIN_TOKENS: int | None = None
 #: Zero-spill register cap for 8-CTA-cluster Lamport-finish builds (``finish_world <= 16``, ``N <= 9``):
 #: 104 regs x 128 threads = 13,312 regs, leaving 52,224 regs on an SM so a 448-thread ``moe_front`` CTA
 #: can co-reside on the same SM when released early.
@@ -1741,6 +1850,25 @@ _FINISH_C8_MG_REG_CAP = 96
 _FINISH_C4_W8_REG_CAP = 96
 
 
+def _use_coefficient_warp(
+    rows: int,
+    candidates: int,
+    cluster: int,
+    add_mode: int,
+    local_device: int | None,
+) -> bool:
+    """Whether warp zero publishes the mixing coefficients for a local BF16 verify row."""
+    return (
+        local_device is not None
+        and REG_CAP_MIN_TOKENS is None
+        and cluster == 4
+        and add_mode == ADD_PREFIX
+        and 120 <= rows < 192
+        and 4 <= candidates <= 6
+        and _supports_verify_register_cap(local_device)
+    )
+
+
 def reg_cap(
     num_tokens: int,
     num_candidates: int,
@@ -1748,6 +1876,9 @@ def reg_cap(
     early_poll: bool,
     finish_world: int = 0,
     poll_groups: int = 1,
+    *,
+    local_device: int | None = None,
+    add_mode: int = ADD_NONE,
 ) -> int:
     """``maxrregcount`` of the vectorized kernel for this call (0: uncapped)."""
     if (
@@ -1758,6 +1889,19 @@ def reg_cap(
         and num_candidates <= 9
     ):
         return _FINISH_C8_MG_REG_CAP
+    if REG_CAP_MIN_TOKENS is None:
+        # Five 224-thread CTAs fit on each SM103 SM at 56 registers per thread.
+        # Above 184 rows even this build runs a second cluster wave.
+        if (
+            local_device is not None
+            and cluster == 4
+            and 120 <= num_tokens <= 184
+            and 5 <= num_candidates <= 6
+            and (num_tokens > 148 or (num_candidates == 6 and add_mode != ADD_NONE))
+            and _supports_verify_register_cap(local_device)
+        ):
+            return REG_CAP
+        return 0
     if REG_CAP_MIN_TOKENS <= 0:
         return 0
     if early_poll:
@@ -1798,6 +1942,8 @@ def _compiled(
     mx_out: bool = False,
     wide_output: bool = False,
     projection_is_prefix: bool = False,
+    publish_weights: bool = False,
+    compact_verify: bool = False,
 ):
     kernel = AttnResFastKernel(
         num_candidates,
@@ -1819,6 +1965,8 @@ def _compiled(
         mx_out,
         wide_output,
         projection_is_prefix,
+        publish_weights,
+        compact_verify,
     )
     addr = Int64(1 << 20)
     return cute.compile(
@@ -1860,7 +2008,7 @@ def run_attn_res(
     output: torch.Tensor,
     updated: torch.Tensor | None,
     *,
-    use_pdl: bool = _USE_PDL,
+    use_pdl: bool | None = None,
     lamport_addend: tuple[int, int] | None = None,
     lamport_finish: tuple[int, int, bool, int, int] | None = None,
     add_rn: bool = False,
@@ -1934,6 +2082,8 @@ def run_attn_res(
             ``mxfp8_lowm_gemm.Mxfp8MidQuantKernel`` on ``output``. Not with a Lamport addend or
             ``pre_norm_out``.
     """
+    if use_pdl is None:
+        use_pdl = _default_pdl()
     if two_shot_bits and (lamport_finish is None or lamport_finish[2]):
         raise ValueError("two_shot_bits needs a one-shot lamport_finish")
     mailbox = mailbox_addend is not None
@@ -1959,6 +2109,8 @@ def run_attn_res(
         lamport_finish if lamport_finish is not None else (0, 0, False, 0, 0)
     )
     write_pre_norm = pre_norm_out is not None
+    if write_pre_norm and updated is not None and torch._C._overlaps(pre_norm_out, updated):
+        raise ValueError("pre_norm_out and the updated prefix must have separate storage")
     if wide_out is not None and (
         write_pre_norm
         or mx_out is not None
@@ -1997,6 +2149,33 @@ def run_attn_res(
         if finish_world > 0 and use_pdl
         else (1, False)
     )
+    local_device = (
+        layer.get_device()
+        if use_pdl and not (lamport or mailbox or write_pre_norm or early_trigger)
+        else None
+    )
+    publish_weights = mx_out is None and _use_coefficient_warp(
+        layer.shape[0], block.shape[0] + 1, cluster, add_mode, local_device
+    )
+    max_regs = reg_cap(
+        layer.shape[0],
+        block.shape[0] + 1,
+        cluster,
+        finish_world > 0,
+        finish_world,
+        poll_groups,
+        local_device=local_device,
+        add_mode=add_mode,
+    )
+    # Defer weights and retain two snapshot vectors in shared memory when the
+    # five-CTA verify schedule would spill them into the local stack.
+    compact_verify = (
+        REG_CAP_MIN_TOKENS is None
+        and local_device is not None
+        and max_regs == REG_CAP
+        and mx_out is None
+        and (block.shape[0] != 4 or add_mode != ADD_NONE or wide_out is None)
+    )
     compiled = _compiled(
         block.shape[0] + 1,
         add_mode,
@@ -2009,14 +2188,7 @@ def run_attn_res(
         finish_two_shot,
         mailbox,
         early_trigger,
-        reg_cap(
-            layer.shape[0],
-            block.shape[0] + 1,
-            cluster,
-            finish_world > 0,
-            finish_world,
-            poll_groups,
-        ),
+        max_regs,
         two_shot_bits,
         write_pre_norm,
         pre_poll_trigger,
@@ -2025,6 +2197,8 @@ def run_attn_res(
         mx_out is not None,
         wide_out is not None,
         projection_is_prefix,
+        publish_weights,
+        compact_verify,
     )
     if lamport:
         add_addr, add2_addr = lamport_addend

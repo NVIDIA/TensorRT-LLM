@@ -75,16 +75,30 @@ def test_add_rmsnorm_vs_engine(m: int, n: int) -> None:
     )
 
 
-def test_lamport_finish_groups_selector(monkeypatch) -> None:
-    """Verify 2-group default, SM103 M=8 W=16 4-group specialization, two-shot, and opt-out."""
-    monkeypatch.delenv(attn_res._ENV_LAMPORT_MULTIGROUP, raising=False)
-    assert attn_res.lamport_finish_groups(8, 16, False) == (2, True)
-    assert attn_res.lamport_finish_groups(8, 16, False, sm103_verify=True) == (4, True)
-    assert attn_res.lamport_finish_groups(8, 8, False) == (4, True)
-    assert attn_res.lamport_finish_groups(8, 16, True, sm103_verify=True) == (1, False)
-    assert attn_res.lamport_finish_groups(4, 16, True, sm103_verify=True) == (1, True)
-    monkeypatch.setenv(attn_res._ENV_LAMPORT_MULTIGROUP, "0")
-    assert attn_res.lamport_finish_groups(8, 16, False, sm103_verify=True) == (1, False)
+def test_moe_add_rmsnorm_mxfp8_partial_scale_tile() -> None:
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    prefix, routed, block, *weights = _inputs(9, 5, seed=945)
+    codes = torch.empty_like(prefix, dtype=torch.float8_e4m3fn)
+    scales = torch.zeros(H // 128 * 512, device=prefix.device, dtype=torch.uint8)
+    _, out = attn_res.k31_attn_res_moe_add_rmsnorm(
+        prefix,
+        routed,
+        routed.flip(0),
+        block,
+        *weights,
+        RMS_EPS,
+        OUT_EPS,
+        mx_out=(codes, scales, 1),
+    )
+    values = out.float().reshape(9, H // 32, 32)
+    exponent = torch.ceil(torch.log2(values.abs().amax(-1).clamp_min(1e-4) / 448.0)).int()
+    expected = torch.ldexp(values, -exponent.unsqueeze(-1)).to(codes.dtype)
+    assert torch.equal(codes.view(torch.uint8), expected.reshape_as(codes).view(torch.uint8))
+    # Undo the GEMM scale layout [K/128, tiles, row%32, row//32, K-group].
+    unpacked = scales.view(H // 128, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)
+    assert torch.equal(unpacked[:9].int(), exponent + 127)
+    assert (unpacked[9:] == 127).all()
 
 
 def test_sm103_w16_m8_four_group_lamport_finish_bitwise_and_rearm(monkeypatch) -> None:
@@ -92,6 +106,8 @@ def test_sm103_w16_m8_four_group_lamport_finish_bitwise_and_rearm(monkeypatch) -
     checking bitwise identical outputs and dirty-buffer sentinel re-arm across workspace reuse."""
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103")
+    monkeypatch.setenv("TRTLLM_K31_ATTN_RES_LAMPORT_MULTIGROUP", "1")
+    monkeypatch.setattr(attn_res, "_default_pdl", lambda: True)
     m, n, world, chunk = 8, 9, 16, 8
     dev = torch.device("cuda")
     prefix, _, block, res_w, rms_w, out_w = _inputs(m, n, seed=1608)
@@ -160,3 +176,45 @@ def test_sm103_w16_m8_four_group_lamport_finish_bitwise_and_rearm(monkeypatch) -
     for step, ((u4, o4), (u2, o2)) in enumerate(zip(got_4g, ref_2g)):
         assert torch.equal(u4.view(torch.int16), u2.view(torch.int16)), f"step {step} updated diff"
         assert torch.equal(o4.view(torch.int16), o2.view(torch.int16)), f"step {step} output diff"
+
+
+@pytest.mark.parametrize(("rows", "n", "mode", "wide"), [(120, 4, 1, False), (180, 5, 1, True)])
+def test_published_mix_coefficients_match_independent_warps(
+    monkeypatch, rows, n, mode, wide
+) -> None:
+    """All readers observe the full set of weights when a graph changes its residual inputs."""
+    device = torch.cuda.current_device()
+    if not attn_res._supports_verify_register_cap(device):
+        pytest.skip("requires a 152-SM SM103")
+    monkeypatch.setattr(attn_res, "REG_CAP_MIN_TOKENS", None)
+    assert attn_res._use_coefficient_warp(rows, n, 4, mode, device)
+    assert not attn_res._use_coefficient_warp(192, n, 4, mode, device)
+    assert not attn_res._use_coefficient_warp(rows, 3, 4, mode, device)
+    assert not attn_res._use_coefficient_warp(rows, n, 4, attn_res.ADD_MOE, device)
+    x, add, block, rw, nw, ow = _inputs(rows, n, seed=rows)
+    addends = (add, x.clone())[:mode]
+    out = torch.empty_like(x)
+    updated = torch.empty_like(x)
+    router = torch.empty_like(x, dtype=torch.float32) if wide else None
+    buffers = (out, updated, router) if wide else (out, updated)
+
+    def launch() -> None:
+        attn_res.run_attn_res(
+            x, addends, block, rw, nw, ow, RMS_EPS, OUT_EPS, out, updated, wide_out=router
+        )
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    monkeypatch.setattr(attn_res, "_use_coefficient_warp", lambda *args: False)
+    for _ in range(2):
+        block.neg_()
+        x.neg_()
+        launch()
+        expected = [value.clone() for value in buffers]
+        for value in buffers:
+            value.fill_(float("nan"))
+        graph.replay()
+        for actual, reference in zip(buffers, expected, strict=True):
+            assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))

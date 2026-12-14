@@ -351,15 +351,19 @@ class K31DeltaRequestBroadcaster(RequestBroadcaster):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        delta = (
+            not self.prompts_to_owners
+            and self.dist.world_size > 1
+            and _delta_cache_enabled()
+            and _is_prompt_splice_available()
+        )
+        # A single wire format must work for every receiver in the executor.
+        if self.dist.world_size > 1 and not self.prompts_to_owners:
+            gather = getattr(self.dist, "allgather", None)
+            if callable(gather):
+                delta = all(gather(delta))
         self._prompt_delta_cache: Optional[_PromptDeltaCache] = (
-            _PromptDeltaCache()
-            if (
-                not self.prompts_to_owners
-                and self.dist.world_size > 1
-                and _delta_cache_enabled()
-                and _is_prompt_splice_available()
-            )
-            else None
+            _PromptDeltaCache() if delta else None
         )
 
     def _root_payloads(self, new_requests: list["RequestQueueItem"]) -> list:
@@ -721,38 +725,61 @@ class K31ExecutorEvents:
 
         from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 
-        if not spec_step_copies.is_supported():
-            return
-        if spec_step_copies.StepInputGather._kernel is not None:
+        need_gather = (
+            spec_step_copies.is_supported() and spec_step_copies.StepInputGather._kernel is None
+        )
+        need_scatter = (
+            spec_step_copies.slot_scatter_supported()
+            and spec_step_copies.SlotScatter._kernel is None
+        )
+        if not (need_gather or need_scatter):
             return
         dev = torch.cuda.current_device()
         store_next_new = torch.zeros((1, 1, 1), dtype=torch.int32, device=dev)
         store_next_draft = torch.zeros((1, 1), dtype=torch.int32, device=dev)
         store_lens = torch.ones((1,), dtype=torch.int32, device=dev)
         slots = torch.zeros((1,), dtype=torch.int32, device=dev)
-        pos_indices = torch.zeros((1,), dtype=torch.int32, device=dev)
-        input_ids = torch.zeros((1,), dtype=torch.int32, device=dev)
-        draft_tokens = torch.zeros((1,), dtype=torch.int32, device=dev)
-        pos_offsets = torch.zeros((1,), dtype=torch.int32, device=dev)
-        kv_offsets = torch.zeros((1,), dtype=torch.int32, device=dev)
-        spec_step_copies.StepInputGather().gather(
-            store_next_new,
-            store_next_draft,
-            store_lens,
-            slots,
-            pos_indices,
-            1,
-            1,
-            0,
-            input_ids,
-            0,
-            draft_tokens,
-            0,
-            pos_offsets,
-            0,
-            kv_offsets,
-            0,
-        )
+        if need_gather:
+            pos_indices = torch.zeros((1,), dtype=torch.int32, device=dev)
+            input_ids = torch.zeros((1,), dtype=torch.int32, device=dev)
+            draft_tokens = torch.zeros((1,), dtype=torch.int32, device=dev)
+            pos_offsets = torch.zeros((1,), dtype=torch.int32, device=dev)
+            kv_offsets = torch.zeros((1,), dtype=torch.int32, device=dev)
+            spec_step_copies.StepInputGather().gather(
+                store_next_new,
+                store_next_draft,
+                store_lens,
+                slots,
+                pos_indices,
+                1,
+                1,
+                0,
+                input_ids,
+                0,
+                draft_tokens,
+                0,
+                pos_offsets,
+                0,
+                kv_offsets,
+                0,
+            )
+        if need_scatter:
+            zero2 = torch.zeros((1, 1), dtype=torch.int32, device=dev)
+            spec_step_copies.SlotScatter().scatter(
+                {
+                    "new_tokens": zero2,
+                    "next_new_tokens": zero2,
+                    "new_tokens_lens": store_lens,
+                    "next_draft_tokens": zero2,
+                },
+                0,
+                1,
+                slots,
+                store_next_new,
+                store_next_new,
+                store_lens,
+                store_next_draft,
+            )
         torch.cuda.current_stream().synchronize()
 
     def before_overlap_loop(self) -> None:

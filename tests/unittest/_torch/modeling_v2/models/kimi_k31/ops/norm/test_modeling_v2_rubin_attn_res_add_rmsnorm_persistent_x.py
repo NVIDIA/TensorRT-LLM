@@ -67,7 +67,9 @@ def _same(actual: torch.Tensor, expected: torch.Tensor, what: str) -> None:
     assert n == 0, f"{what}: {n} of {actual.numel()} elements differ"
 
 
-CELLS = sample_cells(op.CELLS, size_key="tokens")[:2]
+CELLS = list(sample_cells(op.CELLS, size_key="tokens")[:2]) + [
+    cell for cell in op.CELLS if cell.spec.get("two_row_ctas")
+]
 
 
 @pytest.mark.parametrize(
@@ -81,7 +83,10 @@ def test_certified_cells(cell) -> None:
         spec, zlib.crc32(cell.why.encode()) % 2**31
     )
     flags = dict(
-        f32=spec.get("f32", False), mx=spec.get("mx", False), grid_cap=spec.get("grid_cap", False)
+        f32=spec.get("f32", False),
+        mx=spec.get("mx", False),
+        grid_cap=spec.get("grid_cap", False),
+        two_row_ctas=spec.get("two_row_ctas", False),
     )
     got = op(prefix, addend, addend2, block, res_w, rms_w, out_w, eps, eps, **flags)
 

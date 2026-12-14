@@ -84,7 +84,12 @@ def ctx_cublas_rows(num_rows: int) -> bool:
 
 
 def cublas_mxfp8_gemm(
-    act: torch.Tensor, act_scale: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``act @ weight.T`` on cuBLASLt block-scaled MXFP8: E4M3 ``[M, K]`` x E4M3 ``[N, K]`` with
     flat UE8M0 R128c4 scales, FP32 accumulation, and BF16 ``[M, N]`` output."""
@@ -95,12 +100,16 @@ def cublas_mxfp8_gemm(
             f"Kimi K3.1 NVFP4 DEP: first cuBLAS MXFP8 GEMM M={act.shape[0]} N={weight.shape[0]} "
             f"K={act.shape[1]}"
         )
+    from ....kernels.gemm.mxfp8_lowm_gemm import unpack_mxfp8_weight_panels
+
+    w_row = unpack_mxfp8_weight_panels(weight)
     return torch._scaled_mm(
         act,
-        weight.t(),
+        w_row.t(),
         act_scale.view(torch.float8_e8m0fnu),
         weight_scale.view(torch.float8_e8m0fnu),
         out_dtype=torch.bfloat16,
+        out=out,
     )
 
 
@@ -111,6 +120,18 @@ def nv_mxfp8_project(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor)
         return mxfp8_project(x, weight, scale)
     act, act_scale = mxfp8_quantize_activation(rows.contiguous())
     return cublas_mxfp8_gemm(act, act_scale, weight, scale).reshape(*x.shape[:-1], weight.shape[0])
+
+
+def prewarm_qkvg_row_families(
+    weight: torch.Tensor, weight_scale: torch.Tensor, max_rows: int
+) -> None:
+    """Load the activation quantizer and cuBLASLt QKVG kernels selected by PP4 context widths."""
+    if ctx_cublas_min_rows() != 2048 or max_rows < 2048:
+        return
+    rows = tuple(m for m in (2048, 2049, 2561) if m <= max_rows)
+    hidden = torch.zeros((rows[-1], weight.shape[1]), dtype=torch.bfloat16, device=weight.device)
+    for m in rows:
+        nv_mxfp8_project(hidden[:m], weight, weight_scale)
 
 
 class K31Nvfp4Mxfp8SituMLP(K31Mxfp8SituMLP):
@@ -160,19 +181,25 @@ class K31Nvfp4Mxfp8SituMLP(K31Mxfp8SituMLP):
         gate_up = nv_mxfp8_project(rows, self.gate_up_proj.weight, self.gate_up_proj.swizzled_scale)
         return self._project_down(gate_up).reshape(*x.shape[:-1], self.down_proj.out_features)
 
-    def forward_prequantized(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    def forward_prequantized(
+        self, codes: torch.Tensor, scales: torch.Tensor, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Consume the post-attention mix's E4M3 rows and R128c4 scales on the shared stream."""
         gate_up = cublas_mxfp8_gemm(
             codes, scales, self.gate_up_proj.weight, self.gate_up_proj.swizzled_scale
         )
-        return self._project_down(gate_up)
+        return self._project_down(gate_up, out=out)
 
-    def _project_down(self, gate_up: torch.Tensor) -> torch.Tensor:
+    def _project_down(
+        self, gate_up: torch.Tensor, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         table = self._situ_table
         if gate_up.shape[0] < 4096 or (table is not None and table.device != gate_up.device):
             table = None
         xq, xs = situ_and_mul_mxfp8(gate_up, self.beta, self.linear_beta, table=table)
-        return cublas_mxfp8_gemm(xq, xs, self.down_proj.weight, self.down_proj.swizzled_scale)
+        return cublas_mxfp8_gemm(
+            xq, xs, self.down_proj.weight, self.down_proj.swizzled_scale, out=out
+        )
 
 
 __all__ = [

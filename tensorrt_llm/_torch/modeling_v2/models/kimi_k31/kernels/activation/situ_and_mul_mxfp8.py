@@ -4,7 +4,7 @@
 
 Evaluates ``beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)`` in FP32,
 rounds to BF16 identically to ``situ_and_mul_kernel``, and quantizes each 1x32 group in registers
-using inline PTX matching ``trtllm::mxfp8_quantize(x, True, 32)`` bit for bit. Supports skipping
+using the pairwise BF16 maxima and FP8 conversion of ``quantize_with_block_size``. Supports skipping
 the trailing padding-row scale memset (``zero_padding=False``) when feeding prequantized GEMMs
 that never store padded rows, and optional column zero-padding (``d_pad``) for narrow TP shards
 whose ``d`` is not a multiple of 128 (such as TP32 ``d = 192 -> 256``).
@@ -35,12 +35,18 @@ def _mx_magnitude(yb):
 
 
 @triton.jit
-def _mx_amax(yb, GROUPS: tl.constexpr):
+def _mx_amax(yb, GROUPS: tl.constexpr, PAIRS: tl.constexpr = False):
     """NaN-skipping max over even and odd elements of each 1x32 BF16 group."""
-    mag = tl.reshape(_mx_magnitude(yb), (GROUPS, 32))
-    odd = (tl.arange(0, 32) % 2 == 1)[None, :]
-    even_max = tl.max(tl.where(odd, -1, mag), axis=1)
-    odd_max = tl.max(tl.where(odd, mag, -1), axis=1)
+    mag = _mx_magnitude(yb)
+    if PAIRS:
+        even, odd = tl.split(tl.reshape(mag, (GROUPS, 16, 2)))
+        even_max = tl.max(even, axis=1)
+        odd_max = tl.max(odd, axis=1)
+    else:
+        mag = tl.reshape(mag, (GROUPS, 32))
+        is_odd = (tl.arange(0, 32) % 2 == 1)[None, :]
+        even_max = tl.max(tl.where(is_odd, -1, mag), axis=1)
+        odd_max = tl.max(tl.where(is_odd, mag, -1), axis=1)
     return tl.where(odd_max < 0, -1, tl.maximum(even_max, odd_max))
 
 
@@ -171,9 +177,13 @@ def _situ_and_mul_mxfp8_kernel(
     beta,
     linear_beta,
     kb_tiles,  # (d_pad // 32) // 4
+    rows,
     BLOCK_SIZE: tl.constexpr,
     HAS_LINEAR_BETA: tl.constexpr,
     LAUNCH_WITH_PDL: tl.constexpr,
+    SHARED_VERIFY: tl.constexpr,
+    FILL_PADDING: tl.constexpr,
+    SHARED_CAPS: tl.constexpr,
     table=None,
 ) -> None:
     """Compute SiTU-gated multiply and store MXFP8 codes + R128c4 scales."""
@@ -184,18 +194,31 @@ def _situ_and_mul_mxfp8_kernel(
         j = tl.program_id(axis=0)
         i = tl.program_id(axis=1).to(tl.int64)
 
+    if SHARED_VERIFY:
+        d_real = 6144
+        d_pad = 6144
+        x_stride = 2 * 6144
+        kb_tiles = 6144 // 128
     x_row_ptr = x_ptr + x_stride * i
 
     if LAUNCH_WITH_PDL:
         tl.extra.cuda.gdc_wait()
 
     offsets = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask_real = offsets < d_real
-    mask_pad = offsets < d_pad
+    if SHARED_CAPS:
+        # The 6144-wide shared projection has exactly three 2048-element tiles.
+        mask_real = tl.full((BLOCK_SIZE,), True, tl.int1)
+        mask_pad = mask_real
+    else:
+        mask_real = offsets < d_real
+        mask_pad = offsets < d_pad
 
     gate = tl.load(x_row_ptr + offsets, mask=mask_real, other=0.0)
     up = tl.load(x_row_ptr + offsets + d_real, mask=mask_real, other=0.0)
     if table is None:
+        if SHARED_CAPS:
+            beta = 4.0
+            linear_beta = 25.0
         gate, up = _gate_up(
             gate.to(tl.float32), up.to(tl.float32), beta, linear_beta, HAS_LINEAR_BETA
         )
@@ -206,14 +229,23 @@ def _situ_and_mul_mxfp8_kernel(
     yb = tl.where(mask_real, gate * up, 0.0).to(tl.bfloat16)
 
     groups: tl.constexpr = BLOCK_SIZE // 32
-    amax = _mx_amax(yb, groups)
+    amax = _mx_amax(yb, groups, PAIRS=SHARED_CAPS)
     byte, mult = _mx_scale(amax)
     mult = tl.reshape(tl.broadcast_to(mult[:, None], (groups, 32)), (BLOCK_SIZE,))
-    q = _mx_codes(yb, mult)
+    if SHARED_VERIFY:
+        q = (yb.to(tl.float32) * mult).to(tl.float8e4nv)
+    else:
+        q = _mx_codes(yb, mult)
 
     tl.store(q_ptr + i * d_pad + offsets, q, mask=mask_pad)
     kb = j * groups + tl.arange(0, groups)
-    tl.store(s_ptr + _r128c4_offset(i, kb, kb_tiles), byte.to(tl.uint8), mask=kb * 32 < d_pad)
+    valid_scale = tl.full((groups,), True, tl.int1) if SHARED_CAPS else kb * 32 < d_pad
+    tl.store(s_ptr + _r128c4_offset(i, kb, kb_tiles), byte.to(tl.uint8), mask=valid_scale)
+    if FILL_PADDING:
+        # Each live row initializes at most one padding row in the final scale tile.
+        pad_row = rows + i
+        mask = (pad_row < tl.cdiv(rows, 128) * 128) & valid_scale
+        tl.store(s_ptr + _r128c4_offset(pad_row, kb, kb_tiles), 0, mask=mask)
 
     if LAUNCH_WITH_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -225,6 +257,7 @@ def situ_and_mul_mxfp8(
     linear_beta: Optional[float] = None,
     *,
     zero_padding: bool = True,
+    use_pdl: Optional[bool] = None,
     d_pad: Optional[int] = None,
     table: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -234,6 +267,7 @@ def situ_and_mul_mxfp8(
         x: ``[rows, 2 * d_real]`` BF16 ``[gate | up]`` with unit last stride.
         beta: Gate tanh cap.
         linear_beta: Optional linear-branch tanh cap.
+        use_pdl: Launch policy selected by the owning module.
         zero_padding: Zero padding rows of the last 128-row scale tile when ``rows % 128 != 0``.
             Set to ``False`` when feeding a prequantized GEMM that never stores padded rows.
         d_pad: Optional padded output column count (multiple of 128, ``>= d_real``). Columns
@@ -258,12 +292,24 @@ def situ_and_mul_mxfp8(
     scales = torch.empty(
         triton.cdiv(rows, 128) * 128 * (d_out // SF_VEC), dtype=torch.uint8, device=x.device
     )
-    if zero_padding and rows % 128:
+    shared_verify = (
+        120 <= rows <= 192
+        and d_real == d_out == 6144
+        and x.is_contiguous()
+        and table is None
+        and get_sm_version() == 103
+    )
+    fill_padding = zero_padding and rows % 128 != 0
+    if fill_padding and not shared_verify:
         scales[rows // 128 * 128 * (d_out // SF_VEC) :].zero_()
     if rows == 0:
         return codes, scales
     block = 256 if d_out <= 256 else (512 if d_out <= 512 else 1024)
-    launch_with_pdl = get_env_enable_pdl() and get_sm_version() >= 90
+    if shared_verify:
+        block = 2048
+    # The shared gate/up GEMM finishes before SiTU starts occupying SMs.
+    pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
+    launch_with_pdl = not shared_verify and pdl and get_sm_version() >= 90
     tiles = triton.cdiv(d_out, block)
     grid = (rows, tiles) if table is None else (tiles, rows)
     _situ_and_mul_mxfp8_kernel[grid](
@@ -276,9 +322,13 @@ def situ_and_mul_mxfp8(
         beta=float(beta),
         linear_beta=float(linear_beta) if linear_beta is not None else 1.0,
         kb_tiles=d_out // SF_VEC // 4,
+        rows=rows,
         BLOCK_SIZE=block,
         HAS_LINEAR_BETA=linear_beta is not None,
         LAUNCH_WITH_PDL=launch_with_pdl,
+        SHARED_VERIFY=shared_verify,
+        FILL_PADDING=fill_padding and shared_verify,
+        SHARED_CAPS=shared_verify and beta == 4.0 and linear_beta == 25.0,
         table=table,
         launch_pdl=launch_with_pdl,
     )

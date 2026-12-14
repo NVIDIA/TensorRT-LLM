@@ -47,6 +47,25 @@ from cutlass.experimental.cuda.tensor_map import create_tensor_map_tiled_from_vi
 from .mla_decode_helpers_math import TMA_GATHER_ROWS
 
 
+class VerifyQueryLengths:
+    """Causal token counts for a fixed number of verification queries per request."""
+
+    def __init__(self, request_lengths, verify_len, top_k):
+        self.request_lengths = request_lengths
+        self.verify_len = verify_len
+        self.top_k = top_k
+        self.shape = (request_lengths.shape[0] * verify_len,)
+
+    def __extract_mlir_values__(self):
+        return cutlass.extract_mlir_values(self.request_lengths)
+
+    @cute.jit
+    def __getitem__(self, row):
+        length = Int32(self.request_lengths[row // self.verify_len])
+        causal = length - Int32(self.verify_len - 1) + Int32(row % self.verify_len)
+        return cute.math.min(Int32(self.top_k), cute.math.max(Int32(0), causal))
+
+
 class SparseKVIndices:
     """Caller-owned index lists; optionally cache one query row's live lengths."""
 

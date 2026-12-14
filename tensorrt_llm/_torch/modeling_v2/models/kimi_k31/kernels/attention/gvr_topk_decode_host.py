@@ -746,6 +746,7 @@ def _varlen_launcher(
     split_long_rows: bool = False,
     wide_main: bool = False,
     balance_page_samples: bool = False,
+    main_kernel: type | None = None,
 ) -> tuple:
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
@@ -761,6 +762,8 @@ def _varlen_launcher(
         key += ("wide_main",)
     if balance_page_samples:
         key += ("balance_page_samples",)
+    if main_kernel is not None:
+        key += (main_kernel,)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -880,17 +883,17 @@ def _varlen_launcher(
             tpl = (256, 4, 4, tpl[3], 2, False, False)
     rt = plan["rt"]
     if wide_main:
-        assert remap and not split_long_rows and not tpl[5] and rt["R"] == 1 and k == 2048
+        assert remap and not tpl[5] and rt["R"] == 1 and k == 2048
         # Above one wave, two 512-thread CTAs can share an SM and finish the tail rows.
         if (
             balance_page_samples
-            and num_rows > num_sms
+            and (num_rows > num_sms or (split_long_rows and num_rows >= 150))
             and sm_version == 103
             and n_kernel <= (1 << 21)
         ):
             tpl = (512, 4, 2, SNB, 4, False, False)
         else:
-            tpl = (1024, 4, 1, SNB, 2, False, False)
+            tpl = (1024, 2 if split_long_rows else 4, 1, SNB, 2, False, False)
     r_const = rt["R"]
     # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
     # machinery in whenever SPLIT); normalize it out of the compile key so
@@ -903,6 +906,9 @@ def _varlen_launcher(
         wide_bitmap_rows = n_kernel > 8 * 32 * tpl[0]
     launch_shape = tpl[:6] + (False,) + (next_n, cr_shift, r_const)
     ctas = num_sms if num_rows <= 148 else 2 * num_sms
+    if wide_main and split_long_rows and num_rows < 150:
+        # The 1,024-thread row CTA retains its short-KV tile. Spare CTAs split long requests.
+        ctas = min(256, 2 * num_sms)
     row_split = (
         split_long_rows
         and sm_version == 103
@@ -924,7 +930,21 @@ def _varlen_launcher(
         wide_bitmap_rows=wide_bitmap_rows,
         psplit=row_split,
         ps_guard=guard_tiles if row_split else 1,
-        probe_sample_max=wide_main and balance_page_samples and tpl[0] == 512,
+        main_kernel=main_kernel,
+        probe_sample_max=wide_main
+        and balance_page_samples
+        and tpl[0] == 512
+        and (main_kernel is None or row_split),
+        short_request_guard=wide_main and row_split and next_n == 6,
+        prefetch_next_tile=(
+            wide_main
+            and balance_page_samples
+            and not row_split
+            and sm_version == 103
+            and num_rows in range(180, 193, 6)
+            and next_n == 6
+            and tpl[0] == 512
+        ),
     )
     big = num_rows * r_const <= 148
     aim_base = (
@@ -941,7 +961,10 @@ def _varlen_launcher(
         # An odd stride in eight-score pairs visits every group in a 64-token page.
         # Center aim/sfac between integers so rounding the sample count preserves the stride.
         # Cap at 2M tokens so effective aim stays constant and sfac * n stays inside int32.
-        if tpl[0] == 1024:
+        if wide_main and row_split and tpl[0] == 1024:
+            sfac = 128
+            aim_base = 27 * sfac + sfac // 2
+        elif tpl[0] == 1024:
             sfac = 256
             aim_base = 13 * sfac + sfac // 2
         elif wide_main and tpl[0] == 512:
@@ -1099,6 +1122,7 @@ def run_varlen(
     split_long_rows: bool = False,
     wide_main: bool = False,
     balance_page_samples: bool = False,
+    split_workspace: torch.Tensor | None = None,
 ) -> bool:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
 
@@ -1255,6 +1279,27 @@ def run_varlen(
             wide_main=wide_main,
             balance_page_samples=balance_page_samples,
         )
+    if split_workspace is not None and lc[0] == "main_row_split":
+        if (
+            split_workspace.device != lg.device
+            or split_workspace.dtype != torch.uint8
+            or split_workspace.ndim != 1
+            or not split_workspace.is_contiguous()
+            or split_workspace.data_ptr() % 16
+        ):
+            raise ValueError("GVR row-split workspace must be an aligned flat CUDA byte tensor")
+        if split_workspace.numel() < lc[4]:
+            return run_varlen(
+                logits,
+                kv_lens,
+                indices,
+                max_seq_len,
+                next_n=nn,
+                compress_ratio=cr,
+                remap=remap,
+                wide_main=wide_main,
+                balance_page_samples=balance_page_samples,
+            )
     idx = indices
     if idx.shape[1] != k:
         idx = idx.reshape(-1)[: num_rows * k].view(num_rows, k)
@@ -1275,7 +1320,11 @@ def run_varlen(
             _, fn, pre, tail, nbytes = lc
             # Arrival counters belong to this invocation. Graph capture can reuse the temporary
             # allocation on this stream without sharing counters with concurrent graphs.
-            ws = torch.empty((nbytes + 3) // 4, dtype=torch.int32, device=lg.device)
+            ws = (
+                split_workspace[:nbytes].view(torch.int32)
+                if split_workspace is not None
+                else torch.empty((nbytes + 3) // 4, dtype=torch.int32, device=lg.device)
+            )
             ws[: _device().PS_CNT_BYTES // 4].zero_()
         else:
             _, fn, pre, tail = lc
@@ -1395,6 +1444,17 @@ def run_prefill(
     for r0 in range(0, num_rows, _PREFILL_ROW_SLAB):
         r1 = min(r0 + _PREFILL_ROW_SLAB, num_rows)
         tier = _prefill_tier(tier_rows if tier_rows is not None else r1 - r0, n_env, k)
+        if (
+            balance_page_samples
+            and prefetch_long_rows
+            and k == 2048
+            and tier == 2
+            and 512 * 1024 <= n_env <= 600 * 1024
+            and torch.cuda.get_device_capability(d) == (10, 3)
+        ):
+            # Use the larger per-row candidate buffer for long windows. The
+            # envelope is shared by the owner and all distributed query slices.
+            tier = 0
         prefetch = long_fp8 and tier == 2
         lc = _PREFILL_CACHE.get(_prefill_cache_key(tier, k, n_bucket, prefetch))
         if lc is None:

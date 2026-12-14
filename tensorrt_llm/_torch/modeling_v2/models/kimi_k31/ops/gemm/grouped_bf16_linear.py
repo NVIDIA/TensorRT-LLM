@@ -13,6 +13,9 @@ class K31GroupedBf16Linear(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(why="DEP28 B32 MLA output", spec=dict(m=192, n=7168, k=12288, groups=56)),
+        Cell(why="DEP28 B32 draft output", spec=dict(m=160, n=7168, k=6144, groups=56)),
+        Cell(why="DEP28 B32 draft down", spec=dict(m=160, n=7168, k=14336, groups=56)),
         Cell(why="DEP24 packed MLA", spec=dict(m=144, n=14560, k=7168, groups=7)),
         Cell(why="DEP24 draft gate/up", spec=dict(m=160, n=28672, k=7168, groups=8)),
         Cell(why="DEP24 latent down (M=180)", spec=dict(m=180, n=3584, k=7168)),
@@ -43,7 +46,7 @@ class K31GroupedBf16Linear(OpWrapper):
         assert x.dtype == weight.dtype == torch.bfloat16
         assert (
             x.shape[1] == weight.shape[1]
-            and groups in (2, 4, 7, 8)
+            and (groups in (2, 4, 7, 8) or (groups == 56 and weight.shape[0] == 7168))
             and weight.shape[0] % groups == 0
         )
         assert x.is_contiguous() and weight.is_contiguous()

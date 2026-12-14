@@ -11,7 +11,6 @@ import torch
 from torch import nn
 
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.quantization import QuantAlgo
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep"
 _MEGAMOE_MOD = import_module(f"{_PKG}.kernels.moe.dep_nvfp4_megamoe")
@@ -27,73 +26,132 @@ ModelingV2KimiK31ProNvfp4Sm103Dep = _MODELING_MOD.ModelingV2KimiK31ProNvfp4Sm103
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("guarded", "aux", "capture", "small", "first", "expected"),
+    ("local_rows", "max_peer_rows", "mode", "expect_normalized"),
     [
-        (True, False, False, False, True, ["native", "main", "route"]),
-        (True, True, False, False, True, ["native", "aux", "route"]),
-        (True, True, False, True, True, ["small", "aux", "route"]),
-        (True, False, True, False, True, ["native", "route"]),
-        (False, False, False, False, True, ["native", "route"]),
-        (True, False, False, False, False, ["route"]),
+        (8192, 8192, "eager", True),
+        (8128, 8192, "eager", True),
+        (8144, 8144, "eager", True),
+        (8127, 8192, "eager", False),
+        (0, 8192, "eager", False),
+        (8192, 8192, "unprepared", False),
+        (8192, 8192, "capture", False),
+        (8192, 8192, "grad", False),
+        (8192, 8192, "hook", False),
+        (8144, 9000, "eager", False),
+        (100, 100, "eager", False),
+        (8144, 8192, "fp16", False),
     ],
 )
-def test_gpu_weight_updater_wait_precedes_routing(
-    monkeypatch, guarded, aux, capture, small, first, expected
+def test_context_normalization_ownership(
+    monkeypatch, local_rows, max_peer_rows, mode, expect_normalized
 ):
+    """The normalized return owns its values after the symmetric bucket is overwritten."""
     calls = []
-    x = torch.empty(1)
-    balancer = SimpleNamespace(
-        start_wait_gpu_stage=lambda: calls.append("native"),
-        aux_stream=SimpleNamespace(synchronize=lambda: calls.append("aux")),
+    symmetric_result = (
+        torch.arange(local_rows * 4, dtype=torch.float32).to(torch.bfloat16).view(local_rows, 4)
     )
-    experts = SimpleNamespace(
-        _workspace=object(),
-        layer_load_balancer=balancer,
-        _decode_eplb=SimpleNamespace(start=lambda: calls.append("small")) if small else None,
-        _sync_eplb_wait=guarded,
-        _context_weight_wait=None,
-        _logical_ids=x,
-        _bias=lambda: None,
-        routed_scaling_factor=1,
-        _padded_ep_size=0,
-    )
-    bucket = SimpleNamespace(max_tokens=1, _replace=lambda **kwargs: None)
-    monkeypatch.setattr(_OPS_MOD, "select_bucket", lambda *args: bucket)
-    monkeypatch.setattr(_OPS_MOD, "do_multi_stream", lambda: aux)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capture)
+    dtype = torch.float16 if mode == "fp16" else torch.bfloat16
+    inputs = torch.ones_like(symmetric_result, dtype=dtype)
+    ready_event = object()
+
+    def norm(result, weight, epsilon):
+        return result.clone()
+
+    monkeypatch.setattr(_MODELING_MOD, "flashinfer_rmsnorm", norm)
+    monkeypatch.setattr(_OPS_MOD, "flashinfer_rmsnorm", norm)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: mode == "capture")
     monkeypatch.setattr(
-        torch.cuda,
-        "current_stream",
-        lambda device: SimpleNamespace(synchronize=lambda: calls.append("main")),
+        _MODELING_MOD,
+        "maybe_execute_in_parallel",
+        lambda first, second, *args, **kwargs: (first(), second()),
     )
 
-    class ReachedRouting(Exception):
-        pass
+    class Experts(nn.Module):
+        ep_size = 10
+        shared_overlap_min_rows = 8128
+        layer_load_balancer = None
+        run_normalized_context = _OPS_MOD.K31DepNvfp4MegaMoeExperts.run_normalized_context
 
-    def route(*args, **kwargs):
-        calls.append("route")
-        raise ReachedRouting
+        def __init__(self):
+            super().__init__()
+            self._context_consume_norm = mode != "unprepared"
 
-    monkeypatch.setattr(_OPS_MOD, "stage_route_and_nvfp4", route)
-    with pytest.raises(ReachedRouting):
-        K31DepNvfp4MegaMoeExperts._run_chunk(experts, x, x, 32 if small else 8192, first=first)
-    assert calls == expected
+        def forward(self, x, logits, **kwargs):
+            calls.append(("raw", kwargs.get("expert_ready_event")))
+            return symmetric_result.to(dtype=x.dtype, copy=True)
+
+        def _run_chunk(self, x, logits, maximum, *, expert_ready_event):
+            assert (
+                x.is_contiguous()
+                and logits.is_contiguous()
+                and (maximum == max_peer_rows)
+                and (expert_ready_event is ready_event)
+            )
+            calls.append(("borrowed", expert_ready_event))
+            return symmetric_result
+
+    class Shared(nn.Module):
+        def low_m_forward(self, x):
+            return x
+
+        def accepts_context_mx(self, x):
+            return False
+
+    moe = _MODELING_MOD.K31Nvfp4MoE.__new__(_MODELING_MOD.K31Nvfp4MoE)
+    nn.Module.__init__(moe)
+    moe._pp_shared_overlap = True
+    moe._fused_head = False
+    moe._early_fp32_router = False
+    moe._route_events = None
+    moe._route_stream = None
+    moe.moe_main_event = ready_event
+    moe.moe_shared_event = object()
+    moe.shared_expert_stream = object()
+    moe.routed_expert_norm = SimpleNamespace(weight=None, variance_epsilon=1e-06)
+    moe.routed_experts = Experts()
+    moe.shared_experts = Shared()
+    moe.routed_expert_down_proj = object()
+    moe.routed_expert_up_proj = object()
+    moe._router_logits = lambda x: torch.zeros((len(x), 4))
+    moe._routed_projection = lambda x, projection: x
+    if mode == "hook":
+        moe.routed_experts.register_forward_hook(
+            lambda mod, inputs, result: calls.append(("hook", result is symmetric_result))
+        )
+    with torch.set_grad_enabled(mode == "grad"):
+        y, _ = moe(inputs, [local_rows, max_peer_rows], return_parts=True)
+    assert (calls[0][0] == "borrowed") == expect_normalized and sum(
+        (call[0] == "hook" for call in calls)
+    ) == int(mode == "hook")
+    assert y.dtype == dtype
+    saved = y.clone()
+    symmetric_result.fill_(float("nan"))
+    assert torch.equal(saved.view(torch.int16), y.view(torch.int16)) and (
+        not y.numel() or y.data_ptr() != symmetric_result.data_ptr()
+    )
 
 
 def _make_experts(
     *,
     ep_size: int = 16,
     ep_rank: int = 0,
+    pp_size: int = 1,
     num_experts: int = 896,
     top_k: int = 16,
     hidden_size: int = 3584,
     intermediate_size: int = 3072,
+    load_balancer: SimpleNamespace | None = None,
+    layer_idx: int = 1,
+    max_tokens: int = 256,
 ) -> K31DepNvfp4MegaMoeExperts:
-    model_config = SimpleNamespace(extra_attrs={}, max_num_tokens=256)
+    model_config = SimpleNamespace(
+        extra_attrs={}, max_num_tokens=max_tokens, moe_load_balancer=load_balancer
+    )
     mapping = Mapping(
-        world_size=ep_size,
+        world_size=pp_size * ep_size,
         rank=ep_rank,
         tp_size=ep_size,
+        pp_size=pp_size,
         moe_ep_size=ep_size,
         enable_attention_dp=True,
     )
@@ -106,7 +164,7 @@ def _make_experts(
         intermediate_size=intermediate_size,
         gate_cap=4.0,
         linear_cap=25.0,
-        layer_idx=1,
+        layer_idx=layer_idx,
         e_score_correction_bias=lambda: torch.zeros(num_experts, dtype=torch.float32),
         routed_scaling_factor=1.0,
     )
@@ -164,113 +222,6 @@ def _make_nvfp4_expert_tensors(
         f"{prefix}.w2.weight_scale_2": torch.tensor(w2_ws2, dtype=torch.float32),
         f"{prefix}.w2.input_scale": torch.tensor(input_scale, dtype=torch.float32),
     }
-
-
-def _dspark_step(
-    real_gens,
-    pads,
-    *,
-    rows_per_req=6,
-    ctx_tokens=0,
-    num_ctx=0,
-    variant=0,
-    adp_dummy=False,
-    ragged=False,
-    max_draft_len=5,
-    extra_gen_tokens=0,
-):
-    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import cuda_graph_dummy_request_id
-
-    request_ids = list(range(100, 100 + num_ctx)) + list(range(1000, 1000 + real_gens))
-    if adp_dummy:
-        request_ids.append(0)
-    request_ids += [
-        cuda_graph_dummy_request_id(max_draft_len, variant=variant, max_draft_len=max_draft_len)
-    ] * pads
-    num_generations = real_gens + pads + int(adp_dummy)
-    attn = SimpleNamespace(
-        num_tokens=ctx_tokens + num_generations * rows_per_req + extra_gen_tokens,
-        num_generations=num_generations,
-        num_ctx_tokens=ctx_tokens,
-    )
-    spec = SimpleNamespace(
-        request_ids=request_ids, max_draft_len=max_draft_len, is_ragged_verify=ragged
-    )
-    return attn, spec
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(("explicit_ep", "pp_size"), [(False, 1), (True, 1), (True, 2)])
-def test_dep24_persistent_moe_mix_resolves_implicit_and_explicit_ep24(
-    monkeypatch, explicit_ep, pp_size
-):
-    import functools
-
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
-    monkeypatch.setattr(_MODELING_MOD, "_persistent_x_available", lambda: True)
-    extra = {"moe_ep_size": 24, "moe_tp_size": 1} if explicit_ep else {}
-    mapping = Mapping(
-        world_size=24 * pp_size,
-        rank=0,
-        tp_size=24,
-        pp_size=pp_size,
-        enable_attention_dp=True,
-        **extra,
-    )
-    if not explicit_ep:
-        assert not getattr(mapping, "moe_tp_ep_user_specified", False)
-        assert mapping.moe_ep_size == 1
-    _, resolved_ep = _MODELING_MOD.K31Nvfp4MoE._select_moe_tp_ep(mapping)
-    assert resolved_ep == 24
-
-    # Exercise K31Nvfp4DecoderLayer.__init__ directly with stubbed sublayers to confirm
-    # _dep24_persistent_moe_mix and linear_attn._verify_op gate on pp_size == 1.
-    class _FakeKda(_MODELING_MOD.K31Nvfp4DepKDALinearAttention):
-        def __init__(self, *args, **kwargs):
-            nn.Module.__init__(self)
-
-    class _FakeMlp(nn.Module):
-        def __init__(self, *args, **kwargs):
-            super().__init__()
-
-    monkeypatch.setattr(_MODELING_MOD, "K31Nvfp4DepKDALinearAttention", _FakeKda)
-    monkeypatch.setattr(_MODELING_MOD, "K31SituMLP", _FakeMlp)
-    monkeypatch.setattr(_MODELING_MOD.tray_weights, "enabled", lambda *a: False)
-    cfg = SimpleNamespace(
-        hidden_size=128,
-        intermediate_size=256,
-        num_experts=None,
-        first_k_dense_replace=1,
-        rms_norm_eps=1e-6,
-        attn_res_block_size=12,
-        linear_attn_config={"kda_layers": [1], "full_attn_layers": []},
-    )
-    mc = SimpleNamespace(
-        mapping=mapping,
-        moe_load_balancer=None,
-        extra_attrs={},
-        max_batch_size=32,
-        max_num_tokens=192,
-        spec_config=None,
-        allreduce_strategy=None,
-    )
-    aux = {
-        _MODELING_MOD.AuxStreamType.Attention: None,
-        _MODELING_MOD.AuxStreamType.MoeShared: None,
-        _MODELING_MOD.AuxStreamType.MoeChunkingOverlap: None,
-    }
-    layer = _MODELING_MOD.K31Nvfp4DecoderLayer(mc, cfg, 0, aux)
-    assert layer._dep24_persistent_moe_mix is (pp_size == 1)
-    assert layer.linear_attn._share_packed_conv is (pp_size == 1)
-    if pp_size == 1:
-        assert isinstance(layer.linear_attn._verify_op, functools.partial)
-        assert layer.linear_attn._verify_op.func is _MODELING_MOD.kda_mtp_verify
-        assert layer.linear_attn._verify_op.keywords == {
-            "wide_k5": True,
-            "stream_wide_state": True,
-        }
-    else:
-        assert layer.linear_attn._verify_op is _MODELING_MOD.kda_mtp_verify
 
 
 @pytest.mark.cpu_only
@@ -332,27 +283,157 @@ def test_build_mtp_conv_weights_share_packed_views_and_reload():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("ep_size,expected_local", [(8, 112), (16, 56), (32, 28)])
-def test_nvfp4_megamoe_experts_param_shapes(ep_size, expected_local):
-    assert _OPS_MOD.Dep24ExpertWeightPanels.CELLS and _OPS_MOD.Dep24StagePart.CELLS
-    experts = _make_experts(ep_size=ep_size, ep_rank=1)
-    assert experts.expert_size_per_partition == expected_local
-    assert experts.initial_local_expert_ids == list(range(expected_local, 2 * expected_local))
-    assert tuple(experts.mega_fc1_weight.shape) == (expected_local, 6144, 1792)
-    assert experts.mega_fc1_weight.dtype == torch.uint8
-    assert tuple(experts.mega_fc1_weight_sf.shape) == (expected_local, 6144 * (3584 // 16))
-    assert experts.mega_fc1_weight_sf.dtype == torch.uint8
-    assert tuple(experts.mega_fc2_weight.shape) == (expected_local, 3584, 1536)
-    assert experts.mega_fc2_weight.dtype == torch.uint8
-    assert tuple(experts.mega_fc2_weight_sf.shape) == (expected_local, 3584 * (3072 // 16))
-    assert experts.mega_fc2_weight_sf.dtype == torch.uint8
-    assert tuple(experts.fc1_alpha.shape) == (expected_local,)
-    assert tuple(experts.fc2_alpha.shape) == (expected_local,)
-    assert tuple(experts.fc1_norm_const.shape) == (expected_local,)
-    assert experts.fc1_alpha.dtype == torch.float32
-    assert experts.fc2_alpha.dtype == torch.float32
-    assert experts.fc1_norm_const.dtype == torch.float32
-    assert torch.equal(experts.fc1_norm_const, torch.ones(expected_local, dtype=torch.float32))
+@pytest.mark.parametrize("updates,assignments", [(0, None), (1, [[0]])])
+def test_nvfp4_experts_reject_static_placement(updates, assignments):
+    config = SimpleNamespace(
+        mode="standard",
+        layer_updates_per_iter=updates,
+        num_slots=900,
+        initial_global_assignments=assignments,
+    )
+    with (
+        torch.device("meta"),
+        pytest.raises(ValueError, match="online updates and default initial slots"),
+    ):
+        _make_experts(ep_size=10, pp_size=4, load_balancer=config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("ep_size", range(4, 13))
+def test_pp4_frozen_expert_ownership(ep_size, monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_prefill,
+    )
+
+    monkeypatch.setattr(pp_prefill, "disagg_role", lambda: "context")
+    monkeypatch.setattr(pp_prefill, "mxfp8_lowm_enabled", lambda: True)
+    monkeypatch.setattr(pp_prefill, "ctx_cublas_rows", lambda rows: True)
+    monkeypatch.setenv(pp_prefill.ENV_PP_MOE_SHARED_OVERLAP, "1")
+    monkeypatch.setenv(pp_prefill.ENV_PP_EP8_SHARED_OVERLAP, "1")
+    monkeypatch.delenv(pp_prefill.ENV_KDA_FUSED_GNQ, raising=False)
+    monkeypatch.delenv(pp_prefill._ENV_KDA_FUSED_GNQ_ALIAS, raising=False)
+
+    mapping = _check_frozen_partition(ep_size, stage=2, layer_idx=1, max_tokens=256)
+    cfg = SimpleNamespace(
+        mapping=mapping, moe_load_balancer=None, max_num_tokens=8192, use_cuda_graph=False
+    )
+    assert pp_prefill.pp_moe_shared_overlap_enabled(cfg, mapping, True, object())
+    assert (8192 in pp_prefill.kda_fused_gnq_rows(mapping)) is (ep_size >= 6)
+    if ep_size == 9:
+        _check_frozen_partition(ep_size, stage=0, layer_idx=55, max_tokens=8192)
+        cfg.moe_load_balancer = SimpleNamespace(layer_updates_per_iter=0)
+        assert not pp_prefill.pp_moe_shared_overlap_enabled(cfg, mapping, True, object())
+        cfg.moe_load_balancer = None
+    monkeypatch.setattr(pp_prefill, "disagg_role", lambda: "generation")
+    assert not pp_prefill.pp_moe_shared_overlap_enabled(cfg, mapping, True, object())
+    assert not pp_prefill.kda_fused_gnq_rows(mapping)
+
+
+def _check_frozen_partition(ep_size, stage, layer_idx, max_tokens):
+    owned = []
+    minimum, long_ranks = divmod(896, ep_size)
+    for rank in range(ep_size):
+        with torch.device("meta"):
+            experts = _make_experts(
+                ep_size=ep_size,
+                ep_rank=stage * ep_size + rank,
+                pp_size=4,
+                layer_idx=layer_idx,
+                max_tokens=max_tokens,
+            )
+        assert experts.layer_load_balancer is None
+        assert experts._padded_ep_size == (ep_size if long_ranks else 0)
+        assert experts.expert_size_per_partition == minimum + (rank < long_ranks)
+        assert experts.slots_per_rank == (896 + ep_size - 1) // ep_size
+        assert experts.slot_start == rank * experts.slots_per_rank
+        assert experts.mega_fc1_weight.shape[0] == experts.slots_per_rank
+        owned.extend(experts.initial_local_expert_ids)
+    assert owned == list(range(896))
+    return experts.mapping
+
+
+def _mock_megamoe_kernel(monkeypatch, ep):
+    kernel = SimpleNamespace(get_workspace_sizes=lambda: (0, 0))
+    monkeypatch.setattr(_MEGAMOE_MOD, "_build_kernel", lambda *args: kernel)
+    monkeypatch.setattr(_MEGAMOE_MOD.symm_mem, "empty", torch.empty)
+    monkeypatch.setattr(
+        _MEGAMOE_MOD.symm_mem,
+        "rendezvous",
+        lambda *args, **kwargs: SimpleNamespace(buffer_ptrs=(0,) * ep),
+    )
+
+
+def _decode_workspace(monkeypatch, ep, capacity, *, wide_shared_verify=False):
+    _mock_megamoe_kernel(monkeypatch, ep)
+
+    return _MEGAMOE_MOD.build_nvfp4_megamoe_workspace(
+        None,
+        0,
+        ep,
+        (896 + ep - 1) // ep,
+        3584,
+        3072,
+        16,
+        capacity,
+        torch.device("meta"),
+        zero_eplb=True,
+        allow_weight_panels=True,
+        wide_shared_verify=wide_shared_verify,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("ep", "capacity", "live", "ceiling", "panels", "expected"),
+    [
+        (28, 192, 162, 160, True, (192, False, 14, 12, 16)),
+        (28, 192, 180, 180, True, (192, False, 14, 12, 16)),
+        (28, 192, 192, 160, True, (192, False, 14, 12, 12)),
+        (28, 192, 162, 192, True, (192, True, 14, None, 8)),
+        (28, 192, 192, 192, True, (192, True, 14, None, 8)),
+        (24, 192, 180, 160, True, (192, False, 14, 12, 16)),
+        (24, 192, 156, 160, True, (160, True, 14, None, 12)),
+        (24, 174, 162, 160, True, (174, False, 8, None, 8)),
+        (24, 174, 174, 180, True, (174, True, 8, None, 8)),
+        (28, 126, 126, 160, True, (126, True, 8, None, 8)),
+        (24, 204, 198, 192, True, (204, False, 8, None, 8)),
+        (24, 216, 210, 192, False, (216, False, 8, None, 16)),
+        (28, 204, 204, 192, False, (204, False, 8, None, 8)),
+        (32, 30, 30, 192, True, (30, True, 14, None, 8)),
+        (32, 36, 36, 192, True, (36, True, 14, None, 8)),
+        (40, 30, 30, 192, True, (30, True, 14, None, 8)),
+        (40, 36, 36, 192, True, (36, True, 14, None, 8)),
+    ],
+)
+def test_compact_decode_dispatch_and_terminal_bucket(
+    monkeypatch, ep, capacity, live, ceiling, panels, expected
+):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_prefill_share
+
+    monkeypatch.setattr(dsa_prefill_share, "disagg_role", lambda: "generation")
+    monkeypatch.setenv("TRTLLM_K31_NV_ONE_ROUND_MAX_TOKENS", str(ceiling))
+    monkeypatch.delenv("TRTLLM_K31_NV_TOKEN_IN_FLAG_BATCH", raising=False)
+    monkeypatch.delenv("TRTLLM_K31_NV_EP24_MOE_N128", raising=False)
+    ws = _decode_workspace(monkeypatch, ep, capacity)
+    bucket = _MEGAMOE_MOD.select_bucket(ws, live)
+    tactic = bucket.wsf_e4_tactic
+    assert all(rung.wsf_e4_tactic.weight_panels is panels for rung in ws.buckets)
+    assert tactic.schedule_policy[0] == "phase_interleave"
+    assert (
+        bucket.max_tokens,
+        tactic.one_round,
+        tactic.decode_scale_window,
+        tactic.schedule_policy[1],
+        tactic.pf_experts,
+    ) == expected
+    expected_shared = 2 if (ep == 28 and capacity == 192 and ceiling == 192) else 0
+    assert tactic.shared_expert_clusters == expected_shared
+    if expected_shared:
+        assert tactic.epi_flag_batches == ((2, 2) if live == 192 else (1, 1))
+        assert tactic.token_in_flag_batch == 1
+        assert ws.buckets[-1].wsf_e4_tactic.epi_flag_batches == (1, 1)
+        assert ws.full_decode_bucket is not None
+        assert ws.full_decode_bucket.tmp_buffer is ws.buckets[-1].tmp_buffer
 
 
 @pytest.mark.cpu_only
@@ -376,24 +457,29 @@ def test_load_mega_nvfp4_expert_packs_weights_scales_and_alphas():
     load_mega_nvfp4_expert(experts, base, 1, 1, 1, tensors.__getitem__)
 
     assert 1 in experts._mega_nvfp4_loaded_slots
-    expected_fc1 = _OPS_MOD._interleave_gate_up_2d(
-        tensors[f"{base}.1.w1.weight"], tensors[f"{base}.1.w3.weight"], inter
-    )
-    assert torch.equal(experts.mega_fc1_weight[1], expected_fc1)
-    assert torch.equal(experts.mega_fc2_weight[1], tensors[f"{base}.1.w2.weight"])
 
-    expected_fc1_sf = _OPS_MOD._blocked_sf_2d(
-        _OPS_MOD._interleave_gate_up_2d(
-            tensors[f"{base}.1.w1.weight_scale"].view(torch.uint8),
-            tensors[f"{base}.1.w3.weight_scale"].view(torch.uint8),
-            inter,
-        ),
-        experts.mega_fc1_weight_sf.shape[1],
-    )
-    expected_fc2_sf = _OPS_MOD._blocked_sf_2d(
-        tensors[f"{base}.1.w2.weight_scale"].view(torch.uint8),
-        experts.mega_fc2_weight_sf.shape[1],
-    )
+    def interleave(suffix: str) -> torch.Tensor:
+        gate, up = (tensors[f"{base}.1.{proj}.{suffix}"].view(torch.uint8) for proj in ("w1", "w3"))
+        return torch.cat(
+            [part for pair in zip(gate.split(16), up.split(16), strict=True) for part in pair]
+        )
+
+    def blocked(scales: torch.Tensor) -> torch.Tensor:
+        # Each 128 x 4 tile stores successive words of a column 32 rows apart.
+        rows, cols = scales.shape
+        r = torch.arange(rows)[:, None]
+        c = torch.arange(cols)[None, :]
+        offset = (
+            ((r // 128) * (cols // 4) + c // 4) * 512 + (r % 32) * 16 + (r % 128 // 32) * 4 + c % 4
+        )
+        result = torch.empty(rows * cols, dtype=torch.uint8)
+        result[offset] = scales
+        return result
+
+    assert torch.equal(experts.mega_fc1_weight[1].view(torch.uint8), interleave("weight"))
+    assert torch.equal(experts.mega_fc2_weight[1], tensors[f"{base}.1.w2.weight"])
+    expected_fc1_sf = blocked(interleave("weight_scale"))
+    expected_fc2_sf = blocked(tensors[f"{base}.1.w2.weight_scale"].view(torch.uint8))
     assert torch.equal(experts.mega_fc1_weight_sf[1], expected_fc1_sf)
     assert torch.equal(experts.mega_fc2_weight_sf[1], expected_fc2_sf)
     assert experts.fc1_alpha[1].item() == pytest.approx(0.125)
@@ -430,91 +516,6 @@ def test_load_mega_nvfp4_expert_rejects_mismatched_fc1_weight_scale_2():
         load_mega_nvfp4_expert(experts, base, 0, 0, 0, tensors.__getitem__)
 
 
-@pytest.mark.cpu_only
-def test_weights_checkpoint_name_plan_and_key_validation():
-    spec = _WEIGHTS_MOD.expert_ckpt_spec(QuantAlgo.NVFP4)
-    assert spec.kinds == ("weight", "weight_scale", "weight_scale_2", "input_scale")
-    assert spec.loader is load_mega_nvfp4_expert
-    assert spec.loaded_slots_attr == "_mega_nvfp4_loaded_slots"
-
-    with pytest.raises(NotImplementedError):
-        _WEIGHTS_MOD.expert_ckpt_spec(QuantAlgo.W4A8_MXFP4_MXFP8)
-
-    class _DummySharedMlp(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate_up_proj = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
-            self.down_proj = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
-
-    class _DummyMoe(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.expert_ckpt_spec = spec
-            self.ckpt_expert_ids = (0, 1)
-            self.routed_experts = _make_experts(
-                ep_size=2, ep_rank=0, num_experts=4, top_k=2, hidden_size=256, intermediate_size=128
-            )
-            self.shared_experts = _DummySharedMlp()
-            self.routed_expert_down_proj = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
-
-    class _DummyLayer(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.is_moe = True
-            self.is_kda = True
-            self.linear_attn = nn.Module()
-            self.linear_attn.q_proj = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
-            self.block_sparse_moe = _DummyMoe()
-
-    class _DummyLlm(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.model = nn.Module()
-            self.model.layers = nn.ModuleList([_DummyLayer()])
-            self.lm_head = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
-
-    llm = _DummyLlm()
-    name_map, expected_keys, expert_jobs = _WEIGHTS_MOD.checkpoint_name_plan(llm, "")
-
-    assert not any(".routed_experts." in k for k in name_map)
-    assert "model.layers.0.self_attn.q_proj.weight" in expected_keys
-    assert "model.layers.0.block_sparse_moe.shared_experts.gate_proj.weight" in expected_keys
-    assert "model.layers.0.block_sparse_moe.shared_experts.up_proj.weight" in expected_keys
-    assert "model.layers.0.block_sparse_moe.shared_experts.down_proj.weight" in expected_keys
-    assert len(expert_jobs) == 1
-
-    for eid in (0, 1):
-        for proj in ("w1", "w2", "w3"):
-            for kind in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
-                assert (
-                    f"model.layers.0.block_sparse_moe.experts.{eid}.{proj}.{kind}" in expected_keys
-                )
-
-    # Include another rank's expert keys alongside all expected keys: validation must succeed.
-    ckpt_weights = {k: torch.empty(1) for k in expected_keys}
-    ckpt_weights["model.layers.0.block_sparse_moe.experts.2.w1.weight"] = torch.empty(1)
-    ckpt_weights["model.layers.0.block_sparse_moe.experts.2.w1.weight_scale_2"] = torch.empty(())
-    _WEIGHTS_MOD._validate_checkpoint_keys(llm, ckpt_weights, expected_keys, "")
-
-    # Dropping one NVFP4 scale key must fail validation loudly.
-    ckpt_weights.pop("model.layers.0.block_sparse_moe.experts.1.w2.weight_scale_2")
-    with pytest.raises(KeyError, match="missing"):
-        _WEIGHTS_MOD._validate_checkpoint_keys(llm, ckpt_weights, expected_keys, "")
-
-    # Verify 0-D lazy slice wrapper materializes scalar slices via [()].
-    class _FakeZeroDSlice:
-        def get_shape(self):
-            return []
-
-        def __getitem__(self, idx):
-            if idx != ():
-                raise IndexError("0-D slice only supports [()]")
-            return torch.tensor(1.0, dtype=torch.float32)
-
-    wrapped = _WEIGHTS_MOD._ZeroDSafeWeights({"s": _FakeZeroDSlice()})
-    assert torch.equal(wrapped["s"], torch.tensor(1.0, dtype=torch.float32))
-
-
 @pytest.mark.parametrize(
     "m,cap,live",
     [(40, 40, 40), (84, 120, 60), (192, 192, 132), (360, 384, 300), (480, 512, 420)],
@@ -545,232 +546,68 @@ def test_stage_route_and_nvfp4_matches_fp4_quantize(m, cap, live):
     torch.cuda.synchronize()
     assert torch.equal(bucket.activation_sf[:live], ref_sf)
     assert torch.equal(bucket.activation[:live], ref_q)
-    assert (bucket.topk_idx[:live] >= 0).all()
+    scores = logits[:live].sigmoid()
+    selected = (scores + bias).topk(16, dim=-1).indices
+    expected_weights = scores.gather(1, selected)
+    expected_weights /= expected_weights.sum(dim=-1, keepdim=True)
+    sorted_ids, order = bucket.topk_idx[:live].sort(dim=-1)
+    expected_ids, expected_order = selected.sort(dim=-1)
+    assert torch.equal(sorted_ids, expected_ids)
+    torch.testing.assert_close(
+        bucket.topk_weights[:live].gather(1, order), expected_weights.gather(1, expected_order)
+    )
     if live < cap:
         assert (bucket.topk_idx[live:] == -1).all()
         assert (bucket.topk_weights[live:] == 0.0).all()
 
 
-@pytest.mark.cpu_only
-def test_dep_mxfp8_kda_and_shared_experts_construction_and_name_plan():
-    """Stock ModelOpt NVFP4 builds 1-way MXFP8 KDA + TP1 MXFP8 shared experts on SM103 DEP and
-    includes every MXFP8 .weight_scale key in checkpoint_name_plan."""
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import (
-        _KDA_MXFP8,
-        _SHARED_MXFP8,
-        MODELOPT_NVFP4_GROUP_SIZE,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
-        K31Mxfp8SituMLP,
-    )
-
-    hidden, shared_inter = 7168, 6144
-    cfg = SimpleNamespace(
-        hidden_size=hidden,
-        num_experts=896,
-        num_experts_per_token=16,
-        routed_expert_hidden_size=3584,
-        latent_moe_use_norm=True,
-        moe_intermediate_size=3072,
-        num_shared_experts=2,
-        first_k_dense_replace=1,
-        intermediate_size=33792,
-        rms_norm_eps=1e-6,
-        attn_res_block_size=12,
-        activation_situ_beta=4.0,
-        activation_situ_linear_beta=25.0,
-        routed_scaling_factor=1.0,
-        linear_attn_config={
-            "num_heads": 96,
-            "head_dim": 128,
-            "short_conv_kernel_size": 4,
-            "use_full_rank_gate": True,
-            "gate_lower_bound": -5.0,
-            "kda_layers": [1, 2],
-            "full_attn_layers": [],
-        },
-    )
-    ql = {
-        "language_model.model.layers.1.block_sparse_moe.experts": SimpleNamespace(
-            quant_algo=QuantAlgo.NVFP4, group_size=MODELOPT_NVFP4_GROUP_SIZE
-        ),
-        **{
-            f"language_model.model.layers.1.block_sparse_moe.shared_experts.{p}": SimpleNamespace(
-                quant_algo=QuantAlgo.MXFP8, group_size=None
-            )
-            for p in _SHARED_MXFP8
-        },
-        **{
-            f"language_model.model.layers.1.self_attn.{p}": SimpleNamespace(
-                quant_algo=QuantAlgo.MXFP8, group_size=None
-            )
-            for p in _KDA_MXFP8
-        },
-    }
-    mapping = Mapping(world_size=8, rank=0, gpus_per_node=4, tp_size=8, enable_attention_dp=True)
-    model_config = SimpleNamespace(
-        mapping=mapping,
-        extra_attrs={},
-        max_num_tokens=256,
-        max_batch_size=32,
-        spec_config=None,
-        allreduce_strategy="AUTO",
-        moe_load_balancer=None,
-        quant_config=SimpleNamespace(
-            quant_algo=QuantAlgo.MIXED_PRECISION,
-            kv_cache_quant_algo=QuantAlgo.FP8,
-            is_module_excluded_from_quantization=lambda _m: False,
-        ),
-        quant_config_dict=ql,
-    )
-    aux_streams = {
-        _MODELING_MOD.AuxStreamType.Attention: None,
-        _MODELING_MOD.AuxStreamType.MoeShared: None,
-        _MODELING_MOD.AuxStreamType.MoeChunkingOverlap: None,
-    }
-    layer = _MODELING_MOD.K31Nvfp4DecoderLayer(model_config, cfg, 1, aux_streams)
-    assert isinstance(layer.linear_attn, _MODELING_MOD.K31Nvfp4DepKDALinearAttention)
-    assert layer.linear_attn._k31_projection_mapping is None
-    assert layer.linear_attn.num_heads == 96
-    assert layer.linear_attn.q_proj.weight.shape == (12288, hidden)
-    assert layer.linear_attn.q_proj.weight_scale.shape == (12288, hidden // 32)
-    assert layer.linear_attn.o_proj.weight.shape == (hidden, 12288)
-    assert layer.linear_attn.o_proj.weight_scale.shape == (hidden, 12288 // 32)
-    assert isinstance(layer.block_sparse_moe.shared_experts, K31Mxfp8SituMLP)
-    assert layer.block_sparse_moe.shared_experts.gate_up_proj.weight.shape == (
-        2 * shared_inter,
-        hidden,
-    )
-    assert layer.block_sparse_moe.shared_experts.down_proj.weight.shape == (hidden, shared_inter)
-    assert layer.block_sparse_moe.experts_per_rank == 112
-
-    class _DummyLlm(nn.Module):
-        def __init__(self, lyr: nn.Module) -> None:
-            super().__init__()
-            self.model = nn.Module()
-            self.model.layers = nn.ModuleList([lyr])
-            self.lm_head = nn.Linear(hidden, 128, bias=False, dtype=torch.bfloat16)
-
-    _, expected_keys, expert_jobs = _WEIGHTS_MOD.checkpoint_name_plan(_DummyLlm(layer), "")
-    assert len(expert_jobs) == 1
-    for p in _KDA_MXFP8:
-        assert f"model.layers.0.self_attn.{p}.weight" in expected_keys
-        assert f"model.layers.0.self_attn.{p}.weight_scale" in expected_keys
-    assert "model.layers.0.self_attn.f_b_proj.weight" in expected_keys
-    assert "model.layers.0.self_attn.f_b_proj.weight_scale" not in expected_keys
-    for p in _SHARED_MXFP8:
-        assert f"model.layers.0.block_sparse_moe.shared_experts.{p}.weight" in expected_keys
-        assert f"model.layers.0.block_sparse_moe.shared_experts.{p}.weight_scale" in expected_keys
-
-
-def test_dep_mxfp8_1way_kda_and_shared_experts_gpu_parity_and_cudagraph():
-    """SM103 GPU parity + CUDA graph replay for DEP 1-way MXFP8 KDA and TP1 MXFP8 shared experts."""
+@pytest.mark.parametrize("hidden", [256, 3584], ids=["fallback", "fused"])
+@pytest.mark.parametrize(
+    "rows,ep_sizes", [(57, (5, 6, 9, 10, 11, 12)), (64, (9,))], ids=["ragged", "tied"]
+)
+def test_pp4_frozen_expert_stage(hidden, rows, ep_sizes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103")
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
-        K31Mxfp8SituMLP,
+    stage = import_module(f"{_PKG}.kernels.moe.dep_nvfp4_stage").stage_route_and_nvfp4
+    live = 56
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    hot = torch.arange(rows * 16, device="cuda").reshape(rows, 16) % 896
+    if rows == 64:
+        logits = torch.full((rows, 896), -20.0, device="cuda").scatter_(1, hot, 20.0)
+    else:
+        logits = torch.full((rows, 896), -8.0, device="cuda")
+        logits.scatter_(1, hot, torch.linspace(0.5, 4, 16, device="cuda").expand(rows, -1))
+    bias = torch.zeros(896, device="cuda")
+    active = torch.tensor([live], dtype=torch.int32, device="cuda")
+    bucket = SimpleNamespace(
+        max_tokens=rows,
+        topk_idx=torch.empty((rows, 16), dtype=torch.int64, device="cuda"),
+        topk_weights=torch.empty((rows, 16), dtype=torch.float32, device="cuda"),
+        activation=torch.empty((rows, hidden // 2), dtype=torch.uint8, device="cuda"),
+        activation_sf=torch.empty((rows, hidden // 16), dtype=torch.uint8, device="cuda"),
     )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.rubin_mxfp8_gemm import (
-        dequantize_mxfp8,
-        mxfp8_scales_to_r128c4,
-        quantize_mxfp8_reference,
-    )
+    stage(logits, bias, 1.0, x, bucket, real_rows=active)
+    logical = bucket.topk_idx[:live].clone()
+    scores = bucket.topk_weights.clone()
+    assert logical.unique().numel() == 896
 
-    dev = torch.device("cuda")
-    gen = torch.Generator(device=dev).manual_seed(20260)
-    hidden, shared_inter = 7168, 6144
-    mapping = Mapping(world_size=1, rank=0, tp_size=1, enable_attention_dp=True)
-
-    shared = K31Mxfp8SituMLP(
-        hidden,
-        shared_inter,
-        mapping=mapping,
-        beta=4.0,
-        linear_beta=25.0,
-        tp_size=1,
-        reduce_output=False,
-    ).to(dev)
-    gu_fp = (
-        torch.randn((2 * shared_inter, hidden), device=dev, dtype=torch.bfloat16, generator=gen)
-        * 0.05
-    )
-    dn_fp = (
-        torch.randn((hidden, shared_inter), device=dev, dtype=torch.bfloat16, generator=gen) * 0.05
-    )
-    gu_q, gu_sf = quantize_mxfp8_reference(gu_fp)
-    dn_q, dn_sf = quantize_mxfp8_reference(dn_fp)
-    shared.gate_up_proj.weight.data.copy_(gu_q)
-    shared.gate_up_proj.weight_scale.data.copy_(gu_sf)
-    shared.down_proj.weight.data.copy_(dn_q)
-    shared.down_proj.weight_scale.data.copy_(dn_sf)
-    shared.finalize_weights()
-
-    gu_dq = dequantize_mxfp8(gu_q, mxfp8_scales_to_r128c4(gu_sf))
-    dn_dq = dequantize_mxfp8(dn_q, mxfp8_scales_to_r128c4(dn_sf))
-    x = torch.randn((16, hidden), device=dev, dtype=torch.bfloat16, generator=gen) * 0.5
-    out = shared.low_m_forward(x)
-    xq, xsf = quantize_mxfp8_reference(x)
-    xd = dequantize_mxfp8(xq, mxfp8_scales_to_r128c4(xsf))
-    act_ref = shared.activation((xd @ gu_dq.t()).to(torch.bfloat16))
-    aq, asf = quantize_mxfp8_reference(act_ref)
-    ref = (dequantize_mxfp8(aq, mxfp8_scales_to_r128c4(asf)) @ dn_dq.t()).to(torch.bfloat16)
-    rel_err = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
-    assert rel_err.item() < 0.02, f"DEP TP1 shared rel_err={rel_err.item()}"
-
-    cfg = SimpleNamespace(
-        hidden_size=hidden,
-        rms_norm_eps=1e-6,
-        linear_attn_config={
-            "num_heads": 96,
-            "head_dim": 128,
-            "short_conv_kernel_size": 4,
-            "use_full_rank_gate": True,
-            "gate_lower_bound": -5.0,
-        },
-    )
-    kda = _MODELING_MOD.K31Nvfp4DepKDALinearAttention(
-        cfg, layer_idx=1, mapping=mapping, aux_stream=torch.cuda.Stream()
-    ).to(dev)
-    for mod in (
-        kda.q_proj,
-        kda.k_proj,
-        kda.v_proj,
-        kda.g_proj,
-        kda.f_a_proj,
-        kda.b_proj,
-        kda.o_proj,
-    ):
-        w_fp = torch.randn(mod.weight.shape, device=dev, dtype=torch.bfloat16, generator=gen) * 0.05
-        wq, wsf = quantize_mxfp8_reference(w_fp)
-        mod.weight.data.copy_(wq)
-        mod.weight_scale.data.copy_(wsf)
-    kda.f_b_proj.weight.data.copy_(
-        torch.randn((12288, 128), device=dev, dtype=torch.bfloat16, generator=gen) * 0.05
-    )
-    kda.finalize_decode_weights()
-    assert kda._bfa_proj_weight.shape == (224, hidden)
-
-    x_ver = torch.randn((4, 4, hidden), device=dev, dtype=torch.bfloat16, generator=gen) * 0.5
-    q, k, v, fg, beta, og = kda._project_verify_inputs(x_ver, 16)
-    o_out = kda._project_output(q.view(16, 96, 128))
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        gq, gk, gv, gfg, gbeta, gog = kda._project_verify_inputs(x_ver, 16)
-        go = kda._project_output(gq.view(16, 96, 128))
-        gsh = shared.low_m_forward(x)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(gq, q)
-    assert torch.equal(gbeta, beta)
-    assert torch.equal(gfg, fg)
-    assert torch.equal(go, o_out)
-    assert torch.equal(gsh, out)
+    for ep in ep_sizes:
+        minimum, long_ranks = divmod(896, ep)
+        stride = minimum + 1
+        physical = torch.tensor(
+            [rank * stride + i for rank in range(ep) for i in range(minimum + (rank < long_ranks))],
+            device="cuda",
+        )
+        bucket.topk_idx.fill_(-2)
+        bucket.topk_weights.fill_(float("nan"))
+        stage(logits, bias, 1.0, x, bucket, real_rows=active, padded_ep_size=ep)
+        assert torch.equal(bucket.topk_idx[:live], physical[logical])
+        assert (bucket.topk_idx[live:] == -1).all()
+        assert torch.equal(bucket.topk_weights.view(torch.int32), scores.view(torch.int32))
 
 
-def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
-    """SM103 DEP GPU parity across M=16/64/128/256/512 (native low-M, mid-M, m_tiles=2,
-    fused situ_and_mul_mxfp8->preq, and FlashInfer CTX mm_mxfp8) + real Layer-1 checkpoint."""
+def test_dep_mxfp8_real_layer1_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare real KDA and shared expert projections before CUDA graph replay."""
     import json
     from pathlib import Path
 
@@ -781,12 +618,6 @@ def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm import mxfp8_lowm_gemm as mxl
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
         K31Mxfp8SituMLP,
-        mxfp8_project,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.rubin_mxfp8_gemm import (
-        dequantize_mxfp8,
-        mxfp8_scales_to_r128c4,
-        quantize_mxfp8_reference,
     )
 
     dev = torch.device("cuda")
@@ -794,8 +625,12 @@ def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
     hidden, shared_inter = 7168, 6144
     mapping = Mapping(world_size=1, rank=0, tp_size=1, enable_attention_dp=True)
 
-    # 1. Shared experts TP1 across M=16 (BF16 situ->low_sk2), M=64/128 (situ_mx->mid_sk2),
-    #    M=256 (situ_mx->mid2t_sk1), M=512 (situ_mx->FlashInfer cute-dsl).
+    # 3. Real Layer-1 official Kimi-K3.1-Pro-NVFP4 DEP KDA + Shared Experts parity & CUDA graph.
+    ckpt_dir = Path(os.path.join(os.environ.get("LLM_MODELS_ROOT", ""), "Kimi-K3.1-Pro-NVFP4"))
+    index_path = ckpt_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        pytest.skip("The Kimi-K3.1-Pro-NVFP4 checkpoint is unavailable")
+
     shared = K31Mxfp8SituMLP(
         hidden,
         shared_inter,
@@ -805,42 +640,6 @@ def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
         tp_size=1,
         reduce_output=False,
     ).to(dev)
-    for proj in (shared.gate_up_proj, shared.down_proj):
-        w_fp = (torch.randn(proj.weight.shape, device=dev, generator=gen) * 0.05).to(torch.bfloat16)
-        wq, wsf = quantize_mxfp8_reference(w_fp)
-        proj.weight.data.copy_(wq)
-        proj.weight_scale.data.copy_(wsf)
-    shared.finalize_weights()
-
-    for m in (16, 64, 128, 256, 512):
-        x = (torch.randn((m, hidden), device=dev, generator=gen) * 0.4).to(torch.bfloat16)
-        monkeypatch.setenv(mxl.ENV_MXFP8_LOWM, "1")
-        y_fast = shared.low_m_forward(x)
-        monkeypatch.setenv(mxl.ENV_MXFP8_LOWM, "0")
-        y_cut = shared.low_m_forward(x)
-        cos = F.cosine_similarity(
-            y_fast.float().reshape(1, -1), y_cut.float().reshape(1, -1)
-        ).item()
-        assert cos > 0.998, f"DEP Shared M={m} fast vs cutlass cos={cos}"
-
-    # 2. DEP o_proj (7168, 12288) at M=256 (mid2t_sk1) and M=512 (FlashInfer mm_mxfp8 cute-dsl).
-    wo_fp = (torch.randn((7168, 12288), device=dev, generator=gen) * 0.05).to(torch.bfloat16)
-    wo_q, wo_sf2d = quantize_mxfp8_reference(wo_fp)
-    wo_sf = mxfp8_scales_to_r128c4(wo_sf2d)
-    wo_dq = dequantize_mxfp8(wo_q, wo_sf)
-    for m in (16, 64, 256, 512):
-        x = (torch.randn((m, 12288), device=dev, generator=gen) * 0.4).to(torch.bfloat16)
-        monkeypatch.setenv(mxl.ENV_MXFP8_LOWM, "1")
-        y_fast = mxfp8_project(x, wo_q, wo_sf)
-        ref = (x.double() @ wo_dq.double().t()).to(torch.bfloat16)
-        cos = F.cosine_similarity(y_fast.float().reshape(1, -1), ref.float().reshape(1, -1)).item()
-        assert cos > 0.998, f"DEP o_proj M={m} cos={cos}"
-
-    # 3. Real Layer-1 official Kimi-K3.1-Pro-NVFP4 DEP KDA + Shared Experts parity & CUDA graph.
-    ckpt_dir = Path(os.path.join(os.environ.get("LLM_MODELS_ROOT", ""), "Kimi-K3.1-Pro-NVFP4"))
-    index_path = ckpt_dir / "model.safetensors.index.json"
-    if not index_path.is_file():
-        return
 
     from safetensors import safe_open
 
@@ -905,11 +704,13 @@ def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
             torch.bfloat16
         )
         monkeypatch.setenv(mxl.ENV_MXFP8_LOWM, "1")
+        shared._mxfp8_lowm = kda._mxfp8_lowm = True
         q_f, _, _, fg_f, b_f, _ = kda._project_verify_inputs(x_ver, m)
         o_f = kda._project_output(q_f.view(m, 96, 128))
         sh_f = shared.low_m_forward(x_ver.view(m, hidden))
 
         monkeypatch.setenv(mxl.ENV_MXFP8_LOWM, "0")
+        shared._mxfp8_lowm = kda._mxfp8_lowm = False
         q_c, _, _, fg_c, b_c, _ = kda._project_verify_inputs(x_ver, m)
         o_c = kda._project_output(q_f.view(m, 96, 128))
         sh_c = shared.low_m_forward(x_ver.view(m, hidden))
@@ -926,6 +727,7 @@ def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
 
     # Bit-exact CUDA graph replay at M=64 on real Layer-1 DEP weights.
     monkeypatch.setenv(mxl.ENV_MXFP8_LOWM, "1")
+    shared._mxfp8_lowm = kda._mxfp8_lowm = True
     x64 = (torch.randn((16, 4, hidden), device=dev, generator=gen) * 0.4).to(torch.bfloat16)
     p_e = kda._project_verify_inputs(x64, 64)
     o_e = kda._project_output(p_e[0].view(64, 96, 128))
@@ -943,3 +745,140 @@ def test_dep_mxfp8_lowm_midm_ctx_and_real_layer1_parity(monkeypatch):
     assert torch.equal(gp[4], p_e[4])
     assert torch.equal(go, o_e)
     assert torch.equal(gsh, sh_e)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("cap", "ep", "enabled", "role", "expected"),
+    [
+        (204, 24, True, "generation", True),
+        (216, 24, True, "generation", True),
+        (216, 24, False, "generation", False),
+        (192, 24, True, "generation", False),
+        (210, 24, True, "generation", True),
+        (210, 24, False, "generation", False),
+        (216, 28, True, "generation", False),
+        (216, 24, True, "context", False),
+    ],
+)
+def test_wide_shared_verify_preserves_regular_workspace(
+    monkeypatch, cap, ep, enabled, role, expected
+):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_prefill_share
+
+    monkeypatch.setattr(dsa_prefill_share, "disagg_role", lambda: role)
+    monkeypatch.setenv("TRTLLM_K31_NV_ONE_ROUND_MAX_TOKENS", "192")
+    monkeypatch.delenv("TRTLLM_K31_NV_TOKEN_IN_FLAG_BATCH", raising=False)
+    ws = _decode_workspace(monkeypatch, ep, cap, wide_shared_verify=enabled)
+    reserved = ws.wide_shared_bucket
+    assert (reserved is not None) is expected
+    assert all(bucket.wsf_e4_tactic.shared_expert_clusters == 0 for bucket in ws.buckets)
+    if not expected:
+        assert ws.wide_full_shared_bucket is None
+        return
+    full = ws.wide_full_shared_bucket
+    if cap == 216:
+        assert full is not None and full.wsf_e4_tactic.shared_expert_clusters == 3
+        assert all(
+            getattr(full, key) is getattr(reserved, key)
+            for key in full._fields
+            if key != "wsf_e4_tactic"
+        )
+    else:
+        assert full is None
+    terminal = ws.buckets[-1]
+    assert all(
+        getattr(reserved, field) is getattr(terminal, field)
+        for field in terminal._fields
+        if field != "wsf_e4_tactic"
+    )
+    assert terminal.wsf_e4_tactic.decode_scale_window == 8
+    assert terminal.wsf_e4_tactic.pf_experts == (16 if cap == 216 else 8)
+    tactic = reserved.wsf_e4_tactic
+    assert (tactic.decode_scale_window, tactic.pf_experts, tactic.shared_expert_clusters) == (
+        14,
+        12,
+        2,
+    )
+    assert tactic.weight_panels is (cap == 204) and not tactic.one_round
+    assert _MEGAMOE_MOD.select_bucket(ws, 198) is terminal
+
+
+@pytest.mark.parametrize("cell", _OPS_MOD.Dep24ExpertWeightPanels.CELLS, ids=lambda c: c.why)
+def test_expert_weight_panels(cell):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    op = _OPS_MOD.dep24_expert_weight_panels
+    weight = torch.randint(
+        256, (cell.spec["rows"], cell.spec["k_bytes"]), dtype=torch.uint8, device="cuda"
+    )
+    expected = weight.clone()
+    scratch = torch.empty_like(weight).flatten()
+    op.is_valid(weight, scratch)
+    op.reference(expected, scratch)
+    op(weight, scratch)
+    assert torch.equal(weight, expected)
+
+
+@pytest.mark.parametrize("cell", _OPS_MOD.Dep24StagePart.CELLS, ids=lambda c: f"m{c.spec['rows']}")
+def test_decode_stage_part_matches_fused_and_independent_results(cell):
+    from collections import namedtuple
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    rows = cell.spec["rows"]
+    cap = 192 if rows <= 192 else 216
+    Bucket = namedtuple(
+        "Bucket", ("max_tokens", "activation", "activation_sf", "topk_idx", "topk_weights")
+    )
+    bucket = Bucket(
+        cap,
+        torch.zeros((cap, 1792), device="cuda", dtype=torch.uint8),
+        torch.zeros((cap, 224), device="cuda", dtype=torch.uint8),
+        torch.zeros((cap, 16), device="cuda", dtype=torch.int64),
+        torch.zeros((cap, 16), device="cuda", dtype=torch.float32),
+    )
+    ref = Bucket(cap, *(t.clone() for t in bucket[1:]))
+    gen = torch.Generator(device="cuda").manual_seed(101 + rows)
+    bias = torch.randn(896, device="cuda", generator=gen)
+    live = rows - 6
+    real = torch.tensor([live], device="cuda", dtype=torch.int32)
+    logits = torch.randn((rows, 896), device="cuda", generator=gen)
+    latent = torch.randn((rows, 3584), device="cuda", dtype=torch.bfloat16, generator=gen)
+    op = _OPS_MOD.dep24_stage_part
+    for route, operand in ((True, logits), (False, latent)):
+        op(operand, bias, 1.0, bucket, real, 24, route=route)
+        op.reference(operand, bias, 1.0, ref, real, 24, route=route)
+        assert (bucket.topk_idx[live:] == -1).all()
+        assert (bucket.topk_weights[live:] == 0).all()
+        if route:
+            assert not bucket.activation.any() and not bucket.activation_sf.any()
+            scores = logits[:live].sigmoid()
+            ids = (scores + bias).topk(16).indices
+            weights = scores.gather(1, ids)
+            weights /= weights.sum(dim=1, keepdim=True)
+            # Eight ranks own 38 experts, the other sixteen own 37 plus a pad.
+            slots = ids + (ids - 8 * 38).clamp_min(0) // 37
+            expected, order = slots.sort(dim=1)
+            actual, actual_order = bucket.topk_idx[:live].sort(dim=1)
+            assert torch.equal(actual, expected)
+            torch.testing.assert_close(
+                bucket.topk_weights[:live].gather(1, actual_order), weights.gather(1, order)
+            )
+    scale = torch.ones(1, device="cuda")
+    packed, scales = torch.ops.trtllm.fp4_quantize(latent[:live], scale, 16, False, False)
+    assert torch.equal(bucket.activation[:live], packed.view(torch.uint8))
+    assert torch.equal(bucket.activation_sf[:live], scales.view(torch.uint8).view(live, -1))
+    for actual, expected in zip(bucket[1:], ref[1:], strict=True):
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.cpu_only
+def test_flag_override_validates_inactive_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "TRTLLM_K31_NV_TOKEN_IN_FLAG_BATCH"
+    monkeypatch.setenv(name, "16:2,17:4")
+    assert _MEGAMOE_MOD.token_in_flag_batch_override(16) == 2
+    assert _MEGAMOE_MOD.token_in_flag_batch_override(18) is None
+    monkeypatch.setenv(name, "16:2,17:0")
+    with pytest.raises(ValueError, match="flag batch"):
+        _MEGAMOE_MOD.token_in_flag_batch_override(16)

@@ -58,11 +58,12 @@ def run_mid(
     w: torch.Tensor,
     w_sf: torch.Tensor,
     x: Optional[torch.Tensor] = None,
+    *,
+    use_pdl: bool,
 ) -> Optional[torch.Tensor]:
     """``run_mxfp8_lowm_gemm(x, w, w_sf)`` from the codes and scales of ``x``: its mid-M GEMM launch
     (the same compiled kernel, tactic and PDL flag), or None where ``mxfp8_project(x, w, w_sf)`` would
     not run that kernel (given ``x``, its BF16 rows, the same ``can_run_mxfp8_lowm`` test)."""
-    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm import mxfp8_lowm_gemm as g
 
     rows, k = codes.shape
@@ -75,10 +76,12 @@ def run_mid(
     import cutlass
     from cutlass import Int32
 
-    tactic = g.select_lowm_tactic(rows, n, k)
+    tactic = g.select_lowm_tactic(rows, n, k, device_index=codes.get_device())
+    if g.is_weight_panels(w):
+        tactic = g.panel_tactic(tactic, n, k)
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=codes.device)
     stream = cuda.CUstream(torch.cuda.current_stream(codes.device).cuda_stream)
-    g._compiled_mid_kernel(n, k, tactic, get_env_enable_pdl(), False)(
+    g._compiled_mid_kernel(n, k, tactic, use_pdl, False)(
         g._gmem_ptr(cutlass.Float8E4M3FN, w),
         g._gmem_ptr(cutlass.Float8E4M3FN, codes),
         g._gmem_ptr(cutlass.Uint8, scales),

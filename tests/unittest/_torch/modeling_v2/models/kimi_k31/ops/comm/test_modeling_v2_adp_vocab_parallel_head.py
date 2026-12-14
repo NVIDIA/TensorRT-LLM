@@ -70,7 +70,7 @@ def _setup(world: int):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     mapping = Mapping(world_size=world, tp_size=world, rank=rank)
-    reserve_exchange(mapping, DEFAULT_MAX_ROWS)
+    reserve_exchange(mapping, DEFAULT_MAX_ROWS).enable_logit_pull()
     return rank, mapping
 
 
@@ -88,7 +88,26 @@ def _rank_cell(spec: dict, seed: int, which: str) -> dict:
         del head._EXCHANGES[key]
     try:
         with torch.inference_mode():
-            got = op(rows[rank], weight, mapping, spec["rows"])
+            if spec.get("group_columns"):
+
+                def project():
+                    return op(rows[rank], weight, mapping, spec["rows"], group_columns=True)
+
+                got = project()
+                reference = op(rows[rank], weight, mapping, spec["rows"])
+                assert _exact(got, reference)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = project()
+                for offset in (1, 2):
+                    for row in rows:
+                        row.copy_(-row.roll(offset, 1))
+                    graph.replay()
+                    reference = op(rows[rank], weight, mapping, spec["rows"])
+                    assert _exact(captured, reference)
+                got = captured
+            else:
+                got = op(rows[rank], weight, mapping, spec["rows"])
             ref = op.reference(rows, weight, mapping, spec["rows"])
             torch.cuda.synchronize()
             exact = _exact(got, ref)
@@ -98,7 +117,7 @@ def _rank_cell(spec: dict, seed: int, which: str) -> dict:
 
 
 # A sample of each entry's cells (``sample_cells``).
-CASES = [("logits", c) for c in sample_cells(k31_adp_vocab_logits.CELLS)[:2]] + [
+CASES = [("logits", c) for c in k31_adp_vocab_logits.CELLS] + [
     ("top32", c) for c in sample_cells(k31_adp_vocab_top32.CELLS)[:2]
 ]
 
@@ -131,7 +150,7 @@ def _rank_grouped_logits(rows_per_rank: int, seed: int) -> dict:
 
 @pytest.mark.gpu4
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
-@pytest.mark.parametrize("rows_per_rank", [144, 180, 192], ids=["m144", "m180", "m192"])
+@pytest.mark.parametrize("rows_per_rank", [144, 160, 180, 192], ids=lambda rows: f"m{rows}")
 def test_grouped_columns_vocab_logits_bitwise(rows_per_rank: int, mpi_pool_executor) -> None:
     """Four-rank k31_adp_vocab_logits(group_columns=True) matches the replicated head bit-for-bit."""
     results = run_per_rank(

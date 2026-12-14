@@ -150,10 +150,9 @@ def forward_dsa_proj_packed(
     """``forward_dsa_proj`` on the packed hidden weight (``pack_dsa_hidden_projection`` ran on ``self``).
 
     Same outputs: ``[q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, weights]``.
-    DEP24 FP8-query batches of 120 or 144 rows use a grouped hidden projection (shape-only,
-    CUDA-graph safe). Other hidden projections use ``k31_low_m_linear`` with ``plan``. The gate
-    block, when packed, is retained for ``packed_output_gate``. Like ``forward_dsa_proj`` it
-    neither slices by the token count nor reads host batch metadata.
+    Uniform k5 verify batches from 120 to 144 rows use a grouped hidden projection. Other hidden
+    projections use ``k31_low_m_linear`` with ``plan``. The gate block, when packed, is retained for
+    ``packed_output_gate``. The projection consumes the full input and uses host batch metadata.
 
     With ``defer_index_quant`` the indexer's FP8 quantization, weight scaling and the latent concat are
     left to the fused prologue in Op 2 (``dsa_fp8_decode_prologue``, which also writes the index keys into
@@ -168,10 +167,7 @@ def forward_dsa_proj_packed(
     projection: the module runs that GEMM in Op 2 (``DeferredQB.project``, the same call), where it can overlap
     the indexer.
     """
-    del (
-        position_ids,
-        attn_metadata,
-    )  # the K3.1 MLA and indexer are position-free and batch-independent here
+    del position_ids
     assert isinstance(hidden_states, torch.Tensor), "the packed path takes the BF16 layer input"
     indexer = self.mqa.indexer
     gate_rows = getattr(self, PACKED_GATE_ROWS)
@@ -182,17 +178,23 @@ def forward_dsa_proj_packed(
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and hidden_states.shape in ((120, 7168), (144, 7168))
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 7168
             and weight.is_cuda
             and weight.dtype == torch.bfloat16
             and weight.shape == (14560, 7168)
             and weight.is_contiguous()
+            and hidden_states.shape[0] in range(120, 145, 6)
+            and attn_metadata is not None
+            and not attn_metadata.num_contexts
+            and hidden_states.shape[0] == 6 * attn_metadata.num_seqs
+            and not getattr(attn_metadata, "is_ragged_verify", False)
             and not torch.is_grad_enabled()
         ):
             from ..gemm.grouped_bf16_linear import k31_grouped_bf16_linear
 
             projected = k31_grouped_bf16_linear(
-                hidden_states, weight, groups=2 if hidden_states.shape[0] == 120 else 7
+                hidden_states, weight, groups=2 if hidden_states.shape[0] <= 126 else 7
             )
         else:
             projected = k31_low_m_linear(hidden_states, weight, plan, pdl)

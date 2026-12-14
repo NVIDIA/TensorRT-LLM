@@ -507,17 +507,20 @@ if _TRITON_AVAILABLE:
         eps,
         HALF_DIM: tl.constexpr,
         HAS_K_NORM: tl.constexpr,
+        HEADS_PER_CTA: tl.constexpr,
     ):
         tok = tl.program_id(0).to(tl.int64)
         layer = tl.program_id(1).to(tl.int64)
-        kv_head = tl.program_id(2).to(tl.int64)
+        kv_head = tl.program_id(2).to(tl.int64) * HEADS_PER_CTA + tl.arange(0, HEADS_PER_CTA)
 
         flag = tl.load(store_mask_ptr + tok * stride_mask)
         if flag == 0:
             return
 
         half_offs = tl.arange(0, HALF_DIM)
-        k_base = kv_raw_ptr + tok * stride_kv_m + layer * stride_kv_l + kv_head * stride_kv_h
+        k_base = (
+            kv_raw_ptr + tok * stride_kv_m + layer * stride_kv_l + kv_head[:, None] * stride_kv_h
+        )
         v_base = k_base + stride_kv_kv
 
         k1 = tl.load(k_base + half_offs).to(tl.float32)
@@ -528,10 +531,10 @@ if _TRITON_AVAILABLE:
             w1 = tl.load(w_base + half_offs).to(tl.float32)
             w2 = tl.load(w_base + HALF_DIM + half_offs).to(tl.float32)
             inv_head_dim: tl.constexpr = 1.0 / (2 * HALF_DIM)
-            mean_sq = (tl.sum(k1 * k1, axis=0) + tl.sum(k2 * k2, axis=0)) * inv_head_dim
+            mean_sq = (tl.sum(k1 * k1, axis=1) + tl.sum(k2 * k2, axis=1)) * inv_head_dim
             rstd = tl.rsqrt(mean_sq + tl.cast(eps, tl.float32))
-            k1 = (k1 * rstd * w1).to(kv_raw_ptr.dtype.element_ty).to(tl.float32)
-            k2 = (k2 * rstd * w2).to(kv_raw_ptr.dtype.element_ty).to(tl.float32)
+            k1 = (k1 * rstd[:, None] * w1).to(kv_raw_ptr.dtype.element_ty).to(tl.float32)
+            k2 = (k2 * rstd[:, None] * w2).to(kv_raw_ptr.dtype.element_ty).to(tl.float32)
 
         pos = tl.load(ctx_positions_ptr + tok * stride_pos).to(tl.int64)
         cs_base = cos_sin_cache_ptr + pos * stride_cs_p
@@ -547,7 +550,12 @@ if _TRITON_AVAILABLE:
         page = tl.load(store_pages_ptr + tok * stride_page).to(tl.int64)
         off = tl.load(store_offsets_ptr + tok * stride_off).to(tl.int64)
         pool = tl.load(layer_pool_ptrs_ptr + layer).to(tl.pointer_type(kv_raw_ptr.dtype.element_ty))
-        dst_k = pool + page * stride_pool_page + kv_head * stride_pool_h + off * stride_pool_off
+        dst_k = (
+            pool
+            + page * stride_pool_page
+            + kv_head[:, None] * stride_pool_h
+            + off * stride_pool_off
+        )
         dst_v = dst_k + stride_pool_kv
 
         tl.store(dst_k + half_offs, k1_rot)
@@ -585,9 +593,12 @@ if _TRITON_AVAILABLE:
         HAS_Q_NORM: tl.constexpr,
         HAS_K_NORM: tl.constexpr,
         FOLDED_LAYOUT: tl.constexpr,
+        HEADS_PER_CTA: tl.constexpr,
     ):
         tok = tl.program_id(0).to(tl.int64)
-        head_pid = tl.program_id(1).to(tl.int64)
+        head_start = tl.program_id(1).to(tl.int64) * HEADS_PER_CTA
+        heads = head_start + tl.arange(0, HEADS_PER_CTA)
+        tl.static_assert(NUM_Q_HEADS % HEADS_PER_CTA == 0 and NUM_KV_HEADS % HEADS_PER_CTA == 0)
 
         half_offs = tl.arange(0, HALF_DIM)
         head_dim: tl.constexpr = 2 * HALF_DIM
@@ -600,39 +611,39 @@ if _TRITON_AVAILABLE:
 
         row_base = qkv_ptr + tok * stride_qkv_t
 
-        if head_pid < NUM_Q_HEADS:
-            q_base = row_base + head_pid * head_dim
+        if head_start < NUM_Q_HEADS:
+            q_base = row_base + heads[:, None] * head_dim
             q1 = tl.load(q_base + half_offs).to(tl.float32)
             q2 = tl.load(q_base + HALF_DIM + half_offs).to(tl.float32)
 
             if HAS_Q_NORM:
                 w1 = tl.load(q_norm_ptr + half_offs).to(tl.float32)
                 w2 = tl.load(q_norm_ptr + HALF_DIM + half_offs).to(tl.float32)
-                mean_sq = (tl.sum(q1 * q1, axis=0) + tl.sum(q2 * q2, axis=0)) * inv_head_dim
+                mean_sq = (tl.sum(q1 * q1, axis=1) + tl.sum(q2 * q2, axis=1)) * inv_head_dim
                 rstd = tl.rsqrt(mean_sq + tl.cast(q_eps, tl.float32))
-                q1 = (q1 * rstd * w1).to(qkv_ptr.dtype.element_ty).to(tl.float32)
-                q2 = (q2 * rstd * w2).to(qkv_ptr.dtype.element_ty).to(tl.float32)
+                q1 = (q1 * rstd[:, None] * w1).to(qkv_ptr.dtype.element_ty).to(tl.float32)
+                q2 = (q2 * rstd[:, None] * w2).to(qkv_ptr.dtype.element_ty).to(tl.float32)
 
-            q1_rot = (q1 * cos - q2 * sin).to(q_out_ptr.dtype.element_ty)
-            q2_rot = (q2 * cos + q1 * sin).to(q_out_ptr.dtype.element_ty)
+            q1_rot = (q1 * cos - q2 * sin).to(qkv_ptr.dtype.element_ty)
+            q2_rot = (q2 * cos + q1 * sin).to(qkv_ptr.dtype.element_ty)
 
             if FOLDED_LAYOUT:
                 bsz = tl.cast(block_size, tl.int64)
                 b = tok // bsz
                 s = tok % bsz
-                kv_h = head_pid // GROUP_SIZE
-                g = head_pid % GROUP_SIZE
+                kv_h = heads // GROUP_SIZE
+                g = heads % GROUP_SIZE
                 dst_head = ((b * NUM_KV_HEADS + kv_h) * bsz + s) * GROUP_SIZE + g
             else:
-                dst_head = tok * NUM_Q_HEADS + head_pid
+                dst_head = tok * NUM_Q_HEADS + heads
 
-            dst_q = q_out_ptr + dst_head * head_dim
+            dst_q = q_out_ptr + dst_head[:, None] * head_dim
             tl.store(dst_q + half_offs, q1_rot)
             tl.store(dst_q + HALF_DIM + half_offs, q2_rot)
         else:
-            kv_h = head_pid - NUM_Q_HEADS
-            k_base = row_base + (NUM_Q_HEADS + kv_h) * head_dim
-            v_base = row_base + (NUM_Q_HEADS + NUM_KV_HEADS + kv_h) * head_dim
+            kv_h = heads - NUM_Q_HEADS
+            k_base = row_base + (NUM_Q_HEADS + kv_h[:, None]) * head_dim
+            v_base = row_base + (NUM_Q_HEADS + NUM_KV_HEADS + kv_h[:, None]) * head_dim
 
             k1 = tl.load(k_base + half_offs).to(tl.float32)
             k2 = tl.load(k_base + HALF_DIM + half_offs).to(tl.float32)
@@ -640,13 +651,13 @@ if _TRITON_AVAILABLE:
             if HAS_K_NORM:
                 w1 = tl.load(k_norm_ptr + half_offs).to(tl.float32)
                 w2 = tl.load(k_norm_ptr + HALF_DIM + half_offs).to(tl.float32)
-                mean_sq = (tl.sum(k1 * k1, axis=0) + tl.sum(k2 * k2, axis=0)) * inv_head_dim
+                mean_sq = (tl.sum(k1 * k1, axis=1) + tl.sum(k2 * k2, axis=1)) * inv_head_dim
                 rstd = tl.rsqrt(mean_sq + tl.cast(k_eps, tl.float32))
-                k1 = (k1 * rstd * w1).to(qkv_ptr.dtype.element_ty).to(tl.float32)
-                k2 = (k2 * rstd * w2).to(qkv_ptr.dtype.element_ty).to(tl.float32)
+                k1 = (k1 * rstd[:, None] * w1).to(qkv_ptr.dtype.element_ty).to(tl.float32)
+                k2 = (k2 * rstd[:, None] * w2).to(qkv_ptr.dtype.element_ty).to(tl.float32)
 
-            k1_rot = (k1 * cos - k2 * sin).to(kv_cache_ptr.dtype.element_ty)
-            k2_rot = (k2 * cos + k1 * sin).to(kv_cache_ptr.dtype.element_ty)
+            k1_rot = (k1 * cos - k2 * sin).to(qkv_ptr.dtype.element_ty)
+            k2_rot = (k2 * cos + k1 * sin).to(qkv_ptr.dtype.element_ty)
             v1 = tl.load(v_base + half_offs).to(kv_cache_ptr.dtype.element_ty)
             v2 = tl.load(v_base + HALF_DIM + half_offs).to(kv_cache_ptr.dtype.element_ty)
 
@@ -656,7 +667,7 @@ if _TRITON_AVAILABLE:
                 dst_k = (
                     kv_cache_ptr
                     + page * stride_pool_page
-                    + kv_h * stride_pool_h
+                    + kv_h[:, None] * stride_pool_h
                     + off * stride_pool_off
                 )
                 dst_v = dst_k + stride_pool_kv
@@ -707,6 +718,7 @@ def k31_gqa_ctx_kv_norm_rope_scatter(
     *,
     eps: float = 1e-6,
     layer_pool_ptrs: Optional[torch.Tensor] = None,
+    group_wide_k5_heads: bool = False,
 ) -> None:
     """Fused single-launch K RMSNorm + NeoX RoPE + HND paged KV scatter across all ``L`` layers.
 
@@ -777,7 +789,17 @@ def k31_gqa_ctx_kv_norm_rope_scatter(
     kn_tensor = k_norm_weights if has_k_norm else kv_raw
     kn_stride_l = k_norm_weights.stride(0) if has_k_norm else 0
 
-    _k31_gqa_ctx_kv_norm_rope_scatter_kernel[(num_tokens, num_layers, num_kv_heads)](
+    # One warp owns each 64-element head, preserving its FP32 reduction tree.
+    heads_per_cta = (
+        4
+        if (120 <= num_tokens <= 192 or (group_wide_k5_heads and num_tokens in (204, 210, 216)))
+        and (num_layers, num_kv_heads, head_dim) == (5, 16, 64)
+        and kv_raw.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(kv_raw.device) == (10, 3)
+        else 1
+    )
+    grid = (num_tokens, num_layers, num_kv_heads // heads_per_cta)
+    _k31_gqa_ctx_kv_norm_rope_scatter_kernel[grid](
         kv_raw,
         kv_raw.stride(0),
         kv_raw.stride(1),
@@ -803,7 +825,8 @@ def k31_gqa_ctx_kv_norm_rope_scatter(
         float(eps),
         HALF_DIM=half_dim,
         HAS_K_NORM=has_k_norm,
-        num_warps=2 if half_dim <= 64 else 4,
+        HEADS_PER_CTA=heads_per_cta,
+        num_warps=max(heads_per_cta, 2 if half_dim <= 64 else 4),
     )
 
 
@@ -825,6 +848,7 @@ def k31_gqa_qk_norm_rope_append(
     folded_layout: bool = False,
     block_size: Optional[int] = None,
     q_out: Optional[torch.Tensor] = None,
+    group_wide_k5_heads: bool = False,
 ) -> torch.Tensor:
     """Fused single-launch Q/K RMSNorm + NeoX RoPE + direct paged HND K/V append for one layer.
 
@@ -898,7 +922,17 @@ def k31_gqa_qk_norm_rope_append(
     has_q_norm = q_norm_weight is not None
     has_k_norm = k_norm_weight is not None
 
-    _k31_gqa_qk_norm_rope_append_kernel[(num_tokens, nh + nkv)](
+    # The standard DEP draft layout packs adjacent Q and K heads within each token.
+    heads_per_cta = (
+        8
+        if (100 <= num_tokens <= 160 or (group_wide_k5_heads and num_tokens in (170, 175, 180)))
+        and (nh, nkv, hd) == (96, 16, 64)
+        and qkv.dtype == torch.bfloat16
+        and not folded_layout
+        and torch.cuda.get_device_capability(qkv.device) == (10, 3)
+        else 1
+    )
+    _k31_gqa_qk_norm_rope_append_kernel[(num_tokens, (nh + nkv) // heads_per_cta)](
         qkv,
         qkv.stride(0),
         q_norm_weight if has_q_norm else qkv,
@@ -927,7 +961,8 @@ def k31_gqa_qk_norm_rope_append(
         HAS_Q_NORM=has_q_norm,
         HAS_K_NORM=has_k_norm,
         FOLDED_LAYOUT=folded_layout,
-        num_warps=2 if half_dim <= 64 else 4,
+        HEADS_PER_CTA=heads_per_cta,
+        num_warps=max(heads_per_cta, 2 if half_dim <= 64 else 4),
     )
     return out_q
 

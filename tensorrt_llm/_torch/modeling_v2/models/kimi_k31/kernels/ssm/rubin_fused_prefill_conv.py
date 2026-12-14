@@ -523,6 +523,24 @@ class KdaConv:
         return begin, length, slot, init
 
     @cute.jit
+    def load_weights(self, weight, cc, wt):
+        # Weights: weight[cc + i, w] -> wt[w * 8 + i]
+        if cutlass.const_expr(self.w_vec):
+            wbase = weight.iterator.toint() + cutlass.Int64(cc) * (WIDTH * 2)
+            for j in cutlass.range_constexpr(4):
+                ww = ld_v4(wbase + 16 * j)
+                for jj in cutlass.range_constexpr(4):
+                    ch = 2 * j + jj // 2
+                    tap = 2 * (jj % 2)
+                    wlo, whi = unpack_bf16x2(ww[jj])
+                    wt[tap * VEC + ch] = wlo * 0.5
+                    wt[(tap + 1) * VEC + ch] = whi * 0.5
+        else:
+            for i in cutlass.range_constexpr(VEC):
+                for w in cutlass.range_constexpr(WIDTH):
+                    wt[w * VEC + i] = cutlass.Float32(weight[cc + i, w]) * 0.5
+
+    @cute.jit
     def tile(self, bx, by, tid, ring_warp, begin, length, slot, init, src, weight, state, q, k, v):
         """One warp: run t0 = (bx * W + warp) * L of one sequence, channel block `by`."""
         C, P, L, U = self.C, self.P, self.L, self.U
@@ -576,21 +594,7 @@ class KdaConv:
             hist = cute.make_rmem_tensor(cute.make_layout((WIDTH - 1) * VEC), cutlass.Float32)
             xs = cute.make_rmem_tensor(cute.make_layout(VEC), cutlass.Float32)
             fin = cute.make_rmem_tensor(cute.make_layout(4 * (WIDTH - 1)), cutlass.Int32)
-            # Weights: weight[cc + i, w] -> wt[w * 8 + i]
-            if cutlass.const_expr(self.w_vec):
-                wbase = weight.iterator.toint() + cutlass.Int64(cc) * (WIDTH * 2)
-                for j in cutlass.range_constexpr(4):
-                    ww = ld_v4(wbase + 16 * j)
-                    for jj in cutlass.range_constexpr(4):
-                        ch = 2 * j + jj // 2
-                        tap = 2 * (jj % 2)
-                        wlo, whi = unpack_bf16x2(ww[jj])
-                        wt[tap * VEC + ch] = wlo * 0.5
-                        wt[(tap + 1) * VEC + ch] = whi * 0.5
-            else:
-                for i in cutlass.range_constexpr(VEC):
-                    for w in cutlass.range_constexpr(WIDTH):
-                        wt[w * VEC + i] = cutlass.Float32(weight[cc + i, w]) * 0.5
+            self.load_weights(weight, cc, wt)
 
             # Causal history for token t0: tokens t0-3 .. t0-1.
             if t0 == 0:
@@ -1078,6 +1082,118 @@ class KdaConv:
         )
 
 
+class KdaBoundaryConv(KdaConv):
+    """Compute the initial run with its indexed history and the partial trailing run."""
+
+    @cute.kernel
+    def kernel(self, src, weight, state, starts, slots, has_init, q, k, v):
+        tid, _, _ = cute.arch.thread_idx()
+        channel, edge, seq = cute.arch.block_idx()
+        smem = cutlass.utils.SmemAllocator()
+        ring = smem.allocate_tensor(cutlass.Int8, cute.make_layout(self.D * SLOT), 16)
+        begin, length, slot, init = self.meta(seq, state, starts, slots, has_init)
+        if edge == 0 or (length > self.L and length % self.L != 0):
+            run = cutlass.Int32(0) if edge == 0 else length // self.L
+            self.tile(
+                run,
+                channel,
+                tid,
+                cutlass.Int32(ring.iterator.toint()),
+                begin,
+                length,
+                slot,
+                init,
+                src,
+                weight,
+                state,
+                q,
+                k,
+                v,
+            )
+
+
+KdaBoundaryConv.kernel.set_name_prefix(
+    KdaBoundaryConv.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+class KdaInteriorConv(KdaConv):
+    """Process a full run whose three halo tokens are already in the packed projection."""
+
+    @cute.kernel
+    def kernel(self, src, weight, state, starts, slots, has_init, q, k, v):
+        tid, _, _ = cute.arch.thread_idx()
+        channel, block, seq = cute.arch.block_idx()
+        lane = tid % 32
+        run_start = (block + 1) * self.L
+        begin = starts[seq]
+        if run_start + self.L <= starts[seq + 1] - begin:
+            smem = cutlass.utils.SmemAllocator()
+            ring = smem.allocate_tensor(cutlass.Int8, cute.make_layout(self.D * SLOT), 16)
+            cc = channel * WARP_CH + lane * VEC
+            section = channel // (self.P // WARP_CH)
+            inner = cc % self.P
+            row = begin + run_start
+            source = src.iterator.toint()
+            src_addr = source + (cutlass.Int64(row) * self.SR + cc) * 2
+            output = q.iterator.toint()
+            if section == 1:
+                output = k.iterator.toint()
+            if section == 2:
+                output = v.iterator.toint()
+            dst_addr = output + (cutlass.Int64(row) * self.P + inner) * 2
+            if slots[seq] != -1:
+                ring_lane = cutlass.Int32(ring.iterator.toint()) + lane * 16
+                hist = cute.make_rmem_tensor(cute.make_layout((WIDTH - 1) * VEC), cutlass.Float32)
+                wt = cute.make_rmem_tensor(cute.make_layout(WIDTH * VEC), cutlass.Float32)
+                for j in cutlass.range_constexpr(WIDTH - 1):
+                    packed = ld_v4_first(src_addr + cutlass.Int64(j - (WIDTH - 1)) * (self.SR * 2))
+                    for word in cutlass.range_constexpr(VEC // 2):
+                        lo, hi = unpack_bf16x2(packed[word])
+                        hist[j * VEC + 2 * word] = lo
+                        hist[j * VEC + 2 * word + 1] = hi
+                for group in cutlass.range_constexpr(self.D // ASYNC_GROUP):
+                    for token in cutlass.range_constexpr(ASYNC_GROUP):
+                        pos = group * ASYNC_GROUP + token
+                        cp_async16(ring_lane + pos * SLOT, src_addr + pos * (self.SR * 2))
+                    cute.arch.cp_async_commit_group()
+                self.load_weights(weight, cc, wt)
+                for group in cutlass.range(self.L // self.U, unroll=1):
+                    self.group(
+                        group * self.U,
+                        self.U,
+                        True,
+                        src,
+                        source,
+                        row,
+                        cc,
+                        ring_lane,
+                        self.L,
+                        wt,
+                        hist,
+                        True,
+                        q,
+                        k,
+                        v,
+                        section,
+                        inner,
+                        src_addr,
+                        dst_addr,
+                    )
+                cute.arch.cp_async_wait_group(0)
+            else:
+                for token in cutlass.range(self.L, unroll=1):
+                    packed = ld_v4(src_addr + token * (self.SR * 2))
+                    st_v4(
+                        dst_addr + token * (self.P * 2), packed[0], packed[1], packed[2], packed[3]
+                    )
+
+
+KdaInteriorConv.kernel.set_name_prefix(
+    KdaInteriorConv.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 MAX_GRID_YZ = 65535  # grid.y/z launch limit; the kernel grid-strides past it
 KdaConv.kernel.set_name_prefix(
     KdaConv.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
@@ -1121,6 +1237,7 @@ def compile_prefill_conv(
     st_vec: bool,
     seq_loop: bool,
     retain_accumulators: bool = False,
+    implementation: type[KdaConv] = KdaConv,
 ) -> Callable:
     """Compile and cache a convolution layout without retaining caller-owned tensors."""
     with torch.cuda.device(device):
@@ -1139,11 +1256,13 @@ def compile_prefill_conv(
                 dtypes[dtype][0],
                 tuple(extent if n is None else n for n in shape),
                 stride=tuple(cute.sym_int() if s is None else s for s in stride),
-                assumed_align=dtypes[dtype][1],
+                assumed_align=16
+                if implementation is not KdaConv and dtype == torch.bfloat16
+                else dtypes[dtype][1],
             )
             for (shape, stride, dtype), extent in zip(layouts, extents)
         ]
-        op = KdaConv(
+        op = implementation(
             layouts[1][0][0] // 384,
             tokens_per_warp,
             unroll,
@@ -1272,19 +1391,36 @@ def fused_prefill_conv(
         _layout_key(has_init, dynamic_dim=0),
         *(_layout_key(t, dynamic_dim=1, dynamic_stride=0) for t in (q, k, v)),
     )
-    fn = compile_prefill_conv(
-        src.device,
-        layouts,
-        L,
-        U,
-        D,
-        W,
-        RETAINED_MIN_BLOCKS if retain_accumulators else FORCE_MB_INLINE,
-        src_vec,
-        w_vec,
-        out_vec,
-        st_vec,
-        seq_loop,
-        retain_accumulators,
-    )
-    fn(src, weight, conv_state, starts, slots, has_init, q, k, v, grid_y, stream)
+    programs = ((KdaConv, grid_y),)
+    if (
+        retain_accumulators
+        and heads == 96
+        and 8128 <= src.shape[0] <= 16384
+        and 1 <= batch <= 2
+        and src_vec
+        and w_vec
+        and out_vec
+        and st_vec
+        and W == 1
+    ):
+        # Each request gets its first run and, if present, a partial last run. Size the full-run
+        # grid from the packed extent so a shorter scheduling hint cannot omit any outputs.
+        programs = ((KdaBoundaryConv, 2), (KdaInteriorConv, src.shape[0] // L - 1))
+    for implementation, blocks in programs:
+        fn = compile_prefill_conv(
+            src.device,
+            layouts,
+            L,
+            U,
+            D,
+            W,
+            RETAINED_MIN_BLOCKS if retain_accumulators else FORCE_MB_INLINE,
+            src_vec,
+            w_vec,
+            out_vec,
+            st_vec,
+            seq_loop,
+            retain_accumulators,
+            implementation,
+        )
+        fn(src, weight, conv_state, starts, slots, has_init, q, k, v, blocks, stream)

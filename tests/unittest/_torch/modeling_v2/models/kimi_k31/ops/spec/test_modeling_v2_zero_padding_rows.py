@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the k31_zero_padding_rows entry: a sample of its cells bitwise against its reference (the engine's
+"""GPU test for the k31_zero_padding_rows entry: its cells bitwise against its reference (the engine's
 ``SpecWorkerBase._zero_padding_rows``, in place)."""
 
 import zlib
@@ -16,7 +16,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.zero_padding_rows 
 )
 
 __extra_import_path__ = ["../../../..", "../.."]
-from _k31_utils import on_sm, sample_cells
+from _k31_utils import on_sm
 from _validating import certifying  # noqa: F401 — needs the path declared above
 
 pytestmark = on_sm(103, reason="the K3.1 padding-rows entry is certified on sm_103")
@@ -56,10 +56,7 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.int32)
 
 
-CELLS = sample_cells(op.CELLS, size_key="n")[:2]
-
-
-@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:48] for c in CELLS])
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     logits, slot_ids, dummy, rpr = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
     certifying(op)
@@ -83,6 +80,7 @@ def test_copy_preserves_logits_on_graph_replay(cell, certifying) -> None:  # noq
         slots.copy_(torch.arange(slots.numel(), dtype=slots.dtype, device=slots.device))
         slots[step::3] = dummy
         logits[:, step::37] = -0.0 if step == 1 else float("inf")
+        _bits(logits)[::7, 1::113] = 0x7FC01234  # preserve the NaN payload of each live row
         before = logits.clone()
         graph.replay()
         assert torch.equal(_bits(result), _bits(copy_op.reference(logits, slots, dummy, width)))

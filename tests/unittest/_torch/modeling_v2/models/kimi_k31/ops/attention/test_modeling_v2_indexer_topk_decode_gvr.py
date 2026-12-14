@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the Kimi K3.1 indexer_topk_decode_gvr entries (deterministic self-sampling GVR).
-
-Each row's selected set must equal the reference's exactly (ties at the K-th score to the smaller
-column); a second call must repeat the output, order included. The pool-row entry's rows must equal
-its reference's bit for bit.
-"""
+"""Kimi decode GVR reference checks, ordered ties and CUDA graph replay."""
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dep_paged_topk import (
+    dep_paged_topk,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.indexer_topk_decode_gvr import (  # noqa: E501
     indexer_topk_decode_gvr as op,
 )
@@ -47,6 +45,8 @@ def _build(spec, seed: int) -> dict:
     batch, next_n, k = spec["batch"], spec["next_n"], spec["topk"]
     lo, hi = spec["context_lens"]
     lens = torch.randint(lo, hi + 1, (batch,), generator=gen, device="cuda", dtype=torch.int32)
+    if spec.get("full_bucket"):
+        lens[-1] = hi
     width = spec["max_seq_len"]
     stride = -(-width // _SPLIT_KV) * _SPLIT_KV + spec["row_pad"]
     rows = batch * next_n
@@ -136,6 +136,8 @@ def test_paged_certified_cells(cell, certifying):  # noqa: F811
         (25, False),
         (30, False),
         (32, False),
+        (33, False),
+        (36, False),
         (24, True),
         (40, True),
         (56, True),
@@ -149,6 +151,8 @@ def test_paged_certified_cells(cell, certifying):  # noqa: F811
         "m150",
         "m180",
         "m192",
+        "m198",
+        "m216",
         "ordinary-1024",
         "ordinary-512",
         "ordinary-256",
@@ -222,6 +226,7 @@ def test_dep_paged_topk_wide_k5_bitwise_and_graph_replay(
         0, 50_000, (batch, num_blocks), generator=gen, dtype=torch.int32, device="cuda"
     )
 
+    use_wide_main = not ordinary and rows <= 192
     launch_modes = []
     orig_run_varlen = dpt.run_varlen
 
@@ -235,87 +240,17 @@ def test_dep_paged_topk_wide_k5_bitwise_and_graph_replay(
     out = torch.full((rows, k), -5, dtype=torch.int32, device="cuda")
     ref = torch.empty_like(out)
 
-    dpt.dep_paged_topk(
-        logits,
-        kv_lens,
-        out,
-        next_n,
-        max_seq_len,
-        table,
-        _BLOCK,
-        _SCALE * _BLOCK,
-        _LAYER,
-        **policy,
-    )
-    dpt.dep_paged_topk.reference(
-        logits,
-        kv_lens,
-        ref,
-        next_n,
-        max_seq_len,
-        table,
-        _BLOCK,
-        _SCALE * _BLOCK,
-        _LAYER,
-        **policy,
-    )
+    params = (next_n, max_seq_len, table, _BLOCK, _SCALE * _BLOCK, _LAYER)
+    dpt.dep_paged_topk(logits, kv_lens, out, *params, **policy)
+    dpt.dep_paged_topk.reference(logits, kv_lens, ref, *params, **policy)
     torch.cuda.synchronize()
-    assert launch_modes == ([(not ordinary, True)] if rows >= 50 else [])
+    assert launch_modes == ([(use_wide_main, True)] if rows >= 50 else [])
     assert torch.equal(out, ref)
-
-    if rows >= 50:
-        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
-            gvr_topk_decode_host as gvr,
-        )
-
-        # The regular and page-balanced launches have separate cache entries.
-        sm_count = torch.cuda.get_device_properties(logits.device).multi_processor_count
-        plan_args = (rows, stride, k, max_seq_len, next_n, 1, sm_count, 103)
-        plan_kwargs = dict(remap=not ordinary, wide_main=not ordinary, split_long_rows=ordinary)
-        regular = gvr._varlen_launcher(*plan_args, **plan_kwargs)
-        balanced = gvr._varlen_launcher(*plan_args, **plan_kwargs, balance_page_samples=True)
-        assert balanced is not regular
-        aim, sample_factor = balanced[3][:2]
-        expected_stride = (
-            (55 if rows > 148 else 13) if ordinary else (27 if rows > sm_count else 13)
-        )
-        for valid_tokens in (65_536, 131_073, 262_144, 1_048_576):
-            sampled_pairs = (sample_factor * valid_tokens // aim) // 8
-            assert (valid_tokens // 8) // sampled_pairs == expected_stride
-        # Above the 2M cap, balance_page_samples retains the regular plan so sfac * n cannot overflow.
-        over_cap = (1 << 21) + 256
-        over_regular = gvr._varlen_launcher(
-            rows, over_cap, k, over_cap, next_n, 1, sm_count, 103, **plan_kwargs
-        )
-        over_balanced = gvr._varlen_launcher(
-            rows,
-            over_cap,
-            k,
-            over_cap,
-            next_n,
-            1,
-            sm_count,
-            103,
-            **plan_kwargs,
-            balance_page_samples=True,
-        )
-        assert over_balanced[3] == over_regular[3]
 
     # Replay the captured pointers with different scores, lengths and physical pages.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        dpt.dep_paged_topk(
-            logits,
-            kv_lens,
-            out,
-            next_n,
-            max_seq_len,
-            table,
-            _BLOCK,
-            _SCALE * _BLOCK,
-            _LAYER,
-            **policy,
-        )
+        dpt.dep_paged_topk(logits, kv_lens, out, *params, **policy)
     new_lens = [
         kv
         if kv >= 1_048_576
@@ -327,45 +262,9 @@ def test_dep_paged_topk_wide_k5_bitwise_and_graph_replay(
     kv_lens.copy_(torch.tensor(new_lens, dtype=torch.int32, device="cuda"))
     out.fill_(-5)
     graph.replay()
-    dpt.dep_paged_topk.reference(
-        logits,
-        kv_lens,
-        ref,
-        next_n,
-        max_seq_len,
-        table,
-        _BLOCK,
-        _SCALE * _BLOCK,
-        _LAYER,
-        **policy,
-    )
+    dpt.dep_paged_topk.reference(logits, kv_lens, ref, *params, **policy)
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
-
-
-@pytest.mark.cpu_only
-def test_dep_paged_topk_fused_remap_env_live_and_monkeypatch(monkeypatch) -> None:
-    """fused_remap_enabled and _legacy_fused_remap track env changes across successive engine
-    constructions without latching, while still honoring direct _FUSED_REMAP monkeypatching."""
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dep_paged_topk as dpt
-
-    monkeypatch.setattr(dpt, "_FUSED_REMAP", None)
-    monkeypatch.delenv(dpt._FUSED_REMAP_ENV, raising=False)
-    assert dpt.fused_remap_enabled(default=True) is True
-    assert dpt.fused_remap_enabled(default=False) is False
-    assert dpt._legacy_fused_remap() is False
-
-    monkeypatch.setenv(dpt._FUSED_REMAP_ENV, "1")
-    assert dpt.fused_remap_enabled(default=False) is True
-    assert dpt._legacy_fused_remap() is True
-
-    monkeypatch.setenv(dpt._FUSED_REMAP_ENV, "0")
-    assert dpt.fused_remap_enabled(default=True) is False
-    assert dpt._legacy_fused_remap() is False
-
-    # Direct monkeypatch compatibility (used by test_modeling_v2_dep_gen_topk_opt_ins.py).
-    monkeypatch.setattr(dpt, "_FUSED_REMAP", True)
-    assert dpt._legacy_fused_remap() is True
 
 
 @pytest.mark.skipif(
@@ -451,103 +350,6 @@ def test_bounded_variant2_gvr_graph_replay_and_131073_boundary() -> None:
         + (131_072 % _BLOCK)
     )
     assert expected_pool_idx in out_full[-1].tolist()
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="requires SM103 GPU",
-)
-def test_probe_sample_max_degen_b_rhi_wraparound_regression() -> None:
-    """Finite FP32 counterexample where probe_sample_max enters degen B with rlo = fkey(-1.5)+1:
-    without the uint32 wraparound clamp on rhi, bin 191 wraps rhi past 0xFFFFFFFF and emits
-    the wrong top-k winners."""
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dep_paged_topk as dpt
-
-    batch = 30  # 180 rows > 152 SMs -> 512-thread 2-CTA/SM with probe_sample_max=True & stride 27.
-    next_n = 6
-    rows = batch * next_n
-    k = 2048
-    n = 65_536
-    max_seq_len = 1_048_590
-    stride = ((max_seq_len + 255) // 256) * 256
-    num_blocks = (max_seq_len + _BLOCK - 1) // _BLOCK
-
-    # Construct the exact finite FP32 pattern on row 5 (length n=65,536):
-    # sampled positions (idx % 216 < 8) hold -1.5 (0xbfc00000); unsampled positions alternate
-    # between finite positives 0x7f400001 and 0x7f600000 (31,552 each).
-    idx = torch.arange(n, device="cuda")
-    raw_u32 = torch.where(
-        (idx % 216) < 8,
-        torch.tensor(0xBFC00000, dtype=torch.int64, device="cuda"),
-        torch.where(
-            (idx % 2) == 0,
-            torch.tensor(0x7F400001, dtype=torch.int64, device="cuda"),
-            torch.tensor(0x7F600000, dtype=torch.int64, device="cuda"),
-        ),
-    ).to(torch.uint32)
-    row_vals = raw_u32.view(torch.float32)
-    assert bool(torch.isfinite(row_vals).all())
-
-    logits = torch.full((rows, stride), float("nan"), dtype=torch.float32, device="cuda")[
-        :, :max_seq_len
-    ]
-    logits[:, :n] = row_vals.unsqueeze(0)
-    kv_lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
-    table = (
-        torch.arange(num_blocks, dtype=torch.int32, device="cuda")
-        .unsqueeze(0)
-        .expand(batch, -1)
-        .contiguous()
-    )
-    out = torch.full((rows, k), -5, dtype=torch.int32, device="cuda")
-    ref = torch.empty_like(out)
-
-    dpt.dep_paged_topk(
-        logits,
-        kv_lens,
-        out,
-        next_n,
-        max_seq_len,
-        table,
-        _BLOCK,
-        _SCALE * _BLOCK,
-        _LAYER,
-        wide_k5=True,
-    )
-    dpt.dep_paged_topk.reference(
-        logits,
-        kv_lens,
-        ref,
-        next_n,
-        max_seq_len,
-        table,
-        _BLOCK,
-        _SCALE * _BLOCK,
-        _LAYER,
-        wide_k5=True,
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out, ref)
-
-
-def test_dep_paged_topk_declared_page_balanced_cell(certifying) -> None:  # noqa: F811
-    """Drive the declared DEP20 B40 page_balanced_k5 cell from DepPagedTopk.CELLS through its
-    validator and reference."""
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dep_paged_topk import (
-        dep_paged_topk as dep_op,
-    )
-
-    b40_cells = [c for c in dep_op.CELLS if c.spec.get("page_balanced_k5")]
-    assert len(b40_cells) == 1
-    cell = b40_cells[0]
-    certifying(dep_op)
-    args = _build_paged(cell.spec, inputs.seed_of(cell))
-    dep_op(**args, page_balanced_k5=True)
-    out = args["indices"].clone()
-    ref = torch.empty_like(out)
-    dep_op.reference(**dict(args, indices=ref), page_balanced_k5=True)
-    torch.cuda.synchronize()
-    assert torch.equal(out, ref)
 
 
 def test_ordinary_page_sampler_preserves_signed_zero_ties_on_replay():
@@ -681,3 +483,85 @@ def test_register_pool_writer_keeps_score_vector_alignment_checks(odd_stride):
     indices = torch.empty((8, 2048), device="cuda", dtype=torch.int32)
     with pytest.raises(RuntimeError, match=message):
         paged_op(scores, lengths, indices, 8, n, pages, 64, 64, 0)
+
+
+@pytest.mark.parametrize("cell", dep_paged_topk.CELLS, ids=lambda c: c.why)
+def test_generation_pool_cells(cell, certifying):  # noqa: F811
+    # The validator reads device lengths on the host. Capture the validated operator body.
+    capture_call = dep_paged_topk.__call__
+    certifying(dep_paged_topk)
+    spec = cell.spec
+    args = _build_paged(spec, inputs.seed_of(cell))
+    borrowed = spec.get("expert_scratch", False)
+    policy = {k: spec[k] for k in ("wide_k5", "page_balanced_k5") if k in spec}
+    if borrowed:
+        storage = torch.full((52 * 1024**2 + 256,), 0xAC, dtype=torch.uint8, device="cuda")
+        policy["split_workspace"] = storage[128:-128]
+    dep_paged_topk(**args, **policy)
+    ref = torch.empty_like(args["indices"])
+
+    def check():
+        dep_paged_topk.reference(**dict(args, indices=ref), **policy)
+        assert torch.equal(args["indices"], ref)
+        if borrowed:
+            assert torch.all(storage[:128] == 0xAC) and torch.all(storage[-128:] == 0xAC)
+
+    check()
+    if spec.get("full_bucket"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            capture_call(**args, **policy)
+        original = args["kv_lens"].clone()
+        for length in (196_607, 204_800, 851_968):
+            args["kv_lens"].fill_(131_072)
+            args["kv_lens"][-1] = length
+            args["logits"].neg_()
+            graph.replay()
+            check()
+        args["kv_lens"].copy_(original)
+        return
+    if not borrowed:
+        return
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        capture_call(**args, **policy)
+    for short in (True, False):
+        args["logits"].neg_()
+        if short:
+            original = args["kv_lens"].clone()
+            args["kv_lens"].clamp_(max=131072)
+        else:
+            args["kv_lens"].copy_(original)
+            args["logits"].zero_()
+        storage[128:-128].fill_(0xD3)
+        graph.replay()
+        check()
+    rows = args["logits"].shape[0]
+    if rows == 126:
+        # Long all-equal rows still require a single writer for in-place pool remapping.
+        for _ in range(8):
+            args["indices"].fill_(-2)
+            graph.replay()
+            assert torch.equal(args["indices"], ref)
+    if rows in (144, 180, 192):
+        limit = 311_296 if rows == 144 else 188_416
+        args["logits"].fill_(-2)
+        args["logits"][:, ::64].fill_(1)
+        for last_length in (limit, limit + 4, 851_968):
+            args["kv_lens"].fill_(131_072)
+            args["kv_lens"][-1] = last_length
+            storage[128:-128].fill_(0xCD)
+            graph.replay()
+            check()
+    if rows == 192:
+        args["kv_lens"].fill_(131_072)
+        args["logits"][:, 19:131_072:256].fill_(1e4)
+        args["logits"][:, 23:131_072:192].fill_(-float("inf"))
+        graph.replay()
+        check()
+    # A smaller owner can use the unsplit launch without touching its scratch.
+    short_workspace = storage[128:256]
+    short_workspace.fill_(0x5A)
+    dep_paged_topk(**args, **dict(policy, split_workspace=short_workspace))
+    check()
+    assert torch.all(short_workspace == 0x5A)

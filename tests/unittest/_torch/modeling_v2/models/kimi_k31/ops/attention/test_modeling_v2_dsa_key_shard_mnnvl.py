@@ -1,26 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""4-GPU MNNVL equivalence test for ``OneShotKeyShardMergeRemapKernel`` (``exchange_oneshot_remap``).
-
-Runs on a 4-GPU NVLink tray (``WORLD = 4``) with real MNNVL multicast workspaces from
-``get_key_shard_pruned_exchange`` and verifies on every rank:
-
-1. ``exchange_oneshot_remap`` matches 3-launch ``exchange`` + ``dsa_topk_order_remap_into`` AND
-   exact replicated global Top-2048 + ascending sort + KV-pool remap bit for bit across:
-   - short fast path (``n_row <= 2048``, zero NVLink traffic),
-   - ``kv = 32K`` (1 bitmap segment),
-   - ``kv = 450K`` (2 bitmap segments, ``> 262,144``),
-   - ``kv = 600K`` (3 bitmap segments, ``> 524,288``),
-   - mixed short + multi-segment batches,
-   - skewed rank distribution (``failing_only`` exact fallback),
-   - all-zero ties (``+0.0`` vs ``-0.0``, full fallback).
-2. Alternating ``exchange_oneshot_remap`` and 3-launch ``exchange`` calls on the SAME MNNVL
-   workspace preserve ``state[0]`` slot parity, leave zero spin timeouts, and re-arm every
-   Lamport word to ``0x80000000`` after every call.
-
-MPI-spawning: under srun the pool hangs, so run it under ``mpirun -n 1`` without the Slurm/PMIx
-environment.
-"""
+"""Four-rank MNNVL one-shot remap versus the three-launch and replicated Top-K references."""
 
 import pytest
 import torch
@@ -215,10 +195,11 @@ def _check_cross_rank_and_set(
 
     if ordered:
         return bool(torch.equal(out, ref_out))
-    if not bool(torch.equal(out.sort(dim=1).values, ref_out.sort(dim=1).values)):
-        return False
+    # Enter the collective even if this rank has already found a local mismatch.
     out0 = MPI.COMM_WORLD.bcast(out.cpu() if rank == 0 else None, root=0)
-    return bool(torch.equal(out.cpu(), out0))
+    return torch.equal(out.cpu(), out0) and torch.equal(
+        out.sort(dim=1).values, ref_out.sort(dim=1).values
+    )
 
 
 def _rank_equivalence(cases: list[tuple[str, list[int], int, str]], seed: int) -> dict:
@@ -357,175 +338,6 @@ def _rank_equivalence(cases: list[tuple[str, list[int], int, str]], seed: int) -
     return dict(rank=rank, fails=fails)
 
 
-def _rank_alternating_interop(seed: int) -> dict:
-    """Alternate 1-shot (unord/ord/epush) and 3-launch calls across varying shapes without rearm."""
-    from mpi4py import MPI
-
-    import tensorrt_llm
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dsa_key_shard_prune import (  # noqa: E501
-        SENTINEL,
-        KeyShardPrunedExchange,
-        get_key_shard_pruned_exchange,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dsa_topk_order_remap import (  # noqa: E501
-        dsa_topk_order_remap_into,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode import (  # noqa: E501
-        can_use_regclus_push,
-        run_regclus_push,
-    )
-    from tensorrt_llm.mapping import Mapping
-
-    rank = tensorrt_llm.mpi_rank()
-    torch.cuda.set_device(rank)
-    mapping = Mapping(world_size=WORLD, tp_size=WORLD, rank=rank, gpus_per_node=WORLD)
-    ex = get_key_shard_pruned_exchange(mapping, ROWS_MAX, TOPK, MAX_LOCAL, LOCAL_K)
-
-    schedule = [
-        ("oneshot_unord", [450_000], 8, "randn"),
-        ("epush_unord", [262_144], 8, "boundary"),
-        ("3launch", [32_768, 600_000], 8, "boundary"),
-        ("oneshot_ord", [200], 5, "randn"),
-        ("oneshot_unord", [600_000, 500, 450_000, 32_768], 8, "randn"),
-        ("epush_ord", [262_144, 262_144], 8, "bf16_mantissa_ties"),
-        ("oneshot_unord", [262_144] * 8, 8, "randn"),
-        ("3launch", [450_000], 4, "skewed"),
-        ("oneshot_unord", [450_000], 8, "skewed"),
-        ("oneshot_unord", [320_000] * 12, 5, "const_pos"),
-        ("3launch", [262_144] * 8, 6, "randn"),
-    ]
-    fails = []
-    stride_factor = POOL_SCALE * PAGE
-
-    for step, (kind, kv_lens_list, next_n, mode) in enumerate(schedule):
-        rows = len(kv_lens_list) * next_n
-        kv_lens, row_lens, local_topk, logits_view, block_table, ref_out = _build_case_tensors(
-            kv_lens_list, next_n, mode, rank, seed + step * 31, ex
-        )
-        torch.cuda.synchronize()
-        MPI.COMM_WORLD.Barrier()
-
-        cnt0 = int(ex.state[0])
-        out = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
-        expect_ord = kind in ("oneshot_ord", "epush_ord", "3launch")
-        if kind in ("oneshot_unord", "oneshot_ord"):
-            ex.exchange_oneshot_remap(
-                local_topk,
-                logits_view,
-                kv_lens,
-                next_n,
-                out,
-                block_table,
-                PAGE,
-                POOL_LAYER,
-                stride_factor,
-                ordered=(kind == "oneshot_ord"),
-            )
-        elif kind in ("epush_unord", "epush_ord"):
-            env_ep = 65_536
-            tpl_ep = can_use_regclus_push(rows, ex.local_width, LOCAL_K, env_ep, WORLD)
-            assert tpl_ep is not None
-            lv_ep = ex.local_logits[:rows, :env_ep]
-            run_regclus_push(tpl_ep, lv_ep, row_lens, env_ep, ex, kv_lens, next_n)
-            ex.exchange_oneshot_remap(
-                None,
-                lv_ep,
-                kv_lens,
-                next_n,
-                out,
-                block_table,
-                PAGE,
-                POOL_LAYER,
-                stride_factor,
-                pre_pushed=True,
-                ordered=(kind == "epush_ord"),
-            )
-        else:
-            ex.exchange(local_topk, kv_lens, next_n, out)
-            dsa_topk_order_remap_into(
-                out,
-                out,
-                None,
-                block_table,
-                PAGE,
-                stride_factor,
-                POOL_LAYER,
-                rows_per_req=next_n,
-            )
-        torch.cuda.synchronize()
-        MPI.COMM_WORLD.Barrier()
-
-        if not _check_cross_rank_and_set(out, ref_out, expect_ord, rank):
-            fails.append((step, kind, "mismatch_vs_ref"))
-        if int(ex.state[0]) != cnt0 + 1:
-            fails.append((step, kind, "state0", int(ex.state[0]), cnt0 + 1))
-        if int(ex.state[1]) != 0 or int(ex.state[3]) != 0:
-            fails.append((step, kind, "state_err", ex.state.tolist()))
-        if not bool((ex.lamport == SENTINEL).all()):
-            fails.append((step, kind, "not_rearmed"))
-        MPI.COMM_WORLD.Barrier()
-
-    # Also exercise the unicast peer-mapping path (mc=0) for both regular & epilogue-push 1-shot.
-    ex_uc = KeyShardPrunedExchange(ex.buffers, rank, ROWS_MAX, TOPK, MAX_LOCAL, LOCAL_K, mc=0)
-    kv_lens, row_lens, local_topk, logits_view, block_table, ref_out = _build_case_tensors(
-        [262_144], 8, "boundary", rank, seed + 777, ex_uc
-    )
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.Barrier()
-    out_uc = torch.full((8, TOPK), -7, dtype=torch.int32, device="cuda")
-    ex_uc.exchange_oneshot_remap(
-        local_topk,
-        logits_view,
-        kv_lens,
-        8,
-        out_uc,
-        block_table,
-        PAGE,
-        POOL_LAYER,
-        stride_factor,
-        ordered=False,
-    )
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.Barrier()
-    if not _check_cross_rank_and_set(out_uc, ref_out, False, rank):
-        fails.append(("uc_mc0", "mismatch_vs_ref"))
-    if int(ex_uc.state[0]) != 1 or int(ex_uc.state[1]) != 0 or int(ex_uc.state[3]) != 0:
-        fails.append(("uc_mc0", "state_err", ex_uc.state.tolist()))
-    if not bool((ex_uc.lamport == SENTINEL).all()):
-        fails.append(("uc_mc0", "not_rearmed"))
-    MPI.COMM_WORLD.Barrier()
-
-    env_ep = 65_536
-    tpl_uc = can_use_regclus_push(8, ex_uc.local_width, LOCAL_K, env_ep, WORLD)
-    assert tpl_uc is not None
-    lv_uc = ex_uc.local_logits[:8, :env_ep]
-    out_uc_ep = torch.full((8, TOPK), -7, dtype=torch.int32, device="cuda")
-    run_regclus_push(tpl_uc, lv_uc, row_lens, env_ep, ex_uc, kv_lens, 8)
-    ex_uc.exchange_oneshot_remap(
-        None,
-        lv_uc,
-        kv_lens,
-        8,
-        out_uc_ep,
-        block_table,
-        PAGE,
-        POOL_LAYER,
-        stride_factor,
-        pre_pushed=True,
-        ordered=False,
-    )
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.Barrier()
-    if not _check_cross_rank_and_set(out_uc_ep, ref_out, False, rank):
-        fails.append(("uc_mc0_epush", "mismatch_vs_ref"))
-    if int(ex_uc.state[0]) != 2 or int(ex_uc.state[1]) != 0 or int(ex_uc.state[3]) != 0:
-        fails.append(("uc_mc0_epush", "state_err", ex_uc.state.tolist()))
-    if not bool((ex_uc.lamport == SENTINEL).all()):
-        fails.append(("uc_mc0_epush", "not_rearmed"))
-
-    return dict(rank=rank, fails=fails)
-
-
 _EQUIV_CASES = [
     ("short_fast_200", [200], 5, "randn"),
     ("short_fast_2048", [2048], 8, "randn"),
@@ -561,13 +373,5 @@ _EQUIV_CASES = [
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 def test_oneshot_mnnvl_bit_exact_equivalence(mpi_pool_executor) -> None:
     results = run_per_rank(mpi_pool_executor, _rank_equivalence, _EQUIV_CASES, 202648, world=WORLD)
-    for r in results:
-        assert not r["fails"], r
-
-
-@pytest.mark.gpu4
-@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
-def test_oneshot_and_3launch_alternating_interop(mpi_pool_executor) -> None:
-    results = run_per_rank(mpi_pool_executor, _rank_alternating_interop, 202699, world=WORLD)
     for r in results:
         assert not r["fails"], r

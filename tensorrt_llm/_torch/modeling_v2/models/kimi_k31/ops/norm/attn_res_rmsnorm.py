@@ -42,7 +42,7 @@ def set_reg_cap_min_rows(
     max_regs: Optional[int] = None,
 ) -> None:
     """Take the register-capped build of the PDL attn_res mixes with five or more candidates from ``rows`` rows on
-    (process-wide; 0, the kernel's default, never; ``attn_res.reg_cap``). The cap changes the register allocation
+    (process-wide; 0 disables this cap; ``attn_res.reg_cap``). The cap changes the register allocation
     only, so the same results."""
     _require_cute_dsl("set_reg_cap_min_rows")
     if max_regs is not None and max_regs > 0:

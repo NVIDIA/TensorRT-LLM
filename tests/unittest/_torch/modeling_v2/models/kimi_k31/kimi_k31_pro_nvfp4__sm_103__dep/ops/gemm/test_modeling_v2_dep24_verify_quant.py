@@ -32,9 +32,7 @@ def test_dep24_verify_quant(cell):
 
 
 def test_dep24_verify_quant_kda_project_verify_inputs_bitwise_and_graph(monkeypatch):
-    """Verify K31Nvfp4DepKDALinearAttention._project_verify_inputs produces bit-exact outputs for
-    all 6 projections with _share_verify_quant=True vs False (eager multistream + CUDA graph replay
-    with mutated input), and respects 160/161, 192/193, and _k31_pending_mx boundaries."""
+    """Both local KDA GEMMs must consume the same quantized bytes, including after graph replay."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
@@ -46,6 +44,7 @@ def test_dep24_verify_quant_kda_project_verify_inputs_bitwise_and_graph(monkeypa
     from tensorrt_llm.mapping import Mapping
 
     dev = torch.device("cuda")
+    monkeypatch.setenv("TRTLLM_K31_MXFP8_LOWM", "1")
     gen = torch.Generator(device=dev).manual_seed(2409)
     cfg = SimpleNamespace(
         hidden_size=7168,
@@ -84,51 +83,49 @@ def test_dep24_verify_quant_kda_project_verify_inputs_bitwise_and_graph(monkeypa
     )
     kda.finalize_decode_weights()
 
-    # Check serves() boundaries at 160/161 and 192/193.
-    w_qkvg, s_qkvg = kda._qkvg_operands()
-    for rows, expect in ((160, False), (161, True), (180, True), (192, True), (193, False)):
-        probe = torch.zeros((rows, 7168), dtype=torch.bfloat16, device=dev)
-        assert op.serves(probe, w_qkvg, s_qkvg, kda._bfa_proj_weight, kda._bfa_proj_scale) is expect
+    def configure(degree, drafts=5):
+        kda.configure_dep24_verify(
+            SimpleNamespace(
+                mapping=SimpleNamespace(tp_size=degree),
+                spec_config=SimpleNamespace(max_draft_len=drafts),
+                max_num_tokens=216,
+            )
+        )
 
-    # Compare all 6 outputs at M=180 and M=192 with _share_verify_quant=True vs False.
-    for m in (180, 192):
-        x = (torch.randn((1, m, 7168), generator=gen, device=dev) * 0.3).to(torch.bfloat16)
+    def check_outputs(actual, expected):
+        assert len(actual) == len(expected) == 6
+        for value, reference in zip(actual, expected, strict=True):
+            assert torch.equal(value.view(torch.int16), reference.view(torch.int16))
+
+    calls = []
+    original_serves = op.serves
+
+    def observe(rows, *operands):
+        enabled = original_serves(rows, *operands)
+        if enabled:
+            calls.append(rows.shape[0])
+        return enabled
+
+    monkeypatch.setattr(op, "serves", observe)
+    for m in (180, 192, 204):
+        x_buf = (torch.randn((m // 6, 6, 7168), generator=gen, device=dev) * 0.3).to(torch.bfloat16)
+        configure(24)
         kda._share_verify_quant = False
-        ref_outs = kda._project_verify_inputs(x, m)
-        kda._share_verify_quant = True
-        got_outs = kda._project_verify_inputs(x, m)
-        torch.cuda.synchronize(dev)
-        assert len(got_outs) == len(ref_outs) == 6
-        for idx, (g_t, r_t) in enumerate(zip(got_outs, ref_outs)):
-            torch.testing.assert_close(g_t.float(), r_t.float(), atol=5e-2, rtol=2e-2)
-
-    # CUDA graph replay at M=192 with mutated input + pending-mx bypass check.
-    m = 192
-    x_buf = (torch.randn((1, m, 7168), generator=gen, device=dev) * 0.3).to(torch.bfloat16)
-    kda._share_verify_quant = True
-    _ = kda._project_verify_inputs(x_buf, m)
-    torch.cuda.synchronize(dev)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        cg_outs = kda._project_verify_inputs(x_buf, m)
-    x_buf.copy_((torch.randn((1, m, 7168), generator=gen, device=dev) * 0.3).to(torch.bfloat16))
-    graph.replay()
-    kda._share_verify_quant = False
-    ref_after = kda._project_verify_inputs(x_buf, m)
-    torch.cuda.synchronize(dev)
-    for idx, (g_t, r_t) in enumerate(zip(cg_outs, ref_after)):
-        torch.testing.assert_close(g_t.float(), r_t.float(), atol=5e-2, rtol=2e-2)
-
-    # Verify _k31_pending_mx bypasses dep24_verify_quant.
-    called = []
-    monkeypatch.setattr(
-        verify_quant.dep24_verify_quant, "serves", lambda *a: called.append(1) or True
-    )
-    kda._share_verify_quant = True
-    kda._k31_pending_mx = (x_buf.reshape(m, 7168), None, None, 0)
-    kda._k31_local_qkvg = lambda x2, w, s: (
-        setattr(kda, "_k31_pending_mx", None),
-        torch.zeros((m, w.shape[0]), dtype=torch.bfloat16, device=dev),
-    )[1]
-    kda._project_verify_inputs(x_buf, m)
-    assert called == []
+        baseline = kda._project_verify_inputs(x_buf, m)
+        configure(24)
+        check_outputs(kda._project_verify_inputs(x_buf, m), baseline)
+        assert m in calls
+        if m == 180:
+            continue
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = kda._project_verify_inputs(x_buf, m)
+        x_buf.copy_((torch.randn(x_buf.shape, generator=gen, device=dev) * 0.3).to(torch.bfloat16))
+        if m == 204:
+            x_buf[-3:].zero_()
+            x_buf[0, 0, :3] = torch.tensor(
+                [float("nan"), float("inf"), -float("inf")], dtype=x_buf.dtype, device=dev
+            )
+        graph.replay()
+        kda._share_verify_quant = False
+        check_outputs(outputs, kda._project_verify_inputs(x_buf, m))

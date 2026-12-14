@@ -71,6 +71,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.prefill_m
     prefill_mqa_schedule,
     prewarm_prefill_mqa_schedule,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.prefill_radix_remap import (
+    PrefillRemap,
+    prewarm_prefill_radix_remap,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_prefill_share
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.convert_req_index_to_global import (
     convert_req_index_to_global,
@@ -79,6 +83,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_
     cute_dsl_fp8_paged_mqa_logits,
     cute_dsl_fp8_paged_mqa_logits_pdl,
     logits_row_stride,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dep_indexer_graph import (
+    DEP_INDEXER_VARIANT,
+    is_nvfp4_dep_module,
+    long_indexer_shape,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_index_key_norm import (  # noqa: E501
     indexer_k_norm,
@@ -257,6 +266,7 @@ def transform_local_topk_and_prepare_pool_view(
     sort_prefill: bool = False,
     sort_partial_prefill: bool = False,
     sort_partial_prefill_12k: bool = False,
+    radix_remap: Optional[PrefillRemap] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Convert local topk indices to global pool indices and prepare KV pool.
 
@@ -304,7 +314,25 @@ def transform_local_topk_and_prepare_pool_view(
                 attn_metadata.num_ctx_cached_tokens
                 - (attn_metadata.num_contexts - 1) * attn_metadata.max_ctx_kv_len
             )
-            if min_prefix >= 32 * CAP_WORDS and (
+            if (
+                radix_remap is not None
+                and getattr(attn_metadata, "coalesce_shared_prefill", False)
+                and 8128 <= rows <= 8192
+                and tokens_per_block == 64
+                and 1 <= attn_metadata.num_contexts <= 4
+                and 40_960 <= attn_metadata.max_ctx_kv_len <= 139_264
+                and isinstance(req_idx, torch.Tensor)
+                and isinstance(block_table, torch.Tensor)
+                and req_idx.dtype == block_table.dtype == torch.int32
+                and req_idx.device == block_table.device == topk_indices.device
+                and req_idx.ndim == 1
+                and req_idx.shape[0] >= rows
+                and block_table.ndim == 2
+                and block_table.shape[0] >= attn_metadata.num_contexts
+                and req_idx.stride(0) == block_table.stride(1) == 1
+            ):
+                remap = radix_remap
+            elif min_prefix >= 32 * CAP_WORDS and (
                 rows in (4096, 8192, 12288)
                 or (sort_partial_prefill and 8128 <= rows < 8192)
                 or (sort_partial_prefill_12k and 12224 <= rows < 12288)
@@ -390,6 +418,8 @@ class K31Indexer(nn.Module):
     prefetch_long_topk_rows = False
     prefill_topk_sfac128 = False
     balance_prefill_page_samples = False
+    use_prefill_radix_remap = False
+    _prefill_radix_remap: Optional[PrefillRemap] = None
     prefill_topk_sfac64_full_chunk = False
     sort_partial_prefill = False
     sort_partial_prefill_12k = False
@@ -412,6 +442,7 @@ class K31Indexer(nn.Module):
         super().__init__()
         assert sparse_params.indexer_k_dtype in ("fp8", "fp4"), sparse_params.indexer_k_dtype
         self.use_fp4 = sparse_params.indexer_k_dtype == "fp4"
+        self._dep_long_indexer = is_nvfp4_dep_module(self) and not self.use_fp4
         self.hidden_size = mla_params.hidden_size
         self.q_lora_rank = mla_params.q_lora_rank
         self.n_heads = sparse_params.index_n_heads  # 64
@@ -470,6 +501,7 @@ class K31Indexer(nn.Module):
         )
         dev = self.wk.weight.device
         self._sort_fp8_prefill_topk = False
+        self._prefill_radix_remap = None
         if dev.type == "cuda" and torch.cuda.get_device_capability(dev) == (10, 3):
             with torch.cuda.device(dev):
                 if self._dep_fp4_prefill:
@@ -486,6 +518,8 @@ class K31Indexer(nn.Module):
                     ):
                         prewarm_prefill_topk_sort(dev)
                         self._sort_fp8_prefill_topk = True
+                        if self.use_prefill_radix_remap:
+                            self._prefill_radix_remap = prewarm_prefill_radix_remap(dev)
                     if get_num_sms() == 152:
                         prewarm_prefill_mqa_schedule(dev, 152)
                     if self.prefetch_long_topk_rows:
@@ -1209,6 +1243,111 @@ class K31Indexer(nn.Module):
             return fp8_mqa_logits(*args, schedule_meta=schedule)
         return fp8_mqa_logits(*args)
 
+    def _try_dep_long_indexer(
+        self,
+        metadata,
+        q,
+        kv_cache,
+        weights,
+        context_lens,
+        block_table,
+        schedule,
+        max_context_len,
+        storage,
+        output,
+        logical_lens,
+    ) -> bool:
+        """Run the native score/selection pair for the rank's long-KV generation graph."""
+        if (
+            self._gen_pool_remap is None
+            or self.index_topk != 2048
+            or q.shape[1:] != (6, 32, 128)
+            or kv_cache.shape[1:] != (64, 1, 132)
+            or self._k31_logits_pdl
+            or storage.shape[1] - max_context_len < 2
+            or metadata.radix_aux_indices is None
+            or getattr(metadata, "_indexer_compress_ratio", 1) != 1
+            or metadata.mapping.pp_size != 1
+            or not metadata.mapping.enable_attention_dp
+        ):
+            return False
+        pinned = metadata.decode_graph_variant(DEP_INDEXER_VARIANT)
+        if pinned is None:
+            if (
+                getattr(metadata, "is_cuda_graph", False)
+                or torch.cuda.is_current_stream_capturing()
+                or metadata.mapping.tp_size not in (24, 28)
+                or not getattr(metadata, "_dep_long_indexer_step", False)
+            ):
+                return False
+        elif pinned != 1:
+            return False
+
+        from .dep_paged_topk import DepGenerationTopK, dep_paged_topk
+        from .fp8_paged_mqa_score_flags import fp8_paged_mqa_score_flags
+        from .guarded_paged_topk import guarded_paged_topk
+
+        selector = self.paged_topk
+        if isinstance(selector, DepGenerationTopK):
+            wide = selector.wide_k5
+            page_balanced = not wide
+            split_workspace = selector.workspace(q.shape[0] * 6)
+            staged_final_bin = (
+                selector.staged_final_bin
+                and 28 <= q.shape[0] <= 32
+                and metadata.num_contexts == 0
+                and not metadata.is_ragged_verify
+            )
+        elif selector is dep_paged_topk:
+            wide, page_balanced, split_workspace = False, False, None
+            staged_final_bin = False
+        else:
+            return False
+        scratch = metadata.radix_aux_indices
+        logits = storage[:, :max_context_len]
+        selection = (
+            logits,
+            logical_lens,
+            output,
+            6,
+            max_context_len,
+            *self._gen_pool_remap,
+            scratch,
+        )
+        options = dict(
+            wide_k5=wide,
+            split_workspace=split_workspace,
+            page_balanced_k5=page_balanced,
+            staged_final_bin=staged_final_bin,
+        )
+        if not guarded_paged_topk.supports(*selection, **options):
+            return False
+        counters = None if wide else scratch
+        # The split selector borrows the first 512 int32 counters of expert scratch.
+        # Clear them with the score flags so top-k can start as soon as the scores land.
+        counter_bytes = 512 * 4
+        if (
+            staged_final_bin
+            and q.shape[0] == 32
+            and split_workspace is not None
+            and split_workspace.numel() >= counter_bytes
+        ):
+            counters = split_workspace[:counter_bytes].view(torch.int32)
+        fp8_paged_mqa_score_flags(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_table,
+            schedule,
+            max_context_len,
+            storage,
+            counters,
+        )
+        guarded_paged_topk(*selection, **options, counters_initialized=counters is not None)
+        self._gen_rows_paged = True
+        return True
+
     def _call_paged_mqa_logits(
         self,
         q_decode: torch.Tensor,
@@ -1727,14 +1866,39 @@ class K31Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     # The logits land in the persistent arena buffer the registered op also writes
                     # (stable address across CUDA-graph replays), sliced to the kernel's row stride.
-                    logits_out = get_memory_buffers().get_buffer(
+                    logits_storage = get_memory_buffers().get_buffer(
                         [dsl_q.shape[0] * dsl_q.shape[1], logits_row_stride(indexer_max_seq_len)],
                         torch.float32,
                         buffer_name="cute_dsl_mqa_logits",
                         reserve_buffer=torch.cuda.is_current_stream_capturing(),
-                    )[:, :indexer_max_seq_len]
+                    )
+                    logits_out = logits_storage[:, :indexer_max_seq_len]
                     # The perf targets launch a native tile as a programmatic dependent launch.
                     native_tile = not dsl_atom_split and not dsl_kernel_split
+                    if (
+                        native_tile
+                        and self._dep_long_indexer
+                        and self._k31_perf
+                        and is_generation
+                        and metadata.shared_topk_indices is None
+                        and long_indexer_shape(num_generations, next_n - 1)
+                        and self._try_dep_long_indexer(
+                            metadata,
+                            dsl_q,
+                            k_cache,
+                            weights_decode,
+                            fp8_ctx_lens,
+                            fp8_block_table,
+                            fp8_schedule_meta,
+                            indexer_max_seq_len,
+                            logits_storage,
+                            topk_indices_buffer[token_offset : token_offset + num_gen_tokens],
+                            metadata.kv_lens_cuda_runtime[
+                                num_contexts : num_contexts + num_generations
+                            ],
+                        )
+                    ):
+                        return topk_indices_buffer
                     logits_op = (
                         cute_dsl_fp8_paged_mqa_logits_pdl
                         if self._k31_perf and self._k31_logits_pdl and native_tile

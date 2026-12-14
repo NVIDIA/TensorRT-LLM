@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP32 split-K routing on SM103 DEP24, including native FP32 weights, scratch guards, and M144 unwind."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -71,27 +71,45 @@ def test_split_router_logits_and_scratch(cell, weight_mode: str, monkeypatch, ce
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("rows", [144, 180])
-@pytest.mark.parametrize("fail_at", [None, "route_tokens", "megamoe"])
-def test_m144_m180_three_stream_branch_ordering_and_exception_joins(
-    monkeypatch, rows: int, fail_at: str | None
-):
-    """Verify M144 & M180 3-stream ordering (M180 routes first and releases shared MLP on
-    moe_main_event) and exception-safe joins of every started auxiliary stream."""
+@pytest.mark.parametrize(
+    ("rows", "shared_clusters"),
+    [(144, 0), (180, 0), (192, 2), (192, 0)],
+    ids=["m144_r0", "m180_r0", "m192_r2", "m192_r0"],
+)
+@pytest.mark.parametrize("fail_at", [None, "route_tokens", "shared", "megamoe"])
+def test_three_stream_branch_ordering_and_exception_joins(
+    monkeypatch: pytest.MonkeyPatch, rows: int, shared_clusters: int, fail_at: str | None
+) -> None:
+    """Verify M144, M180, and cluster-reserved M192 3-stream ordering (M180 and reserved M192
+    route first and release shared MLP on moe_main_event) and exception-safe joins."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
         modeling as dep_mod,
     )
 
     events: list[str] = []
+    main = object()
+    current = main
+    owners = {}
+
+    @contextmanager
+    def on_stream(stream):
+        nonlocal current
+        previous, current = current, stream
+        try:
+            yield
+        finally:
+            current = previous
 
     class _FakeEvent:
         def __init__(self, name: str):
             self._name = name
 
         def record(self, stream=None):
+            owners["rec", self._name] = current if stream is None else stream
             events.append(f"rec:{self._name}")
 
         def wait(self, stream=None):
+            owners["wait", self._name] = current if stream is None else stream
             events.append(f"wait:{self._name}")
 
     class _FakeTensor:
@@ -109,9 +127,9 @@ def test_m144_m180_three_stream_branch_ordering_and_exception_joins(
 
     monkeypatch.setattr(dep_mod, "do_multi_stream", lambda: True)
     monkeypatch.setattr(dep_mod, "flashinfer_rmsnorm", lambda y, w, eps: y)
-    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: object())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: current)
 
     moe = object.__new__(dep_mod.K31Nvfp4MoE)
     moe._early_fp32_router = True
@@ -125,7 +143,14 @@ def test_m144_m180_three_stream_branch_ordering_and_exception_joins(
     moe.routed_expert_up_proj = SimpleNamespace(weight=_FakeTensor((7168, 3584), torch.bfloat16))
     moe.gate = SimpleNamespace(weight=_FakeTensor((896, 7168), torch.float32))
     moe.routed_expert_norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
-    moe.shared_experts = SimpleNamespace(low_m_forward=lambda x: events.append("shared") or x)
+
+    def shared(x):
+        events.append("shared")
+        if fail_at == "shared":
+            raise RuntimeError("shared_boom")
+        return x
+
+    moe.shared_experts = SimpleNamespace(low_m_forward=shared)
 
     def _route_logits(x):
         if fail_at == "route_tokens":
@@ -139,11 +164,15 @@ def test_m144_m180_three_stream_branch_ordering_and_exception_joins(
 
     moe._router_logits = _route_logits
     moe._routed_projection = lambda x, proj: x
+    fake_bucket = SimpleNamespace(
+        max_tokens=192 if rows >= 180 else rows,
+        wsf_e4_tactic=SimpleNamespace(shared_expert_clusters=shared_clusters),
+    )
     moe.routed_experts = type(
         "_E",
         (),
         {
-            "decode_staging": staticmethod(lambda r, counts: ("bucket", None)),
+            "decode_staging": staticmethod(lambda r, counts: (fake_bucket, None)),
             "stage_projection": staticmethod(
                 lambda data, plan, *, route: events.append(
                     "stage_route" if route else "stage_quant"
@@ -152,22 +181,42 @@ def test_m144_m180_three_stream_branch_ordering_and_exception_joins(
             "__call__": staticmethod(_experts),
         },
     )()
+    moe._wide_shared_verify = False
 
+    uses_three_stream = rows < 192 or shared_clusters > 0
+    route_first = uses_three_stream and rows > 160
     x = _FakeTensor((rows, 7168), torch.bfloat16)
     if fail_at is None:
         with torch.no_grad():
             moe.forward(x, return_parts=True)
-        assert "rec:latent_ready" in events and "wait:latent_ready" in events
-        assert "rec:moe_shared" in events and "wait:moe_shared" in events
-        if rows == 180:
-            # M180 runs route_tokens first, records moe_main, and shared MLP waits on moe_main.
-            assert events.index("stage_route") < events.index("rec:moe_main")
-            assert events.index("rec:moe_main") < events.index("wait:moe_main")
-            assert events.index("wait:moe_main") < events.index("shared")
+        if uses_three_stream:
+            assert "rec:latent_ready" in events and "wait:latent_ready" in events
+            assert "rec:moe_shared" in events and "wait:moe_shared" in events
+            if route_first:
+                # Routes first, records moe_main, and shared MLP waits on moe_main.
+                assert events.index("stage_route") < events.index("rec:moe_main")
+                assert events.index("rec:moe_main") < events.index("wait:moe_main")
+                assert events.index("wait:moe_main") < events.index("shared")
+            else:
+                assert "rec:moe_main" not in events
+        else:
+            # Unreserved M192 stays on maybe_execute_in_parallel (no 3-stream route-first).
+            assert "shared" in events
+            if "rec:moe_main" in events:
+                assert events.index("rec:moe_main") < events.index("stage_route")
     else:
         with torch.no_grad(), pytest.raises(RuntimeError, match="boom"):
             moe.forward(x, return_parts=True)
-        if not (rows == 180 and fail_at == "route_tokens"):
-            assert "rec:latent_ready" in events and "wait:latent_ready" in events
-        if fail_at == "megamoe":
-            assert "rec:moe_shared" in events and "wait:moe_shared" in events
+        if uses_three_stream:
+            if not (route_first and fail_at == "route_tokens"):
+                assert "rec:latent_ready" in events and "wait:latent_ready" in events
+            if fail_at in ("shared", "megamoe"):
+                assert "rec:moe_shared" in events and "wait:moe_shared" in events
+
+    if uses_three_stream and fail_at in (None, "shared", "megamoe"):
+        assert owners["rec", "latent_ready"] is moe._route_stream
+        assert owners["rec", "moe_shared"] is moe.shared_expert_stream
+        assert owners["wait", "latent_ready"] is owners["wait", "moe_shared"] is main
+        if route_first:
+            assert owners["rec", "moe_main"] is main
+            assert owners["wait", "moe_main"] is moe.shared_expert_stream

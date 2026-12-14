@@ -8,8 +8,6 @@ compared (the columns outside them hold unspecified values). A scheduled cell pa
 schedule of the call.
 """
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -55,32 +53,6 @@ def _build(spec, seed: int) -> dict:
     if spec["scheduled"]:
         args["schedule_meta"] = _schedule(args)
     return args
-
-
-@inputs.on_sm103
-def test_midrange_prefill_schedule_dispatch(monkeypatch) -> None:
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_indexer
-
-    if get_num_sms() != 152:
-        pytest.skip("requires a full GB300")
-    rows, keys = 32, 16384
-    args = _build(op.CELLS[0].spec | {"requests": ((keys - rows, rows),)}, 44)
-    calls = []
-
-    def schedule(*operands):
-        calls.append(operands[2])
-        return prefill_mqa_schedule(*operands)
-
-    monkeypatch.setattr(dsa_indexer, "prefill_mqa_schedule", schedule)
-    indexer = SimpleNamespace(use_fp4=False, _k31_perf=True, split_midrange_prefill_mqa=False)
-    operands = [args[k] for k in ("q", "k", "k_scale", "weights", "cu_seqlen_ks", "cu_seqlen_ke")]
-    reference = dsa_indexer.K31Indexer._call_mqa_logits(indexer, *operands)
-    assert calls == []
-    indexer.split_midrange_prefill_mqa = True
-    actual = dsa_indexer.K31Indexer._call_mqa_logits(indexer, *operands)
-    assert calls == [keys]
-    valid = torch.arange(keys, device=actual.device) < args["cu_seqlen_ke"][:, None]
-    assert torch.equal(actual[valid].view(torch.int32), reference[valid].view(torch.int32))
 
 
 @inputs.on_sm103

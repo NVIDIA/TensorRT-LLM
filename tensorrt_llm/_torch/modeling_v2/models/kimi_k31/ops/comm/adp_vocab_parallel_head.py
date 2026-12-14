@@ -11,7 +11,7 @@ widened to FP32) or their rows' top-32 candidates (all-to-all of each shard's in
 merged).
 
 The exchanges run on the group's NVLink peer mappings
-(``kimi_k31_pro_mxfp4__sm_103__dep/kernels/comm/adp_rows_exchange``: one push kernel each, the FP32 widening inside
+(``kimi_k31_pro_mxfp4__sm_103__dep/kernels/comm/adp_rows_exchange``: a gather and a return, with FP32 widening inside
 the return) once ``reserve_exchange`` has set up the group's symmetric workspace, for up to its ``max_rows`` rows per
 rank; otherwise they are the engine's NCCL all-gather and send / recv all-to-all with the padding, rebuild and widening
 as torch copies. Both move the same bits.
@@ -74,6 +74,7 @@ class AdpExchangeWorkspace:
         world = mapping.tp_size
         if not 2 <= world <= _x.MAX_WORLD:
             raise ValueError(f"the exchange kernels serve 2..{_x.MAX_WORLD} ranks, got {world}")
+        self.pull_kernel = None
         self.world, self.rank = world, mapping.tp_rank
         self.max_rows, self.hidden, self.vocab = max_rows, hidden, vocab
         self.goff = _x.FLAGS_BYTES
@@ -97,6 +98,19 @@ class AdpExchangeWorkspace:
             raise RuntimeError("vocab-parallel head exchange workspace setup failed on a rank")
         self._comm = comm
         self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+
+    def enable_logit_pull(self) -> None:
+        """Use a full four-peer grid for the two B32 grouped logits shapes."""
+        supported = self.num_sms == 152 and torch.cuda.get_device_capability(self.local.device) == (
+            10,
+            3,
+        )
+        if (
+            self.world == 4
+            and self.vocab == _VOCAB
+            and _dist_ops._mnnvl_workspace_all_succeeded(self._comm, supported)
+        ):
+            self.pull_kernel = _x.compiled_return(4, _VOCAB * 2 // 4, True, 1024, pull=True)
 
     def serves(self, padded: int, hidden: int, vocab: int) -> bool:
         """Whether a call of ``padded`` rows per rank of this hidden size and vocabulary fits (the same answer on
@@ -140,7 +154,13 @@ class AdpExchangeWorkspace:
             out = torch.empty((rows, self.world * cols), dtype=torch.float32, device=local.device)
         work = self.world * padded * (col_bytes // 16)
         ctas = max(1, min(self.num_sms, -(-work // _x.THREADS)))
-        _x.compiled_return(self.world, col_bytes, widen)(
+        # A projection into our symmetric return region is ready for peer reads.
+        if widen and self.pull_kernel is not None and local.data_ptr() == self.base + self.roff:
+            launch = self.pull_kernel
+            ctas = self.num_sms
+        else:
+            launch = _x.compiled_return(self.world, col_bytes, widen)
+        launch(
             Int64(local.data_ptr()),
             Int64(self.peers.data_ptr()),
             Int64(self.base),
@@ -186,7 +206,7 @@ def reserve_tray_exchange(
     if not (
         mapping is not None
         and mapping.world_size == mapping.tp_size == mapping.moe_ep_size
-        and mapping.tp_size in (16, 20, 24, 28, 32)
+        and mapping.tp_size in (16, 20, 24, 28, 32, 40)
         and mapping.pp_size == mapping.cp_size == 1
         and mapping.gpus_per_node == 4
         and mapping.enable_attention_dp
@@ -213,8 +233,15 @@ def reserve_tray_exchange(
         lrs = [lr for _, lr, _ in group_info]
         if len(hosts) != 1 or lrs != [0, 1, 2, 3]:
             return None
-    # Prefer 16-way NVLink sharding on DEP16 and DEP32 (147 MB LM head/rank instead of 588 MB)
+    # Prefer 8-way two-tray NVLink sharding on DEP40 and 16-way on DEP16/DEP32
     # when MNNVL supports it, falling back to 4-way tray sharding.
+    if world == 40:
+        head_group = Mapping(
+            world_size=world, rank=mapping.rank, gpus_per_node=4, tp_size=8, pp_size=5
+        )
+        if all(comm.allgather(exchange_supported(head_group))):
+            reserve_exchange(head_group, max_rows)
+            return head_group
     if world in (16, 32):
         group16 = Mapping(
             world_size=world,
@@ -223,7 +250,7 @@ def reserve_tray_exchange(
             tp_size=16,
             pp_size=world // 16,
         )
-        if exchange_supported(group16):
+        if all(comm.allgather(exchange_supported(group16))):
             reserve_exchange(group16, max_rows)
             return group16
     tray_mapping = Mapping(
@@ -233,9 +260,11 @@ def reserve_tray_exchange(
         tp_size=4,
         pp_size=num_trays,
     )
-    if not exchange_supported(tray_mapping):
+    if not all(comm.allgather(exchange_supported(tray_mapping))):
         return None
-    reserve_exchange(tray_mapping, max_rows)
+    ws = reserve_exchange(tray_mapping, max_rows)
+    if world == 28:
+        ws.enable_logit_pull()
     return tray_mapping
 
 
@@ -302,7 +331,20 @@ def _shard_rows(
     shard = weight.shape[0] // world
     shard_weight = weight[rank * shard : (rank + 1) * shard]
     if group_columns and ws is not None and not torch.is_grad_enabled():
-        local = k31_grouped_bf16_linear(gathered, shard_weight, groups=8 if padded == 160 else 4)
+        if ws.pull_kernel is not None and padded in (160, 192):
+            # The gather barrier protects the previous call's remote readers of this region.
+            groups = 32 if padded == 192 else 8
+            size = world * padded * shard * 2
+            local = ws.local[ws.roff : ws.roff + size].view(torch.bfloat16).view(-1, shard)
+            torch.bmm(
+                gathered.expand(groups, -1, -1),
+                shard_weight.view(groups, shard // groups, -1).transpose(1, 2),
+                out=local.view(world * padded, groups, shard // groups).transpose(0, 1),
+            )
+        else:
+            local = k31_grouped_bf16_linear(
+                gathered, shard_weight, groups=8 if world == 8 or padded == 160 else 4
+            )
     else:
         local = F.linear(gathered, shard_weight)
     return local, padded, shard, ws
@@ -336,11 +378,17 @@ class K31AdpVocabLogits(OpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_103})
-    CELLS: tuple[Cell, ...] = _cells("logits")
+    CELLS: tuple[Cell, ...] = _cells("logits") + tuple(
+        Cell(
+            why=f"Four-rank grouped vocabulary projection with {rows} rows per rank",
+            spec=dict(world=4, rows=(rows,) * 4, exchange="mnnvl", group_columns=True),
+        )
+        for rows in sorted(set(range(126, 193, 6)) | set(range(125, 161, 5)))
+    )
     note = """
     With the group's exchange workspace (``reserve_exchange``): the gather kernel, the shard GEMM (cuBLAS, as the
-    replicated head) over the gathered rows in the workspace, the return kernel (shard columns pushed to the owners
-    in vocab order, widened to FP32 in the same kernel). Otherwise NCCL all-gather of the padded rows, the shard GEMM,
+    replicated head) over the gathered rows in the workspace, the return kernel (shard columns exchanged in vocab order
+    and widened to FP32, pulled by owners on grouped DEP28 B32). Otherwise NCCL gathers the rows before GEMM,
     NCCL all-to-all of the shard columns (send / recv group) and one copy rebuilding the rows in vocab order as FP32.
     Bitwise the replicated head's ``.float()`` where the shard GEMM's columns are the full GEMM's (the test sweeps
     the row counts). Every rank of the group must make the call in the same step with the same ``rows_per_rank``.
@@ -390,7 +438,9 @@ class K31AdpVocabLogits(OpWrapper):
     ) -> None:
         if group_columns:
             assert mapping.tp_size == 4 and weight.shape == (163840, 7168)
-            assert len(set(rows_per_rank)) == 1 and rows_per_rank[0] in (144, 160, 180, 192)
+            assert len(set(rows_per_rank)) == 1 and (
+                rows_per_rank[0] in range(126, 193, 6) or rows_per_rank[0] in range(125, 161, 5)
+            )
         assert hidden.dtype == weight.dtype == torch.bfloat16, "BF16 rows and head"
         assert weight.shape[0] % mapping.tp_size == 0, "the vocabulary splits evenly over the group"
         assert (

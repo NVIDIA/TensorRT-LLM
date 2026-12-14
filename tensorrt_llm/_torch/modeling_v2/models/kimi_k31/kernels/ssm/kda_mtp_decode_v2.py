@@ -1665,6 +1665,9 @@ def _vec4_rows(tensor: torch.Tensor, dim: int = -1) -> bool:
     )
 
 
+MAX_STREAMED_K5_REQUESTS = 36
+
+
 def state_sector_aligned(state: torch.Tensor) -> bool:
     """Rows can commit eight consecutive FP32 values to aligned 32-byte sectors."""
     return (
@@ -1708,6 +1711,29 @@ def supports_device(device: torch.device) -> bool:
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
     return _is_supported_capability(index)
+
+
+_STRIDED_POOL_ARG_INDICES = frozenset({0, 7, 8, 9, 17, 18, 19, 20})
+
+
+def _wide_dlpack_arg(tensor: torch.Tensor, *, assumed_align: int):
+    arg = cute.runtime.from_dlpack(
+        tensor,
+        assumed_align=assumed_align,
+        use_32bit_stride=False,
+    )
+    for dim, stride in enumerate(tensor.stride()):
+        if stride == 1:
+            return arg.mark_layout_dynamic(dim)
+    return arg.mark_layout_dynamic()
+
+
+def _wide_layout_key(tensor: torch.Tensor, arg, *, assumed_align: int):
+    shape = tuple(None if dyn else size for size, dyn in zip(tensor.shape, arg.dynamic_shapes_mask))
+    stride = tuple(
+        None if dyn else val for val, dyn in zip(tensor.stride(), arg.dynamic_strides_mask)
+    )
+    return (tensor.dtype, shape, stride, False, assumed_align)
 
 
 # Compiled launchers keyed by the kernel, operand layouts and the kernel's constexprs (no data
@@ -1757,6 +1783,7 @@ def k31_kda_mtp_verify_impl(
     state_evict_last: bool = False,
     mx_out: Optional[tuple] = None,
     stream_wide_state: bool = False,
+    pipelined_group: bool = False,
 ) -> torch.Tensor:
     """Launch the verify on the current stream; see ``k31_kda_mtp_verify``.
 
@@ -1771,8 +1798,9 @@ def k31_kda_mtp_verify_impl(
     the same bits. ``use_pdl``: launch the two-CTA
     kernel as a programmatic dependent that reads only the new-token rows and gates after
     ``griddepcontrol.wait`` and releases its dependent right after it (same bits); the v2 kernel
-    launches plainly. ``state_evict_last``: the two-CTA kernel loads the recurrent state with an L2
-    evict-last cache policy (same bits; ignored by the v2 kernel).
+    launches plainly. With ``state_evict_last``, the two-CTA kernel loads the recurrent state with an L2
+    evict-last cache policy. Automatic SM103 wide k5 verification commits the aligned FP32 state halves as their
+    MMAs finish, keeping the requested load policy.
     """
     _, T_total, _, D = x_q.shape
     H = A_log.shape[0]
@@ -1867,7 +1895,34 @@ def k31_kda_mtp_verify_impl(
             "state"
         )
     beta_cache_assumed_align = _beta_cache_assumed_align(beta_cache)
-    if kernel is None:
+    # A full 96-head verify can commit each produced half-state directly from
+    # its two warpgroups. Keep the caller's load cache policy independent of this store.
+    grouped_k5 = pipelined_group and 4 <= N <= 10
+    wide_verify = mx_out is None and 11 <= N <= 32
+    auto_pipelined_store = (
+        kernel is None
+        and (grouped_k5 or wide_verify)
+        and state_evict_last
+        and HV == 96
+        and num_spec == 5
+        and beta.dtype == torch.bfloat16
+        and _vec4_rows(beta)
+        and state_sector_aligned(h0_arg)
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    )
+    wide_stream_batch = (
+        32 < N <= MAX_STREAMED_K5_REQUESTS
+        and kernel == "two_warpgroups"
+        and stream_wide_state
+        and state_evict_last
+        and beta.dtype == torch.bfloat16
+        and _vec4_rows(beta)
+        and state_sector_aligned(h0_arg)
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    )
+    if auto_pipelined_store:
+        kernel = "two_warpgroups"
+    elif kernel is None:
         kernel = "two_cta" if HV * N > _num_sms(x_q.device) else "v2"
     if kernel in ("two_cta", "two_warpgroups"):
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_2cta import (
@@ -1876,14 +1931,33 @@ def k31_kda_mtp_verify_impl(
 
         variant = {"PDL": bool(use_pdl)}
         if kernel == "two_warpgroups":
-            assert mx_out is None and num_spec == 5 and HV == 96 and 20 <= N <= 32
+            if not (
+                num_spec == 5
+                and HV == 96
+                and (
+                    (mx_out is None and (11 <= N <= 32 or wide_stream_batch))
+                    or (grouped_k5 and auto_pipelined_store)
+                )
+            ):
+                raise ValueError("Unsupported two-warpgroup KDA verify batch or head layout")
+            variant["CTA_THREADS"] = 256
+        elif (
+            not use_flat_layout
+            and state_evict_last
+            and num_spec == 5
+            and HV == 96
+            and 2 <= N <= 3
+            and mx_out is None
+            and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+        ):
+            # Two warpgroups leave room for 64-bit cache addresses at two resident CTAs.
             variant["CTA_THREADS"] = 256
         if state_evict_last:
             variant["S0_EVICT_LAST"] = True
             if (
                 HV == 96
                 and 4 <= num_spec <= 7
-                and 4 <= N <= 32
+                and (4 <= N <= 32 or wide_stream_batch)
                 and torch.cuda.get_device_capability(x_q.device) == (10, 3)
             ):
                 variant["ACCEPTED_REPLAY_ONLY"] = True
@@ -1892,8 +1966,8 @@ def k31_kda_mtp_verify_impl(
                     if stream_wide_state:
                         variant["S0_EVICT_LAST"] = False
                         variant["S0_EVICT_FIRST"] = True
-                        if state_sector_aligned(h0_arg):
-                            variant["PIPELINED_STATE_STORE"] = True
+                    if auto_pipelined_store or (stream_wide_state and state_sector_aligned(h0_arg)):
+                        variant["PIPELINED_STATE_STORE"] = True
         if mx_out is not None:
             from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_2cta import (
                 run_kda_decode_mtp_2cta_mx as runner,
@@ -1945,9 +2019,38 @@ def k31_kda_mtp_verify_impl(
         USE_FLAT_LAYOUT=use_flat_layout,
         **variant,
     )
+    # Strided per-layer cache views can cross the 32-bit element-offset boundary when the pool
+    # grows for the final executor; bind them with 64-bit strides consistently across pool sizes.
+    wide_pool = not use_flat_layout
+    views = [
+        _wide_dlpack_arg(t, assumed_align=a)
+        if wide_pool and idx in _STRIDED_POOL_ARG_INDICES
+        else _dlpack_arg(t, assumed_align=a)
+        for idx, (t, a) in enumerate(args)
+    ]
+    if (
+        mx_out is None
+        and variant.get("ACCEPTED_REPLAY_ONLY")
+        and num_spec == 5
+        and (20 <= N <= 32 or wide_stream_batch)
+    ):
+        # Singleton-mode strides do not participate in addressing. In particular the leading
+        # projection stride may change with M while the physical pitch between token rows stays fixed.
+        constexprs["OPERAND_STRIDES"] = tuple(
+            tuple(0 if size == 1 else stride for size, stride in zip(t.shape, t.stride()))
+            for t, _ in args
+        )
+        layouts = tuple(view.__cache_key__ for view in views)
+    else:
+        layouts = tuple(
+            _wide_layout_key(t, views[idx], assumed_align=a)
+            if wide_pool and idx in _STRIDED_POOL_ARG_INDICES
+            else _layout_key(t, dynamic_layout=True, assumed_align=a)
+            for idx, (t, a) in enumerate(args)
+        )
     key = (
         kernel,
-        tuple(_layout_key(t, dynamic_layout=True, assumed_align=a) for t, a in args),
+        layouts,
         tuple(sorted(constexprs.items())),
     )
     if mx_out is not None:
@@ -1957,6 +2060,8 @@ def k31_kda_mtp_verify_impl(
             or tuple(codes.shape) != (T_total, HV * V_dim)
             or not codes.is_contiguous()
             or scales.dtype != torch.uint8
+            or not scales.is_contiguous()
+            or int(mx_out[2]) * 128 < T_total
             or scales.numel() != (HV * V_dim // 128) * int(mx_out[2]) * 512
         ):
             raise ValueError(
@@ -1967,25 +2072,23 @@ def k31_kda_mtp_verify_impl(
         if key not in _compiled_cache:
             _compiled_cache[key] = cute.compile(
                 runner,
-                *[_dlpack_arg(t, assumed_align=a) for t, a in args],
+                *views,
                 N,
                 *mx_args,
                 **constexprs,
                 stream=stream,
             )
-        _compiled_cache[key](
-            *[_dlpack_arg(t, assumed_align=a) for t, a in args], N, *mx_args, stream
-        )
+        _compiled_cache[key](*views, N, *mx_args, stream)
         return out
     if key not in _compiled_cache:
         _compiled_cache[key] = cute.compile(
             runner,
-            *[_dlpack_arg(t, assumed_align=a) for t, a in args],
+            *views,
             N,
             **constexprs,
             stream=stream,
         )
-    _compiled_cache[key](*[_dlpack_arg(t, assumed_align=a) for t, a in args], N, stream)
+    _compiled_cache[key](*views, N, stream)
     return out
 
 

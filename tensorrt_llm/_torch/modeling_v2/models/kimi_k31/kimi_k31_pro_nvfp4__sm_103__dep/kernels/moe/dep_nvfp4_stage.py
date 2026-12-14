@@ -464,26 +464,32 @@ def _stage_fallback(
     m, cols = x.shape
     capacity = bucket.max_tokens
     top_k = int(bucket.topk_idx.shape[-1])
-    live_m = m if real_rows is None else min(m, max(0, int(real_rows.item())))
-    if live_m > 0:
-        weights, ids = _route_fallback(router_logits[:live_m], bias, routed_scaling_factor, top_k)
+    if m > 0:
+        weights, ids = _route_fallback(router_logits[:m], bias, routed_scaling_factor, top_k)
         if padded_ep_size:
             per_rank, full_ranks = divmod(_NUM_EXPERTS, padded_ep_size)
             ids = ids + (ids - full_ranks * (per_rank + 1)).clamp_min(0) // per_rank
-        bucket.topk_idx[:live_m].copy_(ids)
-        bucket.topk_weights[:live_m].copy_(weights)
         scale_one = torch.ones(1, dtype=torch.float32, device=x.device)
         packed, sf = torch.ops.trtllm.fp4_quantize(
-            x[:live_m].contiguous(), scale_one, _SF_VEC_SIZE, False, False
+            x[:m].contiguous(), scale_one, _SF_VEC_SIZE, False, False
         )
-        bucket.activation[:live_m].copy_(packed.view(torch.uint8))
+        packed = packed.view(torch.uint8)
         sf_blocks = cols // _SF_VEC_SIZE
-        bucket.activation_sf[:live_m, :sf_blocks].copy_(
-            sf.view(torch.uint8).view(live_m, sf_blocks)
-        )
-    if live_m < capacity:
-        bucket.topk_idx[live_m:].fill_(-1)
-        bucket.topk_weights[live_m:].zero_()
+        sf = sf.view(torch.uint8).view(m, sf_blocks)
+        if real_rows is not None:
+            # A fixed shape keeps the live count on device under torch.compile.
+            live = torch.arange(m, device=x.device)[:, None] < real_rows.reshape(())
+            ids = torch.where(live, ids, -1)
+            weights = torch.where(live, weights, 0.0)
+            packed = torch.where(live, packed, bucket.activation[:m])
+            sf = torch.where(live, sf, bucket.activation_sf[:m, :sf_blocks])
+        bucket.topk_idx[:m].copy_(ids)
+        bucket.topk_weights[:m].copy_(weights)
+        bucket.activation[:m].copy_(packed)
+        bucket.activation_sf[:m, :sf_blocks].copy_(sf)
+    if m < capacity:
+        bucket.topk_idx[m:].fill_(-1)
+        bucket.topk_weights[m:].zero_()
 
 
 def stage_route_and_nvfp4(

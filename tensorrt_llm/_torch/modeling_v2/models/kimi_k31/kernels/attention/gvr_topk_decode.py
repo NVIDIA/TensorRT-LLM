@@ -2411,6 +2411,9 @@ def _ps_cdiv(t, c, rc):
 class GvrMainKernel:
     """gvr_main<BLK, U, MINB, NBS, KPT, SPLIT> — streaming self-sampling GVR."""
 
+    guarded_score_flags = False
+    staged_final_bin = False
+
     def __init__(
         self,
         blk: int,
@@ -2434,7 +2437,9 @@ class GvrMainKernel:
         rescue: bool = False,
         prefetch_next_tile: bool = False,
         probe_sample_max: bool = False,
+        short_request_guard: bool = False,
     ) -> None:
+        self.short_request_guard = short_request_guard
         self.probe_sample_max = probe_sample_max
         self.prefetch_next_tile = prefetch_next_tile
         # Programmatic dependent launch: every CTA waits for the producer of the scores before its
@@ -3127,31 +3132,48 @@ class GvrMainKernel:
             ps_t = cute.make_rmem_tensor((PS_RMAX,), cutlass.Int32)
             ps_tsum = cutlass.Int32(0)
             ps_tmax = cutlass.Int32(1)
-            for j_ in cutlass.range_constexpr(PS_RMAX):
-                ps_r = lane * ps_rpl + cutlass.Int32(j_)
-                ps_tj = cutlass.Int32(0)
-                if cutlass.Int32(j_) < ps_rpl:
-                    if ps_r < ps_rows:
-                        ps_kv = kv_lens[ps_r // cutlass.Int32(self.next_n)]
-                        ps_nv = (
-                            ps_kv
-                            - cutlass.Int32(self.next_n)
-                            + ps_r % cutlass.Int32(self.next_n)
-                            + cutlass.Int32(1)
-                        ) >> cutlass.Int32(self.cr_shift)
-                        if ps_nv > npad:
-                            ps_nv = npad
-                        ps_tj = cutlass.Int32(1)
-                        if ps_nv > k:
-                            ps_tj = (
-                                (ps_nv >> cutlass.Int32(2)) + cutlass.Int32((BLK * U) - 1)
-                            ) >> cutlass.Int32(ps_lstep)
-                ps_t[j_] = ps_tj
-                ps_tsum = ps_tsum + ps_tj
-                if ps_tj > ps_tmax:
-                    ps_tmax = ps_tj
-            ps_tsum = cutlass.Int32(C.warp_add_i32(ps_tsum))
-            ps_tmax = cutlass.Int32(C.warp_max_u32(cutlass.Uint32(ps_tmax)))
+            scan_plan = cutlass.Int32(1)
+            if cutlass.const_expr(self.short_request_guard):
+                # One lane reads each request. All six verify rows fit the original tile if
+                # the last token fits, so short batches need no per-row partition search.
+                if ps_rows <= cutlass.Int32(32 * self.next_n):
+                    length = cutlass.Int32(0)
+                    if lane * cutlass.Int32(self.next_n) < ps_rows:
+                        length = kv_lens[lane] >> cutlass.Int32(self.cr_shift)
+                    largest = cutlass.Int32(C.warp_max_u32(cutlass.Uint32(length)))
+                    if largest <= cutlass.Int32((self.ps_guard - 1) * 4 * BLK * U):
+                        scan_plan = cutlass.Int32(0)
+                        if cutlass.const_expr(self.blk == 512):
+                            # A 55-pair stride covers all offsets in a 64-token page
+                            # with fewer samples when one CTA handles the entire row.
+                            sfac = cutlass.Int32(64)
+                            aim_base = cutlass.Int32(55 * 64 + 32)
+            if scan_plan != cutlass.Int32(0):
+                for j_ in cutlass.range_constexpr(PS_RMAX):
+                    ps_r = lane * ps_rpl + cutlass.Int32(j_)
+                    ps_tj = cutlass.Int32(0)
+                    if cutlass.Int32(j_) < ps_rpl:
+                        if ps_r < ps_rows:
+                            ps_kv = kv_lens[ps_r // cutlass.Int32(self.next_n)]
+                            ps_nv = (
+                                ps_kv
+                                - cutlass.Int32(self.next_n)
+                                + ps_r % cutlass.Int32(self.next_n)
+                                + cutlass.Int32(1)
+                            ) >> cutlass.Int32(self.cr_shift)
+                            if ps_nv > npad:
+                                ps_nv = npad
+                            ps_tj = cutlass.Int32(1)
+                            if ps_nv > k:
+                                ps_tj = (
+                                    (ps_nv >> cutlass.Int32(2)) + cutlass.Int32((BLK * U) - 1)
+                                ) >> cutlass.Int32(ps_lstep)
+                    ps_t[j_] = ps_tj
+                    ps_tsum = ps_tsum + ps_tj
+                    if ps_tj > ps_tmax:
+                        ps_tmax = ps_tj
+                ps_tsum = cutlass.Int32(C.warp_add_i32(ps_tsum))
+                ps_tmax = cutlass.Int32(C.warp_max_u32(cutlass.Uint32(ps_tmax)))
             # GUARD: split only when the longest row has at least ps_guard tiles; otherwise every row is its own
             # single part (row = CTA index), as in the one-CTA launch
             ps_c = ps_tmax
@@ -3267,6 +3289,15 @@ class GvrMainKernel:
                 nv = cutlass.Int32(0)
             if nv > npad:
                 nv = npad
+            if cutlass.const_expr(self.guarded_score_flags):
+                # Guarded rows have 64 scores per page. Use the sparse sample only when
+                # the causal row spans more pages than there are output indices.
+                if nv > k * cutlass.Int32(64):
+                    flag_index = (cutlass.Int64(row) + 1) * cutlass.Int64(npad) - 1
+                    if C.ld_g_i32(logits.iterator.toint(), flag_index) == cutlass.Int32(0):
+                        aim_base = cutlass.Int32(3120)
+                        sfac = cutlass.Int32(32)
+                        sd_en = cutlass.Int32(1)
         n_row = nv
         if nv <= k:
             short = cutlass.Int32(1)
@@ -3361,11 +3392,12 @@ class GvrMainKernel:
             cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
         )
         if cutlass.const_expr(self.psplit):
-            # ROW SPLIT: [0] = part, [1] = parts of this row (read back after the row pass, not held across it)
+            # Keep the part, part count and request ID in shared storage across the row scan.
             s_ps = smem.allocate_tensor(
-                cutlass.Int32, cute.make_ordered_layout((2,), order=(0,)), byte_alignment=8
+                cutlass.Int32, cute.make_ordered_layout((3,), order=(0,)), byte_alignment=8
             )
             if tidx == cutlass.Int32(0):
+                s_ps[2] = row // cutlass.Int32(self.next_n)
                 s_ps[0] = ps_part
                 s_ps[1] = ps_np
         if cutlass.const_expr(self.prefill):
@@ -3856,6 +3888,15 @@ class GvrMainKernel:
                     if t5s < T:
                         T = t5s
 
+        if cutlass.const_expr(self.psplit or (self.remap and self.probe_sample_max)):
+            # The ladder slots are free after the sampling pass. The rescue path may need these
+            # CTA-uniform scalars after several full-row scans.
+            if tidx == 0:
+                s_lad[0] = C.i32_of_f32(Trung)
+                s_lad[1] = C.i32_of_f32(w)
+                s_lad[2] = C.i32_of_f32(SMAX)
+            cute.arch.barrier()
+
         # ============ attempt loop — MUST NOT unroll ============
         listN = cutlass.Int32(0)
         above = cutlass.Int32(0)
@@ -3897,6 +3938,9 @@ class GvrMainKernel:
                         if s_res[C.RES_M] > max(tot0 >> Int32(1), Int32(CMPB)):
                             running = cutlass.Int32(0)
         if cutlass.const_expr(self.psplit):
+            # Only the final publisher may classify a partitioned row and remap its output.
+            if s_ps[1] > cutlass.Int32(1):
+                running = cutlass.Int32(1)
             # ROW SPLIT: short rows skip the zero-work ladder and classification: the short-row epilogue below
             # writes every one of their k outputs
             if short != cutlass.Int32(0):
@@ -4042,12 +4086,18 @@ class GvrMainKernel:
                                     jc = lim4
                                 C.ld_g_f32x4(atom128, x_addr, jc, pf[uu])
                 if cutlass.const_expr(self.prefetch_next_tile):
-                    # Fetch the next complete FP32 tile while the warp emits this tile's survivors.
-                    if it + cutlass.Int32(1) < nFull:
+                    # Decode streams long rows two tiles ahead. Prefill looks ahead one tile.
+                    distance = cutlass.const_expr(1 if self.prefill else 2)
+                    fetch = it + cutlass.Int32(distance) < nFull
+                    if cutlass.const_expr(not self.prefill):
+                        fetch = (nFull > cutlass.Int32(24)) & fetch
+                    if fetch:
                         for uu in cutlass.range_constexpr(U):
                             C._prefetch_l2(
                                 x_addr
-                                + cutlass.Int64(i0 + step + cutlass.Int32(uu * BLK))
+                                + cutlass.Int64(
+                                    i0 + cutlass.Int32(distance) * step + cutlass.Int32(uu * BLK)
+                                )
                                 * cutlass.Int64(16)
                             )
                 # warp-aggregated reservation
@@ -5680,7 +5730,16 @@ class GvrMainKernel:
                         & (above == cutlass.Int32(0))
                         & (m > k + (k >> cutlass.Int32(1)))
                     ):
-                        dga = cutlass.Int32(0)
+                        if cutlass.const_expr(self.staged_final_bin):
+                            flag_index = (row64 + cutlass.Int64(1)) * cutlass.Int64(
+                                npad
+                            ) - cutlass.Int64(1)
+                            if n <= k * cutlass.Int32(64) or C.ld_g_i32(
+                                logits.iterator.toint(), flag_index
+                            ) != cutlass.Int32(0):
+                                dga = cutlass.Int32(0)
+                        else:
+                            dga = cutlass.Int32(0)
                 plateau_key = cutlass.Uint32(0x80000000)  # fkey(+0)
                 plat = cutlass.Int32(0)  # The verified plateau supplied the entire row.
                 plist = cutlass.Int32(
@@ -5708,6 +5767,12 @@ class GvrMainKernel:
                         pwid = tidx >> cutlass.Int32(5)
                         pk0 = cutlass.Uint32(0)
                         has_sample_range = cutlass.Int32(0)
+                        if cutlass.const_expr(
+                            self.psplit or (self.remap and self.probe_sample_max)
+                        ):
+                            Trung = C.f32_of_i32(s_lad[0])
+                            w = C.f32_of_i32(s_lad[1])
+                            SMAX = C.f32_of_i32(s_lad[2])
                         if Trung > cutlass.Float32(_NEG_INF):
                             if w > cutlass.Float32(0.0):
                                 has_sample_range = cutlass.Int32(1)
@@ -6594,6 +6659,11 @@ class GvrMainKernel:
                 while j < k:
                     out_row[j] = cutlass.Int32(-1)
                     j = j + cutlass.Int32(BLK)
+        if cutlass.const_expr(self.remap):
+            if cutlass.const_expr(self.psplit):
+                rm_req = s_ps[2]
+            else:
+                rm_req = row // cutlass.Int32(self.next_n)
         rm_inreg = cutlass.Int32(0)  # REMAP: the emit below already wrote pool indices
         if short == cutlass.Int32(0):
             if alive != cutlass.Int32(0):
@@ -6774,7 +6844,7 @@ class GvrMainKernel:
                                                 out[row, lbm_pos] = paged_pool_index(
                                                     lbm_v,
                                                     pre_idx,
-                                                    row // cutlass.Int32(self.next_n),
+                                                    rm_req,
                                                     rm_bs,
                                                     rm_maxb,
                                                     rm_sf,
@@ -6822,7 +6892,6 @@ class GvrMainKernel:
                 rm_writer = cutlass.Int32(0)  # the bitmap emit stored pool indices from registers
             if rm_writer != cutlass.Int32(0):
                 cute.arch.barrier()  # ---- barrier (REMAP: every emit into out[row] has landed) ----
-                rm_req = row // cutlass.Int32(self.next_n)
                 for item in cutlass.range_constexpr((self.fused_k + self.blk - 1) // self.blk):
                     dst = tidx + cutlass.Int32(item * self.blk)
                     if dst < cutlass.Int32(self.fused_k):
@@ -6916,6 +6985,9 @@ def get_compiled(
     psplit: bool = False,
     ps_guard: int = 1,
     probe_sample_max: bool = False,
+    short_request_guard: bool = False,
+    prefetch_next_tile: bool = False,
+    main_kernel: type | None = None,
 ) -> Any:
     """Launcher of the gvr_main variant for the constexpr tuple
     tpl = (BLK, U, MINB, NBS, KPT, SPLIT, TSHG, NEXT_N, CR_SHIFT, R_CONST)
@@ -6938,8 +7010,8 @@ def get_compiled(
 
     rescue = torch.cuda.get_device_capability() == (10, 3)
 
-    def dispatch(*args):
-        return _get_compiled_main(
+    def dispatch(*args, compile_only: bool = False):
+        compiled = _get_compiled_main(
             tpl,
             hint_free,
             prefill,
@@ -6952,7 +7024,13 @@ def get_compiled(
             psplit=psplit,
             ps_guard=ps_guard,
             probe_sample_max=probe_sample_max,
-        )(*args)
+            short_request_guard=short_request_guard,
+            prefetch_next_tile=prefetch_next_tile,
+            main_kernel=main_kernel,
+        )
+        if compile_only:
+            return compiled
+        return compiled(*args)
 
     return dispatch
 
@@ -6971,6 +7049,8 @@ def _get_compiled_main(
     rescue: bool = False,
     prefetch_next_tile: bool = False,
     probe_sample_max: bool = False,
+    short_request_guard: bool = False,
+    main_kernel: type | None = None,
 ) -> Any:
     """Compile (or fetch) the gvr_main variant for the constexpr tuple of :func:`get_compiled`.
 
@@ -6989,12 +7069,15 @@ def _get_compiled_main(
         + (("rescue",) if rescue else ())
         + (("prefetch_next_tile",) if prefetch_next_tile else ())
         + (("sample_max",) if probe_sample_max else ())
+        + (("short_request_guard",) if short_request_guard else ())
+        + ((main_kernel,) if main_kernel is not None else ())
     )
     hit = _COMPILE_CACHE.get(key)
     if hit is not None:
         return hit
     blk, u, minb, nbs, kpt, split, _tshg, next_n, cr_shift, r_const = tpl
-    kern = GvrMainKernel(
+    kernel_class = GvrMainKernel if main_kernel is None else main_kernel
+    kern = kernel_class(
         blk,
         u,
         minb,
@@ -7014,6 +7097,7 @@ def _get_compiled_main(
         rescue=rescue,
         prefetch_next_tile=prefetch_next_tile,
         probe_sample_max=probe_sample_max,
+        short_request_guard=short_request_guard,
         psplit=psplit,
         ps_guard=ps_guard,
     )

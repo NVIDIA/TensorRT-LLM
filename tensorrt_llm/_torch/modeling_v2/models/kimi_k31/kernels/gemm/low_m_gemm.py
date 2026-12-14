@@ -43,6 +43,7 @@ The launcher is :func:`k31_low_m_gemm`.
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -57,7 +58,8 @@ LowMPlan = Dict[Tuple[int, int], Tuple[Tuple[int, tuple], ...]]
     _KIND_SPLITK_CHUNKED,
     _KIND_TGV_CHUNKED,
     _KIND_TGV_CHUNKED_M,
-) = range(6)
+    _KIND_TGV_TMA,
+) = range(7)
 _KINDS = {
     "direct": _KIND_DIRECT,
     "splitk": _KIND_SPLITK,
@@ -65,18 +67,28 @@ _KINDS = {
     "splitkc": _KIND_SPLITK_CHUNKED,
     "tgvchunk": _KIND_TGV_CHUNKED,
     "tgvchunkm": _KIND_TGV_CHUNKED_M,
+    "tgv_tma": _KIND_TGV_TMA,
 }
 
 
-def plan_choice(plan: Optional[LowMPlan], m: int, n: int, k: int) -> Optional[tuple]:
-    """The plan's kernel choice for an ``[M, K] x [K, N]`` product, or None for the caller's GEMM."""
+@cache
+def is_full_sm103(device_index: int) -> bool:
+    """Whether the operand's device is a 152-SM GB300."""
+    properties = torch.cuda.get_device_properties(device_index)
+    return (properties.major, properties.minor, properties.multi_processor_count) == (10, 3, 152)
+
+
+def plan_choice(
+    plan: Optional[LowMPlan], m: int, n: int, k: int, *, local_weight: bool = False
+) -> Optional[tuple]:
+    """Look up a local GEMM or a logical shape that a tray will partition before multiplication."""
     if not plan or m < 1:
         return None
     rows = plan.get((n, k))
     if not rows:
         return None
     choice = next((c for bound, c in rows if m <= bound), None)
-    if choice is None or choice[0] == "default":
+    if choice is None or choice[0] == "default" or (choice[0] == "tgv_tma" and not local_weight):
         return None
     return choice
 
@@ -117,6 +129,19 @@ def launch(
         from .tgv_gemm import run_tgv
 
         return run_tgv(a, w_t, out, pdl, (params[0], params[1], params[2], bool(params[3])))
+    if kind == _KIND_TGV_TMA:
+        from .tgv_gemm import run_tgv
+
+        tile_n, stages, defer_successor = params
+        return run_tgv(
+            a,
+            w_t,
+            out,
+            pdl,
+            (64, tile_n, stages, True),
+            tma_output=True,
+            defer_successor=bool(defer_successor),
+        )
     if kind == _KIND_TGV_CHUNKED:
         from .chunked_tgv_gemm import run_chunked_tgv
 

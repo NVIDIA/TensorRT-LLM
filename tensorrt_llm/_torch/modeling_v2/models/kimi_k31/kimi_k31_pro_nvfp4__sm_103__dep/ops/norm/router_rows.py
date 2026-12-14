@@ -14,13 +14,20 @@ from ....ops.norm.rubin_attn_res_add_rmsnorm_persistent_x import AttnResX
 
 class Dep24RouterRows(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
-    CELLS = (Cell(why="DEP24 verify", spec=dict(rows=144, hidden=7168)),)
+    CELLS = tuple(
+        Cell(why=f"Verify router rows at {m}", spec=dict(rows=m, hidden=7168))
+        for m in (*range(6, 97, 6), *range(126, 192, 6))
+    )
     note = "The router reads the exact FP32 widening of the stored BF16 result."
 
     def is_valid(self, prefix, addend, bank, rw, nw, ow, eps, oe):
         rows, hidden = prefix.shape
-        assert rows in (144, 180) and hidden == 7168 and prefix.dtype == torch.bfloat16
-        assert 1 <= bank.shape[0] <= 5 and bank.shape[1:] == prefix.shape
+        assert (
+            (rows in range(6, 97, 6) or rows in range(126, 192, 6))
+            and hidden == 7168
+            and prefix.dtype == torch.bfloat16
+        )
+        assert 1 <= bank.shape[0] <= 8 and bank.shape[1:] == prefix.shape
         assert all(
             t.device == prefix.device
             and t.is_contiguous()
@@ -59,9 +66,11 @@ class Dep24RouterRows(OpWrapper):
     def reference(self, prefix, addend, bank, rw, nw, ow, eps, oe):
         if addend is None:
             updated = prefix
-            y = k31_attn_res_rmsnorm(prefix, bank, rw, nw, ow, eps, oe)
+            y = k31_attn_res_rmsnorm.reference(prefix, bank, rw, nw, ow, eps, oe)
         else:
-            updated, y = k31_attn_res_add_rmsnorm(prefix, addend, bank, rw, nw, ow, eps, oe)
+            updated, y = k31_attn_res_add_rmsnorm.reference(
+                prefix, addend, bank, rw, nw, ow, eps, oe
+            )
         return AttnResX(updated, y, y.float(), None, None)
 
 

@@ -21,7 +21,9 @@ def test_stage_route_and_mxfp8_matches_mxfp8_quantize(m, cap, live):
 
     x = (torch.randn((m, 3584), device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
     logits = torch.randn((m, 896), device="cuda", dtype=torch.float32).contiguous()
-    bias = torch.randn((896,), device="cuda", dtype=torch.float32).contiguous()
+    # Separate winners from the cutoff even when sigmoid rounds to a tie.
+    bias = torch.zeros(896, device="cuda")
+    bias[::56] = 2.0
     ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(x[:live], False, 32)
     ref_q = ref_q.view(torch.uint8)
     ref_sf = ref_sf.view(torch.uint8).view(live, 3584 // 32)
@@ -37,35 +39,13 @@ def test_stage_route_and_mxfp8_matches_mxfp8_quantize(m, cap, live):
     torch.cuda.synchronize()
     assert torch.equal(bucket.activation_sf[:live], ref_sf)
     assert torch.equal(bucket.activation[:live], ref_q)
-    assert (bucket.topk_idx[:live] >= 0).all()
+    ids, order = bucket.topk_idx[:live].sort(dim=-1)
+    expected = torch.arange(0, 896, 56, device="cuda").expand(live, -1)
+    assert torch.equal(ids, expected)
+    scores = logits[:live].sigmoid().gather(1, expected)
+    torch.testing.assert_close(
+        bucket.topk_weights[:live].gather(1, order), scores / scores.sum(dim=1, keepdim=True)
+    )
     if live < cap:
         assert (bucket.topk_idx[live:] == -1).all()
         assert (bucket.topk_weights[live:] == 0.0).all()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("rows", [0, 7, 8])
-def test_ring_combine_redirects_only_full_local_chunks(rows):
-    experts = import_module(f"{_PKG}.ops.moe.dep_mxfp4_megamoe").K31DepMxfp4MegaMoeExperts
-    chunk = 4
-    bucket = SimpleNamespace(tactic=SimpleNamespace(ring_token_blocks=32))
-    workspace = SimpleNamespace(chunk_tokens=chunk, buckets=(bucket,))
-    destinations = []
-
-    def run_chunk(x, logits, chunk_max, *, first, last, output):
-        destinations.append(output)
-        assert chunk_max == chunk
-        if output is None:
-            return x + 1
-        assert len(output) == chunk
-        return torch.add(x, 1, out=output)
-
-    layer = SimpleNamespace(_workspace=workspace, _run_chunk=run_chunk)
-    x = torch.arange(rows * 2, dtype=torch.bfloat16).view(rows, 2)
-    joined = experts.forward(layer, x, torch.empty((rows, 1)), [rows, 8])
-    assert torch.equal(joined, x + 1)
-    for start, dest in zip(range(0, 8, chunk), destinations, strict=True):
-        if start + chunk <= rows:
-            assert dest.data_ptr() == joined[start:].data_ptr()
-        else:
-            assert dest is None

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import os
 import sys
-from typing import Any, Callable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
 import torch
 from torch import nn
@@ -22,15 +22,20 @@ from tensorrt_llm._torch.distributed import communicator
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm.mapping import Mapping
 
+from ....config import FROZEN_PP4_MOE_EP_SIZES, PP4_PREFILL_EP_SIZES
 from ....ops.attention.dsa_prefill_share import disagg_role
 from ....ops.gemm.mxfp8_linear import MXFP8_LOWM_MAX_M, mxfp8_lowm_enabled
 from ....ops.norm.rubin_attn_res_add_rmsnorm_persistent_x import (
     rubin_attn_res_add_rmsnorm_persistent_x,
 )
+from ....ops.ssm.kda_prefill_conv import PP_KDA_CHUNK_ROWS
 from ..gemm.ctx_cublas_mxfp8 import ctx_cublas_rows
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
+
 #: Override the row policy for fused KDA prefill gated RMSNorm -> MXFP8 o_proj.
-#: Default: 8128..8192 rows on PP4 EP8/EP9 context workers; set to "1" to enable for all rows
+#: Default: near-full 8K, 10K, 12K and 16K chunks on PP4 context workers; set to "1" for all rows
 #: above MXFP8_LOWM_MAX_M or "0" to disable.
 ENV_KDA_FUSED_GNQ = "TRTLLM_K31_KDA_FUSED_GNQ"
 _ENV_KDA_FUSED_GNQ_ALIAS = "TLLM_K31_FZ1_GNQ"
@@ -44,7 +49,7 @@ ENV_PP_PREFILL_MX_MIX = "TRTLLM_K31_PP_PREFILL_MX_MIX"
 ENV_PP_POST_ATTN_MX = "TRTLLM_K31_PP_POST_ATTN_MX"
 
 #: Opt-out switch (default "1") for overlapping shared experts with MegaMoE on eligible PP4 8K
-#: context steps (EP9 default on; EP8 additionally requires TRTLLM_K31_PP_EP8_SHARED_OVERLAP=1).
+#: context steps (EP8 additionally requires TRTLLM_K31_PP_EP8_SHARED_OVERLAP=1).
 ENV_PP_MOE_SHARED_OVERLAP = "TRTLLM_K31_PP_MOE_SHARED_OVERLAP"
 
 #: Opt-in switch (default "0") for EP8 wide-step shared-expert overlap and compact ring workspace
@@ -66,6 +71,36 @@ def resolved_moe_ep_size(mapping: Mapping | None) -> int:
     return int(mapping.tp_size)
 
 
+def is_pp4_context(mapping: Mapping | None) -> bool:
+    return (
+        mapping is not None
+        and mapping.pp_size == 4
+        and mapping.enable_attention_dp
+        and resolved_moe_ep_size(mapping) in PP4_PREFILL_EP_SIZES
+        and disagg_role() == "context"
+    )
+
+
+def uses_pp4_attention(model_config: ModelConfig) -> bool:
+    """Select the PP4 context query, indexer and retained KDA convolution paths."""
+    mapping = model_config.mapping
+    return is_pp4_context(mapping) or (
+        mapping.pp_size == 4
+        and (
+            mapping.tp_size == 4
+            or (mapping.tp_size == 5 and os.environ.get("TRTLLM_K31_PP_EP5_ATTENTION") == "1")
+        )
+        and mapping.cp_size == 1
+        and mapping.enable_attention_dp
+        and resolved_moe_ep_size(mapping) == mapping.tp_size
+        and model_config.moe_load_balancer is None
+        and getattr(model_config.sparse_attention_config, "indexer_k_dtype", None) == "fp8"
+        and model_config.max_num_tokens == 8192
+        and not model_config.use_cuda_graph
+        and disagg_role() == "context"
+    )
+
+
 def is_moe_layer(cfg: Any, layer_idx: int) -> bool:
     return (
         cfg.num_experts is not None
@@ -74,7 +109,7 @@ def is_moe_layer(cfg: Any, layer_idx: int) -> bool:
     )
 
 
-def kda_fused_gnq_rows(mapping: Mapping | None) -> range:
+def kda_fused_gnq_rows(mapping: Mapping | None) -> range | frozenset[int]:
     """Row range using fused KDA prefill gated RMSNorm -> MXFP8 o_proj."""
     for name in (ENV_KDA_FUSED_GNQ, _ENV_KDA_FUSED_GNQ_ALIAS):
         val = os.environ.get(name)
@@ -82,22 +117,14 @@ def kda_fused_gnq_rows(mapping: Mapping | None) -> range:
             if val.strip().lower() in ("1", "true", "yes", "on"):
                 return range(MXFP8_LOWM_MAX_M + 1, sys.maxsize)
             return range(0)
-    if (
-        mapping is not None
-        and mapping.pp_size == 4
-        and resolved_moe_ep_size(mapping) in (8, 9)
-        and disagg_role() == "context"
-    ):
-        return range(8128, 8193)
+    if is_pp4_context(mapping):
+        return PP_KDA_CHUNK_ROWS
     return range(0)
 
 
 def pp_prefill_mix_enabled(mapping: Mapping) -> bool:
     return (
-        mapping.pp_size == 4
-        and resolved_moe_ep_size(mapping) in (8, 9)
-        and mapping.enable_attention_dp
-        and disagg_role() == "context"
+        is_pp4_context(mapping)
         and os.environ.get(ENV_PP_PREFILL_MX_MIX, "1") == "1"
         and torch.cuda.is_available()
         and ctx_cublas_rows(8128)
@@ -116,12 +143,20 @@ def pp_moe_shared_overlap_enabled(
 ) -> bool:
     config = model_config.moe_load_balancer
     ep = routed_mapping.moe_ep_size
+    split_wide_step = (
+        model_config.max_num_tokens == 10240
+        and config is None
+        and ep in (9, 10)
+        and os.environ.get("TRTLLM_K31_PP_10K_SHARED_OVERLAP") == "1"
+        and not os.environ.get("TRTLLM_K31_NV_CTX_MOE_CHUNK", "").strip()
+        and not os.environ.get("TRTLLM_K31_NV_CTX_MOE_RING", "").strip()
+        and os.environ.get("TRTLLM_K31_NV_CTX_MOE_TACTIC", "").strip() in ("", "1")
+    )
     return (
         model_config.mapping.pp_size == 4
-        and model_config.max_num_tokens == 8192
+        and (model_config.max_num_tokens == 8192 or split_wide_step)
         and (
-            (ep == 8 and config is None)
-            or (ep == 9 and config is not None and config.layer_updates_per_iter == 0)
+            (ep in FROZEN_PP4_MOE_EP_SIZES and config is None)
             or (
                 config is not None
                 and config.layer_updates_per_iter > 0
@@ -205,8 +240,12 @@ def build_pp_stage_plan(
     first_local, last_local = layer_indices[0], layer_indices[-1]
     spill_in = (first_local - 1) in spill
     spill_out = last_local in spill
-    in_snapshots = -(-first_local // cfg.attn_res_block_size)
-    out_snapshots = 1 + last_local // cfg.attn_res_block_size
+
+    def snapshots_before(stop: int) -> int:
+        return sum(layer not in skipped_layers for layer in range(0, stop, cfg.attn_res_block_size))
+
+    in_snapshots = snapshots_before(first_local)
+    out_snapshots = snapshots_before(last_local + 1)
     packet_rows = 1 + max(in_snapshots + spill_in, out_snapshots + spill_out)
     return PPStagePlan(
         layer_indices=layer_indices,

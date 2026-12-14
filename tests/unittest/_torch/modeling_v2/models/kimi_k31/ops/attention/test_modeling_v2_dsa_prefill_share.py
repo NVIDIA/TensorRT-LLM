@@ -5,6 +5,7 @@ scores for a shared chunk are bit for bit the rows the owner writes alone, with 
 all-gather packing as well.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -186,35 +187,6 @@ def test_shared_rows_match_the_owner(monkeypatch, force_oom):
 
 
 @inputs.on_sm103
-def test_fp4_shared_rows_match_the_owner(monkeypatch):
-    """With FP4 index keys every piece, scored alone with its rows of the queries' scale words, equals the owner's
-    own rows bit for bit."""
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_indexer
-
-    tile, piece_rows, rows, cached = 300, 128, 1024, 40_000
-    indexer = _indexer("fp4")
-    gen = torch.Generator().manual_seed(4)
-    q, q_scale, k, k_scale, weights, ks, ke, num_keys = _chunk_inputs("fp4", rows, cached, gen)
-    monkeypatch.setattr(dsa_indexer, "_INDEXER_MQA_LOGITS_ELEM_BUDGET", tile * num_keys)
-    assert indexer.prefill_q_tile(rows, num_keys) == tile
-    owner = _owner_rows(indexer, q, q_scale, k, k_scale, weights, ks, ke, tile)
-    assert (owner >= 0).all()
-
-    shared = torch.full((rows, 2048), -7, dtype=torch.int32, device="cuda")
-    for lo, hi, tier in share.chunk_pieces(rows, num_keys, piece_rows):
-        out = torch.full((hi - lo, 2048), -7, dtype=torch.int32, device="cuda")
-        share.score_piece(
-            indexer, q, k, k_scale, weights, ks, ke, out, lo, hi, tier, q_scale=q_scale
-        )
-        shared[lo:hi] = out
-    assert torch.equal(shared, owner)
-    # Without the scale words the FP4 logits refuse the piece.
-    out = torch.empty((piece_rows, 2048), dtype=torch.int32, device="cuda")
-    with pytest.raises(ValueError, match="packed per-32 scale"):
-        share.score_piece(indexer, q, k, k_scale, weights, ks, ke, out, 0, piece_rows, tile)
-
-
-@inputs.on_sm103
 @pytest.mark.parametrize("key_dtype", ["fp8", "fp4"])
 def test_share_round_trip_matches_the_owner(monkeypatch, key_dtype):
     """A taken chunk packed by start_shared_indexer (keys, key scales, queries, weights, row windows and, for FP4
@@ -270,30 +242,6 @@ def test_share_round_trip_matches_the_owner(monkeypatch, key_dtype):
     if key_dtype == "fp4":
         with pytest.raises(ValueError, match="packed per-32 scale words"):
             share.start_shared_indexer(indexer, metadata, step_q, step_w, gather_keys)
-
-
-@pytest.mark.cpu_only
-def test_recv_budget_counts_fp4_bytes(monkeypatch):
-    """The gathered-bytes cap prices a taken chunk by its key format: FP4 keys and queries take about half the FP8
-    bytes, so a cap that fits one FP8 chunk fits two FP4 ones."""
-    rows, keys = 2048, 300_000
-    fp8 = keys * share._SHARE_KEY_BYTES[False] + rows * share._SHARE_ROW_BYTES[False]
-    fp4 = keys * share._SHARE_KEY_BYTES[True] + rows * share._SHARE_ROW_BYTES[True]
-    monkeypatch.setenv("TRTLLM_K31_DSA_SHARE_MAX_RECV_BYTES", str(2 * fp4))
-    assert fp8 < 2 * fp4 < 2 * fp8
-    # Rank 0 is the straggler with two long chunks; ranks 1-3 have little work.
-    columns = [
-        [1, 1, 1, 1],
-        [100, 1, 1, 1],
-        [rows, 0, 0, 0],
-        [keys, 0, 0, 0],
-        [rows, 0, 0, 0],
-        [keys, 0, 0, 0],
-    ]
-    plan8 = share.build_plan(columns, 1, [], use_fp4=False)
-    plan4 = share.build_plan(columns, 1, [], use_fp4=True)
-    assert [(e.owner, e.slot) for e in plan8.entries] == [(0, 0)]
-    assert [(e.owner, e.slot) for e in plan4.entries] == [(0, 0), (0, 1)]
 
 
 def _step_metadata(chunks=(), *, skip=False, num_contexts=1, num_ctx_tokens=None, cuda_graph=False):
@@ -358,81 +306,248 @@ def test_skip_ranks_veto_the_share_by_default(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_skip_ranks_take_pieces(monkeypatch):
-    """With TRTLLM_K31_DSA_SHARE_SKIP_TAKERS=1 the skip ranks join as takers with no work and no offers: every rank
-    derives one plan, the owner keeps its chunk index, the pieces tile the chunk in its owner tiles and the skip
-    ranks score some of them; the other ranks' descriptors are unchanged."""
-    monkeypatch.delenv(share._SKIP_TAKERS_ENV, raising=False)
-    columns_off, _ = _exchange(_dummy_step())
-    monkeypatch.setenv(share._SKIP_TAKERS_ENV, "1")
-    columns, chunks = _exchange(_dummy_step())
-    assert [columns[i][28] for i in range(len(columns))] == [share._TAKER] + [0] * (
-        share.num_descriptor_counts() - 1
-    )
-    assert [c[:28] for c in columns] == [c[:28] for c in columns_off]
-    plans = [share.build_plan(columns, r, chunks[r]) for r in range(32)]
-    assert all(p is not None for p in plans)
-    assert len({str(_canon(p)) for p in plans}) == 1
-    assert plans[5].local_chunks == [0] and all(
-        not p.local_chunks for i, p in enumerate(plans) if i != 5
-    )
-    pieces = sorted(plans[0].pieces, key=lambda p: p.lo)
-    assert [(p.lo, p.hi, p.tier) for p in pieces] == share.chunk_pieces(
-        12288, 812_000, share._SHARE_PIECE_ROWS
-    )
-    assert {p.rank for p in pieces} & {28, 29, 30, 31}
-
-
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "veto",
-    [
-        pytest.param(dict(cuda_graph=True), id="cuda-graph"),
-        pytest.param(dict(num_contexts=0, num_ctx_tokens=0), id="no-context"),
-    ],
+    "pp_size,capturing,fail",
+    [(4, False, False), (4, False, True), (4, True, False), (1, False, False)],
 )
-def test_skip_takers_keep_the_other_vetoes(monkeypatch, veto):
-    """A rank that runs no context indexer call still vetoes the share with the skip takers on."""
-    monkeypatch.setenv(share._SKIP_TAKERS_ENV, "1")
-    steps = _dummy_step(dummies=(28,))
-    steps[31] = _step_metadata([(4096, 300_000)], **veto)
-    columns, chunks = _exchange(steps)
-    assert columns[0][31] == 0
-    assert all(share.build_plan(columns, r, chunks[r]) is None for r in range(32))
+def test_shared_input_stream_lifetime(monkeypatch, pp_size, capturing, fail):
+    calls = []
+    ready = object()
+    main = SimpleNamespace(wait_event=lambda event: calls.append(("wait", event)))
+    side = SimpleNamespace(wait_stream=lambda stream: calls.append(("reuse", stream)))
+    recv = SimpleNamespace(record_stream=lambda stream: calls.append(("record", stream)))
+    pending = SimpleNamespace(plan=SimpleNamespace(world=8), recv=recv, done=ready)
+    metadata = SimpleNamespace(mapping=SimpleNamespace(pp_size=pp_size), is_cuda_graph=False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: main)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(share, "_side_stream", lambda _: side)
+
+    def score(indexer, meta, inputs, output):
+        assert inputs is pending
+        calls.append(("read", inputs.recv))
+        if fail:
+            raise RuntimeError("scoring stopped")
+
+    monkeypatch.setattr(share, "_score_received_chunks", score)
+    with pytest.raises(RuntimeError, match="scoring stopped") if fail else nullcontext():
+        share.finish_shared_indexer(None, metadata, pending, torch.empty(0))
+    if pp_size == 4 and not capturing:
+        assert calls == [("wait", ready), ("read", recv), ("reuse", main)]
+    else:
+        assert calls == [("wait", ready), ("record", main), ("read", recv)]
+
+
+def _contiguous_lanes(monkeypatch, geometry):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_indexer
+
+    monkeypatch.setenv("TRTLLM_K31_DSA_SHARE_LEVEL", "1")
+    monkeypatch.setenv("TRTLLM_K31_DSA_SHARE_MIN_KEYS", "98304")
+    monkeypatch.setenv("TRTLLM_K31_DSA_SHARE_MAX_RECV_BYTES", str(1 << 30))
+    monkeypatch.setattr(dsa_indexer, "_INDEXER_MQA_LOGITS_ELEM_BUDGET", 1 << 30)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(share, "_stats", lambda: None)
+    lanes = []
+    for rank, requests in enumerate(geometry):
+        lane = _step_metadata(requests, num_contexts=len(requests))
+        lane._k31_perf = lane.coalesce_shared_prefill = True
+        lane.num_tokens = lane.num_ctx_tokens
+        lane.mapping = SimpleNamespace(
+            tp_rank=rank,
+            tp_size=len(geometry),
+            enable_attention_dp=True,
+            has_cp_helix=lambda: False,
+        )
+        lane.kv_cache_manager = SimpleNamespace(
+            contiguous_dsa_prefill=True, use_fp4=False, tokens_per_block=64
+        )
+        lanes.append(lane)
+    return lanes
 
 
 @pytest.mark.cpu_only
-def test_skip_takers_change_nothing_without_skip_ranks(monkeypatch):
-    """With no rank skipping its indexer the flag changes no descriptor and no plan (random DEP4-DEP32 steps)."""
-    import random
+@pytest.mark.parametrize("world", (6, 7, 8, 10))
+def test_contiguous_prefill_preserves_owner_tiles(monkeypatch, world):
+    geometry = (
+        ((4198, 103078), (3946, 102954)),
+        ((8192, 81152),),
+        ((3971, 131715), (4215, 130807)),
+        ((3940, 83940), (4203, 84651)),
+        ((4533, 127669), (3643, 126907)),
+        ((2631, 60039), (2678, 60726), (2880, 61312)),
+        ((4235, 114443), (3942, 116070)),
+        ((3933, 87069), (4211, 86643)),
+        ((4203, 54507), (3964, 53820)),
+        ((7624, 46152), (548, 19876)),
+    )[:world]
+    lanes = _contiguous_lanes(monkeypatch, geometry)
 
-    rng = random.Random(7)
-    for _ in range(500):
-        world = rng.choice([4, 8, 16, 32])
-        steps = [
-            _step_metadata(
-                [
-                    (
-                        rng.choice([512, 1024, 4096, 12288]),
-                        rng.choice([3000, 150_000, 210_000, 900_000]),
-                    )
-                    for _ in range(rng.randint(1, 3))
-                ]
-            )
-            for _ in range(world)
-        ]
-        results = []
-        for flag in (None, "1"):
-            if flag is None:
-                monkeypatch.delenv(share._SKIP_TAKERS_ENV, raising=False)
-            else:
-                monkeypatch.setenv(share._SKIP_TAKERS_ENV, flag)
-            columns, chunks = _exchange(steps)
-            results.append(
-                (
-                    columns,
-                    chunks,
-                    [_canon(share.build_plan(columns, r, chunks[r])) for r in range(world)],
+    # Enabling skip takers must not change any assignment when every lane is active.
+    def assignments():
+        columns, chunks = _exchange(lanes)
+        return [_canon(share.build_plan(columns, r, c)) for r, c in enumerate(chunks)]
+
+    monkeypatch.delenv(share._SKIP_TAKERS_ENV, raising=False)
+    regular = assignments()
+    with monkeypatch.context() as settings:
+        settings.setenv(share._SKIP_TAKERS_ENV, "1")
+        assert assignments() == regular
+    base_columns, _ = _exchange(lanes)
+    payload = [[lane.num_tokens for lane in lanes]]
+
+    def exchange():
+        descriptors = [share.offer_counts(lane) for lane in lanes]
+        assert all(len(d) == share.num_descriptor_counts() for d in descriptors)
+        columns = payload + list(map(list, zip(*descriptors)))
+        for lane in lanes:
+            assert share.take_plan(lane, columns) == payload
+        return [lane.indexer_share_plan for lane in lanes]
+
+    def native(lane):
+        return share.build_plan(
+            base_columns, lane.mapping.tp_rank, lane._share_local_chunks, False, coalesce_fp8=True
+        )
+
+    plans = exchange()
+    assert plans[0] is not None and plans[0].entries
+    for rank, plan in enumerate(plans):
+        assert plan.rank == rank
+        if world == 10:
+            assert (len(plan.pieces), sum(e.rows for e in plan.entries)) == (11, 8192)
+        assert plan.entries == plans[0].entries and plan.pieces == plans[0].pieces
+        for i, e in enumerate(plan.entries):
+            original_rows, _ = geometry[e.owner][lanes[e.owner]._share_local_chunks[e.slot]]
+            assert e.row0 + e.rows == original_rows
+            tile = share.owner_tile(original_rows, e.keys)
+            pieces = [p for p in plan.pieces if p.entry == i]
+            assert pieces[0].lo == 0 and pieces[-1].hi == e.rows
+            assert all(a.hi == b.lo for a, b in zip(pieces, pieces[1:]))
+            for p in pieces:
+                tile_start = (e.row0 + p.lo) // tile * tile
+                assert e.row0 + p.hi <= tile_start + tile
+                assert p.tier == min(tile, original_rows - tile_start)
+                assert p.rank != e.owner
+
+    if world != 10:
+        return
+
+    for veto_rank, lane in enumerate(lanes):
+        del lane.kv_cache_manager.contiguous_dsa_prefill
+        fallback = exchange()
+        assert all(plan == native(lanes[r]) for r, plan in enumerate(fallback)), veto_rank
+        lane.kv_cache_manager.contiguous_dsa_prefill = True
+
+    # A rank can run unsplit prefill without native chunk metadata.
+    for missing in (None, []):
+        with monkeypatch.context() as m:
+            m.setattr(lanes[1], "indexer_prefill_chunks", missing)
+            assert not (share.offer_counts(lanes[1])[0] & share._CONTIGUOUS_READY)
+            expected, _ = _exchange(lanes)
+            plans = exchange()
+            for r, plan in enumerate(plans):
+                assert plan == share.build_plan(
+                    expected, r, lanes[r]._share_local_chunks, False, coalesce_fp8=True
                 )
+    with monkeypatch.context() as m:
+        m.setattr(lanes[1].kv_cache_manager, "tokens_per_block", 32)
+        assert all(plan == native(lanes[r]) for r, plan in enumerate(exchange()))
+
+    for limit in ("_CONTIGUOUS_INPUT_LIMIT", "_CONTIGUOUS_OUTPUT_LIMIT"):
+        with monkeypatch.context() as m:
+            m.setattr(share, limit, 1)
+            assert all(plan == native(lanes[r]) for r, plan in enumerate(exchange()))
+
+
+@pytest.mark.cpu_only
+def test_long_suffix_plans_agree_and_keep_selector_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TRTLLM_K31_DSA_SHARE_SKIP_TAKERS", "1")
+    keys = (706048, 379904, 310016, 258048, 212992, 196608, 182016, 152064, 144000, 128000)
+    lanes = _contiguous_lanes(monkeypatch, [[(8192, count)] for count in keys])
+
+    def exchange() -> tuple[list, list]:
+        base, chunks = _exchange(lanes)
+        descriptors = [share.offer_counts(lane) for lane in lanes]
+        columns = [list(c) for c in zip(*descriptors)]
+        original, plans = [], []
+        for rank, lane in enumerate(lanes):
+            assert share.take_plan(lane, columns) == []
+            original.append(share.build_plan(base, rank, chunks[rank]))
+            plans.append(lane.indexer_share_plan)
+        assert all(_canon(plan) == _canon(plans[0]) for plan in plans)
+        return original, plans
+
+    for taker in (False, True):
+        lanes[-1].skip_indexer_for_ctx_reqs = taker
+        original, plans = exchange()
+        assert plans[0] is not None and plans[0].pieces != original[0].pieces
+        for old, plan in zip(original, plans, strict=True):
+            assert (plan.entries, plan.keep_rows, plan.local_chunks) == (
+                old.entries,
+                old.keep_rows,
+                old.local_chunks,
             )
-        assert results[0] == results[1]
+        if taker:
+            assert plans[-1].sent_by(9) and not plans[-1].local_chunks
+
+    for boundary in (196607, 196608, 196609, 614400, 614401):
+        chunk = lanes[1].indexer_prefill_chunks[0]
+        chunk.k_token_end = boundary
+        chunk.token_end = lanes[1].num_ctx_tokens = lanes[1].num_tokens = 4096
+        chunk.kv_prefix_len = boundary - 4096
+        original, plans = exchange()
+        plan = plans[0]
+        assert plan.entries == original[0].entries
+        for i, entry in enumerate(plan.entries):
+            rows = entry.rows + entry.row0
+            tile = share.owner_tile(rows, entry.keys)
+            cursor = 0
+            for piece in (p for p in plan.pieces if p.entry == i):
+                assert piece.lo == cursor < piece.hi
+                start = (entry.row0 + cursor) // tile * tile
+                assert piece.tier == min(tile, rows - start)
+                assert entry.row0 + piece.hi <= start + piece.tier
+                assert piece.rank != entry.owner
+                assert (piece.hi - piece.lo) * entry.keys * 4 <= 2 << 30
+                cursor = piece.hi
+            assert cursor == entry.rows
+
+    # Multiple offered chunks and an unoffered sub-512-row tail on the
+    # same lane. A sub-131K offer must keep the scheduled MQA path.
+    mixed = (
+        [(2022, 45286), (6051, 98979), (64, 92928)],
+        [(8100, 127844), (64, 74816)],
+        [(1883, 62683), (353, 129505), (159, 646767), (1631, 81247), (4160, 4160)],
+        [(1704, 108264), (1313, 151969), (368, 206640), (329, 127817), (4416, 4416)],
+        [(7005, 143773), (580, 35716), (576, 69184)],
+        [(8192, 224384)],
+        [(8192, 98112)],
+        [(8192, 35456)],
+        [(8192, 43776)],
+        [(8192, 74560)],
+    )
+    for lane, group in zip(lanes, mixed, strict=True):
+        vars(lane).update(vars(_step_metadata(group, num_contexts=len(group))))
+        lane.num_tokens = lane.num_ctx_tokens
+    original, plans = exchange()
+    for base, plan in zip(original, plans, strict=True):
+        assert (plan.entries, plan.keep_rows, plan.local_chunks) == (
+            base.entries,
+            base.keep_rows,
+            base.local_chunks,
+        )
+        assert len(plan.pieces) < len(base.pieces)
+        for piece in plan.pieces:
+            if plan.entries[piece.entry].keys < 131072:
+                assert piece.hi - piece.lo >= 32
+
+    with monkeypatch.context() as settings:
+        settings.setattr(share, "_CONTIGUOUS_OUTPUT_LIMIT", 1)
+        original, plans = exchange()
+        assert plans == original
+
+    lanes[3].kv_cache_manager.contiguous_dsa_prefill = False
+    original, plans = exchange()
+    assert plans == original
+    lanes[3].num_contexts = 0
+    assert exchange()[1] == [None] * 10

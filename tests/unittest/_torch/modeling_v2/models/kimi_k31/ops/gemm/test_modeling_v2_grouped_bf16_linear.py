@@ -41,6 +41,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         output = op(x, weight, groups=groups)
     for changed in (before.roll(1, 0), -before.roll(3, 1)):
         x.copy_(changed)
+        if groups == 56:
+            weight.neg_()
         graph.replay()
         torch.testing.assert_close(
             output.float(), op.reference(x, weight, groups=groups).float(), atol=5e-2, rtol=2e-2

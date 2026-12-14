@@ -133,6 +133,39 @@ def _e4m3(v, scale):
 
 
 @triton.jit
+def _mul_rn_f32x2(a, b):
+    return tl.inline_asm_elementwise(
+        "{ .reg .b64 x, y, z; mov.b64 x, {$2, $3}; mov.b64 y, {$4, $5}; "
+        "mul.rn.f32x2 z, x, y; mov.b64 {$0, $1}, z; }",
+        "=r,=r,r,r,r,r",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@triton.jit
+def _packed_e4m3(v, scale):
+    # Both inputs are exactly BF16. The scale is a power of two or zero. Preserve the
+    # lower clamp's NaN result and use saturating conversion for the upper bound.
+    return tl.inline_asm_elementwise(
+        "{ .reg .b32 x, y, bound, a, b, c, d; .reg .b16 lo, hi; "
+        "mul.rn.bf16x2 x, $1, $3; mul.rn.bf16x2 y, $2, $4; "
+        "mov.b32 bound, 0xc3e0c3e0; max.bf16x2 x, x, bound; max.bf16x2 y, y, bound; "
+        "shl.b32 a, x, 16; and.b32 b, x, 0xffff0000; "
+        "shl.b32 c, y, 16; and.b32 d, y, 0xffff0000; "
+        "cvt.rn.satfinite.e4m3x2.f32 lo, b, a; cvt.rn.satfinite.e4m3x2.f32 hi, d, c; "
+        "mov.b32 $0, {lo, hi}; }",
+        "=r,r,r,r,r",
+        [v.to(tl.bfloat16), scale.to(tl.bfloat16)],
+        dtype=tl.float8e4nv,
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.jit
 def _gated_rmsnorm_mxfp8_kernel(
     X,  # bf16 [M, N] rows (M = tokens * heads)
     W,  # bf16 [N]
@@ -152,6 +185,7 @@ def _gated_rmsnorm_mxfp8_kernel(
     GROUPED: tl.constexpr,
     EMU_REDUCE: tl.constexpr,
     LAUNCH_WITH_PDL: tl.constexpr,
+    PACKED: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     row_mask = rows < M
@@ -188,7 +222,10 @@ def _gated_rmsnorm_mxfp8_kernel(
         var = tl.sum(x * x, axis=1) / N
     rstd = 1.0 / tl.sqrt(var + eps)
     w = tl.load(W + cols).to(tl.float32)
-    y = x * rstd[:, None] * w[None, :]
+    if PACKED:
+        y = _mul_rn_f32x2(_mul_rn_f32x2(x, rstd[:, None]), w[None, :])
+    else:
+        y = x * rstd[:, None] * w[None, :]
     tok = rows // HEADS_PER_TOK
     head = rows % HEADS_PER_TOK
     z_off = tok[:, None].to(tl.int64) * stride_z_tok + head[:, None] * N + cols[None, :]
@@ -196,14 +233,19 @@ def _gated_rmsnorm_mxfp8_kernel(
     gate = tl.sigmoid(z)
     if not GATE_SIGMOID:
         gate *= z
-    y *= gate
+    if PACKED:
+        y = _mul_rn_f32x2(y, gate)
+    else:
+        y *= gate
     yb = y.to(tl.bfloat16).to(tl.float32)
     if GROUPED:
         yg = tl.reshape(yb, [ROWS, N // 32, 32])
         amax = tl.max(tl.abs(yg), axis=2)
         r448g = _rcp_approx_ftz(tl.full([ROWS, N // 32], 448.0, tl.float32))
         e, sc = _ue8m0_and_scale(amax, r448g, FTZ)
-        if GROUPED == 2:
+        if PACKED:
+            q = tl.reshape(_packed_e4m3(yg, sc[:, :, None]), [ROWS, N])
+        elif GROUPED == 2:
             qg = _e4m3(yg, sc[:, :, None])
             g3 = tl.arange(0, N // 32)[None, :, None]
             k3 = tl.arange(0, 32)[None, None, :]
@@ -215,15 +257,26 @@ def _gated_rmsnorm_mxfp8_kernel(
         else:
             q = tl.reshape(_e4m3(yg, sc[:, :, None]), [ROWS, N])
         g = tl.arange(0, N // 32)
-        c = head[:, None] * (N // 32) + g[None, :]
-        off = (
-            (tok[:, None] // 128).to(tl.int64) * (SF_TILE_I32 * 4)
-            + (c // 4).to(tl.int64) * 512
-            + (tok[:, None] % 32) * 16
-            + ((tok[:, None] % 128) // 32) * 4
-            + c % 4
-        )
-        tl.store(SF.to(tl.pointer_type(tl.uint8)) + off, e.to(tl.uint8), mask=row_mask[:, None])
+        if PACKED:
+            # Four consecutive per-head groups are the four bytes of one R128c4 scale word.
+            sf_word = tl.sum((e.to(tl.uint32) & 255) << (8 * g[None, :]), axis=1)
+            off = (
+                (tok // 128).to(tl.int64) * SF_TILE_I32
+                + head.to(tl.int64) * 128
+                + (tok % 32) * 4
+                + (tok % 128) // 32
+            )
+            tl.store(SF + off, sf_word.to(tl.int32, bitcast=True), mask=row_mask)
+        else:
+            c = head[:, None] * (N // 32) + g[None, :]
+            off = (
+                (tok[:, None] // 128).to(tl.int64) * (SF_TILE_I32 * 4)
+                + (c // 4).to(tl.int64) * 512
+                + (tok[:, None] % 32) * 16
+                + ((tok[:, None] % 128) // 32) * 4
+                + c % 4
+            )
+            tl.store(SF.to(tl.pointer_type(tl.uint8)) + off, e.to(tl.uint8), mask=row_mask[:, None])
     else:
         ay = tl.abs(yb)
         grp = cols // 32
@@ -272,6 +325,8 @@ def gated_rmsnorm_mxfp8(
     num_warps: Optional[int] = None,
     grouped: Optional[int] = None,
     emu: Optional[int] = None,
+    *,
+    packed_quant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused ``mxfp8_quantize(rms_norm_gated_token_major(...).view(T, H * N), True)``.
 
@@ -312,6 +367,24 @@ def gated_rmsnorm_mxfp8(
     weight = weight.contiguous()
     grid = triton.cdiv(m, rows)
     pdl = _multirow_pdl(grid, x.device.index)
+    group_mode = int(_gnq_grouped() if grouped is None else grouped)
+    ftz = _ftz_sf()
+    packed = (
+        packed_quant
+        and group_mode in (1, 2)
+        and (n, heads, rows, warps, use_emu) == (128, 96, 32, 4, 5)
+        and gate_activation == "sigmoid"
+        and weight.dtype == torch.bfloat16
+        and weight.shape == (n,)
+        and z.stride(0) == 4 * heads * n
+        and x.stride(0) == n
+        and x.data_ptr() % 16 == 0
+        and z.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and not pdl
+        and not ftz
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    )
     with torch.cuda.device(x.device.index):
         _gated_rmsnorm_mxfp8_kernel[(grid,)](
             x,
@@ -328,10 +401,12 @@ def gated_rmsnorm_mxfp8(
             ROWS=rows,
             HEADS_PER_TOK=heads,
             GATE_SIGMOID=gate_activation == "sigmoid",
-            FTZ=_ftz_sf(),
-            GROUPED=int(_gnq_grouped() if grouped is None else grouped),
+            FTZ=ftz,
+            # Packed Triton writes four scale bytes together and stores the codes as a row.
+            GROUPED=1 if packed else group_mode,
             EMU_REDUCE=use_emu,
             LAUNCH_WITH_PDL=pdl,
+            PACKED=packed,
             num_warps=warps,
             launch_pdl=pdl,
         )

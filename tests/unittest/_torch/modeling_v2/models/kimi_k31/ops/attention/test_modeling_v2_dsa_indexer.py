@@ -608,38 +608,61 @@ def test_indexer_chunked_prefill(
     )
 
 
-@pytest.mark.parametrize(
-    "rows,keys,wave,expected_tile",
-    [
-        (12_288, 360_448 + 12_288, 608, None),
-        (12_288, 774_144 + 12_288, 608, None),
-        (12_288, 868_352 + 12_288, 608, None),
-        (12_288, 786_432 + 12_288, 0, None),
-        (768, 786_432 + 12_288, 608, None),
-        (12_288, 786_432 + 12_288, 608, 1_216),
-        (12_288, 802_816 + 12_288, 608, 1_216),
-    ],
-)
-def test_local_prefill_wave_preserves_gvr_tiers(rows, keys, wave, expected_tile):
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode_host import (  # noqa: E501
-        _prefill_tier,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer_plan import (
-        local_prefill_query_tiles,
+@pytest.mark.cpu_only
+def test_prefill_radix_remap_uses_existing_path_without_compiler(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    import tvm_ffi.cpp
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        prefill_radix_remap,
     )
 
-    budget_rows = min(rows, (1 << 30) // keys)
-    base = [(lo, min(lo + budget_rows, rows), None) for lo in range(0, rows, budget_rows)]
-    tiles = list(local_prefill_query_tiles(rows, keys, budget_rows, 2048, wave))
-    if expected_tile is None:
-        assert tiles == base
-        return
-    assert tiles[0][1] == expected_tile
-    assert [row for lo, hi, _ in tiles for row in range(lo, hi)] == list(range(rows))
-    expected_tiers = [
-        _prefill_tier(hi - lo, keys, 2048) for lo, hi, _ in base for _ in range(lo, hi)
-    ]
-    for lo, hi, owner in tiles:
-        assert owner is not None
-        assert 0 < hi - lo <= expected_tile
-        assert expected_tiers[lo:hi] == [_prefill_tier(owner, keys, 2048)] * (hi - lo)
+    attempts = []
+
+    def missing_compiler(*args, **kwargs):
+        attempts.append(args)
+        raise FileNotFoundError("ninja")
+
+    monkeypatch.setattr(tvm_ffi.cpp, "load_inline", missing_compiler)
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    warm = prefill_radix_remap.prewarm_prefill_radix_remap
+    warm.cache_clear()
+    try:
+        assert warm(torch.device("cuda:0")) is None
+        assert warm(torch.device("cuda:0")) is None
+        assert len(attempts) == 1
+    finally:
+        warm.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_prefill_radix_remap_reports_launch_failure(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    import tvm_ffi.cpp
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        prefill_radix_remap,
+    )
+
+    def invalid_launch(*args):
+        raise RuntimeError("injected launch failure")
+
+    monkeypatch.setattr(
+        tvm_ffi.cpp, "load_inline", lambda *args, **kwargs: SimpleNamespace(remap=invalid_launch)
+    )
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    original_full = torch.full
+    monkeypatch.setattr(
+        torch, "full", lambda *args, **kwargs: original_full(*args, **{**kwargs, "device": "cpu"})
+    )
+    warm = prefill_radix_remap.prewarm_prefill_radix_remap
+    warm.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="injected launch failure"):
+            warm(torch.device("cuda:0"))
+    finally:
+        warm.cache_clear()

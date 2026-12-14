@@ -25,7 +25,9 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..kernels.host_embedding import HostEmbedding
 from ..ops.attention.dsa_packed_proj import pack_dsa_hidden_projection
+from ..ops.attention.dsa_prefill_share import disagg_role
 from ..ops.common.checkpoint_io import read_safetensors_slices
+from ..ops.gemm.mxfp8_linear import K31Mxfp8Linear
 from ..ops.moe.shared_gate_situ import ContextSharedMLP
 from .ops.gemm.kda_verify_group import GROUP_SIZE
 from .ops.gemm.tray_weights import TrayWeights
@@ -370,18 +372,19 @@ def _load_expert_slices_base(
                 # Bytes are counted when the loaders take the views.
                 with stats_lock:
                     load_stats["read_s"] += time.perf_counter() - read_start
-                for moe, base, local_slot_id, expert_idx in jobs:
-                    load_expert(
-                        moe,
-                        base,
-                        local_slot_id,
-                        expert_idx,
-                        lambda key: tensors[checkpoint_key(key)],
-                    )
-                if device.type == "cuda":
-                    # Copies out of the buffer may still be in flight;
-                    # the next shard overwrites it.
-                    torch.cuda.current_stream(device).synchronize()
+                try:
+                    for moe, base, local_slot_id, expert_idx in jobs:
+                        load_expert(
+                            moe,
+                            base,
+                            local_slot_id,
+                            expert_idx,
+                            lambda key: tensors[checkpoint_key(key)],
+                        )
+                finally:
+                    # A subsequent shard can reuse this pinned buffer even after a failed pack.
+                    if device.type == "cuda":
+                        torch.cuda.current_stream(device).synchronize()
                 drop_file_pages(file_name)
                 return
             path = os.path.join(ckpt_dir, file_name)
@@ -663,6 +666,8 @@ def _load_trunk_params(
         if not _has_weights(layer):
             continue
         kda = getattr(layer, "linear_attn", None)
+        if kda is not None:
+            kda.invalidate_decode_weights()
         if getattr(kda, "_tray_mapping", None) is not None:
             rank = kda._tray_mapping.tp_rank % GROUP_SIZE
             for i, proj in enumerate((kda.q_proj, kda.k_proj, kda.v_proj, kda.g_proj)):
@@ -699,6 +704,10 @@ def _load_trunk_params(
     def load_param(name: str, param: torch.nn.Parameter) -> None:
         if device.type == "cuda":
             torch.cuda.set_device(device)
+        if param.dtype == torch.float8_e4m3fn:
+            projection = llm.get_submodule(name.rpartition(".")[0])
+            if isinstance(projection, K31Mxfp8Linear):
+                projection.invalidate_weights()
         shard = tray_rows.get(id(param))
         if name == "model.embed_tokens.weight" and isinstance(
             llm.model.embed_tokens, HostEmbedding
@@ -871,6 +880,11 @@ def load_text_model(llm, weights: Mapping[str, Any]) -> None:
     device = next(llm.parameters()).device
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+        if (llm.model_config.mapping.has_pp() and disagg_role() == "context") or isinstance(
+            getattr(llm.model, "embed_tokens", None), HostEmbedding
+        ):
+            # The expert reader's pinned shard buffers are only needed while loading.
+            torch.accelerator.memory.empty_host_cache()
 
 
 def load(model, weights: Mapping[str, Any]) -> None:

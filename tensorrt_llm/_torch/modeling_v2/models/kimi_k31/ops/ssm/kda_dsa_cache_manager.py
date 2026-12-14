@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -52,6 +53,12 @@ from .kda_midchunk import KdaMidchunkCacheMixin
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import SparseAttentionConfig
+
+# Active during PP>1 context lookahead proposals (positive integer pass token; 0 = off)
+# so each lookahead pass onboards L1/L2->L0 pages on its own side CUDA stream from a small
+# ring instead of stalling the current microbatch's compute stream or head-of-line blocking
+# previously proposed microbatches. Requests are adopted onto the main stream in `prepare_resources`.
+_PP_ONBOARD_SIDE_STREAM: ContextVar[int] = ContextVar("k31_pp_onboard_side_stream", default=0)
 
 
 def _apply_k31_periodic_snapshot_env(kv_cache_config) -> None:
@@ -110,6 +117,8 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
             **pool_args: ``K31HybridCacheManager`` arguments; ``layer_mask``
                 marks the MLA layers.
         """
+        target = getattr(model_config, "modeling_v2_target", None)
+        self._kda_prefill_reuse_alignment = getattr(target, "kda_prefill_reuse_alignment", 1)
         self._kda_checkpoints = {}
         self._kda_fetched = set()
         if model_config is not None:
@@ -118,7 +127,6 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
             if pretrained_config is None:
                 raw_config = model_config.pretrained_config
                 pretrained_config = getattr(raw_config, "text_config", None) or raw_config
-            target = getattr(model_config, "modeling_v2_target", None)
             if kda_midchunk_snapshots is None:
                 kda_midchunk_snapshots = bool(getattr(target, "kda_midchunk_snapshots", False))
         self._kda_midchunk_snapshots = bool(kda_midchunk_snapshots)
@@ -144,6 +152,13 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
         self.index_head_dim = sparse_params.index_head_dim
         self.indexer_k_dtype = sparse_params.indexer_k_dtype
         self.use_fp4 = sparse_params.indexer_k_dtype == "fp4"
+        self.contiguous_dsa_prefill = False
+        if getattr(target, "supports_contiguous_dsa_prefill", False) is True:
+            from ..attention.dsa_prefill_share import contiguous_prefill_deployment
+
+            self.contiguous_dsa_prefill = contiguous_prefill_deployment(
+                model_config, sparse_params, pool_args.get("kv_cache_config")
+            )
         self.mla_kv_cache_residual_dim = 0
         full_indexer_mask = derive_indexer_k_cache_layer_mask(
             sparse_attention_config, pretrained_config, len(layer_mask)
@@ -159,6 +174,10 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
         _apply_k31_periodic_snapshot_env(pool_args.get("kv_cache_config"))
 
         super().__init__(model_config=model_config, **pool_args)
+
+        short_rows = getattr(target, "kda_short_prefill_rows", None)
+        if short_rows is not None:
+            self._kda_short_prefill_rows = short_rows(model_config)
 
         # The MLA layers: every local layer that is neither a KDA layer nor a standalone draft layer
         # (the DFlash2 drafter's transferred context, a pool group of its own).
@@ -211,6 +230,23 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
             self._priority_stride = int(os.getenv("TRTLLM_K31_PP_SSM_PRIORITY_STRIDE", "0"))
             if self._priority_stride < 0:
                 raise ValueError("TRTLLM_K31_PP_SSM_PRIORITY_STRIDE must be non-negative")
+        if (
+            self._midchunk_enabled
+            and self._kda_prefill_reuse_alignment == 16
+            and self.conversation_manager is not None
+            and hasattr(self.conversation_manager, "_bt16_fallback_drop")
+        ):
+            state_cfg = self.kv_cache_config.mamba_state_config
+            self.conversation_manager._bt16_fallback_drop = True
+            self.conversation_manager._bt16_periodic_interval = int(
+                state_cfg.periodic_snapshot_interval or 0
+            )
+            self.conversation_manager._bt16_from_start = frozenset(
+                state_cfg.additional_snapshot_offsets_from_start or ()
+            )
+            self.conversation_manager._bt16_from_end = tuple(
+                state_cfg.additional_snapshot_offsets_from_end or ()
+            )
         self._attention_pool_id = self.layer_to_pool_mapping_dict[self._attention_local_layers[0]]
         self._num_attention_slots = self._count_attention_slots()
         self.indexer_k_cache_pool_per_layer = {
@@ -445,8 +481,109 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
         )
         return self._unique_primary_pool
 
+    def _get_pp_onboard_stream(self, pass_id: int) -> torch.cuda.Stream:
+        pool = getattr(self, "_pp_onboard_streams", None)
+        if not pool:
+            pp_size = int(getattr(getattr(self, "mapping", None), "pp_size", 1) or 1)
+            pool_size = max(8, pp_size + 4)
+            pool = [torch.cuda.Stream(device=self._stream.device) for _ in range(pool_size)]
+            self._pp_onboard_streams = pool
+        req_streams = getattr(self, "_pp_request_streams", None)
+        if req_streams is None:
+            req_streams = {}
+            self._pp_request_streams = req_streams
+        pass_streams = getattr(self, "_pp_pass_streams", None)
+        if pass_streams is None:
+            pass_streams = {}
+            self._pp_pass_streams = pass_streams
+        stream = pass_streams.get(pass_id)
+        if stream is not None:
+            return stream
+        busy = {int(s.cuda_stream) for s in req_streams.values()}
+        base = (pass_id - 1) % len(pool)
+        stream = next(
+            (
+                pool[(base + offset) % len(pool)]
+                for offset in range(len(pool))
+                if int(pool[(base + offset) % len(pool)].cuda_stream) not in busy
+            ),
+            pool[base],
+        )
+        pass_streams.clear()
+        pass_streams[pass_id] = stream
+        return stream
+
+    def _clear_pp_onboard_stream(self, request_id: int) -> None:
+        req_streams = getattr(self, "_pp_request_streams", None)
+        if req_streams:
+            req_streams.pop(request_id, None)
+        on_side = getattr(self, "_on_allocation_stream", None)
+        if on_side:
+            on_side.discard(request_id)
+
+    @override
+    def _cache_stream(self, request_id: int) -> int:
+        req_streams = getattr(self, "_pp_request_streams", None)
+        if req_streams:
+            stream = req_streams.get(request_id)
+            if stream is not None:
+                return stream.cuda_stream
+        return super()._cache_stream(request_id)
+
+    @override
+    def _place_on_allocation_stream(self, req, kv_cache) -> None:
+        pass_id = _PP_ONBOARD_SIDE_STREAM.get()
+        if (
+            pass_id > 0
+            and not getattr(req, "is_dummy_request", False)
+            and (kv_cache is None or not kv_cache.is_active)
+            and getattr(self, "_stream", None) is not None
+        ):
+            stream = self._get_pp_onboard_stream(pass_id)
+            self._pp_request_streams[req.py_request_id] = stream
+            return
+        super()._place_on_allocation_stream(req, kv_cache)
+
+    def _adopt_pp_onboard_stream(self, scheduled_batch) -> None:
+        req_streams = getattr(self, "_pp_request_streams", None)
+        if not req_streams or getattr(self, "_stream", None) is None:
+            return
+        main_stream = self._stream.cuda_stream
+        for req in scheduled_batch.context_requests:
+            rid = req.py_request_id
+            if req_streams.pop(rid, None) is not None:
+                kv_cache = self.kv_cache_map.get(rid)
+                if kv_cache is not None and int(kv_cache.cuda_stream) != int(main_stream):
+                    kv_cache.cuda_stream = main_stream
+
+    @override
+    def prepare_context_cache(self, req, reuse_limit=None):
+        reused = None
+        try:
+            reused = super().prepare_context_cache(req, reuse_limit)
+            return reused
+        finally:
+            if reused is None:
+                self._clear_pp_onboard_stream(req.py_request_id)
+
+    @override
+    def prepare_resources(self, scheduled_batch):
+        self._adopt_pp_onboard_stream(scheduled_batch)
+        return super().prepare_resources(scheduled_batch)
+
+    @override
+    def free_resources(self, request, pin_on_release=False):
+        self._clear_pp_onboard_stream(request.py_request_id)
+        return super().free_resources(request, pin_on_release)
+
     @override
     def shutdown(self) -> None:
         self.indexer_k_cache_pool_per_layer = {}
         self._unique_primary_pool = None
+        if getattr(self, "_pp_request_streams", None):
+            self._pp_request_streams.clear()
+        if getattr(self, "_pp_pass_streams", None):
+            self._pp_pass_streams.clear()
+        if getattr(self, "_pp_onboard_streams", None):
+            self._pp_onboard_streams = []
         super().shutdown()

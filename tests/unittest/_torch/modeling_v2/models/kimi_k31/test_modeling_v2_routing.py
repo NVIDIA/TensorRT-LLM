@@ -2012,6 +2012,19 @@ def test_modelopt_nvfp4_routes_natively_to_sm103_tep_and_dep(rubin, monkeypatch,
 @pytest.mark.parametrize(
     "pp, ep, slots, changes, refusal",
     [
+        (4, 4, None, {}, None),
+        (4, 5, None, {}, None),
+        (4, 6, None, {}, None),
+        (4, 7, None, {}, None),
+        (4, 9, None, {}, None),
+        (4, 10, None, {}, None),
+        (4, 11, None, {}, None),
+        (4, 12, None, {}, None),
+        (1, 9, None, {}, "attention DP over 9 ranks"),
+        (1, 5, None, {}, "attention DP over 5 ranks"),
+        (4, 5, 900, {}, "attention DP over 5 ranks"),
+        (2, 10, None, {}, "attention DP over 10 ranks"),
+        (4, 10, 900, {}, "attention DP over 10 ranks"),
         (4, 8, None, {}, None),
         (1, 24, None, {}, None),
         (1, 20, None, {}, None),
@@ -2020,7 +2033,7 @@ def test_modelopt_nvfp4_routes_natively_to_sm103_tep_and_dep(rubin, monkeypatch,
         (1, 24, 912, {}, "Zero-EPLB"),
         (1, 20, 900, {"layer_updates_per_iter": 0}, "Zero-EPLB"),
         (4, 8, 896, {"layer_updates_per_iter": 0}, "Zero-EPLB"),
-        (4, 9, None, {}, "attention DP over 9 ranks"),
+        (4, 9, 900, {}, "attention DP over 9 ranks"),
     ],
 )
 def test_sm103_nvfp4_pp_dep_eplb(rubin, monkeypatch, tmp_path, pp, ep, slots, changes, refusal):
@@ -2098,6 +2111,11 @@ def test_modelopt_nvfp4_dep_slot_partition(rubin, monkeypatch, tmp_path, ep, slo
             resolve(invalid)
     with pytest.raises(ValueError, match="indexer_k_dtype='fp8'"):
         resolve(None, "fp4")
+    if ep == 28:
+        text = cfg.pretrained_config.text_config
+        monkeypatch.setitem(text.linear_attn_config, "short_conv_kernel_size", 3)
+        with pytest.raises(ValueError, match="short_conv_kernel_size=4"):
+            resolve(None)
 
 
 def test_modelopt_nvfp4_sm103_refuses_explicit_bf16_kv_cache(rubin, monkeypatch, tmp_path):
@@ -2765,3 +2783,71 @@ def test_only_the_blackwell_asks_for_rubin_dep16_features_are_refused():
     # A static placement, no balancer and the targets' own backends pass to the targets' checks.
     for asks in (_asks("standard", "CUTEDSL"), _asks(None, "CUTEDSL"), _asks(None, "TRTLLM")):
         assert check(asks, SM103, nvfp4=True) is None
+
+
+def test_frozen_dep40_generation_route(rubin, monkeypatch, tmp_path):
+    """Forty-way attention DP routes frozen block-verify generation for B<=16 with no extra env vars."""
+    on_gpu(monkeypatch, SM103)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    monkeypatch.setenv("TRTLLM_K31_MEGAMOE", "w4a4")
+    mapping = dict(
+        world_size=40,
+        tp_size=40,
+        moe_tp_size=1,
+        moe_ep_size=40,
+        enable_attention_dp=True,
+        gpus_per_node=4,
+    )
+    spec = DSparkDecodingConfig(
+        max_draft_len=5,
+        speculative_model=_DUMMY_MODEL,
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
+    )
+    config = _modelopt_config(tmp_path, mapping, spec_config=spec)
+
+    def args(**kw):
+        return TorchLlmArgs(
+            model=_DUMMY_MODEL,
+            modeling_v2="require",
+            kv_cache_config=KvCacheConfig(dtype="fp8"),
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="PYTHON"
+            ),
+            sparse_attention_config=DeepSeekSparseAttentionConfig(indexer_k_dtype="fp8"),
+            moe_config=MoeConfig(backend="MEGAMOE_CUTEDSL", use_low_precision_moe_combine=False),
+            **(dict(max_batch_size=5, max_num_tokens=30) | kw),
+        )
+
+    for cap, tokens in ((5, 30), (6, 36), (12, 72), (16, 96)):
+        assert (
+            modeling_v2_resolve(config, args(max_batch_size=cap, max_num_tokens=tokens)).__name__
+            == _SM103_NVFP4_DEP[1]
+        )
+    with pytest.raises(ValueError, match="attention DP over 40"):
+        modeling_v2_resolve(config, args(max_batch_size=17, max_num_tokens=102))
+    with monkeypatch.context() as changed:
+        changed.setattr(
+            config,
+            "spec_config",
+            DSparkDecodingConfig(max_draft_len=4, speculative_model=_DUMMY_MODEL),
+        )
+        with pytest.raises(ValueError, match="attention DP over 40"):
+            modeling_v2_resolve(config, args())
+    for enabled, method in ((False, "standard"), (True, "standard")):
+        with monkeypatch.context() as changed:
+            changed.setattr(
+                config,
+                "spec_config",
+                DSparkDecodingConfig(
+                    max_draft_len=5,
+                    speculative_model=_DUMMY_MODEL,
+                    use_rejection_sampling=enabled,
+                    rejection_sample_method=method,
+                ),
+            )
+            with pytest.raises(ValueError, match="attention DP over 40"):
+                modeling_v2_resolve(config, args())
+    _as_role(monkeypatch, "context")
+    with pytest.raises(ValueError, match="attention DP over 40"):
+        modeling_v2_resolve(config, args())

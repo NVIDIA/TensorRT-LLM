@@ -44,6 +44,39 @@ def _multicast_scale(address, word, *, loc=None, ip=None):
 
 
 @cute.kernel
+def _publish_projection_kernel(flags: Peers, local: Int64, rank: Int32):
+    thread, _, _ = cute.arch.thread_idx()
+    mx._griddepcontrol_launch_dependents()
+    mx._griddepcontrol_wait()
+    _publish(flags, local, rank, Int32(0), thread)
+
+
+@cute.jit
+def _publish_projection(flags: Peers, local: Int64, rank: Int32, stream: cuda.CUstream):
+    _publish_projection_kernel(flags, local, rank).launch(
+        grid=(1, 1, 1), block=(32, 1, 1), stream=stream, use_pdl=True
+    )
+
+
+@functools.cache
+def _compiled_projection_publication(device: torch.device):
+    address = Int64(1 << 20)
+    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+    return cute.compile(_publish_projection, (address,) * 4, address, Int32(0), stream)
+
+
+def publish_projection(group) -> None:
+    """Publish all four producers after their full-K GEMMs drain to the row owners."""
+    stream = cuda.CUstream(torch.cuda.current_stream(group.gathered.device).cuda_stream)
+    _compiled_projection_publication(group.gathered.device)(
+        tuple(Int64(p) for p in group.output_flags),
+        Int64(group.output_flags[group.rank]),
+        Int32(group.rank),
+        stream,
+    )
+
+
+@cute.kernel
 def _quantized_broadcast_kernel(
     source: Int64,
     peers: Peers,
@@ -141,7 +174,7 @@ def _compiled_quantized_broadcast(device, width, blocks, multicast):
     )
 
 
-def project_tray_rows(x, weight, scale, out, group, split_k, blocks, tile=None):
+def project_tray_rows(x, weight, scale, out, group, split_k, blocks, tile=None, owner_ptrs=None):
     """Quantize each row once and run the owner's full-K contraction for all four batches
     (``tile``: the GEMM's token tile, 128 or 256; None: the tray's choice)."""
     rows, width = x.shape
@@ -164,12 +197,15 @@ def project_tray_rows(x, weight, scale, out, group, split_k, blocks, tile=None):
     tactic = mx._build_mid_tactic(total, columns, width, split_k, mma_n=tile, m_tiles=tiles)
     storage = group.gathered.view(torch.uint8)
     end = total * width
-    mx._compiled_mid_kernel(columns, width, tactic, True, True)(
+    rows_per_owner = rows if (owner_ptrs is not None and split_k == 1) else 0
+    mx._compiled_mid_kernel(columns, width, tactic, True, True, rows_per_owner)(
         mx._gmem_ptr(cutlass.Float8E4M3FN, weight),
         mx._gmem_ptr(cutlass.Float8E4M3FN, storage),
         mx._gmem_ptr(cutlass.Uint8, storage[end:]),
         mx._gmem_ptr(cutlass.Uint8, scale),
-        mx._gmem_ptr(cutlass.BFloat16, out),
+        mx._gmem_ptr(
+            Int64 if rows_per_owner else cutlass.BFloat16, owner_ptrs if rows_per_owner else out
+        ),
         Int32(total),
         stream,
     )

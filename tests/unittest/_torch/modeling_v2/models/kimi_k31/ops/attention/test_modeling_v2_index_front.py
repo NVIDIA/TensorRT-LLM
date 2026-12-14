@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import zlib
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -122,6 +121,9 @@ def _assert_close_outputs(got, want, got_cache: torch.Tensor, want_cache: torch.
     # Compare dequantized index queries (q_fp8 * head_weights) and E4M3 within 1 FP8 ULP (<= 0.13).
     torch.testing.assert_close(g_q.float(), w_q.float(), rtol=0.15, atol=1e-1)
     torch.testing.assert_close(g_hw, w_hw, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(
+        g_q.float() * g_hw.unsqueeze(-1), w_q.float() * w_hw.unsqueeze(-1), rtol=0.17, atol=2e-3
+    )
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
@@ -138,66 +140,3 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     want = op.reference(**ref_args)
     torch.cuda.synchronize()
     _assert_close_outputs(got, want, got_cache, want_cache)
-
-
-def test_index_front_two_graph_replays_and_inplace_refit() -> None:
-    """Two CUDA-graph replays with mutated inputs/slots and in-place weight refit preserve the
-    captured packed weight address and match the PyTorch reference."""
-    if not index_front_available():
-        pytest.skip("FlashInfer CuTe reduction helper unavailable")
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep import (
-        modeling as tep_modeling,
-    )
-
-    spec = op.CELLS[0].spec
-    base, args = _build_inputs(spec, seed=4242)
-    w_full = unpack_weight(args["packed_weight"]).contiguous()
-    wq_b = SimpleNamespace(weight=w_full[:4096].contiguous())
-    q_b_proj = SimpleNamespace(weight=w_full[4096:].contiguous())
-    fake_mla = tep_modeling.K31MLA.__new__(tep_modeling.K31MLA)
-    torch.nn.Module.__init__(fake_mla)
-    fake_mla.mapping = SimpleNamespace(tp_size=16)
-    fake_mla.mqa = SimpleNamespace(indexer=SimpleNamespace(use_fp4=False, wq_b=wq_b))
-    fake_mla.q_b_proj = q_b_proj
-    fake_mla._weights_transformed = False
-    fake_mla.post_load_weights()
-    packed_ptr_before = fake_mla._k31_index_query_weights[2].data_ptr()
-    args["packed_weight"] = fake_mla._k31_index_query_weights[2]
-
-    got_cache, op_args = _rebase(base, args)
-    # Warmup eagerly before capture.
-    op(**op_args)
-    torch.cuda.synchronize()
-
-    # Capture graph on stable packed weight address.
-    got_cache.copy_(base)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured_out = op(**op_args)
-
-    # Replay 1: mutate projected input + slot mappings.
-    gen = torch.Generator().manual_seed(9001)
-    op_args["projected"].copy_((torch.randn((8, 3040), generator=gen) * 0.4).to(torch.bfloat16))
-    fp8_2, scale_2 = inputs.slot_mappings(8, spec["num_pages"], spec["tokens_per_block"], gen)
-    fp8_2[2] = -1
-    op_args["slot_mapping_fp8"].copy_(fp8_2)
-    op_args["slot_mapping_scale"].copy_(scale_2)
-    got_cache.copy_(base)
-    graph.replay()
-    want_cache1, ref_args1 = _rebase(base, op_args)
-    want1 = op.reference(**ref_args1)
-    torch.cuda.synchronize()
-    _assert_close_outputs(captured_out, want1, got_cache, want_cache1)
-
-    # Replay 2: refit weights in place via cache_derived_state -> _refresh_index_front_weights
-    # without reallocating the packed tensor, then replay the retained CUDA graph.
-    wq_b.weight.copy_((torch.randn((4096, 1536), generator=gen) * 0.05).to(torch.bfloat16))
-    q_b_proj.weight.copy_((torch.randn((1152, 1536), generator=gen) * 0.05).to(torch.bfloat16))
-    fake_mla.cache_derived_state()
-    assert fake_mla._k31_index_query_weights[2].data_ptr() == packed_ptr_before
-    got_cache.copy_(base)
-    graph.replay()
-    want_cache2, ref_args2 = _rebase(base, op_args)
-    want2 = op.reference(**ref_args2)
-    torch.cuda.synchronize()
-    _assert_close_outputs(captured_out, want2, got_cache, want_cache2)

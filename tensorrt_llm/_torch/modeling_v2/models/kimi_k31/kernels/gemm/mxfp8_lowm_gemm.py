@@ -44,6 +44,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 from ..comm import lamport_ar as _lam
+from .low_m_gemm import is_full_sm103
 
 #: Opt-out environment toggle (default enabled) for native SM103 MXFP8 low-M/mid-M kernels.
 ENV_MXFP8_LOWM = "TRTLLM_K31_MXFP8_LOWM"
@@ -122,6 +123,7 @@ class Mxfp8LowMTactic:
     b_stages: int = 4
     quant_warps: int = 4
     quant_groups: int = 4
+    weight_panels: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -133,6 +135,85 @@ class Mxfp8MidMTactic:
     a_stages: int
     b_stages: int = 4
     m_tiles: int = 1
+    packed_output: bool = False
+    paired_ctas: bool = False
+    weight_panels: bool = False
+    persistent_sms: int = 0
+
+
+def is_weight_panels(w: torch.Tensor) -> bool:
+    """Return True if ``w`` is stored in contiguous 128x128 panel-tile order."""
+    return bool(getattr(w, "_k31_weight_panels", False))
+
+
+def clear_mxfp8_weight_panels(w: torch.Tensor) -> None:
+    """Drop the layout tag when a row-major checkpoint replaces the weight bytes."""
+    if hasattr(w, "_k31_weight_panels"):
+        del w._k31_weight_panels
+
+
+def pack_mxfp8_weight_panels_inplace(
+    w: torch.Tensor, *, aliases: tuple[torch.Tensor, ...] = ()
+) -> torch.Tensor:
+    """Repack a contiguous ``[N, K]`` E4M3 weight in-place into ``[N//128, K//128, 128, 128]``
+    16 KiB contiguous TMA tiles with O(128 * K) temporary memory.
+
+    Each alias is a parameter covering whole 128-row strips of the same storage.
+    """
+    if is_weight_panels(w):
+        return w
+    if w.dim() != 2 or w.dtype != torch.float8_e4m3fn or not w.is_contiguous():
+        raise ValueError("weight_panels requires a contiguous 2D float8_e4m3fn [N, K] tensor")
+    n, k = w.shape
+    if n % MMA_M or k % CTA_K:
+        raise ValueError(f"weight_panels requires N%128==0 and K%128==0, got ({n}, {k})")
+    kt_total = k // CTA_K
+    u8 = w.view(torch.uint8)
+    scratch = torch.empty((MMA_M, k), dtype=torch.uint8, device=u8.device)
+    for nt in range(n // MMA_M):
+        row0 = nt * MMA_M
+        strip = u8[row0 : row0 + MMA_M]
+        scratch.view(kt_total, MMA_M, CTA_K).copy_(
+            strip.view(MMA_M, kt_total, CTA_K).transpose(0, 1)
+        )
+        strip.copy_(scratch)
+    w._k31_weight_panels = True
+    for alias in aliases:
+        alias._k31_weight_panels = True
+    if _RECORDED_PANELS is not None:
+        _RECORDED_PANELS.add((n, k))
+    return w
+
+
+def unpack_mxfp8_weight_panels(w: torch.Tensor) -> torch.Tensor:
+    """Return a row-major ``[N, K]`` E4M3 copy of a panel-packed weight."""
+    if not is_weight_panels(w):
+        return w
+    n, k = w.shape
+    return (
+        w.view(torch.uint8)
+        .view(n // MMA_M, k // CTA_K, MMA_M, CTA_K)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+        .view(n, k)
+        .view(torch.float8_e4m3fn)
+    )
+
+
+@functools.cache
+def panel_tactic(
+    tactic: Mxfp8LowMTactic | Mxfp8MidMTactic, n: int, k: int
+) -> Mxfp8LowMTactic | Mxfp8MidMTactic:
+    """Specialize the row-major tactic for panel storage on a full SM103 generation worker."""
+    if (
+        isinstance(tactic, Mxfp8MidMTactic)
+        and (n, k) == (49152, 7168)
+        and tactic.mma_n == 192
+        and tactic.packed_output
+        and tactic.split_k == tactic.m_tiles == 1
+    ):
+        return dataclasses.replace(tactic, weight_panels=True, persistent_sms=152)
+    return dataclasses.replace(tactic, weight_panels=True)
 
 
 def smem_bytes(n: int, k: int, tactic: Mxfp8LowMTactic, *, preq: bool = False) -> int:
@@ -500,6 +581,30 @@ def _f32_to_bf16_bits(value, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _store_output_pair(addr, byte_order, valid, first, second, *, loc=None, ip=None):
+    """Transpose a 2-token × 2-feature fragment into two adjacent BF16 output features."""
+    _asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            _iv(byte_order, loc=loc, ip=ip),
+            _iv(valid, loc=loc, ip=ip),
+            cutlass.Float32(first).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(second).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n.reg .b32 own, peer, word;\n.reg .pred store;\n"
+        "cvt.rn.bf16x2.f32 own, $4, $3;\n"
+        "shfl.sync.bfly.b32 peer, own, 1, 31, 0xffffffff;\n"
+        "prmt.b32 word, own, peer, $1;\n"
+        "setp.ne.s32 store, $2, 0;\n"
+        "@store st.global.u32 [$0], word;\n}",
+        "l,r,r,f,f",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _min_s32(a, b, *, loc=None, ip=None):
     return Int32(
         _asm(
@@ -609,13 +714,11 @@ def _griddepcontrol_launch_dependents(*, loc=None, ip=None):
     _asm(None, [], "griddepcontrol.launch_dependents;", "", loc=loc, ip=ip)
 
 
-def _s2t_partition_sf(sSF: cute.Tensor, tSF: cute.Tensor):
+def _s2t_partition_sf(sSF: cute.Tensor, tSF: cute.Tensor, cta_group=tcgen05.CtaGroup.ONE):
     """Partition an S2T (SMEM -> TMEM) copy of a scale-factor operand."""
     tCsSF_compact = cute.filter_zeros(sSF)
     tCtSF_compact = cute.filter_zeros(tSF)
-    copy_atom = cute.make_copy_atom(
-        tcgen05.Cp4x32x128bOp(tcgen05.CtaGroup.ONE), cutlass.Float8E8M0FNU
-    )
+    copy_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(cta_group), cutlass.Float8E8M0FNU)
     tiled_copy = tcgen05.make_s2t_copy(copy_atom, tCtSF_compact)
     thr_copy = tiled_copy.get_slice(0)
     tCsSF_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_copy, thr_copy.partition_S(tCsSF_compact))
@@ -670,6 +773,9 @@ class Mxfp8LowMGemmKernel:
         self.b_stages = min(tactic.b_stages, self.kt_max)
         self.n_tiles = _ceil_div(n, MMA_M)
         self.use_pdl = use_pdl
+        self.weight_panels = tactic.weight_panels
+        if self.weight_panels and n % MMA_M:
+            raise ValueError(f"weight_panels requires N % {MMA_M} == 0, got N={n}")
         self.chunks_cap = _ceil_div(self.mma_n // 4, self.split_k)
         mailbox_bytes = (self.split_k - 1) * self.chunks_cap * MMA_M * 16
         x_ring_bytes = 0 if preq else self.x_stages * self.mma_n * CTA_K * 2
@@ -745,7 +851,16 @@ class Mxfp8LowMGemmKernel:
         ar_rank=None,
     ):
         n, k = self.n, self.k
-        mW = cute.make_tensor(w_ptr, cute.make_layout((n, k, 1), stride=(k, 1, n * k)))
+        if cutlass.const_expr(self.weight_panels):
+            mW = cute.make_tensor(
+                w_ptr,
+                cute.make_layout(
+                    (MMA_M, CTA_K, self.n_tiles * self.kt_total),
+                    stride=(CTA_K, 1, MMA_M * CTA_K),
+                ),
+            )
+        else:
+            mW = cute.make_tensor(w_ptr, cute.make_layout((n, k, 1), stride=(k, 1, n * k)))
         mWS = cute.make_tensor(
             ws_ptr, cute.make_layout((_ceil_div(n, MMA_M) * (k // CTA_K) * 512,))
         )
@@ -982,13 +1097,22 @@ class Mxfp8LowMGemmKernel:
                         512,
                         (a_full + stage).toint(),
                     )
-                cute.copy(
-                    tma_atom_a,
-                    tAgA[(None, n_tile, kt_start + kt, 0)],
-                    tAsA[(None, stage)],
-                    tma_bar_ptr=a_full + stage,
-                    cache_policy=Int64(_EVICT_FIRST),
-                )
+                if cutlass.const_expr(self.weight_panels):
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA[(None, 0, 0, n_tile * self.kt_total + kt_start + kt)],
+                        tAsA[(None, stage)],
+                        tma_bar_ptr=a_full + stage,
+                        cache_policy=Int64(_EVICT_FIRST),
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA[(None, n_tile, kt_start + kt, 0)],
+                        tAsA[(None, stage)],
+                        tma_bar_ptr=a_full + stage,
+                        cache_policy=Int64(_EVICT_FIRST),
+                    )
         elif warp_idx == _X_WARP:
             if cutlass.const_expr(self.use_pdl):
                 _griddepcontrol_wait()
@@ -1510,6 +1634,79 @@ Mxfp8LowMGemmKernel.kernel.set_name_prefix(
 # ---------------------------------------------------------------------------
 
 
+@dsl_user_op
+def _paired_abs_max_bf16x32(words, *, loc=None, ip=None):
+    """Reduce 16 packed BF16 values per lane across two adjacent lanes."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_iv(word, loc=loc, ip=ip) for word in words],
+            "{\n.reg .b32 a, b, c, d;\n"
+            "max.xorsign.abs.bf16x2 a, $1, $2;\n"
+            "max.xorsign.abs.bf16x2 b, $3, $4;\n"
+            "max.xorsign.abs.bf16x2 c, $5, $6;\n"
+            "max.xorsign.abs.bf16x2 d, $7, $8;\n"
+            "max.xorsign.abs.bf16x2 a, a, b;\n"
+            "max.xorsign.abs.bf16x2 c, c, d;\n"
+            "max.xorsign.abs.bf16x2 a, a, c;\n"
+            "shfl.sync.bfly.b32 b, a, 1, 31, 0xffffffff;\n"
+            "max.xorsign.abs.bf16x2 $0, a, b;\n}",
+            "=r,r,r,r,r,r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+class Mxfp8KdaOutputQuantKernel:
+    """Quantize a contiguous KDA output using a lane pair per 32-value MXFP8 group."""
+
+    THREADS = 128
+    VALUES_PER_LANE = 16
+
+    def __init__(self, k: int, sf_blocks: int, use_pdl: bool) -> None:
+        self.k = k
+        self.sf_blocks = sf_blocks
+        self.use_pdl = use_pdl
+        self.segments_per_row = k // self.VALUES_PER_LANE
+        self.ctas = MMA_M * sf_blocks * self.segments_per_row // self.THREADS
+
+    @cute.kernel
+    def kernel(self, x_ptr: cute.Pointer, xq_ptr: cute.Pointer, xs_ptr: cute.Pointer, m: Int32):
+        if cutlass.const_expr(self.use_pdl):
+            _griddepcontrol_launch_dependents()
+            _griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        segment = bid * self.THREADS + tid
+        row = segment // self.segments_per_row
+        col = segment % self.segments_per_row * self.VALUES_PER_LANE
+        sf = Int32(127)
+        if row < m:
+            offset = Int64(row) * self.k + col
+            src = x_ptr.toint() + offset * 2
+            first = _ldg_v4_b32(src)
+            second = _ldg_v4_b32(src + 16)
+            sf = _ue8m0_of_amax(_paired_abs_max_bf16x32((*first, *second)))
+            inv = _bf16x2_inv_scale(sf)
+            lo0, lo1 = _quant_bf16x8_to_e4m3(*first, inv)
+            hi0, hi1 = _quant_bf16x8_to_e4m3(*second, inv)
+            _stg_v4_b32(xq_ptr.toint() + offset, lo0, lo1, hi0, hi1)
+
+        if (tid & 1) == 0:
+            tile = Int64(col // CTA_K) * self.sf_blocks + row // MMA_M
+            byte = (row & 31) * 16 + ((row >> 5) & 3) * 4 + ((col // SF_VEC) & 3)
+            _stg_u8(xs_ptr.toint() + tile * 512 + byte, sf)
+
+
+Mxfp8KdaOutputQuantKernel.kernel.set_name_prefix(
+    Mxfp8KdaOutputQuantKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class Mxfp8MidQuantKernel:
     """Quantize BF16 ``[M, K]`` to E4M3 + mid-M scale layout ``[K/128][sf_blocks][512 B]``.
 
@@ -1528,9 +1725,33 @@ class Mxfp8MidQuantKernel:
         self.items_per_thread = self._ITEMS
         self.ctas = _ceil_div(self.items, self._THREADS * self._ITEMS)
         self.use_pdl = use_pdl
+        if k == 12288:
+            self.kda_output = Mxfp8KdaOutputQuantKernel(k, sf_blocks, use_pdl)
 
     @cute.jit
     def __call__(
+        self,
+        x_ptr: cute.Pointer,
+        xq_ptr: cute.Pointer,
+        xs_ptr: cute.Pointer,
+        m: Int32,
+        stream: cuda.CUstream,
+    ):
+        if cutlass.const_expr(self.k == 12288):
+            if (m >= 120) & (m <= 192):
+                self.kda_output.kernel(x_ptr, xq_ptr, xs_ptr, m).launch(
+                    grid=(self.kda_output.ctas, 1, 1),
+                    block=(Mxfp8KdaOutputQuantKernel.THREADS, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.launch_scalar(x_ptr, xq_ptr, xs_ptr, m, stream)
+        else:
+            self.launch_scalar(x_ptr, xq_ptr, xs_ptr, m, stream)
+
+    @cute.jit
+    def launch_scalar(
         self,
         x_ptr: cute.Pointer,
         xq_ptr: cute.Pointer,
@@ -1621,6 +1842,7 @@ class Mxfp8MidMGemmKernel:
         act_r128c4: bool = False,
         ar_push: int = 0,
         ar_world: int = 0,
+        rows_per_owner: int = 0,
     ):
         validate_mid_tactic(n, k, tactic)
         if ar_push:
@@ -1628,6 +1850,7 @@ class Mxfp8MidMGemmKernel:
                 raise ValueError(f"invalid ar_push={ar_push} over ar_world={ar_world}")
             if tactic.m_tiles > 1:
                 raise ValueError("mid-M ar_push requires m_tiles == 1")
+        self.rows_per_owner = rows_per_owner
         self.act_r128c4 = act_r128c4
         self.ar_push = ar_push
         self.ar_world = ar_world
@@ -1641,12 +1864,18 @@ class Mxfp8MidMGemmKernel:
         self.b_stages = min(tactic.b_stages, self.kt_max)
         self.n_tiles = _ceil_div(n, MMA_M)
         self.use_pdl = use_pdl
+        self.weight_panels = tactic.weight_panels
+        if self.weight_panels and n % MMA_M:
+            raise ValueError(f"weight_panels requires N % {MMA_M} == 0, got N={n}")
         self.mma_tiler = (MMA_M, self.mma_n, CTA_K)
         self.a_stage_bytes = MMA_M * CTA_K
         self.b_stage_bytes = self.mma_n * CTA_K
         self.sf_blocks = _sf_blocks(self.mma_n)
         self.sfb_stage_bytes = self.sf_blocks * 512
         self.m_tiles = tactic.m_tiles
+        self.packed_output = (
+            tactic.packed_output and ar_push == 0 and tactic.split_k == 1 and n % MMA_M == 0
+        )
         self.sf_total = self.sf_blocks * self.m_tiles
         self.chunks = self.mma_n // 4
         self.chunks_cap = _ceil_div(self.chunks, self.split_k)
@@ -1712,7 +1941,16 @@ class Mxfp8MidMGemmKernel:
         ar_rank=None,
     ):
         n, k = self.n, self.k
-        mW = cute.make_tensor(w_ptr, cute.make_layout((n, k, 1), stride=(k, 1, n * k)))
+        if cutlass.const_expr(self.weight_panels):
+            mW = cute.make_tensor(
+                w_ptr,
+                cute.make_layout(
+                    (MMA_M, CTA_K, self.n_tiles * self.kt_total),
+                    stride=(CTA_K, 1, MMA_M * CTA_K),
+                ),
+            )
+        else:
+            mW = cute.make_tensor(w_ptr, cute.make_layout((n, k, 1), stride=(k, 1, n * k)))
         mXq = cute.make_tensor(xq_ptr, cute.make_layout((m, k, 1), stride=(k, 1, m * k)))
         mWS = cute.make_tensor(
             ws_ptr, cute.make_layout((_ceil_div(n, MMA_M) * (k // CTA_K) * 512,))
@@ -1923,13 +2161,22 @@ class Mxfp8MidMGemmKernel:
                         512,
                         (a_full + stage).toint(),
                     )
-                cute.copy(
-                    tma_atom_a,
-                    tAgA[(None, n_tile, kt_start + kt, 0)],
-                    tAsA[(None, stage)],
-                    tma_bar_ptr=a_full + stage,
-                    cache_policy=Int64(_EVICT_FIRST),
-                )
+                if cutlass.const_expr(self.weight_panels):
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA[(None, 0, 0, n_tile * self.kt_total + kt_start + kt)],
+                        tAsA[(None, stage)],
+                        tma_bar_ptr=a_full + stage,
+                        cache_policy=Int64(_EVICT_FIRST),
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA[(None, n_tile, kt_start + kt, 0)],
+                        tAsA[(None, stage)],
+                        tma_bar_ptr=a_full + stage,
+                        cache_policy=Int64(_EVICT_FIRST),
+                    )
         elif warp_idx == self._B_WARP:
             if cutlass.const_expr(self.use_pdl):
                 _griddepcontrol_wait()
@@ -2140,6 +2387,13 @@ class Mxfp8MidMGemmKernel:
             if n_tile * MMA_M + (q & 15) * 8 >= self.n:
                 store_cols = Int32(0)
 
+        if cutlass.const_expr(self.packed_output):
+            # Each lane owns two tokens for a single feature. Even lanes store the first
+            # token from both lanes; odd lanes store the second in the same feature order.
+            byte_order = Int32(0x5410)
+            if (q & 1) != 0:
+                byte_order = Int32(0x3276)
+
         cute.arch.mbarrier_wait(storage.acc_full, 0)
         if cutlass.const_expr(S > 1):
             cute.arch.cluster_wait()
@@ -2170,7 +2424,18 @@ class Mxfp8MidMGemmKernel:
                 )
             for c4 in cutlass.range_constexpr(blk // 4):
                 c = j * (blk // 4) + c4
-                if cutlass.const_expr(S == 1):
+                if cutlass.const_expr(self.packed_output):
+                    for pair in cutlass.range_constexpr(2):
+                        row = 4 * c + 2 * pair + (q & 1)
+                        addr = out_gmem + Int64(row) * row_stride + Int64(q & ~1) * 2
+                        _store_output_pair(
+                            addr,
+                            byte_order,
+                            Int32(row < m),
+                            rAcc[4 * c4 + 2 * pair],
+                            rAcc[4 * c4 + 2 * pair + 1],
+                        )
+                elif cutlass.const_expr(S == 1):
                     if 4 * c < m:
                         for v in cutlass.range_constexpr(4):
                             _sts_u16(
@@ -2199,7 +2464,7 @@ class Mxfp8MidMGemmKernel:
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(storage.tmem_free)
 
-        if cutlass.const_expr(S == 1):
+        if cutlass.const_expr(S == 1 and not self.packed_output):
             cute.arch.barrier(barrier_id=_EPI_BARRIER_ID, number_of_threads=MMA_M)
             if cutlass.const_expr(self.ar_push != 0):
                 self._push_staged_rows(
@@ -2210,8 +2475,12 @@ class Mxfp8MidMGemmKernel:
                     t = p >> 4
                     col = (p & 15) * 16
                     w0, w1, w2, w3 = _lds_v4_b32(out_base + t * (MMA_M * 2) + col)
-                    _stg_v4_b32(out_gmem + Int64(t) * row_stride + col, w0, w1, w2, w3)
-        else:
+                    if cutlass.const_expr(self.rows_per_owner):
+                        address = self._owner_address(mOut.iterator, m_off + t, n_tile, col)
+                    else:
+                        address = out_gmem + Int64(t) * row_stride + col
+                    _stg_v4_b32(address, w0, w1, w2, w3)
+        elif cutlass.const_expr(S > 1):
             active = (m + 3) >> 2
             my_chunks = Int32(0)
             if active > rank:
@@ -2263,6 +2532,14 @@ class Mxfp8MidMGemmKernel:
                             _stg_v4_b32(out_gmem + Int64(t) * row_stride + col, w0, w1, w2, w3)
 
     @cute.jit
+    def _owner_address(self, destinations, token: Int32, tile: Int32, column_bytes: Int32):
+        # Each peer consumes all four projections for its own rows.
+        owner = token // self.rows_per_owner
+        local_row = token % self.rows_per_owner
+        base = cute.arch.load(destinations + owner, Int64)
+        return base + Int64(local_row * self.n * 2 + tile * MMA_M * 2 + column_bytes)
+
+    @cute.jit
     def _push_staged_rows(
         self,
         stage_base,
@@ -2304,6 +2581,458 @@ class Mxfp8MidMGemmKernel:
 
 Mxfp8MidMGemmKernel.kernel.set_name_prefix(
     Mxfp8MidMGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
+class Mxfp8MidPersistentGemmKernel:
+    """Persistent SM103 mid-M MXFP8 GEMM (``split_k == 1``, ``m_tiles == 1``, ``packed_output``).
+
+    Launches ``min(tactic.persistent_sms, n_tiles)`` CTAs that stride over N-tiles while keeping
+    the weight/activation TMA rings and TMEM allocation hot across wave boundaries. Produces
+    bit-identical outputs to :class:`Mxfp8MidMGemmKernel`.
+    """
+
+    _B_WARP = 2
+    _EPI_WARP0 = 4
+    _THREADS = 256
+
+    def __init__(self, n: int, k: int, tactic: Mxfp8MidMTactic, use_pdl: bool):
+        validate_mid_tactic(n, k, tactic)
+        if (
+            tactic.split_k != 1
+            or tactic.m_tiles != 1
+            or not tactic.packed_output
+            or n % MMA_M != 0
+            or tactic.persistent_sms < 1
+        ):
+            raise ValueError(f"invalid persistent mid-M tactic {tactic} for N={n}, K={k}")
+        self.n = n
+        self.k = k
+        self.mma_n = tactic.mma_n
+        self.kt_total = k // CTA_K
+        self.a_stages = min(tactic.a_stages, self.kt_total)
+        self.b_stages = min(tactic.b_stages, self.kt_total)
+        self.n_tiles = n // MMA_M
+        self.num_sms = min(tactic.persistent_sms, self.n_tiles)
+        self.use_pdl = use_pdl
+        self.weight_panels = tactic.weight_panels
+        self.mma_tiler = (MMA_M, self.mma_n, CTA_K)
+        self.a_stage_bytes = MMA_M * CTA_K
+        self.b_stage_bytes = self.mma_n * CTA_K
+        self.sf_blocks = _sf_blocks(self.mma_n)
+        self.sfb_stage_bytes = self.sf_blocks * 512
+        self.blk = 32 if self.mma_n % 32 == 0 else 16
+        cols = self.mma_n + 2 * _SF_TMEM_COLS
+        self.tmem_cols = 1 << (cols - 1).bit_length()
+
+    @cute.jit
+    def __call__(
+        self,
+        w_ptr: cute.Pointer,
+        xq_ptr: cute.Pointer,
+        xs_ptr: cute.Pointer,
+        ws_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        m: Int32,
+        stream: cuda.CUstream,
+    ):
+        n, k = self.n, self.k
+        if cutlass.const_expr(self.weight_panels):
+            mW = cute.make_tensor(
+                w_ptr,
+                cute.make_layout(
+                    (MMA_M, CTA_K, self.n_tiles * self.kt_total),
+                    stride=(CTA_K, 1, MMA_M * CTA_K),
+                ),
+            )
+        else:
+            mW = cute.make_tensor(w_ptr, cute.make_layout((n, k, 1), stride=(k, 1, n * k)))
+        mXq = cute.make_tensor(xq_ptr, cute.make_layout((m, k, 1), stride=(k, 1, m * k)))
+        mWS = cute.make_tensor(ws_ptr, cute.make_layout((self.n_tiles * self.kt_total * 512,)))
+        mOut = cute.make_tensor(out_ptr, cute.make_layout((m, n), stride=(n, 1)))
+
+        tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E4M3FN,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            cutlass.Float8E8M0FNU,
+            SF_VEC,
+            tcgen05.CtaGroup.ONE,
+            (MMA_M, self.mma_n),
+        )
+        a_layout = sm100_utils.make_smem_layout_a(
+            tiled_mma, self.mma_tiler, cutlass.Float8E4M3FN, self.a_stages
+        )
+        b_layout = sm100_utils.make_smem_layout_b(
+            tiled_mma, self.mma_tiler, cutlass.Float8E4M3FN, self.b_stages
+        )
+        sfa_layout = blockscaled_utils.make_smem_layout_sfa(
+            tiled_mma, self.mma_tiler, SF_VEC, self.a_stages
+        )
+        sfb_layout = blockscaled_utils.make_smem_layout_sfb(
+            tiled_mma, self.mma_tiler, SF_VEC, self.b_stages
+        )
+        cluster_layout_vmnk = cute.tiled_divide(
+            cute.make_layout((1, 1, 1)), (tiled_mma.thr_id.shape,)
+        )
+        tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
+            cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE),
+            mW,
+            cute.slice_(a_layout, (None, None, None, 0)),
+            self.mma_tiler,
+            tiled_mma,
+            cluster_layout_vmnk.shape,
+        )
+        tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
+            cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE),
+            mXq,
+            cute.slice_(b_layout, (None, None, None, 0)),
+            self.mma_tiler,
+            tiled_mma,
+            cluster_layout_vmnk.shape,
+        )
+
+        @cute.struct
+        class SharedStorage:
+            a_full: cute.struct.MemRange[cutlass.Int64, self.a_stages]
+            a_empty: cute.struct.MemRange[cutlass.Int64, self.a_stages]
+            b_full: cute.struct.MemRange[cutlass.Int64, self.b_stages]
+            b_empty: cute.struct.MemRange[cutlass.Int64, self.b_stages]
+            acc_full: cutlass.Int64
+            acc_empty: cutlass.Int64
+            tmem_ready: cutlass.Int64
+            tmem_free: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
+            sA: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float8E4M3FN, cute.cosize(a_layout.outer)], 1024
+            ]
+            sB: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float8E4M3FN, cute.cosize(b_layout.outer)], 1024
+            ]
+            sSFA: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float8E8M0FNU, cute.cosize(sfa_layout)], 128
+            ]
+            sSFB: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float8E8M0FNU, cute.cosize(sfb_layout)], 128
+            ]
+
+        self.shared_storage = SharedStorage
+        self.kernel(
+            tiled_mma,
+            tma_atom_a,
+            tma_tensor_a,
+            tma_atom_b,
+            tma_tensor_b,
+            xs_ptr,
+            mWS,
+            mOut,
+            m,
+            a_layout,
+            b_layout,
+            sfa_layout,
+            sfb_layout,
+        ).launch(
+            grid=(self.num_sms, 1, 1),
+            block=(self._THREADS, 1, 1),
+            cluster=(1, 1, 1),
+            smem=self.shared_storage.size_in_bytes(),
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        tiled_mma: cute.TiledMma,
+        tma_atom_a: cute.CopyAtom,
+        mA: cute.Tensor,
+        tma_atom_b: cute.CopyAtom,
+        mB: cute.Tensor,
+        xs_ptr: cute.Pointer,
+        mWS: cute.Tensor,
+        mOut: cute.Tensor,
+        m: Int32,
+        a_layout: cute.ComposedLayout,
+        b_layout: cute.ComposedLayout,
+        sfa_layout: cute.Layout,
+        sfb_layout: cute.Layout,
+    ):
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        storage = utils.SmemAllocator().allocate(self.shared_storage)
+        a_full = storage.a_full.data_ptr()
+        a_empty = storage.a_empty.data_ptr()
+        b_full = storage.b_full.data_ptr()
+        b_empty = storage.b_empty.data_ptr()
+
+        if warp_idx == _TMA_WARP:
+            cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_b)
+            with cute.arch.elect_one():
+                for i in cutlass.range_constexpr(self.a_stages):
+                    cute.arch.mbarrier_init(a_full + i, 1)
+                    cute.arch.mbarrier_init(a_empty + i, 1)
+                for i in cutlass.range_constexpr(self.b_stages):
+                    cute.arch.mbarrier_init(b_full + i, 1)
+                    cute.arch.mbarrier_init(b_empty + i, 1)
+                cute.arch.mbarrier_init(storage.acc_full, 1)
+                cute.arch.mbarrier_init(storage.acc_empty, 4)
+                cute.arch.mbarrier_init(storage.tmem_ready, 1)
+                cute.arch.mbarrier_init(storage.tmem_free, 4)
+        cute.arch.mbarrier_init_fence()
+        cute.arch.barrier()
+
+        nt_step = Int32(self.num_sms)
+        if warp_idx == _TMA_WARP:
+            if cutlass.const_expr(self.use_pdl):
+                _griddepcontrol_launch_dependents()
+            sA = storage.sA.get_tensor(a_layout.outer, swizzle=a_layout.inner)
+            gA = cute.local_tile(
+                mA, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
+            )
+            tAsA, tAgA = cpasync.tma_partition(
+                tma_atom_a,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sA, 0, 3),
+                cute.group_modes(tiled_mma.get_slice(0).partition_A(gA), 0, 3),
+            )
+            sfa_dst = storage.sSFA.data_ptr().toint()
+            ws_base = mWS.iterator.toint()
+            step = Int32(0)
+            nt = bidx
+            while nt < self.n_tiles:
+                for kt in cutlass.range(self.kt_total, unroll=1):
+                    stage = step % self.a_stages
+                    if step >= self.a_stages:
+                        cute.arch.mbarrier_wait(a_empty + stage, ((step // self.a_stages) & 1) ^ 1)
+                    tl_idx = nt * self.kt_total + kt
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            a_full + stage, self.a_stage_bytes + 512
+                        )
+                        _bulk_load_g2s(
+                            sfa_dst + stage * 512,
+                            ws_base + Int64(tl_idx) * 512,
+                            512,
+                            (a_full + stage).toint(),
+                        )
+                    if cutlass.const_expr(self.weight_panels):
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA[(None, 0, 0, tl_idx)],
+                            tAsA[(None, stage)],
+                            tma_bar_ptr=a_full + stage,
+                            cache_policy=Int64(_EVICT_FIRST),
+                        )
+                    else:
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA[(None, nt, kt, 0)],
+                            tAsA[(None, stage)],
+                            tma_bar_ptr=a_full + stage,
+                            cache_policy=Int64(_EVICT_FIRST),
+                        )
+                    step = step + 1
+                nt = nt + nt_step
+
+        elif warp_idx == self._B_WARP:
+            if cutlass.const_expr(self.use_pdl):
+                _griddepcontrol_wait()
+            sB = storage.sB.get_tensor(b_layout.outer, swizzle=b_layout.inner)
+            gB = cute.local_tile(
+                mB, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None)
+            )
+            tBsB, tBgB = cpasync.tma_partition(
+                tma_atom_b,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sB, 0, 3),
+                cute.group_modes(tiled_mma.get_slice(0).partition_B(gB), 0, 3),
+            )
+            sfb_base = storage.sSFB.data_ptr().toint()
+            xs_base = xs_ptr.toint()
+            step = Int32(0)
+            nt = bidx
+            while nt < self.n_tiles:
+                for kt in cutlass.range(self.kt_total, unroll=1):
+                    stage = step % self.b_stages
+                    if step >= self.b_stages:
+                        cute.arch.mbarrier_wait(b_empty + stage, ((step // self.b_stages) & 1) ^ 1)
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            b_full + stage, self.b_stage_bytes + self.sfb_stage_bytes
+                        )
+                        _bulk_load_g2s(
+                            sfb_base + stage * self.sfb_stage_bytes,
+                            xs_base + Int64(kt * self.sf_blocks) * 512,
+                            self.sfb_stage_bytes,
+                            (b_full + stage).toint(),
+                        )
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB[(None, 0, kt, 0)],
+                        tBsB[(None, stage)],
+                        tma_bar_ptr=b_full + stage,
+                    )
+                    step = step + 1
+                nt = nt + nt_step
+
+        elif warp_idx == _MMA_WARP:
+            cute.arch.alloc_tmem(self.tmem_cols, storage.tmem_holding_buf)
+            cute.arch.relinquish_tmem_alloc_permit()
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive(storage.tmem_ready)
+            acc_tmem_ptr = cute.arch.retrieve_tmem_ptr(
+                cutlass.Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding_buf
+            )
+            acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
+            tCtAcc = cute.make_tensor(acc_tmem_ptr, tiled_mma.make_fragment_C(acc_shape).layout)
+            tCtSFA = cute.make_tensor(
+                cute.recast_ptr(acc_tmem_ptr + self.mma_n, dtype=cutlass.Float8E8M0FNU),
+                blockscaled_utils.make_tmem_layout_sfa(
+                    tiled_mma,
+                    self.mma_tiler,
+                    SF_VEC,
+                    cute.slice_(sfa_layout, (None, None, None, 0)),
+                ),
+            )
+            tCtSFB = cute.make_tensor(
+                cute.recast_ptr(
+                    acc_tmem_ptr + self.mma_n + _SF_TMEM_COLS, dtype=cutlass.Float8E8M0FNU
+                ),
+                blockscaled_utils.make_tmem_layout_sfb(
+                    tiled_mma,
+                    self.mma_tiler,
+                    SF_VEC,
+                    cute.slice_(sfb_layout, (None, None, None, 0)),
+                ),
+            )
+            s2t_sfa, tCsSFA_s2t, tCtSFA_s2t = _s2t_partition_sf(
+                storage.sSFA.get_tensor(sfa_layout), tCtSFA
+            )
+            s2t_sfb, tCsSFB_s2t, tCtSFB_s2t = _s2t_partition_sf(
+                storage.sSFB.get_tensor(sfb_layout), tCtSFB
+            )
+            sA = storage.sA.get_tensor(a_layout.outer, swizzle=a_layout.inner)
+            sB = storage.sB.get_tensor(b_layout.outer, swizzle=b_layout.inner)
+            tCrA = tiled_mma.make_fragment_A(sA)
+            tCrB = tiled_mma.make_fragment_B(sB)
+            num_kphases = cute.size(tCrA, mode=[2])
+
+            step = Int32(0)
+            seg = Int32(0)
+            nt = bidx
+            while nt < self.n_tiles:
+                if seg >= 1:
+                    cute.arch.mbarrier_wait(storage.acc_empty, (seg & 1) ^ 1)
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                for kt in cutlass.range(self.kt_total, unroll=1):
+                    a_stage = step % self.a_stages
+                    b_stage = step % self.b_stages
+                    cute.arch.mbarrier_wait(a_full + a_stage, (step // self.a_stages) & 1)
+                    cute.arch.mbarrier_wait(b_full + b_stage, (step // self.b_stages) & 1)
+                    cute.copy(s2t_sfa, tCsSFA_s2t[(None, None, None, None, a_stage)], tCtSFA_s2t)
+                    cute.copy(s2t_sfb, tCsSFB_s2t[(None, None, None, None, b_stage)], tCtSFB_s2t)
+                    for kp in cutlass.range_constexpr(num_kphases):
+                        tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                        tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                        cute.gemm(
+                            tiled_mma,
+                            tCtAcc,
+                            tCrA[(None, None, kp, a_stage)],
+                            tCrB[(None, None, kp, b_stage)],
+                            tCtAcc,
+                        )
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(a_empty + a_stage)
+                        tcgen05.commit(b_empty + b_stage)
+                    step = step + 1
+                with cute.arch.elect_one():
+                    tcgen05.commit(storage.acc_full)
+                seg = seg + 1
+                nt = nt + nt_step
+
+            cute.arch.mbarrier_wait(storage.tmem_free, 0)
+            cute.arch.dealloc_tmem(acc_tmem_ptr, self.tmem_cols)
+
+        elif warp_idx >= self._EPI_WARP0:
+            q = tidx - 32 * self._EPI_WARP0
+            if cutlass.const_expr(self.use_pdl):
+                _griddepcontrol_wait()
+            cute.arch.mbarrier_wait(storage.tmem_ready, 0)
+            acc_tmem_ptr = cute.arch.retrieve_tmem_ptr(
+                cutlass.Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding_buf
+            )
+            acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
+            tAcc = cute.make_tensor(acc_tmem_ptr, tiled_mma.make_fragment_C(acc_shape).layout)[
+                ((None, None), 0, 0)
+            ]
+            cAcc = cute.make_identity_tensor((MMA_M, self.mma_n))
+            blk = self.blk
+            tiled_t2r = tcgen05.make_tmem_copy(
+                cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(blk)), cutlass.Float32),
+                cute.local_tile(tAcc, (MMA_M, blk), (0, 0)),
+            )
+            thr_t2r = tiled_t2r.get_slice(q)
+            nblk = self.mma_n // blk
+            tTR_cAcc0 = thr_t2r.partition_D(cute.local_tile(cAcc, (MMA_M, blk), (0, 0)))
+            rBuf = [cute.make_rmem_tensor(tTR_cAcc0.shape, cutlass.Float32) for _ in range(2)]
+            byte_order = Int32(0x5410)
+            if (q & 1) != 0:
+                byte_order = Int32(0x3276)
+            row_stride = Int64(self.n * 2)
+            out_base = mOut.iterator.toint()
+            seg = Int32(0)
+            nt = bidx
+            while nt < self.n_tiles:
+                cute.arch.mbarrier_wait(storage.acc_full, seg & 1)
+                out_gmem = out_base + Int64(nt * MMA_M * 2)
+                cute.copy(
+                    tiled_t2r,
+                    thr_t2r.partition_S(cute.local_tile(tAcc, (MMA_M, blk), (0, 0))),
+                    rBuf[0],
+                )
+                for j in cutlass.range_constexpr(nblk):
+                    cute.arch.fence_view_async_tmem_load()
+                    rAcc = rBuf[j % 2]
+                    if cutlass.const_expr(j + 1 < nblk):
+                        cute.copy(
+                            tiled_t2r,
+                            thr_t2r.partition_S(cute.local_tile(tAcc, (MMA_M, blk), (0, j + 1))),
+                            rBuf[(j + 1) % 2],
+                        )
+                    for c4 in cutlass.range_constexpr(blk // 4):
+                        c = j * (blk // 4) + c4
+                        for pair in cutlass.range_constexpr(2):
+                            row = 4 * c + 2 * pair + (q & 1)
+                            addr = out_gmem + Int64(row) * row_stride + Int64(q & ~1) * 2
+                            _store_output_pair(
+                                addr,
+                                byte_order,
+                                Int32(row < m),
+                                rAcc[4 * c4 + 2 * pair],
+                                rAcc[4 * c4 + 2 * pair + 1],
+                            )
+                cute.arch.sync_warp()
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive(storage.acc_empty)
+                seg = seg + 1
+                nt = nt + nt_step
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive(storage.tmem_free)
+
+
+Mxfp8MidPersistentGemmKernel.kernel.set_name_prefix(
+    Mxfp8MidPersistentGemmKernel.__name__,
     remove_cutlass_symbol=True,
     keep_mangled_name=False,
 )
@@ -2411,9 +3140,21 @@ def _heuristic_split(n: int, k: int) -> int:
     return max(1, min(16, kt_total, target))
 
 
-@functools.cache
-def select_lowm_tactic(m: int, n: int, k: int) -> Union[Mxfp8LowMTactic, Mxfp8MidMTactic]:
+def select_lowm_tactic(
+    m: int, n: int, k: int, *, device_index: int | None = None
+) -> Union[Mxfp8LowMTactic, Mxfp8MidMTactic]:
     """Select the SM103 tactic for BF16-input MXFP8 GEMM ``[m, k] @ [n, k]^T``."""
+    paired = (
+        (n, k) == (49152, 7168)
+        and 192 < m <= 240
+        and (device_index is not None or torch.cuda.is_available())
+        and is_full_sm103(torch.cuda.current_device() if device_index is None else device_index)
+    )
+    return _lowm_tactic(m, n, k, paired)
+
+
+@functools.cache
+def _lowm_tactic(m: int, n: int, k: int, paired: bool) -> Union[Mxfp8LowMTactic, Mxfp8MidMTactic]:
     # TP16 shapes
     if (n, k) == (3072, 7168):
         if m <= 32:
@@ -2470,7 +3211,10 @@ def select_lowm_tactic(m: int, n: int, k: int) -> Union[Mxfp8LowMTactic, Mxfp8Mi
     if (n, k) == (49152, 7168):
         if m <= 32:
             return _build_low_tactic(m, n, k, 1)
-        return _build_mid_tactic(m, n, k, 1)
+        tactic = _build_mid_tactic(m, n, k, 1)
+        if 108 <= m <= 240:
+            return dataclasses.replace(tactic, packed_output=True, paired_ctas=paired)
+        return tactic
     if (n, k) == (7168, 12288):
         if m <= 32:
             return _build_low_tactic(m, n, k, 2)
@@ -2506,6 +3250,27 @@ def select_lowm_tactic(m: int, n: int, k: int) -> Union[Mxfp8LowMTactic, Mxfp8Mi
 
 
 @functools.cache
+def select_shared_verify_tactic(
+    m: int, n: int, k: int
+) -> Optional[Union[Mxfp8LowMTactic, Mxfp8MidMTactic]]:
+    """Shorten the load pipelines of shared experts running beside the DEP32 routed experts."""
+    if m not in range(18, 61, 6) or (n, k) not in ((12288, 7168), (7168, 6144)):
+        return None
+    if m <= 32 and n == 12288:
+        return None
+    tactic = _lowm_tactic(m, n, k, False)
+    return dataclasses.replace(tactic, a_stages=3, b_stages=4 if m <= 32 else 2)
+
+
+@functools.cache
+def select_shared_verify_preq_tactic(m: int, n: int, k: int) -> Optional[Mxfp8LowMTactic]:
+    """Short three-stage prequantized down-projection tactic for narrow DEP shared verify."""
+    if m not in range(18, 61, 6) or (n, k) != (7168, 6144):
+        return None
+    return _build_low_tactic(m, n, k, 2, a_stages=3, preq=True)
+
+
+@functools.cache
 def select_preq_tactic(m: int, n: int, k: int) -> Union[Mxfp8LowMTactic, Mxfp8MidMTactic]:
     """Select the SM103 tactic for prequantized R128c4 MXFP8 GEMM ``[m, k] @ [n, k]^T``."""
     if (n, k) in ((7168, 256), (7168, 384), (7168, 768)):
@@ -2518,7 +3283,7 @@ def select_preq_tactic(m: int, n: int, k: int) -> Union[Mxfp8LowMTactic, Mxfp8Mi
         if m <= 160:
             return _build_mid_tactic(m, n, k, 2)
         return _build_mid_tactic(m, n, k, 1, mma_n=128, m_tiles=2)
-    base = select_lowm_tactic(m, n, k)
+    base = _lowm_tactic(m, n, k, False)
     if isinstance(base, Mxfp8LowMTactic):
         return _build_low_tactic(m, n, k, base.split_k, preq=True)
     return base
@@ -2611,8 +3376,32 @@ def _compiled_mid_quant(k: int, sf_blocks: int, use_pdl: bool):
 
 
 @functools.cache
-def _compiled_mid_kernel(n: int, k: int, tactic: Mxfp8MidMTactic, use_pdl: bool, act_r128c4: bool):
-    kernel = Mxfp8MidMGemmKernel(n, k, tactic, use_pdl, act_r128c4=act_r128c4)
+def _compiled_mid_kernel(
+    n: int,
+    k: int,
+    tactic: Mxfp8MidMTactic,
+    use_pdl: bool,
+    act_r128c4: bool,
+    rows_per_owner: int = 0,
+):
+    if tactic.paired_ctas and use_pdl and not act_r128c4 and not tactic.weight_panels:
+        from .mxfp8_qkvg_paired import Mxfp8QkvgPairedGemmKernel
+
+        kernel = Mxfp8QkvgPairedGemmKernel(n, k, tactic.mma_n, use_pdl)
+    elif (
+        tactic.persistent_sms > 0
+        and not act_r128c4
+        and rows_per_owner == 0
+        and tactic.split_k == 1
+        and tactic.m_tiles == 1
+        and tactic.packed_output
+        and n % MMA_M == 0
+    ):
+        kernel = Mxfp8MidPersistentGemmKernel(n, k, tactic, use_pdl)
+    else:
+        kernel = Mxfp8MidMGemmKernel(
+            n, k, tactic, use_pdl, act_r128c4=act_r128c4, rows_per_owner=rows_per_owner
+        )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     return cute.compile(
         kernel,
@@ -2620,7 +3409,7 @@ def _compiled_mid_kernel(n: int, k: int, tactic: Mxfp8MidMTactic, use_pdl: bool,
         _dummy_ptr(cutlass.Float8E4M3FN),
         _dummy_ptr(cutlass.Uint8),
         _dummy_ptr(cutlass.Uint8),
-        _dummy_ptr(cutlass.BFloat16),
+        _dummy_ptr(Int64 if rows_per_owner else cutlass.BFloat16),
         Int32(1),
         stream,
     )
@@ -2682,16 +3471,23 @@ def _check_weight_and_scale(w: torch.Tensor, w_sf_r128: torch.Tensor) -> Tuple[i
 #: (N, K) of the weights the low-M checks saw while recording (ops/common/jit_prewarm), else None.
 _RECORDED_LOWM: Optional[set] = None
 _RECORDED_PREQ: Optional[set] = None
+_RECORDED_PANELS: set[tuple[int, int]] | None = None
+
+
+def recorded_panel_shapes() -> set[tuple[int, int]]:
+    """Return the weight layouts packed during load for JIT prewarm."""
+    return set(_RECORDED_PANELS or ())
 
 
 def record_lowm_shapes(on: bool) -> None:
     """Start (keeping what is recorded) or stop recording the (N, K) the low-M checks see."""
-    global _RECORDED_LOWM, _RECORDED_PREQ
+    global _RECORDED_LOWM, _RECORDED_PREQ, _RECORDED_PANELS
     if on:
+        _RECORDED_PANELS = set() if _RECORDED_PANELS is None else _RECORDED_PANELS
         _RECORDED_LOWM = set() if _RECORDED_LOWM is None else _RECORDED_LOWM
         _RECORDED_PREQ = set() if _RECORDED_PREQ is None else _RECORDED_PREQ
     else:
-        _RECORDED_LOWM = _RECORDED_PREQ = None
+        _RECORDED_LOWM = _RECORDED_PREQ = _RECORDED_PANELS = None
 
 
 def recorded_lowm_shapes() -> Tuple[set, set]:
@@ -2786,6 +3582,74 @@ def can_mxfp8_ar_push(x: torch.Tensor, w: torch.Tensor, w_sf_r128: torch.Tensor)
     return select_ar_push_tactic(x.shape[0], w.shape[0], w.shape[1]) is not None
 
 
+def _launch_mid_gemm(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_sf_r128: torch.Tensor,
+    out: torch.Tensor,
+    tactic: Mxfp8MidMTactic,
+    pdl: bool,
+    stream: cuda.CUstream,
+    rows_per_owner: int = 0,
+) -> None:
+    m, k = x.shape
+    n = w.shape[0]
+    sf_total = _sf_blocks(tactic.mma_n) * tactic.m_tiles
+    xq = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    xs = torch.empty((k // CTA_K) * sf_total * 512, dtype=torch.uint8, device=x.device)
+    _compiled_mid_quant(k, sf_total, pdl)(
+        _gmem_ptr(cutlass.BFloat16, x),
+        _gmem_ptr(cutlass.Float8E4M3FN, xq),
+        _gmem_ptr(cutlass.Uint8, xs),
+        Int32(m),
+        stream,
+    )
+    compiled = (
+        _compiled_mid_kernel(n, k, tactic, pdl, False, rows_per_owner)
+        if rows_per_owner
+        else _compiled_mid_kernel(n, k, tactic, pdl, False)
+    )
+    compiled(
+        _gmem_ptr(cutlass.Float8E4M3FN, w),
+        _gmem_ptr(cutlass.Float8E4M3FN, xq),
+        _gmem_ptr(cutlass.Uint8, xs),
+        _gmem_ptr(cutlass.Uint8, w_sf_r128),
+        _gmem_ptr(Int64 if rows_per_owner else cutlass.BFloat16, out),
+        Int32(m),
+        stream,
+    )
+
+
+def project_qkvg_to_row_owners(
+    x: torch.Tensor, w: torch.Tensor, w_sf_r128: torch.Tensor, owner_ptrs: torch.Tensor
+) -> None:
+    """Write a complete Q, K, V or gate projection to each peer's local token rows."""
+    m, k = x.shape
+    n, _ = _check_weight_and_scale(w, w_sf_r128)
+    if (
+        (n, k) != (12288, 7168)
+        or w.shape[1] != k
+        or m % 24
+        or not 96 <= m <= 240
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.data_ptr() % 16
+        or owner_ptrs.dtype != torch.int64
+        or owner_ptrs.shape != (4,)
+        or not owner_ptrs.is_contiguous()
+        or owner_ptrs.device != x.device
+        or owner_ptrs.data_ptr() % 16
+    ):
+        raise ValueError("invalid four-peer QKVG projection operands")
+    tactic = select_lowm_tactic(m, n, k, device_index=x.get_device())
+    if is_weight_panels(w):
+        tactic = panel_tactic(tactic, n, k)
+    assert isinstance(tactic, Mxfp8MidMTactic) and tactic.split_k == 1
+    assert not tactic.paired_ctas and not tactic.packed_output
+    stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+    _launch_mid_gemm(x, w, w_sf_r128, owner_ptrs, tactic, True, stream, m // 4)
+
+
 def run_mxfp8_lowm_gemm(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -2807,7 +3671,13 @@ def run_mxfp8_lowm_gemm(
     elif out.dtype != torch.bfloat16 or tuple(out.shape) != (m, n) or not out.is_contiguous():
         raise ValueError(f"out must be contiguous BF16 ({m}, {n})")
     if tactic is None:
-        tactic = select_lowm_tactic(m, n, k)
+        tactic = select_lowm_tactic(m, n, k, device_index=x.get_device())
+    elif isinstance(tactic, Mxfp8MidMTactic) and tactic.paired_ctas:
+        # Explicit single-CTA stage or split choices retain their requested pipeline.
+        if tactic != select_lowm_tactic(m, n, k, device_index=x.get_device()):
+            tactic = dataclasses.replace(tactic, paired_ctas=False)
+    if is_weight_panels(w):
+        tactic = panel_tactic(tactic, n, k)
     pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
     stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     if isinstance(tactic, Mxfp8MidMTactic):
@@ -2815,25 +3685,7 @@ def run_mxfp8_lowm_gemm(
             raise ValueError(f"M={m} exceeds {tactic.mma_n} * {tactic.m_tiles}")
         if tactic.m_tiles > 1 and m <= (tactic.m_tiles - 1) * tactic.mma_n:
             raise ValueError(f"M={m} too small for m_tiles={tactic.m_tiles}, mma_n={tactic.mma_n}")
-        sf_total = _sf_blocks(tactic.mma_n) * tactic.m_tiles
-        xq = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
-        xs = torch.empty((k // CTA_K) * sf_total * 512, dtype=torch.uint8, device=x.device)
-        _compiled_mid_quant(k, sf_total, pdl)(
-            _gmem_ptr(cutlass.BFloat16, x),
-            _gmem_ptr(cutlass.Float8E4M3FN, xq),
-            _gmem_ptr(cutlass.Uint8, xs),
-            Int32(m),
-            stream,
-        )
-        _compiled_mid_kernel(n, k, tactic, pdl, False)(
-            _gmem_ptr(cutlass.Float8E4M3FN, w),
-            _gmem_ptr(cutlass.Float8E4M3FN, xq),
-            _gmem_ptr(cutlass.Uint8, xs),
-            _gmem_ptr(cutlass.Uint8, w_sf_r128),
-            _gmem_ptr(cutlass.BFloat16, out),
-            Int32(m),
-            stream,
-        )
+        _launch_mid_gemm(x, w, w_sf_r128, out, tactic, pdl, stream)
         return out
     if m > tactic.mma_n:
         raise ValueError(f"M={m} exceeds tactic.mma_n={tactic.mma_n}")
@@ -2868,6 +3720,8 @@ def run_mxfp8_lowm_prequantized(
     ):
         raise ValueError("xq must be a contiguous 16B-aligned float8_e4m3fn [M, K] tensor")
     n, k = _check_weight_and_scale(w, w_sf_r128)
+    if _RECORDED_PREQ is not None:
+        _RECORDED_PREQ.add((int(n), int(k)))
     m = xq.shape[0]
     if xq.shape[1] != k or not 1 <= m <= MAX_M:
         raise ValueError(f"invalid xq shape {tuple(xq.shape)} for weight ({n}, {k})")
@@ -2885,6 +3739,8 @@ def run_mxfp8_lowm_prequantized(
         raise ValueError(f"out must be contiguous BF16 ({m}, {n})")
     if tactic is None:
         tactic = select_preq_tactic(m, n, k)
+    if is_weight_panels(w):
+        tactic = panel_tactic(tactic, n, k)
     pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
     stream = cuda.CUstream(torch.cuda.current_stream(xq.device).cuda_stream)
     if isinstance(tactic, Mxfp8MidMTactic):

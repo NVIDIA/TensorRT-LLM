@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FP32 DEP24 router with seven consecutive 1,024-channel contractions."""
+"""FP32 DEP24 router with consecutive checkpoint-width K contractions."""
 
 import torch
 import torch.nn.functional as F
@@ -14,23 +14,27 @@ class Dep24SplitRouter(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS = tuple(
         Cell(why=f"DEP24 verify {m} rows", spec=dict(rows=m, hidden=7168, experts=896))
-        for m in (180, 192)
+        for m in range(150, 193, 6)
     )
-    note = "The seven FP32 partials use the caller's per-launch expert scratch before staging."
+    note = "FP32 partials use the caller's per-launch expert scratch before staging."
 
     @staticmethod
     def scratch_bytes(rows: int) -> int:
-        return 7 * rows * 896 * 4
+        return (2 if rows <= 156 else 7) * rows * 896 * 4
 
     def __call__(
         self, x: torch.Tensor, weight: torch.Tensor, scratch: torch.Tensor
     ) -> torch.Tensor:
         m = x.shape[0]
-        assert m in (180, 192)
-        partials = scratch[: Dep24SplitRouter.scratch_bytes(m)].view(torch.float32).view(7, m, 896)
+        assert m in range(150, 193, 6)
+        parts = 2 if m <= 156 else 7
+        k = 7168 // parts
+        partials = (
+            scratch[: Dep24SplitRouter.scratch_bytes(m)].view(torch.float32).view(parts, m, 896)
+        )
         torch.bmm(
-            x.view(m, 7, 1024).transpose(0, 1),
-            weight.view(896, 7, 1024).permute(1, 2, 0),
+            x.view(m, parts, k).transpose(0, 1),
+            weight.view(896, parts, k).permute(1, 2, 0),
             out=partials,
         )
         return sum_router_partials(partials)
@@ -46,7 +50,7 @@ class Dep24SplitRouter(OpWrapper):
             and not torch.are_deterministic_algorithms_enabled()
             and not torch.is_autocast_enabled("cuda")
         )
-        assert x.ndim == 2 and x.shape[0] in (180, 192) and x.shape[1] == 7168
+        assert x.ndim == 2 and x.shape[0] in range(150, 193, 6) and x.shape[1] == 7168
         assert weight.shape == (896, 7168) and x.dtype == weight.dtype == torch.float32
         assert x.is_cuda and x.device == weight.device == scratch.device
         need = Dep24SplitRouter.scratch_bytes(x.shape[0])

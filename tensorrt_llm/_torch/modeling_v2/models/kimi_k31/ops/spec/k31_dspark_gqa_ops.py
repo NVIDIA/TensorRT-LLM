@@ -41,6 +41,7 @@ from ...kernels.spec.k31_dspark_swa_attn import (
     reference_dspark_swa_attn,
     resolve_swa_tactic,
 )
+from ..gemm.grouped_bf16_linear import k31_grouped_bf16_linear
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.distributed import AllReduce
@@ -164,6 +165,7 @@ def k31_dspark_linear_ar_add_rmsnorm(
     all_reduce: Optional["AllReduce"] = None,
     *,
     bias: Optional[torch.Tensor] = None,
+    group_output: bool = False,
     push_allreduce: Optional[
         Callable[[torch.Tensor, torch.Tensor, "AllReduce"], torch.Tensor]
     ] = None,
@@ -190,7 +192,8 @@ def k31_dspark_linear_ar_add_rmsnorm(
 
     Serves all 10 Qwen3 GQA DSpark row-parallel sublayers (5 ``o_proj`` + 5 ``down_proj``):
 
-    - ``tp_size <= 1`` (or ``all_reduce is None``): ``F.linear`` + fused ``add_rmsnorm``.
+    - ``tp_size <= 1`` (or ``all_reduce is None``): local projection and fused ``add_rmsnorm``.
+      At 100, 105 and 110 draft tokens on SM103, the BF16 down projection groups output columns.
     - ``M <= push_max_m`` (default ``192``), ``bias is None``, and ``push_add_rmsnorm`` serves:
       2-kernel push GEMM + fused Lamport finish / residual add / RMSNorm.
     - ``M <= push_max_m`` (default ``192``), ``bias is None``, and ``push_serves(x, weight,
@@ -207,6 +210,7 @@ def k31_dspark_linear_ar_add_rmsnorm(
         eps: RMSNorm epsilon.
         all_reduce: Optional engine ``AllReduce`` module for the drafter's TP group.
         bias: Optional ``[N]`` projection bias (applied once across ranks).
+        group_output: Allow 128-column groups for the DEP28 k5 output projections.
         push_allreduce: Optional target-provided push GEMM + Lamport finish callable
             (``oproj_allreduce_push``).
         push_serves: Optional target-provided predicate matching ``push_allreduce``.
@@ -235,7 +239,27 @@ def k31_dspark_linear_ar_add_rmsnorm(
         return x.new_empty((0, hidden_size)), residual
 
     if _allreduce_tp_size(all_reduce) <= 1:
-        proj = F.linear(x, weight, bias)
+        if (
+            (
+                (num_tokens in (100, 105, 110) and weight.shape == (7168, 14336))
+                or (
+                    group_output
+                    and num_tokens == 160
+                    and weight.shape in ((7168, 6144), (7168, 14336))
+                )
+            )
+            and bias is None
+            and x.is_cuda
+            and x.dtype == weight.dtype == torch.bfloat16
+            and weight.device == x.device
+            and x.is_contiguous()
+            and weight.is_contiguous()
+            and not torch.is_grad_enabled()
+            and torch.cuda.get_device_capability(x.device) == (10, 3)
+        ):
+            proj = k31_grouped_bf16_linear(x, weight, groups=56 if num_tokens == 160 else 2)
+        else:
+            proj = F.linear(x, weight, bias)
         return _fused_add_rmsnorm(proj, residual, norm_weight, eps)
 
     if num_tokens <= push_max_m and bias is None:

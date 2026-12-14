@@ -166,6 +166,7 @@ def test_disaggregated_dspark_uses_only_the_family_draft_pool(monkeypatch, tp, a
     assert not creator._should_unify_dflash_kv_cache()
     assert not creator._should_create_separate_draft_kv_cache()
     assert not creator._needs_gpu_kv_cache_budget_split(1_048_576)
+    creator._check_shared_draft_kv_request()
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "1")
     creator._check_shared_draft_kv_request()
 

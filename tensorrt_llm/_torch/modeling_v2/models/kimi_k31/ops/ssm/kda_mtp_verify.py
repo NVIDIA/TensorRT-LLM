@@ -111,6 +111,18 @@ class KdaMtpVerify(OpWrapper):
             ),
         ),
         Cell(
+            why="SM103 local full-row k5 verify with 36 live requests and aligned FP32 state",
+            spec=dict(
+                N=36,
+                H=96,
+                num_spec=5,
+                pool=38,
+                state_evict_last=True,
+                wide_k5=True,
+                stream_wide_state=True,
+            ),
+        ),
+        Cell(
             why="TP8 batch 64: 768 tiles, 4 drafts, slots spread over a larger pool",
             spec=dict(N=64, H=12, num_spec=4, pool=96),
         ),
@@ -183,6 +195,7 @@ class KdaMtpVerify(OpWrapper):
         wide_k5: bool = False,
         stream_wide_state: bool = False,
     ) -> torch.Tensor:
+        batch = ssm_state_indices.numel()
         return kda_mtp_decode_v2.k31_kda_mtp_verify(
             x_q,
             x_k,
@@ -218,9 +231,12 @@ class KdaMtpVerify(OpWrapper):
                 and num_spec == 5
                 and x_q.shape[2:] == (96, 128)
                 and (
-                    20 < ssm_state_indices.numel() <= 32
+                    20 < batch <= 32
                     or (
-                        ssm_state_indices.numel() == 20
+                        (
+                            11 <= batch <= 20
+                            or 32 < batch <= kda_mtp_decode_v2.MAX_STREAMED_K5_REQUESTS
+                        )
                         and stream_wide_state
                         and state_evict_last
                         and beta.dtype == torch.bfloat16

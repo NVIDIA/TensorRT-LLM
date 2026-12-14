@@ -19,12 +19,17 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.splitk_chunked
     permute_gate_up_weight,
     run_chunked_splitk_swiglu,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.spec.dspark_mlp_exchange import (
+    exchange_mlp_columns,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.k31_dspark_gqa_ops import (
     DSPARK_SWA_MAX_BLOCK_SIZE,
     DSPARK_SWA_MAX_M,
     DSPARK_SWA_MAX_WINDOW,
     K31DSparkSwaScratch,
     K31GqaBlockPlacement,
+    _allreduce_tp_size,
+    _fused_add_rmsnorm,
     build_layer_pool_ptrs,
     dspark_swa_attn_enabled,
     k31_dspark_linear_ar_add_rmsnorm,
@@ -92,6 +97,17 @@ def _linear_is_unquantized(linear: Optional[nn.Module]) -> bool:
     return True
 
 
+_DRAFT_MLP_EXCHANGE_ELEMS_PER_ROW = 4 * 14336 + 7168
+
+
+def _use_direct_mlp_exchange(group, owner_rows: int) -> bool:
+    """Whether ``group`` can run the disjoint direct column exchange for ``owner_rows`` rows/rank."""
+    if getattr(group, "draft_column_flags", None) is None:
+        return False
+    output = getattr(group, "output", None)
+    return output is None or output.numel() >= owner_rows * _DRAFT_MLP_EXCHANGE_ELEMS_PER_ROW
+
+
 class _K31TrayDraftLogitsProcessor(nn.Module):
     """Temporary draft logits processor routing DSpark drafter LM-head projections through
     ``k31_adp_vocab_logits``.
@@ -106,6 +122,41 @@ class _K31TrayDraftLogitsProcessor(nn.Module):
         self._worker = worker
         self._draft_model = draft_model
         self._spec_metadata = spec_metadata
+
+    def uniform_mlp_group(self, batch: int, block_size: int):
+        """Return the KDA workspace when all four peers run the same five-token draft block."""
+        spec = self._spec_metadata
+        if (
+            not 4 <= batch <= 12
+            or block_size != 5
+            or spec is None
+            or spec.is_ragged_verify
+            or spec.runtime_draft_len != block_size
+        ):
+            return None
+        group = self._draft_model.model_config.extra_attrs.get("kimi_k31_nvfp4_kda_verify_group")
+        draft_rows = batch * block_size
+        if getattr(group, "qkvg_owner_ptrs", None) is None or group.max_rows < draft_rows:
+            return None
+        # Direct exchange writes disjoint intermediate + down buffers into group.output.
+        # The gather/collect fallback broadcasts 14,336-wide rows through the 7,168-wide gathered buffer.
+        if not _use_direct_mlp_exchange(group, draft_rows) and group.max_rows < 2 * draft_rows:
+            return None
+        start = group.first_rank
+        for attr, expected in (
+            ("all_rank_num_seqs", batch),
+            ("all_rank_num_gens", batch),
+            ("all_rank_draft_lens", block_size),
+            ("all_rank_num_tokens", batch * (block_size + 1)),
+        ):
+            counts = getattr(spec, attr, None)
+            if (
+                counts is None
+                or len(counts) != getattr(group, "verify_metadata_width", 32)
+                or list(counts[start : start + 4]) != [expected] * 4
+            ):
+                return None
+        return group
 
     def forward(
         self,
@@ -141,6 +192,47 @@ class _K31TrayDraftLogitsProcessor(nn.Module):
         )
 
 
+def _four_peer_mlp_activation(group, mlp, x: torch.Tensor) -> torch.Tensor:
+    """Compute one quarter of the gate and up channels for all four owners with the full K."""
+    counts = (x.shape[0],) * 4
+    inputs, outputs = group.gather(x, counts, 3584)
+    weights = mlp.gate_up_proj.weight.view(2, 14336, 7168)
+    weight = weights[:, group.rank * 3584 : (group.rank + 1) * 3584]
+    local = inputs.new_empty((inputs.shape[0], 7168))
+    torch.bmm(
+        inputs.expand(2, -1, -1),
+        weight.transpose(1, 2),
+        out=local.view(-1, 2, 3584).transpose(0, 1),
+    )
+    activated = mlp._apply_activation(local)
+    if _use_direct_mlp_exchange(group, x.shape[0]):
+        return exchange_mlp_columns(group, activated, x.shape[0], replicate=True)
+    outputs[group.rank].copy_(activated)
+    return torch.cat(group.collect(counts, outputs), dim=1)
+
+
+def _four_peer_mlp_down(
+    group, x: torch.Tensor, weight: torch.Tensor, *, owner_rows: Optional[int] = None
+) -> torch.Tensor:
+    """Project full intermediate rows through each peer's quarter of the output channels."""
+    rows = (
+        owner_rows
+        if owner_rows is not None
+        else (
+            x.shape[0] // 4
+            if getattr(group, "draft_column_flags", None) is not None and x.shape[0] % 4 == 0
+            else x.shape[0]
+        )
+    )
+    if _use_direct_mlp_exchange(group, rows):
+        shard = torch.mm(x, weight.chunk(4)[group.rank].t())
+        return exchange_mlp_columns(group, shard, rows, replicate=False)
+    counts = (x.shape[0],) * 4
+    inputs, outputs = group.gather(x, counts, 1792)
+    torch.mm(inputs, weight.chunk(4)[group.rank].t(), out=outputs[group.rank])
+    return torch.cat(group.collect(counts, outputs), dim=1)
+
+
 def dspark_tray_draft_head_enabled() -> bool:
     """Whether DEP DSpark routes its drafter LM-head logits through ``k31_adp_vocab_logits``."""
     return os.environ.get("TRTLLM_K31_DEP_DRAFT_HEAD_VP", "1").strip().lower() not in (
@@ -167,6 +259,9 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
     """
 
     _tp_fusions = False
+    _group_wide_k5_heads = False
+    _dep28_grouped_output = False
+    _swa_hpc_override = False
     _k31_layer_pool_ptrs: Optional[torch.Tensor] = None
     _k31_layer_pool_ptrs_key: Optional[tuple[torch.device, tuple[int, ...]]] = None
     _k31_fused_layers_enabled: bool = True
@@ -197,6 +292,8 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
         )
         # Load-time switch (CODE_RULES ModelCore): default on; set TRTLLM_K31_DSPARK_SWA_ATTN=0 to disable.
         self._k31_swa_attn_enabled = dspark_swa_attn_enabled()
+        # Leave unset for the narrow k5 schedule. An explicit override takes precedence.
+        self._swa_hpc_override = bool(os.environ.get("TRTLLM_K31_DSPARK_SWA_HPC"))
         ops = self._dflash_trtllm_gen_ops
         if ops is not None and get_env_enable_pdl():
             base_decode = ops.batch_decode_with_kv_cache
@@ -443,6 +540,7 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
             caches,
             eps=eps,
             layer_pool_ptrs=pool_ptrs,
+            group_wide_k5_heads=self._group_wide_k5_heads,
         )
         return True
 
@@ -587,16 +685,14 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
         bmm1_scale = head_dim**-0.5
         num_layers = len(self.model.layers)
 
-        # SM103 TP=1 crossover measured on JHB 2711484 (real DSpark nq=96, nkv=16, hd=64):
-        # B=5: fused_swa 212 us vs prep+trtllm(PDL) 378 us; B=9: 337 us vs 374 us;
-        # B=18: 480 us vs 420 us; B=32: 833 us vs 390 us -> cap hd=64 fused_swa at B <= 12.
+        # Keep fused SWA for narrow hd=64 batches (B <= 6) and delegate wider batches to trtllm-gen.
         use_swa_attn = (
             self._k31_swa_attn_enabled
             and noise_embedding.is_cuda
             and block_size <= DSPARK_SWA_MAX_BLOCK_SIZE
             and _is_power_of_two(page_size)
             and (
-                (head_dim == 64 and B <= 12)
+                (head_dim == 64 and (B <= 6 or trtllm_gen_ops is None))
                 or (head_dim == 128 and B <= 6 and num_heads_per_rank >= 4)
             )
         )
@@ -627,9 +723,24 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
                 and x.is_contiguous()
             )
 
+        mlp_group = None
+        processor = getattr(self, "logits_processor", None)
+        if (
+            isinstance(processor, _K31TrayDraftLogitsProcessor)
+            and num_layers == 5
+            and not torch.is_grad_enabled()
+        ):
+            mlp_group = processor.uniform_mlp_group(B, block_size)
+        if mlp_group is not None and not all(
+            _can_group_bf16_proj(layer.mlp.gate_up_proj, hs_normed_flat, (28672, 7168))
+            and _can_group_bf16_proj(layer.mlp.down_proj, hs_normed_flat, (7168, 14336))
+            and _allreduce_tp_size(getattr(layer.mlp.down_proj, "all_reduce", None)) <= 1
+            for layer in self.model.layers
+        ):
+            mlp_group = None
         grouped_wide = (
             getattr(self, "_dep24_grouped_wide", False)
-            and B in (24, 30, 32)
+            and 21 <= B <= 32
             and block_size == 5
             and noise_embedding.dtype == torch.bfloat16
             and not torch.is_grad_enabled()
@@ -673,6 +784,16 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
                     block_size,
                     window_left + 1,
                 )
+                if (
+                    mlp_group is not None
+                    and B in (5, 6)
+                    and block_size == 5
+                    and (num_heads_per_rank, num_kv_heads_per_rank, head_dim) == (96, 16, 64)
+                    and (hpc_v, m_pad, bn_v, tiles_v, nsplit, warps_v) == (3, 16, 256, 1, 8, 4)
+                    and not self._swa_hpc_override
+                ):
+                    # All six heads in the GQA group use the same cached K and V.
+                    hpc_v, m_pad = 6, 32
                 if m_pad <= DSPARK_SWA_MAX_M:
                     swa_scratch = self._resolve_k31_swa_scratch(
                         max(max_batch_size, B),
@@ -727,6 +848,7 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
                     head_dim=head_dim,
                     eps=q_norm_eps,
                     folded_layout=False,
+                    group_wide_k5_heads=self._group_wide_k5_heads and block_size == 5,
                 )
                 trtllm_gen_ops.batch_decode_with_kv_cache(
                     query=q_flat,
@@ -763,6 +885,7 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
                 float(post_ln.variance_epsilon),
                 getattr(attn_mod.o_proj, "all_reduce", None),
                 bias=attn_mod.o_proj.bias,
+                group_output=grouped_wide and self._dep28_grouped_output,
             )
             # TP=1 DSpark gate_up has N=28672 (H=7168, I=14336): measured on JHB 2713547 that
             # cuBLAS + _apply_activation beats generic ChunkedSplitK SwiGLU by 28-48 us/5L across
@@ -784,11 +907,13 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
                         run_chunked_splitk_swiglu(
                             mlp_in.detach(), w_perm.t(), mlp_act, use_pdl, swiglu_cfg
                         )
+            if mlp_group is not None:
+                mlp_act = _four_peer_mlp_activation(mlp_group, layer.mlp, mlp_in)
             if mlp_act is None:
                 gate_up_out = (
                     k31_grouped_bf16_linear(mlp_in, layer.mlp.gate_up_proj.weight, groups=8)
                     if grouped_wide
-                    and B in (30, 32)
+                    and B >= 26
                     and _can_group_bf16_proj(layer.mlp.gate_up_proj, mlp_in, (28672, 7168))
                     else layer.mlp.gate_up_proj(mlp_in)
                 )
@@ -798,15 +923,24 @@ class K31DepGqaDSparkForCausalLM(GQADSparkForCausalLM):
                 if layer_idx + 1 < num_layers
                 else self.model.norm
             )
-            hs_normed_flat, res_flat = k31_dspark_linear_ar_add_rmsnorm(
-                mlp_act,
-                layer.mlp.down_proj.weight,
-                res_flat,
-                next_ln.weight,
-                float(next_ln.variance_epsilon),
-                getattr(layer.mlp.down_proj, "all_reduce", None),
-                bias=layer.mlp.down_proj.bias,
-            )
+            if mlp_group is not None:
+                down = _four_peer_mlp_down(
+                    mlp_group, mlp_act, layer.mlp.down_proj.weight, owner_rows=mlp_in.shape[0]
+                )
+                hs_normed_flat, res_flat = _fused_add_rmsnorm(
+                    down, res_flat, next_ln.weight, float(next_ln.variance_epsilon)
+                )
+            else:
+                hs_normed_flat, res_flat = k31_dspark_linear_ar_add_rmsnorm(
+                    mlp_act,
+                    layer.mlp.down_proj.weight,
+                    res_flat,
+                    next_ln.weight,
+                    float(next_ln.variance_epsilon),
+                    getattr(layer.mlp.down_proj, "all_reduce", None),
+                    bias=layer.mlp.down_proj.bias,
+                    group_output=grouped_wide and self._dep28_grouped_output,
+                )
 
         return hs_normed_flat
 

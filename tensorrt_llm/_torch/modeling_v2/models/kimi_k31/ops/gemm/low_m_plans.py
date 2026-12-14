@@ -33,6 +33,9 @@ from __future__ import annotations
 from typing import Optional
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.low_m_gemm import LowMPlan
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
+    disagg_role,
+)
 
 
 def _d(block_size: int, outputs_per_block: int) -> tuple:
@@ -517,12 +520,18 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
     # KDA / MLA o_proj
     (7168, 12288): (
         (16, _c(16, 10, 24, 48, 72)),
-        (32, _c(32, 10, 24, 48, 72)),
+        (32, _sc(128, 32, 4, 4)),
         (64, _c(64, 8, 24, 48, 72)),
-        (80, _c(80, 8, 48)),
+        (80, _sc(128, 80, 2, 3)),
     ),
     # packed DSA hidden projection with the output gate
-    (14560, 7168): ((1, _d(128, 2)), (16, _t(128, 16, 6, True))),
+    (14560, 7168): (
+        (1, _d(128, 2)),
+        (16, _t(128, 16, 6, True)),
+        (32, _sc(64, 32, 1, 8)),
+        (64, _DEFAULT),
+        (80, _sc(128, 80, 1, 3)),
+    ),
     # packed DSA hidden projection without the gate
     (2272, 7168): (
         (1, _d(128, 1)),
@@ -547,15 +556,20 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
     (4096, 1536): (
         (1, _t(64, 8, 12, False)),
         (8, _t(64, 16, 12, True)),
-        (16, _DEFAULT),
+        (32, _DEFAULT),
         (64, _t(64, 32, 11, True)),
     ),
     # MoE latent down (k31_fused_a_gemm's 2-way split from 1 row) / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
+    (3584, 7168): (
+        (8, _sc(64, 8, 2, 12)),
+        (16, _sc(64, 16, 2, 11)),
+        (32, _sc(64, 32, 2, 9)),
+    ),
     (7168, 3584): (
         (1, _s(64, 8, 1, 12)),
-        (8, _DEFAULT),
-        (16, _t(64, 16, 12, True)),
+        (8, _sc(64, 8, 1, 10)),
+        (16, _sc(64, 16, 1, 10)),
+        (32, _sc(64, 32, 1, 8)),
         (64, _DEFAULT),
         (80, _t(64, 128, 7, True)),
     ),
@@ -577,7 +591,7 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
         (112, _t(64, 128, 7, True)),
     ),
     # dense layer-0 gate / up (2 x 33792, replicated)
-    (67584, 7168): ((16, _DEFAULT), (32, _t(64, 32, 11, True)), (64, _t(64, 64, 9, True))),
+    (67584, 7168): ((16, _DEFAULT), (32, _sc(64, 32, 1, 8)), (64, _t(64, 64, 9, True))),
 }
 
 # At these row counts the BF16 latent-down GEMM sums two 28-tile K partitions.
@@ -586,14 +600,35 @@ K31_LOW_M_PLAN_DEP_D1: LowMPlan = {
     **K31_LOW_M_PLAN_DEP16,
     (3584, 7168): K31_LOW_M_PLAN_DEP16[(3584, 7168)]
     + (
-        (47, _DEFAULT),
-        (48, _sc(64, 48, 2, 7)),
         (64, _DEFAULT),
         (80, _sc(64, 80, 2, 5)),
         (88, _sc(64, 88, 2, 5)),
         (96, _sc(64, 96, 2, 5)),
     ),
 }
+
+# The output GEMMs are rank-local. Each CTA pair accumulates the full K range,
+# then drains its BF16 result with TMA into the original contiguous output.
+_GB300_OUTPUT_PLAN: LowMPlan = {
+    **K31_LOW_M_PLAN_DEP16,
+    (7168, 12288): K31_LOW_M_PLAN_DEP16[(7168, 12288)]
+    + (
+        (131, _DEFAULT),
+        (144, ("tgv_tma", 144, 12, False)),
+        (160, ("tgv_tma", 160, 12, False)),
+        (176, ("tgv_tma", 176, 11, False)),
+        (192, ("tgv_tma", 192, 10, False)),
+    ),
+    (7168, 3584): K31_LOW_M_PLAN_DEP16[(7168, 3584)]
+    + (
+        (161, _DEFAULT),
+        (174, ("tgv_tma", 176, 11, False)),
+        (197, _DEFAULT),
+        (208, ("tgv_tma", 208, 10, True)),
+        (222, ("tgv_tma", 224, 9, True)),
+    ),
+}
+
 
 #: The plans by layout name.
 K31_LOW_M_PLANS: dict[str, LowMPlan] = {
@@ -604,25 +639,32 @@ K31_LOW_M_PLANS: dict[str, LowMPlan] = {
     "tep8": K31_LOW_M_PLAN_TEP8,
     "tep8_draft": K31_LOW_M_DRAFT_PLAN_TEP8,
     "dep16": K31_LOW_M_PLAN_DEP16,
+    "gb300_dep_output": _GB300_OUTPUT_PLAN,
 }
 
 
 def k31_low_m_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The plan of a generation layout: attention DP (any size), attention TP 32, 16 or 8; None otherwise."""
     if enable_attention_dp:
+        if tp_size in (24, 28) and disagg_role() == "generation":
+            return _GB300_OUTPUT_PLAN
         return K31_LOW_M_PLAN_DEP16
     return {32: K31_LOW_M_PLAN_TEP32, 16: K31_LOW_M_PLAN_TEP16, 8: K31_LOW_M_PLAN_TEP8}.get(tp_size)
 
 
 def k31_low_m_shared_expert_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The shared expert's plan: its own at attention TP 16, elsewhere the layout's plan."""
-    if not enable_attention_dp and tp_size == 16:
+    if enable_attention_dp:
+        return K31_LOW_M_PLAN_DEP16
+    if tp_size == 16:
         return K31_LOW_M_PLAN_TEP16_SHARED
     return k31_low_m_plan(tp_size, enable_attention_dp)
 
 
 def k31_low_m_draft_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The DFlash2 drafter's plan: its own at attention TP 8, elsewhere the layout's plan."""
-    if not enable_attention_dp and tp_size == 8:
+    if enable_attention_dp:
+        return K31_LOW_M_PLAN_DEP16
+    if tp_size == 8:
         return K31_LOW_M_DRAFT_PLAN_TEP8
     return k31_low_m_plan(tp_size, enable_attention_dp)

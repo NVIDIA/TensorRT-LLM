@@ -19,7 +19,8 @@ from ....ops.gemm.mxfp8_linear import MXFP8_LOWM_MAX_M
 GROUP_SIZE = 4
 MIN_ROWS = 48
 MAX_ROWS = 64
-#: Opt-in row floor of the verify group with replicated weights; unset keeps ``MIN_ROWS``. The QKVG
+QKVG_OWNER_ROWS = range(24, 61, 6)
+#: Override the row floor of the verify group with replicated weights. The QKVG
 #: projection is split-K one on both the local and the grouped path, so any floor is bit-exact.
 ENV_GROUP_MIN_ROWS = "TRTLLM_K31_NV_KDA_GROUP_MIN_ROWS"
 #: The smallest verify: one request at draft length four.
@@ -28,19 +29,30 @@ _GATHER_BLOCKS = 32
 _WIDE_BLOCKS = 128
 
 
-def enabled_for_tp(tp_size: int, gpus_per_node: int | None = None) -> bool:
+def enabled_for_tp(
+    tp_size: int, gpus_per_node: int | None = None, *, frozen_ep: int | None = None
+) -> bool:
     """Select the four-rank projection group with replicated NVFP4 weights."""
     size = os.environ.get("TRTLLM_K31_KDA_GROUP_SIZE", "").strip()
+    if tp_size == 40:
+        return frozen_ep == tp_size and gpus_per_node == GROUP_SIZE and size in ("", "4")
+    if tp_size == 28:
+        return (
+            frozen_ep == tp_size
+            and size == "4"
+            and gpus_per_node == GROUP_SIZE
+            and _wide_rows_override() not in (None, 0)
+        )
     if size == "4":
         return tp_size in (24, 32) or (tp_size in (16, 20) and gpus_per_node == GROUP_SIZE)
     return tp_size == 32 and not size
 
 
-def group_min_rows() -> int:
-    """Row floor of the DEP32 verify group: ``TRTLLM_K31_NV_KDA_GROUP_MIN_ROWS`` or ``MIN_ROWS``."""
+def group_min_rows(default: int = MIN_ROWS) -> int:
+    """Resolve the row floor of a replicated verify group."""
     raw = os.environ.get(ENV_GROUP_MIN_ROWS, "").strip()
     if not raw:
-        return MIN_ROWS
+        return default
     rows = int(raw)
     if not LOWEST_ROWS <= rows <= MIN_ROWS:
         raise ValueError(f"{ENV_GROUP_MIN_ROWS}={raw}: expected {LOWEST_ROWS}..{MIN_ROWS}")
@@ -52,23 +64,74 @@ def group_min_rows() -> int:
 ENV_GROUP_WIDE_ROWS = "TRTLLM_K31_NV_KDA_GROUP_WIDE_ROWS"
 #: Largest ceiling accepted (four ranks x 128 rows = four 128-row tiles).
 WIDE_ROWS_LIMIT = 128
-DEP16_20_24_WIDE_ROWS_LIMIT = 96
+DEP16_20_24_28_WIDE_ROWS_LIMIT = 96
 #: Token tile of the extended group's GEMM: m_tiles = ceil(4 x rows / 128) CTAs per 128 weight rows, so 65-96 rows
 #: run 288 CTAs (two waves on 148 SMs) instead of the 256-row tile's padded 512 columns.
 WIDE_TILE = 128
 
 
-def group_wide_rows(tp_size: int = 32) -> int:
-    """Effective row ceiling of the replicated layout's verify group."""
+def _wide_rows_override() -> int | None:
     raw = os.environ.get(ENV_GROUP_WIDE_ROWS, "").strip()
-    if not raw or raw == "0":
-        return MAX_ROWS
+    if not raw:
+        return None
+    if raw == "0":
+        return 0
     rows = int(raw)
     if not MAX_ROWS <= rows <= WIDE_ROWS_LIMIT:
         raise ValueError(
             f"{ENV_GROUP_WIDE_ROWS}={raw}: expected 0 or {MAX_ROWS}..{WIDE_ROWS_LIMIT}"
         )
-    return min(rows, DEP16_20_24_WIDE_ROWS_LIMIT) if tp_size in (16, 20, 24) else rows
+    return rows
+
+
+def group_wide_rows(tp_size: int = 32, default: int = MAX_ROWS) -> int:
+    """Effective row ceiling of the replicated layout's verify group."""
+    rows = _wide_rows_override()
+    if rows is None:
+        return default
+    if rows == 0:
+        return MAX_ROWS
+    return min(rows, DEP16_20_24_28_WIDE_ROWS_LIMIT) if tp_size in (16, 20, 24, 28) else rows
+
+
+def narrow_k5_profile(
+    mapping: Mapping | None,
+    frozen_ep: int | None,
+    max_batch_size: int | None,
+    num_drafts: int | None,
+) -> bool:
+    """Whether a replicated verify runs the small-batch DEP32 k5 profile."""
+    return (
+        mapping is not None
+        and mapping.world_size == mapping.tp_size == frozen_ep
+        and frozen_ep in (32, 40)
+        and mapping.enable_attention_dp
+        and mapping.gpus_per_node == GROUP_SIZE
+        and num_drafts == 5
+        and max_batch_size is not None
+        and 5 <= max_batch_size <= 16
+    )
+
+
+def replicated_row_limits(
+    mapping: Mapping | None,
+    frozen_ep: int | None,
+    max_batch_size: int | None,
+    num_drafts: int | None,
+) -> tuple[int, int]:
+    """Size the four-peer QKVG exchange for the generation profile."""
+    tp_size = mapping.tp_size if mapping is not None else 1
+    min_rows, max_rows = MIN_ROWS, MAX_ROWS
+    if narrow_k5_profile(mapping, frozen_ep, max_batch_size, num_drafts):
+        assert max_batch_size is not None
+        min_rows = 6
+        # The narrow exchange serves up to 64 rows. Reserve the quantized
+        # broadcast workspace only when this profile can capture a wider step.
+        max_rows = max(MAX_ROWS, max_batch_size * min_rows)
+    min_rows = group_min_rows(min_rows)
+    if tp_size == 28:
+        min_rows = MIN_ROWS
+    return min_rows, group_wide_rows(tp_size, max_rows)
 
 
 def tray_process_group(mapping: Mapping) -> dist.ProcessGroup:
@@ -96,6 +159,7 @@ class KdaVerifyProjectionGroup:
         max_rows: int = MAX_ROWS,
         group: dist.ProcessGroup | None = None,
         wide_tile: int | None = None,
+        row_owned_qkvg: bool = False,
     ) -> None:
         if group is None:
             group = tray_process_group(mapping)
@@ -106,6 +170,7 @@ class KdaVerifyProjectionGroup:
         self.wide_tile = wide_tile
         self.wide_from = MIN_ROWS if wide_tile is None else MAX_ROWS + 1
         self.first_rank = mapping.tp_rank - self.rank
+        self.verify_metadata_width = 40 if mapping.tp_size == 40 else 32
         input_width = (
             max(hidden_size, proj_size)
             if max_rows > MAX_ROWS and wide_tile is None
@@ -115,12 +180,28 @@ class KdaVerifyProjectionGroup:
         # Four int32 ready words per broadcast block and four for the output barrier.
         blocks = _WIDE_BLOCKS if max_rows > MAX_ROWS else _GATHER_BLOCKS
         flag_words = (blocks + 1) * GROUP_SIZE
-        storage = symm_mem.empty(input_size + 2 * flag_words, dtype=torch.bfloat16, device=device)
+        draft_columns = row_owned_qkvg and (hidden_size, proj_size) == (7168, 12288)
+        draft_flag_words = 0
+        compile_draft_exchange = None
+        if draft_columns:
+            from ....kernels.spec.dspark_mlp_exchange import DRAFT_COLUMN_BLOCKS
+            from ....kernels.spec.dspark_mlp_exchange import _compiled as compile_draft_exchange
+
+            draft_flag_words = DRAFT_COLUMN_BLOCKS * GROUP_SIZE
+        storage = symm_mem.empty(
+            input_size + 2 * (flag_words + 2 * draft_flag_words),
+            dtype=torch.bfloat16,
+            device=device,
+        )
         self.gathered = storage[:input_size]
         storage[input_size:].view(torch.int32).zero_()
-        self.output = symm_mem.empty(
-            (GROUP_SIZE * max_rows, proj_size), dtype=torch.bfloat16, device=device
-        )
+        output_rows = GROUP_SIZE * max_rows
+        if draft_columns:
+            # Reserve disjoint space for replicated 14,336-wide intermediate and 7,168-wide down output.
+            draft_rows = min(max_rows // 6, 12) * 5
+            draft_elems = draft_rows * (4 * 14336 + 7168)
+            output_rows = max(output_rows, (draft_elems + proj_size - 1) // proj_size)
+        self.output = symm_mem.empty((output_rows, proj_size), dtype=torch.bfloat16, device=device)
         self.input_handle = symm_mem.rendezvous(storage, group=group)
         self.output_handle = symm_mem.rendezvous(self.output, group=group)
         self.input_ptrs = tuple(self.input_handle.buffer_ptrs)
@@ -130,6 +211,22 @@ class KdaVerifyProjectionGroup:
             self.output_handle.get_buffer(i, self.output.shape, self.output.dtype)
             for i in range(GROUP_SIZE)
         ]
+        self.qkvg_owner_ptrs = None
+        self.draft_column_flags = None
+        if draft_columns:
+            self.draft_column_flags = tuple(
+                tuple(p + 4 * (flag_words + phase * draft_flag_words) for p in self.input_flags)
+                for phase in range(2)
+            )
+            projection_offset = self.rank * max_rows * proj_size * self.output.element_size()
+            self.qkvg_owner_ptrs = torch.tensor(
+                [ptr + projection_offset for ptr in self.output_handle.buffer_ptrs],
+                dtype=torch.int64,
+                device=device,
+            )
+            if device.type == "cuda" and compile_draft_exchange is not None:
+                compile_draft_exchange(device, True)
+                compile_draft_exchange(device, False)
         torch.cuda.current_stream(device).synchronize()
         dist.barrier(group=group)
 
@@ -179,6 +276,27 @@ class KdaVerifyProjectionGroup:
 
         rows = x.shape[0]
         counts = rows_per_rank if rows_per_rank is not None else (rows,) * GROUP_SIZE
+        if (
+            self.qkvg_owner_ptrs is not None
+            and not output_projection
+            and rows in QKVG_OWNER_ROWS
+            and weight.shape == (12288, 7168)
+            and all(n == rows for n in counts)
+        ):
+            from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.mxfp8_lowm_gemm import (
+                project_qkvg_to_row_owners,
+            )
+
+            from ...kernels.kda_verify_exchange import publish_projection
+
+            inputs, _ = self.gather(x, counts, weight.shape[0])
+            project_qkvg_to_row_owners(inputs, weight, scale, self.qkvg_owner_ptrs)
+            publish_projection(self)
+            return (
+                self.output[: GROUP_SIZE * self.max_rows]
+                .view(GROUP_SIZE, self.max_rows, -1)[:, :rows]
+                .unbind(0)
+            )
         full_columns = weight.shape[0] * GROUP_SIZE
         if (
             self.max_rows > MAX_ROWS
@@ -186,7 +304,7 @@ class KdaVerifyProjectionGroup:
             and all(n == rows for n in counts)
             and (full_columns, x.shape[1]) in ((49152, 7168), (7168, 12288))
         ):
-            from ...kernels.kda_verify_exchange import project_tray_rows
+            from ...kernels.kda_verify_exchange import project_tray_rows, publish_projection
 
             total = GROUP_SIZE * rows
             columns = weight.shape[0]
@@ -197,6 +315,16 @@ class KdaVerifyProjectionGroup:
             aligned = x.contiguous()
             if aligned.data_ptr() % 16:
                 aligned = aligned.clone()
+            direct_owners = (
+                self.qkvg_owner_ptrs
+                if (
+                    self.qkvg_owner_ptrs is not None
+                    and not output_projection
+                    and weight.shape == (12288, 7168)
+                    and split_k == 1
+                )
+                else None
+            )
             project_tray_rows(
                 aligned,
                 weight,
@@ -206,7 +334,15 @@ class KdaVerifyProjectionGroup:
                 split_k,
                 _WIDE_BLOCKS,
                 self.wide_tile,
+                owner_ptrs=direct_owners,
             )
+            if direct_owners is not None:
+                publish_projection(self)
+                return (
+                    self.output[: GROUP_SIZE * self.max_rows]
+                    .view(GROUP_SIZE, self.max_rows, -1)[:, :rows]
+                    .unbind(0)
+                )
             return self.collect(counts, outputs)
         inputs, outputs = self.gather(x, counts, weight.shape[0])
         dest = outputs[self.rank]

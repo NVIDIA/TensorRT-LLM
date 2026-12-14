@@ -532,7 +532,11 @@ class PageOffsetWindowResource(HighThroughputMlaResource):
         ):
             row = stage_info.work_tile.tile_idx[2]
             self.request_lengths[0] = Int32(self.page_offsets.primary_lengths[row])
-            self.request_lengths[1] = Int32(self.page_offsets.extra_lengths[row])
+            self.request_lengths[1] = (
+                Int32(self.page_offsets.extra_lengths[row])
+                if cutlass.const_expr(self.page_offsets.has_extra)
+                else Int32(0)
+            )
 
     @producer_work
     @cute.jit
@@ -1267,6 +1271,23 @@ class TmemSResource(HighThroughputMlaResource):
     ):
         """Finish row-sum reduction after P is published to SMEM."""
         del stage_info
+        if cutlass.const_expr(self.cfg.generation_verify_len):
+            # The generation FMHA adds each pair to one of four FP32 stripes, then merges
+            # them pairwise and folds the preceding tiles into this sum with one FMA.
+            a = b = c = d = (Float32(0), Float32(0))
+            for i in cutlass.range_constexpr(0, 64, 8):
+                a = add_packed_f32x2(a, (qk_acc_regs[i], qk_acc_regs[i + 1]))
+                b = add_packed_f32x2(b, (qk_acc_regs[i + 2], qk_acc_regs[i + 3]))
+                c = add_packed_f32x2(c, (qk_acc_regs[i + 4], qk_acc_regs[i + 5]))
+                d = add_packed_f32x2(d, (qk_acc_regs[i + 6], qk_acc_regs[i + 7]))
+            pairs = add_packed_f32x2(add_packed_f32x2(a, b), add_packed_f32x2(c, d))
+            tile_sum = pairs[0] + pairs[1]
+            updated = fma_packed_f32x2(
+                (row_sum, row_sum),
+                (correction_factor_out, correction_factor_out),
+                (tile_sum, tile_sum),
+            )[0]
+            return updated, updated
         row_sum = row_sum * correction_factor_out
         row_sum_vec = (Float32(0), Float32(0))
         for i in cutlass.range_constexpr(0, 64, 2):
@@ -1346,7 +1367,7 @@ class TmemSResource(HighThroughputMlaResource):
             loaded = prims.tcgen05_ld(t2r_shape, tmem_ptr, num=TCGEN05_32B_REGS_PER_LOAD)
             qk_acc_regs.store(loaded, load_idx * TCGEN05_32B_REGS_PER_LOAD)
 
-        if cutlass.const_expr(cfg.page_size == 1):
+        if cutlass.const_expr(cfg.page_size == 1 and not cfg.generation_verify_len):
             group_needs_mask = True
         if cutlass.const_expr(
             isinstance(self.page_offsets, SparseKVIndices) and not self.page_offsets.is_bound
@@ -1367,10 +1388,11 @@ class TmemSResource(HighThroughputMlaResource):
             tidx_col = (local_tidx >> EPILOGUE_COLUMN_GROUP_SHIFT) << EPILOGUE_COLUMN_GROUP_SHIFT
             for i in cutlass.range_constexpr(64):
                 token_idx = tile_offset_k + tidx_col + Int32(i)
-                if cutlass.const_expr(
-                    cached_mask_low is not None
-                    or getattr(self.page_offsets, "assume_valid_prefix", False)
-                ):
+                if cutlass.const_expr(cfg.generation_verify_len):
+                    # The native generation pool zero-fills a missing physical row inside the
+                    # causal prefix. Only keys beyond the semantic length are softmax-masked.
+                    token_is_visible = token_idx < K
+                else:
                     token_is_visible = not mask_routes.is_invalid(token_idx, work_tile.tile_idx[2])
                 qk_acc_regs[i] = qk_acc_regs[i] if token_is_visible else neg_inf
 

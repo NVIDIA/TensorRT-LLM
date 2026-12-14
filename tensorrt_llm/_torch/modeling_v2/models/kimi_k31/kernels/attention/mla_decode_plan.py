@@ -172,7 +172,15 @@ def _resolve_device(device) -> torch.device:
     return torch.device("cuda", index)
 
 
-def _resolve_plan(device, batch_size: int, num_qo_heads: int, max_topk: int, kv_cache_format: str):
+def _resolve_plan(
+    device,
+    batch_size: int,
+    num_qo_heads: int,
+    max_topk: int,
+    kv_cache_format: str,
+    *,
+    generation_verify_len: int = 0,
+):
     """Choose the schedule, build the kernel object and size the workspace (no compile)."""
     from .mla_decode_2cta_kernel import MlaDecodeTs
 
@@ -182,7 +190,17 @@ def _resolve_plan(device, batch_size: int, num_qo_heads: int, max_topk: int, kv_
     if not isinstance(batch_size, int) or batch_size <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     reason = sparse_mla_unsupported_reason(num_qo_heads, max_topk, kv_cache_format)
-    if reason is not None:
+    if generation_verify_len:
+        if (
+            generation_verify_len != 6
+            or num_qo_heads != 128
+            or max_topk != 2048
+            or kv_cache_format != "native"
+        ):
+            raise ValueError(
+                "generation requires six D576 FP8 queries, 128 physical heads and Top-K 2048"
+            )
+    elif reason is not None:
         raise NotImplementedError(f"sparse MLA {reason}")
     max_rows = batch_size
     capacity = max(256, (max_topk + 127) // 128 * 128)
@@ -224,6 +242,7 @@ def _resolve_plan(device, batch_size: int, num_qo_heads: int, max_topk: int, kv_
     kernel.output_quant = None
     kernel.assume_valid_prefix = False
     kernel.fuse_sparse_epilogue = splits == 1
+    kernel.generation_verify_len = generation_verify_len
     kernel.direct_sparse = True
     kernel.direct_sparse_capacities = (max_topk, 0)
     spec = _CompileSpec(
@@ -251,6 +270,9 @@ def _get_compiled(spec: _CompileSpec):
     from cutlass import cute
 
     kernel = copy.copy(spec.kernel)
+    # The six-query generation schedule keeps its persistent work index and RoPE
+    # scales in registers at optimization level one.
+    options = "--enable-tvm-ffi --opt-level 1" if kernel.generation_verify_len else _COMPILE_OPTIONS
     q_dtype = cutlass.Float8E4M3FN
     num_heads = spec.num_qo_heads
     # Symbolic extents in the original creation order (the third one is unused).
@@ -305,7 +327,10 @@ def _get_compiled(spec: _CompileSpec):
         assumed_align=4,
     )
     cache_seqs = cute.runtime.make_fake_compact_tensor(
-        cutlass.Int32, (batch_size,), stride_order=(0,), assumed_align=4
+        cutlass.Int32,
+        (cute.sym_int() if kernel.generation_verify_len else batch_size,),
+        stride_order=(0,),
+        assumed_align=4,
     )
 
     def indices():
@@ -327,6 +352,17 @@ def _get_compiled(spec: _CompileSpec):
         sinks,
         cutlass.Float32(1.0),
     )
+    softmax_scale = cutlass.Float32(1.0)
+    output_scale = cutlass.Float32(1.0)
+    if kernel.generation_verify_len:
+        lse = None
+        sparse_inputs = (indices(), None, cache_seqs, None, None, cutlass.Float32(1.0))
+        softmax_scale = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (2,), stride_order=(0,), assumed_align=4
+        )
+        output_scale = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (1,), stride_order=(0,), assumed_align=4
+        )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
     def compile_kernel():
@@ -346,18 +382,51 @@ def _get_compiled(spec: _CompileSpec):
                 cache_seqs,
                 None,
                 sparse_inputs,
-                cutlass.Float32(1.0),
-                cutlass.Float32(1.0),
+                softmax_scale,
+                output_scale,
                 stream,
                 output_quant_args=None,
                 max_q_len=cutlass.Int32(0),
-                options=_COMPILE_OPTIONS,
+                options=options,
             )
 
     with torch.cuda.device(spec.device_index):
         return build_and_load_attention_kernel(
-            "mla_decode", "main", spec, _COMPILE_OPTIONS, compile_kernel, extra=()
+            "mla_decode", "main", spec, options, compile_kernel, extra=()
         )
+
+
+@functools.cache
+def compile_dep_generation(device: torch.device):
+    """Prepare one batch-independent kernel for the SM103 DEP decode range."""
+    _, _, spec, _, _ = _resolve_plan(device, 256, 128, 2048, "native", generation_verify_len=6)
+    return _get_compiled(spec)
+
+
+def run_dep_generation(kernel, query, pool, indices, lengths, softmax_scale, output_scale, out):
+    """Launch over caller-owned E4M3 Q/KV, live RoPE scales and BF16 output."""
+    rows = query.shape[0]
+    if rows < 1 or rows != 6 * lengths.numel():
+        raise ValueError("sparse generation needs six query rows per active request")
+    q = query.view(rows, 1, 128, _QUERY_DIM)
+    kv = pool.view(-1, 1, _QUERY_DIM)
+    kernel(
+        q[..., :_LATENT_DIM].permute(2, 3, 1, 0),
+        q[..., _LATENT_DIM:].permute(2, 3, 1, 0),
+        kv[..., :_LATENT_DIM].permute(1, 2, 0),
+        kv[:1].permute(1, 2, 0),
+        indices.T,
+        out.view(rows, 1, 128, _LATENT_DIM).permute(2, 3, 1, 0),
+        None,
+        1,
+        lengths,
+        None,
+        (indices, None, lengths, None, None, 1.0),
+        softmax_scale,
+        output_scale,
+        None,
+        1,
+    )
 
 
 def _host_scale(value, name: str) -> float:

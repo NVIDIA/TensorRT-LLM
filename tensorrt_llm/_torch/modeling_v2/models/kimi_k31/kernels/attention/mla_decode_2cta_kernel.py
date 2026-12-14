@@ -277,6 +277,7 @@ def build_mla_decode_task_manager(
     shared_mask_enabled = (
         sparse_offsets_enabled
         and not cfg.use_fp8_dual_softmax_schedule
+        and not cfg.generation_verify_len
         and not getattr(page_offsets, "assume_valid_prefix", False)
     )
     # Prefix masks use live lengths only, so softmax does not consume the
@@ -706,6 +707,7 @@ class MlaDecodeTs:
         self.output_quant = None
         # Sparse attention binds separate source lists; dense attention uses
         # the ordinary page table. Both reuse the staged KV loaders.
+        self.generation_verify_len = 0
         self.direct_sparse = False
         self.sparse_gather_warps = 1
         self.sparse_kv_stages = 0
@@ -750,6 +752,7 @@ class MlaDecodeTs:
             self.output_quant,
             self.fixed_seqlen,
             self.direct_sparse,
+            self.generation_verify_len,
             self.assume_valid_prefix,
             tuple(int(x > 0) for x in self.direct_sparse_capacities),
             self.sparse_gather_warps,
@@ -781,6 +784,8 @@ class MlaDecodeTs:
             softmax_rescale_threshold_log2=self.softmax_rescale_threshold_log2,
         )
 
+        cfg.generation_verify_len = self.generation_verify_len
+
         # One flattened sparse query supplies a complete M128 tile. Its two
         # CTAs each stage 64 heads without row predicates. Warp 10 is otherwise
         # padding in the sparse FP8 schedule; using it for stores preserves
@@ -811,8 +816,8 @@ class MlaDecodeTs:
         cache_seqs: cute.Tensor,
         cu_seqlens_q: cute.Tensor | None,
         block_split_kvs: object,
-        softmax_scale: cutlass.Float32,
-        output_scale: cutlass.Float32,
+        softmax_scale: cutlass.Float32 | cute.Tensor,
+        output_scale: cutlass.Float32 | cute.Tensor,
         stream: object,
         output_quant_args=None,
         max_q_len: cutlass.Int32 = 0,
@@ -835,7 +840,7 @@ class MlaDecodeTs:
         # each valid row back to its logical fixed or ragged storage location.
         batch_size = cute.size(o.shape[3])
         runtime_assert(
-            batch_size == cute.size(cache_seqs),
+            batch_size == cute.size(cache_seqs) * max(1, self.generation_verify_len),
             "fixed output batch size must match cache_seqs",
         )
 
@@ -980,7 +985,12 @@ class MlaDecodeTs:
 
         tma_desc_o = tma_desc_q_latent
 
-        scale_softmax_log2 = softmax_scale * LOG2_E
+        # The generation RoPE op has already written both linear and log2 scales to device memory.
+        scale_softmax_log2 = (
+            softmax_scale
+            if cutlass.const_expr(self.generation_verify_len)
+            else softmax_scale * LOG2_E
+        )
 
         kernel_split_kv = (
             Int32(self.static_split_kv)
@@ -1057,8 +1067,8 @@ class MlaDecodeTs:
         cache_seqs: cute.Tensor,
         cu_seqlens_q: cute.Tensor | None,
         block_split_kvs: object,
-        scale_softmax_log2: cutlass.Float32,
-        output_scale: cutlass.Float32,
+        scale_softmax_log2: cutlass.Float32 | cute.Tensor,
+        output_scale: cutlass.Float32 | cute.Tensor,
         tile_sched_params: MLAStaticTileSchedulerParams,
         clc_tile_sched_params: object,
         output_quant_args=None,
@@ -1071,9 +1081,13 @@ class MlaDecodeTs:
         """MLA decode TS kernel: persistent tile-scheduled execution."""
         seq_len_q = self.seq_len_q if self.fixed_seqlen else max_q_len
         if cutlass.const_expr(self.direct_sparse):
-            from .mla_decode_helpers_gather import bind_sparse_kv_indices
+            from .mla_decode_helpers_gather import VerifyQueryLengths, bind_sparse_kv_indices
 
             si, ci, sl, cl, sinks, ks = block_split_kvs
+            if cutlass.const_expr(self.generation_verify_len):
+                sl = VerifyQueryLengths(
+                    sl, self.generation_verify_len, self.direct_sparse_capacities[0]
+                )
             capacity = ((Int32(si.shape[-1]) + 127) // 128) * 128
             capacity = cute.math.max(Int32(256), capacity)
             request = None
@@ -1094,6 +1108,10 @@ class MlaDecodeTs:
                 assume_valid_prefix=self.assume_valid_prefix,
                 has_extra=self.direct_sparse_capacities[1] > 0,
             )
+            if cutlass.const_expr(self.generation_verify_len):
+                cache_seqs = sl
+                scale_softmax_log2 = scale_softmax_log2[1]
+                output_scale = output_scale[0]
         cfg = self._make_config()
         num_query_tiles = (
             seq_len_q * self.num_heads + self.mma_qk_tiler_mn[0] - 1
@@ -1390,3 +1408,8 @@ class MlaDecodeTs:
             )
         prims.barrier_cluster_arrive()
         prims.barrier_cluster_wait()
+
+
+MlaDecodeTs.split_kv_kernel.set_name_prefix(
+    MlaDecodeTs.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

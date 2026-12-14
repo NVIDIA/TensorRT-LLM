@@ -54,6 +54,8 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL
 
+from ..._k31_utils import isolate_pp_hooks  # noqa: F401
+
 __extra_import_path__ = ["~/tests/unittest/disaggregated"]
 
 _TOKENS_PER_BLOCK = 32
@@ -513,6 +515,16 @@ def test_dspark_extended_turn_keeps_its_earlier_window(monkeypatch):
             if expected:
                 history = manager.get_draft_history(rid)
                 assert (history.valid_length, history.position) == (2048, expected)
+                block = manager.tokens_per_block
+                lo, hi = (expected - history.valid_length) // block, expected // block
+                window = manager.get_draft_block_indices([rid])[0][lo:hi]
+                assert len(window) == hi - lo and all(slot >= 0 for slot in window)
+                for layer in range(len(manager.draft_layer_ids)):
+                    pages = manager.get_draft_buffers(layer)[window]
+                    values = torch.arange(lo, hi, device=pages.device) + layer
+                    assert torch.equal(
+                        pages, values.to(pages.dtype).view(-1, 1, 1, 1, 1).expand_as(pages)
+                    )
             for end in req.expect_snapshot_points:
                 if end <= req.context_current_position:
                     continue
@@ -520,6 +532,14 @@ def test_dspark_extended_turn_keeps_its_earlier_window(monkeypatch):
                 assert manager.resize_context(req, req.context_chunk_size)
                 batch = _batch([req])
                 manager.prepare_resources(batch)
+                block = manager.tokens_per_block
+                start = req.context_current_position // block
+                slots = manager.get_draft_block_indices([rid])[0][start : end // block]
+                for layer in range(len(manager.draft_layer_ids)):
+                    pages = manager.get_draft_buffers(layer)
+                    for ordinal, slot in enumerate(slots, start):
+                        if slot >= 0:
+                            pages[slot].fill_(ordinal + layer)
                 req.move_to_next_context_chunk()
                 manager.update_context_resources(batch)
             manager.free_resources(req)
@@ -711,11 +731,10 @@ def test_tep_to_dep_transfer(
             r.idx: _regions(gen_managers[r.owner], r.gen.py_request_id, r.idx, r.num_blocks)
             for r in requests
         }
+        expected_window = 2048 if dspark else _DRAFT_WINDOW
         for r in requests:
             manager = gen_managers[r.owner]
-            first_tail_block = (
-                max(0, r.ctx.prompt_len - manager.draft_window_size) // _TOKENS_PER_BLOCK
-            )
+            first_tail_block = max(0, r.ctx.prompt_len - expected_window) // _TOKENS_PER_BLOCK
             expected = {
                 (r.idx, "draft", layer, block)
                 for layer in range(len(manager.draft_layer_ids))
@@ -934,10 +953,89 @@ def test_dep_midchunk_ssm_and_unified_draft_windows(monkeypatch):
                 assert torch.all(pool[slot] == depth // 64 + layer)
             lo, hi = (depth - 2048) // 64, depth // 64
             window = manager.get_draft_block_indices([rid])[0][lo:hi]
+            assert len(window) == hi - lo and all(slot >= 0 for slot in window)
             for layer in range(len(manager.draft_layer_ids)):
                 actual = manager.get_draft_buffers(layer)[window]
                 expected = (words[lo:hi] + layer).to(actual.dtype).view(-1, 1, 1, 1, 1)
                 assert torch.equal(actual, expected.expand_as(actual))
+            manager.free_resources(child)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="native GPU cache pools")
+def test_dep_bt16_reuses_published_tile_state_before_an_unaligned_terminal(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.modeling import (
+        ModelingV2KimiK31ProNvfp4Sm103Dep,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    manager = _manager(
+        1,
+        0,
+        True,
+        "fp8",
+        dspark=True,
+        indexer_k_dtype="fp8",
+        kv_cache_config=KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            dtype="fp8",
+            enable_block_reuse=True,
+            max_gpu_total_bytes=128 << 20,
+            mamba_state_config=MambaStateConfig(
+                periodic_snapshot_interval=128, additional_snapshot_offsets_from_end=[0, 64]
+            ),
+        ),
+        max_seq_len=512,
+        max_batch_size=2,
+        tokens_per_block=64,
+        kda_midchunk_snapshots=True,
+    )
+    manager._kda_prefill_reuse_alignment = (
+        ModelingV2KimiK31ProNvfp4Sm103Dep.kda_prefill_reuse_alignment
+    )
+    scheduler = KVCacheV2Scheduler(
+        2,
+        512,
+        manager,
+        CapacitySchedulerPolicy.MAX_UTILIZATION,
+        ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+    )
+    context = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+    parent = _llm_request(1, 255, context)
+    pools = (*manager.all_ssm_states, *manager.all_conv_states)
+    try:
+        manager.prepare_expect_snapshot_points([parent])
+        assert parent.expect_snapshot_points == [128, 176, 192, 255]
+        assert scheduler.schedule_request([parent], set()).context_requests == [parent]
+        assert parent.context_chunk_size == 255
+        batch = _batch([parent])
+        manager.prepare_resources(batch)
+        snapshots = manager.get_kda_midchunk_snapshots([parent.py_request_id])
+        assert [offset for _, _, offset in snapshots] == [128, 176, 192]
+        for _, slot, offset in snapshots:
+            for pool in pools:
+                pool[slot].fill_(offset)
+        terminal_slot = manager.kv_cache_map[1].get_ssm_block_base_index(manager.ssm_layer_group_id)
+        for pool in pools:
+            pool[terminal_slot].fill_(255)
+        parent.context_current_position = 255
+        manager.update_context_resources(batch)
+        manager.free_resources(parent)
+
+        assert manager.probe_prefix_match_length(list(range(255))) == 255
+        for request_id, length in [(2, 255), (3, 256)]:
+            child = _llm_request(request_id, length, context)
+            manager.prepare_expect_snapshot_points([child])
+            assert manager.prepare_context(child)
+            assert child.prepopulated_prompt_len == 192
+            live = manager.kv_cache_map[request_id].get_ssm_block_base_index(
+                manager.ssm_layer_group_id
+            )
+            for pool in pools:
+                assert torch.all(pool[live] == 192)
             manager.free_resources(child)
     finally:
         manager.shutdown()

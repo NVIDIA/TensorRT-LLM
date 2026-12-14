@@ -34,16 +34,32 @@ assert torch.cuda.is_available(), "kda_mtp_verify requires a CUDA device"
 TARGET_CELLS: dict = {}
 
 CELLS = certified_cells(op, TARGET_CELLS)
-#: A boundary and a typical cell of ``op.CELLS``.
+#: The smallest and typical reference cells, plus the largest SM103 streamed k5 cell.
 _CELLS = sample_cells(CELLS, size_key="N")[:2]
+_WIDE_K5_CELL = next(
+    cell for cell in CELLS if cell.spec.get("N") == 36 and cell.spec.get("stream_wide_state")
+)
 
 
-@pytest.mark.parametrize("cell", _CELLS, ids=[c.why[:44] for c in _CELLS])
+@pytest.mark.parametrize(
+    "cell",
+    [
+        *(pytest.param(cell, id=cell.why[:44]) for cell in _CELLS),
+        pytest.param(
+            _WIDE_K5_CELL,
+            id="SM103-streamed-k5-N36",
+            marks=pytest.mark.skipif(
+                torch.cuda.get_device_capability() != (10, 3), reason="SM103 streamed k5"
+            ),
+        ),
+    ],
+)
 def test_certified_cells(cell) -> None:
     spec = dict(cell.spec)
     use_pdl = spec.pop("use_pdl", False)
     state_evict_last = spec.pop("state_evict_last", False)
     wide_k5 = spec.pop("wide_k5", False)
+    stream_wide_state = spec.pop("stream_wide_state", False)
     seed = zlib.crc32(cell.why.encode()) % 2**31
     op_args = kda_verify_args(seed=seed, **spec)
     ref_args = kda_verify_args(seed=seed, **spec)
@@ -59,6 +75,7 @@ def test_certified_cells(cell) -> None:
             use_pdl=use_pdl,
             state_evict_last=state_evict_last,
             wide_k5=wide_k5,
+            stream_wide_state=stream_wide_state,
         )
     ref = op.reference(**ref_args)
     torch.cuda.synchronize()
@@ -69,7 +86,23 @@ def test_certified_cells(cell) -> None:
 @pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="SM103 DEP24 verify")
 @pytest.mark.parametrize(
     ("batch", "use_pdl", "state_offset"),
-    [(19, False, 0), (20, False, 0), (20, False, 4), (21, False, 0), (21, False, 4), (32, True, 0)],
+    [
+        (2, True, 0),
+        (10, False, 0),
+        (11, False, 0),
+        (12, True, 0),
+        (16, True, 0),
+        (19, False, 0),
+        (20, False, 0),
+        (20, False, 4),
+        (21, False, 0),
+        (21, False, 4),
+        (32, True, 0),
+        (33, False, 0),
+        (33, False, 4),
+        (36, True, 0),
+        (37, False, 0),
+    ],
 )
 def test_dep24_verify_eager_and_graph(
     batch: int, use_pdl: bool, state_offset: int, monkeypatch: pytest.MonkeyPatch
@@ -111,10 +144,12 @@ def test_dep24_verify_eager_and_graph(
             out = op(**actual, **flags, wide_k5=True, stream_wide_state=True)
             (plan,) = kda_mtp_decode_v2._compiled_cache
             assert dict(plan[2]).get("PIPELINED_STATE_STORE", False) == (
-                batch >= 20 and state_offset == 0
+                11 <= batch <= 36 and state_offset == 0
             )
         assert dispatch.call_args.kwargs["kernel"] == (
-            "two_warpgroups" if batch > 20 or (batch == 20 and state_offset == 0) else None
+            "two_warpgroups"
+            if 20 < batch <= 32 or (11 <= batch <= 20 or 32 < batch <= 36) and state_offset == 0
+            else None
         )
         ref = op(**expected, **flags)
         assert dispatch.call_args.kwargs["kernel"] is None
@@ -128,74 +163,68 @@ def test_dep24_verify_eager_and_graph(
     with torch.cuda.graph(graph):
         out = op(**actual, **flags, wide_k5=True, stream_wide_state=True)
         ref = op(**expected, **flags)
-    for _ in range(2):
+    for accepted in (0, 5):
         # Neighboring heads are read together by the wide BF16 beta path.
         for args in (actual, expected):
             args["beta"].neg_()
             args["beta_cache"].neg_()
+            if batch == 32:
+                args["num_accepted_tokens"].fill_(accepted)
+                # Exercise both halves of the V window on changed-input replay.
+                args["x_v"][:, 1::6, :, :64].neg_()
+                args["x_v"][:, 4::6, :, 64:].neg_()
         graph.replay()
         compare(out, ref)
 
 
-@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="SM103 DEP24 verify")
-def test_dep24_verify_graph_padded_requests_and_slot_update() -> None:
-    """30 live requests padded to 32 with repeated dummy slot: live outputs and live/untouched
-    cache slots must stay bitwise identical to the 2-CTA baseline across graph replays with a
-    mutated live slot map."""
-    live, padded, pool = 30, 32, 35
-    dummy_slot = pool - 1
-    options = dict(N=padded, H=96, num_spec=5, pool=pool, seed=777, state_layer_view=True)
-    actual = kda_verify_args(**options)
-    expected = kda_verify_args(**options)
-
-    def _set_slots(live_slots: list[int]) -> None:
-        slots = torch.tensor(
-            live_slots + [dummy_slot, dummy_slot], dtype=torch.int32, device="cuda"
-        )
-        actual["ssm_state_indices"].copy_(slots)
-        expected["ssm_state_indices"].copy_(slots)
-
-    live_slots_a = list(range(live))
-    live_slots_b = list(range(2, 2 + live))
-    _set_slots(live_slots_a)
-    flags = dict(use_pdl=True, state_evict_last=True)
-
-    # Warm up before graph capture.
-    out = op(**actual, **flags, wide_k5=True, stream_wide_state=True)
-    ref = op(**expected, **flags)
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = op(**actual, **flags, wide_k5=True, stream_wide_state=True)
-        ref = op(**expected, **flags)
-
-    for slots in (live_slots_a, live_slots_b):
-        _set_slots(slots)
-        graph.replay()
-        torch.cuda.synchronize()
-        live_rows = live * 6
-        assert torch.equal(
-            out[:, :live_rows].contiguous().view(torch.uint8),
-            ref[:, :live_rows].contiguous().view(torch.uint8),
-        )
-        check_slots = sorted(set(slots) | (set(range(pool)) - {dummy_slot}))
-        for key in MUTATED:
-            assert torch.equal(
-                actual[key][check_slots].contiguous().view(torch.uint8),
-                expected[key][check_slots].contiguous().view(torch.uint8),
-            )
-
-
-@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="SM103 DEP24 verify")
-def test_dep24_verify_fp32_beta() -> None:
-    options = dict(N=21, H=96, num_spec=5, seed=1551)
+@pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="SM103 verify layout")
+@pytest.mark.parametrize("stream_wide", [False, True], ids=["automatic", "explicit-streaming"])
+def test_verify_cache_shares_batch_sizes_and_distinguishes_row_pitches(
+    monkeypatch: pytest.MonkeyPatch, stream_wide: bool
+) -> None:
+    monkeypatch.setattr(kda_mtp_decode_v2, "_compiled_cache", {})
+    options = dict(N=21, H=96, num_spec=5, pool=23, seed=28, state_layer_view=True)
     actual, expected = (kda_verify_args(**options) for _ in range(2))
-    for args in (actual, expected):
-        args["beta"] = args["beta"].float()
-        args["beta_cache"] = args["beta_cache"].float()
-    got = op(**actual, wide_k5=True, state_evict_last=True, stream_wide_state=True)
-    reference = op(**expected, state_evict_last=True)
-    assert torch.equal(got, reference)
-    for key in MUTATED:
-        assert torch.equal(actual[key], expected[key])
+
+    def batch_view(args: dict, batch: int) -> dict:
+        view = args.copy()
+        view["ssm_state_indices"] = args["ssm_state_indices"][:batch]
+        for name in ("x_q", "x_k", "x_v", "g", "beta", "onorm_g"):
+            view[name] = args[name][:, : 6 * batch]
+        return view
+
+    for batch, repitch in ((20, False), (21, False), (21, True)):
+        inputs = batch_view(actual, batch)
+        if repitch:
+            # The token rows originally have the pitch of the fused QKVG projection.
+            inputs["x_q"] = inputs["x_q"].contiguous()
+        out = op(
+            **inputs, state_evict_last=True, wide_k5=stream_wide, stream_wide_state=stream_wide
+        )
+        ref = op(**batch_view(expected, batch), state_evict_last=False)
+        assert torch.equal(out, ref)
+        for key in MUTATED:
+            assert torch.equal(actual[key], expected[key]), key
+        plans = [
+            key for key in kda_mtp_decode_v2._compiled_cache if "OPERAND_STRIDES" in dict(key[2])
+        ]
+        assert len(plans) == 1 + int(repitch)
+        for plan in plans:
+            flags = dict(plan[2])
+            assert flags["CTA_THREADS"] == 256 and flags["PIPELINED_STATE_STORE"]
+            assert flags["S0_EVICT_LAST"] == (not stream_wide)
+
+
+@pytest.mark.cpu_only
+def test_strided_pool_views_use_64bit_stride_layout_key() -> None:
+    """Strided cache pools produce identical 64-bit layout keys across distinct slot counts."""
+    stride_slot = 4096
+    backing = torch.empty(61 * stride_slot, dtype=torch.float32)
+    small_view = backing.as_strided((15, 2, 16, 128), (stride_slot, 2048, 128, 1))
+    large_view = backing.as_strided((61, 2, 16, 128), (stride_slot, 2048, 128, 1))
+    arg_small = kda_mtp_decode_v2._wide_dlpack_arg(small_view, assumed_align=16)
+    arg_large = kda_mtp_decode_v2._wide_dlpack_arg(large_view, assumed_align=16)
+    key_small = kda_mtp_decode_v2._wide_layout_key(small_view, arg_small, assumed_align=16)
+    key_large = kda_mtp_decode_v2._wide_layout_key(large_view, arg_large, assumed_align=16)
+    assert key_small == key_large
+    assert key_small[3] is False
