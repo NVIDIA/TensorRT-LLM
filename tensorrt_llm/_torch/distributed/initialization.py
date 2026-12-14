@@ -290,6 +290,18 @@ def ensure_deepgemm_torch_distributed() -> None:
     )
 
 
+def _is_mpi_initialized() -> bool:
+    """True when MPI is enabled and initialized (safe to query ``mpi_comm()``)."""
+    from tensorrt_llm._utils import ENABLE_MULTI_DEVICE, MPI, mpi_disabled
+
+    return bool(
+        ENABLE_MULTI_DEVICE
+        and not mpi_disabled()
+        and MPI.Is_initialized()
+        and not MPI.Is_finalized()
+    )
+
+
 def ensure_lamport_torch_distributed(
     rank: int,
     world: int,
@@ -302,9 +314,11 @@ def ensure_lamport_torch_distributed(
 
     * A process group is already initialized: verify it matches ``(rank, world)``
       and reuse it as is.
-    * Genuine non-MPI launch (configured MPI communicator has size 1 while
-      ``world > 1``) with valid matching ``MASTER_ADDR``, ``MASTER_PORT``,
-      ``RANK``, and ``WORLD_SIZE``: bring up the group from ``env://``.
+    * Genuine non-MPI launch (MPI disabled or uninitialized, or configured MPI
+      communicator has size 1 while ``world > 1``) with valid matching
+      ``MASTER_ADDR``, ``MASTER_PORT``, ``RANK``, and ``WORLD_SIZE``: bring up
+      the group from ``env://`` without querying MPI when MPI is disabled or
+      uninitialized.
     * Otherwise, verify the configured model MPI communicator matches
       ``(rank, world)`` and host a fresh OS-assigned ``TCPStore`` on rank 0,
       preserving a matching launcher ``MASTER_ADDR`` when present.
@@ -324,10 +338,16 @@ def ensure_lamport_torch_distributed(
         return
 
     device_id = torch.device("cuda", torch.cuda.current_device())
-    from tensorrt_llm._utils import mpi_comm
+    if _is_mpi_initialized():
+        from tensorrt_llm._utils import mpi_comm
 
-    comm = mpi_comm()
-    if comm.Get_size() == 1 and world > 1 and _has_matching_launcher_env(rank, world):
+        comm = mpi_comm()
+        use_launcher_env = comm.Get_size() == 1 and world > 1
+    else:
+        comm = None
+        use_launcher_env = True
+
+    if use_launcher_env and _has_matching_launcher_env(rank, world):
         init_torch_distributed(
             backend="nccl",
             rank=rank,
@@ -335,6 +355,12 @@ def ensure_lamport_torch_distributed(
             device_id=device_id,
         )
         return
+
+    if comm is None:
+        raise RuntimeError(
+            f"[Lamport] MPI is disabled or uninitialized and the launcher environment "
+            f"does not match rank {rank} of {world}."
+        )
 
     if comm.Get_size() != world or comm.Get_rank() != rank:
         raise RuntimeError(

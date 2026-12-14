@@ -39,11 +39,18 @@ def process_group(monkeypatch):
     return initialize
 
 
-def _mpi_comm(monkeypatch, rank, address=None):
+def _mpi_comm(monkeypatch, rank, address=None, size=8):
     comm = Mock()
-    comm.Get_size.return_value = 8
+    comm.Get_size.return_value = size
     comm.Get_rank.return_value = rank
     comm.bcast.side_effect = lambda value, root: value if rank == root else address
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    monkeypatch.setattr(utils, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(
+        utils,
+        "MPI",
+        SimpleNamespace(Is_initialized=lambda: True, Is_finalized=lambda: False),
+    )
     monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
     return comm
 
@@ -96,16 +103,14 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
         "WORLD_SIZE": "8",
     }.items():
         monkeypatch.setenv(name, value)
-    single_comm = Mock()
-    single_comm.Get_size.return_value = 1
-    single_comm.Get_rank.return_value = 0
-    monkeypatch.setattr(utils, "mpi_comm", lambda: single_comm)
+    single_comm = _mpi_comm(monkeypatch, rank=0, size=1)
     discover = Mock(side_effect=AssertionError("Explicit rendezvous must not discover an address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
 
     _lamport.ensure_process_group(rank=3, world=8)
 
     discover.assert_not_called()
+    single_comm.Get_size.assert_called_once()
     single_comm.bcast.assert_not_called()
     assert os.environ["MASTER_ADDR"] == "explicit-master.example"
     assert os.environ["MASTER_PORT"] == "34567"

@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import socket
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -37,6 +38,17 @@ def _mock_comm(*, rank: int, world: int, bcast=None):
     return comm
 
 
+def _set_mock_mpi_comm(monkeypatch: pytest.MonkeyPatch, comm: Mock) -> None:
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    monkeypatch.setattr(utils, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(
+        utils,
+        "MPI",
+        SimpleNamespace(Is_initialized=lambda: True, Is_finalized=lambda: False),
+    )
+    monkeypatch.setattr(utils, "mpi_comm", lambda c=comm: c)
+
+
 def _run_root_and_peer(
     monkeypatch,
     caller_rank0,
@@ -60,7 +72,7 @@ def _run_root_and_peer(
     comm_rank0 = _mock_comm(rank=0, world=2, bcast=_bcast_root)
     comm_rank0.allgather.side_effect = lambda _name: [root_host, peer_host]
     monkeypatch.setattr(socket, "gethostname", lambda: root_host)
-    monkeypatch.setattr(utils, "mpi_comm", lambda c=comm_rank0: c)
+    _set_mock_mpi_comm(monkeypatch, comm_rank0)
     caller_rank0()
     assert len(captured_stores) == 1
     root_store = captured_stores.pop()
@@ -70,7 +82,7 @@ def _run_root_and_peer(
     comm_rank1 = _mock_comm(rank=1, world=2, bcast=lambda _val, root: broadcast_payload[0])
     comm_rank1.allgather.side_effect = lambda _name: [root_host, peer_host]
     monkeypatch.setattr(socket, "gethostname", lambda: peer_host)
-    monkeypatch.setattr(utils, "mpi_comm", lambda c=comm_rank1: c)
+    _set_mock_mpi_comm(monkeypatch, comm_rank1)
     caller_rank1()
     assert len(captured_stores) == 1
     peer_store = captured_stores.pop()
@@ -155,7 +167,7 @@ def test_lamport_split_model_comm_uses_subcomm_fresh_store(monkeypatch, env_rank
     sub_comm = _mock_comm(
         rank=1, world=4, bcast=lambda _val, root: ("10.0.0.10", 41234, False, None)
     )
-    monkeypatch.setattr(utils, "mpi_comm", lambda: sub_comm)
+    _set_mock_mpi_comm(monkeypatch, sub_comm)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     fake_store = Mock()
@@ -217,7 +229,7 @@ def test_rank_zero_mpi_launcher_addr_selection(
     monkeypatch.setenv("WORLD_SIZE", "4")
 
     comm = _mock_comm(rank=0, world=4)
-    monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
+    _set_mock_mpi_comm(monkeypatch, comm)
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -255,10 +267,36 @@ def test_rank_zero_mpi_launcher_addr_selection(
     )
 
 
-def test_lamport_non_mpi_launcher_honors_matching_env(monkeypatch):
-    """Genuine non-MPI launches with valid matching env use env:// without touching MPI."""
+@pytest.mark.parametrize("mpi_mode", ["singleton_mpi", "disabled_mpi", "uninitialized_mpi"])
+def test_lamport_non_mpi_launcher_honors_matching_env(monkeypatch, mpi_mode):
+    """Genuine non-MPI launches with valid matching env use env:// without querying disabled/uninitialized MPI."""
     single_comm = _mock_comm(rank=0, world=1)
-    monkeypatch.setattr(utils, "mpi_comm", lambda: single_comm)
+    mpi_comm_guard = Mock(
+        side_effect=AssertionError(
+            "Must not query mpi_comm() when MPI is disabled or uninitialized"
+        )
+    )
+    if mpi_mode == "singleton_mpi":
+        _set_mock_mpi_comm(monkeypatch, single_comm)
+    elif mpi_mode == "disabled_mpi":
+        monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+        monkeypatch.setattr(utils, "ENABLE_MULTI_DEVICE", True)
+        monkeypatch.setattr(
+            utils,
+            "MPI",
+            SimpleNamespace(Is_initialized=lambda: True, Is_finalized=lambda: False),
+        )
+        monkeypatch.setattr(utils, "mpi_comm", mpi_comm_guard)
+    else:
+        monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+        monkeypatch.setattr(utils, "ENABLE_MULTI_DEVICE", True)
+        monkeypatch.setattr(
+            utils,
+            "MPI",
+            SimpleNamespace(Is_initialized=lambda: False, Is_finalized=lambda: False),
+        )
+        monkeypatch.setattr(utils, "mpi_comm", mpi_comm_guard)
+
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     init_pg = Mock()
@@ -274,13 +312,23 @@ def test_lamport_non_mpi_launcher_honors_matching_env(monkeypatch):
 
     glm_lamport.ensure_process_group(rank=2, world=4)
 
-    single_comm.bcast.assert_not_called()
+    if mpi_mode == "singleton_mpi":
+        single_comm.Get_size.assert_called_once()
+        single_comm.bcast.assert_not_called()
+    else:
+        mpi_comm_guard.assert_not_called()
     init_pg.assert_called_once_with(
         backend="nccl",
         rank=2,
         world_size=4,
         device_id=torch.device("cuda", 2),
     )
+
+    if mpi_mode != "singleton_mpi":
+        monkeypatch.setenv("WORLD_SIZE", "1")
+        with pytest.raises(RuntimeError, match="MPI is disabled or uninitialized"):
+            glm_lamport.ensure_process_group(rank=2, world=4)
+        mpi_comm_guard.assert_not_called()
 
 
 @pytest.mark.parametrize(
