@@ -15,6 +15,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
 from .capabilities import CapabilityCache, param_domain_accepts
+from .errors import EngineValidationError
 
 __all__ = [
     "MappedRequest",
@@ -90,7 +91,10 @@ def apply_prompt_truncation(
     )
     if trunc is not None:
         if isinstance(trunc, bool) or not isinstance(trunc, int):
-            raise ValueError(f"truncate_prompt_tokens must be an int, got {trunc!r}")
+            raise EngineValidationError(
+                f"truncate_prompt_tokens must be an int, got {trunc!r}",
+                field="truncate_prompt_tokens",
+            )
         if trunc > 0 and len(ids) > trunc:
             return ids[-int(trunc) :]
     return ids
@@ -99,7 +103,7 @@ def apply_prompt_truncation(
 def _encode_text_no_special(tokenizer: object, text: str) -> list[int]:
     """Encode a stop/bad string without special tokens using HF/TRT-LLM tokenizer."""
     if tokenizer is None:
-        raise ValueError(f"Tokenizer is required to encode string {text!r}")
+        raise EngineValidationError(f"Tokenizer is required to encode string {text!r}")
 
     inner_tok = getattr(tokenizer, "tokenizer", None)
     candidates: list[object] = [tokenizer]
@@ -134,6 +138,7 @@ def tokenize_stop_sequences(
     stop_token_ids: Sequence[int] | None = None,
     stop_strings: str | Sequence[str] | None = None,
     extra_eos_ids: Sequence[int] | None = None,
+    field: str = "stop.sequences",
 ) -> list[tuple[int | str, tuple[int, ...]]]:
     """Assemble stop sequences in native REQ-45 order."""
     entries: list[tuple[int | str, tuple[int, ...]]] = []
@@ -142,7 +147,10 @@ def tokenize_stop_sequences(
     for tid in stop_token_ids or ():
         tid_i = int(tid)
         if tid_i < 0:
-            raise ValueError(f"stop_token_ids entry must be non-negative, got {tid_i}")
+            raise EngineValidationError(
+                f"stop_token_ids entry must be non-negative, got {tid_i}",
+                field=field,
+            )
         seq = (tid_i,)
         if seq not in seen_seqs:
             seen_seqs.add(seq)
@@ -152,7 +160,10 @@ def tokenize_stop_sequences(
         strs = [stop_strings] if isinstance(stop_strings, str) else list(stop_strings)
         for s in strs:
             if not isinstance(s, str) or not s:
-                raise ValueError(f"stop strings must be non-empty strings, got {s!r}")
+                raise EngineValidationError(
+                    f"stop strings must be non-empty strings, got {s!r}",
+                    field=field,
+                )
             ids = tuple(_encode_text_no_special(tokenizer, s))
             if ids and ids not in seen_seqs:
                 seen_seqs.add(ids)
@@ -170,18 +181,33 @@ def tokenize_stop_sequences(
 
 def _parse_logit_bias_pair(raw_key: object, raw_val: object, *, source: str) -> tuple[int, float]:
     if isinstance(raw_key, bool) or not isinstance(raw_key, (int, str)):
-        raise ValueError(f"Invalid {source} token id key: {raw_key!r}")
+        raise EngineValidationError(
+            f"Invalid {source} token id key: {raw_key!r}",
+            field="sampling.logit_bias",
+        )
     try:
         tid = int(raw_key)
     except ValueError:
-        raise ValueError(f"Invalid {source} token id key: {raw_key!r}") from None
+        raise EngineValidationError(
+            f"Invalid {source} token id key: {raw_key!r}",
+            field="sampling.logit_bias",
+        ) from None
     if tid < 0:
-        raise ValueError(f"{source} token id must be >= 0, got {tid}")
+        raise EngineValidationError(
+            f"{source} token id must be >= 0, got {tid}",
+            field="sampling.logit_bias",
+        )
     if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-        raise ValueError(f"{source}[{tid}] must be a number, got {raw_val!r}")
+        raise EngineValidationError(
+            f"{source}[{tid}] must be a number, got {raw_val!r}",
+            field="sampling.logit_bias",
+        )
     fval = float(raw_val)
     if not math.isfinite(fval):
-        raise ValueError(f"{source}[{tid}] must be finite, got {fval!r}")
+        raise EngineValidationError(
+            f"{source}[{tid}] must be finite, got {fval!r}",
+            field="sampling.logit_bias",
+        )
     return tid, fval
 
 
@@ -211,8 +237,9 @@ def _materialize_logit_bias(
             for raw_key, raw_val in raw_emb.items():
                 tid, fval = _parse_logit_bias_pair(raw_key, raw_val, source="embedding_bias")
                 if not (-100.0 <= fval <= 100.0):
-                    raise ValueError(
-                        f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}"
+                    raise EngineValidationError(
+                        f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}",
+                        field="sampling.logit_bias",
                     )
                 merged[tid] = fval
         elif isinstance(raw_emb, Sequence) and not isinstance(raw_emb, (str, bytes, bytearray)):
@@ -220,9 +247,10 @@ def _materialize_logit_bias(
             if items and _is_sparse_bias_pair(items[0]):
                 for idx, entry in enumerate(items):
                     if not _is_sparse_bias_pair(entry) or len(entry) != 2:
-                        raise ValueError(
+                        raise EngineValidationError(
                             f"Sparse embedding_bias[{idx}] must be a (token_id, bias) pair, "
-                            f"got {entry!r}"
+                            f"got {entry!r}",
+                            field="sampling.logit_bias",
                         )
                     tid, fval = _parse_logit_bias_pair(
                         entry[0],
@@ -230,35 +258,45 @@ def _materialize_logit_bias(
                         source="embedding_bias",
                     )
                     if not (-100.0 <= fval <= 100.0):
-                        raise ValueError(
-                            f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}"
+                        raise EngineValidationError(
+                            f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}",
+                            field="sampling.logit_bias",
                         )
                     merged[tid] = fval
             else:
                 for idx, val in enumerate(items):
                     if isinstance(val, bool) or not isinstance(val, (int, float)):
-                        raise ValueError(
-                            f"embedding_bias[{idx}] must be a finite number, got {val!r}"
+                        raise EngineValidationError(
+                            f"embedding_bias[{idx}] must be a finite number, got {val!r}",
+                            field="sampling.logit_bias",
                         )
                     fval = float(val)
                     if fval != 0.0:
                         if not math.isfinite(fval) or not (-100.0 <= fval <= 100.0):
-                            raise ValueError(
-                                f"embedding_bias[{idx}] must be finite in [-100, 100], got {fval!r}"
+                            raise EngineValidationError(
+                                f"embedding_bias[{idx}] must be finite in [-100, 100], got {fval!r}",
+                                field="sampling.logit_bias",
                             )
                         merged[idx] = fval
         else:
-            raise ValueError(f"Unsupported embedding_bias type: {type(embedding_bias).__name__}")
+            raise EngineValidationError(
+                f"Unsupported embedding_bias type: {type(embedding_bias).__name__}",
+                field="sampling.logit_bias",
+            )
 
     if logit_bias is not None:
         if not isinstance(logit_bias, Mapping):
-            raise ValueError(
-                f"logit_bias must be a mapping of token_id to bias, got {type(logit_bias).__name__}"
+            raise EngineValidationError(
+                f"logit_bias must be a mapping of token_id to bias, got {type(logit_bias).__name__}",
+                field="sampling.logit_bias",
             )
         for raw_key, raw_val in logit_bias.items():
             tid, fval = _parse_logit_bias_pair(raw_key, raw_val, source="logit_bias")
             if not (-100.0 <= fval <= 100.0):
-                raise ValueError(f"logit_bias[{tid}] must be finite in [-100, 100], got {fval!r}")
+                raise EngineValidationError(
+                    f"logit_bias[{tid}] must be finite in [-100, 100], got {fval!r}",
+                    field="sampling.logit_bias",
+                )
             merged[tid] = fval
 
     return [
@@ -308,8 +346,9 @@ class RequestMapper:
             if self._caps.capabilities.model.eos_token_ids:
                 end_id = int(self._caps.capabilities.model.eos_token_ids[0])
         if end_id is None:
-            raise ValueError(
-                "Cannot materialize required stop.end_id: no end_id or tokenizer eos_token_id available"
+            raise EngineValidationError(
+                "Cannot materialize required stop.end_id: no end_id or tokenizer eos_token_id available",
+                field="stop.end_id",
             )
 
         pad_id = getattr(sampling_params, "pad_id", None)
@@ -362,52 +401,86 @@ class RequestMapper:
     ) -> MappedRequest:
         """Synchronously build and validate an aggregated trtllm.engine.v1.Request."""
         if prompt_adapter_request is not None:
-            raise ValueError("prompt_adapter_request is deprecated and not supported")
+            raise EngineValidationError(
+                "prompt_adapter_request is deprecated and not supported",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="prompt_adapter_request",
+            )
         if disaggregated_params is not None:
-            raise ValueError(
-                "disaggregated_params is not supported on the aggregated engine gRPC client"
+            raise EngineValidationError(
+                "disaggregated_params is not supported on the aggregated engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="disagg",
             )
         if lora_request is not None:
-            raise ValueError("lora_request is not supported on this engine gRPC client")
+            raise EngineValidationError(
+                "lora_request is not supported on this engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="lora",
+            )
         if multimodal_input:
-            raise ValueError("multimodal_input is not supported on this engine gRPC client")
+            raise EngineValidationError(
+                "multimodal_input is not supported on this engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="mm",
+            )
         if kv_cache_retention_config is not None:
-            raise ValueError(
-                "kv_cache_retention_config is not supported on this engine gRPC client"
+            raise EngineValidationError(
+                "kv_cache_retention_config is not supported on this engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="kv.retention",
             )
         if kv_hints is not None:
-            raise ValueError("kv_hints is not supported on this engine gRPC client")
+            raise EngineValidationError(
+                "kv_hints is not supported on this engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="kv.hints",
+            )
 
         tok = tokenizer if tokenizer is not None else self._tokenizer
         sp = sampling_params
 
         if sp is not None:
             if getattr(sp, "thinking_token_budget", None) is not None:
-                raise ValueError(
-                    "thinking_token_budget is not supported on this engine gRPC client"
+                raise EngineValidationError(
+                    "thinking_token_budget is not supported on this engine gRPC client",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="thinking_token_budget",
                 )
             if getattr(sp, "watermarking", None) is not None:
-                raise ValueError("watermarking is not supported over trtllm.engine.v1")
+                raise EngineValidationError(
+                    "watermarking is not supported over trtllm.engine.v1",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sampling.watermarking",
+                )
             if getattr(sp, "apply_batched_logits_processor", False):
-                raise ValueError(
-                    "apply_batched_logits_processor is not supported over trtllm.engine.v1"
+                raise EngineValidationError(
+                    "apply_batched_logits_processor is not supported over trtllm.engine.v1",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="apply_batched_logits_processor",
                 )
             if getattr(sp, "exclude_input_from_output", True) is False:
-                raise ValueError(
-                    "exclude_input_from_output=False is not supported over trtllm.engine.v1"
+                raise EngineValidationError(
+                    "exclude_input_from_output=False is not supported over trtllm.engine.v1",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="exclude_input_from_output",
                 )
             if getattr(sp, "_decoder_output_token_prefix", None):
-                raise ValueError(
-                    "_decoder_output_token_prefix is not supported over trtllm.engine.v1"
+                raise EngineValidationError(
+                    "_decoder_output_token_prefix is not supported over trtllm.engine.v1",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sampling.decoder_output_token_prefix",
                 )
             raw_lp = getattr(sp, "logits_processor", None)
             if raw_lp is not None and not (isinstance(raw_lp, (list, tuple)) and not raw_lp):
-                raise ValueError(
-                    "Arbitrary Python callable logits_processor is not supported over trtllm.engine.v1"
+                raise EngineValidationError(
+                    "Arbitrary Python callable logits_processor is not supported over trtllm.engine.v1",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="logits_processors",
                 )
 
         if not prompt_token_ids:
-            raise ValueError("prompt_token_ids must be non-empty")
+            raise EngineValidationError("prompt_token_ids must be non-empty", field="prompt_tokens")
         prompt_ids = apply_prompt_truncation(prompt_token_ids, sp)
 
         req = pb.request_pb2.Request(
@@ -426,8 +499,9 @@ class RequestMapper:
                 or queue_age_us < 0
                 or queue_age_us > _UINT64_MAX
             ):
-                raise ValueError(
-                    f"queue_age_us must be an int in [0, {_UINT64_MAX}], got {queue_age_us!r}"
+                raise EngineValidationError(
+                    f"queue_age_us must be an int in [0, {_UINT64_MAX}], got {queue_age_us!r}",
+                    field="queue_age_us",
                 )
             req.queue_age_us = int(queue_age_us)
         if arrival_time_ns is not None:
@@ -437,8 +511,9 @@ class RequestMapper:
                 or arrival_time_ns < 0
                 or arrival_time_ns > _UINT64_MAX
             ):
-                raise ValueError(
-                    f"arrival_time_ns must be an int in [0, {_UINT64_MAX}], got {arrival_time_ns!r}"
+                raise EngineValidationError(
+                    f"arrival_time_ns must be an int in [0, {_UINT64_MAX}], got {arrival_time_ns!r}",
+                    field="arrival_time_ns",
                 )
             req.arrival_time_ns = int(arrival_time_ns)
 
@@ -462,7 +537,10 @@ class RequestMapper:
         if cache_salt is not None:
             s = str(cache_salt)
             if len(s.encode("utf-8")) > 256:
-                raise ValueError("cache_salt must be <= 256 UTF-8 bytes")
+                raise EngineValidationError(
+                    "cache_salt must be <= 256 UTF-8 bytes",
+                    field="kv.cache_salt",
+                )
             req.kv.cache_salt = s
         if trace_headers:
             tp = trace_headers.get("traceparent", "")
@@ -505,14 +583,20 @@ class RequestMapper:
         use_beam = bool(getattr(sp, "use_beam_search", False))
         bwa_raw = getattr(sp, "beam_width_array", None)
         if use_beam or bwa_raw:
-            raise ValueError("beam search is not supported on this engine gRPC client")
+            raise EngineValidationError(
+                "beam search is not supported on this engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="sampling.use_beam_search" if use_beam else "sampling.beam_width_array",
+            )
 
         provided = getattr(sp, "_request_provided_fields", None)
         for beam_attr in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
             beam_val = getattr(sp, beam_attr, None)
             if beam_val is not None and (provided is None or beam_attr in provided):
-                raise ValueError(
-                    f"sampling.{beam_attr} is a beam-search parameter and is not supported on this engine gRPC client"
+                raise EngineValidationError(
+                    f"sampling.{beam_attr} is a beam-search parameter and is not supported on this engine gRPC client",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field=f"sampling.{beam_attr}",
                 )
 
         n_raw = getattr(sp, "n", 1)
@@ -520,17 +604,26 @@ class RequestMapper:
             n = 1
         else:
             if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 1:
-                raise ValueError(f"n must be an integer >= 1, got {n_raw!r}")
+                raise EngineValidationError(
+                    f"n must be an integer >= 1, got {n_raw!r}",
+                    field="sampling.num_sequences",
+                )
             n = int(n_raw)
         best_of_raw = getattr(sp, "best_of", None)
         if best_of_raw is None:
             best_of = n
         else:
             if isinstance(best_of_raw, bool) or not isinstance(best_of_raw, int) or best_of_raw < 1:
-                raise ValueError(f"best_of must be an integer >= 1, got {best_of_raw!r}")
+                raise EngineValidationError(
+                    f"best_of must be an integer >= 1, got {best_of_raw!r}",
+                    field="sampling.num_sequences",
+                )
             best_of = int(best_of_raw)
         if best_of < n:
-            raise ValueError(f"best_of ({best_of}) must be >= n ({n})")
+            raise EngineValidationError(
+                f"best_of ({best_of}) must be >= n ({n})",
+                field="sampling.num_sequences",
+            )
         proto.num_sequences = best_of
         proto.beam_width = 1
 
@@ -574,7 +667,10 @@ class RequestMapper:
             if _should_send(attr):
                 val = getattr(sp, attr)
                 if isinstance(val, bool) or not math.isfinite(float(val)):
-                    raise ValueError(f"sampling.{attr} must be a finite float, got {val!r}")
+                    raise EngineValidationError(
+                        f"sampling.{attr} must be a finite float, got {val!r}",
+                        field=f"sampling.{attr}",
+                    )
                 setattr(proto, attr, float(val))
 
         for attr in (
@@ -587,29 +683,36 @@ class RequestMapper:
             if _should_send(attr):
                 val = getattr(sp, attr)
                 if isinstance(val, bool) or not isinstance(val, int):
-                    raise ValueError(f"sampling.{attr} must be an int, got {val!r}")
+                    raise EngineValidationError(
+                        f"sampling.{attr} must be an int, got {val!r}",
+                        field=f"sampling.{attr}",
+                    )
                 if attr == "prompt_ignore_length":
                     if val <= 0:
                         continue
                     if val > _UINT32_MAX:
-                        raise ValueError(
-                            f"sampling.prompt_ignore_length must be <= {_UINT32_MAX}, got {val!r}"
+                        raise EngineValidationError(
+                            f"sampling.prompt_ignore_length must be <= {_UINT32_MAX}, got {val!r}",
+                            field="sampling.prompt_ignore_length",
                         )
                 elif attr == "seed":
                     if val < 0 or val > _UINT64_MAX:
-                        raise ValueError(
-                            f"sampling.seed must be in [0, {_UINT64_MAX}], got {val!r}"
+                        raise EngineValidationError(
+                            f"sampling.seed must be in [0, {_UINT64_MAX}], got {val!r}",
+                            field="sampling.seed",
                         )
                 elif attr in ("top_k", "no_repeat_ngram_size"):
                     if val < 0 or val > _UINT32_MAX:
-                        raise ValueError(
-                            f"sampling.{attr} must be in [0, {_UINT32_MAX}], got {val!r}"
+                        raise EngineValidationError(
+                            f"sampling.{attr} must be in [0, {_UINT32_MAX}], got {val!r}",
+                            field=f"sampling.{attr}",
                         )
                 elif attr == "top_p_reset_ids":
                     if val < _INT32_MIN or val > _INT32_MAX:
-                        raise ValueError(
+                        raise EngineValidationError(
                             f"sampling.top_p_reset_ids must be in [{_INT32_MIN}, {_INT32_MAX}], "
-                            f"got {val!r}"
+                            f"got {val!r}",
+                            field="sampling.top_p_reset_ids",
                         )
                 setattr(proto, attr, int(val))
 
@@ -627,9 +730,10 @@ class RequestMapper:
             mode_str = str(getattr(lp_mode, "value", lp_mode)).strip().lower()
             if mode_str:
                 if mode_str not in _LOGPROBS_MODE_TO_PROTO:
-                    raise ValueError(
+                    raise EngineValidationError(
                         f"sampling.logprobs_mode={lp_mode!r} is unrecognized "
-                        f"(expected one of {sorted(_LOGPROBS_MODE_TO_PROTO)})"
+                        f"(expected one of {sorted(_LOGPROBS_MODE_TO_PROTO)})",
+                        field="sampling.logprobs_mode",
                     )
                 proto_mode = _LOGPROBS_MODE_TO_PROTO[mode_str]
                 cap_modes = (
@@ -665,8 +769,9 @@ class RequestMapper:
                     or max_tokens < 1
                     or max_tokens > _UINT32_MAX
                 ):
-                    raise ValueError(
-                        f"max_tokens must be in [1, {_UINT32_MAX}], got {max_tokens!r}"
+                    raise EngineValidationError(
+                        f"max_tokens must be in [1, {_UINT32_MAX}], got {max_tokens!r}",
+                        field="stop.max_tokens",
                     )
                 stop_proto.max_tokens = int(max_tokens)
 
@@ -678,12 +783,14 @@ class RequestMapper:
                     or min_tokens < 0
                     or min_tokens > _UINT32_MAX
                 ):
-                    raise ValueError(
-                        f"min_tokens must be in [0, {_UINT32_MAX}], got {min_tokens!r}"
+                    raise EngineValidationError(
+                        f"min_tokens must be in [0, {_UINT32_MAX}], got {min_tokens!r}",
+                        field="stop.min_tokens",
                     )
                 if max_tokens is not None and min_tokens > int(max_tokens):
-                    raise ValueError(
-                        f"min_tokens ({min_tokens}) cannot exceed max_tokens ({int(max_tokens)})"
+                    raise EngineValidationError(
+                        f"min_tokens ({min_tokens}) cannot exceed max_tokens ({int(max_tokens)})",
+                        field="stop.min_tokens",
                     )
                 if min_tokens > 0:
                     stop_proto.min_tokens = int(min_tokens)
@@ -743,10 +850,11 @@ class RequestMapper:
                     if max_seq <= 0:
                         dedup_extra = []
                     elif len(user_entries) + len(dedup_extra) > max_seq:
-                        raise ValueError(
+                        raise EngineValidationError(
                             f"stop.sequences has {len(user_entries)} user entries plus "
                             f"{len(dedup_extra)} extra model EOS tokens, exceeding engine "
-                            f"max_sequences={max_seq}"
+                            f"max_sequences={max_seq}",
+                            field="stop.sequences",
                         )
 
             stop_entries = list(user_entries)
@@ -763,6 +871,7 @@ class RequestMapper:
                     tokenizer,
                     stop_token_ids=bad_token_ids,
                     stop_strings=bad_strs,
+                    field="stop.bad_sequences",
                 )
                 for _label, seq in bad_entries:
                     stop_proto.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))
@@ -809,7 +918,10 @@ class RequestMapper:
             effective_lp_rank: bool | None = None
             if lp is not None:
                 if isinstance(lp, bool) or not isinstance(lp, int) or lp < 0:
-                    raise ValueError(f"logprobs must be an integer >= 0, got {lp!r}")
+                    raise EngineValidationError(
+                        f"logprobs must be an integer >= 0, got {lp!r}",
+                        field="output.logprobs",
+                    )
                 out.logprobs = int(lp)
                 if explicit_lp_rank is not None:
                     effective_lp_rank = bool(explicit_lp_rank)
@@ -823,7 +935,10 @@ class RequestMapper:
 
             if plp is not None:
                 if isinstance(plp, bool) or not isinstance(plp, int) or plp < 0:
-                    raise ValueError(f"prompt_logprobs must be an integer >= 0, got {plp!r}")
+                    raise EngineValidationError(
+                        f"prompt_logprobs must be an integer >= 0, got {plp!r}",
+                        field="output.prompt_logprobs",
+                    )
                 out.prompt_logprobs = int(plp)
                 if explicit_plp_rank is not None:
                     want_plp_rank = bool(explicit_plp_rank)
@@ -843,7 +958,11 @@ class RequestMapper:
                 or bool(getattr(sp, "return_routed_experts", False))
                 or bool(getattr(sp, "additional_model_outputs", None))
             ):
-                raise ValueError("output tensor delivery is not supported on this engine client")
+                raise EngineValidationError(
+                    "output tensor delivery is not supported on this engine client",
+                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="output.tensors",
+                )
 
         if emit_perf or want_tb or return_decoding_stats:
             out.metrics.perf = emit_perf
@@ -877,8 +996,9 @@ class RequestMapper:
         if not chosen:
             return
         if len(chosen) > 1:
-            raise ValueError(
-                f"Only one guided_decoding kind may be set, got {[c[0] for c in chosen]}"
+            raise EngineValidationError(
+                f"Only one guided_decoding kind may be set, got {[c[0] for c in chosen]}",
+                field="guided",
             )
         kind_name, val = chosen[0]
         if kind_name in ("json", "json_schema"):
@@ -897,8 +1017,9 @@ class RequestMapper:
             req.guided.structural_tag = str(val)
         elif kind_name == "choice":
             if not isinstance(val, Iterable) or isinstance(val, (str, bytes, bytearray)):
-                raise ValueError(
-                    f"guided_decoding.choice must be a sequence of strings, got {val!r}"
+                raise EngineValidationError(
+                    f"guided_decoding.choice must be a sequence of strings, got {val!r}",
+                    field="guided.choice",
                 )
             req.guided.choice.choices.extend(str(c) for c in val)
 
@@ -914,10 +1035,16 @@ class RequestMapper:
         any_set = False
         if priority is not None:
             if isinstance(priority, bool) or not isinstance(priority, (int, float)):
-                raise ValueError(f"priority must be a float in [0, 1], got {priority!r}")
+                raise EngineValidationError(
+                    f"priority must be a float in [0, 1], got {priority!r}",
+                    field="sched.priority",
+                )
             fprio = float(priority)
             if not math.isfinite(fprio) or not (0.0 <= fprio <= 1.0):
-                raise ValueError(f"priority must be finite in [0, 1], got {priority!r}")
+                raise EngineValidationError(
+                    f"priority must be finite in [0, 1], got {priority!r}",
+                    field="sched.priority",
+                )
             sched.priority = fprio
             any_set = True
         if scheduling_params is not None:
@@ -929,8 +1056,9 @@ class RequestMapper:
                     or dp_rank < 0
                     or dp_rank > _UINT32_MAX
                 ):
-                    raise ValueError(
-                        f"attention_dp_rank must be an int in [0, {_UINT32_MAX}], got {dp_rank!r}"
+                    raise EngineValidationError(
+                        f"attention_dp_rank must be an int in [0, {_UINT32_MAX}], got {dp_rank!r}",
+                        field="sched.attention_dp_rank",
                     )
             dp_relax = getattr(scheduling_params, "attention_dp_relax", None)
             # Without attention DP, rank 0 and the relax flag have no effect (the

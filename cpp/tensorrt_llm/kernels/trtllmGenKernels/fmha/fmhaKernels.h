@@ -190,6 +190,7 @@ public:
         , mNumEltsPerSageAttnBlkP(numEltsPerSageAttnBlkP)
         , mNumEltsPerSageAttnBlkV(numEltsPerSageAttnBlkV)
     {
+        suppressTrtllmGenVerboseLogging();
     }
 
     void loadKernels()
@@ -1146,6 +1147,20 @@ private:
         static constexpr std::string_view kBuildRelPath = kDefaultBuildRelPath;
 #endif
         return tensorrt_llm::common::getFmhaExecPath(kBuildRelPath, kBuildAbsDir);
+    }
+
+    static void suppressTrtllmGenVerboseLogging()
+    {
+        static std::once_flag sOnce;
+        std::call_once(sOnce,
+            []()
+            {
+                // GenLog in libTrtLlmGen.a defaults to INFO verbosity; silence per-call
+                // FmhaAutoTuner selection messages on cubin paths without resolving NVRTC headers.
+                FmhaInterface interface("/", /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/false);
+                interface.setVerbose(false);
+            });
     }
 
     FmhaInterface& getFmhaInterface() const
