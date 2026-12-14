@@ -88,9 +88,11 @@ def test_full_context_plan_runs_primts_runtime_contract_on_cpu(
     own_reducer: bool,
 ) -> None:
     """Exercise plan construction and runtime operands without CUDA kernels."""
-    from tensorrt_llm._torch.attention.backends.prims_ts import decode as tsdec
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode import (
-        fmha_decode_config,
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode import (
+        launch as tsdec_launch,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (
         m3_fullctx_decode,
@@ -148,7 +150,9 @@ def test_full_context_plan_runs_primts_runtime_contract_on_cpu(
     monkeypatch.setattr(
         fmha_decode_config, "get_max_active_clusters_for_cluster_size", lambda cluster_size: 1
     )
-    monkeypatch.setattr(tsdec, "_get_compiled_decode", lambda spec: (main_kernel, compiled_reducer))
+    monkeypatch.setattr(
+        tsdec_launch, "get_compiled_decode", lambda spec: (main_kernel, compiled_reducer)
+    )
     monkeypatch.setattr(
         torch.ops.trtllm, "minimax_m3_sm107_tp2_fullctx_reduce", owned_reducer, raising=False
     )

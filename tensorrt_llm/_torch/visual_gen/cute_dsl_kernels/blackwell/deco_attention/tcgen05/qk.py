@@ -126,17 +126,21 @@ class QkK96:
         self.layout_tiler = (*mma_tiler, 768)
 
     # -------------------------------------------------------------------------------- host side
-    def global_tensors(self, qk_ptrs, s, h, b):
-        """Q', K' [B, S, H, 256 E2M1] -> (s, d, ((h_r, h), b)) and their scale factors in the sm103 atom layout."""
+    def global_tensors(self, qk_ptrs, s, sk, h, b):
+        """Q' [B, SQ, H, 256 E2M1] -> (s, d, ((h_r, h), b)), K' [B, SK, H, 256 E2M1] -> (sk, d, ((h_r, h), b)) and
+        their scale factors in the sm103 atom layout."""
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
         d = self.channels
         h_r = 1
-        q_layout = cute.make_layout(
-            (s, d, ((h_r, h), b)),
-            stride=(h * ROW_ELEMS, 1, ((ROW_ELEMS, ROW_ELEMS), Int64(s) * h * ROW_ELEMS)),
+        q_layout, k_layout = (
+            cute.make_layout(
+                (n, d, ((h_r, h), b)),
+                stride=(h * ROW_ELEMS, 1, ((ROW_ELEMS, ROW_ELEMS), Int64(n) * h * ROW_ELEMS)),
+            )
+            for n in (s, sk)
         )
         q = cute.make_tensor(q_ptr, q_layout)
-        k = cute.make_tensor(k_ptr, q_layout)
+        k = cute.make_tensor(k_ptr, k_layout)
         # the sm_103 scale-factor atom views the 128 rows of the standard (32, 4) atom as (8, 4, 4) at the same byte
         # offsets: the three 64-channel atoms of the preparation are read in place
         sm103_sf_atom = blockscaled_utils.Sm103BlockScaledBasicChunk(
@@ -144,7 +148,7 @@ class QkK96:
         ).layout
         q_sf_layout = cute.tile_to_shape(sm103_sf_atom, q.shape, (2, 1, 3))
         q_sf = cute.make_tensor(q_sf_ptr, q_sf_layout)
-        k_sf_layout = cute.tile_to_shape(sm103_sf_atom, (s, d, (h, b)), (2, 1, 3))
+        k_sf_layout = cute.tile_to_shape(sm103_sf_atom, (sk, d, (h, b)), (2, 1, 3))
         k_sf = cute.make_tensor(k_sf_ptr, k_sf_layout)
         return q, k, q_sf, k_sf
 
@@ -213,6 +217,7 @@ class QkK96:
         cluster_shape_mn,
         cluster_layout_vmnk,
         s,
+        sk,
         h,
         b,
     ):
@@ -249,7 +254,7 @@ class QkK96:
         k_u8_compact = cute.recast_tensor(k, cutlass.Uint8)
         k_u8 = cute.make_tensor(
             k_u8_compact.iterator,
-            cute.make_layout((s, 128, ((h_r, h), b)), stride=k_u8_compact.stride),
+            cute.make_layout((sk, 128, ((h_r, h), b)), stride=k_u8_compact.stride),
         )
         tma_atom_k, tma_tensor_k = cute.nvgpu.cpasync.make_tiled_tma_atom(
             tma_kv_load_op,
@@ -565,21 +570,24 @@ class QkK64(QkK96):
         self.pad_tiler = (*mma_tiler, ROW_ELEMS)
         self.k_blocks = self.channels // 64
 
-    def global_tensors(self, qk_ptrs, s, h, b):
+    def global_tensors(self, qk_ptrs, s, sk, h, b):
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
         h_r = 1
-        layout = cute.make_layout(
-            (s, ROW_ELEMS, ((h_r, h), b)),
-            stride=(h * ROW_ELEMS, 1, ((ROW_ELEMS, ROW_ELEMS), Int64(s) * h * ROW_ELEMS)),
+        q_layout, k_layout = (
+            cute.make_layout(
+                (n, ROW_ELEMS, ((h_r, h), b)),
+                stride=(h * ROW_ELEMS, 1, ((ROW_ELEMS, ROW_ELEMS), Int64(n) * h * ROW_ELEMS)),
+            )
+            for n in (s, sk)
         )
         atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.K).layout
         q_sf = cute.make_tensor(
             q_sf_ptr, cute.tile_to_shape(atom, (s, self.channels, ((h_r, h), b)), (2, 1, 3))
         )
         k_sf = cute.make_tensor(
-            k_sf_ptr, cute.tile_to_shape(atom, (s, self.channels, (h, b)), (2, 1, 3))
+            k_sf_ptr, cute.tile_to_shape(atom, (sk, self.channels, (h, b)), (2, 1, 3))
         )
-        return cute.make_tensor(q_ptr, layout), cute.make_tensor(k_ptr, layout), q_sf, k_sf
+        return cute.make_tensor(q_ptr, q_layout), cute.make_tensor(k_ptr, k_layout), q_sf, k_sf
 
     def make_tiled_mma(self, cta_group, a_source=tcgen05.OperandSource.SMEM):
         return cute.make_tiled_mma(
@@ -614,6 +622,7 @@ class QkK64(QkK96):
         cluster_shape_mn,
         cluster_layout_vmnk,
         s,
+        sk,
         h,
         b,
     ):
@@ -959,22 +968,25 @@ class QkMxf8(QkK64):
         self.tmem_ksf_offset = self.tmem_qsf_offset + 4 * self.sf_atoms
         self.k_blocks = channels // self.mma_k
 
-    def global_tensors(self, qk_ptrs, s, h, b):
+    def global_tensors(self, qk_ptrs, s, sk, h, b):
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
         h_r = 1
         d = self.pad_channels
-        layout = cute.make_layout(
-            (s, d, ((h_r, h), b)),
-            stride=(h * d, 1, ((d, d), Int64(s) * h * d)),
+        q_layout, k_layout = (
+            cute.make_layout(
+                (n, d, ((h_r, h), b)),
+                stride=(h * d, 1, ((d, d), Int64(n) * h * d)),
+            )
+            for n in (s, sk)
         )
         atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.K).layout
         q_sf = cute.make_tensor(
             q_sf_ptr, cute.tile_to_shape(atom, (s, self.sf_channels, ((h_r, h), b)), (2, 1, 3))
         )
         k_sf = cute.make_tensor(
-            k_sf_ptr, cute.tile_to_shape(atom, (s, self.sf_channels, (h, b)), (2, 1, 3))
+            k_sf_ptr, cute.tile_to_shape(atom, (sk, self.sf_channels, (h, b)), (2, 1, 3))
         )
-        return cute.make_tensor(q_ptr, layout), cute.make_tensor(k_ptr, layout), q_sf, k_sf
+        return cute.make_tensor(q_ptr, q_layout), cute.make_tensor(k_ptr, k_layout), q_sf, k_sf
 
     def make_tiled_mma(self, cta_group, a_source=tcgen05.OperandSource.SMEM):
         f8 = cutlass.Float8E4M3FN
