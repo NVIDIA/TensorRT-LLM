@@ -18,7 +18,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 
@@ -562,6 +562,9 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
 
     def get_status_dump(self) -> str:
         return self._transceiver.get_status_dump()
+
+    def set_execution_stream(self, stream: Any) -> bool:
+        return self._transceiver.set_execution_stream(stream)
 
     def prepare_shutdown(self) -> None:
         return self._transceiver.prepare_shutdown()
