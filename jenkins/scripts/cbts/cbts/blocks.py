@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import json
 import math
+import posixpath
 import re
+import shlex
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -55,6 +58,7 @@ class Block:
     block_index: int
     condition: dict
     tests: list[str]
+    filename: str = ""
 
 
 # Strip trailing ` SKIP ...` / ` TIMEOUT ...` annotations from a test id.
@@ -85,23 +89,113 @@ def normalize_test_id(test_id: str) -> str:
     return _TEST_ID_PREFIX_RE.sub("", s)
 
 
-# Detect a pytest-style option flag (e.g. ` -k`, ` -m`) inside a YAML target
-# spec. Used to peel `-k "..."` / `-m "..."` off so the bare path/node-id can
-# be indexed as an additional lookup key — that lets a fine-grained waive id
-# match a coarse YAML entry like `dir/x.py -k "deepseek"`.
-_PYTEST_OPTION_RE = re.compile(r"\s+(?:-[a-zA-Z]\b|--[a-zA-Z][\w-]*\b)")
+def split_entry_target(text: str) -> tuple[str, str]:
+    """Split at the first whitespace outside a pytest parameter ID."""
+    depth = 0
+    for i, char in enumerate(text):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(0, depth - 1)
+        elif char.isspace() and depth == 0:
+            return text[:i], text[i:]
+    return text, ""
 
 
-def _strip_pytest_options(s: str) -> str:
-    """Return `s` with any pytest option flag (and everything after it) removed.
+@dataclass(frozen=True)
+class TestSelector:
+    """The tests an entry selects: a pytest target and the options that narrow it."""
 
-    `dir/x.py -k "deepseek"`        -> `dir/x.py`
-    `x.py::test_y -m "gpu1"`        -> `x.py::test_y`
-    `dir --ignore=dir/other`       -> `dir`
-    `x.py`                          -> `x.py`  (unchanged)
-    """
-    m = _PYTEST_OPTION_RE.search(s)
-    return s[: m.start()].rstrip() if m else s
+    segments: tuple[str, ...] = ()  # path parts, then ``::`` parts; no ``[params]``
+    path_length: int = 0
+    ignore_globs: frozenset[str] = frozenset()
+    params: str | None = None  # ``[a-b]`` as written, or None for every parametrization
+    k: str | None = None  # the ``-k`` expression
+    m: str | None = None  # the ``-m`` expression
+    ignores: frozenset[tuple[str, ...]] = frozenset()  # ``--ignore`` paths
+    extras: tuple[str, ...] = ()  # every other option, with its values
+    opaque: str | None = None  # an entry that does not parse: only the same text matches
+
+
+def _path_segments(path: str) -> tuple[str, ...]:
+    return tuple(part for part in path.strip().split("/") if part and part != ".")
+
+
+@lru_cache(maxsize=16384)
+def parse_unittest_selector(entry: str) -> TestSelector:
+    """Parse an entry into what it selects. ``normalize_test_id`` runs first."""
+    text = normalize_test_id(entry)
+    target, rest = split_entry_target(text)
+    try:
+        options = shlex.split(rest)
+    except ValueError:
+        return TestSelector(opaque=text)
+    if not target.startswith(("unittest/", "./unittest/")) and target != "unittest":
+        return TestSelector(opaque=text)
+
+    base, bracket, tail = target.partition("[")
+    path, *nodes = base.split("::")
+    path = posixpath.normpath(path)
+    if path != "unittest" and not path.startswith("unittest/"):
+        return TestSelector(opaque=text)
+    parts = _path_segments(path)
+    k = m = None
+    ignores: set[tuple[str, ...]] = set()
+    ignore_globs: set[str] = set()
+    extras: list[str] = []
+    i = 0
+    while i < len(options):
+        option = options[i]
+        value = options[i + 1] if i + 1 < len(options) else None
+        if option == "-k" and value is not None:
+            k, i = value, i + 2
+        elif option == "-m" and value is not None:
+            m, i = value, i + 2
+        elif option == "--ignore" and value is not None:
+            ignores.add(_path_segments(value))
+            i += 2
+        elif option.startswith("--ignore="):
+            ignores.add(_path_segments(option.partition("=")[2]))
+            i += 1
+        elif option.startswith("--ignore-glob=") or (option == "--ignore-glob" and value):
+            glob = option.partition("=")[2] if "=" in option else value
+            assert glob is not None
+            ignore_globs.add(posixpath.normpath(glob))
+            i += 1 if "=" in option else 2
+        elif option in {"-k", "-m", "--ignore", "--ignore-glob"}:
+            return TestSelector(opaque=text)
+        else:
+            if not option.startswith("-"):
+                # More positional targets may select tests outside the first target.
+                return TestSelector(opaque=text)
+            # Any other option changes how tests run, so it is kept whole, with its values.
+            group = [option]
+            i += 1
+            while i < len(options) and not options[i].startswith("-"):
+                group.append(options[i])
+                i += 1
+            if len(group) > 1 and not (option == "--import-mode" and len(group) == 2):
+                # An unknown option's following arguments may include positional targets.
+                return TestSelector(opaque=text)
+            extras.append(" ".join(group))
+    return TestSelector(
+        segments=parts + tuple(nodes),
+        path_length=len(parts),
+        ignore_globs=frozenset(ignore_globs),
+        params=bracket + tail if bracket else None,
+        k=k,
+        m=m,
+        ignores=frozenset(ignores),
+        extras=tuple(extras),
+    )
+
+
+def _strip_pytest_options(text: str) -> str:
+    """Peel off pytest options for CBTS's coarse lookup."""
+    target, rest = split_entry_target(text)
+    # Keep multiple positional targets together for CBTS's existing lookup.
+    match = re.search(r"\s+(?:-[a-zA-Z]\b|--[a-zA-Z][\w-]*\b)", rest)
+    return target + rest[: match.start()].rstrip() if match else text
 
 
 def _iter_parent_ids(test_id: str):
@@ -143,12 +237,18 @@ _IGNORE_VALUE_RE = re.compile(r"""\s+--ignore(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^
 
 def _extract_k_keyword(entry: str) -> Optional[str]:
     """Return the raw `-k "<value>"` keyword text, or None."""
+    selector = parse_unittest_selector(entry)
+    if selector.opaque is None:
+        return selector.k
     m = _K_VALUE_RE.search(entry)
     return m.group(1) if m else None
 
 
 def _entry_ignores_path(entry: str, target: str) -> bool:
     """True iff any `--ignore` option on `entry` covers `target`."""
+    selector = parse_unittest_selector(entry)
+    if selector.opaque is None:
+        return any(_target_in_filter_subtree(target, "/".join(path)) for path in selector.ignores)
     for match in _IGNORE_VALUE_RE.finditer(entry):
         ignored_path = next(path for path in match.groups() if path is not None)
         if _target_in_filter_subtree(target, ignored_path.removeprefix("./")):
@@ -283,12 +383,16 @@ class YAMLIndex:
 
     def _load_one(self, yml_path: Path) -> None:
         """Index every test-db context (top-level key) that `yml_path` defines."""
-        data = yaml.safe_load(yml_path.read_text()) or {}
+        self.load_text(yml_path.name, yml_path.read_text())
+
+    def load_text(self, filename: str, text: str) -> None:
+        """Index the contexts in a test-db file read from disk or a Git snapshot."""
+        data = yaml.safe_load(text) or {}
         for context, blocks_data in data.items():
             if context != "version" and isinstance(blocks_data, list):
-                self._load_context(context, blocks_data)
+                self._load_context(context, blocks_data, filename)
 
-    def _load_context(self, yaml_stem: str, blocks_data: list) -> None:
+    def _load_context(self, yaml_stem: str, blocks_data: list, filename: str) -> None:
         """Index the blocks of context `yaml_stem` and map each of their tests to its blocks."""
         for i, block_data in enumerate(blocks_data):
             if not isinstance(block_data, dict):
@@ -299,6 +403,7 @@ class YAMLIndex:
                 block_index=i,
                 condition=block_data.get("condition") or {},
                 tests=list(tests),
+                filename=filename,
             )
             self.blocks.append(block)
             # Index each test under up to four keys so a waive id can match
@@ -496,6 +601,7 @@ def derive_mako_from_stage(stage_name: str) -> dict[str, str]:
     KEEP IN SYNC with the Groovy source of truth:
     - jenkins/L0_Test.groovy::getMakoArgsFromStageName (~line 2079)
     - jenkins/L0_Test.groovy::parseTaskConfigFromStageName (~line 2066)
+    See also rendered_stage for renderTestDB's CPU overrides.
 
     Fields produced (all values are strings, matching the Groovy behavior):
       stage, backend (optional), auto_trigger, orchestrator, gpu, system_gpu_count
@@ -535,6 +641,29 @@ def derive_mako_from_stage(stage_name: str) -> dict[str, str]:
     return mako
 
 
+_GROOVY_STRINGS_AND_COMMENTS = re.compile(
+    r"('''[\s\S]*?'''|\x22{3}[\s\S]*?\x22{3}|"
+    r""" "(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|/\*[\s\S]*?\*/|//[^\n]* """,
+    re.VERBOSE,
+)
+
+
+def strip_groovy_comments(source: str) -> str:
+    """Remove line and block comments while preserving quoted stage arguments."""
+    return _GROOVY_STRINGS_AND_COMMENTS.sub(
+        lambda match: match[1] or " " + "\n" * match[0].count("\n"), source
+    )
+
+
+def rendered_stage(stage: Stage) -> Stage:
+    """Supply the stage-defined values used by L0_Test.groovy's renderTestDB."""
+    mako = {**stage.mako, "cpu": _RENDER_CPU[stage.cpu_arch]}
+    if stage.name.startswith("CPU-"):
+        mako.pop("gpu", None)
+        mako.update(system_gpu_count="0", linux_distribution_name="ubuntu")
+    return replace(stage, mako=mako)
+
+
 def parse_stages_from_groovy(
     groovy_path: Path, include_post_merge: bool = False
 ) -> dict[str, Stage]:
@@ -548,12 +677,15 @@ def parse_stages_from_groovy(
       block conditioned on `cpu` matches only the stages of that architecture.
     - Post-Merge stages are excluded by default (CBTS runs in pre-merge CI).
     """
+    return parse_stage_text(groovy_path.read_text(), include_post_merge)
+
+
+def parse_stage_text(source: str, include_post_merge: bool = False) -> dict[str, Stage]:
+    """Parse stage maps and generated stage definitions from Groovy source."""
     stages: dict[str, Stage] = {}
     current_arch: Optional[str] = None
 
-    source = "\n".join(
-        line for line in groovy_path.read_text().splitlines() if not line.lstrip().startswith("//")
-    )
+    source = strip_groovy_comments(source)
     for line in source.splitlines():
         open_match = _MAP_OPEN_RE.search(line.rstrip())
         if open_match:

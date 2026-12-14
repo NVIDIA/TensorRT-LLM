@@ -1587,6 +1587,21 @@ repos:
         entry: ./scripts/check_test_list.py --validate --check-duplicate-waives
         language: script
         pass_filenames: false
+    -   id: validate-l0-test-db
+        name: Check L0 test-db changes for liveness and duplicate entries
+        entry: python scripts/check_l0_test_db.py
+        language: python
+        additional_dependencies: [PyYAML]
+        stages: [manual]
+        verbose: true
+        pass_filenames: false
+        files: >
+          (?x)^(
+            scripts/check_l0_test_db\.py|
+            jenkins/L0_Test\.groovy|
+            jenkins/scripts/cbts/cbts/blocks\.py|
+            tests/integration/test_lists/test-db/l0_[^/]*\.ya?ml
+          )$
     -   id: check-binding-stubs
         name: Verify collection binding stubs cover compiled extensions
         entry: python scripts/check_binding_stubs.py

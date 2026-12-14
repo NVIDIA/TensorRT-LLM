@@ -66,6 +66,15 @@ workflow has landed. The bot implementation in `trtllm-github-ci` must be update
 separately to stop triggering Jenkins ReleaseCheck_PR; changing the Release Checks
 workflow does not change the bot's skip behavior.
 
+### Advisory L0 test-db check
+
+On pull requests, **Pre-commit Check** compares the L0 stage and test-db
+snapshots at the merge commit and its first parent. Newly unscheduled entries
+and redundancy that is new or involves an edited registration appear in
+the job summary without failing the job. See
+the [L0 test-db guide](source:tests/integration/test_lists/test-db/README.md#advisory-l0-test-db-check)
+for local commands and runtime selection details.
+
 ## Test definitions
 
 Integration tests are listed under `tests/integration/test_lists/test-db/`. Most YAML files are named after the GPU or configuration they run on (for example `l0_a100.yml`). Some files, like `l0_sanity_check.yml`, use wildcards and can run on multiple hardware types. Entries contain conditions and a list of tests. Two important terms in each entry are:

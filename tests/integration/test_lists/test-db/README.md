@@ -77,6 +77,29 @@ A separate hook runs `scripts/check_binding_stubs.py` to fail when
 `stubify_bindings.py` `_STUB_ROOTS` misses a compiled extension listed in
 `setup.py` `package_data`. That last check does not require stubs or a wheel.
 
+## Advisory L0 test-db check
+
+The **Pre-commit Check** job runs `validate-l0-test-db` on pull requests. It
+compares the PR merge commit with its first parent, including changes to
+Jenkins stage definitions. Findings and runtime-dependent selection warnings
+appear in the job summary. The advisory step leaves the job status unchanged.
+
+Run the same hook for a committed range, using the remote that tracks
+NVIDIA/TensorRT-LLM as the base:
+
+```bash
+pre-commit run --hook-stage manual validate-l0-test-db --from-ref upstream/main --to-ref HEAD
+```
+
+Run `python scripts/check_l0_test_db.py` with PyYAML to check working-tree edits
+against HEAD, including new lists. The checks report newly unscheduled entries,
+new redundancy, existing redundancy involving an edited registration, and
+unsupported `l0_*.yaml` filenames. Directory and file containment is checked
+for `unittest/` entries. Stage selection can depend on runtime properties such
+as the GPU test image's distribution.
+For a runtime-dependent or unexpected result, confirm the entry in the
+Jenkins `renderTestDB` output before moving or removing it.
+
 ## Additional Information
 - The `--context` parameter in the `trt-test-db` command specifies which context to search in the YAML files.
 - The `--match-exact` parameter provides system information used to filter tests based on the conditions defined in the YAML files.

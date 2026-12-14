@@ -54,6 +54,11 @@ and native C++ wrappers keep their own case selectors and launch requirements.
   entry when its markers and options already select the case. Prefer one file
   entry for compatible functions when all cases selected for that stage should
   run.
+- **Check L0 registration edits.** The advisory `validate-l0-test-db` hook
+  compares the PR merge snapshot with its first parent. Review findings in
+  the GitHub job summary. Use `python scripts/check_l0_test_db.py` to check
+  working-tree changes with PyYAML. Confirm runtime-dependent matches in
+  the Jenkins `renderTestDB` output.
 - **Preserve execution boundaries.** Keep intentional partial selectors,
   multi-rank launchers, and required `ISOLATION` boundaries. `ISOLATION`
   separates only the outer test-list entry; it does not isolate inner unit tests
