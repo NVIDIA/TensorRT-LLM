@@ -10,12 +10,15 @@ on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 """
 
 import itertools
+import shlex
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
+import yaml
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write import (
     ulysses_peer_write_output,
@@ -904,6 +907,31 @@ def test_prepare_declines_by_rule() -> None:
         # Another rank reaches the same verdict and leaves the line to rank 0.
         peer = prepare(rank=1, **changes)
         assert not peer.available and not peer.lines, changes
+
+
+def test_every_admitted_group_size_runs_on_real_ranks_in_ci() -> None:
+    """Every group size ``prepare`` admits has a CI stage that runs its cases on real ranks.
+
+    The cases of ``test_ulysses_peer_write_multi_gpu.py`` start their id with ``<ranks>gpu`` and
+    the multi-GPU test list selects them by it. A size without an entry, or with one on a stage
+    of fewer GPUs, where the launcher skips, is a size the rule selects and no CI run checks.
+    """
+    here = Path(__file__).resolve()
+    tests = here.parents[7]
+    cases = here.with_name("test_ulysses_peer_write_multi_gpu.py").relative_to(tests).as_posix()
+    listed = yaml.safe_load((tests / "integration/test_lists/test-db/l0_dgx_b200.yml").read_text())
+    for size in peer_write_module._SUPPORTED_SIZES:
+        stages = [
+            block["condition"]["ranges"]["system_gpu_count"]["gte"]
+            for block in listed["l0_dgx_b200"]
+            for entry in block["tests"]
+            if str(entry).startswith(cases)
+            and shlex.split(str(entry))[:3] == [cases, "-k", f"{size}gpu"]
+        ]
+        assert stages and max(stages) >= size, (
+            f"no CI stage runs the {size}-rank cases (stages found: {stages}): list `{cases} -k "
+            f'"{size}gpu"` in a block of l0_dgx_b200.yml with at least {size} GPUs'
+        )
 
 
 def test_h3_pipeline_prepares_the_exchanges_after_load() -> None:

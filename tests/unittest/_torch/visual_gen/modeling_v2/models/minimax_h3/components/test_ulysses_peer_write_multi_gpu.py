@@ -166,7 +166,7 @@ def _logic_peer_write_wrapper(rank: int, world_size: int) -> None:
 
 
 @pytest.mark.no_xdist
-@pytest.mark.parametrize("world_size", [4], ids=["4gpu"])
+@pytest.mark.parametrize("world_size", [4, 8], ids=["4gpu", "8gpu"])
 def test_peer_write_matches_the_all_to_all_exchange(world_size: int, run_ranks) -> None:
     run_ranks(world_size, _logic_peer_write_wrapper)
 
@@ -574,7 +574,9 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
 
 @pytest.mark.no_xdist
 @pytest.mark.parametrize(
-    ("world_size", "push"), [(2, False), (4, True)], ids=["2gpu-peer_write", "4gpu-push"]
+    ("world_size", "push"),
+    [(2, False), (4, True), (8, True)],
+    ids=["2gpu-peer_write", "4gpu-push", "8gpu-push"],
 )
 def test_ce_output_matches_the_store_kernel(world_size: int, push: bool, run_ranks) -> None:
     run_ranks(world_size, _logic_ce_output, push)
