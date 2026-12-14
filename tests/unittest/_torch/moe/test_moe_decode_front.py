@@ -89,7 +89,7 @@ def _check_tables(
     token_order: bool = False,
     padding_value: int = -1,
 ) -> None:
-    """Same layout up to the row order inside an expert's block (the finalize does not depend on it)."""
+    """Compare layout up to per-expert row order, checking only got's padding and inverse map, not ref's p2t."""
     e2p, p2t, cte, ctl, nct, npd = got
     r_e2p, _, r_cte, r_ctl, r_nct, r_npd = ref
     nt = int(r_nct.item())
@@ -142,9 +142,9 @@ def _two_launch(x, w, gs, ls, nl, tile):
     return logits, out[8], out[9], out[0], out[1], flat
 
 
-def _route_front(x, w, gs, flat, ls, nl, tile, lean=False):
+def _route_front(x, w, gs, flat, ls, nl, tile, lean=False, fill_padding=True):
     front = df.RouteFront(lean=lean)
-    fn = front.compiled(x, E, tile, nl, K)
+    fn = front.compiled(x, E, tile, nl, K, fill_padding=fill_padding)
     assert fn is not None, "route front does not apply"
     logits = _cublas(x, w)
     return (logits,) + front(fn, logits, x, gs, flat, tile, ls, nl, K)
@@ -479,6 +479,7 @@ def test_route_front_parity(m, nl, ls, tile, dup, crowd, lean):
     _check_tables(
         _tables(flat, m, nl, tile), _tables(flat_r, m, nl, tile), tile, tag, token_order=True
     )
+    _check_tables(_tables(flat_r, m, nl, tile), _tables(flat, m, nl, tile), tile, tag)
     if crowd:
         lane1 = ((ids_r >= 16) & (ids_r < 32)).sum(-1)
         assert int((lane1 >= 5).sum().item()) > 0, (tag, "the crowd case misses the fallback")
@@ -1124,10 +1125,11 @@ def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows
     inputs, weights, global_scale = _inputs(num_rows, seed=901)
     logits = _cublas(inputs, weights)
     tables = []
+    outputs = []
     for fill_padding in (False, True):
         flat = _flat(num_rows, num_local, tile)
         if front_name == "route_tables":
-            df.RouteTables()(
+            result = df.RouteTables()(
                 logits,
                 K,
                 local_start,
@@ -1138,28 +1140,40 @@ def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows
                 global_scale=global_scale,
                 fill_padding=fill_padding,
             )
+            returned = result[:2] + result[-2:]
         elif front_name == "fused_front":
-            assert (
-                df.FusedFront()(
-                    inputs,
-                    weights,
-                    global_scale,
-                    flat,
-                    tile,
-                    local_start,
-                    num_local,
-                    K,
-                    _K_WARPS,
-                    fill_padding=fill_padding,
-                )
-                is not None
+            result = df.FusedFront()(
+                inputs,
+                weights,
+                global_scale,
+                flat,
+                tile,
+                local_start,
+                num_local,
+                K,
+                _K_WARPS,
+                fill_padding=fill_padding,
             )
+            assert result is not None
+            returned = (result[3], result[4], result[1], result[2])
         else:
-            front = df.RouteFront(lean=front_name == "lean_route_front")
-            compiled = front.compiled(inputs, E, tile, num_local, K, fill_padding=fill_padding)
-            assert compiled is not None
-            front(compiled, logits, inputs, global_scale, flat, tile, local_start, num_local, K)
+            result = _route_front(
+                inputs,
+                weights,
+                global_scale,
+                flat,
+                local_start,
+                num_local,
+                tile,
+                lean=front_name == "lean_route_front",
+                fill_padding=fill_padding,
+            )
+            returned = (result[3], result[4], result[1], result[2])
         tables.append(tuple(view.cpu() for view in _tables(flat, num_rows, num_local, tile)))
+        outputs.append(tuple(value.cpu() for value in returned))
+
+    for without, with_padding in zip(*outputs):
+        assert torch.equal(_bits(without), _bits(with_padding))
 
     without_fill, with_fill = tables
     _, token_map, _, row_limits, num_ctas, _ = without_fill
@@ -1169,8 +1183,6 @@ def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows
         padding_begin = int(row_limits[cta_index].item())
         padding_mask[padding_begin : (cta_index + 1) * tile] = True
     assert padding_mask.any()
-    assert torch.all(token_map[padding_mask] == -7)
-    assert torch.all(with_fill[1][padding_mask] == -1)
     token_order = front_name != "route_tables"
     _check_tables(with_fill, without_fill, tile, front_name, token_order=token_order)
     _check_tables(

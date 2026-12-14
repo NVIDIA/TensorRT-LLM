@@ -1102,6 +1102,11 @@ class DSv4RouteNvfp4QuantKernel:
                 ] = Uint8(exponent)
 
 
+DSv4RouteNvfp4QuantKernel.kernel.set_name_prefix(
+    DSv4RouteNvfp4QuantKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 _WEIGHT_TYPES = {torch.float32: Float32, torch.bfloat16: cutlass.BFloat16}
 _INDEX_TYPES = {torch.int32: Int32, torch.int64: Int64}
 

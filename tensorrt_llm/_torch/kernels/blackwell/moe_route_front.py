@@ -283,7 +283,8 @@ class MoeRouteFrontKernel:
       the local picks set the token's bit in the CTA's per-expert token mask (shared memory; ceil(TPC / 32)
       words per expert). After a cluster barrier every routing CTA reads the
       cluster's per-expert counts through distributed shared memory, scans the CTAs per expert (``tile``) and writes
-      the expanded -> permuted / permuted -> token entries of its own picks (CTA 0 also the CTA tables and totals);
+      the expanded -> permuted / permuted -> token entries of its own picks (CTA 0 also the CTA tables and totals).
+      With ``fill_padding``, CTA c fills the padding of experts e % C == c with -1;
     * the other clusters NVFP4-quantize x (``fp4_quantize`` arithmetic, linear scale layout).
 
     No CTA waits for another cluster, so nothing needs the clusters co-resident. PDL: everything after
@@ -321,6 +322,12 @@ class MoeRouteFrontKernel:
         lean: bool = False,
         fill_padding: bool = True,
     ) -> None:
+        """Configure the routing and quantization launch.
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         err = _shape_error(
             num_rows=num_rows,
             k_extent=k_extent,
@@ -987,3 +994,8 @@ class MoeRouteFrontKernel:
                             _bit(tl % Int32(32)),
                         )
                     _st_shared(spick + (tl * top_k + lane) * 4, pick)
+
+
+MoeRouteFrontKernel.kernel.set_name_prefix(
+    MoeRouteFrontKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

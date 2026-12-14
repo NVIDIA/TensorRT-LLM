@@ -661,6 +661,12 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         a_stride: int,
         fill_padding: bool = True,
     ) -> None:
+        """Configure the fused router, tables, and quantization launch.
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         super().__init__(
             num_rows=num_rows,
             k_extent=k_extent,
@@ -1170,3 +1176,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         cute.arch.sync_threads()
         if const_expr(self.use_pdl):
             _gdc_launch()
+
+
+MoeDecodeFrontKernel.kernel.set_name_prefix(
+    MoeDecodeFrontKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

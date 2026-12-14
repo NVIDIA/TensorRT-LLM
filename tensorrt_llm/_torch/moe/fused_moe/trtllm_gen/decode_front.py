@@ -550,7 +550,12 @@ class RouteTables:
         """(ids, wts, *tables) for the local experts [local_start, local_start +
         num_local), the tables in ``flat`` (allocated when None). x / global_scale:
         the same launch also NVFP4-quantizes x [m, H] (bf16) for the experts; the
-        call then returns (ids, wts, *tables, xq [m, H/2] u8, xsf [m, H/16] u8)."""
+        call then returns (ids, wts, *tables, xq [m, H/2] u8, xsf [m, H/16] u8).
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         m, e = logits.shape
         assert logits.dtype == torch.bfloat16 and logits.is_contiguous()
         assert 1 <= m <= ROUTER_MAX_TOKENS and top_k == KERNEL_TOP_K
@@ -721,7 +726,12 @@ class FusedFront:
     ):
         """(logits [m, E] bf16, xq [m, H/2] u8, xsf [m, H/16] u8, ids [m, K] int32, bf16 weights [m, K]) with the
         tables written into ``flat`` (prerouted_table_views layout for (m, top_k, num_local, tile)); None when the
-        kernel is not compiled yet inside a CUDA-graph capture."""
+        kernel is not compiled yet inside a CUDA-graph capture.
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         m, k = x.shape
         n = weight.shape[0]
         assert flat.dtype == torch.int32 and flat.is_contiguous()
@@ -974,7 +984,12 @@ class RouteFront:
         fill_padding: bool = True,
     ) -> Optional[Tuple[Callable[..., None], Any]]:
         """The compiled launch for this call, or None when the kernel does not take it (checked before the router
-        GEMM runs, so the caller can still take the stock path)."""
+        GEMM runs, so the caller can still take the stock path).
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         m, k = x.shape
         if m > ROUTE_FRONT_MAX_TOKENS or x.stride(0) % 8 or x.data_ptr() % 16:
             return None
@@ -1121,6 +1136,12 @@ class FrontRunner(TunableRunner):
         do_finalize: bool = True,
         fill_padding: bool = True,
     ):
+        """Configure a front autotuning candidate.
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         self.front = front
         self.gate = gate
         self.num_local = num_local
