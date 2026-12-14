@@ -2037,9 +2037,10 @@ def test_detokenize_extension_rejects_string_boolean() -> None:
 
 @pytest.mark.parametrize("supports_conv", [False, True])
 def test_remote_engine_conversation_id_filtered_by_capability(supports_conv: bool) -> None:
-    """Drop conversation_params when the remote engine does not advertise sched.conversation_id."""
+    """Forward conversation_params to the engine client; RequestMapper filters it by capability."""
     from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import RequestMapper
 
     output = SimpleNamespace(
         index=0,
@@ -2050,16 +2051,15 @@ def test_remote_engine_conversation_id_filtered_by_capability(supports_conv: boo
         stop_reason=None,
     )
     result = SimpleNamespace(prompt_token_ids=[1], outputs=[output], cached_tokens=0, error=None)
+    cache = CapabilityCache(
+        engine_pb.capabilities_pb2.Capabilities(
+            sched=engine_pb.capabilities_pb2.SchedulingCapabilities(conversation_id=supports_conv)
+        )
+    )
     llm = _FakeLlm([result])
     llm._executor = SimpleNamespace(
         is_external_grpc_engine=True,
-        capabilities=CapabilityCache(
-            engine_pb.capabilities_pb2.Capabilities(
-                sched=engine_pb.capabilities_pb2.SchedulingCapabilities(
-                    conversation_id=supports_conv
-                )
-            )
-        ),
+        capabilities=cache,
     )
     servicer = OpenEngineInferenceServicer(llm, model="test-model")
     context = FakeServicerContext()
@@ -2075,7 +2075,18 @@ def test_remote_engine_conversation_id_filtered_by_capability(supports_conv: boo
 
     asyncio.run(collect())
     conv = llm.generate_kwargs["conversation_params"]
+    assert conv is not None and conv.conversation_id == "conv-1"
+    wire_request = (
+        RequestMapper(cache, tokenizer=llm.tokenizer)
+        .prepare_request(
+            handle=1,
+            prompt_token_ids=[1],
+            sampling_params=SimpleNamespace(max_tokens=4, end_id=2),
+            conversation_params=conv,
+        )
+        .request
+    )
     if supports_conv:
-        assert conv is not None and conv.conversation_id == "conv-1"
+        assert wire_request.sched.conversation_id == "conv-1"
     else:
-        assert conv is None
+        assert not wire_request.sched.HasField("conversation_id")

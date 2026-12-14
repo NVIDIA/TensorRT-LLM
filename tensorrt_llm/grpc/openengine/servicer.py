@@ -454,15 +454,12 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(request)
-            if facts.remote is not None:
-                if disaggregated_params is not None:
-                    if disaggregated_params.request_type != "context_and_generation":
-                        raise UnsupportedFeatureError(
-                            "Remote OpenEngine supports aggregated requests only"
-                        )
-                    disaggregated_params = None
-                if not facts.remote.supports_conversation_id:
-                    conversation_params = None
+            if facts.remote is not None and disaggregated_params is not None:
+                if disaggregated_params.request_type != "context_and_generation":
+                    raise UnsupportedFeatureError(
+                        "Remote OpenEngine supports aggregated requests only"
+                    )
+                disaggregated_params = None
             if encoder_action and disaggregated_params is not None:
                 if encoder_action != "consume" or disaggregated_params.request_type not in (
                     "context_only",
