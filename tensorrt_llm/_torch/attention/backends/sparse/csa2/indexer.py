@@ -992,6 +992,7 @@ class CSA2Indexer(Indexer):
                 k_sl = (kg[ko:ek], ksg[ko:ek], kvg[ko:ek])
                 pf = (FLAG_FIRST_PART if i == 0 else 0) | (FLAG_LAST_PART if i == np_ - 1 else 0)
                 ch_pay.pack_push_part(segs, off, pf, q_sl, k_sl, bg, part.split, part.rows, ko)
+                del q_sl, k_sl
                 off += sz
                 if part.split > 0:
                     if split_pending is not None:

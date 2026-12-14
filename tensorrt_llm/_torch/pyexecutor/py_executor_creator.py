@@ -10,8 +10,8 @@ import platform
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Callable, Optional, Tuple
+from contextlib import ExitStack, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import torch
 from strenum import StrEnum
@@ -1043,6 +1043,64 @@ def _move_model_engine_metrics(py_executor: PyExecutor,
     model_engine.metrics.clear()
 
 
+def _init_peer_offload_session(
+    *,
+    model_engine: Any,
+    mapping: Mapping,
+    sparse_attention_config: Any,
+    max_num_tokens: int,
+    sleep_config: Any,
+    startup_cleanup: ExitStack,
+    peer_offload_transferred: list[bool],
+    allocation_scope: Callable[[ExecutorMemoryType],
+                               Any] = (lambda _stage: nullcontext()),
+):
+    """Negotiate and attach the optional CSA2 PeerOffload V2 session during startup."""
+    if getattr(sparse_attention_config, "algorithm", None) != "csa2":
+        return None
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import \
+        CSA2Layout
+    from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+        PeerOffloadV2Session, peer_offload_v2_mapping_eligible)
+
+    if not peer_offload_v2_mapping_eligible(mapping):
+        return None
+    mc = getattr(model_engine.model, "model_config", None)
+    pretrained = getattr(mc, "pretrained_config", None)
+    csa2_layout = (CSA2Layout.from_hf_config(pretrained) if getattr(
+        pretrained, "layer_descriptors", None) is not None else None)
+    raw_model = getattr(model_engine.model, "_orig_mod", model_engine.model)
+    lm = getattr(raw_model, "language_model", raw_model)
+    inner = getattr(lm, "model", lm)
+    model_supported = bool(
+        getattr(inner, "_supports_csa2_peer_offload", False)
+        or getattr(lm, "_supports_csa2_peer_offload", False))
+    with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
+        peer_offload_session = PeerOffloadV2Session.create_collective(
+            mapping,
+            sparse_attention_config=sparse_attention_config,
+            max_num_tokens=max_num_tokens,
+            layout=csa2_layout,
+            sleep_config=sleep_config,
+            model_supported=model_supported,
+        )
+    # Register startup rollback before mutating model/config attributes so any
+    # unexpected attachment failure still quarantines live IPC allocations safely.
+    if peer_offload_session is not None:
+        startup_cleanup.callback(
+            lambda s=peer_offload_session: (not peer_offload_transferred[
+                0]) and s.close_collective(collective_safe=False))
+    setattr(lm, "_peer_offload_negotiated", True)
+    if mc is not None:
+        setattr(mc, "_peer_offload_negotiated", True)
+    if peer_offload_session is not None:
+        setattr(lm, "_peer_offload_session", peer_offload_session)
+        setattr(inner, "_peer_offload_session", peer_offload_session)
+        if mc is not None:
+            setattr(mc, "_peer_offload_session", peer_offload_session)
+    return peer_offload_session
+
+
 def _create_py_executor_impl(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
@@ -1906,46 +1964,17 @@ def _create_py_executor(
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
-    peer_offload_session = None
     peer_offload_transferred = [False]
-    if getattr(sparse_attention_config, "algorithm", None) == "csa2":
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.params import \
-            CSA2Layout
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
-            PeerOffloadV2Session, peer_offload_v2_mapping_eligible)
-
-        if peer_offload_v2_mapping_eligible(mapping):
-            mc = getattr(model_engine.model, "model_config", None)
-            pretrained = getattr(mc, "pretrained_config", None)
-            csa2_layout = (CSA2Layout.from_hf_config(pretrained) if getattr(
-                pretrained, "layer_descriptors", None) is not None else None)
-            raw_model = getattr(model_engine.model, "_orig_mod",
-                                model_engine.model)
-            lm = getattr(raw_model, "language_model", raw_model)
-            inner = getattr(lm, "model", lm)
-            model_supported = bool(
-                getattr(inner, "_supports_csa2_peer_offload", False)
-                or getattr(lm, "_supports_csa2_peer_offload", False))
-            with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
-                peer_offload_session = PeerOffloadV2Session.create_collective(
-                    mapping,
-                    sparse_attention_config=sparse_attention_config,
-                    max_num_tokens=max_num_tokens,
-                    layout=csa2_layout,
-                    sleep_config=sleep_config,
-                    model_supported=model_supported,
-                )
-            setattr(lm, "_peer_offload_negotiated", True)
-            if mc is not None:
-                setattr(mc, "_peer_offload_negotiated", True)
-            if peer_offload_session is not None:
-                startup_cleanup.callback(lambda s=peer_offload_session: (
-                    not peer_offload_transferred[0]) and s.close_collective(
-                        collective_safe=False))
-                setattr(lm, "_peer_offload_session", peer_offload_session)
-                setattr(inner, "_peer_offload_session", peer_offload_session)
-                if mc is not None:
-                    setattr(mc, "_peer_offload_session", peer_offload_session)
+    peer_offload_session = _init_peer_offload_session(
+        model_engine=model_engine,
+        mapping=mapping,
+        sparse_attention_config=sparse_attention_config,
+        max_num_tokens=max_num_tokens,
+        sleep_config=sleep_config,
+        startup_cleanup=startup_cleanup,
+        peer_offload_transferred=peer_offload_transferred,
+        allocation_scope=allocation_scope,
+    )
 
     if not skip_est:
         log_memory_usage("after loading weights")

@@ -4290,7 +4290,8 @@ class PyExecutor:
         order. Rank-local model and FC12 cache release happens only afterwards.
         """
         engines = getattr(self, "_terminal_model_engines", ())
-        if not engines:
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if not engines and peer_offload_session is None:
             return
         # A failed or undrained KV connector may still DMA into memory the
         # graphs and pools use: vote unsafe, but still join the collectives so
@@ -4318,14 +4319,26 @@ class PyExecutor:
             else:
                 collective_safe = collective_safe and manager_safe
 
-        peer_offload_session = getattr(self, "_peer_offload_session", None)
         if peer_offload_session is not None:
+            # Vote collective_safe across the TP group first: a rank-local
+            # prepare_cleanup() failure on one rank must prevent its peer from
+            # entering the collective IPC close vote alone.
+            peer_safe = collective_safe
             try:
-                peer_offload_session.close_collective(
-                    collective_safe=collective_safe)
+                from tensorrt_llm._torch.distributed.communicator import \
+                    Distributed
+                peer_safe = all(
+                    Distributed.get(peer_offload_session.mapping).tp_allgather(
+                        bool(collective_safe)))
             except BaseException as error:
                 collective_errors.append(error)
-                collective_safe = False
+                peer_safe = False
+            try:
+                peer_offload_session.close_collective(collective_safe=peer_safe)
+            except BaseException as error:
+                collective_errors.append(error)
+                peer_safe = False
+            collective_safe = collective_safe and peer_safe
             self._peer_offload_session = None
 
         if prepare_errors:

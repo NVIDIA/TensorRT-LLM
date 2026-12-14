@@ -606,6 +606,16 @@ class ModelConfig(Generic[TConfig]):
                                                         repr=False,
                                                         init=False)
 
+    # CSA2 PeerOffload V2 startup negotiation state attached by py_executor_creator.
+    _peer_offload_negotiated: bool = field(default=False,
+                                           init=False,
+                                           repr=False,
+                                           compare=False)
+    _peer_offload_session: Any = field(default=None,
+                                       init=False,
+                                       repr=False,
+                                       compare=False)
+
     # cute dsl op configs
     use_cute_dsl_blockscaling_mm: bool = False
     use_cute_dsl_blockscaling_bmm: bool = False
@@ -721,7 +731,8 @@ class ModelConfig(Generic[TConfig]):
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
                            'disable_mm_encoder', '_mm_encoder_parallel_layout',
-                           '_preserve_kv_cache_quant_algo'):
+                           '_preserve_kv_cache_quant_algo',
+                           '_peer_offload_negotiated', '_peer_offload_session'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
         super().__setattr__(key, value)

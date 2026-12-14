@@ -192,11 +192,21 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         # so we only need to start the response thread
         self.start_thread(self.await_response_thread)
 
+    def setup_engine(self):
+        super().setup_engine()
+        collective = self._engine_uses_collective_shutdown()
+        if mpi_comm().Get_size() > 1:
+            collective = any(mpi_comm().allgather(collective))
+        self._collective_shutdown = collective
+        return collective
+
     def shutdown(self):
 
         if self.doing_shutdown:
             return
-        if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+        agreed = getattr(self, "_collective_shutdown", None)
+        if not (bool(agreed) if agreed is not None else
+                uses_collective_shutdown(getattr(self, "llm_args", None))):
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

@@ -226,6 +226,7 @@ class BaseWorker(GenerationExecutor):
         # Ensures concurrent requests for one adapter ID share the same lock.
         self._lora_adapter_id_locks_guard = Lock()
         self._resource_governor_queue = None
+        self._collective_shutdown: Optional[bool] = None
 
         if global_mpi_size() > 1:
             logger.set_rank(self.global_rank)
@@ -304,6 +305,15 @@ class BaseWorker(GenerationExecutor):
             lora_model_config = engine.model_engine.lora_model_config
             assert lora_model_config is not None
             self._lora_model_config = lora_model_config
+
+        self._collective_shutdown = self._engine_uses_collective_shutdown()
+
+    def _engine_uses_collective_shutdown(self) -> bool:
+        """Return whether this rank's constructed engine requires collective teardown."""
+        return bool(
+            uses_collective_shutdown(getattr(self, "llm_args", None))
+            or getattr(getattr(self, "engine", None), "_peer_offload_session",
+                       None) is not None)
 
     def await_responses(self, timeout: Optional[float] = None) -> list:
         return self.engine.await_responses(timeout=datetime.timedelta(
@@ -1773,7 +1783,9 @@ class BaseWorker(GenerationExecutor):
     def shutdown(self):
         if self.doing_shutdown:
             return
-        if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+        agreed = getattr(self, "_collective_shutdown", None)
+        if not (bool(agreed) if agreed is not None else
+                uses_collective_shutdown(getattr(self, "llm_args", None))):
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True
