@@ -237,6 +237,26 @@ def _register_kv_cache_monitor_providers(
         monitor_providers.register_provider(provider_cls(manager, role))
 
 
+def _require_draft_locality_domains(
+        main: Optional[BaseResourceManager],
+        draft: Optional[BaseResourceManager]) -> None:
+    """Fail startup unless a separate draft KV cache has the target's locality domain count.
+
+    The draft keeps the domain the target places each request on. Only
+    KVCacheManagerV2 is localized; any other manager has one domain.
+    """
+    if draft is None:
+        return
+    main_domains, draft_domains = (manager.num_locality_domains if isinstance(
+        manager, KVCacheManagerV2) else 1 for manager in (main, draft))
+    if draft_domains != main_domains:
+        draft.shutdown()
+        raise ValueError(
+            f"The draft KV cache has {draft_domains} locality domain(s) and the "
+            f"target has {main_domains}; with enable_locality_domains both must "
+            "use KVCacheManagerV2.")
+
+
 def _non_hybrid_kv_cache_manager_cls(model_config: ModelConfig,
                                      kv_cache_config: KvCacheConfig):
     # Variable per-layer geometry requires V2's per-layer buffer sizes.
@@ -4896,6 +4916,8 @@ class KvCacheCreator:
                     estimating_kv_cache, self_kv_cache_config,
                     draft_kv_cache_config, cross_kv_cache_config,
                     cold_page_codec_provider, early_donor))
+            _require_draft_locality_domains(kv_cache_manager,
+                                            draft_kv_cache_manager)
         except BaseException as error:
             # Nothing holds the target manager yet: withdraw its donation with the failure marker, then shut it down.
             if not estimating_kv_cache:
