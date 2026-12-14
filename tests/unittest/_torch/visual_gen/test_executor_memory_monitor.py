@@ -164,6 +164,44 @@ def test_deferred_error_after_ce_retires_worker(failure_stage: str) -> None:
 
 
 @pytest.mark.cpu_only
+def test_ce_batch_handoff_failure_publishes_no_stale_ipc_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    monitor = MagicMock()
+    executor = _executor(monitor)
+    executor.in_client_process = False
+    executor.pipeline.ulysses_ce_use_count = 0
+    first = SimpleNamespace(to_handle=MagicMock())
+    second = SimpleNamespace(to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")))
+    monkeypatch.setattr(executor_module, "split_batch_output", lambda *_: [first, second])
+
+    def run_inference(_: object) -> object:
+        executor.pipeline.ulysses_ce_use_count += 1
+        return object()
+
+    executor.pipeline.run_inference = run_inference
+    request = SimpleNamespace(
+        request_id=7,
+        batch_info=SimpleNamespace(request_ids=(7, 8)),
+        params=SimpleNamespace(extra_params=None),
+    )
+
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group"):
+        executor.process_request(request)
+
+    assert first.to_handle.call_count == second.to_handle.call_count == 1
+    responses = [executor.response_queue.get_nowait() for _ in range(2)]
+    assert [response.request_id for response in responses] == [7, 8]
+    assert all(
+        response.output is None and "restart the process group" in response.error_msg
+        for response in responses
+    )
+    monitor.report_error.assert_not_called()
+
+
+@pytest.mark.cpu_only
 def test_loading_registers_the_pipeline_then_arms(monkeypatch):
     """The load runs inside the monitor's startup, names the weights, then arms."""
     events = []

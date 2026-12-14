@@ -760,6 +760,10 @@ class DiffusionExecutor:
                 outputs = split_batch_output(output, req.batch_info) if req.batch_info else [output]
                 # CUDA IPC handles are invalid within the producing process, so
                 # a same-process client takes the media via in-process handoff.
+                # Build the entire batch before publishing any handle. If a later
+                # handoff fails after CE ran, this worker must exit; an earlier
+                # published CUDA IPC handle would then lose its producer.
+                responses = []
                 for request_id, request_output in zip(request_ids, outputs, strict=True):
                     try:
                         request_output.to_handle(local=self.in_client_process)
@@ -778,6 +782,8 @@ class DiffusionExecutor:
                             output=request_output,
                             generation=generation,
                         )
+                    responses.append(response)
+                for response in responses:
                     self.response_queue.put(response)
                     pending_request_ids.popleft()
         except Exception as e:

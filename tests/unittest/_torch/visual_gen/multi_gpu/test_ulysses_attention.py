@@ -526,11 +526,38 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
 
 
 @torch.inference_mode()
-def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
+def _logic_stream_handoff_and_terminal_failure(rank: int, world_size: int) -> None:
     from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
         CUDAGraphRunner,
         CUDAGraphRunnerConfig,
     )
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    torch.manual_seed(106 + rank)
+    single_head_qkv = torch.randn(
+        1, 128, 3, world_size, 64, device="cuda", dtype=torch.bfloat16
+    ).unbind(2)
+    single_head_inner = VanillaAttention(num_heads=1, head_dim=64)
+    for plan in ("whole", "per_head", "auto"):
+        single_head_context = _PreparedCEContext()
+        single_head_attention = UlyssesAttention(
+            single_head_inner,
+            dist.group.WORLD,
+            ulysses_head_plan=plan,
+            ulysses_ce_context=single_head_context,
+        )
+        try:
+            reference = single_head_attention._forward_unfused(
+                *single_head_qkv, attention_mask=None
+            )
+            exchange = single_head_attention._ce_exchange
+            assert exchange is not None
+            with patch.object(exchange, "acquire", wraps=exchange.acquire) as acquire:
+                actual = single_head_attention(*single_head_qkv, attention_mask=None)
+            assert acquire.call_count == (0 if plan == "auto" else 1)
+            torch.testing.assert_close(actual, reference)
+        finally:
+            single_head_context.close()
 
     inner = VanillaAttention(num_heads=8, head_dim=64)
     context = _PreparedCEContext()
@@ -564,40 +591,21 @@ def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
         for actual, ref in zip(outputs, refs, strict=True):
             torch.testing.assert_close(actual, ref)
         captured = graph_call(*inputs[0])
-        # The next request can replay immediately after an all-rank failure, bypassing Python.
-        with patch.object(inner, "forward_head_group", side_effect=RuntimeError("injected")):
-            with pytest.raises(RuntimeError, match="injected"):
-                attention(*inputs[0])
         torch.testing.assert_close(captured, refs[0])
         torch.testing.assert_close(graph_call(*inputs[1]), refs[1])
         runner.clear()
         torch.testing.assert_close(attention(*inputs[1]), refs[1])
+        # Once CE has begun, even a local attention failure requires group retirement.
+        with patch.object(inner, "forward_head_group", side_effect=RuntimeError("injected")):
+            with pytest.raises(
+                CeTransportUnrecoverableError, match="restart the process group"
+            ) as error:
+                attention(*inputs[0])
+        assert isinstance(error.value.__cause__, RuntimeError)
+        assert str(error.value.__cause__) == "injected"
     finally:
         runner.clear()
         context.close()
-
-    torch.manual_seed(106 + rank)
-    single_head_qkv = torch.randn(
-        1, 128, 3, world_size, 64, device="cuda", dtype=torch.bfloat16
-    ).unbind(2)
-    inner = VanillaAttention(num_heads=1, head_dim=64)
-    for plan in ("whole", "per_head", "auto"):
-        context = _PreparedCEContext()
-        single_head_attention = UlyssesAttention(
-            inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=context
-        )
-        try:
-            reference = single_head_attention._forward_unfused(
-                *single_head_qkv, attention_mask=None
-            )
-            exchange = single_head_attention._ce_exchange
-            assert exchange is not None
-            with patch.object(exchange, "acquire", wraps=exchange.acquire) as acquire:
-                actual = single_head_attention(*single_head_qkv, attention_mask=None)
-            assert acquire.call_count == (0 if plan == "auto" else 1)
-            torch.testing.assert_close(actual, reference)
-        finally:
-            context.close()
 
 
 @torch.inference_mode()
@@ -1663,8 +1671,8 @@ class TestUlyssesAttention:
     def test_head_chunked_exchange(self, world_size: int) -> None:
         _run_ce_test(_logic_head_chunked_exchange, world_size=world_size)
 
-    def test_stream_handoff_and_retry(self) -> None:
-        _run_ce_test(_logic_stream_handoff_and_retry)
+    def test_stream_handoff_and_terminal_failure(self) -> None:
+        _run_ce_test(_logic_stream_handoff_and_terminal_failure)
 
     def test_graph_replay_stream_handoff(self) -> None:
         _run_ce_test(_logic_graph_replay_stream_handoff)
