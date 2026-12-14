@@ -239,6 +239,9 @@ MULTIVIEW_MEDIA_DESCRIPTION = (
     doc="Cosmos3 multiview (camera-rig) world models.",
 )
 class Cosmos3MultiviewPipeline(BasePipeline):
+    # Graphs the transformer's CUDA-graph runner keeps; None: the runner's MAX_GRAPHS.
+    MAX_CUDA_GRAPHS: Optional[int] = None
+
     def __init__(self, pipeline_config) -> None:
         recipe = resolve_arch_recipe(pipeline_config.primary_pretrained_config)
         if not recipe.multiview:
@@ -324,7 +327,9 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                 "FLASHINFER."
             )
         runner = Cosmos3MultiviewCUDAGraphRunner(
-            CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=self.transformer
+            CUDAGraphRunnerConfig(use_cuda_graph=True),
+            transformer=self.transformer,
+            max_graphs=self.MAX_CUDA_GRAPHS,
         )
         self.transformer.register_cuda_graph_extra_key_fns(runner)
         compiled = self.pipeline_config.torch_compile.enable and bool(

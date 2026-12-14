@@ -129,7 +129,7 @@ See `examples/visual_gen/configs/`:
   - `kv_cache_inference_size: 64` with `attention_sink_size: 8` — the history window the cosmos-framework example runs this checkpoint with: a chunk being denoised sees the first 8 latent frames of the video, the 55 finished frames before the chunk, and every frame of the chunk itself. Remove both keys to run what the checkpoint declares. With a window, the cache does not limit how long a request may be, but the window has to fit the cache at the request's frame size, or the request is refused. With full history it does: a request whose frames do not fit the cache is refused.
   - `vae_decode_device` (commented out in the file) — a second GPU, such as `cuda:1`, that decodes each finished chunk while the rollout continues; the generator's GPU then holds the VAE's encoder alone. Without it, the chunk is decoded on the generator's GPU before the next one denoises. Either way the decode happens during the rollout, so the request metrics count it under `denoise`; `post_denoise` is left with the video guardrail when guardrails are on. With component offloading or parallel VAE decode, chunks are not decoded during the rollout: the whole video is decoded after it, under `post_denoise`. Component offloading needs `cuda_graph_config.enable: false`; the two are refused together.
 - `cosmos3-nano-transfer-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-transfer-auto-fa4-compile-1gpu.yaml` (1 GPU, experimental torch.compile), `cosmos3-nano-transfer-auto-4gpu.yaml` (4 GPU, CFG 2 x Ulysses 2) — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy) and [Measuring multiview performance](#measuring-multiview-performance).
-- `cosmos3-nano-sim-auto-1gpu.yaml` (1 GPU) — multiview causal generation (`nvidia/Cosmos3-Nano-Sim-Auto`); see [Multiview causal generation](#multiview-causal-generation-cosmos3-nano-sim-auto).
+- `cosmos3-nano-sim-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-sim-auto-compile-1gpu.yaml` (1 GPU, experimental torch.compile) — multiview causal generation (`nvidia/Cosmos3-Nano-Sim-Auto`); see [Multiview causal generation](#multiview-causal-generation-cosmos3-nano-sim-auto).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -511,8 +511,37 @@ python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Sim-Auto \
     --output_dir sim_auto_output
 ```
 
-The Cosmos3-Nano-Sim-Auto pipeline runs eager, on 1 GPU or with Ulysses parallelism
+The Cosmos3-Nano-Sim-Auto pipeline runs on 1 GPU or with Ulysses parallelism
 (`parallel_config.ulysses_size: 2`; every rank keeps only its own attention heads of the rolling
 memory). It rejects CFG parallelism (there is no unconditional branch), `ulysses_size` above 2,
-CUDA graphs, `quant_config.ignore_steps` / `quant_attention_config.ignore_steps`, and
-`pipeline_config` `enable_torch_compile: true` when `torch_compile_config.enable` is on (its default).
+and `quant_config.ignore_steps` / `quant_attention_config.ignore_steps`. The validated path is
+eager (`cosmos3-nano-sim-auto-1gpu.yaml`). CUDA graphs (`cuda_graph_config.enable: true`) and
+torch.compile (`cosmos3-nano-sim-auto-compile-1gpu.yaml`) are experimental. CUDA graphs are keyed
+on a chunk's layout, not its position, so every chunk after the second replays the same two
+graphs (its denoising steps and its memory write); they give the eager output bit for bit.
+torch.compile does not: the causal rollout carries the compiled kernels' bf16 differences from
+chunk to chunk, as it does the differences between two attention backends.
+`torch_compile_config.enable_fullgraph: true` is rejected at load: the rolling-memory write is a
+graph break.
+
+Measured on B200 GPUs (3 cameras, 480p, outside CI; 1 GPU unless stated): denoising time of a repeated request (mean
+of runs 2 and 3), the first request of that size (which also captures the graphs or compiles;
+torch.compile from a warm compile cache, about 26 s cold), and video PSNR per camera against
+eager with the same attention backend:
+
+| 1 GPU | denoise, 21 frames | denoise, 93 frames | first request, 21 frames | PSNR vs eager, 21 / 93 frames |
+|---|---|---|---|---|
+| `VANILLA` eager | 1.96 s | 10.27 s | 2.4 s | — |
+| `VANILLA` CUDA graphs | 1.90 s | 10.11 s | 6.0 s | bitwise / bitwise |
+| `VANILLA` torch.compile | 1.40 s | 7.59 s | 9.7 s | 32.2-33.3 dB / 19.0-22.8 dB |
+| `VANILLA` torch.compile + CUDA graphs | 1.39 s | 7.55 s | 11.6 s | same as torch.compile |
+| `FA4` eager | 1.31 s | 6.45 s | 8.6 s | — |
+| `FA4` CUDA graphs | 1.27 s | 6.31 s | 10.5 s | bitwise / bitwise |
+| `VANILLA` eager, 2 GPUs (Ulysses 2) | 1.26 s | 6.42 s | — | — |
+| `VANILLA` CUDA graphs, 2 GPUs (Ulysses 2) | 1.19 s | 6.28 s | — | bitwise / bitwise |
+
+The torch.compile differences are of the size of the differences between two attention backends
+(`VANILLA` vs `FA4` eager: 32.7-34.5 dB / 20.0-23.6 dB), and with the reference's first latent
+frame substituted, compiled and eager outputs are equally close to the reference implementation
+(21 frames: 31.9-34.7 dB compiled, 32.7-35.5 dB eager; 93 frames: 18.9-22.8 dB compiled,
+19.3-22.5 dB eager).

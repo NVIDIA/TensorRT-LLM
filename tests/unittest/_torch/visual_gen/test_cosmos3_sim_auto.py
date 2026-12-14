@@ -27,6 +27,7 @@ memory holding chunk 0 and chunk ``k - 1``:
   tolerance, float32 capture times). Chunk 0's conditioning frame reads no other camera.
 """
 
+import contextlib
 import copy
 import math
 import pickle
@@ -36,9 +37,13 @@ import pytest
 import torch
 from cosmos3_sim_auto_test_config import SIM_AUTO_CAMERA_IDS as _CAMERA_IDS
 from cosmos3_sim_auto_test_config import sim_auto_block
+from feature_parity_test_utils import RELAXED, STRICT, ParityTolerance, assert_feature_parity
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import transformer_cosmos3
-from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import parse_multiview_rig_config
+from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import (
+    parse_multiview_attention_policy,
+    parse_multiview_rig_config,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     CROSS_VIEW_WINDOW_EPS,
     Cosmos3RollingSegment,
@@ -64,6 +69,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_sim_auto imp
     validate_sim_auto_extra_param,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.sim_auto import (
+    SIM_AUTO_CONFIG_KEY,
     FixedStepSDESampler,
     causal_chunks,
     chunk_initial_noise,
@@ -75,7 +81,9 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
     compute_mrope_position_ids_vision,
 )
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
+from tensorrt_llm.visual_gen.args import TorchCompileConfig
 
 pytestmark = [pytest.mark.cosmos3]
 
@@ -438,6 +446,39 @@ class TestRollingCache:
         assert torch.all(k_prefix[:, 17:] == 7.0)
         assert not torch.any(cache.prefix()[1][0][:, 17:] == 7.0)
 
+    def test_buffers_of_the_same_size_are_reused_and_cleared(self):
+        first = self._cache()
+        first.commit(Cosmos3RollingSegment(0, 1))
+        for k, v in first.destinations(Cosmos3RollingSegment(1, 3)):
+            k.fill_(7.0)
+            v.fill_(7.0)
+        caption = torch.ones(1, 5, 1, 4)
+        second = Cosmos3RollingKVCache(
+            [(caption, -caption), (caption, -caption)],
+            (2, 3),
+            num_views=2,
+            tokens_per_frame=3,
+            frames_per_chunk=3,
+            media_temporal_offset=15005,
+            buffers=first.layers,
+        )
+        for (k, v), (k_first, v_first) in zip(second.layers, first.layers):
+            assert k is k_first and v is v_first
+            assert torch.all(k[:, :5] == 1.0) and torch.all(v[:, :5] == -1.0)
+            assert not torch.any(k[:, 5:]) and not torch.any(v[:, 5:])
+        assert second.memory == []
+        # Another size (three cameras) allocates its own buffers.
+        third = Cosmos3RollingKVCache(
+            [(caption, caption), (caption, caption)],
+            (2, 3),
+            num_views=3,
+            tokens_per_frame=3,
+            frames_per_chunk=3,
+            media_temporal_offset=15005,
+            buffers=first.layers,
+        )
+        assert all(k is not k_first for (k, _), (k_first, _) in zip(third.layers, first.layers))
+
     @pytest.mark.parametrize(
         "segments,match",
         [
@@ -517,13 +558,61 @@ def test_causal_checkpoint_refuses_a_forward_without_rolling_inputs():
 
 
 @pytest.mark.cpu_only
-def test_torch_compile_is_refused():
+@pytest.mark.parametrize("enable", [False, True])
+def test_torch_compile_follows_the_multiview_opt_in(monkeypatch, enable):
+    calls = []
+    monkeypatch.setattr(BasePipeline, "torch_compile", lambda self: calls.append(self))
     pipeline = object.__new__(Cosmos3SimAutoPipeline)
-    pipeline.pipeline_config = SimpleNamespace(extra_attrs={"enable_torch_compile": True})
-    with pytest.raises(NotImplementedError, match="enable_torch_compile"):
-        pipeline.torch_compile()
-    pipeline.pipeline_config = SimpleNamespace(extra_attrs={})
+    pipeline.pipeline_config = SimpleNamespace(
+        extra_attrs={"enable_torch_compile": enable},
+        torch_compile=SimpleNamespace(enable_fullgraph=False),
+    )
     pipeline.torch_compile()
+    assert calls == ([pipeline] if enable else [])
+
+
+@pytest.mark.cpu_only
+def test_torch_compile_refuses_fullgraph(monkeypatch):
+    calls = []
+    monkeypatch.setattr(BasePipeline, "torch_compile", lambda self: calls.append(self))
+    pipeline = object.__new__(Cosmos3SimAutoPipeline)
+    pipeline.pipeline_config = SimpleNamespace(
+        extra_attrs={"enable_torch_compile": True},
+        torch_compile=SimpleNamespace(enable_fullgraph=True),
+    )
+    with pytest.raises(ValueError, match="enable_fullgraph"):
+        pipeline.torch_compile()
+    assert calls == []
+    # Without the Sim-Auto compile opt-in the pipeline runs eager and fullgraph is moot.
+    pipeline.pipeline_config.extra_attrs = {"enable_torch_compile": False}
+    pipeline.torch_compile()
+    assert calls == []
+
+
+@pytest.mark.cpu_only
+def test_cuda_graph_setup_keeps_every_graph_of_a_rollout():
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+        Cosmos3MultiviewCUDAGraphRunner,
+    )
+
+    pipeline = object.__new__(Cosmos3SimAutoPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(
+        cuda_graph=SimpleNamespace(enable=True),
+        torch_compile=SimpleNamespace(enable=False),
+        extra_attrs={},
+        visual_gen_mapping=None,
+    )
+    pipeline.offloader = SimpleNamespace(stages=lambda: ())
+    pipeline._cuda_graph_runners = {}
+    model = _sim_auto_transformer(cuda=False)
+    pipeline.transformer = model
+    pipeline._setup_cuda_graphs()
+    runner = pipeline._cuda_graph_runners["transformer"]
+    assert isinstance(runner, Cosmos3MultiviewCUDAGraphRunner)
+    assert runner.MAX_GRAPHS == Cosmos3SimAutoPipeline.MAX_CUDA_GRAPHS == 8
+    assert Cosmos3MultiviewCUDAGraphRunner.MAX_GRAPHS == 4  # the Transfer-Auto limit
+    assert "multiview_rolling" in runner._extra_key_fns
 
 
 def _spec_pipeline() -> Cosmos3SimAutoPipeline:
@@ -735,6 +824,82 @@ def test_rolling_forward_positions_are_the_chunk_frames_of_the_whole_video(monke
             cache.commit(segment)
 
 
+def _plan_signature(plan):
+    """Host values and index tensors of a rolling attention plan."""
+    tensors = [t for group in plan.groups for t in (group.query_index, group.key_index)]
+    scalars = (
+        plan.frames_per_view,
+        plan.caption_lens,
+        plan.num_memory_tokens,
+        len(plan.same_view_groups),
+        len(plan.cross_view_groups),
+    )
+    return scalars, tensors
+
+
+@pytest.mark.cpu_only
+def test_equal_rolling_layouts_have_equal_plans(monkeypatch):
+    monkeypatch.setattr(
+        transformer_cosmos3,
+        "_vision_rope_freqs",
+        lambda rotary, positions, device, dtype: positions,
+    )
+    owner = SimpleNamespace(
+        multiview_attention=SimpleNamespace(cross_view_window_bounds=WINDOW),
+        base_fps=30.0,
+        temporal_compression_factor=4,
+        enable_fps_modulation=True,
+        language_model=SimpleNamespace(rotary_emb=None),
+    )
+    caption = torch.zeros(1, 5, 1, 4)
+    cache = Cosmos3RollingKVCache(
+        [(caption, caption.clone())],
+        (2, 3),
+        num_views=2,
+        tokens_per_frame=6,
+        frames_per_chunk=3,
+        media_temporal_offset=15009,
+    )
+    plans = {}
+    chunks = causal_chunks(12, 3)  # [0], [1-3], [4-6], [7-9], [10-11]
+    for chunk in chunks:
+        segment = Cosmos3RollingSegment(chunk.start, chunk.num_frames)
+        inputs = Cosmos3VFMTransformer.rolling_forward_inputs(
+            owner,
+            cache,
+            segment,
+            Hp=2,
+            Wp=3,
+            fps=30.0,
+            write_memory=chunk.index < len(chunks) - 1,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        plans.setdefault(inputs.layout, []).append((segment, _plan_signature(inputs.plan)))
+        if inputs.kv_destinations is not None:
+            cache.commit(segment)
+    # Chunk 0, chunk 1 (the memory holds the sink only), the steady state (frame 0 is outside
+    # the cross-view window of chunk [4-6] and later), the clipped last chunk.
+    assert [[segment.start for segment, _ in group] for group in plans.values()] == [
+        [0],
+        [1],
+        [4, 7],
+        [10],
+    ]
+    (_, (scalars, tensors)), (_, (other_scalars, other_tensors)) = plans[
+        next(key for key in plans if len(plans[key]) == 2)
+    ]
+    assert scalars == other_scalars and len(tensors) == len(other_tensors)
+    assert all(torch.equal(a, b) for a, b in zip(tensors, other_tensors))
+    # Distinct layouts have distinct plans.
+    signatures = [group[0][1] for group in plans.values()]
+    for i, (scalars, tensors) in enumerate(signatures):
+        for other_scalars, other_tensors in signatures[i + 1 :]:
+            assert scalars != other_scalars or not all(
+                torch.equal(a, b) for a, b in zip(tensors, other_tensors)
+            )
+
+
 # ---------------------------------------------------------------------------
 # Rollout schedule
 # ---------------------------------------------------------------------------
@@ -819,3 +984,229 @@ def test_rollout_denoises_each_chunk_then_writes_it_into_the_memory():
     target = target.view(1, 4, num_views, frames, 2, 2)
     assert torch.equal(latent[:, :, :, 0], target[:, :, :, 0])
     assert not torch.equal(latent[:, :, :, 1:], target[:, :, :, 1:])
+
+
+# ---------------------------------------------------------------------------
+# CUDA graphs and torch.compile on a random-weight rollout (GPU)
+# ---------------------------------------------------------------------------
+
+
+def _sim_auto_transformer(*, cuda: bool = True) -> Cosmos3VFMTransformer:
+    """A two-layer three-camera causal transformer with checkpoint-like random weights."""
+    from cosmos3_multiview_test_weights import checkpoint_like_multiview_weights
+    from test_cosmos3_multiview import _model_config, _reduced_multiview_config, _root_config
+
+    cfg = _reduced_multiview_config()
+    del cfg.multiview
+    setattr(cfg, SIM_AUTO_CONFIG_KEY, sim_auto_block())
+    model = Cosmos3VFMTransformer(_model_config(cfg))
+    model.multiview_attention = parse_multiview_attention_policy(
+        _root_config(), model.multiview_rig
+    )
+    if not cuda:
+        return model
+    from test_cosmos3_multiview_pipeline import _to_cuda_bf16
+
+    model = _to_cuda_bf16(model)
+    weights_cfg = SimpleNamespace(**vars(cfg), multiview=sim_auto_multiview_block(sim_auto_block()))
+    model.load_weights(checkpoint_like_multiview_weights(weights_cfg))
+    model.post_load_weights()
+    return model
+
+
+_GPU_VIEW_IDS = (1, 0, 5)
+_GPU_CAPTION_LENS = (9, 6, 7)
+# Chunks [0], [1-3], [4-6], [7-9]: chunk [7-9] reads a memory where [4-6] replaced [1-3].
+_GPU_FRAMES = 10
+
+
+def _gpu_pipeline(model: Cosmos3VFMTransformer, *, cuda_graph: bool) -> Cosmos3SimAutoPipeline:
+    pipeline = object.__new__(Cosmos3SimAutoPipeline)
+    # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(
+        cuda_graph=SimpleNamespace(enable=cuda_graph),
+        torch_compile=SimpleNamespace(enable=False),
+        torch_dtype=torch.bfloat16,
+        visual_gen_mapping=None,
+        extra_attrs={},
+    )
+    pipeline.offloader = SimpleNamespace(
+        stages=lambda: (), context_if_requested=lambda name: contextlib.nullcontext()
+    )
+    pipeline._device = torch.device("cuda")
+    pipeline._cuda_graph_runners = {}
+    pipeline.transformer = model
+    # What BasePipeline.__init__ runs once the transformer exists.
+    pipeline._setup_cuda_graphs()
+    return pipeline
+
+
+def _gpu_rollout(pipeline: Cosmos3SimAutoPipeline, seed: int, *, memory=None, teacher=None):
+    """``_rollout`` of a three-camera sample drawn from ``seed`` (media, captions of the same
+    lengths, noise): the final latent and the velocity of every forward, in call order.
+
+    ``memory`` collects the rows that every memory-writing forward wrote. With ``teacher``
+    (the velocities and ``memory`` of another rollout of the same sample), the sampler steps
+    with the teacher's velocities and every memory write is replaced by the teacher's rows, so
+    each forward reads the teacher rollout's latents and memory.
+    """
+    velocities, written = [], []
+
+    def chunk_velocity(*args, **kwargs):
+        velocity = Cosmos3SimAutoPipeline._chunk_velocity(pipeline, *args, **kwargs)
+        velocities.append(velocity.clone())
+        destinations = args[3].kv_destinations
+        if destinations is not None:
+            written.append([(k.clone(), v.clone()) for k, v in destinations])
+            if teacher is not None:
+                for (k, v), (k_teacher, v_teacher) in zip(
+                    destinations, teacher[1][len(written) - 1], strict=True
+                ):
+                    k.copy_(k_teacher)
+                    v.copy_(v_teacher)
+        return velocity if teacher is None else teacher[0][len(velocities) - 1].clone()
+
+    pipeline._chunk_velocity = chunk_velocity
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    views, frames = len(_GPU_VIEW_IDS), _GPU_FRAMES
+    control = torch.randn(1, 48, views * frames, 4, 6, device="cuda", generator=generator)
+    target = torch.randn(control.shape, device="cuda", generator=generator)
+    text_ids = torch.randint(
+        1, 64, (views, max(_GPU_CAPTION_LENS)), device="cuda", generator=generator
+    )
+    text_mask = torch.zeros_like(text_ids)
+    for row, length in enumerate(_GPU_CAPTION_LENS):
+        text_mask[row, :length] = 1
+    with torch.inference_mode():
+        latent = pipeline._rollout(
+            SimpleNamespace(seed=seed, fps=30.0),
+            control,
+            target,
+            MultiviewTextInputs(text_ids, text_mask, _GPU_CAPTION_LENS),
+            view_ids=torch.tensor(_GPU_VIEW_IDS, device="cuda"),
+            num_views=views,
+            frames_per_view=frames,
+            latent_hw=(4, 6),
+        )
+    pipeline.transformer.reset_cache()
+    if memory is not None:
+        memory.extend(written)
+    return latent, velocities
+
+
+# Forwards of a 10-frame rollout: a memory write, then 4 steps per chunk and a memory write
+# after every chunk but the last.
+_GPU_FORWARDS = 1 + 3 * 4 + 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+class TestRolloutCudaGraph:
+    """Rollouts with the pipeline's CUDA-graph runner equal the eager rollout bitwise."""
+
+    @staticmethod
+    def _assert_equal(got, expected, msg):
+        latent, velocities = got
+        expected_latent, expected_velocities = expected
+        assert len(velocities) == len(expected_velocities) == _GPU_FORWARDS, msg
+        for index, (velocity, want) in enumerate(zip(velocities, expected_velocities)):
+            assert torch.equal(velocity, want), f"{msg}: forward {index}"
+        assert torch.equal(latent, expected_latent), msg
+
+    def test_replay_equals_eager(self):
+        model = _sim_auto_transformer()
+        eager = _gpu_pipeline(model, cuda_graph=False)
+        expected = {seed: _gpu_rollout(eager, seed) for seed in (3, 4)}
+        assert model._rolling_buffers is None  # eager rollouts keep no memory
+        assert not torch.equal(expected[3][0], expected[4][0])
+
+        graphed = _gpu_pipeline(model, cuda_graph=True)
+        runner = graphed._cuda_graph_runners["transformer"]
+        captured = _gpu_rollout(graphed, 3)
+        # Chunk 0; the denoising and memory-write forwards of chunk [1-3] and of chunk
+        # [4-6]; chunk [7-9] denoises on the graph of chunk [4-6].
+        assert len(runner.graphs) == 5
+        buffers = [k.data_ptr() for k, _ in model._rolling_buffers]
+        # Other media, captions and noise: replays only, on the same memory buffers.
+        replayed = _gpu_rollout(graphed, 4)
+        assert len(runner.graphs) == 5
+        assert [k.data_ptr() for k, _ in model._rolling_buffers] == buffers
+        self._assert_equal(captured, expected[3], "capture rollout")
+        self._assert_equal(replayed, expected[4], "replay rollout")
+
+        # Two graphs at most: the rollout captures again as it goes and still equals eager.
+        runner.clear()
+        runner.MAX_GRAPHS = 2
+        self._assert_equal(_gpu_rollout(graphed, 4), expected[4], "rollout with eviction")
+        assert len(runner.graphs) == 2
+
+    def test_a_stale_rotary_table_breaks_parity(self):
+        # Negative control: a replay that keeps the rotary table of its capture (the chunk
+        # positions of chunk [4-6]) must fail the gate on chunk [7-9].
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner
+
+        model = _sim_auto_transformer()
+        expected = _gpu_rollout(_gpu_pipeline(model, cuda_graph=False), 3)
+        graphed = _gpu_pipeline(model, cuda_graph=True)
+        runner = graphed._cuda_graph_runners["transformer"]
+
+        def stale_replay(key, args, kwargs):
+            runner._recent_keys.move_to_end(key)
+            kwargs = {**kwargs, "rolling": runner.static_inputs[key][1]["rolling"]}
+            video, image, audio, action = CUDAGraphRunner.replay(runner, key, args, kwargs)
+            return transformer_cosmos3.TransformerOutput(
+                video=video, image=image, audio=audio, action=action
+            )
+
+        runner.replay = stale_replay
+        latent, velocities = _gpu_rollout(graphed, 3)
+        # Chunks [0]-[4-6] capture and replay with their own table and still match.
+        for velocity, want in zip(velocities[:11], expected[1][:11]):
+            assert torch.equal(velocity, want)
+        with pytest.raises(AssertionError):
+            assert_feature_parity(latent, expected[0], STRICT, msg="stale rotary table")
+
+    def test_torch_compile_matches_eager(self):
+        from torch._dynamo.utils import counters
+
+        model = _sim_auto_transformer()
+        eager_memory = []
+        eager_latent, eager_velocities = _gpu_rollout(
+            _gpu_pipeline(model, cuda_graph=False), 3, memory=eager_memory
+        )
+        pipeline = _gpu_pipeline(model, cuda_graph=False)
+        pipeline.pipeline_config.torch_compile = TorchCompileConfig(enable=True)
+        pipeline.pipeline_config.extra_attrs = {"enable_torch_compile": True}
+        torch._dynamo.reset()
+        counters.clear()
+        pipeline.torch_compile()
+        # Each compiled forward reads the eager rollout's latents and memory, so a comparison
+        # measures that forward alone, not the drift of a free-running bf16 rollout.
+        memory = []
+        latent, velocities = _gpu_rollout(
+            pipeline, 3, memory=memory, teacher=(eager_velocities, eager_memory)
+        )
+        assert counters["stats"]["unique_graphs"] > 0, "torch.compile compiled no graph"
+        print(f"[sim-auto compile] dynamo stats {dict(counters['stats'])}")
+        assert len(velocities) == len(eager_velocities) == _GPU_FORWARDS
+        assert torch.equal(latent, eager_latent)
+        # The memory-write forwards (0, 5, 10): the pipeline uses the rows they write, not
+        # their output.
+        assert len(memory) == len(eager_memory) == 3
+        for write, (layers, eager_layers) in enumerate(zip(memory, eager_memory)):
+            for layer, (rows, eager_rows) in enumerate(zip(layers, eager_layers)):
+                for name, got, want in zip("kv", rows, eager_rows):
+                    assert_feature_parity(
+                        got, want, RELAXED, msg=f"compiled memory write {write} {name}{layer}"
+                    )
+        # A bf16 velocity can hold a single element a few ulps further off than RELAXED's
+        # max-abs bound (rel_l2 * max|expected|) allows; that bound is doubled, while rel_l2 and
+        # cosine stay RELAXED.
+        velocity_tol = ParityTolerance(rel_l2=2 * RELAXED.rel_l2, cosine=RELAXED.cosine)
+        for index in sorted(set(range(_GPU_FORWARDS)) - {0, 5, 10}):
+            msg = f"compiled denoising forward {index}"
+            metrics = assert_feature_parity(
+                velocities[index], eager_velocities[index], velocity_tol, msg=msg
+            )
+            print(f"[sim-auto compile] forward {index} {metrics}")
+            assert metrics["rel_l2"] <= RELAXED.rel_l2, f"{msg}: {metrics}"

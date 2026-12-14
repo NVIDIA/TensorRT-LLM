@@ -14,6 +14,7 @@
 # limitations under the License.
 """CUDA-graph runner of the Cosmos3 multiview transformer."""
 
+import dataclasses
 import functools
 from collections import OrderedDict
 from typing import Any, Callable, Dict, FrozenSet, Hashable, Optional, Tuple
@@ -61,6 +62,12 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
       constants (rotary tables, attention plans) are released with the last graph that reads
       them, and all of them by ``clear()``, which also resets the transformer text cache.
 
+    * A causal rollout forward (``rolling`` kwarg) is keyed on the rollout layout and memory
+      buffers (``Cosmos3VFMTransformer.register_cuda_graph_extra_key_fns``); its graph reads
+      the memory buffers in place and its own copy of the chunk's rotary table, which every
+      replay refreshes from the call's ``rolling.freqs_gen``. The capture of a memory-writing
+      forward restores the memory rows it writes, which its eager warmup forwards changed.
+
     As with the base runner, a returned output is valid until the next call of the runner:
     a replay overwrites it, and a capture may evict its graph.
     """
@@ -77,6 +84,7 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
         shared_pool: Optional[SharedGraphPool] = None,
         *,
         transformer: Cosmos3VFMTransformer,
+        max_graphs: Optional[int] = None,
     ) -> None:
         """Create the runner of ``transformer``.
 
@@ -86,6 +94,7 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
             transformer: the multiview transformer whose ``forward`` this runner wraps; its
                 text cache is reset before every call and its CUDA-graph constants are
                 released with the graphs that read them.
+            max_graphs: graphs kept at most; ``MAX_GRAPHS`` when ``None``.
 
         Raises:
             NotImplementedError: if ``transformer`` is not a multiview checkpoint.
@@ -95,6 +104,10 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
                 "CUDA graphs are supported for Cosmos3 multiview checkpoints only."
             )
         super().__init__(config, shared_pool)
+        if max_graphs is not None:
+            if max_graphs < 1:
+                raise ValueError(f"max_graphs must be positive, got {max_graphs}.")
+            self.MAX_GRAPHS = max_graphs
         self._transformer = transformer
         self._graph_constant_keys: Dict[KeyType, FrozenSet[Hashable]] = {}
         # Graph keys, least recently used first.
@@ -115,6 +128,17 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
     def capture(
         self, key: KeyType, fn: Callable, args: Tuple[Any, ...], kwargs: Dict[str, Any]
     ) -> None:
+        rolling = kwargs.get("rolling")
+        memory_rows = None
+        if rolling is not None:
+            # The graph's own rotary table, refreshed at every replay.
+            freqs_gen = tuple(table.clone() for table in rolling.freqs_gen)
+            kwargs = {**kwargs, "rolling": dataclasses.replace(rolling, freqs_gen=freqs_gen)}
+            if rolling.kv_destinations is not None:
+                # A memory-writing forward may overwrite rows it reads (the rolling slot), so
+                # each warmup forward changes the memory the next one reads: restore it after
+                # the capture, before the first replay.
+                memory_rows = [(k.clone(), v.clone()) for k, v in rolling.kv_destinations]
         try:
             with self._transformer.record_cuda_graph_constants() as used:
                 super().capture(key, _output_fields(fn), args, kwargs)
@@ -124,11 +148,21 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
             while len(self.graphs) > self.MAX_GRAPHS:
                 self._evict(next(iter(self._recent_keys)))
         finally:
+            if memory_rows is not None:
+                for (k, v), (k_saved, v_saved) in zip(rolling.kv_destinations, memory_rows):
+                    k.copy_(k_saved)
+                    v.copy_(v_saved)
             # Also drops what a failed capture built.
             self._release_unused_constants()
 
     def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         self._recent_keys.move_to_end(key)
+        rolling = kwargs.get("rolling")
+        if rolling is not None:
+            static = self.static_inputs[key][1]["rolling"]
+            for table, value in zip(static.freqs_gen, rolling.freqs_gen, strict=True):
+                table.copy_(value)
+            kwargs = {**kwargs, "rolling": static}
         video, image, audio, action = super().replay(key, args, kwargs)
         return TransformerOutput(video=video, image=image, audio=audio, action=action)
 

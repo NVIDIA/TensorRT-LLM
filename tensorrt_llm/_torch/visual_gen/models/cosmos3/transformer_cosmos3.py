@@ -25,6 +25,7 @@ from typing import (
     ContextManager,
     Hashable,
     Iterator,
+    List,
     Optional,
     Sequence,
     Set,
@@ -75,6 +76,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     flatten_per_view_captions,
     multiview_attention,
     multiview_attention_local_heads,
+    rolling_cross_view_windows,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
     MultiviewHostInputs,
@@ -1020,6 +1022,23 @@ class Cosmos3CausalAttention(Attention):
         )
 
 
+@torch.compiler.disable
+def _write_rolling_memory(
+    kv_destination: Tuple[torch.Tensor, torch.Tensor],
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> None:
+    """Copy a causal rollout chunk's keys and values into its memory rows.
+
+    Runs outside torch.compile graphs: the destination is a view of the memory buffer that the
+    layer also reads as its caption and memory keys, and AOTAutograd cannot mutate an input
+    that aliases another one once the shapes are dynamic.
+    """
+    k_destination, v_destination = kv_destination
+    k_destination.copy_(k)
+    v_destination.copy_(v)
+
+
 class Cosmos3CrossAttention(Attention):
     """Generation pathway: full attention where visual Q attends to all K/V.
 
@@ -1158,9 +1177,7 @@ class Cosmos3CrossAttention(Attention):
         if kv_destination is not None:
             # After the attention: the destination may lie inside the k_und/v_und buffer.
             num_gen = plan.num_gen_tokens
-            k_destination, v_destination = kv_destination
-            k_destination.copy_(k[:, :num_gen])
-            v_destination.copy_(v[:, :num_gen])
+            _write_rolling_memory(kv_destination, k[:, :num_gen], v[:, :num_gen])
         out = all_to_all_4d(out, scatter_dim=1, gather_dim=2, process_group=group)
         return out.flatten(-2)
 
@@ -1286,9 +1303,7 @@ class Cosmos3CrossAttention(Attention):
                 )
                 if kv_destination is not None:
                     # After the attention: the destination may lie inside the k_und/v_und buffer.
-                    k_destination, v_destination = kv_destination
-                    k_destination.copy_(k)
-                    v_destination.copy_(v)
+                    _write_rolling_memory(kv_destination, k, v)
             return self.to_out[0](out)
         if kv_destination is not None:
             raise ValueError("Cosmos3 kv_destination requires a multiview attention plan.")
@@ -1976,6 +1991,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         # (record_cuda_graph_constants, release_cuda_graph_constants).
         self._cuda_graph_constants: dict = {}
         self._cuda_graph_constant_uses: Optional[Set[Hashable]] = None
+        # Causal rollouts only: the memory buffers kept for the next rollout
+        # (begin_rolling(reuse_buffers=True)).
+        self._rolling_buffers: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None
 
         self.__post_init__()
 
@@ -2288,6 +2306,11 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         kwarg when the caller passes it (no device read-back); otherwise they are read back
         from the tensors. A runner-driven call takes the control as one tensor: the runner
         refreshes tensor arguments only, so a list's contents would not be read at replay.
+
+        A causal rollout forward (``rolling``) is also keyed on its layout (which determines its
+        attention plan and the memory rows it reads and writes), on whether it writes the
+        memory, and on the memory buffers' address. Its rotary table is not keyed: the runner
+        copies it into the graph's table at replay (``Cosmos3MultiviewCUDAGraphRunner``).
         """
 
         def _view_ids_key(*args: Any, **kwargs: Any) -> Optional[Tuple[int, ...]]:
@@ -2346,6 +2369,20 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             "transfer_share_vision_temporal_positions", _share_positions_key
         )
         runner.register_extra_key_fn("multiview_attention_policy", _attention_policy_key)
+
+        def _rolling_key(*args: Any, **kwargs: Any) -> Optional[Tuple[Hashable, bool, int]]:
+            rolling = kwargs.get("rolling")
+            if rolling is None:
+                return None
+            if rolling.layout is None:
+                raise ValueError(
+                    "Cosmos3 causal rollouts under CUDA graphs need the rolling inputs of "
+                    "rolling_forward_inputs (with their layout)."
+                )
+            memory = rolling.prefix_kv[0][0].untyped_storage().data_ptr()
+            return (rolling.layout, rolling.kv_destinations is not None, memory)
+
+        runner.register_extra_key_fn("multiview_rolling", _rolling_key)
 
     def _cuda_graph_constant(self, key: tuple, build: Callable[[], Any]) -> Any:
         """``build()`` for ``key``, built once (outside capture, in the runner's warmup)."""
@@ -2497,6 +2534,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         timestep: torch.Tensor,
         dtype: torch.dtype,
         offload_context: Callable[[str], ContextManager] = _noop_offload_context,
+        reuse_buffers: bool = False,
     ) -> Cosmos3RollingKVCache:
         """Run the text tower once and allocate the memory of a causal multiview rollout.
 
@@ -2504,7 +2542,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         query of camera ``v`` reads that camera's first ``sim_auto.text_sink_tokens`` caption
         keys twice (the caption's sink, then the whole caption), as the checkpoint was trained.
         ``timestep`` is the normalized timestep of the rollout's first denoising step and
-        ``dtype`` the generation dtype.
+        ``dtype`` the generation dtype. With ``reuse_buffers`` the memory buffers are kept after
+        the rollout and reused by the next rollout of the same size, so they keep their
+        addresses (CUDA graphs read them in place); without it none are kept.
 
         Raises:
             ValueError: for a checkpoint without causal settings, inconsistent inputs or a
@@ -2557,7 +2597,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             frames_per_chunk=self.sim_auto.frames_per_chunk,
             # Media positions start after the longest caption (its sink not counted).
             media_temporal_offset=max_len + self.unified_3d_mrope_temporal_modality_margin,
+            buffers=self._rolling_buffers if reuse_buffers else None,
         )
+        self._rolling_buffers = cache.layers if reuse_buffers else None
         return cache
 
     def rolling_forward_inputs(
@@ -2602,16 +2644,22 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         )
         # Controls share the target's positions.
         positions = torch.cat([positions, positions], dim=1)
+        seconds_per_frame = self.temporal_compression_factor / float(fps)
+        bounds = self.multiview_attention.cross_view_window_bounds
+        # The conditioning frame of the first chunk reads only its own camera.
+        cross_view = chunk.start > 0
+        windows = None
+        if cross_view and num_views > 1:
+            windows = rolling_cross_view_windows(chunk, cache.memory, seconds_per_frame, bounds)
         plan = build_rolling_attention_plan(
             num_views=num_views,
             tokens_per_frame=cache.tokens_per_frame,
             caption_lens=cache.caption_lens,
             chunk=chunk,
             memory=cache.memory,
-            seconds_per_frame=self.temporal_compression_factor / float(fps),
-            cross_view_window_bounds=self.multiview_attention.cross_view_window_bounds,
-            # The conditioning frame of the first chunk reads only its own camera.
-            cross_view=chunk.start > 0,
+            seconds_per_frame=seconds_per_frame,
+            cross_view_window_bounds=bounds,
+            cross_view=cross_view,
             device=device,
         )
         return Cosmos3RollingForward(
@@ -2620,6 +2668,16 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             plan=plan,
             freqs_gen=_vision_rope_freqs(self.language_model.rotary_emb, positions, device, dtype),
             kv_destinations=cache.destinations(chunk) if write_memory else None,
+            # Everything the plan and the memory rows depend on; the positions are not in it.
+            layout=(
+                num_views,
+                cache.tokens_per_frame,
+                cache.caption_lens,
+                chunk.num_frames,
+                tuple(segment.num_frames for segment in cache.memory),
+                cross_view,
+                windows,
+            ),
         )
 
     def _cache_multiview_text(
@@ -2785,8 +2843,6 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 f"Cosmos3 rolling forward: {len(rolling.prefix_kv)} layers of caption and "
                 f"memory keys for {len(self.gen_layers)} generation layers."
             )
-        if torch.cuda.is_current_stream_capturing():
-            raise NotImplementedError("Cosmos3 causal multiview rollouts run without CUDA graphs.")
         prefix_len = plan.num_prefix_tokens
         self.cached_kv = list(rolling.prefix_kv)
         self.cached_multiview_plan = plan

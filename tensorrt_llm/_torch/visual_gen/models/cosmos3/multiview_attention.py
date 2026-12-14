@@ -298,6 +298,43 @@ class Cosmos3RollingSegment:
     num_frames: int
 
 
+def rolling_cross_view_windows(
+    chunk: Cosmos3RollingSegment,
+    memory: Sequence[Cosmos3RollingSegment],
+    seconds_per_frame: float,
+    cross_view_window_bounds: Tuple[float, float],
+) -> Tuple[Tuple[bool, ...], ...]:
+    """Per frame of ``chunk``, which frames of ``[*memory, chunk]`` (in key-stream order) lie in
+    its cross-view window: ``start - eps <= t_key - t_query <= end + eps`` in float32 capture
+    times, as in :func:`build_rolling_attention_plan`.
+
+    Raises:
+        ValueError: if the window bounds are reversed.
+    """
+    start, end = cross_view_window_bounds
+    if start > end:
+        raise ValueError(
+            f"Cosmos3 rolling attention: window needs start <= end, got {cross_view_window_bounds}."
+        )
+    lower, upper = torch.tensor(
+        (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
+    ).unbind()
+    frames_seen = [
+        frame
+        for segment in (*memory, chunk)
+        for frame in range(segment.start, segment.start + segment.num_frames)
+    ]
+    key_times = torch.tensor(frames_seen, dtype=torch.float32) * seconds_per_frame
+    windows = []
+    for local in range(chunk.num_frames):
+        query_time = (
+            torch.tensor(float(chunk.start + local), dtype=torch.float32) * seconds_per_frame
+        )
+        offsets_in_time = key_times - query_time  # key time minus query time
+        windows.append(tuple(((offsets_in_time >= lower) & (offsets_in_time <= upper)).tolist()))
+    return tuple(windows)
+
+
 def build_rolling_attention_plan(
     *,
     num_views: int,
@@ -428,26 +465,13 @@ def build_rolling_attention_plan(
 
     cross: List[Tuple[torch.Tensor, torch.Tensor]] = []
     if cross_view and views > 1:
-        start, end = cross_view_window_bounds
-        if start > end:
-            raise ValueError(
-                f"Cosmos3 rolling attention: window needs start <= end, got {cross_view_window_bounds}."
-            )
-        lower, upper = torch.tensor(
-            (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
-        ).unbind()
-        key_frames = (
-            torch.tensor(frames_seen, dtype=torch.float32) * seconds_per_frame
-        )  # [N_frames]
+        windows = rolling_cross_view_windows(
+            chunk, memory, seconds_per_frame, cross_view_window_bounds
+        )
         blocks: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
         for view in range(views):
             for local in range(chunk.num_frames):
-                query_time = (
-                    torch.tensor(float(chunk.start + local), dtype=torch.float32)
-                    * seconds_per_frame
-                )
-                offsets_in_time = key_frames - query_time  # key time minus query time
-                in_window = ((offsets_in_time >= lower) & (offsets_in_time <= upper)).tolist()
+                in_window = windows[local]
                 spans = []
                 index = 0
                 for segment, segment_offset in zip(segments, offsets):

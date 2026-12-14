@@ -1444,10 +1444,12 @@ _SIM_AUTO_FRAMES_PER_VIEW = 10
 
 
 def _sim_auto_rollout(
-    model: Cosmos3VFMTransformer, device: torch.device
+    model: Cosmos3VFMTransformer, device: torch.device, *, cuda_graph_runner=None
 ) -> Tuple[torch.Tensor, list]:
     """``Cosmos3SimAutoPipeline._rollout`` of a three-camera sample on ``model``: the final
-    latent and the velocity of every forward, in call order."""
+    latent and the velocity of every forward, in call order. With ``cuda_graph_runner`` (whose
+    wrapper is ``model.forward``) the rollout keeps its memory buffers, as the pipeline does
+    with CUDA graphs."""
     pipeline = object.__new__(Cosmos3SimAutoPipeline)
     # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
     torch.nn.Module.__init__(pipeline)
@@ -1455,6 +1457,9 @@ def _sim_auto_rollout(
     pipeline._device = device
     pipeline.offloader = SimpleNamespace(context_if_requested=lambda name: contextlib.nullcontext())
     pipeline.transformer = model
+    pipeline._cuda_graph_runners = {}
+    if cuda_graph_runner is not None:
+        pipeline._cuda_graph_runners["transformer"] = cuda_graph_runner
     velocities = []
 
     def chunk_velocity(*args, **kwargs):
@@ -1549,6 +1554,55 @@ def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(rank: int, world_size: int) ->
         _assert_multiview_ulysses_parity(
             rank, wrong_latent, ref_latent, label="sim-auto latent without memory"
         )
+
+
+def _logic_cosmos3_sim_auto_cuda_graph_ulysses_vs_eager(rank: int, world_size: int) -> None:
+    """The Ulysses causal rollout with the Sim-Auto CUDA-graph runner (all-to-all and memory
+    writes inside the graphs) vs the same model eager, at the same world size: one rollout
+    that captures, then one that only replays."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+        Cosmos3MultiviewCUDAGraphRunner,
+    )
+
+    _, model, device = _build_multiview_ref_and_parallel(
+        ulysses_size=world_size, pretrained_dict=_COSMOS3_SIM_AUTO_CONFIG
+    )
+    _assert_multiview_ulysses_active(model, world_size)
+    eager_latent, eager_velocities = _sim_auto_rollout(model, device)
+    runner = Cosmos3MultiviewCUDAGraphRunner(
+        CUDAGraphRunnerConfig(use_cuda_graph=True),
+        transformer=model,
+        max_graphs=Cosmos3SimAutoPipeline.MAX_CUDA_GRAPHS,
+    )
+    model.register_cuda_graph_extra_key_fns(runner)
+    model.forward = runner.wrap(model.forward)
+    try:
+        for call in ("capture", "replay"):
+            latent, velocities = _sim_auto_rollout(model, device, cuda_graph_runner=runner)
+            # Chunk 0, the denoising and memory-write forwards of chunks [1-3] and [4-6]; chunk
+            # [7-9] denoises on the graph of chunk [4-6].
+            assert len(runner.graphs) == 5, f"Rank {rank}: {call} ran {len(runner.graphs)} graphs"
+            assert len(velocities) == len(eager_velocities) == 15
+            for index, (velocity, expected) in enumerate(zip(velocities, eager_velocities)):
+                assert_feature_parity(
+                    velocity, expected, STRICT, msg=f"Rank {rank}: {call} forward {index}"
+                )
+            metrics = assert_feature_parity(
+                latent, eager_latent, STRICT, msg=f"Rank {rank}: {call} rollout latent"
+            )
+            if rank == 0:
+                bitwise = torch.equal(latent, eager_latent) and all(
+                    torch.equal(v, e) for v, e in zip(velocities, eager_velocities)
+                )
+                print(
+                    f"[sim-auto cuda graph {call} ulysses={world_size}] {metrics} "
+                    f"bitwise={bitwise}",
+                    flush=True,
+                )
+    finally:
+        runner.clear()
+        del model.forward
 
 
 def _logic_cosmos3_multiview_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
@@ -2129,6 +2183,12 @@ class TestCosmos3TransformerParallel:
     def test_sim_auto_ulysses2_vs_single_gpu(self) -> None:
         """Causal rollout over four chunks: the memory each rank writes is its block of heads."""
         run_test_in_distributed(world_size=2, test_fn=_logic_cosmos3_sim_auto_ulysses_vs_single_gpu)
+
+    def test_sim_auto_cuda_graph_ulysses2_vs_eager(self) -> None:
+        """Causal rollout under CUDA graphs with Ulysses 2 equals the eager rollout."""
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_sim_auto_cuda_graph_ulysses_vs_eager
+        )
 
     @pytest.mark.gpu4
     def test_multiview_ulysses4_vs_single_gpu(self) -> None:

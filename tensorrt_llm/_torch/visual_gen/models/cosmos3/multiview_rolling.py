@@ -31,7 +31,7 @@ the slot visible.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Hashable, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -59,6 +59,9 @@ class Cosmos3RollingForward:
     # Per layer: where the chunk's keys and values are written, ``[1, S, H_kv, D]``; ``None``
     # when the forward writes no memory.
     kv_destinations: Optional[Tuple[KeyValue, ...]] = None
+    # Host values that determine ``plan`` and the rows of ``prefix_kv`` and ``kv_destinations``
+    # within the memory buffers: equal layouts have equal plans. Keys CUDA graphs.
+    layout: Optional[Hashable] = None
 
 
 class Cosmos3RollingKVCache:
@@ -72,6 +75,9 @@ class Cosmos3RollingKVCache:
         tokens_per_frame: generation tokens of one latent frame of one camera.
         frames_per_chunk: latent frames of every chunk after the first.
         media_temporal_offset: mRoPE temporal position of latent frame 0.
+        buffers: per layer, key and value buffers of an earlier rollout to reuse when their
+            shape, dtype and device fit this one (so that the memory keeps its addresses);
+            new buffers are allocated otherwise.
     """
 
     def __init__(
@@ -83,6 +89,7 @@ class Cosmos3RollingKVCache:
         tokens_per_frame: int,
         frames_per_chunk: int,
         media_temporal_offset: int,
+        buffers: Optional[Sequence[KeyValue]] = None,
     ) -> None:
         if not caption_kv:
             raise ValueError("Cosmos3 rolling KV cache needs at least one layer.")
@@ -97,7 +104,9 @@ class Cosmos3RollingKVCache:
         self.rolling_tokens = 2 * num_views * frames_per_chunk * tokens_per_frame
         capacity = self.num_caption_tokens + self.sink_tokens + self.rolling_tokens
         self.layers: List[KeyValue] = []
-        for k_captions, v_captions in caption_kv:
+        if buffers is not None and len(buffers) != len(caption_kv):
+            buffers = None
+        for layer, (k_captions, v_captions) in enumerate(caption_kv):
             if (
                 k_captions.shape[1] != self.num_caption_tokens
                 or v_captions.shape != k_captions.shape
@@ -108,8 +117,17 @@ class Cosmos3RollingKVCache:
                     f"{tuple(v_captions.shape)}."
                 )
             shape = (1, capacity, *k_captions.shape[2:])
-            k_buffer = k_captions.new_zeros(shape)
-            v_buffer = v_captions.new_zeros(shape)
+            reused = None if buffers is None else buffers[layer]
+            if reused is not None and all(
+                buffer.shape == shape
+                and buffer.dtype == captions.dtype
+                and buffer.device == captions.device
+                for buffer, captions in zip(reused, (k_captions, v_captions))
+            ):
+                k_buffer, v_buffer = (buffer.zero_() for buffer in reused)
+            else:
+                k_buffer = k_captions.new_zeros(shape)
+                v_buffer = v_captions.new_zeros(shape)
             k_buffer[:, : self.num_caption_tokens].copy_(k_captions)
             v_buffer[:, : self.num_caption_tokens].copy_(v_captions)
             self.layers.append((k_buffer, v_buffer))
