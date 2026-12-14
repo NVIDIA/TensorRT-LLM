@@ -1,0 +1,11 @@
+QuantConfig
+===========
+
+.. autoclass:: tensorrt_llm.llmapi.QuantConfig
+    :members:
+    :undoc-members:
+    :show-inheritance:
+    :special-members: __init__
+    :member-order: groupwise
+    :inherited-members:
+    :exclude-members: dict,model_fields,model_validate_strings,parse_obj,schema,model_rebuild,model_parametrized_name,model_fields_set,validate,model_dump,model_post_init,model_computed_fields,model_json_schema,model_construct,update_forward_refs,from_orm,parse_file,construct,model_validate_json,schema_json,model_config,parse_raw,json,Config,copy,model_copy,model_extra,model_validate,model_dump_json
