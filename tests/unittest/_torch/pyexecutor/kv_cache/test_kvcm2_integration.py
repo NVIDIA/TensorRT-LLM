@@ -2800,6 +2800,23 @@ def test_branch_and_waiter_snapshot_points_do_not_split_bidirectional_block() ->
     manager._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=256)
     assert request.expect_snapshot_points == [32]
 
+    discard_mask = torch.zeros(256, dtype=torch.int64)
+    discard_mask[8:170] = 1
+    discard_request = LlmRequest(
+        request_id=2,
+        max_new_tokens=1,
+        input_tokens=[0] * 256,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    discard_request.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": discard_mask.cumsum(0),
+    }
+    discard_request.expect_snapshot_points = []
+    manager._record_branch_snapshot_point(discard_request, kv_cache, num_lookup_tokens=256)
+    assert discard_request.expect_snapshot_points == []
+
     request.expect_snapshot_points = []
     assert manager._add_waiter_snapshot_point(request, 172) is False
     assert request.expect_snapshot_points == []
