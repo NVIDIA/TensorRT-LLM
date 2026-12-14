@@ -9,6 +9,7 @@ In Modeling V2, the model schedules the layer and calls stateless ops.
 
 Use [Architecture](#architecture) to follow a token, [Design Principles & Ownership](#design-principles--ownership)
 to place a change and [Lifecycle & Correctness](#lifecycle--correctness) to check when it is safe.
+[Backend Selection](#backend-selection) explains tactic pins, `AUTO` and fallback.
 The [capability matrix](#backend-capability-matrix) narrows the candidates;
 the [extension and test rules](#extension--testing) explain how to verify one.
 
@@ -187,45 +188,77 @@ runner cannot check the post-dispatch row count until the step runs.
 
 ### Backend Selection
 
-[`MoeConfig`](../../../llmapi/llm_args.py) accepts both `MoeConfig(tactic="cutlass")`
-and `MoeConfig(backend="AUTO", tactic="cutlass")`. It rejects
-`MoeConfig(backend="CUTLASS", tactic="cutlass")`: a concrete backend and a
-tactic both choose the implementation. Internally, [`MoESelection`](../../model_config.py)
-carries **one** choice. Drop `AUTO` when a tactic is set. Otherwise resolve
-`AUTO` with the architecture, checkpoint format and device before passing a
-family to [`moe_impl_request`](moe_resolution.py).
+#### Pin or auto: what a selection promises
 
-- **Family preference:** try family members in `IMPL_PRIORITY` order, then
-  eligible CUTLASS leaves in `FALLBACK_IMPLS` where permitted. `VANILLA`
-  never degrades. A substitution produces a warning and a
-  `MoEResolutionReport.degraded_from` reason. `allow_degradation=False`
-  turns it into an error. Do not turn a preference into a pin to simplify an interface.
-- **Pin:** `moe_config.tactic` or a caller's `impl_id` restricts candidates to
-  matching implementations, with no fallback outside that set. For a model
-  tactic, `ModelConfig.pinned_moe_backend` derives one family from the declared
-  expert formats. Each layer must still pass eligibility.
+In V1, `moe_config.backend="TRTLLM"` **prefers** TRTLLM-Gen.
+`moe_config.tactic="trtllm_gen"` **requires** it. Use `tactic` (prototype)
+for new pins. Explicit non-`AUTO` backends are planned for deprecation where
+a tactic can replace them.
+
+- **Pin:** A tactic names a set of implementations. Each covered layer must
+  use one of them or fail to build. Kernel tactics can still be autotuned.
+  [`MoeConfig`](../../../llmapi/llm_args.py) accepts a tactic with `backend`
+  omitted or explicitly `"AUTO"`, never with a concrete backend.
+- **Auto:** Leave `tactic` unset and `backend` at its default, `"AUTO"`.
+  `tactic="auto"` is invalid. Unless model defaults or [EPLB](#scheduler--eplb-constraints)
+  already chose a family, `ModelConfig.resolve_moe_backend` picks one from
+  the architecture, checkpoint quantization and SM.
+
+Whether `AUTO` or the user chose the family, V1 tries its members in
+`IMPL_PRIORITY` order, then the CUTLASS leaves in `FALLBACK_IMPLS`, not the
+whole registry. `CUTLASS` has no further fallback; `VANILLA` has neither a
+fallback nor a tactic. A substitution logs a warning with the reason in
+`MoEResolutionReport.degraded_from`. `allow_degradation=False` makes it an error.
+
+[`MoESelection`](../../model_config.py) carries one choice. Pass only the
+tactic or the resolved family to [`moe_impl_request`](moe_resolution.py),
+the single place that turns a selection into candidates.
+
+#### How a tactic matches
+
+1. **Config:** The [registry](impl_identity.py) matches a full
+   `provider.technique.kernel_name.quant` ID or a dotted subset. Each segment
+   identifies its field by value, regardless of order or case. All named fields
+   must match exactly; omissions and `*` impose no constraint. Unknown segments,
+   repeated fields, wildcards alone and queries matching no ID are invalid.
+2. **Model load:** `ModelConfig.pinned_moe_backend` narrows matches by the
+   declared routed-expert formats. With NVFP4 experts, `trtllm_gen` names the
+   technique and leaves `trtllm.trtllm_gen.fused_moe.nvfp4`. `trtllm` alone
+   names the provider and still spans multiple families, so loading rejects it.
+   The loader derives one `moe_backend` because [Qwen3 MoE](../../models/modeling_qwen3_moe.py)
+   and other models still use it to plan weight preloading before building
+   the layers. That family cannot widen the pin.
+3. **V1 layer:** `resolve_moe_impl` uses the caller's `impl_id` if supplied,
+   otherwise `model_config.moe_tactic` for a pinned model. The first match in
+   `IMPL_PRIORITY` order that passes capability checks, `can_implement(p, d)`
+   and activation support wins. For a model tactic, an uncovered layer format
+   or a winner outside the family derived at load is an error.
+
+Use `resolve_moe_cls` when V1 needs the selected class. Read a registered
+leaf's descriptor instead of adding a second table keyed by backend strings.
+Keep `can_implement` pure: use the problem and deployment, with host facts
+collected by [`collect_moe_environment`](impl_environment.py).
+Return `MoEEligibility.no` with a `MoERejectReason`
+and the offending values. An unknown dimension alone is not a rejection.
+Never run a world collective in per-layer resolution: a dense-only pipeline
+stage may never call it.
+
+#### Where the pin applies
+
 - **Drafts and MTP:** `MoESelection.for_draft` applies `speculative_config.moe_tactic`
   or `speculative_config.moe_backend`. With neither, the draft inherits an
-  unpinned target's backend. If a tactic pins the target, the draft instead
+  unpinned target's resolved family. If a tactic pins the target, the draft instead
   resolves `AUTO` for its own weights. Use the same selection to parse and
   build the experts, including the MXFP4 activation format (`mxfp4_quant_algo`).
 - **V1 special layers:** pass the effective quantization to `create_moe` via
   `override_quant_config` and verify it at weight creation. An excluded layer
   is not implicit permission to ignore a pin. If the model explicitly redirects
   one, set both `moe_backend` and `moe_tactic` via `ModelConfig.copy_with` and warn.
-- **V2:** family routing checks the deployment, including topology and backend.
-  The [V2 resolver](../../modeling_v2/_router_index.py) separately checks target
-  and draft tactics against `moe_impls_honored` and `draft_moe_impls_honored`.
-  Declare only implementations the ModelCore actually honors.
-
-V1 model code that needs the selected class uses `resolve_moe_cls`, not a
-second table keyed by backend strings. The resolver checks declared capabilities,
-`can_implement(p, d)` and activation support. Keep `can_implement` pure: use
-the problem and deployment, with host facts collected by `collect_moe_environment`
-in `impl_environment.py`. Return `MoEEligibility.no` with a `MoERejectReason`
-and the offending values. An unknown dimension alone is not a rejection.
-Never run a world collective in per-layer resolution: a dense-only pipeline
-stage may never call it.
+- **V2:** The [V2 resolver](../../modeling_v2/_router_index.py) checks pins
+  separately from topology and backend. `moe_impls_honored` must cover every
+  ID the target pin can resolve to, and `draft_moe_impls_honored` every draft
+  match. If the ModelCore cannot honor a pin, `modeling_v2="auto"` can use V1
+  where available without dropping the pin; `modeling_v2="require"` fails.
 
 ### Computation, state and a V2 op are separate choices
 
@@ -355,10 +388,10 @@ rollback as well as worker shutdown.
 
 ### Implementation Families
 
-A concrete `moe_backend` names a family (`BACKEND_FAMILY`). A `tactic` matches
-registered implementation IDs. See the [generated catalog](../../../../docs/source/developer-guide/moe-perf-guide.md)
-for IDs, priorities and shortest tactics. Use the tables below to narrow the
-search, then check eligibility for the actual layer and deployment.
+These tables group implementations by `BACKEND_FAMILY`, not by tactic.
+See the [generated catalog](../../../../docs/source/developer-guide/moe-perf-guide.md#how-to-pin-an-implementation-with-tactic-prototype)
+for IDs, priorities and shortest tactics. Check [eligibility](#how-a-tactic-matches)
+for the actual layer and deployment.
 
 | Family | Code | Hardware | Scenario | Scheduler |
 |------|------|----------|----------|-----------|
