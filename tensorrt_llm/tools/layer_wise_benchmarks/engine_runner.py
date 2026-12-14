@@ -126,9 +126,7 @@ def prefix_num_layers(layer_indices: list[int]) -> int:
     """N for ``layer_indices == [0, N)``; rejects non-zero starting layers."""
     n = len(layer_indices)
     if list(layer_indices) != list(range(n)):
-        raise ValueError(
-            f"layer_indices {layer_indices}: expected prefix 0..N-1"
-        )
+        raise ValueError(f"layer_indices {layer_indices}: expected prefix 0..N-1")
     return n
 
 

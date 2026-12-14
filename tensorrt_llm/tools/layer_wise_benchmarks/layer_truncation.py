@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build a model with a contiguous slice ``[start, stop)`` of its decoder layers, for the
-layer-wise benchmark engine path.
+"""Build a contiguous decoder-layer window for the layer-wise benchmark engine.
 
 Config: ``num_hidden_layers`` becomes ``stop - start`` on the top-level config and on nested text /
 LLM configs, and any list or tuple attribute whose length equals the original layer count (a
 per-layer schedule such as ``layer_types``, also one level down in a dict attribute such as
-``sparse_attention_config``) keeps entries ``[start:stop]``. ``first_k_dense_replace`` shifts to
+``sparse_attention_config``) keeps entries ``[start:stop]``. The Nemotron-H string
+``hybrid_override_pattern`` is sliced the same way. ``first_k_dense_replace`` shifts to
 ``max(0, min(stop, k) - start)``. For prefix slices (``start == 0``), index lists
 (``full_attn_layers``) are left as is because models filter them against ``num_hidden_layers``; for
 middle windows (``start > 0``), ``full_attn_layers`` is shifted by ``-start`` and filtered to
@@ -32,8 +32,9 @@ from typing import Any, List, Optional, Tuple
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 # Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
 # other towers (``vision_tower.encoder.layers.``) are left alone.
-_LAYER_KEY = re.compile(r"^((?:.*\b(?:language_)?model\.)?layers\.)(\d+)(\..*)$")
-_LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
+_DECODER_LAYER_PREFIX = r"(?:.*\b(?:language_)?model\.)?layers\."
+_LAYER_KEY = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(\..*)$")
+_LAYER_IN_PATTERN = re.compile(rf"^(\*?{_DECODER_LAYER_PREFIX})(\d+)\b")
 _NESTED = ("text_config", "llm_config", "language_config")
 _INDEX_LIST_ATTRS = ("full_attn_layers",)
 
@@ -70,12 +71,17 @@ def _truncate_one(config: Any, stop: int, start: int = 0) -> List[str]:
                 setattr(config, name, adjusted)
             continue
         if start > 0 and name in _INDEX_LIST_ATTRS and isinstance(value, (list, tuple)):
-            shifted = type(value)(i - start for i in value if isinstance(i, int) and start <= i < stop)
+            shifted = type(value)(
+                i - start for i in value if isinstance(i, int) and start <= i < stop
+            )
             if shifted != value:
                 original[name] = value
                 setattr(config, name, shifted)
             continue
-        cut = _cut(value, stop, total, start)
+        if name == "hybrid_override_pattern" and isinstance(value, str) and len(value) == total:
+            cut = value[start:stop]
+        else:
+            cut = _cut(value, stop, total, start)
         if cut is not value:
             original[name] = value
             setattr(config, name, cut)
@@ -133,26 +139,27 @@ def checkpoint_num_layers(checkpoint_dir: Optional[str]) -> Optional[int]:
     return None
 
 
-def renumber_layer_patterns(
-    patterns: List[str], n: int, total: int, start: int = 0
-) -> List[str]:
-    """Module-name patterns (``exclude_modules``) shifted for window ``[start, n)``."""
+def renumber_layer_patterns(patterns: List[str], n: int, total: int, start: int = 0) -> List[str]:
+    """Keep decoder exclusions for retained and MTP layers and remap their indices."""
     width = n - start
+    remapped = []
+    for pattern in patterns:
+        match = _LAYER_IN_PATTERN.match(pattern)
+        if match is None:
+            remapped.append(pattern)
+            continue
+        index = int(match.group(2))
+        if index >= total:
+            new_index = index - total + width
+        elif start <= index < n:
+            new_index = index - start
+        else:
+            continue
+        remapped.append(f"{match.group(1)}{new_index}{pattern[match.end() :]}")
+    return remapped
 
-    def renumber(m: re.Match) -> str:
-        i = int(m.group(2))
-        if i >= total:
-            return f"{m.group(1)}{i - total + width}"
-        if start > 0 and start <= i < n:
-            return f"{m.group(1)}{i - start}"
-        return m.group(0)
 
-    return [_LAYER_IN_PATTERN.sub(renumber, p) for p in patterns]
-
-
-def filter_layer_keys(
-    entries: Any, n: int, total: int, start: int = 0
-) -> Tuple[int, int]:
+def filter_layer_keys(entries: Any, n: int, total: int, start: int = 0) -> Tuple[int, int]:
     """Keep decoder layers ``[start, n)`` (renumbered to ``0..n-start-1``); returns (dropped, moved)."""
     stop = min(n, total)
     if start < 0 or start >= stop or (start == 0 and stop == total):

@@ -131,6 +131,7 @@ def test_middle_window_slices_config_dense_replace_and_restores():
     cfg = _config(
         10,
         layer_types=list("abcdefghij"),
+        hybrid_override_pattern="MMMMM*****",
         first_k_dense_replace=3,
         full_attn_layers=[1, 4, 7, 9],
     )
@@ -138,19 +139,23 @@ def test_middle_window_slices_config_dense_replace_and_restores():
     assert set(changed) == {
         "num_hidden_layers",
         "layer_types",
+        "hybrid_override_pattern",
         "first_k_dense_replace",
         "full_attn_layers",
     }
     assert cfg.num_hidden_layers == 4
     assert cfg.layer_types == list("efgh")
+    assert cfg.hybrid_override_pattern == "M***"
     assert cfg.first_k_dense_replace == 0
     assert cfg.full_attn_layers == [0, 3]
     with lt.untruncated(cfg):
         assert cfg.num_hidden_layers == 10
         assert cfg.layer_types == list("abcdefghij")
+        assert cfg.hybrid_override_pattern == "MMMMM*****"
         assert cfg.first_k_dense_replace == 3
         assert cfg.full_attn_layers == [1, 4, 7, 9]
     assert cfg.num_hidden_layers == 4
+    assert cfg.hybrid_override_pattern == "M***"
     assert cfg.first_k_dense_replace == 0
     assert cfg.full_attn_layers == [0, 3]
 
@@ -182,11 +187,19 @@ def test_filter_and_renumber_middle_window_with_mtp():
         "model.layers.3.mtp": "mtp0",
         "model.embed_tokens.weight": "emb",
     }
-    patterns = ["lm_head", "model.layers.6*", "model.layers.3.mlp", "model.layers.0.mlp"]
+    patterns = [
+        "lm_head",
+        "model.layers.6*",
+        "model.layers.3.mlp",
+        "model.layers.0.mlp",
+        "model.layers.5.mlp",
+        "vision_tower.encoder.layers.0.mlp",
+        "model.layers.*.attention",
+    ]
     assert lt.renumber_layer_patterns(patterns, 5, 6, start=2) == [
         "lm_head",
         "model.layers.3*",
         "model.layers.1.mlp",
-        "model.layers.0.mlp",
+        "vision_tower.encoder.layers.0.mlp",
+        "model.layers.*.attention",
     ]
-

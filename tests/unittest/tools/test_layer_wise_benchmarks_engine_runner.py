@@ -91,7 +91,8 @@ def test_engine_runner_rejects_more_layers_than_the_checkpoint(tmp_path):
 
 
 @pytest.mark.cpu_only
-def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("start", [0, 1])
+def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch, start):
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 4}))
     loader: Any = model_loader  # the stubs below take fewer arguments than the real functions
     copied = {}
@@ -100,7 +101,13 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
         copied[model_load_weights] = dict(weights)
 
     def load_checkpoint(checkpoint_loader, checkpoint_dir, *, is_draft_model):
-        weights = {"model.layers.1.w": 1, "model.layers.3.w": 3, "model.layers.4.w": "mtp"}
+        weights = {
+            "model.layers.0.w": 0,
+            "model.layers.1.w": 1,
+            "model.layers.2.w": 2,
+            "model.layers.3.w": 3,
+            "model.layers.4.w": "mtp",
+        }
         loader._copy_weights_into_model(is_draft_model, weights)
 
     def load_pretrained_config(path, *args, **kwargs):
@@ -109,8 +116,10 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
     def from_pretrained(cls, path, *args, **kwargs):
         return types.SimpleNamespace(
             pretrained_config=model_config_module.load_pretrained_config(path),
-            quant_config_dict={"model.layers.1.mlp": "q1", "model.layers.3.mlp": "q3"},
-            quant_config=types.SimpleNamespace(exclude_modules=["lm_head", "model.layers.4*"]),
+            quant_config_dict={f"model.layers.{i}.mlp": f"q{i}" for i in range(4)},
+            quant_config=types.SimpleNamespace(
+                exclude_modules=["lm_head", "model.layers.0.mlp", "model.layers.4*"]
+            ),
         )
 
     def route(config, *args):
@@ -125,20 +134,54 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
     registered_routes()
     monkeypatch.setitem(_router_index._ROUTES, "LwbTestForCausalLM", route)
 
-    with Runner.truncate_layers_ctx(str(tmp_path), 2):
-        config: Any = ModelConfig.from_pretrained(str(tmp_path))
-        loader._load_checkpoint_into_model(None, str(tmp_path), is_draft_model=False)
-        loader._load_checkpoint_into_model(None, str(tmp_path), is_draft_model=True)
+    class StubExecutor:
+        def __init__(self, config):
+            self.model_engine = types.SimpleNamespace(
+                model=types.SimpleNamespace(model_config=config), cuda_graph_runner=None
+            )
+            self.resource_manager = types.SimpleNamespace(
+                get_resource_manager=lambda kind: object()
+            )
+
+    def create_executor(llm_args, *, checkpoint_dir, start_worker):
+        config: Any = ModelConfig.from_pretrained(checkpoint_dir)
+        loader._load_checkpoint_into_model(None, checkpoint_dir, is_draft_model=False)
+        loader._load_checkpoint_into_model(None, checkpoint_dir, is_draft_model=True)
         assert _router_index._ROUTES["LwbTestForCausalLM"](config) == "target"
+        return StubExecutor(config)
+
+    monkeypatch.setattr(engine_runner, "PyExecutor", StubExecutor)
+    monkeypatch.setattr(engine_runner, "create_py_executor", create_executor)
+    monkeypatch.setattr(engine_runner, "cache_regions", lambda manager: [])
+    llm_args: Any = types.SimpleNamespace(load_format="AUTO")
+    runner = EngineRunner(str(tmp_path), llm_args=llm_args, layer_indices=[start, start + 1])
+    config = runner.model_config
     assert config.pretrained_config.num_hidden_layers == 2
-    assert config.pretrained_config.layer_types == ["a", "b"]
-    assert config.quant_config_dict == {"model.layers.1.mlp": "q1"}
-    assert config.quant_config.exclude_modules == ["lm_head", "model.layers.2*"]
-    assert copied[False] == {"model.layers.1.w": 1, "model.layers.2.w": "mtp"}
-    assert copied[True] == {"model.layers.1.w": 1, "model.layers.3.w": 3, "model.layers.4.w": "mtp"}
+    assert config.pretrained_config.layer_types == list("abcd"[start : start + 2])
+    assert config.quant_config_dict == {
+        "model.layers.0.mlp": f"q{start}",
+        "model.layers.1.mlp": f"q{start + 1}",
+    }
+    expected_exclusions = ["lm_head", "model.layers.2*"]
+    if start == 0:
+        expected_exclusions.insert(1, "model.layers.0.mlp")
+    assert config.quant_config.exclude_modules == expected_exclusions
+    assert copied[False] == {
+        "model.layers.0.w": start,
+        "model.layers.1.w": start + 1,
+        "model.layers.2.w": "mtp",
+    }
+    assert copied[True] == {
+        "model.layers.0.w": 0,
+        "model.layers.1.w": 1,
+        "model.layers.2.w": 2,
+        "model.layers.3.w": 3,
+        "model.layers.4.w": "mtp",
+    }
     other = model_config_module.load_pretrained_config(str(tmp_path / "drafter"))
     assert other.num_hidden_layers == 4  # outside the context, and another checkpoint
     assert loader._load_checkpoint_into_model is load_checkpoint
+    assert loader._copy_weights_into_model is copy_weights
     assert model_config_module.load_pretrained_config is load_pretrained_config
     assert ModelConfig.__dict__["from_pretrained"].__func__ is from_pretrained
     assert _router_index._ROUTES["LwbTestForCausalLM"] is route
