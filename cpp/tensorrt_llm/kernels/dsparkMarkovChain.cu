@@ -59,14 +59,15 @@ __device__ Key vectorCandidate(uint4 base, uint4 bias, int first)
 __global__ void initialize(__nv_bfloat16 const* embeddings, int64_t const* bonus, int vocab, int hops,
     __nv_bfloat16* latent, int* arrivals, int32_t* nextTokens)
 {
-    int const lane = threadIdx.x;
+    int const thread = threadIdx.x;
     auto const anchor = bonus[0];
-    latent[lane] = anchor >= 0 && anchor < vocab ? embeddings[anchor * kMarkovWidth + lane] : __float2bfloat16(0.0F);
-    if (lane < hops)
+    latent[thread]
+        = anchor >= 0 && anchor < vocab ? embeddings[anchor * kMarkovWidth + thread] : __float2bfloat16(0.0F);
+    if (thread < hops)
     {
-        arrivals[lane] = 0;
+        arrivals[thread] = 0;
     }
-    if (lane == 0 && nextTokens != nullptr)
+    if (thread == 0 && nextTokens != nullptr)
     {
         nextTokens[0] = static_cast<int32_t>(anchor);
     }
@@ -75,15 +76,15 @@ __global__ void initialize(__nv_bfloat16 const* embeddings, int64_t const* bonus
 __global__ void markovHop(uint4 const* base, uint4 const* bias, __nv_bfloat16 const* embeddings, int vocab,
     Key* candidates, int* arrivals, int64_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent)
 {
-    int const lane = threadIdx.x;
-    int const vector = blockIdx.x * kThreads + lane;
+    int const thread = threadIdx.x;
+    int const vector = blockIdx.x * kThreads + thread;
     int const first = vector * kColumnsPerVector;
     Key best = first < vocab ? vectorCandidate(base[vector], bias[vector], first) : 0;
     __shared__ BlockReduce::TempStorage reduction;
     best = BlockReduce(reduction).Reduce(best, cuda::maximum<>{});
 
     __shared__ bool last;
-    if (lane == 0)
+    if (thread == 0)
     {
         candidates[blockIdx.x] = best;
         // Release this partial and acquire earlier partials through the same counter.
@@ -98,13 +99,13 @@ __global__ void markovHop(uint4 const* base, uint4 const* bias, __nv_bfloat16 co
     }
 
     best = 0;
-    for (int part = lane; part < gridDim.x; part += kThreads)
+    for (int part = thread; part < gridDim.x; part += kThreads)
     {
         best = max(best, candidates[part]);
     }
     best = BlockReduce(reduction).Reduce(best, cuda::maximum<>{});
     __shared__ int index;
-    if (lane == 0)
+    if (thread == 0)
     {
         index = static_cast<int>(UINT32_MAX - static_cast<uint32_t>(best));
         token[0] = index;
@@ -116,7 +117,7 @@ __global__ void markovHop(uint4 const* base, uint4 const* bias, __nv_bfloat16 co
     if (nextLatent != nullptr)
     {
         __syncthreads();
-        for (int i = lane; i < kMarkovWidth; i += kThreads)
+        for (int i = thread; i < kMarkovWidth; i += kThreads)
         {
             nextLatent[i] = embeddings[index * kMarkovWidth + i];
         }

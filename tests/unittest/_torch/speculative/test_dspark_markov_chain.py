@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fused DSpark Markov chain over a vocabulary-sharded draft head (one launch, TP exchange in-kernel).
+"""Fused DSpark Markov chains for full-vocabulary and vocabulary-sharded draft heads.
 
 Weights are multiples of 1/16 in [-2/16, 2/16], so every Markov bias dot product is exact in FP32 in any
 summation order and the reference (float64 dot -> FP32 -> BF16, FP32 logit addition, NaN-first and
@@ -263,14 +263,39 @@ def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
     output = try_markov_chain_sm103(base, w2, w1, bonus)
     assert output is not None
     assert torch.equal(output[0], reference()) and output[1] is None
-    assert (
-        try_markov_chain_sm103(base[:, :, :4088].contiguous(), w2[:4088], w1[:4088], bonus) is None
-    )
+    op = torch.ops.trtllm.dspark_markov_chain_sm103.default
+    if hops == 2:
+        for next_tokens in (False, True):
+            torch.library.opcheck(
+                op,
+                (base, w2, w1, bonus, next_tokens),
+                test_utils=("test_schema", "test_faketensor"),
+            )
+        for unsupported_vocab in (4088, 4103):
+            args = (
+                base[:, :, :unsupported_vocab].contiguous(),
+                w2[:unsupported_vocab],
+                w1[:unsupported_vocab],
+                bonus,
+            )
+            assert try_markov_chain_sm103(*args) is None
+            with pytest.raises(RuntimeError, match="Expected a Markov vocabulary"):
+                op(*args, False)
+        more_hops = base.new_empty((1, 9, vocab))
+        assert try_markov_chain_sm103(more_hops, w2, w1, bonus) is None
+        with pytest.raises(RuntimeError, match="Expected 2 to 8 Markov hops"):
+            op(more_hops, w2, w1, bonus, False)
+        narrow = w1[:, :-1].contiguous()
+        assert try_markov_chain_sm103(base, narrow, narrow, bonus) is None
+        with pytest.raises(RuntimeError, match=r"BF16 \[vocab, 256\] Markov weights"):
+            op(base, narrow, narrow, bonus, False)
     assert try_markov_chain_sm103(base.expand(2, -1, -1), w2, w1, bonus.expand(2)) is None
     if vocab == 131072:
         larger_base = torch.empty((1, hops, vocab + 8), dtype=base.dtype, device=base.device)
         larger_weights = torch.empty((vocab + 8, RANK_DIM), dtype=w1.dtype, device=w1.device)
         assert try_markov_chain_sm103(larger_base, larger_weights, larger_weights, bonus) is None
+        with pytest.raises(RuntimeError, match="Expected a Markov vocabulary"):
+            op(larger_base, larger_weights, larger_weights, bonus, False)
 
     graphs = []
     for _ in range(2):
@@ -320,9 +345,14 @@ def test_sm103_markov_hop_compact_proposal() -> None:
     for parameter in (*head.parameters(), *markov.parameters()):
         parameter.zero_()
     states = torch.zeros(1, hops + 1, hidden, dtype=torch.bfloat16, device="cuda")
-    head.weight[17, 0] = 1.0
+    head.weight[19, 0] = 1.0
     states[..., 0] = 1.0
     bonus = torch.tensor([15], device="cuda")
+    # W1(15) drives W2(17), then W1(17) drives W2(23).
+    markov.markov_w1.weight[15, 0] = 1.0
+    markov.markov_w2.weight[17, 0] = 2.0
+    markov.markov_w1.weight[17, 1] = 1.0
+    markov.markov_w2.weight[23, 1] = 3.0
     state = CompactTPArgmax()
     for inputs in (states[:, :hops], states):
         tokens = state.try_propose(
@@ -335,10 +365,10 @@ def test_sm103_markov_hop_compact_proposal() -> None:
             return_logits=False,
             next_tokens=True,
         )
-        assert tokens is not None and tokens.tolist() == [[17, 17]]
+        assert tokens is not None and tokens.tolist() == [[17, 23]]
         if _HAS_SM103_MARKOV_OP and inputs.shape[1] == hops:
             assert state.next_new_tokens is not None
-            assert state.next_new_tokens.tolist() == [[15, 17, 17]]
+            assert state.next_new_tokens.tolist() == [[15, 17, 23]]
         else:
             assert state.next_new_tokens is None
 

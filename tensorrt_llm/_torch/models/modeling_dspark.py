@@ -1730,7 +1730,7 @@ class CompactTPArgmax:
         unsupported metadata returns None before any GEMM or collective. All TP
         ranks must enter the same statically guarded path; ``all_rank_num_tokens``
         (every attention-DP rank's draft tokens) selects the attention-DP group's split head.
-        ``next_tokens``: the fused Markov chain also writes ``self.next_new_tokens``.
+        ``next_tokens``: fused Markov paths also write ``self.next_new_tokens``.
         """
         self.next_new_tokens = None
         supported = (

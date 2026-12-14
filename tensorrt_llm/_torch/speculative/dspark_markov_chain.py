@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fused DSpark Markov block chain for a vocabulary-sharded draft head (one launch per block).
+"""Fused DSpark Markov paths for full-vocabulary and vocabulary-sharded draft heads.
 
+``try_markov_chain_sm103`` uses the native per-hop selection for eligible full-vocabulary heads.
 ``markov_chain_fused`` runs ``DSparkMarkovChainKernel`` (``attention/kernels/blackwell/dspark``):
 the ``K`` sequential Markov positions of every row, each a ``W2`` shard GEMV, a local argmax and
 a cross-rank candidate exchange, in one persistent launch. The exchange runs on a one-shot
@@ -31,8 +32,14 @@ from ..cute_dsl_utils import graph_safe_from_dlpack
 # The exchange's entries hold an 18-bit vocabulary id (the vocabulary size marks "no
 # candidate").
 _MAX_VOCAB = (1 << 18) - 1
+# Match the native dispatch limits in cpp/tensorrt_llm/kernels/dsparkMarkovChain.h.
 _SM103_MIN_VOCAB = 4096
 _SM103_MAX_VOCAB = 131072
+_SM103_MAX_HOPS = 8
+_SM103_MARKOV_WIDTH = 256
+_SM103_COLUMNS_PER_VECTOR = 8
+_SM103_VECTOR_BYTES = _SM103_COLUMNS_PER_VECTOR * 2
+
 MAX_ROWS = 8
 MAX_POSITIONS = 8
 # One launch writes one 16-byte candidate per (position, row, source rank, CTA) into every rank's
@@ -299,12 +306,12 @@ def try_markov_chain_sm103(
     batch, block, vocab = base.shape
     if (
         batch != 1
-        or not 1 < block <= MAX_POSITIONS
+        or not 1 < block <= _SM103_MAX_HOPS
         or not _SM103_MIN_VOCAB <= vocab <= _SM103_MAX_VOCAB
-        or vocab % 8 != 0
+        or vocab % _SM103_COLUMNS_PER_VECTOR != 0
         or base.dtype != torch.bfloat16
-        or base.data_ptr() % 16 != 0
-        or w1.shape != (vocab, 256)
+        or base.data_ptr() % _SM103_VECTOR_BYTES != 0
+        or w1.shape != (vocab, _SM103_MARKOV_WIDTH)
         or w2.shape != w1.shape
         or w1.dtype != base.dtype
         or w2.dtype != base.dtype

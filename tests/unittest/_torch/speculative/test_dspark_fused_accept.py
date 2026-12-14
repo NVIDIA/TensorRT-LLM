@@ -141,33 +141,10 @@ def test_accept_prepare_keeps_bonus_after_64_requests() -> None:
     assert not torch.any(bonus == eos)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="requires one SM103 GPU",
-)
-@pytest.mark.skipif(
-    not hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"),
-    reason="requires the native SM103 Markov operator",
-)
 @torch.inference_mode()
-def test_markov_next_replay_advances_acceptance_rng() -> None:
-    from tensorrt_llm import SamplingParams
-    from tensorrt_llm._torch.pyexecutor.llm_request import (
-        LlmRequest,
-        LlmRequestState,
-        SamplingConfig,
-    )
-    from tensorrt_llm._torch.speculative.dspark_markov_chain import try_markov_chain_sm103
-    from tensorrt_llm._torch.speculative.spec_sampler_base import (
-        SampleStateSpec,
-        SampleStateTensorsSpec,
-        SpecSampler,
-    )
-
-    hops, vocab, eos = 2, 4096, 2
-    base = torch.zeros((1, hops, vocab), dtype=torch.bfloat16, device="cuda")
-    weights = torch.zeros((vocab, 256), dtype=torch.bfloat16, device="cuda")
-    target = torch.tensor([eos, 5, 6], device="cuda")
+def test_accept_prepare_replay_advances_rng() -> None:
+    hops = 2
+    target = torch.tensor([4, 5, 6], device="cuda")
     worker = _StubWorker(target, force=0.5)
     eager = _StubWorker(target, force=0.5)
     spec = SimpleNamespace(
@@ -189,13 +166,11 @@ def test_markov_next_replay_advances_acceptance_rng() -> None:
     worker._position_initialized = torch.zeros(2, dtype=torch.bool, device="cuda")
     positions = torch.arange(hops + 1, device="cuda")
 
-    def step() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        accepted, counts, bonus, *_ = worker._fused_accept(
+    def step() -> tuple[torch.Tensor, torch.Tensor]:
+        _, counts, bonus, *_ = worker._fused_accept(
             logits, attn, spec, prepare=(positions, hops + 1)
         )
-        result = try_markov_chain_sm103(base, weights, weights, bonus, next_tokens=True)
-        assert result is not None and result[1] is not None
-        return accepted, counts, result[1]
+        return counts, bonus
 
     expected_counts = [
         eager.sample_and_accept_draft_tokens(logits, attn, spec)[1].item() for _ in range(8)
@@ -207,49 +182,15 @@ def test_markov_next_replay_advances_acceptance_rng() -> None:
     spec.is_cuda_graph = True
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        accepted, counts, next_inputs = step()
+        counts, bonus = step()
     counter = worker._force_accept_rng_counter
     assert counter is not None
     counter.zero_()
-    eos_state = None
     for replay, want_count in enumerate(expected_counts, start=1):
         graph.replay()
         assert counter.item() == replay
         assert counts.item() == want_count
-        assert next_inputs.tolist() == [[target[want_count - 1].item(), 0, 0]]
-        if want_count == 2 and eos_state is None:
-            eos_state = SampleStateTensorsSpec(
-                new_tokens=accepted.cpu().view(hops + 1, 1, 1),
-                new_tokens_lens=counts.cpu(),
-                next_draft_tokens=next_inputs[:, 1:].cpu(),
-            )
-
-    assert eos_state is not None
-    request = LlmRequest(
-        request_id=0,
-        seq_slot=0,
-        max_new_tokens=8,
-        input_tokens=[7],
-        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
-        is_streaming=False,
-        end_id=eos,
-    )
-    request.state = LlmRequestState.GENERATION_IN_PROGRESS
-    sampler = SpecSampler.__new__(SpecSampler)
-    sampler.max_seq_len = 16
-    sampler.draft_len = hops
-    sampler.max_accepted_path_len = hops + 1
-    sampler.update_requests(
-        SampleStateSpec(
-            requests=[request],
-            device=eos_state,
-            host=eos_state,
-            sampler_event=SimpleNamespace(synchronize=lambda: None),
-            runtime_draft_len=hops,
-        )
-    )
-    assert request.get_tokens(0) == [7, eos]
-    assert request.state == LlmRequestState.GENERATION_COMPLETE
+        assert bonus.item() == target[want_count - 1].item()
 
 
 def test_draft_block_inputs_match_eager_path():

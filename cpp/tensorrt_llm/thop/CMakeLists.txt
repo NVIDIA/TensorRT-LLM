@@ -158,10 +158,6 @@ target_compile_definitions(
 add_th_common_family(
   th_common_sequence causalConv1dOp.cpp gdnVerifyOp.cpp mambaConv1dOp.cpp
   mamba2MTPSSMCacheOp.cpp selectiveScanOp.cpp)
-if(TARGET dspark_markov_sm103_src)
-  target_sources(th_common_sequence PRIVATE dsparkMarkovChainOp.cpp)
-endif()
-
 add_th_common_family(
   th_common_visual_gen
   fusedAdaptiveLayerNormOp.cpp
@@ -194,6 +190,9 @@ add_th_common_family(
   globaltimerStampOp.cpp
   mhcOp.cpp
   compressorOp.cpp)
+if(TARGET dspark_markov_sm103_src)
+  target_sources(th_common_decoding PRIVATE dsparkMarkovChainOp.cpp)
+endif()
 
 add_library(
   th_common SHARED

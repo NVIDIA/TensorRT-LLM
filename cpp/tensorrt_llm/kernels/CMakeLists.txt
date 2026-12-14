@@ -93,7 +93,7 @@ list(FILTER SRC_CPP EXCLUDE REGEX "csa2Indexer/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "csa2Indexer/.*")
 list(FILTER SRC_CPP EXCLUDE REGEX "fusedSampling/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "fusedSampling/.*")
-# The single-GPU DSpark Markov hop has only an SM103 cubin.
+# The single-rank DSpark Markov hop has only an SM103 cubin.
 list(FILTER SRC_CU EXCLUDE REGEX "/dsparkMarkovChain\\.cu$")
 # Marlin is built as its own architecture-scoped OBJECT library below.
 list(FILTER SRC_CPP EXCLUDE REGEX "marlin/.*")
@@ -194,7 +194,7 @@ target_link_libraries(kernels_src PUBLIC trtllm_gen_fmha_interface)
 add_cuda_architectures(kernels_src 89)
 
 # The FP32 score addition must preserve subnormals.
-if(103 IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG AND NOT FAST_MATH)
+if("103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG AND NOT FAST_MATH)
   add_library(dspark_markov_sm103_src OBJECT dsparkMarkovChain.cu)
   set_target_properties(dspark_markov_sm103_src
                         PROPERTIES POSITION_INDEPENDENT_CODE ON)

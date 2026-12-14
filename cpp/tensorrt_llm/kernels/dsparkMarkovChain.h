@@ -24,6 +24,7 @@
 namespace tensorrt_llm::kernels::dspark
 {
 
+// Batch-one dispatch limits tuned and validated on GB300 (SM103).
 constexpr int kMarkovWidth = 256;
 constexpr int kMinVocabulary = 4096;
 constexpr int kMaxVocabulary = 131072;

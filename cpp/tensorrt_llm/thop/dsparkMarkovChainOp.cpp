@@ -40,9 +40,11 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> dsparkMarkovChain(
     TORCH_CHECK(base.is_cuda() && base.dim() == 3 && base.size(0) == 1, "Expected one CUDA Markov logits row");
     auto const hops = base.size(1);
     auto const vocab = base.size(2);
-    TORCH_CHECK(hops > 1 && hops <= dspark::kMaxHops && vocab >= dspark::kMinVocabulary
-            && vocab <= dspark::kMaxVocabulary && vocab % dspark::kColumnsPerVector == 0,
-        "Unsupported Markov chain shape");
+    TORCH_CHECK(hops > 1 && hops <= dspark::kMaxHops, "Expected 2 to ", dspark::kMaxHops, " Markov hops, got ", hops);
+    TORCH_CHECK(
+        vocab >= dspark::kMinVocabulary && vocab <= dspark::kMaxVocabulary && vocab % dspark::kColumnsPerVector == 0,
+        "Expected a Markov vocabulary from ", dspark::kMinVocabulary, " to ", dspark::kMaxVocabulary,
+        " in multiples of ", dspark::kColumnsPerVector, ", got ", vocab);
     TORCH_CHECK(reinterpret_cast<uintptr_t>(base.data_ptr()) % alignof(uint4) == 0, "Markov logits must be aligned");
     for (auto const& input : {base, w2, w1, bonus})
     {
@@ -51,16 +53,16 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> dsparkMarkovChain(
     TORCH_CHECK(base.scalar_type() == at::kBFloat16 && w1.scalar_type() == at::kBFloat16
             && w2.scalar_type() == at::kBFloat16 && w1.sizes() == at::IntArrayRef({vocab, dspark::kMarkovWidth})
             && w2.sizes() == w1.sizes() && bonus.sizes() == at::IntArrayRef({1}) && bonus.scalar_type() == at::kLong,
-        "Expected BF16 logits and Markov weights and one int64 anchor token");
+        "Expected BF16 logits, BF16 [vocab, ", dspark::kMarkovWidth, "] Markov weights and one int64 anchor token");
     c10::cuda::CUDAGuard const guard(base.device());
     auto const* props = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(props->major == 10 && props->minor == 3, "Expected an SM103 device");
     auto const stream = at::cuda::getCurrentCUDAStream();
-    auto latent = at::empty({1, dspark::kMarkovWidth}, base.options());
-    auto arrivals = at::empty({hops}, base.options().dtype(at::kInt));
-    auto candidates = at::empty(
+    auto const latent = at::empty({1, dspark::kMarkovWidth}, base.options());
+    auto const arrivals = at::empty({hops}, base.options().dtype(at::kInt));
+    auto const candidates = at::empty(
         {(vocab + dspark::kColumnsPerBlock - 1) / dspark::kColumnsPerBlock}, base.options().dtype(at::kLong));
-    auto tokens = at::empty({1, hops}, base.options().dtype(at::kLong));
+    auto const tokens = at::empty({1, hops}, base.options().dtype(at::kLong));
     std::optional<at::Tensor> next;
     int32_t* nextPtr = nullptr;
     if (nextTokens)
@@ -85,7 +87,8 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> dsparkMarkovChain(
         TORCH_CHECK(bias.scalar_type() == at::kBFloat16, "Expected a BF16 Markov projection");
         dspark::launchMarkovHop(basePtr + hop * vocab, static_cast<__nv_bfloat16 const*>(bias.const_data_ptr()),
             embeddings, vocab, candidatePtr, arrivalsPtr + hop, tokenPtr + hop,
-            nextPtr == nullptr ? nullptr : nextPtr + hop + 1, hop + 1 < hops ? latentPtr : nullptr, stream);
+            /*nextToken=*/nextPtr == nullptr ? nullptr : nextPtr + hop + 1,
+            /*nextLatent=*/hop + 1 < hops ? latentPtr : nullptr, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {tokens, next};
