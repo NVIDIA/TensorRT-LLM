@@ -211,6 +211,17 @@ public:
         return localIndex(slot);
     }
 
+    // Global slot id at `localIdx` (uses the domain's SlotIdMap when localized).
+    [[nodiscard]] SlotId slotIdOf(LocalSlotIndex localIdx) const noexcept
+    {
+        return slotId(localIdx);
+    }
+
+    [[nodiscard]] SlotIdMap const* slotMap() const noexcept
+    {
+        return mSlotMap;
+    }
+
     [[nodiscard]] bool isOccupiedLocal(LocalSlotIndex localIdx) const noexcept
     {
         return localIdx >= SlotCount{0} && localIdx < mCapacity && mOccupiedMask.get(toSizeT(localIdx));
@@ -666,9 +677,6 @@ public:
 
     //! Wait for all backing before publishing a completed memory restoration.
     void waitUsable() const;
-
-    //! Wait until all pools back every slot up to `numSlots` (for non-localized pools).
-    void waitUsable(SlotCount numSlots) const;
 
     //! Smallest slot count >= `minNumSlots` that keeps every host-backed pool's surviving
     //! CUDA registrations intact during a live tail shrink.

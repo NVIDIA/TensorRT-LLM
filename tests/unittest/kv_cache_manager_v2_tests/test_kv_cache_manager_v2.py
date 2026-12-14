@@ -8811,6 +8811,8 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.manager.shutdown()
 
     def test_resize_quota_best_efforts_with_active_cache(self) -> None:
+        if self.disk_tier_options is not None:
+            self.skipTest("GPU-only best-efforts resize test does not configure a disk tier")
         self.prepare(64 << 20, 0, 0, 2, None, 0, tokens_per_block=32, kv_buf_size=262144)
         gpu_level = CacheLevel(0)
         tokens_per_block = self.cfg.tokens_per_block

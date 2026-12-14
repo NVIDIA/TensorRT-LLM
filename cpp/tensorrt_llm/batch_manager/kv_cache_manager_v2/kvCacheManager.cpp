@@ -1455,7 +1455,17 @@ bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
             auto const ratioList = mStorage->getRatioList(level);
             return mStorage->adjustCacheLevelBestEfforts(level, quota, ratioList);
         }
-        catch (std::exception const& e)
+        catch (OutOfMemoryError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+        catch (OutOfPagesError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+        catch (RemoteMemError const& e)
         {
             TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
             return false;

@@ -4958,6 +4958,62 @@ SlotCount StorageManager::expandPoolGroupBestEfforts(
     }
 
     SlotCount achieved = oldSlots;
+    auto const zeroGpuSlotRange = [&](SlotCount fromLocal, SlotCount toLocal)
+    {
+        if (pg.cacheTier() != CacheTier::GPU_MEM || toLocal <= fromLocal)
+        {
+            return;
+        }
+        auto const& sizes = slotSize(level, pgIdx);
+        auto const& allocator = pg.slotAllocator(localityDomainId);
+        SlotIdMap const* slotMap = allocator.slotMap();
+        bool anyGpuPool = false;
+        for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+        {
+            if (pg.poolMedium(poolIdx) == CacheTier::GPU_MEM)
+            {
+                anyGpuPool = true;
+                break;
+            }
+        }
+        if (!anyGpuPool)
+        {
+            return;
+        }
+        // Zero newly exposed GPU slots before publishing them so masked attention tails cannot
+        // observe stale NaN/Inf bytes left over in recycled physical pages (e.g. FP8 KV caches).
+        TemporaryCudaStream zeroStream({});
+        for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+        {
+            if (pg.poolMedium(poolIdx) != CacheTier::GPU_MEM)
+            {
+                continue;
+            }
+            size_t const sz = sizes[poolIdx];
+            if (slotMap == nullptr)
+            {
+                auto const addr
+                    = std::get<MemAddress>(pg.slotAddress(allocator.slotIdOf(LocalSlotIndex{fromLocal})).at(poolIdx));
+                size_t const bytes = slotCountToSizeT(toLocal - fromLocal) * sz;
+                cuCheck(cuMemsetD8Async(static_cast<CUdeviceptr>(addr), 0, bytes, zeroStream.get()));
+                continue;
+            }
+            // Localized group: zero contiguous runs one SlotIdMap chunk at a time.
+            SlotCount const chunkSlots = slotMap->chunkSize();
+            SlotCount cur = fromLocal;
+            while (cur < toLocal)
+            {
+                SlotCount const chunkEnd = std::min(toLocal, ((cur / chunkSlots) + 1) * chunkSlots);
+                auto const addr
+                    = std::get<MemAddress>(pg.slotAddress(allocator.slotIdOf(LocalSlotIndex{cur})).at(poolIdx));
+                size_t const bytes = slotCountToSizeT(chunkEnd - cur) * sz;
+                cuCheck(cuMemsetD8Async(static_cast<CUdeviceptr>(addr), 0, bytes, zeroStream.get()));
+                cur = chunkEnd;
+            }
+        }
+        cuCheck(cuStreamSynchronize(zeroStream.get()));
+    };
+
     auto const tryExpand = [&](SlotCount candidate) -> bool
     {
         try
@@ -4968,6 +5024,7 @@ SlotCount StorageManager::expandPoolGroupBestEfforts(
             pg.tryExpandPoolsSync(candidate, localityDomainId);
             try
             {
+                zeroGpuSlotRange(achieved, candidate);
                 pg.slotAllocator(localityDomainId).expand(candidate);
             }
             catch (...)
@@ -5273,7 +5330,7 @@ void StorageManager::materializeMemory(bool zero)
             for (PoolGroupIndex pgIdx{0}; pgIdx < slotCounts[level].size(); ++pgIdx)
             {
                 auto const capacity = slotCounts[level][pgIdx];
-                // Completed groups survive a retry; individual pools also keep successful allocations.
+                // Completed groups survive a retry; each pool group resizes transactionally.
                 if (poolGroup(level, pgIdx).numSlots() < capacity)
                 {
                     expandPoolGroup(level, pgIdx, capacity);
@@ -5493,21 +5550,16 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         {
             return currentSlots;
         }
-        bool shrinkCompleted = false;
         auto shrinkGuard = FuncGuard(
             [&]()
             {
-                if (!shrinkCompleted)
-                {
-                    Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
-                        "exception left SlotAllocator and pool backing inconsistent during tail shrink");
-                }
+                Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
+                    "exception left SlotAllocator and pool backing inconsistent during tail shrink");
             });
         allocator.prepareForShrink(safeTarget);
         allocator.finishShrink();
         pg.shrinkPoolsLive(safeTarget, localityDomainId);
         KVCM2_REJECT_IF_POISONED();
-        shrinkCompleted = true;
         shrinkGuard.cancel();
         return safeTarget;
     }
@@ -5763,15 +5815,11 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     // From prepareForShrink through shrinkPoolsLive, leaving an unfinished shrink or mismatched
     // allocator/backing capacity would corrupt future allocations and accounting. Poison KVCM2 if
     // an unexpected exception escapes before both the allocator and pool backing are updated.
-    bool shrinkCompleted = false;
     auto shrinkGuard = FuncGuard(
         [&]()
         {
-            if (!shrinkCompleted)
-            {
-                Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
-                    "exception left SlotAllocator and pool backing inconsistent during tail shrink");
-            }
+            Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
+                "exception left SlotAllocator and pool backing inconsistent during tail shrink");
         });
 
     allocator.prepareForShrink(newNumSlots);
@@ -5807,7 +5855,6 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     allocator.finishShrink();
     pg.shrinkPoolsLive(newNumSlots, localityDomainId);
     KVCM2_REJECT_IF_POISONED();
-    shrinkCompleted = true;
     shrinkGuard.cancel();
     return newNumSlots;
 }
@@ -5843,17 +5890,18 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         }
         return false;
     };
-    if (targetQuota == beforeQuota && !hasSavedDeficit())
+    // Round down to the allocation granularity for both single- and multi-domain levels so a
+    // best-effort shrink reclaims at least the requested reduction and repeated unaligned calls
+    // stay idempotent instead of oscillating across a granule boundary.
+    size_t const requestedPerDomain = roundDown(targetQuota / static_cast<size_t>(numDomains), granularity);
+    size_t const requestedTotal = requestedPerDomain * static_cast<size_t>(numDomains);
+    if (requestedTotal == beforeQuota && !hasSavedDeficit())
     {
         return true;
     }
 
     size_t const minQuota = minQuotaForLevel(level);
     auto const maxQuota = lvlStorage.maxQuota();
-    size_t const requestedPerDomain = numDomains > 1
-        ? roundDown(targetQuota / static_cast<size_t>(numDomains), granularity)
-        : (targetQuota > std::numeric_limits<size_t>::max() - (granularity - 1) ? roundDown(targetQuota, granularity)
-                                                                                : roundUp(targetQuota, granularity));
     size_t clampedPerDomain = std::max(requestedPerDomain, minQuota);
     if (maxQuota.has_value())
     {
@@ -5875,7 +5923,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
             }
         });
 
-    if (targetQuota < beforeQuota)
+    if (requestedTotal < beforeQuota)
     {
         // Build the complete pre-shrink snapshot locally and install it into
         // mBestEffortRestoreTargets BEFORE shrinking any backing, so an allocation failure cannot
@@ -5947,7 +5995,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         {
             mBestEffortRestoreTargets.erase(restoreIt);
         }
-        if (afterQuota <= targetQuota || afterQuota < beforeQuota)
+        if (afterQuota <= requestedTotal || afterQuota < beforeQuota)
         {
             return true;
         }
@@ -6049,7 +6097,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     }
 
     // If all saved pre-shrink targets were restored (or none were recorded) and budget remains,
-    // grow groups toward `desiredSlots` for requests above the prior baseline.
+    // grow groups toward `growSlots` for requests above the prior baseline.
     if (expandFailure == nullptr && repaidAllSavedTargets && currentTotal < levelBudget)
     {
         auto const growSlots = slotCountsForLevel(level, clampedPerDomain, lvlStorage.ratioList());
@@ -6070,7 +6118,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     KVCM2_REJECT_IF_POISONED();
     size_t const afterQuota = lvlStorage.roundedNumBytes(tier);
     bool const succeeded = (afterQuota <= levelBudget)
-        && ((afterQuota >= targetQuota && !restoreProbeFailed) || afterQuota > beforeQuota || grewAnySlots);
+        && ((afterQuota >= requestedTotal && !restoreProbeFailed) || afterQuota > beforeQuota || grewAnySlots);
     if (succeeded)
     {
         return true;

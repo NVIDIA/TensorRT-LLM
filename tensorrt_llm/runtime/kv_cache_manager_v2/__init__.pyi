@@ -2083,8 +2083,12 @@ class KVCacheManager:
     def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool:
         """Resize ``cache_level`` toward ``quota`` bytes.
 
-        When ``best_efforts`` is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED
-        pages; returns True if the level reached ``quota`` or made progress toward it.
+        When ``best_efforts`` is False, all KvCaches must be SUSPENDED and ``quota`` is quantized
+        (rounded up for one locality domain, down per domain when localized). When ``best_efforts``
+        is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, ``quota`` is
+        rounded down to the allocation granularity, tail DROPPABLE pages are discarded regardless
+        of retention priority without offloading, and newly exposed GPU slots are zeroed; returns
+        True if the level reached ``quota`` or made progress toward it.
         """
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...

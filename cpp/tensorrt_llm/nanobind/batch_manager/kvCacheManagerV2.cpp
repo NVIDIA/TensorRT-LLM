@@ -3967,10 +3967,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>(),
             "Resize ``cache_level`` toward ``quota`` bytes.\n\n"
             "When ``best_efforts`` is False, all living KvCaches must be SUSPENDED because shrinking may "
-            "defragment and relocate pages.\n\n"
+            "defragment and relocate pages (quota is rounded up for one domain or down per domain).\n\n"
             "When ``best_efforts`` is True, ACTIVE KvCaches are allowed: no HELD or LOCKED page is "
-            "relocated. Shrinking reclaims only tail free slots and DROPPABLE pages above the highest "
-            "immovable slot, and expanding steps down on allocation failure. Returns True if the level "
+            "relocated. ``quota`` is rounded down to the level's allocation granularity so shrinking "
+            "reclaims at least the requested reduction. Shrinking reclaims only tail free slots and "
+            "DROPPABLE pages above the highest immovable slot (discarding those tail pages regardless "
+            "of retention priority and without offloading them to colder tiers), and expanding steps "
+            "down on allocation failure while zeroing newly exposed GPU slots. Returns True if the level "
             "reached ``quota`` or made progress toward it; call ``get_quota(cache_level)`` for the "
             "resulting quota.")
         .def(

@@ -275,10 +275,13 @@ public:
     void adjustCacheLevel(CacheLevel level, std::optional<size_t> newQuota,
         TypedVec<PoolGroupIndex, float> const& ratioList,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages);
-    //! Best-effort non-relocating resize of \p level toward \p targetQuota. Safe while ACTIVE KvCaches exist:
-    //! shrinking only drops tail DROPPABLE pages and free slots above the highest non-droppable local slot index
-    //! (and above each pool group's minimum slot floor), and expanding grows tail backing without relocating pages,
-    //! stepping down on allocation failure. Returns true if the level quota reached \p targetQuota or moved toward it.
+    //! Best-effort non-relocating resize of \p level toward \p targetQuota (rounded down to the
+    //! allocation granularity). Safe while ACTIVE KvCaches exist: shrinking only drops tail
+    //! DROPPABLE pages (regardless of retention priority and without offloading them to colder
+    //! tiers) and free slots above the highest non-droppable local slot index (respecting each pool
+    //! group's minimum slot floor), and expanding grows tail backing without relocating pages,
+    //! stepping down on allocation failure and zeroing newly exposed GPU slots before publishing
+    //! them. Returns true if the level quota reached \p targetQuota or moved toward it.
     bool adjustCacheLevelBestEfforts(
         CacheLevel level, size_t targetQuota, TypedVec<PoolGroupIndex, float> const& ratioList);
     void shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
