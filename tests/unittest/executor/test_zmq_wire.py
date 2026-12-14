@@ -2350,6 +2350,7 @@ def test_worker_first_row_reports_the_admitted_max_tokens(
     from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
     from tensorrt_llm.executor.base_worker import BaseWorker
     from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         reset_worker_wire_state,
         worker_decode_raw_frame,
@@ -2425,17 +2426,19 @@ def test_worker_first_row_reports_the_admitted_max_tokens(
             generate(11, replay=True)
         assert worker_publish_responses(worker, [prepare_response(request)], mode="strict")
         (first_row,) = proxy_decode_raw_frame(res_q.sent[0], key)
+        assert not isinstance(first_row, ErrorResponse)
         first = first_row.result
         assert (limit, limit < (max_tokens or 0)) == pair
         assert (first.effective_max_tokens, first.max_tokens_clamped) == pair
         generate(12, replay=not replay_first)
         # The request's limit stays after the replay, and a later row with new context counters
         # repeats neither field.
-        request.py_ctx_num_chunks = 1
+        setattr(request, "py_ctx_num_chunks", 1)
         later = prepare_response(request)
         assert (request.py_max_new_tokens, later.result.admitted_max_tokens) == (limit - 1, limit)
         assert worker_publish_responses(worker, [later], mode="strict")
         (later_row,) = proxy_decode_raw_frame(res_q.sent[1], key)
+        assert not isinstance(later_row, ErrorResponse)
         assert later_row.result.ctx_num_chunks == 1
         assert not later_row.result.effective_max_tokens and not later_row.result.max_tokens_clamped
     finally:
