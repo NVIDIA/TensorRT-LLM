@@ -25,6 +25,7 @@
 # (denoising, which runs the transformer and its CFG and Ulysses collectives), for example a
 # CUDA out-of-memory error on one rank, leaves the other ranks waiting in a collective until
 # the process-group timeout; restart the server then.
+# CUDA graphs are refused with CFG parallelism.
 attention_config:
   backend: VANILLA
 torch_compile_config:

@@ -232,6 +232,154 @@ def test_flashinfer_unquantized_batch_size_one_dispatches_by_architecture(
     unexpected.assert_not_called()
 
 
+class _StubPrefillWrapper:
+    """Stands in for ``BatchPrefillWithRaggedKVCacheWrapper``; counts its plans."""
+
+    def __init__(self, workspace: torch.Tensor, layout: str) -> None:
+        self.plans = 0
+
+    def plan(self, *args: object, **kwargs: object) -> None:
+        self.plans += 1
+
+    def run(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        return_lse: bool,
+        lse_base: str = "log2",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert return_lse and lse_base == "ln"
+        return q.clone(), torch.zeros(q.shape[:2], dtype=torch.float32)
+
+
+class _FailingPlanWrapper(_StubPrefillWrapper):
+    """A wrapper whose ``plan`` raises."""
+
+    def plan(self, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("plan failed")
+
+
+def _stub_plan_cache_attention(
+    monkeypatch: pytest.MonkeyPatch, *, capturing: bool = False
+) -> FlashInferAttention:
+    """A CPU ``FlashInferAttention`` whose batched prefill runs on ``_StubPrefillWrapper``."""
+    flashinfer_module = importlib.import_module(FlashInferAttention.__module__)
+    stream = Mock(cuda_stream=0)
+    monkeypatch.setattr(flashinfer_module, "_WORKSPACE_BYTES", 16)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    attention = FlashInferAttention(num_heads=2, head_dim=4)
+    attention._batch_prefill_cls = _StubPrefillWrapper
+    return attention
+
+
+def _run_stub_batch_prefill(attention: FlashInferAttention, query_length: int) -> None:
+    q = torch.zeros((2, query_length, 2, 4), dtype=torch.bfloat16)
+    attention._run_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+
+
+def _cached_wrappers(attention: FlashInferAttention) -> dict[int, _StubPrefillWrapper]:
+    cache = attention._metadata_state["flashinfer_prefill_plan_cache"]
+    # Key layout: (device, stream, batch, query length, ...).
+    return {key[3]: entry["wrapper"] for key, entry in cache.items()}
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_prefill_plan_cache_keeps_the_most_recent_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flashinfer_module = importlib.import_module(FlashInferAttention.__module__)
+    cap = flashinfer_module._MAX_PREFILL_PLANS
+    assert cap == 64
+    attention = _stub_plan_cache_attention(monkeypatch)
+
+    def run(query_length: int) -> None:
+        _run_stub_batch_prefill(attention, query_length)
+
+    def wrappers() -> dict[int, _StubPrefillWrapper]:
+        return _cached_wrappers(attention)
+
+    for query_length in range(1, cap + 1):
+        run(query_length)
+    kept = wrappers()[1]
+    # Reusing the oldest shape makes it the most recent one.
+    run(1)
+    run(cap + 1)
+    run(cap + 2)
+    cached = wrappers()
+    assert len(cached) == cap
+    assert cached[1] is kept and kept.plans == 1
+    # The least recently used shapes went first.
+    assert 2 not in cached and 3 not in cached
+    assert sorted(cached) == [1, *range(4, cap + 3)]
+    # A dropped shape is planned again on a new wrapper.
+    run(2)
+    assert wrappers()[2].plans == 1 and len(wrappers()) == cap
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_prefill_plan_cache_keeps_its_entries_when_a_plan_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = importlib.import_module(FlashInferAttention.__module__)._MAX_PREFILL_PLANS
+    attention = _stub_plan_cache_attention(monkeypatch)
+    for query_length in range(1, cap + 1):
+        _run_stub_batch_prefill(attention, query_length)
+    before = list(_cached_wrappers(attention).items())
+    assert len(before) == cap
+
+    attention._batch_prefill_cls = _FailingPlanWrapper
+    with pytest.raises(RuntimeError, match="plan failed"):
+        _run_stub_batch_prefill(attention, cap + 1)
+    # Every cached plan survives in its LRU order; the failed shape is not cached.
+    assert list(_cached_wrappers(attention).items()) == before
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_prefill_plan_cache_replans_after_a_failed_replan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attention = _stub_plan_cache_attention(monkeypatch)
+    q = torch.zeros((2, 3, 2, 4), dtype=torch.bfloat16)
+    mask_a = torch.ones((2, 3), dtype=torch.bool)
+    mask_b = mask_a.clone()
+    mask_b[0, -1] = False
+
+    def run(key_padding_mask: torch.Tensor) -> None:
+        attention._run_batch_prefill(q, q, q, is_causal=False, key_padding_mask=key_padding_mask)
+
+    run(mask_a)
+    (wrapper,) = _cached_wrappers(attention).values()
+    assert wrapper.plans == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(wrapper, "plan", Mock(side_effect=RuntimeError("plan failed")))
+        with pytest.raises(RuntimeError, match="plan failed"):
+            run(mask_b)
+    # The failed re-plan leaves the cached wrapper unplanned, so mask A is planned again.
+    run(mask_a)
+    assert _cached_wrappers(attention) == {3: wrapper}
+    assert wrapper.plans == 2
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_prefill_plan_cache_miss_during_capture_builds_no_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attention = _stub_plan_cache_attention(monkeypatch)
+    _run_stub_batch_prefill(attention, 1)
+    before = list(_cached_wrappers(attention).items())
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    attention._batch_prefill_cls = Mock(side_effect=AssertionError("wrapper built"))
+    with pytest.raises(ValueError, match="while the CUDA stream is capturing"):
+        _run_stub_batch_prefill(attention, 2)
+    attention._batch_prefill_cls.assert_not_called()
+    assert list(_cached_wrappers(attention).items()) == before
+    # A cached plan still runs during capture.
+    _run_stub_batch_prefill(attention, 1)
+
+
 @pytest.mark.usefixtures("require_flashinfer_cuda")
 def test_flashinfer_rejects_causal_cross_attention() -> None:
     q = torch.randn((1, 47, 4, 64), device="cuda", dtype=torch.bfloat16)

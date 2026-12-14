@@ -122,8 +122,8 @@ class Cosmos3AccuracyCase:
     lpips_threshold: float
 
 
-# CUDA graph is not included yet: Cosmos3 reads a CUDA scalar with ``.item()``
-# inside the captured transformer forward, which CUDA rejects during capture.
+# CUDA graph is not included: the single-view Cosmos3 pipeline does not support
+# CUDA graphs and rejects ``cuda_graph_config.enable``.
 COSMOS3_FEATURE_PROFILES = (
     ("fp8-blockwise", FeatureConfigState(quantization="FP8_BLOCK_SCALES")),
     ("nvfp4", FeatureConfigState(quantization="NVFP4")),

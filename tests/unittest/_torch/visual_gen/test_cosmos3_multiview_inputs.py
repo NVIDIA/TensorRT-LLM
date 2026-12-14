@@ -586,6 +586,53 @@ def test_embedding_rig_id_validation_message():
 
 
 @pytest.mark.cpu_only
+def test_embedding_checks_the_host_rig_ids_when_given():
+    tokens, table, temb = _embedding_case(torch.float32)
+    ids = torch.tensor([1, 0, 5])
+    # The host ids are the ones checked, with the same message.
+    with pytest.raises(ValueError, match=r"rig ids \[1, 0, 11\] must be in \[0, 10\]"):
+        embed_multiview_vision_tokens(
+            tokens, ids, table, tokens_per_frame=4, host_view_ids=(1, 0, 11)
+        )
+    with pytest.raises(ValueError, match="2 host rig ids for 3 view ids"):
+        embed_multiview_vision_tokens(tokens, ids, table, tokens_per_frame=4, host_view_ids=(1, 0))
+    noisy = torch.tensor([False, True] * 3)
+    kwargs = dict(tokens_per_frame=4, timestep_embed=temb, noisy_frames=noisy)
+    with torch.no_grad():
+        read_back = embed_multiview_vision_tokens(tokens, ids, table, **kwargs)
+        host = embed_multiview_vision_tokens(tokens, ids, table, host_view_ids=[1, 0, 5], **kwargs)
+    assert torch.equal(read_back, host)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_embedding_with_host_ids_does_not_sync_the_device():
+    tokens, table, temb = _embedding_case(torch.bfloat16)
+    tokens, table, temb = tokens.cuda(), table.cuda(), temb.cuda()
+    ids = torch.tensor([1, 0, 5], device="cuda")
+    noisy = torch.tensor([False, True] * 3, device="cuda")
+    with torch.no_grad():
+        expected = embed_multiview_vision_tokens(
+            tokens, ids, table, tokens_per_frame=4, timestep_embed=temb, noisy_frames=noisy
+        )
+        torch.cuda.synchronize()
+        previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            out = embed_multiview_vision_tokens(
+                tokens,
+                ids,
+                table,
+                tokens_per_frame=4,
+                timestep_embed=temb,
+                noisy_frames=noisy,
+                host_view_ids=(1, 0, 5),
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.cpu_only
 def test_clean_mask_without_timestep_is_shape_checked():
     tokens, table, _ = _embedding_case(torch.float32, batch=1, views=1, frames=2, patches=2)
     with pytest.raises(ValueError, match="noisy-frame mask must be"):
@@ -607,3 +654,29 @@ def test_clean_mask_without_timestep_adds_rig_row_only():
     )
     rows = table.weight.detach()[ids].repeat_interleave(2 * 4, dim=0)
     assert torch.equal(out, tokens + rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_host_clean_mask_without_timestep_does_not_sync_the_device():
+    tokens, table, _ = _embedding_case(torch.bfloat16)
+    tokens, table = tokens.cuda(), table.cuda()
+    ids = torch.tensor([1, 0, 5], device="cuda")
+    clean = torch.zeros(6, dtype=torch.bool)  # on the host
+    with torch.no_grad():
+        expected = embed_multiview_vision_tokens(tokens, ids, table, tokens_per_frame=4)
+        torch.cuda.synchronize()
+        previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            out = embed_multiview_vision_tokens(
+                tokens, ids, table, tokens_per_frame=4, noisy_frames=clean, host_view_ids=(1, 0, 5)
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
+        # A host mask that marks noisy frames without a timestep is rejected.
+        noisy = torch.ones(6, dtype=torch.bool)
+        with pytest.raises(ValueError, match="noisy frames need a timestep embedding"):
+            embed_multiview_vision_tokens(
+                tokens, ids, table, tokens_per_frame=4, noisy_frames=noisy
+            )
+    assert torch.equal(out, expected)
