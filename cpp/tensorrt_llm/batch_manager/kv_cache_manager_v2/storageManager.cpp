@@ -5871,6 +5871,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         // Shrink only: clamp each (poolGroup, domain) downward toward desiredSlots without
         // relocating any HELD/LOCKED page and without ever growing any group.
         bool anyShrank = false;
+        std::exception_ptr shrinkFailure;
         for (PoolGroupIndex pgIdx{0}; pgIdx < desiredSlots.size(); ++pgIdx)
         {
             if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
@@ -5883,12 +5884,29 @@ bool StorageManager::adjustCacheLevelBestEfforts(
                 SlotCount const prevSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
                 if (target < prevSlots)
                 {
-                    SlotCount const newSlots = shrinkPoolGroupTailNoRelocate(level, pgIdx, target, localityDomainId);
-                    if (newSlots < prevSlots)
+                    try
                     {
-                        anyShrank = true;
+                        SlotCount const newSlots
+                            = shrinkPoolGroupTailNoRelocate(level, pgIdx, target, localityDomainId);
+                        if (newSlots < prevSlots)
+                        {
+                            anyShrank = true;
+                        }
+                    }
+                    catch (...)
+                    {
+                        if (Poison::poisoned())
+                        {
+                            throw;
+                        }
+                        shrinkFailure = std::current_exception();
+                        break;
                     }
                 }
+            }
+            if (shrinkFailure != nullptr)
+            {
+                break;
             }
         }
         clearGpuPool.run();
@@ -5897,7 +5915,15 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         {
             mBestEffortRestoreTargets.erase(restoreIt);
         }
-        return afterQuota <= targetQuota || afterQuota < beforeQuota;
+        if (afterQuota <= targetQuota || afterQuota < beforeQuota)
+        {
+            return true;
+        }
+        if (shrinkFailure != nullptr)
+        {
+            std::rethrow_exception(shrinkFailure);
+        }
+        return false;
     }
 
     // Expand only: grow each (poolGroup, domain) upward without shrinking or relocating any group,
@@ -5911,6 +5937,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     auto const secondBudget = _secondaryBudget(lvlStorage);
     auto const paidPools = CacheLevelStorage::poolsPaidByQuota(slotSizes, secondBudget);
     bool grewAnySlots = false;
+    bool restoreProbeFailed = false;
 
     auto const expandToward = [&](PoolGroupIndex pgIdx, LocalityDomainId localityDomainId, SlotCount targetSlots)
     {
@@ -5933,6 +5960,10 @@ bool StorageManager::adjustCacheLevelBestEfforts(
         if (targetSlots > currentSlots)
         {
             SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
+            if (achieved < targetSlots)
+            {
+                restoreProbeFailed = true;
+            }
             if (achieved > currentSlots)
             {
                 grewAnySlots = true;
@@ -5987,7 +6018,7 @@ bool StorageManager::adjustCacheLevelBestEfforts(
     clearGpuPool.run();
     size_t const afterQuota = lvlStorage.roundedNumBytes(tier);
     return (afterQuota <= levelBudget)
-        && ((afterQuota >= targetQuota && repaidAllSavedTargets) || afterQuota > beforeQuota || grewAnySlots);
+        && ((afterQuota >= targetQuota && !restoreProbeFailed) || afterQuota > beforeQuota || grewAnySlots);
 }
 
 // ---------------------------------------------------------------------------

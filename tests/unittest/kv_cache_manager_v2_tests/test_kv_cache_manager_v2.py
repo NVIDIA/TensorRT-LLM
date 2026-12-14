@@ -8825,10 +8825,40 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.assertTrue(active.resize(tokens_per_block * 2))
         active_pages_before = list(active.get_base_page_indices(lg))
 
+        # Write a deterministic non-uniform pattern into active slot 0's K buffer and verify it
+        # survives both best-effort shrink and expansion untouched.
+        import cuda.bindings.runtime as cudart
+
+        kv_buf_bytes = 262144
+        key_base = self.manager.get_mem_pool_base_address(LayerId(0), "key")
+        key_stride = self.manager.get_page_stride(LayerId(0), "key")
+        slot0_addr = key_base + active_pages_before[0] * key_stride
+        pattern = bytes((i * 31 + 7) & 0xFF for i in range(kv_buf_bytes))
+        src_buf = (ctypes.c_ubyte * kv_buf_bytes).from_buffer_copy(pattern)
+        (err,) = cudart.cudaMemcpy(
+            slot0_addr,
+            ctypes.addressof(src_buf),
+            kv_buf_bytes,
+            cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+        )
+        self.assertEqual(int(err), 0)
+
+        def _assert_slot0_intact() -> None:
+            dst_buf = (ctypes.c_ubyte * kv_buf_bytes)()
+            (copy_err,) = cudart.cudaMemcpy(
+                ctypes.addressof(dst_buf),
+                slot0_addr,
+                kv_buf_bytes,
+                cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+            )
+            self.assertEqual(int(copy_err), 0)
+            self.assertEqual(bytes(dst_buf), pattern)
+
         with self.assertRaises(RuntimeError):
             self.manager.resize(gpu_level, 16 << 20, best_efforts=False)
         self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_slot0_intact()
 
         seed = self.manager.create_kv_cache()
         self.assertTrue(seed.resume(stream))
@@ -8843,11 +8873,13 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.assertLess(shrunk_quota, initial_quota)
         self.assertLessEqual(shrunk_quota, 16 << 20)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_slot0_intact()
 
         # Best-effort expand restores quota while the cache remains ACTIVE.
         self.assertTrue(self.manager.resize(gpu_level, initial_quota, best_efforts=True))
         self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_slot0_intact()
 
         active.close()
         self.manager.shutdown()
