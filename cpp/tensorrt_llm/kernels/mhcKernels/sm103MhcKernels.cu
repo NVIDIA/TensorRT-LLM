@@ -755,12 +755,12 @@ __device__ __forceinline__ float2 pcnFmaPair(float factor, float lo, float hi, f
 }
 
 template <int kHidden, int kCluster, int kBlockT, bool kHasFold, bool kOutSq, bool kUsePdl, bool kTma = false,
-    bool kIeee = false>
+    bool kCuteParity = false>
 __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
     mhcPcnClusterSm103Kernel(PcnKernelArgs const __grid_constant__ a)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    using Math = PcnMath<kIeee>;
+    using Math = PcnMath<kCuteParity>;
     constexpr int kTotalVecs = kHidden / 8;
     constexpr int kNumWarps = kBlockT / 32;
     static_assert(kTotalVecs % 32 == 0, "kTotalVecs must be warp-aligned for safe shuffle reduction");
@@ -963,7 +963,7 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
                         s7 = Math::add(s7, bf16x2Hi(rw.w));
                     }
                 };
-                if constexpr (kIeee)
+                if constexpr (kCuteParity)
                 {
                     // Issue independent fold loads in groups while the residual TMA is in flight.
 #pragma unroll
@@ -1041,10 +1041,10 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
             auto calc = [&](uint32_t xw, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3) -> uint32_t
             {
                 float2 acc = make_float2(Math::mul(pj, bf16x2Lo(xw)), Math::mul(pj, bf16x2Hi(xw)));
-                acc = pcnFmaPair<kTma, kIeee>(c0, bf16x2Lo(u0), bf16x2Hi(u0), acc);
-                acc = pcnFmaPair<kTma, kIeee>(c1, bf16x2Lo(u1), bf16x2Hi(u1), acc);
-                acc = pcnFmaPair<kTma, kIeee>(c2, bf16x2Lo(u2), bf16x2Hi(u2), acc);
-                acc = pcnFmaPair<kTma, kIeee>(c3, bf16x2Lo(u3), bf16x2Hi(u3), acc);
+                acc = pcnFmaPair<kTma, kCuteParity>(c0, bf16x2Lo(u0), bf16x2Hi(u0), acc);
+                acc = pcnFmaPair<kTma, kCuteParity>(c1, bf16x2Lo(u1), bf16x2Hi(u1), acc);
+                acc = pcnFmaPair<kTma, kCuteParity>(c2, bf16x2Lo(u2), bf16x2Hi(u2), acc);
+                acc = pcnFmaPair<kTma, kCuteParity>(c3, bf16x2Lo(u3), bf16x2Hi(u3), acc);
                 return packBf16x2(acc.x, acc.y);
             };
             uint4 cur;
@@ -1053,7 +1053,7 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
             cur.z = calc(xv.z, rv0.z, rv1.z, rv2.z, rv3.z);
             cur.w = calc(xv.w, rv0.w, rv1.w, rv2.w, rv3.w);
             stgV4L2(a.resOutPtr + tokResBytes + j * (kHidden * 2LL) + colByte, cur, polLast);
-            if constexpr (kIeee && kUsePdl)
+            if constexpr (kCuteParity && kUsePdl)
             {
                 if (j == kMult - 1)
                 {
@@ -1074,7 +1074,7 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
                     resSq = Math::fma(hi, hi, resSq);
                 }
                 accum[pair] = j == 0 ? make_float2(Math::mul(prj, lo), Math::mul(prj, hi))
-                                     : pcnFmaPair<kTma, kIeee>(prj, lo, hi, accum[pair]);
+                                     : pcnFmaPair<kTma, kCuteParity>(prj, lo, hi, accum[pair]);
             }
         };
         doStream(0, post4.x, pre4.x, comb0.x, comb1.x, comb2.x, comb3.x);
@@ -1179,7 +1179,7 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
         }
         if (a.quantMode == 1 || a.quantMode == 2)
         {
-            storeMxfp8Vec8<kHidden, kIeee>(tok, gtid, yv, a.qPtr, a.sfPtr);
+            storeMxfp8Vec8<kHidden, kCuteParity>(tok, gtid, yv, a.qPtr, a.sfPtr);
         }
         else if (a.quantMode == 3)
         {
@@ -1704,8 +1704,9 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
     bool const isBf16OrSharedFold = (params.foldMode == PostCollapseFoldMode::kBf16
         || params.foldMode == PostCollapseFoldMode::kBf16Two || params.foldMode == PostCollapseFoldMode::kSharedAdd);
 
+    bool const useCuteMath = params.M == 128;
     bool const tmaRows
-        = params.M == 32 || (params.M == 128 && !outSq && params.quantMode <= 1 && params.normEps >= 0x1p-126F);
+        = params.M == 32 || (useCuteMath && !outSq && params.quantMode <= 1 && params.normEps >= 0x1p-126F);
     bool const tmaFold = params.clusterSize == 0 && params.hiddenSize == 5120 && params.postUpdate && tmaRows
         && params.quantMode <= 2 && isBf16OrSharedFold
         && (params.foldTopk == 6 || params.foldMode == PostCollapseFoldMode::kSharedAdd);
@@ -1731,35 +1732,20 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
 
     if (tmaFold)
     {
-        auto launchTmaFold = [&](auto sqTag, auto pdlTag, auto ieeeTag)
-        {
-            launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, decltype(sqTag)::value,
-                                 decltype(pdlTag)::value, true, decltype(ieeeTag)::value>,
-                1>(args, params.M, 640, params.usePdl, stream);
-        };
         auto launchForPdl = [&](auto pdlTag)
         {
-            if (params.M == 128)
+            constexpr bool kUsePdl = decltype(pdlTag)::value;
+            auto launch = outSq
+                ? &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, true, kUsePdl, true>, 1>
+                : &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, kUsePdl, true>, 1>;
+            if (useCuteMath)
             {
-                launchTmaFold(std::false_type{}, pdlTag, std::true_type{});
+                launch
+                    = &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, kUsePdl, true, true>, 1>;
             }
-            else if (outSq)
-            {
-                launchTmaFold(std::true_type{}, pdlTag, std::false_type{});
-            }
-            else
-            {
-                launchTmaFold(std::false_type{}, pdlTag, std::false_type{});
-            }
+            launch(args, params.M, 640, kUsePdl, stream);
         };
-        if (params.usePdl)
-        {
-            launchForPdl(std::true_type{});
-        }
-        else
-        {
-            launchForPdl(std::false_type{});
-        }
+        params.usePdl ? launchForPdl(std::true_type{}) : launchForPdl(std::false_type{});
         return;
     }
 

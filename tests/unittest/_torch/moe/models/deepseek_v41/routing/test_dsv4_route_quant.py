@@ -84,7 +84,7 @@ def _assert_equal(actual, expected):
 def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     num_tokens: int, use_partials: bool, with_mx: bool, pdl: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Check native dispatch and four-partial fallback against the CuTe graph outputs."""
+    """Check opt-in dispatch, CuTe fallback and bitwise parity after CUDA Graph replay."""
     from tensorrt_llm._torch.custom_ops.router_logit_partials import router_logit_partials
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
@@ -95,15 +95,21 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
 
     logits, bias, x, scale = _inputs(num_tokens, seed=17)
     logits[0].zero_()
+    logits[1, 0], logits[1, 128:136] = float("nan"), float("inf")
     bias[::64] = 20
     x[0].zero_()
+    x[3, :32], x[4, :16] = 2.0**-130, float("nan")
     gate = torch.randn_like(x[:NUM_EXPERTS])
     bucket = num_tokens + 33
     mx_scale_bytes = ((num_tokens + 127) // 128) * 128 * HIDDEN // 32
     word = torch.tensor([(num_tokens << 16) | (num_tokens - 1)], device=x.device, dtype=torch.int32)
     present = torch.ones(1, device=x.device, dtype=torch.int32)
     bound = torch.tensor([num_tokens], device=x.device, dtype=torch.int32)
-    remap = torch.arange(NUM_EXPERTS, device=x.device, dtype=torch.int32).flip(0)
+    experts = torch.arange(NUM_EXPERTS, device=x.device, dtype=torch.int32)
+    replicas = torch.cat(
+        ((2 << 16) | (experts * 2), torch.stack((experts, experts + NUM_EXPERTS), dim=1).flatten())
+    )
+    count_rows = (torch.arange(num_tokens + 1, device=x.device) % 2).to(torch.int8)
 
     def run(native: bool) -> tuple[torch.Tensor, ...]:
         staged = (
@@ -129,8 +135,9 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
             torch.float32,
             staged=staged,
             mxfp8=mx,
-            counters=(hist, present, bound, None, 0),
-            slot_of_expert=remap,
+            counters=(hist, present, bound, count_rows, 1),
+            slot_of_expert=replicas,
+            replicas=True,
             live_row_word=word,
             native_sm103=native,
         )
