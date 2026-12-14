@@ -642,7 +642,7 @@ def test_scheduler_encodes_only_the_items_of_the_prompt_window(
     assert bound_items == [item_idx in expected_items for item_idx in range(2)]
 
 
-def test_scheduler_trim_before_unavailable_item_preserves_bidirectional_block():
+def test_scheduler_trim_before_unavailable_item_preserves_bidirectional_block() -> None:
     scheduler = _scheduler(
         max_batch_size=1,
         max_num_tokens=1,
@@ -663,7 +663,7 @@ def test_scheduler_trim_before_unavailable_item_preserves_bidirectional_block():
     assert request.context_chunk_size == 108
 
 
-def test_scheduler_trim_ignores_snapshot_point_splitting_bidirectional_block():
+def test_scheduler_trim_ignores_snapshot_point_splitting_bidirectional_block() -> None:
     scheduler = _scheduler(
         max_batch_size=1,
         max_num_tokens=1,
@@ -684,7 +684,7 @@ def test_scheduler_trim_ignores_snapshot_point_splitting_bidirectional_block():
     assert request.context_chunk_size == 32
 
 
-def test_admission_allows_single_bidirectional_item_budget_across_shared_unit():
+def test_admission_allows_single_bidirectional_item_budget_across_shared_unit() -> None:
     request = make_mm_request(1, [1, 1], embedding_lengths=[100, 100], prompt_len=220)
     mask = torch.zeros(220, dtype=torch.int64)
     mask[6:106] = 1
@@ -715,7 +715,7 @@ def test_admission_allows_single_bidirectional_item_budget_across_shared_unit():
         )
 
 
-def test_multi_item_bidirectional_run_accumulates_across_encoder_steps():
+def test_multi_item_bidirectional_run_accumulates_across_encoder_steps() -> None:
     scheduler = _scheduler(
         max_batch_size=1,
         max_num_tokens=1,

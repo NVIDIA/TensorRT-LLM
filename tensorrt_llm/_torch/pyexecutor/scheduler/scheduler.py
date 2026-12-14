@@ -1126,7 +1126,7 @@ class MultimodalScheduler(RequestScheduler):
         return int(torch.searchsorted(cumsum, row_start + 1).item())
 
     def _get_chunk_size_before_item(self, chunk: ContextChunk, item_idx: int) -> int:
-        """Return an aligned context chunk size that ends before the given item."""
+        """Return a context chunk size ending before the given item without splitting bidirectional MM runs."""
         unit_size = self.context_chunk_unit_size
         if unit_size is None:
             return 0

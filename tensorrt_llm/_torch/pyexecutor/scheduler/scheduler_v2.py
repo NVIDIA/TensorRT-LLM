@@ -2703,10 +2703,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = self._align_chunk_to_mm_block(
                 req, chunk_size, hard_budget, context_remaining, limit=limit
             )
-        # Alignment returns 0 when neither snap-up nor snap-down can preserve
-        # bidirectional MM attention this iteration — defer the request rather
-        # than schedule a chunk that would corrupt attention. Next iteration
-        # gets a fresh budget; under steady-state load this resolves quickly.
+        # Alignment returns 0 when no legal non-MM boundary fits this
+        # iteration's budget — defer the request rather than schedule a chunk
+        # that would split bidirectional MM attention.
         if chunk_size <= 0:
             return ScheduleAction.SKIP, 0, False
         # A pre-grown chunk replays exactly (see above), so it is never cut back.
@@ -2950,29 +2949,33 @@ class KVCacheV2Scheduler(RequestScheduler):
         should SKIP this request this iteration (defer to next iteration with
         a fresh budget).
 
-        Two-pronged strategy:
-          1. snap-UP: extend the chunk to swallow the rest of the block
-             (preferred — block lands wholly in this iteration).
-          2. snap-DOWN fallback: if budget / max_context_length / context_remaining
-             can't absorb snap-up, shrink the chunk to end *before* the block
-             starts; the block lands wholly in the next iteration.
+        Strategy:
+          1. Aligned snap-UP: round up to ``chunk_unit_size`` past any crossed
+             runs (preferred when it fits budget, ``max_context_length``, and
+             ``limit``; ``limit`` may be exceeded when aligned snap-down would
+             zero the chunk).
+          2. Aligned snap-DOWN: round down to ``chunk_unit_size`` before the
+             block without splitting an earlier run.
+          3. Unaligned / ``tokens_per_block`` fallback: when aligned snap-up
+             crossed another run or exceeded ``max_context_length`` and aligned
+             snap-down zeroed the chunk, try a ``tokens_per_block``-aligned cut
+             in the gap or the exact block end (exceeding ``limit`` only when
+             no earlier MM run precedes this block); otherwise, when an earlier
+             MM run precedes it or neither snap-up fits ``max_context_length``,
+             cut at a ``tokens_per_block``-aligned gap position or the exact
+             block start. When aligned snap-up misses only the current pass's
+             ``remaining_budget``, defer rather than take an unaligned cut.
 
-        Last-resort defer (return 0): if the block starts at the chunk's
-        left boundary (snap-down would zero the chunk anyway), defer the
-        request. We never let a bidirectional MM block straddle a chunk
-        boundary — it would silently break attention correctness.
+        Last-resort defer (return 0): defer when no legal cut fits the current
+        pass. We never let a bidirectional MM block straddle a chunk boundary.
 
-        Raises ``ValueError`` if the block itself exceeds max_context_length —
-        no chunk size can fit it, deferring would livelock; surface the
-        config error loudly rather than spin silently.
+        Raises ``ValueError`` as a backstop if the block itself exceeds
+        ``max_context_length`` (normally rejected per request at admission in
+        ``PyExecutor._validate_request_budget``).
 
         Gated on ``mm_bidirectional_blocks`` written by the input processor —
         causal-MM models (Llava, Qwen-VL) skip this entirely.
         """
-        # `getattr(..., None) or {}` is not enough: on a Mock req the attribute
-        # exists as a Mock (truthy) and `.get` returns another Mock (also
-        # truthy). Require an actual dict — that's also what the input
-        # processor writes in inputs/registry.py.
         runs = get_mm_bidirectional_runs(req)
         if not runs:
             return chunk_size
@@ -3005,8 +3008,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
 
         # --- snap-up target ---
-        # Round up to unit_size so setPrepopulatedPromptLen's downstream
-        # floor() doesn't clip the extension back into the block.
+        # Prefer a unit_size-aligned end that does not split any later run.
         if unit_size > 0 and block_end_abs < prompt_len:
             initial_up_end = min(
                 ((block_end_abs + unit_size - 1) // unit_size) * unit_size, prompt_len
@@ -3024,10 +3026,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         up_fits_remaining = up_chunk_size <= context_remaining
 
         # --- snap-down fallback ---
-        # Round down to unit_size so the next chunk starts on a kv-block boundary.
+        # Prefer a unit_size-aligned end before the block.
         down_block_start = find_mm_aligned_boundary_below(runs, block_start_abs, lo, unit_size)
 
-        # Allow snap-up past a per-request cap only when snap-down would zero the chunk.
+        # Allow aligned snap-up past a per-request cap when aligned snap-down would zero the chunk.
         up_fits_limit = limit is None or up_chunk_size <= limit or down_block_start <= lo
         if (
             up_fits_budget

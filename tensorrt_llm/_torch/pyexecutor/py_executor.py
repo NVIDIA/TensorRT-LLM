@@ -151,7 +151,8 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           ExecutorRequest, LlmRequest, LlmRequestState,
                           LlmResponse, MultimodalEncoderRequestError,
                           SequenceGroupState, generation_progress,
-                          get_draft_token_length, get_mm_pending_items,
+                          get_draft_token_length, get_mm_bidirectional_runs,
+                          get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -10494,6 +10495,18 @@ class PyExecutor:
 
     def _validate_request_budget(self, request: LlmRequest) -> None:
         self._validate_encoder_output_len(request)
+        if self._is_kv_manager_v2 and not request.is_generation_only_request:
+            runs = get_mm_bidirectional_runs(request)
+            limit = getattr(getattr(self, "model_engine", None),
+                            "max_num_tokens", None)
+            if runs and isinstance(limit, int) and not isinstance(limit, bool):
+                longest = max(end - start for start, end in runs)
+                if longest > limit:
+                    raise ValueError(
+                        f"Bidirectional multimodal block of {longest} tokens "
+                        f"exceeds max_num_tokens={limit}; it must fit in one "
+                        f"context chunk. Increase max_num_tokens to at least "
+                        f"{longest}.")
         # A KV cache manager whose max_seq_len was lowered after warmup holds the
         # request to it (or rejects a prompt with no room left) before its budget.
         cap_to_clamped_max_seq_len = getattr(

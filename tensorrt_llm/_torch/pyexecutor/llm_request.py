@@ -7,7 +7,7 @@ import operator
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
-                    Sequence, Tuple, Union, cast)
+                    Sequence, Union, cast)
 
 import numpy as np
 import torch
@@ -1788,9 +1788,11 @@ def get_mm_max_resident_embeddings(
     Without context chunking, or without `multimodal_embed_mask_cumsum` to
     place item rows in the prompt, prefill uses every item at once. Otherwise
     prefill holds only the items of its current chunk and releases each item
-    after consuming it. A chunk can end at any multiple of
-    `context_chunk_unit_size`, so the items that share one unit of the prompt
-    are the ones that must be resident together.
+    after consuming it. When `mm_bidirectional_blocks` is set, each
+    bidirectional run is indivisible and `MultimodalScheduler._get_chunk_size_before_item`
+    can cut between adjacent runs, so resident embeddings are sized per run;
+    otherwise a chunk can end at any multiple of `context_chunk_unit_size`, so
+    items sharing a unit are sized together.
     """
     mm_data = request.py_multimodal_data
     cumsum = (mm_data.get("multimodal_embed_mask_cumsum") if isinstance(
@@ -1831,7 +1833,7 @@ def get_mm_max_resident_embeddings(
                default=0)
 
 
-def get_mm_bidirectional_runs(request: LlmRequest) -> List[Tuple[int, int]]:
+def get_mm_bidirectional_runs(request: LlmRequest) -> list[tuple[int, int]]:
     """Return sorted half-open prompt spans ``[start, end)`` of bidirectional MM runs."""
     mm_data = getattr(request, "py_multimodal_data", None)
     if not isinstance(mm_data, dict) or not mm_data.get(
@@ -1847,7 +1849,7 @@ def get_mm_bidirectional_runs(request: LlmRequest) -> List[Tuple[int, int]]:
         cumsum, torch.Tensor) else np.asarray(cumsum))
     cumsum_i64 = np.asarray(cumsum_arr, dtype=np.int64)
     if cumsum_i64.size == 0:
-        runs: List[Tuple[int, int]] = []
+        runs: list[tuple[int, int]] = []
     else:
         multimodal = np.diff(cumsum_i64, prepend=0) == 1
         edges = np.flatnonzero(
@@ -1862,7 +1864,7 @@ def get_mm_bidirectional_runs(request: LlmRequest) -> List[Tuple[int, int]]:
     return runs
 
 
-def mm_boundary_splits_run(runs: Sequence[Tuple[int, int]], pos: int) -> bool:
+def mm_boundary_splits_run(runs: Sequence[tuple[int, int]], pos: int) -> bool:
     """Return True when ``pos`` lies strictly inside a bidirectional MM run."""
     if not runs or pos <= 0:
         return False
@@ -1871,7 +1873,7 @@ def mm_boundary_splits_run(runs: Sequence[Tuple[int, int]], pos: int) -> bool:
 
 
 def find_mm_aligned_boundary_below(
-    runs: Sequence[Tuple[int, int]],
+    runs: Sequence[tuple[int, int]],
     limit: int,
     floor_pos: int,
     unit_size: int,
@@ -1891,7 +1893,7 @@ def find_mm_aligned_boundary_below(
 
 
 def find_mm_aligned_boundary_above(
-    runs: Sequence[Tuple[int, int]],
+    runs: Sequence[tuple[int, int]],
     min_pos: int,
     prompt_len: int,
     unit_size: int,
@@ -2090,7 +2092,8 @@ def get_mm_pending_items(
         request: The request whose encoder items are checked.
         context_chunk_unit_size: With None, search the remaining prompt.
             Otherwise use the current chunk size, falling back to one unit
-            when that size is zero after a chunk completes.
+            (extended through any overlapping bidirectional MM run) when that
+            size is zero after a chunk completes.
     """
     state = request.py_mm_encoder_state
     if state is None or not request.is_context_init_state:

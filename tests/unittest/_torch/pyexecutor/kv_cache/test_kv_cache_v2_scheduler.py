@@ -5419,7 +5419,7 @@ class TestMultimodalAwareChunkingV2:
         assert ids(out.context_requests) == [0]
         assert resize_calls == [(0, 16)]  # SKIP path: no commit to KV cache for deferred req
 
-    def test_consecutive_narrow_gap_blocks_progress_without_splitting(self):
+    def test_consecutive_narrow_gap_blocks_progress_without_splitting(self) -> None:
         """Adjacent bidirectional blocks separated by gaps narrower than unit_size
         must still make forward progress chunk by chunk without splitting any block."""
         unit_size = 32
@@ -5448,7 +5448,7 @@ class TestMultimodalAwareChunkingV2:
         assert boundaries[-1] == prompt_len
         assert len(boundaries) == 4
 
-    def test_exact_snap_up_when_unit_rounding_crosses_next_block(self):
+    def test_exact_snap_up_when_unit_rounding_crosses_next_block(self) -> None:
         """When rounding up to unit_size lands inside a later block and chains past
         max_context_length, snap up to the exact end of the current block."""
         sched = self._make_sched(chunk_unit_size=32, max_num_tokens=160)
@@ -5459,7 +5459,7 @@ class TestMultimodalAwareChunkingV2:
         )
         assert out == 106
 
-    def test_tokens_per_block_alignment_preferred_when_unit_size_is_larger(self):
+    def test_tokens_per_block_alignment_preferred_when_unit_size_is_larger(self) -> None:
         """When chunk_unit_size exceeds tokens_per_block and the gap holds a
         tokens_per_block multiple, use that multiple for both snap-down and snap-up."""
         mgr = make_kv_cache_manager(tokens_per_block=32)
@@ -5479,7 +5479,7 @@ class TestMultimodalAwareChunkingV2:
         )
         assert out_up == 288
 
-    def test_narrow_gap_respects_context_chunk_cap_when_aligned_up_exceeds_max_ctx(self):
+    def test_narrow_gap_respects_context_chunk_cap_when_aligned_up_exceeds_max_ctx(self) -> None:
         """When aligned snap-up exceeds max_context_length and a cap limit is active,
         exact snap-down respects the cap instead of overflowing it."""
         sched = self._make_sched(chunk_unit_size=32, max_num_tokens=260)
@@ -5490,7 +5490,7 @@ class TestMultimodalAwareChunkingV2:
         )
         assert out == 108
 
-    def test_last_bidirectional_block_matching_exact_budget_does_not_deadlock(self):
+    def test_last_bidirectional_block_matching_exact_budget_does_not_deadlock(self) -> None:
         """When a lone bidirectional block matches max_num_tokens exactly (even with
         tokens_per_block == chunk_unit_size and no following image), scheduling falls
         back to the exact block end instead of deferring forever."""
@@ -5513,7 +5513,7 @@ class TestMultimodalAwareChunkingV2:
             req.context_chunk_size = 0
         assert chunks == [6, 1089, 2, 1089, 14]
 
-    def test_pregrown_exact_mm_chunk_replays_at_exact_budget(self):
+    def test_pregrown_exact_mm_chunk_replays_at_exact_budget(self) -> None:
         """An unaligned exact MM chunk retained after a skipped forward under SWA
         scratch reuse must replay when the budget equals its exact token count."""
         mgr = make_kv_cache_manager(tokens_per_block=32)
@@ -5533,6 +5533,50 @@ class TestMultimodalAwareChunkingV2:
             out = sched.schedule_request([req], set())
             assert ids(out.context_requests) == [0]
             assert req.context_chunk_size == 1089
+
+    @pytest.mark.parametrize(
+        (
+            "unit",
+            "tpb",
+            "max_num_tokens",
+            "prompt_len",
+            "runs",
+            "chunk",
+            "budget",
+            "limit",
+            "expected",
+        ),
+        [
+            (256, 32, 512, 600, [(6, 270), (280, 580)], 256, 512, None, 270),
+            (256, 32, 512, 600, [(6, 290), (295, 580)], 512, 512, None, 295),
+            (256, 32, 290, 320, [(20, 300)], 256, 290, None, 20),
+            (32, 32, 512, 1024, [(8, 300), (302, 600)], 256, 512, 256, 300),
+            (32, 32, 512, 320, [(6, 106), (108, 208)], 96, 100, None, 0),
+        ],
+    )
+    def test_exact_and_block_fallback_guard_cases(
+        self,
+        unit: int,
+        tpb: int,
+        max_num_tokens: int,
+        prompt_len: int,
+        runs: list[tuple[int, int]],
+        chunk: int,
+        budget: int,
+        limit: int | None,
+        expected: int,
+    ) -> None:
+        mgr = make_kv_cache_manager(tokens_per_block=tpb)
+        sched = make_scheduler(mgr, max_num_tokens=max_num_tokens, ctx_chunk_config=(None, unit))
+        req = self._make_mm_req(0, context_remaining=prompt_len, mm_runs=runs)
+        out = sched._align_chunk_to_mm_block(
+            req,
+            chunk_size=chunk,
+            remaining_budget=budget,
+            context_remaining=prompt_len,
+            limit=limit,
+        )
+        assert out == expected
 
 
 class TestPrefixAwareSkip:

@@ -7982,8 +7982,8 @@ class KVCacheManagerV2(BaseResourceManager):
         The point is also kept apart from the request, so that whatever rewrites
         ``expect_snapshot_points`` later (a fresh lookup's branch point, or a
         recurrent-state manager's per-pass placement) merges it back in with
-        :meth:`_merge_waiter_snapshot_points`. Returns False when the point is
-        not inside ``owner``'s prompt or not past the context ``owner`` has
+        :meth:`_merge_waiter_snapshot_points`. Returns False when the point splits a bidirectional MM run, is
+        not inside ``owner``'s prompt, or is not past the context ``owner`` has
         computed or holds pages for: a chunk already allocated (an in-flight
         chunk, or one grown under SWA scratch reuse whose forward was skipped)
         cannot end at the point any more.

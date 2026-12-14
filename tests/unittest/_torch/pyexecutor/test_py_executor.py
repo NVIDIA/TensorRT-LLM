@@ -1015,6 +1015,49 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     )
 
 
+def test_oversized_bidirectional_mm_block_rejected_per_request() -> None:
+    def make_request(request_id: int, run_end: int) -> LlmRequest:
+        mask = torch.zeros(32, dtype=torch.int64)
+        mask[4:run_end] = 1
+        request = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=[1] * 32,
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        request.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": mask.cumsum(0),
+        }
+        return request
+
+    oversized = make_request(1, 24)
+    fitting = make_request(2, 20)
+    executor = _make_admission_executor(None, [oversized, fitting])
+    executor._is_kv_manager_v2 = True
+    executor.model_engine.max_num_tokens = 16
+    executor.resource_manager = types.SimpleNamespace(
+        get_resource_manager=Mock(return_value=None),
+        get_request_kv_block_budgets=Mock(return_value=[]),
+    )
+    executor._validate_encoder_output_len = Mock()
+    executor._validate_request_budget = types.MethodType(
+        PyExecutor._validate_request_budget, executor
+    )
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    assert admitted == [fitting]
+    assert executor.active_requests == [fitting]
+    executor._handle_errors.assert_called_once_with(
+        "Bidirectional multimodal block of 20 tokens exceeds max_num_tokens=16; "
+        "it must fit in one context chunk. Increase max_num_tokens to at least 20.",
+        requests=[oversized],
+        charge_budget=False,
+    )
+
+
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 
