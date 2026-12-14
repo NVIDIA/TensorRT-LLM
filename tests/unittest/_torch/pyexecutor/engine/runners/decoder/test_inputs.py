@@ -379,6 +379,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         lists=SimpleNamespace(
             multimodal_params_list=[object()] if multimodal else [],
             prompt_embeds_src_rows=[],
+            attention_block_prefix_lens=[],
         ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)

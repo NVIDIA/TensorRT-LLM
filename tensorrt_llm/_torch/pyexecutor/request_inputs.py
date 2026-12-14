@@ -45,6 +45,7 @@ class PythonRequestInputs:
     watermarking: bool | None = None
     prompt_trimmed_prefix: int = 0
     prompt_embeds: PromptEmbeds | None = None
+    attention_block_prefix_len: int | None = None
     sparse_embedding_bias: EmbeddingBias | None = None
     checkpoint_validation_token: str | None = None
 
@@ -79,6 +80,7 @@ class PythonRequestInputs:
             watermarking=getattr(request, "py_watermarking", None),
             prompt_trimmed_prefix=getattr(request, "py_prompt_trimmed_prefix", 0),
             prompt_embeds=getattr(request, "py_prompt_embeds", None),
+            attention_block_prefix_len=getattr(request, "py_attention_block_prefix_len", None),
             checkpoint_validation_token=getattr(request, "py_checkpoint_validation_token", None),
         )
 
