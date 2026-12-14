@@ -23,12 +23,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 
 
 def test_qwen_image_21_pipeline_runtime_contract_is_native_t2i_default():
-    """Static contract for the M7 text-to-image path.
-
-    Qwen-Image 2.1 currently validates quality on the source-default
-    guidance-free text-to-image path. The pipeline contract should not silently
-    imply an upstream Diffusers pipeline/transformer path for runtime execution.
-    """
+    """Check the text-to-image defaults and registered component classes."""
 
     assert QwenImage21Pipeline.DEFAULT_GENERATION_PARAMS["guidance_scale"] == 1.0
     assert QwenImage21Pipeline.default_num_inference_steps == 40
@@ -114,6 +109,78 @@ def test_qwen_image_21_transformer_checkpoint_norm_keys_keep_distinct_semantics(
     torch.testing.assert_close(state["transformer_blocks.0.attn.norm_q.weight"], torch.ones(8))
     torch.testing.assert_close(state["transformer_blocks.0.attn.norm_k.weight"], torch.ones(8))
     torch.testing.assert_close(state["txt_in.text_norm.weight"], torch.zeros(16))
+
+
+def test_prompt_extraction_keeps_token_and_mask_alignment():
+    pipeline = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = types.SimpleNamespace(torch_dtype=torch.float32)
+    pipeline.prompt_template_t2i = "{}"
+    pipeline.tokenizer_max_length = 16
+    pipeline._drop_idx = 2
+    pipeline._img_token_id = 99
+    ids = torch.tensor([[1, 2, 3, 99, 5, 6], [0, 0, 1, 2, 99, 7]])
+    inputs = types.SimpleNamespace(
+        input_ids=ids, attention_mask=ids.ne(0), to=lambda device: inputs
+    )
+    pipeline.processor = lambda **kwargs: inputs
+
+    class Encoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = types.SimpleNamespace(norm=torch.nn.Identity())
+
+        def forward(self, **kwargs):
+            rows = torch.arange(12, dtype=torch.float32).reshape(2, 6, 1)
+            return types.SimpleNamespace(hidden_states=[self.model.norm(rows)])
+
+    pipeline.text_encoder = Encoder()
+    embeds, mask, slots = pipeline._encode_prompt(["long", "short"], torch.device("cpu"), 3)
+    assert embeds.squeeze(-1).tolist() == [[2, 3, 4], [10, 11, 0]]
+    assert mask.tolist() == [[1, 1, 1], [1, 1, 0]]
+    assert slots.tolist() == [[False, True, False], [True, False, False]]
+
+
+def test_distilled_schedule_is_rejected_before_loading_components(tmp_path):
+    (tmp_path / "model_index.json").write_text('{"sample_sigmas":[1.0,0.5]}')
+    pipeline = object.__new__(QwenImage21Pipeline)
+    with pytest.raises(ValueError, match="sample_sigmas"):
+        pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    "group, field, value",
+    [
+        ("parallel", "tp_size", 2),
+        ("parallel", "text_encoder_tp_size", 2),
+        ("parallel", "ulysses_size", 2),
+        ("parallel", "ring_size", 2),
+        ("parallel", "attn2d_size", (2, 1)),
+        ("attention", "backend", "FA4"),
+        ("attention", "sparse_attention_config", object()),
+        ("attention", "quant_attention_config", object()),
+    ],
+)
+def test_unsupported_parallelism_and_attention(group, field, value):
+    config = types.SimpleNamespace(
+        cache_backend=None,
+        cpu_offload_config=types.SimpleNamespace(enable=False),
+        cuda_graph=types.SimpleNamespace(enable=False),
+        parallel=types.SimpleNamespace(
+            tp_size=1,
+            text_encoder_tp_size=1,
+            ulysses_size=1,
+            ring_size=1,
+            attn2d_size=(1, 1),
+            parallel_vae_size=1,
+        ),
+        attention=types.SimpleNamespace(
+            backend="VANILLA", quant_attention_config=None, sparse_attention_config=None
+        ),
+    )
+    setattr(getattr(config, group), field, value)
+    with pytest.raises(ValueError, match=field):
+        QwenImage21Pipeline(config)
 
 
 def test_dynamic_batching_is_disabled():

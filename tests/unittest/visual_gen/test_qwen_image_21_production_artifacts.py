@@ -26,6 +26,9 @@ import ast
 from pathlib import Path
 
 import pytest
+import yaml
+
+pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "examples" / "visual_gen" / "models" / "qwen_image_21.py"
@@ -98,14 +101,11 @@ def test_import_guard_allows_reused_components():
 
 
 def test_qwen_image_21_config_records_production_defaults_without_unsupported_keys() -> None:
-    text = CONFIG.read_text(encoding="utf-8")
-    assert "qwen-image-2.1" in text.lower()
-    assert "Qwen/Qwen-Image-2.1" in text
-    assert "attention_config:" in text
-    assert "parallel_config:" in text
-    # Keep checkpoint/download policy out of parser-facing VisualGenArgs YAML.
-    assert "checkpoint_policy:" not in text
-    assert "allow_download:" not in text
+    config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    assert config["attention_config"]["backend"] == "VANILLA"
+    assert config["parallel_config"]["cfg_size"] == 1
+    assert "checkpoint_policy" not in config
+    assert "allow_download" not in config
 
 
 def test_qwen_image_21_docs_include_model_and_feature_scope() -> None:

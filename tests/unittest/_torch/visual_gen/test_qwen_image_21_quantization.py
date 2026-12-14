@@ -73,8 +73,12 @@ def test_dynamic_quantization_loads_packed_weights_and_runs_block(algo, deferred
         actual = target.transformer_blocks[0](hidden, modulation)
     assert actual.shape == expected.shape
     assert torch.isfinite(actual).all()
-    relative_error = (actual.float() - expected.float()).norm() / expected.float().norm()
-    assert relative_error < 0.1
+    # The residual dominates the output even if all quantized projections return zero.
+    expected_delta = expected.float() - hidden.float()
+    actual_delta = actual.float() - hidden.float()
+    relative_error = (actual_delta - expected_delta).norm() / expected_delta.norm()
+    limit = 0.5 if algo == QuantAlgo.NVFP4 else 0.25
+    assert relative_error < limit
 
 
 def test_dynamic_quantization_honors_exclusions():
@@ -97,6 +101,11 @@ def test_dynamic_quantization_rejects_invalid_checkpoint(corruption):
         state[key] = state[key][:1]
     with pytest.raises(RuntimeError, match="checkpoint.*mismatch"):
         _model(QuantAlgo.FP8).load_weights(state)
+
+
+def test_unsupported_algorithm_reports_allowed_formats():
+    with pytest.raises(ValueError, match="W4A16.*FP8, FP8_BLOCK_SCALES, or NVFP4"):
+        _model(QuantAlgo.W4A16, dynamic=False)
 
 
 def test_static_quantization_is_rejected():

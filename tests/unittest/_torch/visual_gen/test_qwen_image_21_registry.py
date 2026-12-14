@@ -1,9 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
 """Registry/config smoke tests for Qwen-Image 2.1 VisualGen."""
 
 import json
 from pathlib import Path
+
+import pytest
 
 # Importing models applies the @register_pipeline side effect.
 from tensorrt_llm._torch.visual_gen import models  # noqa: F401
@@ -11,6 +13,8 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.models.qwen_image_21 import QwenImage21Pipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
 from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _write_minimal_qwen_image_21_checkpoint(tmp_path: Path) -> Path:
@@ -63,6 +67,13 @@ def test_qwen_image_21_pipeline_is_registered():
 def test_auto_pipeline_detects_qwen_image_21_class_name(tmp_path):
     checkpoint_dir = _write_minimal_qwen_image_21_checkpoint(tmp_path)
     assert AutoPipeline._detect_from_checkpoint(str(checkpoint_dir)) == "QwenImage21Pipeline"
+
+
+def test_modular_qwen_image_21_does_not_fall_back_to_qwen_image(tmp_path):
+    (tmp_path / "modular_model_index.json").write_text(
+        json.dumps({"_class_name": "QwenImage21ModularPipeline"})
+    )
+    assert AutoPipeline._detect_from_checkpoint(str(tmp_path)) == "QwenImage21Pipeline"
 
 
 def test_qwen_image_21_pipeline_config_loads_component_metadata(tmp_path):

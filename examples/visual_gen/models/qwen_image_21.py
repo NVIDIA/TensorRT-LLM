@@ -1,33 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen-Image 2.1 text-to-image and image-conditioned generation.
+"""Qwen-Image 2.1 text-to-image generation.
 
 Usage:
     python qwen_image_21.py
     python qwen_image_21.py --visual_gen_args ../configs/qwen-image-2.1-bf16-1gpu.yaml
-    python qwen_image_21.py --image input.png --prompt "restyle this scene as watercolor"
-
-The native TRTLLM runtime owns the scheduler, transformer/attention, and
-conditioning path.  The image VAE boundary uses the declared Diffusers
-``AutoencoderKLQwenImage21`` fallback until a native VAE replacement is ready.
 """
 
 import argparse
-import os
 from pathlib import Path
 
 from tensorrt_llm import VisualGen, VisualGenArgs
-from tensorrt_llm.visual_gen import MediaRef
-
-
-def _env_int(name: str, default: int | None = None) -> int | None:
-    raw = os.environ.get(name)
-    if raw in (None, ""):
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
 
 
 def _output_paths(output_path: str, num_images: int) -> str | list[str]:
@@ -56,24 +39,13 @@ def parse_args() -> argparse.Namespace:
         default="A serene mountain lake at sunrise, watercolor style, highly detailed",
         help="Text prompt for image generation.",
     )
-    parser.add_argument(
-        "--image",
-        help=(
-            "Optional reference image path. When supplied, Qwen-Image 2.1 uses "
-            "image-conditioned generation and preserves the reference aspect ratio "
-            "unless --height/--width are set."
-        ),
-    )
     parser.add_argument("--height", type=int, help="Optional output height in pixels.")
     parser.add_argument("--width", type=int, help="Optional output width in pixels.")
     parser.add_argument(
         "--num_inference_steps",
         type=int,
-        default=_env_int("VISUALGEN_NUM_INFERENCE_STEPS", _env_int("NUM_INFERENCE_STEPS")),
-        help=(
-            "Optional denoising step count. If omitted, the model default is used; "
-            "VISUALGEN_NUM_INFERENCE_STEPS or NUM_INFERENCE_STEPS can provide a reproducible default."
-        ),
+        default=None,
+        help="Denoising step count. Omit to use the model default.",
     )
     parser.add_argument("--seed", type=int, help="Optional random seed.")
     parser.add_argument(
@@ -81,20 +53,6 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=1,
         help="Number of images to generate for the prompt.",
-    )
-    parser.add_argument(
-        "--output_resolution",
-        type=int,
-        default=1024,
-        help=(
-            "Qwen-Image 2.1 reference-conditioned resolution hint used when "
-            "--image is set and --height/--width are omitted."
-        ),
-    )
-    parser.add_argument(
-        "--disable_kv_cache",
-        action="store_true",
-        help="Disable the Qwen-Image 2.1 prefix KV cache for debugging/parity runs.",
     )
     parser.add_argument(
         "--output_path",
@@ -121,12 +79,6 @@ def main() -> None:
         params.num_inference_steps = args.num_inference_steps
     if args.seed is not None:
         params.seed = args.seed
-    params.extra_params = {
-        "output_resolution": args.output_resolution,
-        "use_kv_cache": not args.disable_kv_cache,
-    }
-    if args.image:
-        params.image_reference = [MediaRef(content=args.image, format="path")]
 
     output = visual_gen.generate(inputs=args.prompt, params=params)
     saved = output.save(_output_paths(args.output_path, args.num_images_per_prompt))

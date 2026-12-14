@@ -14,7 +14,7 @@ from .config import QwenImage21PipelineConfig
 
 def _load_yaml(text: str) -> dict[str, Any]:
     try:
-        import yaml  # type: ignore[import-untyped]
+        import yaml
     except ImportError as exc:  # pragma: no cover - yaml is present in CI images.
         raise RuntimeError("Reading Qwen-Image-2.1 YAML manifests requires PyYAML.") from exc
     data = yaml.safe_load(text)
@@ -26,7 +26,7 @@ def _load_yaml(text: str) -> dict[str, Any]:
 
 
 def load_generation_manifest(path: str | Path) -> dict[str, Any]:
-    """Load a frozen M5/M6 JSON or YAML manifest as a plain dictionary."""
+    """Load a JSON or YAML manifest as a plain dictionary."""
 
     manifest_path = Path(path)
     text = manifest_path.read_text()
@@ -101,7 +101,7 @@ def candidate_metadata(
     image_sha256: str | None = None,
     full_e2e: bool = True,
 ) -> dict[str, Any]:
-    """Build canonical M6 candidate metadata for TRTLLM-owned scripts."""
+    """Build generation metadata for TRTLLM-owned scripts."""
 
     config, checkpoint = resolve_generation_config(manifest)
     return {

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright 2026 Qwen-Image Team, The HuggingFace Team
 # SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
 """Native TRTLLM Qwen-Image 2.1 transformer.
 
@@ -14,6 +15,7 @@ single-stream block-causal attention semantics and prefix KV cache required by
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -54,6 +56,8 @@ class QwenImage21KVCache:
 
     def __init__(self, num_layers: int) -> None:
         self.layer_caches = [QwenImage21KVLayerCache() for _ in range(int(num_layers))]
+        self.target_rotary_emb: torch.Tensor | None = None
+        self.key_valid: torch.Tensor | None = None
 
     def get_layer(self, layer_idx: int) -> QwenImage21KVLayerCache:
         return self.layer_caches[layer_idx]
@@ -420,6 +424,19 @@ class QwenImage21Rope(nn.Module):
         )
         return torch.polar(torch.ones_like(freqs), freqs)
 
+    def text_to_image(
+        self, prefix_len: int, shape: tuple[int, int, int], device: torch.device
+    ) -> torch.Tensor:
+        """Construct the single-target layout without reading the device mask."""
+        _, height, width = shape
+        self.freqs = [freq.to(device) for freq in self.freqs]
+        text = torch.arange(prefix_len, device=device)
+        pixels = torch.arange(height * width, device=device)
+        frames = torch.cat([text, torch.full_like(pixels, prefix_len)])
+        rows = torch.cat([text, pixels // width - (height - height // 2)])
+        cols = torch.cat([text, pixels % width - (width - width // 2)])
+        return torch.cat([self.freqs[0][frames], self.freqs[1][rows], self.freqs[2][cols]], dim=-1)
+
     def forward(
         self,
         img_shapes: list[tuple[int, int, int]],
@@ -558,18 +575,19 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
         quant_config = self.model_config.quant_config
         if quant_config is None or quant_config.quant_algo is None:
             return
-        if (
-            quant_config.quant_algo
-            not in (
-                QuantAlgo.FP8,
-                QuantAlgo.FP8_BLOCK_SCALES,
-                QuantAlgo.NVFP4,
-            )
-            or not self.model_config.dynamic_weight_quant
+        if quant_config.quant_algo not in (
+            QuantAlgo.FP8,
+            QuantAlgo.FP8_BLOCK_SCALES,
+            QuantAlgo.NVFP4,
         ):
             raise ValueError(
-                "Qwen-Image 2.1 supports FP8, FP8_BLOCK_SCALES, and NVFP4 "
-                "with dynamic weight quantization; set quant_config.dynamic=true."
+                f"Unsupported quant_algo={quant_config.quant_algo} for Qwen-Image 2.1; "
+                "expected FP8, FP8_BLOCK_SCALES, or NVFP4."
+            )
+        if not self.model_config.dynamic_weight_quant:
+            raise ValueError(
+                f"Qwen-Image 2.1 requires dynamic weight quantization for {quant_config.quant_algo}; "
+                "set quant_config.dynamic=true."
             )
 
         # Validate against the original BF16 checkpoint, not generated scale tensors.
@@ -614,6 +632,7 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
         block_ids = torch.repeat_interleave(
             torch.arange(len(block_lengths), device=image_pad_mask.device),
             torch.tensor(block_lengths, device=image_pad_mask.device),
+            output_size=image_positions.numel(),
         )
         image_ids[image_positions] = block_ids
         target_token_mask = torch.zeros_like(image_pad_mask)
@@ -632,7 +651,7 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
         return cls(**kwargs)
 
     @contextmanager
-    def cache_context(self, branch: str):
+    def cache_context(self, branch: str) -> Iterator[None]:
         old = getattr(self, "_cache_branch", None)
         self._cache_branch = branch
         try:
@@ -702,6 +721,80 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
 
         runner.register_extra_key_fn("img_shapes", img_shapes_key)
 
+    def _prepare_joint_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        img_shapes: list[tuple[int, int, int]],
+        img_mask: torch.Tensor,
+        encoder_hidden_states_mask: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        list[tuple[int, int, bool]],
+        torch.Tensor | None,
+    ]:
+        batch_size = hidden_states.shape[0]
+        hidden_states = self.img_in(hidden_states)
+        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+
+        target_tokens = math.prod(img_shapes[-1])
+        if (
+            len(img_shapes) == 1
+            and img_shapes[0][0] == 1
+            and hidden_states.shape[1] == target_tokens
+        ):
+            # With no references, the pipeline appends one contiguous target suffix.
+            prefix_len = encoder_hidden_states.shape[1]
+            device = hidden_states.device
+            joint = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+            target_mask = torch.arange(joint.shape[1], device=device) >= prefix_len
+            rotary = self.pos_embed.text_to_image(prefix_len, img_shapes[0], device)
+            segments = [(0, prefix_len, True)] if prefix_len else []
+            key_valid = None
+            if encoder_hidden_states_mask is not None:
+                key_valid = F.pad(encoder_hidden_states_mask.bool(), (0, target_tokens), value=True)
+            return joint, rotary, target_mask, segments, key_valid
+
+        repeats = torch.where(img_mask[0], _IMG_TOKENS_PER_SLOT, 1)
+        image_tokens = hidden_states.shape[1]
+        joint_len = img_mask.shape[1] + image_tokens - image_tokens // _IMG_TOKENS_PER_SLOT
+        image_pad_mask = torch.repeat_interleave(img_mask[0], repeats, output_size=joint_len)
+        joint_hidden_states = torch.cat(
+            [
+                encoder_hidden_states,
+                encoder_hidden_states.new_zeros(
+                    batch_size,
+                    target_tokens // _IMG_TOKENS_PER_SLOT,
+                    encoder_hidden_states.shape[2],
+                ),
+            ],
+            dim=1,
+        )
+        joint_hidden_states = joint_hidden_states.repeat_interleave(
+            repeats, dim=1, output_size=joint_len
+        )
+        joint_hidden_states[:, image_pad_mask] = hidden_states
+
+        rotary_emb = self.pos_embed(img_shapes, image_pad_mask, device=hidden_states.device)
+        image_ids, target_token_mask = self.build_token_metadata(image_pad_mask, img_shapes)
+
+        joint_key_valid = None
+        if encoder_hidden_states_mask is not None:
+            joint_key_valid = torch.ones(
+                batch_size, image_pad_mask.shape[0], dtype=torch.bool, device=hidden_states.device
+            )
+            text_positions = (~image_pad_mask).nonzero(as_tuple=True)[0]
+            vlm_text_positions = ~img_mask[0][: encoder_hidden_states_mask.shape[1]]
+            joint_key_valid[:, text_positions] = encoder_hidden_states_mask.bool()[
+                :, vlm_text_positions
+            ]
+
+        prefix_len = joint_len - target_tokens
+        segments = _qwenimage21_prefix_segments(image_ids, prefix_len)
+        return joint_hidden_states, rotary_emb, target_token_mask, segments, joint_key_valid
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -715,9 +808,8 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
         kv_cache_mode: str | None = None,
         return_dict: bool = True,
         **kwargs: Any,
-    ):
+    ) -> tuple[torch.Tensor] | SimpleNamespace:
         del attention_kwargs, kwargs
-        batch_size = hidden_states.shape[0]
         if kv_cache is not None and not self.config.causal_condition:
             raise ValueError("kv_cache requires causal_condition=True.")
         if kv_cache is not None and kv_cache_mode not in ("extract", "cached"):
@@ -727,62 +819,42 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
         if kv_cache is None and kv_cache_mode is not None:
             raise ValueError(f"kv_cache_mode is {kv_cache_mode!r} but no kv_cache was passed.")
 
-        hidden_states = self.img_in(hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
-
-        repeats = torch.where(img_mask, _IMG_TOKENS_PER_SLOT, 1)[0]
-        image_pad_mask = torch.repeat_interleave(img_mask[0], repeats)
-        target_tokens = math.prod(img_shapes[0][-1])
-        joint_hidden_states = torch.cat(
-            [
-                encoder_hidden_states,
-                encoder_hidden_states.new_zeros(
-                    batch_size,
-                    target_tokens // _IMG_TOKENS_PER_SLOT,
-                    encoder_hidden_states.shape[2],
-                ),
-            ],
-            dim=1,
-        )
-        joint_hidden_states = joint_hidden_states.repeat_interleave(repeats, dim=1)
-        joint_hidden_states[:, image_pad_mask] = hidden_states
-
-        rotary_emb = self.pos_embed(img_shapes[0], image_pad_mask, device=hidden_states.device)
-        image_ids, target_token_mask = self.build_token_metadata(image_pad_mask, img_shapes[0])
-
-        timestep = timestep.to(hidden_states.dtype)
-        if self.config.causal_condition:
-            timestep = torch.cat([timestep, timestep.new_zeros(1)], dim=0)
-            modulation_mask: Optional[torch.Tensor] = target_token_mask
-        else:
-            modulation_mask = None
-        temb = self.time_text_embed(timestep, hidden_states)
-        modulation = self.modulation(temb)
-
-        joint_key_valid = None
-        if encoder_hidden_states_mask is not None:
-            joint_key_valid = torch.ones(
-                batch_size, image_pad_mask.shape[0], dtype=torch.bool, device=hidden_states.device
-            )
-            text_positions = (~image_pad_mask).nonzero(as_tuple=True)[0]
-            vlm_text_positions = ~img_mask[0][: encoder_hidden_states_mask.shape[1]]
-            joint_key_valid[:, text_positions] = encoder_hidden_states_mask.bool()[
-                :, vlm_text_positions
-            ]
-
-        prefix_len = int((~target_token_mask).sum())
+        cache_write_slice = None
         if kv_cache_mode == "cached":
-            joint_hidden_states = joint_hidden_states[:, prefix_len:]
-            rotary_emb = rotary_emb[prefix_len:]
-            if modulation_mask is not None:
-                modulation_mask = modulation_mask[prefix_len:]
-            cache_write_slice = None
+            if kv_cache is None or kv_cache.target_rotary_emb is None:
+                raise RuntimeError("Qwen-Image 2.1 KV cache requires an extract step first.")
+            # Target slots are appended after all text and reference images.
+            rotary_emb = kv_cache.target_rotary_emb
+            joint_hidden_states = self.img_in(hidden_states[:, -rotary_emb.shape[0] :])
+            block_key_valid = kv_cache.key_valid
             block_segments = None
-            block_key_valid = None if joint_key_valid is None else joint_key_valid
+            modulation_mask = None
         else:
-            cache_write_slice = slice(0, prefix_len) if kv_cache_mode == "extract" else None
-            block_segments = _qwenimage21_prefix_segments(image_ids, prefix_len)
-            block_key_valid = joint_key_valid
+            (
+                joint_hidden_states,
+                rotary_emb,
+                target_token_mask,
+                block_segments,
+                block_key_valid,
+            ) = self._prepare_joint_inputs(
+                hidden_states,
+                encoder_hidden_states,
+                img_shapes[0],
+                img_mask,
+                encoder_hidden_states_mask,
+            )
+            if kv_cache is not None:
+                prefix_len = block_segments[-1][1] if block_segments else 0
+                cache_write_slice = slice(0, prefix_len)
+                kv_cache.target_rotary_emb = rotary_emb[prefix_len:]
+                kv_cache.key_valid = block_key_valid
+            modulation_mask = target_token_mask if self.config.causal_condition else None
+
+        timestep = timestep.to(joint_hidden_states.dtype)
+        if modulation_mask is not None:
+            timestep = torch.cat([timestep, timestep.new_zeros(1)], dim=0)
+        temb = self.time_text_embed(timestep, joint_hidden_states)
+        modulation = self.modulation(temb)
 
         for index_block, block in enumerate(self.transformer_blocks):
             layer_cache = kv_cache.get_layer(index_block) if kv_cache is not None else None
@@ -806,10 +878,6 @@ class QwenImage21Transformer2DModel(BaseDiffusionModel):
         return SimpleNamespace(sample=output)
 
 
-# Compatibility aliases used by older parity tests/imports.
-QwenImageTransformerBlock = QwenImage21TransformerBlock
-QwenJointAttention = QwenImage21Attention
-
 __all__ = [
     "QwenImage21Attention",
     "QwenImage21AttnProcessor",
@@ -819,7 +887,5 @@ __all__ = [
     "QwenImage21Transformer2DModel",
     "QwenImage21TransformerBlock",
     "QwenImage21ZeroCenterRMSNorm",
-    "QwenImageTransformerBlock",
-    "QwenJointAttention",
     "apply_rotary_emb_qwen",
 ]

@@ -1,7 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
 """Focused Qwen-Image 2.1 normalization state-dict contract tests."""
 
+import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.models.qwen_image_21.transformer_qwen_image_21 import (
@@ -10,6 +11,8 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_21.transformer_qwen_image_
     QwenImage21TextProjection,
     QwenImage21ZeroCenterRMSNorm,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _regular_rmsnorm_reference(

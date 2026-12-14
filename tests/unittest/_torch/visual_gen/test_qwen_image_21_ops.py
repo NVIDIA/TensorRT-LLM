@@ -1,5 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
 
 import json
 import math
@@ -25,6 +25,8 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_21.transformer_qwen_image_
     QwenImage21TimestepProjEmbeddings,
     QwenImage21ZeroCenterRMSNorm,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 def test_qwen_image_21_shift_matches_reference_formula():

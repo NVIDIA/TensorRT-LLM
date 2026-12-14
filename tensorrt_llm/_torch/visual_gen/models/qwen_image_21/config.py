@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Mapping, MutableMapping, Sequence
+from typing import Any, Mapping, MutableMapping, Sequence
 
 DEFAULT_HF_MODEL_ID = "Qwen/Qwen-Image-2.1"
 # Shared default for the pipeline and generation configuration.
@@ -96,7 +96,7 @@ class QwenImage21PipelineConfig:
         """
 
         manifest = manifest or {}
-        data: MutableMapping[str, object] = dict(overrides)
+        data: MutableMapping[str, Any] = dict(overrides)
         for key in (
             "hf_model_id",
             "revision",
@@ -109,16 +109,22 @@ class QwenImage21PipelineConfig:
         ):
             if key not in data and key in manifest and manifest[key] is not None:
                 data[key] = manifest[key]
-        if "num_inference_steps" not in data:
+        if "num_inference_steps" in data:
+            data["num_inference_steps"] = _coerce_positive_int(
+                data["num_inference_steps"], key="num_inference_steps"
+            )
+        else:
             data["num_inference_steps"] = resolve_num_inference_steps(manifest, env)
-        return cls(**data)  # type: ignore[arg-type]
+        return cls(**data)
 
 
 def _coerce_positive_int(value: object, *, key: str) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{key} must be a positive integer, got boolean {value!r}")
+    if not isinstance(value, (str, int, float)):
+        raise ValueError(f"{key} must be a positive integer, got {value!r}")
     try:
-        parsed = int(value)  # type: ignore[arg-type]
+        parsed = int(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{key} must be a positive integer, got {value!r}") from exc
     if parsed <= 0 or (not isinstance(value, str) and parsed != value):
@@ -132,12 +138,7 @@ def resolve_num_inference_steps(
     *,
     default: int = DEFAULT_NUM_INFERENCE_STEPS,
 ) -> int:
-    """Resolve denoising steps using the VisualGen milestone contract.
-
-    The frozen reference/candidate manifest is authoritative when it carries an
-    explicit step field.  Otherwise the SDK-launcher environment variables are
-    honored.  If neither exists, the default of 40 steps is returned.
-    """
+    """Resolve steps from the manifest, then environment, then the supplied default."""
 
     manifest = manifest or {}
     for key in _STEP_MANIFEST_KEYS:

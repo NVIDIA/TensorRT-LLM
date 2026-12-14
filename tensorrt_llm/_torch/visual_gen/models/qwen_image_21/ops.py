@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
-import json
-import math
 from pathlib import Path
 from typing import Any
 
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
+
+from ..qwen_image.pipeline_qwen_image import _calculate_shift
+from ..qwen_image.pipeline_qwen_image_edit import _calculate_dimensions
+
+calculate_shift = _calculate_shift
 
 
 class QwenImage21FlowMatchEulerScheduler(FlowMatchEulerDiscreteScheduler):
@@ -77,42 +80,14 @@ class QwenImage21FlowMatchEulerScheduler(FlowMatchEulerDiscreteScheduler):
         path = Path(checkpoint_dir)
         if subfolder:
             path = path / subfolder
-        candidates = (path / cls.config_name, path / "config.json")
-        for config_path in candidates:
-            if config_path.is_file():
-                payload = json.loads(config_path.read_text())
-                payload.pop("_class_name", None)
-                payload.pop("_diffusers_version", None)
-                return cls(**payload)
-        raise FileNotFoundError(f"No scheduler_config.json or config.json found under {path}")
+        if not (path / cls.config_name).is_file() and (path / "config.json").is_file():
+            return cls.from_config(cls.load_config(str(path / "config.json")))
+        return super().from_pretrained(checkpoint_dir, subfolder=subfolder, local_files_only=True)
 
 
-def calculate_shift(
-    image_seq_len: int,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-) -> float:
-    """Return the FlowMatch dynamic shift used by Qwen-Image 2.1.
-
-    Source parity target:
-    ``diffusers.pipelines.qwenimage21.pipeline_qwenimage21.calculate_shift``.
-    """
-
-    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    b = base_shift - m * base_seq_len
-    return image_seq_len * m + b
-
-
-def calculate_dimensions(target_area: int | float, ratio: int | float) -> tuple[int, int, None]:
-    """Round a target-area/aspect-ratio pair to Qwen's 32-pixel grid."""
-
-    width = math.sqrt(float(target_area) * float(ratio))
-    height = width / float(ratio)
-    width = round(width / 32) * 32
-    height = round(height / 32) * 32
-    return int(width), int(height), None
+def calculate_dimensions(target_area: int, ratio: float) -> tuple[int, int, None]:
+    width, height = _calculate_dimensions(target_area, ratio)
+    return width, height, None
 
 
 def latent_grid_size(pixel_size: int, vae_scale_factor: int = 16) -> int:
@@ -122,8 +97,8 @@ def latent_grid_size(pixel_size: int, vae_scale_factor: int = 16) -> int:
 
 
 def pack_latents(
-    latents: Any, batch_size: int, num_channels_latents: int, height: int, width: int
-) -> Any:
+    latents: torch.Tensor, batch_size: int, num_channels_latents: int, height: int, width: int
+) -> torch.Tensor:
     """Flatten Qwen-Image 2.1 5-D latents into transformer token order.
 
     Qwen-Image 2.1 consumes latents unpatched, unlike earlier Qwen-Image
@@ -134,7 +109,9 @@ def pack_latents(
     return latents.view(batch_size, num_channels_latents, height * width).transpose(1, 2)
 
 
-def unpack_latents(latents: Any, height: int, width: int, vae_scale_factor: int = 16) -> Any:
+def unpack_latents(
+    latents: torch.Tensor, height: int, width: int, vae_scale_factor: int = 16
+) -> torch.Tensor:
     """Undo :func:`pack_latents` for VAE decode."""
 
     batch_size, _, channels = latents.shape
@@ -143,19 +120,7 @@ def unpack_latents(latents: Any, height: int, width: int, vae_scale_factor: int 
     return latents.transpose(1, 2).reshape(batch_size, channels, 1, latent_height, latent_width)
 
 
-def append_target_image_mask_slots(mask: Any, target_latent_token_count: int) -> Any:
-    """Append target-image mask slots for Qwen-Image 2.1 block-causal attention.
-
-    The 2.1 transformer expands every VLM image-pad slot to four latent tokens.
-    Therefore the pipeline appends one image-pad slot per 2x2 target-latent
-    group before the transformer repeats slots into actual latent-token masks.
-    """
-
-    return mask.new_ones(mask.shape[0], int(target_latent_token_count) // 4)
-
-
-def append_target_slots(mask: Any, target_latent_token_count: int) -> Any:
-    """Return ``mask`` with Qwen-Image 2.1 target-image slots appended."""
-
-    slots = append_target_image_mask_slots(mask, target_latent_token_count)
+def append_target_slots(mask: torch.Tensor, target_latent_token_count: int) -> torch.Tensor:
+    """Each image slot expands to four tokens in the transformer."""
+    slots = mask.new_ones(mask.shape[0], target_latent_token_count // 4)
     return torch.cat([mask, slots], dim=1)

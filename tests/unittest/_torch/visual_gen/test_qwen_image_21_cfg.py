@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import nullcontext
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 import torch
+from PIL import Image
 
 from tensorrt_llm._torch.visual_gen.models.qwen_image_21 import pipeline_qwen_image_21 as module
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _Transformer(torch.nn.Module):
@@ -38,7 +42,7 @@ def _pipeline(monkeypatch, rank=None):
     pipe._parallel_vae_enabled = False
     pipe.encoded = []
 
-    def encode(prompt, device, max_length, image=None):
+    def encode(prompt, device, max_sequence_length):
         pipe.encoded.append(prompt)
         length = 2 if len(pipe.encoded) == 1 else 3
         return (
@@ -89,10 +93,18 @@ def _pipeline(monkeypatch, rank=None):
 @pytest.mark.parametrize("rank", [None, 0, 1])
 def test_cfg_predictions_and_branch_caches(monkeypatch, cache, rank):
     pipe = _pipeline(monkeypatch, rank)
-    pipe.forward("positive", negative_prompt="negative", true_cfg_scale=3, use_kv_cache=cache)
+    output = pipe.forward(
+        "positive",
+        negative_prompt="negative",
+        negative_prompt_cfg_scale=3,
+        num_inference_steps=2,
+        use_kv_cache=cache,
+    )
     assert pipe.encoded == [["positive"], ["negative"]]
+    assert len(pipe.predictions) == 2
     for prediction in pipe.predictions:
         torch.testing.assert_close(prediction, torch.full_like(prediction, 4))
+    torch.testing.assert_close(output.image, torch.full((1, 4, 4), -8.0))
     calls = pipe.transformer.calls
     assert len(calls) == (4 if rank is None else 2)
     by_branch = {}
@@ -110,23 +122,21 @@ def test_cfg_predictions_and_branch_caches(monkeypatch, cache, rank):
 
 
 @pytest.mark.parametrize(
-    "negative,scale,override,enabled",
+    "negative,scale,enabled",
     [
-        (None, 1, None, False),
-        (None, 3, None, False),
-        ("bad", 1, None, False),
-        ("", 3, None, True),
-        ("bad", 3, 1, False),
-        ("bad", 1, 3, True),
+        (None, 1, False),
+        (None, 3, False),
+        ("bad", 1, False),
+        ("", 3, True),
+        ("bad", 3, True),
     ],
 )
-def test_cfg_activation_matches_diffusers(monkeypatch, negative, scale, override, enabled):
+def test_cfg_activation_matches_diffusers(monkeypatch, negative, scale, enabled):
     pipe = _pipeline(monkeypatch)
     pipe.forward(
         "positive",
         negative_prompt=negative,
         negative_prompt_cfg_scale=scale,
-        true_cfg_scale=override,
     )
     assert len(pipe.transformer.calls) == (4 if enabled else 2)
 
@@ -135,11 +145,12 @@ def test_cfg_activation_matches_diffusers(monkeypatch, negative, scale, override
     "kwargs",
     [
         {"height": 16},
+        {"height": None},
         {"width": 1000},
         {"height": 32.5},
         {"width": 0},
         {"max_sequence_length": 8192},
-        {"negative_prompt": "<|image_pad|>", "true_cfg_scale": 3},
+        {"negative_prompt": "<|image_pad|>", "negative_prompt_cfg_scale": 3},
     ],
 )
 @pytest.mark.parametrize("rank", [0, 1])
@@ -153,10 +164,42 @@ def test_invalid_requests_fail_on_every_cfg_rank_before_encoding(monkeypatch, kw
     assert not pipe.transformer.calls
 
 
-def test_infer_expands_and_forwards_negative_prompts():
+def test_text_to_image_request_capabilities():
     pipe = module.QwenImage21Pipeline.__new__(module.QwenImage21Pipeline)
-    pipe.forward = lambda **kwargs: kwargs
-    params = SimpleNamespace(
+    assert not pipe.supports_image_edit
+    assert not getattr(pipe, "derive_output_size_from_reference", False)
+    assert "image_reference" not in pipe.ref_slot_specs
+    assert "output_resolution" not in pipe.extra_param_specs
+    assert "use_kv_cache" not in pipe.extra_param_specs
+
+
+@pytest.fixture
+def reference_png(monkeypatch):
+    buffer = BytesIO()
+    Image.new("RGB", (32, 32)).save(buffer, format="PNG")
+    monkeypatch.setattr(Image, "open", lambda *a, **kw: pytest.fail("Reference was decoded"))
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("field", ["image", "image_reference"])
+def test_forward_rejects_reference_before_encoding(monkeypatch, reference_png, rank, field):
+    pipe = _pipeline(monkeypatch, rank)
+    with pytest.raises(module.QwenImage21RequestError) as error:
+        pipe.forward(
+            "positive",
+            negative_prompt="negative",
+            negative_prompt_cfg_scale=3,
+            **{field: [reference_png]},
+        )
+    assert pipe.classify_request_failure(error.value) == "client"
+    assert not pipe.encoded
+    assert not pipe.transformer.calls
+
+
+@pytest.fixture
+def request_params():
+    return SimpleNamespace(
         num_images_per_prompt=2,
         negative_prompt=["n0", "n1"],
         extra_params={},
@@ -168,23 +211,27 @@ def test_infer_expands_and_forwards_negative_prompts():
         seed=42,
         max_sequence_length=64,
     )
-    result = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
+
+
+def test_infer_rejects_reference_before_forward(request_params, reference_png):
+    pipe = module.QwenImage21Pipeline.__new__(module.QwenImage21Pipeline)
+    pipe.forward = lambda **kwargs: pytest.fail("Reference reached forward")
+    request_params.image_reference = [SimpleNamespace(content=reference_png)]
+    with pytest.raises(module.QwenImage21RequestError) as error:
+        pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=request_params))
+    assert pipe.classify_request_failure(error.value) == "client"
+
+
+def test_infer_expands_and_forwards_negative_prompts(request_params):
+    pipe = module.QwenImage21Pipeline.__new__(module.QwenImage21Pipeline)
+    pipe.forward = lambda **kwargs: kwargs
+    request_params.extra_params = {"use_kv_cache": False}
+    req = SimpleNamespace(prompt=["p0", "p1"], params=request_params)
+    result = pipe.infer(req)
+    assert "use_kv_cache" not in result
     assert result["prompt"] == ["p0", "p0", "p1", "p1"]
     assert result["negative_prompt"] == ["n0", "n0", "n1", "n1"]
     assert result["negative_prompt_cfg_scale"] == 3
-    params.image_reference = [SimpleNamespace(content=b"reference")]
-    params.model_fields_set = set()
-    result = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
-    assert result["height"] is None
-    assert result["width"] is None
-    params.height = params.width = None
-    omitted = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
-    assert (result["height"], result["width"]) == (omitted["height"], omitted["width"])
-    params.height = 64
-    params.model_fields_set = {"height"}
-    explicit = pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
-    assert explicit["height"] == 64
-    assert explicit["width"] is None
-    params.negative_prompt = ["a", "b", "c"]
+    request_params.negative_prompt = ["a", "b", "c"]
     with pytest.raises(ValueError, match="negative_prompt"):
-        pipe.infer(SimpleNamespace(prompt=["p0", "p1"], params=params))
+        pipe.infer(req)

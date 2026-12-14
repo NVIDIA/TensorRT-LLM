@@ -80,23 +80,12 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
 | **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
-| **Qwen-Image 2.1** | Yes | Yes | No | No | No | No | Yes | No | No | No | Yes | Yes | No | No | No | No | No |
+| **Qwen-Image 2.1** | Yes | Yes | No | No | No | No | Yes | No | No | No | No | Yes | No | No | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Cosmos3**\*\*\*\* | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
-
-Qwen-Image 2.1's conditioning-prefix KV cache is distinct from TeaCache and Cache-DiT.
-Negative-prompt CFG is enabled only when `guidance_scale > 1` and
-`negative_prompt` is provided (an empty string also enables the negative branch).
-The default `guidance_scale: 1.0` disables CFG and ignores negative prompts,
-matching Diffusers. The direct pipeline API also accepts `true_cfg_scale`, which
-overrides `negative_prompt_cfg_scale`. Positive and negative branches maintain
-separate prefix KV caches; their predictions use the plain CFG formula without
-the norm rescaling applied by the original Qwen-Image pipeline.
-Set `parallel_config.cfg_size: 2` to split the positive and negative branches
-across two GPUs when CFG is enabled.
 
 \* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with `parallel_config.tp_layout: token_sharded`; see [Multi-GPU Parallelism](#multi-gpu-parallelism).
 
@@ -227,6 +216,19 @@ params.image_reference = [
 FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_reference`.
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
+
+## Qwen-Image 2.1
+
+TensorRT-LLM supports text-to-image generation only for this checkpoint.
+The image decoder requires a Diffusers build that exports `AutoencoderKLQwenImage21`,
+which is missing from the repository's pinned Diffusers 0.40.0.
+Review the [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE)
+before downloading or using the weights.
+
+To enable classifier-free guidance (CFG), set `guidance_scale` above 1 and
+supply a `negative_prompt` (an empty string also works). The default scale
+of 1 ignores negative prompts. With CFG enabled, set `parallel_config.cfg_size: 2`
+to split the positive and negative branches across two GPUs.
 
 ## FLUX 3 Notes
 

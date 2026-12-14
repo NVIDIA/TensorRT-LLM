@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
 
@@ -21,6 +22,8 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_21.manifest import (
     load_generation_manifest,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_qwen_image_21_step_resolution_prefers_frozen_manifest():
     env = {"NUM_INFERENCE_STEPS": "7", "VISUALGEN_NUM_INFERENCE_STEPS": "9"}
@@ -39,6 +42,15 @@ def test_qwen_image_21_step_resolution_honors_env_then_sdk_default():
 def test_step_resolution_rejects_invalid_integers(value):
     with pytest.raises(ValueError, match="positive integer"):
         resolve_num_inference_steps({"num_inference_steps": value}, {})
+    with pytest.raises(ValueError, match="positive integer"):
+        QwenImage21PipelineConfig.from_manifest_and_env({}, {}, num_inference_steps=value)
+
+
+def test_explicit_steps_override_manifest_and_environment():
+    config = QwenImage21PipelineConfig.from_manifest_and_env(
+        {"num_inference_steps": 12}, {"NUM_INFERENCE_STEPS": "7"}, num_inference_steps=40
+    )
+    assert config.num_inference_steps == 40
 
 
 def test_empty_environment_does_not_read_process_environment(monkeypatch):

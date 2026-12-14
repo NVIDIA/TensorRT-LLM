@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-FileCopyrightText: Copyright contributors to the TensorRT-LLM project
+# SPDX-FileCopyrightText: Copyright 2026 Qwen-Image Team, The HuggingFace Team
 """Qwen-Image 2.1 TRTLLM VisualGen pipeline.
 
 The runtime entrypoint is TRTLLM-owned and does not import the upstream
@@ -12,9 +12,10 @@ VAE encode/decode only.
 
 from __future__ import annotations
 
+import json
 import time
-from io import BytesIO
-from typing import Any, List, Optional, Tuple, Union
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -22,12 +23,7 @@ import torch.distributed as dist
 from diffusers.utils.torch_utils import randn_tensor
 
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import (
-    BasePipeline,
-    ExtraParamSchema,
-    RefSlotSpec,
-    RoleSpec,
-)
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import make_noise_generator
 from tensorrt_llm.logger import logger
@@ -37,12 +33,16 @@ from .config import DEFAULT_NUM_INFERENCE_STEPS
 from .ops import (
     QwenImage21FlowMatchEulerScheduler,
     append_target_slots,
-    calculate_dimensions,
     calculate_shift,
     pack_latents,
     unpack_latents,
 )
 from .transformer_qwen_image_21 import QwenImage21KVCache, QwenImage21Transformer2DModel
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+    from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
+    from tensorrt_llm._torch.visual_gen.offloading import OffloadPipelineStage
 
 _QWEN_IMAGE_21_DEFAULT_GENERATION_PARAMS = {
     "height": 1024,
@@ -57,7 +57,7 @@ class QwenImage21RequestError(ValueError):
     """Invalid request content, distinct from internal model failures."""
 
 
-def _resolve_qwen_image_21_vae_fallback():
+def _resolve_qwen_image_21_vae_fallback() -> tuple[type, str]:
     """Resolve the declared Diffusers Qwen-Image-2.1 image-VAE fallback.
 
     Qwen-Image 2.1 checkpoints declare ``AutoencoderKLQwenImage21`` in
@@ -70,15 +70,16 @@ def _resolve_qwen_image_21_vae_fallback():
     the exact 2.1 image-VAE fallback, so runtime must require that symbol.
     """
 
-    try:
-        from diffusers import AutoencoderKLQwenImage21
-    except ImportError as exc:  # pragma: no cover - depends on installed Diffusers version.
+    import diffusers
+
+    vae_cls = getattr(diffusers, "AutoencoderKLQwenImage21", None)
+    if vae_cls is None:
         raise ImportError(
             "Qwen-Image 2.1 VAE fallback requires a Diffusers build exposing "
             "AutoencoderKLQwenImage21. The older AutoencoderKLQwenImage alias "
             "is not architecture-compatible with Qwen-Image-2.1 checkpoints."
-        ) from exc
-    return AutoencoderKLQwenImage21, "diffusers.AutoencoderKLQwenImage21"
+        )
+    return vae_cls, "diffusers.AutoencoderKLQwenImage21"
 
 
 @register_pipeline(
@@ -93,7 +94,7 @@ def _resolve_qwen_image_21_vae_fallback():
         "transformer/*",
         "vae/*",
     ],
-    doc="Qwen-Image 2.1 text-to-image / image-conditioned generation.",
+    doc="Qwen-Image 2.1 text-to-image generation.",
 )
 class QwenImage21Pipeline(QwenImagePipeline):
     """TRTLLM-owned Qwen-Image 2.1 VisualGen pipeline entrypoint."""
@@ -107,30 +108,34 @@ class QwenImage21Pipeline(QwenImagePipeline):
     supports_dynamic_batching = False
     vae_scale_factor = 16
     latent_channels = 64
-    supports_image_edit = True
-    # When an image-edit request omits size/width/height, the HTTP adapter sets
-    # height/width to None and this flag prevents executor default merging from
-    # overwriting the request-dependent dimensions derived from the reference.
-    derive_output_size_from_reference = True
+    supports_image_edit = False
+    derive_output_size_from_reference = False
     sys_prompt = "Comprehend and analyze the provided prompt."
     prompt_template_t2i = (
         f"<|im_start|>system\n{sys_prompt}<|im_end|>\n"
         f"<|im_start|>user\n{{}}<|im_end|>\n"
         f"<|im_start|>assistant\n"
     )
-    prompt_template_ti2i = (
-        f"<|im_start|>system\n{sys_prompt}<|im_end|>\n"
-        f"<|im_start|>user\n<image1><|vision_start|><|image_pad|><|vision_end|>{{}}<|im_end|>\n"
-        f"<|im_start|>assistant\n"
-    )
 
-    def __init__(self, pipeline_config):
+    def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         if pipeline_config.cache_backend is not None:
-            raise ValueError("Qwen-Image 2.1 does not support diffusion caching backends.")
+            raise ValueError("Qwen-Image 2.1 does not support cache_backend.")
         if pipeline_config.cpu_offload_config.enable:
-            raise ValueError("Qwen-Image 2.1 does not support CPU offloading.")
+            raise ValueError("Qwen-Image 2.1 does not support cpu_offload_config.enable.")
         if pipeline_config.cuda_graph.enable:
-            raise ValueError("Qwen-Image 2.1 does not support CUDA graphs.")
+            raise ValueError("Qwen-Image 2.1 does not support cuda_graph_config.enable.")
+        parallel = pipeline_config.parallel
+        for field in ("ulysses_size", "ring_size", "tp_size", "text_encoder_tp_size"):
+            if getattr(parallel, field) > 1:
+                raise ValueError(f"Qwen-Image 2.1 does not support parallel_config.{field} > 1.")
+        if parallel.attn2d_size != (1, 1):
+            raise ValueError("Qwen-Image 2.1 does not support parallel_config.attn2d_size.")
+        attention = pipeline_config.attention
+        if attention.backend != "VANILLA":
+            raise ValueError("Qwen-Image 2.1 requires attention_config.backend=VANILLA.")
+        for field in ("quant_attention_config", "sparse_attention_config"):
+            if getattr(attention, field) is not None:
+                raise ValueError(f"Qwen-Image 2.1 does not support attention_config.{field}.")
         super().__init__(pipeline_config)
         self.vae_scale_factor = 16
         self.latent_channels = 64
@@ -166,56 +171,9 @@ class QwenImage21Pipeline(QwenImagePipeline):
     def default_generation_params(self) -> dict:
         return dict(_QWEN_IMAGE_21_DEFAULT_GENERATION_PARAMS)
 
-    @property
-    def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
-        """Model-specific request knobs accepted by Qwen-Image 2.1.
-
-        ``VisualGen`` validates ``extra_params`` before enqueueing a request.
-        The two knobs below intentionally live in ``extra_params`` because they
-        are Qwen-Image-2.1-specific and are not universal ``VisualGenParams``
-        fields.  Keeping them out of ``default_generation_params`` also makes
-        ``VisualGen.default_params`` constructible through the public API.
-        """
-
-        return {
-            "output_resolution": ExtraParamSchema(
-                type="int",
-                default=1024,
-                range=(32, 4096),
-                description=(
-                    "Reference-conditioned output-resolution hint used when height/width are "
-                    "omitted and an image reference determines the aspect ratio."
-                ),
-            ),
-            "use_kv_cache": ExtraParamSchema(
-                type="bool",
-                default=True,
-                description="Enable the Qwen-Image 2.1 prefix KV cache for static conditioning tokens.",
-            ),
-        }
-
-    @property
-    def ref_slot_specs(self) -> dict[str, RefSlotSpec]:
-        """Qwen-Image 2.1 accepts zero or more reference images.
-
-        Text-to-image requests omit the slot.  Image-conditioned generation and
-        the OpenAI-compatible ``/v1/images/edits`` route provide references as
-        ``image_reference`` with the single unambiguous ``reference`` role.
-        """
-
-        return {
-            "image_reference": RefSlotSpec(
-                modality="image", roles=[RoleSpec(role="reference", min=0, max=None)]
-            )
-        }
-
     @staticmethod
     def calculate_shift(*args: Any, **kwargs: Any) -> float:
         return calculate_shift(*args, **kwargs)
-
-    @staticmethod
-    def calculate_dimensions(*args: Any, **kwargs: Any) -> tuple[int, int, None]:
-        return calculate_dimensions(*args, **kwargs)
 
     @staticmethod
     def _pack_latents(
@@ -238,7 +196,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
         model_config = self.pipeline_config.model_configs["transformer"]
         pretrained = getattr(model_config, "pretrained_config", None)
 
-        def _cfg(name: str, default):
+        def _cfg(name: str, default: Any) -> Any:
             if pretrained is None:
                 return default
             if isinstance(pretrained, dict):
@@ -266,13 +224,24 @@ class QwenImage21Pipeline(QwenImagePipeline):
         device: torch.device,
         skip_components: Optional[list] = None,
     ) -> None:
+        model_index = Path(checkpoint_dir) / "model_index.json"
+        if model_index.is_file():
+            with model_index.open(encoding="utf-8") as f:
+                if json.load(f).get("sample_sigmas") is not None:
+                    raise ValueError(
+                        "Qwen-Image 2.1 does not support checkpoints with sample_sigmas "
+                        "(including Turbo)."
+                    )
+
         skip_components = skip_components or []
         if PipelineComponent.PROCESSOR not in skip_components:
             from transformers import Qwen3VLProcessor
 
             logger.info("Loading Qwen3-VL processor for Qwen-Image 2.1...")
             self.processor = Qwen3VLProcessor.from_pretrained(checkpoint_dir, subfolder="processor")
-            self.tokenizer = self.processor.tokenizer
+            self.tokenizer = getattr(self.processor, "tokenizer", None)
+            if self.tokenizer is None:
+                raise ValueError("Qwen-Image 2.1 requires a Qwen3-VL processor with a tokenizer.")
             sys_message = [
                 {"role": "system", "content": [{"type": "text", "text": self.sys_prompt}]}
             ]
@@ -280,7 +249,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
                 sys_message, tokenize=True, return_dict=False
             )
             self._drop_idx = len(sys_tokens[0])
-            self._img_token_id = self.processor.tokenizer.encode("<|image_pad|>")[0]
+            self._img_token_id = self.tokenizer.encode("<|image_pad|>")[0]
 
         if PipelineComponent.TEXT_ENCODER not in skip_components:
             from transformers import Qwen3VLForConditionalGeneration
@@ -302,8 +271,6 @@ class QwenImage21Pipeline(QwenImagePipeline):
             ).to(self.device)
             self.vae_scale_factor = int(getattr(self.vae.config, "scale_factor_spatial", 16))
             self.latent_channels = int(getattr(self.vae.config, "z_dim", 64))
-            if hasattr(self.vae, "enable_tiling"):
-                self.vae.enable_tiling()
 
         if PipelineComponent.SCHEDULER not in skip_components:
             logger.info("Loading Diffusers FlowMatch scheduler with Qwen-Image 2.1 defaults...")
@@ -324,7 +291,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
             components[PipelineComponent.TRANSFORMER.value] = self.transformer
         return components
 
-    def default_offload_stages(self):
+    def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         from tensorrt_llm._torch.visual_gen.offloading import OffloadPipelineStage
 
         return (
@@ -343,7 +310,6 @@ class QwenImage21Pipeline(QwenImagePipeline):
                 num_inference_steps=max(steps, 2),
                 seed=42,
                 max_sequence_length=64,
-                use_kv_cache=False,
             )
 
     def _qwen_image_21_runtime_config(self) -> dict[str, Any]:
@@ -360,62 +326,35 @@ class QwenImage21Pipeline(QwenImagePipeline):
             "image_vae": "diffusers.AutoencoderKLQwenImage21 fallback",
         }
 
-    def _extract_masked_hidden(
-        self, hidden_states: torch.Tensor, mask: torch.Tensor
-    ) -> Tuple[torch.Tensor, ...]:
-        bool_mask = mask.bool()
-        valid_lengths = bool_mask.sum(dim=1)
-        selected = hidden_states[bool_mask]
-        return torch.split(selected, valid_lengths.tolist(), dim=0)
-
     def _get_qwen_prompt_embeds(
         self,
-        prompt: str | list[str] | None = None,
-        image: list | None = None,
-        device: torch.device | None = None,
-    ):
-        from PIL import Image as PILImage
-
-        device = device or self.device
-        prompt = [prompt] if isinstance(prompt, str) else prompt
-        prompt = [" " if not p else p for p in prompt]
-        is_t2i = image is None
-
-        if is_t2i:
-            prompts = [self.prompt_template_t2i.format(t) for t in prompt]
-        else:
-            prompts = []
-            condition_pil_list = []
-            for t in prompt:
-                n_imgs = len(image)
-                replace = "<image1><|vision_start|><|image_pad|><|vision_end|>"
-                for i in range(2, n_imgs + 1):
-                    replace += f" <image{i}><|vision_start|><|image_pad|><|vision_end|>"
-                template = self.prompt_template_ti2i.replace(
-                    "<image1><|vision_start|><|image_pad|><|vision_end|>", replace
-                )
-                prompts.append(template.format(t))
-            for _ in prompt:
-                for img in image:
-                    if not isinstance(img, PILImage.Image):
-                        img = PILImage.fromarray(img)
-                    if img.mode == "RGBA":
-                        white = PILImage.new("RGB", img.size, (255, 255, 255))
-                        white.paste(img, mask=img.getchannel("A"))
-                        img = white
-                    condition_pil_list.append(img)
-
-        processor_kwargs = {
-            "text": prompts,
-            "padding": True,
-            "padding_side": "left",
-            "return_tensors": "pt",
-        }
-        if not is_t2i:
-            processor_kwargs["images"] = condition_pil_list
-        model_inputs = self.processor(**processor_kwargs)
-        if model_inputs.input_ids.shape[1] > self.tokenizer_max_length + self._drop_idx:
+        prompt: list[str],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        prompts = [self.prompt_template_t2i.format(text or " ") for text in prompt]
+        model_inputs = self.processor(
+            text=prompts, padding=True, padding_side="left", return_tensors="pt"
+        )
+        seq_len = model_inputs.input_ids.shape[1]
+        if seq_len > self.tokenizer_max_length + self._drop_idx:
             raise QwenImage21RequestError("Prompt exceeds the Qwen-Image 2.1 text encoder limit.")
+
+        # Left padding makes the retained tokens a suffix. Compute bounds and masks
+        # before BatchFeature.to moves the processor tensors to the encoder device.
+        lengths = model_inputs.attention_mask.sum(dim=1) - self._drop_idx
+        if (lengths <= 0).any():
+            raise QwenImage21RequestError("Prompt contains no tokens after the system prefix.")
+        starts = (seq_len - lengths).tolist()
+        slots = torch.nn.utils.rnn.pad_sequence(
+            [
+                ids[start:] == self._img_token_id
+                for ids, start in zip(model_inputs.input_ids, starts)
+            ],
+            batch_first=True,
+        )
+        mask = None
+        if min(starts) != max(starts):
+            mask = (torch.arange(slots.size(1)) < lengths[:, None]).long().to(device)
         model_inputs = model_inputs.to(device)
 
         forward_kwargs = {
@@ -423,10 +362,6 @@ class QwenImage21Pipeline(QwenImagePipeline):
             "attention_mask": model_inputs.attention_mask,
             "output_hidden_states": True,
         }
-        if not is_t2i and hasattr(model_inputs, "pixel_values"):
-            forward_kwargs.update(
-                pixel_values=model_inputs.pixel_values, image_grid_thw=model_inputs.image_grid_thw
-            )
         if hasattr(model_inputs, "mm_token_type_ids"):
             forward_kwargs["mm_token_type_ids"] = model_inputs.mm_token_type_ids
 
@@ -438,62 +373,31 @@ class QwenImage21Pipeline(QwenImagePipeline):
             handle.remove()
         hidden_states = outputs.hidden_states[-1]
 
-        split_hidden_states = list(
-            self._extract_masked_hidden(hidden_states, model_inputs.attention_mask)
+        prompt_embeds = torch.nn.utils.rnn.pad_sequence(
+            [row[start:] for row, start in zip(hidden_states, starts)], batch_first=True
         )
-        split_hidden_states = [e[self._drop_idx :] for e in split_hidden_states]
-        image_pad_mask = [
-            (sample_ids[sample_mask.bool()] == self._img_token_id)
-            for sample_ids, sample_mask in zip(model_inputs.input_ids, model_inputs.attention_mask)
-        ]
-        image_pad_mask = [e[self._drop_idx :] for e in image_pad_mask]
-
-        attn_mask_list = [
-            torch.ones(e.size(0), dtype=torch.long, device=e.device) for e in split_hidden_states
-        ]
-        max_seq_len = max(e.size(0) for e in split_hidden_states)
-        prompt_embeds = torch.stack(
-            [
-                torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))])
-                for u in split_hidden_states
-            ]
-        )
-        encoder_attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attn_mask_list]
-        )
-        image_pad_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in image_pad_mask]
-        )
-        return prompt_embeds, encoder_attention_mask, image_pad_mask
+        return prompt_embeds, mask, slots.to(device)
 
     def _encode_prompt(
         self,
         prompt: List[str],
         device: torch.device,
         max_sequence_length: int,
-        image: list | None = None,
         num_images_per_prompt: int = 1,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-        prompt_embeds, prompt_embeds_mask, image_pad_mask = self._get_qwen_prompt_embeds(
-            prompt, image=image, device=device
+        embeds, mask, slots = self._get_qwen_prompt_embeds(prompt, device)
+
+        def expand(tensor: torch.Tensor) -> torch.Tensor:
+            tensor = tensor[:, :max_sequence_length]
+            if num_images_per_prompt == 1:
+                return tensor
+            return tensor.repeat_interleave(num_images_per_prompt, dim=0)
+
+        return (
+            expand(embeds).to(dtype=self.dtype, device=device),
+            expand(mask) if mask is not None else None,
+            expand(slots),
         )
-        batch_size, seq_len, _ = prompt_embeds.shape
-        prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1).view(
-            batch_size * num_images_per_prompt, seq_len, -1
-        )
-        prompt_embeds_mask = prompt_embeds_mask.repeat(1, num_images_per_prompt).view(
-            batch_size * num_images_per_prompt, seq_len
-        )
-        image_pad_mask = image_pad_mask.repeat(1, num_images_per_prompt).view(
-            batch_size * num_images_per_prompt, seq_len
-        )
-        if prompt_embeds_mask is not None and prompt_embeds_mask.all():
-            prompt_embeds_mask = None
-        prompt_embeds = prompt_embeds[:, :max_sequence_length].to(dtype=self.dtype, device=device)
-        if prompt_embeds_mask is not None:
-            prompt_embeds_mask = prompt_embeds_mask[:, :max_sequence_length]
-        image_pad_mask = image_pad_mask[:, :max_sequence_length].bool()
-        return prompt_embeds, prompt_embeds_mask, image_pad_mask
 
     def _prepare_latents(
         self,
@@ -539,8 +443,10 @@ class QwenImage21Pipeline(QwenImagePipeline):
         image = (image * 255).round().to(torch.uint8)
         return image
 
-    def infer(self, req):
+    def infer(self, req: DiffusionRequest) -> PipelineOutput:
         params = req.params
+        if params.image_reference:
+            raise QwenImage21RequestError("Qwen-Image 2.1 does not support image_reference.")
         num_per = params.num_images_per_prompt or 1
         base_prompts = req.prompt if isinstance(req.prompt, list) else [req.prompt]
         prompts = [p for p in base_prompts for _ in range(num_per)]
@@ -548,26 +454,15 @@ class QwenImage21Pipeline(QwenImagePipeline):
         if negative is not None:
             negative = self._normalize_negative_prompt(negative, len(base_prompts))
             negative = [n for n in negative for _ in range(num_per)]
-        extra_params = params.extra_params or {}
-        refs = params.image_reference or []
-        height, width = params.height, params.width
-        if refs:
-            if "height" not in params.model_fields_set:
-                height = None
-            if "width" not in params.model_fields_set:
-                width = None
         return self.forward(
             prompt=prompts,
             negative_prompt=negative,
-            image=[r.content for r in refs] if refs else None,
-            height=height,
-            width=width,
+            height=params.height,
+            width=params.width,
             num_inference_steps=params.num_inference_steps,
             negative_prompt_cfg_scale=params.guidance_scale,
             seed=params.seed,
             max_sequence_length=params.max_sequence_length,
-            output_resolution=extra_params.get("output_resolution", 1024),
-            use_kv_cache=extra_params.get("use_kv_cache", True),
         )
 
     @torch.inference_mode()
@@ -580,17 +475,15 @@ class QwenImage21Pipeline(QwenImagePipeline):
         width: int | None = 1024,
         num_inference_steps: int = DEFAULT_NUM_INFERENCE_STEPS,
         negative_prompt_cfg_scale: float = 1.0,
-        true_cfg_scale: Optional[float] = None,
         seed: int = 42,
         max_sequence_length: int = 4096,
         sigmas: Optional[list] = None,
-        output_resolution: int = 1024,
         use_kv_cache: bool = True,
         **kwargs: Any,
     ) -> PipelineOutput:
-        """Qwen-Image 2.1 text-to-image / image-conditioned forward path."""
-        del kwargs
-        from PIL import Image as PILImage
+        """Qwen-Image 2.1 text-to-image forward path."""
+        if image is not None or kwargs.get("image_reference") is not None:
+            raise QwenImage21RequestError("Qwen-Image 2.1 does not support reference images.")
 
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
@@ -616,7 +509,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
             or not 1 <= max_sequence_length <= 4096
         ):
             raise QwenImage21RequestError("max_sequence_length must be an integer from 1 to 4096.")
-        cfg_scale = negative_prompt_cfg_scale if true_cfg_scale is None else true_cfg_scale
+        cfg_scale = negative_prompt_cfg_scale
         use_cfg = cfg_scale > 1.0 and negative_prompt is not None
         if cfg_scale > 1.0 and negative_prompt is None:
             logger.warning("Qwen-Image 2.1 CFG requires a negative prompt; guidance is disabled.")
@@ -626,32 +519,9 @@ class QwenImage21Pipeline(QwenImagePipeline):
         device = self.device
         generator = make_noise_generator(seed, device)
 
-        condition_images = None
-        if image is not None:
-            image = image if isinstance(image, list) else [image]
-            condition_images = []
-            for img in image:
-                if isinstance(img, bytes):
-                    pil_img = PILImage.open(BytesIO(img)).convert("RGBA")
-                elif isinstance(img, PILImage.Image):
-                    pil_img = img
-                elif isinstance(img, np.ndarray):
-                    pil_img = PILImage.fromarray(img)
-                else:
-                    raise ValueError(
-                        f"image accepts bytes, PIL image, numpy array, or list thereof, got {type(img).__name__}"
-                    )
-                condition_images.append(pil_img)
-            calculated_width, calculated_height, _ = calculate_dimensions(
-                output_resolution * output_resolution,
-                condition_images[-1].size[0] / condition_images[-1].size[1],
-            )
-            height = height or calculated_height
-            width = width or calculated_width
-
         if height is None or width is None:
-            raise ValueError(
-                "height and width must be set for text-to-image requests without references."
+            raise QwenImage21RequestError(
+                "height and width must be set for text-to-image requests."
             )
         multiple_of = self.vae_scale_factor * 2
         for name, value in (("height", height), ("width", width)):
@@ -667,17 +537,12 @@ class QwenImage21Pipeline(QwenImagePipeline):
 
         logger.info("Encoding Qwen-Image 2.1 prompt...")
         prompt_embeds, prompt_embeds_mask, image_pad_mask = self._encode_prompt(
-            prompt, device, max_sequence_length, image=condition_images
+            prompt, device, max_sequence_length
         )
-        if use_cfg:
-            negative_prompt = self._normalize_negative_prompt(negative_prompt, batch_size)
-            neg_embeds, neg_embeds_mask, neg_image_pad_mask = self._encode_prompt(
-                negative_prompt, device, max_sequence_length, image=condition_images
-            )
         num_channels_latents = int(
             getattr(self.transformer.config, "in_channels", self.latent_channels)
         )
-        latents, input_images_latents = self._prepare_latents(
+        latents, _ = self._prepare_latents(
             batch_size,
             num_channels_latents,
             height,
@@ -690,7 +555,12 @@ class QwenImage21Pipeline(QwenImagePipeline):
             [(1, height // self.vae_scale_factor, width // self.vae_scale_factor)]
         ] * batch_size
         img_mask = append_target_slots(image_pad_mask.bool(), latents.shape[1])
+        neg_embeds = neg_embeds_mask = neg_img_mask = None
         if use_cfg:
+            negative_prompt = self._normalize_negative_prompt(negative_prompt, batch_size)
+            neg_embeds, neg_embeds_mask, neg_image_pad_mask = self._encode_prompt(
+                negative_prompt, device, max_sequence_length
+            )
             neg_img_mask = append_target_slots(neg_image_pad_mask.bool(), latents.shape[1])
 
         sigmas_np = (
@@ -729,16 +599,11 @@ class QwenImage21Pipeline(QwenImagePipeline):
             kv_cache_mode = (
                 "extract" if cache_enabled and i == 0 else ("cached" if cache_enabled else None)
             )
-            latent_model_input = (
-                latents
-                if input_images_latents is None
-                else torch.cat([input_images_latents, latents], dim=1)
-            )
 
-            def predict(negative: bool):
+            def predict(negative: bool) -> torch.Tensor:
                 with self.transformer.cache_context("uncond" if negative else "cond"):
                     prediction = self.transformer(
-                        hidden_states=latent_model_input,
+                        hidden_states=latents,
                         timestep=timestep / 1000,
                         encoder_hidden_states=neg_embeds if negative else prompt_embeds,
                         encoder_hidden_states_mask=neg_embeds_mask
@@ -752,6 +617,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
                     )[0]
                 return prediction[:, -latents.size(1) :]
 
+            neg_noise_pred = None
             if do_cfg_parallel:
                 local_prediction = predict(cfg_rank != 0).contiguous()
                 predictions = [torch.empty_like(local_prediction) for _ in range(cfg_size)]
@@ -761,7 +627,7 @@ class QwenImage21Pipeline(QwenImagePipeline):
                 noise_pred = predict(False)
                 if use_cfg:
                     neg_noise_pred = predict(True)
-            if use_cfg:
+            if neg_noise_pred is not None:
                 # Unlike Qwen-Image 1.x, Diffusers 2.1 does not renormalize CFG predictions.
                 noise_pred = neg_noise_pred + cfg_scale * (noise_pred - neg_noise_pred)
             latents_dtype = latents.dtype

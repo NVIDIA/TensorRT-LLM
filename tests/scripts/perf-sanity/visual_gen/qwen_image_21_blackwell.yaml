@@ -1,7 +1,7 @@
-# Production perf-sanity coverage for Qwen-Image 2.1 on Blackwell.
-# The TRTLLM candidate owns the scheduler, transformer/attention, and pipeline;
-# the image VAE fallback is the declared diffusers.AutoencoderKLQwenImage21
-# boundary covered by the enablement manifest and M8 performance evidence.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Single-GPU BF16 text-to-image serving on Blackwell.
 metadata:
   model_name: qwen-image-2.1
   hf_model_id: Qwen/Qwen-Image-2.1

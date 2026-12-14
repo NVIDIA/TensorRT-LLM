@@ -33,7 +33,6 @@ __all__ = [
     "QwenImage21PipelineConfig",
     "QwenImage21SchedulerConfig",
     "QwenImage21TransformerConfig",
-    "QwenImage21TransformerModel",
     "QwenImage21Transformer2DModel",
     "append_target_slots",
     "calculate_dimensions",
@@ -46,11 +45,6 @@ __all__ = [
 
 _LAZY_ATTRS = {
     "QwenImage21Pipeline": (".pipeline_qwen_image_21", "QwenImage21Pipeline"),
-    # Backward-compatible alias retained for earlier tests/import probes.
-    "QwenImage21TransformerModel": (
-        ".transformer_qwen_image_21",
-        "QwenImage21Transformer2DModel",
-    ),
     "QwenImage21Transformer2DModel": (
         ".transformer_qwen_image_21",
         "QwenImage21Transformer2DModel",
