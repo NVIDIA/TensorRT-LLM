@@ -26,6 +26,8 @@ import torch
 from test_common.llm_stubs import ExecutorStubLLM, RecordingInputProcessor
 from transformers import LlamaConfig
 
+from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, _read_config_eos_token_id
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
@@ -903,33 +905,17 @@ def test_preprocess_rejects_guided_decoding_without_backend_before_export() -> N
         assert processor.calls == []
 
 
-def test_generate_async_preserves_caller_owned_preprocessed_handles_on_rejection() -> None:
-    expected_image = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+def test_generate_async_releases_preprocessed_handles_on_guided_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handle = SharedTensorContainer.from_tensor(torch.ones(4)).dump_to_dict()
+    multimodal_params = MultimodalParams(multimodal_data={"image": handle})
+    prepared = PreprocessedInputs(prompt_token_ids=[1, 2, 3], multimodal_params=multimodal_params)
+    release_dict = Mock(wraps=SharedTensorContainer.release_dict)
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", release_dict)
 
-    class _MultimodalExportProcessor:
-        multimodal_hashing_supported = False
-
-        def get_vocab_size(self) -> None:
-            return None
-
-        def get_mm_token_ids(self) -> None:
-            return None
-
-        def __call__(
-            self, inputs: object, sampling_params: SamplingParams
-        ) -> tuple[list[int], dict[str, dict[str, torch.Tensor]]]:
-            del inputs, sampling_params
-            return [1, 2, 3], {"multimodal_data": {"image": expected_image.clone()}}
-
-    with ExecutorStubLLM(
-        guided_decoding_backend=None, input_processor=_MultimodalExportProcessor()
-    ) as llm:
-        prepared = llm.preprocess(
-            {"prompt": "describe", "multi_modal_data": {"image": [object()]}},
-            sampling_params=SamplingParams(end_id=2),
-        )
-        assert prepared.multimodal_params is not None
-        try:
+    try:
+        with ExecutorStubLLM(guided_decoding_backend=None) as llm:
             with pytest.raises(ValueError, match="guided_decoding_backend"):
                 llm.generate_async(
                     prepared,
@@ -937,17 +923,10 @@ def test_generate_async_preserves_caller_owned_preprocessed_handles_on_rejection
                 )
             assert llm._stub_executor.submitted_sampling_params == []
 
-            # Caller-owned handles remain usable for retry and reconstruct the original tensor.
-            llm.generate_async(prepared, sampling_params=SamplingParams(end_id=2))
-            assert len(llm._stub_executor.submitted_sampling_params) == 1
-            submitted_mm = llm._stub_executor.submitted_multimodal_params[0]
-            assert submitted_mm is not None
-            submitted_mm.to_tensor("multimodal_data")
-            reconstructed = submitted_mm.multimodal_data["image"]
-            assert isinstance(reconstructed, torch.Tensor)
-            assert torch.equal(reconstructed, expected_image)
-        finally:
-            prepared.multimodal_params.release_handles()
+            release_dict.assert_called_once_with(handle)
+            assert multimodal_params.multimodal_data == {"image": None}
+    finally:
+        multimodal_params.release_handles()
 
 
 def test_generate_async_preserves_positional_scheduling_params_and_rejects_guided_decoding() -> (

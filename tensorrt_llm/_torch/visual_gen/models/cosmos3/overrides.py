@@ -62,23 +62,27 @@ _TRANSFER = {
     "flow_shift": ParameterOverride(10.0, replaces=1.0),
 }
 
-# By model family (the architecture recipe name from the transformer config), then
-# by workflow: "transfer", "video_to_video", or the mode ("video", "image",
-# "action") of any other request. A setting the workflow's row does not name is
-# taken from the family's "default" row, if it has one.
+# Nano and Super. Images sample the Karras grid unless the request selects a linear
+# one; this is the shift that grid then runs at.
+_BASE_OVERRIDES: dict[str, dict[str, ParameterOverride]] = {
+    "video_to_video": _VIDEO_TO_VIDEO,
+    "transfer": _TRANSFER,
+    "image": {"flow_shift": ParameterOverride(3.0, replaces=1.0)},
+}
+
+# By checkpoint row (``defaults.COSMOS3_ROWS``), then by workflow: "transfer",
+# "video_to_video", or the mode ("video", "image", "action") of any other request. A
+# setting the workflow's table does not name is taken from the row's "default" table,
+# if it has one.
 COSMOS3_OVERRIDES: dict[str, dict[str, dict[str, ParameterOverride]]] = {
-    # Nano and Super. Images sample the Karras grid unless the request selects a
-    # linear one; this is the shift that grid then runs at.
-    "qwen3": {
-        "video_to_video": _VIDEO_TO_VIDEO,
-        "transfer": _TRANSFER,
-        "image": {"flow_shift": ParameterOverride(3.0, replaces=1.0)},
-    },
+    "base": _BASE_OVERRIDES,
     # Edge samples its checkpoint-declared linear flow grid, whose scheduler config
     # carries the same unread flow_shift 1.0.
-    "nemotron_dense": {
+    "edge": {
         "default": {"flow_shift": ParameterOverride(3.0, replaces=1.0)},
         "video_to_video": _VIDEO_TO_VIDEO,
         "transfer": _TRANSFER,
     },
+    # Nano Sim pins what Nano and Super pin.
+    "sim": _BASE_OVERRIDES,
 }

@@ -524,6 +524,27 @@ def test_model_param_discovery(monkeypatch):
     assert session_prefetcher._model_dir_of(_FakeItem(params={"dtype": "fp8"})) is None
 
 
+def test_model_ref_keeps_relative_params_unresolved(monkeypatch):
+    # The CI shard split groups tests by model_ref_of on every shard's own host, so a relative
+    # parameter must give the same value whether or not the host has a models root.
+    class _TestCls:
+        MODEL_PATH = "/models/from-class"
+
+    item = _FakeItem(params={"model_folder": "NVIDIA-Nemotron-Nano-9B-v2"})
+    monkeypatch.delenv("LLM_MODELS_ROOT", raising=False)
+    without_root = session_prefetcher.model_ref_of(item)
+    monkeypatch.setenv("LLM_MODELS_ROOT", "/models-root")
+    assert session_prefetcher.model_ref_of(item) == without_root == "NVIDIA-Nemotron-Nano-9B-v2"
+    assert session_prefetcher.model_ref_of(_FakeItem(params={"model_dir": "/abs/model"})) == (
+        "/abs/model"
+    )
+    assert session_prefetcher.model_ref_of(_FakeItem(params={"dtype": "fp8"})) is None
+    # Marker and MODEL_PATH come first, as in _model_dir_of.
+    marked = _FakeItem(model_dir="/models/from-marker", cls=_TestCls)
+    assert session_prefetcher.model_ref_of(marked) == "/models/from-marker"
+    assert session_prefetcher.model_ref_of(_FakeItem(cls=_TestCls)) == "/models/from-class"
+
+
 def test_marker_overrides_class_model_path():
     class _TestCls:
         MODEL_PATH = "/models/from-class"
