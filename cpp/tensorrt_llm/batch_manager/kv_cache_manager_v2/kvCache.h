@@ -429,15 +429,15 @@ public:
 
     //! Convenience wrapper returning getLevelPageIndices() for the first compressed GPU level, or all kBadPageIndex
     //! when none is configured.
-    std::vector<int> getFirstReadInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
 
     //! Moves the requested blocks of `caches` to `dstLevel` along a kAlgorithm / kBoth transition-matrix edge.
     //!
     //! Each cache must be ACTIVE (between steps) or SUSPENDED and not seated in a Batch. `blocks[i]` lists strictly
     //! ascending block ordinals for `caches[i]`. Empty `layerGroups` targets every transferable group for `dstLevel`.
     //! Each block moves atomically across selected groups (only committed, full blocks move; active sharers included
-    //! in `caches` move once). Returns one BlockTransferStatus per requested block.
-    static std::vector<std::vector<BlockTransferStatus>> transferBlocks(std::vector<KvCache*> const& caches,
+    //! in `caches` move once). Returns per-request moved block ordinals and whether temporary contention or capacity
+    //! pressure prevented moving any named block (retry).
+    static std::vector<BlockTransferResult> transferBlocks(std::vector<KvCache*> const& caches,
         std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
         std::vector<LayerGroupId> const& layerGroups = {}, bool allowDestinationEviction = true);
 
@@ -773,7 +773,7 @@ private:
     friend class Batch;
 
     //! transferBlocks() under the manager's exclusive lock.
-    static std::vector<std::vector<BlockTransferStatus>> _transferBlocks(std::vector<KvCache*> const& caches,
+    static std::vector<BlockTransferResult> _transferBlocks(std::vector<KvCache*> const& caches,
         std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
         std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction);
     friend std::vector<SharedPageLock> batchedLockPages(

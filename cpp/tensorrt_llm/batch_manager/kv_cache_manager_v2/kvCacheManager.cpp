@@ -127,21 +127,22 @@ uint32_t KvCacheManager::numLiveManagers() noexcept
     return PoisonHold::count();
 }
 
-VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
+std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config)
 {
     config.validate();
     LifeCycleRegistry const lifeCycles(config);
     StorageConfig const storage = createStorageConfig(config);
     auto const grouping = storage.lifeCycleGrouping();
     std::vector<CacheTier> tiers;
+    tiers.reserve(config.cacheTiers.size());
     for (auto const& tier : config.cacheTiers)
     {
         tiers.push_back(cacheTierOf(tier));
     }
-    auto const& formats = config.levelFormats;
-    bool const hasList = !formats.empty();
-    auto const inPlaceFlags = hasList ? readInPlaceLevelsOf(tiers, formats)
-                                      : TypedVec<CacheLevel, bool>(CacheLevel{static_cast<int>(tiers.size())}, false);
+    bool const hasLevels = !config.levels.empty();
+    auto const formats = hasLevels ? formatsOfLevels(config.levels) : std::vector<CacheFormat>{};
+    auto const inPlaceFlags = hasLevels ? readInPlaceLevelsOf(tiers, formats)
+                                        : TypedVec<CacheLevel, bool>(CacheLevel{static_cast<int>(tiers.size())}, false);
     bool const inPlace = std::any_of(inPlaceFlags.begin(), inPlaceFlags.end(), [](bool v) { return v; });
     auto const readKinds = StorageManager::readInPlaceKinds(lifeCycles, storage.slotDescList, grouping);
     std::vector<bool> readAtAnyInPlace(toSizeT(lifeCycles.size()), false);
@@ -154,14 +155,11 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
                 continue;
             }
             std::vector<bool> skipped(toSizeT(lifeCycles.size()), false);
-            if (static_cast<size_t>(lv.value()) < config.levelSkippedLayerGroups.size())
+            for (int const lg : config.levels[static_cast<size_t>(lv.value())].skipGroups)
             {
-                for (int const lg : config.levelSkippedLayerGroups[static_cast<size_t>(lv.value())])
+                if (lg >= 0 && static_cast<size_t>(lg) < skipped.size())
                 {
-                    if (lg >= 0 && static_cast<size_t>(lg) < skipped.size())
-                    {
-                        skipped[static_cast<size_t>(lg)] = true;
-                    }
+                    skipped[static_cast<size_t>(lg)] = true;
                 }
             }
             for (LifeCycleId lc{0}; lc < lifeCycles.size(); ++lc)
@@ -174,53 +172,26 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
         }
     }
 
-    VirtualLevelLayout layout;
-    // The pool groups of a native-format level below level 0, keyed as StorageManager::groupColdLayout keys them.
+    std::vector<LayerGroupLayout> layouts;
+    layouts.reserve(toSizeT(lifeCycles.size()));
+    // Pool groups of a native-format level below level 0, keyed identically to StorageManager::groupColdLayout.
     std::map<std::tuple<ReusePolicy, size_t, bool>, int> nativeGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
     {
         bool const readKind = inPlace && readKinds[lifeCycle];
-        bool const read = readAtAnyInPlace[toSizeT(lifeCycle)];
         auto const* attn = std::get_if<AttnLifeCycle>(&lifeCycles[lifeCycle]);
         auto const sizes = storage.slotDescList[grouping[lifeCycle]].slotSizeList();
         size_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
         auto const key = std::make_tuple(effectivePoolReusePolicy(lifeCycles[lifeCycle]), pageBytes, readKind);
-        layout.readInPlace.push_back(read);
-        layout.fullHistory.push_back(!lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value());
-        layout.nativePageBytes.push_back(pageBytes);
-        layout.nativePoolGroups.push_back(
-            nativeGroups.emplace(key, static_cast<int>(nativeGroups.size())).first->second);
+        layouts.push_back(LayerGroupLayout{
+            .readInPlace = readAtAnyInPlace[toSizeT(lifeCycle)],
+            .fullHistory = !lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value(),
+            .nativePageBytes = pageBytes,
+            .nativePoolGroup = nativeGroups.emplace(key, static_cast<int>(nativeGroups.size())).first->second,
+        });
     }
-
-    std::vector<CacheFormat> const labels = hasList ? formats : std::vector<CacheFormat>(tiers.size(), kNativeFormat);
-    LevelTransitionMatrix const matrix(
-        tiers, formats, labels, hasList ? config.transitionCells : std::vector<LevelTransitionCell>{});
-    auto const& successors = matrix.pressureSuccessors();
-    for (CacheLevel src{0}; src < CacheLevel{static_cast<int>(tiers.size())}; ++src)
-    {
-        layout.evictionSuccessors.push_back(
-            successors[src].has_value() ? std::optional<int>{successors[src]->value()} : std::nullopt);
-        auto& row = layout.transitionMatrix.emplace_back();
-        for (CacheLevel dst{0}; dst < CacheLevel{static_cast<int>(tiers.size())}; ++dst)
-        {
-            row.push_back(matrix.at(src, dst).kind);
-        }
-    }
-    return layout;
+    return layouts;
 }
-
-namespace
-{
-std::vector<std::unique_ptr<IKvCacheColdPageCodec>> wrapSingleCodec(std::unique_ptr<IKvCacheColdPageCodec> codec)
-{
-    std::vector<std::unique_ptr<IKvCacheColdPageCodec>> codecs;
-    if (codec != nullptr)
-    {
-        codecs.push_back(std::move(codec));
-    }
-    return codecs;
-}
-} // namespace
 
 KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec)
@@ -1114,13 +1085,8 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
 
 namespace
 {
-void checkLevelAndLayerGroups(
-    StorageManager const& storage, CacheLevel level, std::vector<LayerGroupId> const& layerGroups, char const* what)
+void checkLayerGroups(StorageManager const& storage, std::vector<LayerGroupId> const& layerGroups, char const* what)
 {
-    if (level < kHotLevel || level >= storage.numCacheLevels())
-    {
-        throw std::out_of_range(std::string(what) + ": no cache level " + std::to_string(level.value()));
-    }
     for (LayerGroupId const layerGroup : layerGroups)
     {
         if (layerGroup < LayerGroupId{0} || layerGroup >= storage.numLifeCycles())
@@ -1137,7 +1103,7 @@ int KvCacheManager::setMatchedReuseEvictionTarget(ReuseScope reuseScope, TokenSp
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for a pressure target");
-    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "setMatchedReuseEvictionTarget");
+    checkLayerGroups(*mStorage, layerGroups, "setMatchedReuseEvictionTarget");
     if (targetLevel.has_value())
     {
         mStorage->checkPressureTarget(*targetLevel, "setMatchedReuseEvictionTarget");
@@ -2128,7 +2094,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
                 }
             }
         }
-        auto const& candidates = kvc->optionalCandidates();
+        auto const& candidates = kvc->mOptionalCandidates;
         for (LifeCycleId lc{0}; lc < candidates.size(); ++lc)
         {
             for (auto const& [ord, holder] : candidates[lc])

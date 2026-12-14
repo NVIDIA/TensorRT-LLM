@@ -779,28 +779,10 @@ struct KVCacheManagerConfig
 
     HostMemBackingConfig hostMemBacking;
 
-    // Level table (virtualLevels.h). Storage format ID of each entry of cacheTiers, same length and order. Empty (the
-    // default) turns the level table off: every level below the first then uses the single cold-page codec given to
-    // the manager, as before. When set: entry 0 is kNativeFormat (0); deeper format-0 levels store pages losslessly
-    // (using the default lossless packer); formats 1, 2, ... store pages encoded by the corresponding registered
-    // cold-page codec. Every non-hot GPU level with format != 0 is read in place (KvCache::getLevelPageIndices()).
-    // Multiple distinct formats may coexist on the same hardware tier.
-    std::vector<CacheFormat> levelFormats;
-
-    // The cells of the transition matrix a method defines on top of the base default of the level list (needs
-    // levelFormats). Empty: the base default alone, valid only when no compressed format level requires a method cell.
-    std::vector<LevelTransitionCell> transitionCells;
-
-    // Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
-    // (its share of the level goes to the other groups), and their pages evicted from a level above pass on to
-    // the next level of the chain. Empty (the default), or one list per tier with an empty first list. Every layer
-    // group that shares a pool group at that level must be listed together. Meant for a low GPU level that only
-    // some layer groups are read at; the sizing of every other level is not affected.
-    std::vector<std::vector<int>> levelSkippedLayerGroups;
-
-    // Policy for redistributing physical quota between cache levels after construction.
-    // Currently only LevelQuotaPolicy::kFixed is supported; explicit per-level resize remains available.
-    LevelQuotaPolicy levelQuotaPolicy = LevelQuotaPolicy::kFixed;
+    // Declarative multi-level cache configuration (virtualLevels.h), aligned 1-to-1 with cacheTiers.
+    // Empty (default) preserves legacy KVCM2 tier behavior. When non-empty: level 0 is native format
+    // (codecIndex=nullopt); deeper levels declare codecIndex, evict/transfer/restore routes, and skipGroups.
+    std::vector<CacheLevelConfig> levels;
 
     bool enableSwaScratchReuse() const noexcept
     {

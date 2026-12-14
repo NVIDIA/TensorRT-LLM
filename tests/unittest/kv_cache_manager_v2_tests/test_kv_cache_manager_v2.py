@@ -41,14 +41,13 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         DEFAULT_BEAM_INDEX,
         DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY,
         GPU_LEVEL,
-        NATIVE_FORMAT,
         AttentionLayerConfig,
         Batch,
         BatchDesc,
-        BlockTransferStatus,
         BufferConfig,
         BufferId,
         CacheLevel,
+        CacheLevelConfig,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -80,7 +79,6 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
-        TransitionKind,
         _introspection,
         _KVCache,
         gen_multimodal_cache_key_tokens,
@@ -109,14 +107,13 @@ else:
         DEFAULT_BEAM_INDEX,
         DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY,
         GPU_LEVEL,
-        NATIVE_FORMAT,
         AttentionLayerConfig,
         Batch,
         BatchDesc,
-        BlockTransferStatus,
         BufferConfig,
         BufferId,
         CacheLevel,
+        CacheLevelConfig,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -148,7 +145,6 @@ else:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
-        TransitionKind,
         _introspection,
         _KVCache,
         gen_multimodal_cache_key_tokens,
@@ -7482,9 +7478,12 @@ class TestNoBatching(TestKVCacheManagerV2):
             max_util_for_resume=1.0,
         )
         if explicit_high:
-            config.level_formats = [NATIVE_FORMAT, NATIVE_FORMAT]
+            config.levels = [
+                CacheLevelConfig(evict=[1]),
+                CacheLevelConfig(restore=[0]),
+            ]
         self.manager = KVCacheManager(config)
-        self.assertEqual(self.manager.has_virtual_levels, explicit_high)
+        self.assertEqual(bool(self.manager.init_config.levels), explicit_high)
         prompt = list(range(12))
         with TemporaryCudaStream([]) as stream:
             handle = cast(CudaStream, stream.handle)
@@ -7497,11 +7496,18 @@ class TestNoBatching(TestKVCacheManagerV2):
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [1, 1, 1])
                 self.assertTrue(reader.resume(handle))
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [0, 0, 0])
-        self.assertEqual(self.manager.conversion_pages()["DECODE"], 3 if explicit_high else 0)
-        self.assertEqual(self.manager.conversion_pages(0), self.manager.conversion_pages())
-        self.assertEqual(bool(self.manager.get_level_counters()["moved"]), explicit_high)
+        self.assertEqual(
+            _introspection.get_conversion_pages(self.manager)["DECODE"], 3 if explicit_high else 0
+        )
+        self.assertEqual(
+            _introspection.get_conversion_pages(self.manager, 0),
+            _introspection.get_conversion_pages(self.manager),
+        )
+        self.assertEqual(
+            bool(_introspection.get_level_counters(self.manager)["moved"]), explicit_high
+        )
         with self.assertRaises(IndexError):
-            self.manager.conversion_pages(1)
+            _introspection.get_conversion_pages(self.manager, 1)
 
     def test_commit_recomputed_suffix_with_full_read_in_place_pool(self) -> None:
         page_bytes = 1 << 20
@@ -7517,8 +7523,11 @@ class TestNoBatching(TestKVCacheManagerV2):
                 GpuCacheTierConfig(quota=4 * page_bytes),
                 HostCacheTierConfig(quota=16 * page_bytes),
             ],
-            level_formats=[NATIVE_FORMAT, 1, 1],
-            transition_cells=[(0, 1, TransitionKind.BOTH), (0, 2, TransitionKind.ALGORITHM)],
+            levels=[
+                CacheLevelConfig(evict=[1], transfer=[1, 2]),
+                CacheLevelConfig(codec_index=0, evict=[2]),
+                CacheLevelConfig(codec_index=0, restore=[1]),
+            ],
             max_util_for_resume=1.0,
         )
         codec = _introspection.create_test_padding_cold_page_codec({0: 2 * page_bytes})
@@ -7534,7 +7543,7 @@ class TestNoBatching(TestKVCacheManagerV2):
             first.suspend()
             self.assertEqual(
                 self.manager.transfer_blocks([first], [[0, 1, 2]], 2),
-                [[BlockTransferStatus.MOVED] * 3],
+                [([0, 1, 2], False)],
             )
             # The prefix pins both low slots. Publish the recomputed suffix from its existing hot slot.
             with closing(self.manager.create_kv_cache(ReuseScope(), prompt[:8])) as reader:

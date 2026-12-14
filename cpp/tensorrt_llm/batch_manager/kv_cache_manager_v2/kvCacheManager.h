@@ -135,25 +135,23 @@ class Batch;
 // KvCacheManager — top-level KV cache manager.
 // Mirrors Python's KVCacheManager.
 // ---------------------------------------------------------------------------
-//! Dry-run summary of a configuration's virtual levels computed without allocating any storage.
-struct VirtualLevelLayout
+//! Dry-run per-layer-group layout summary computed without allocating cache pools.
+struct LayerGroupLayout
 {
-    //! Per layer group: whether pages are read in place at any compressed GPU level.
-    std::vector<bool> readInPlace;
-    //! Per layer group: whether the group is full-history attention (not sliding-window or recurrent state).
-    std::vector<bool> fullHistory;
-    //! Per layer group: page size in bytes at level 0 (sum across all pools in its pool group).
-    std::vector<size_t> nativePageBytes;
-    //! Per layer group: pool group index used at native-format levels below level 0.
-    std::vector<int> nativePoolGroups;
-    //! Per level: default eviction successor level, or nullopt when there is no default successor.
-    std::vector<std::optional<int>> evictionSuccessors;
-    //! Single N x N transition matrix for the manager, indexed as transitionMatrix[srcLevel][dstLevel].
-    std::vector<std::vector<TransitionKind>> transitionMatrix;
+    //! Whether pages of this layer group are read in place at any compressed GPU level.
+    bool readInPlace = false;
+    //! Whether this layer group is full-history attention (not sliding-window or recurrent state).
+    bool fullHistory = false;
+    //! Page size in bytes at level 0 (sum across all pools in its pool group).
+    size_t nativePageBytes = 0;
+    //! Pool group index used at native-format levels below level 0.
+    int nativePoolGroup = 0;
+
+    bool operator==(LayerGroupLayout const&) const = default;
 };
 
-//! Computes the VirtualLevelLayout for `config` after validating it (does not allocate cache pools).
-[[nodiscard]] VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config);
+//! Computes per-layer-group layout facts for `config` after validating it (does not allocate cache pools).
+[[nodiscard]] std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config);
 
 class KvCacheManager : public std::enable_shared_from_this<KvCacheManager>
 {
