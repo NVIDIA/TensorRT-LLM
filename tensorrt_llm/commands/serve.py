@@ -1780,10 +1780,14 @@ def serve(
                 f"{env_name} must be a finite number greater than 0")
         return value
 
-    _parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT",
-                              envs.TLLM_ENGINE_READY_TIMEOUT)
-    _parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT",
-                              envs.TLLM_ENGINE_CONTROL_TIMEOUT)
+    engine_timeouts = {
+        "TLLM_ENGINE_READY_TIMEOUT":
+        _parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT",
+                                  envs.TLLM_ENGINE_READY_TIMEOUT),
+        "TLLM_ENGINE_CONTROL_TIMEOUT":
+        _parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT",
+                                  envs.TLLM_ENGINE_CONTROL_TIMEOUT),
+    }
     if engine_endpoint is not None:
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
@@ -2028,7 +2032,8 @@ def serve(
                                  param_hint="--media_io_kwargs") from error
 
     def _serve_llm():
-        # Remote engine paths never build an LLM, so they are not an LLM startup.
+        # Remote frontends construct an LLM client but start no local
+        # inference engine to count in startup telemetry.
         if engine_endpoint is None:
             try:
                 from tensorrt_llm.usage.usage_lib import _mark_llm_startup
@@ -2058,27 +2063,17 @@ def serve(
                 raise click.UsageError(
                     f"{prefix} in the process environment and does not allow "
                     "env_overrides to change it.")
-            for timeout_env, raw_proc in (
-                ("TLLM_ENGINE_READY_TIMEOUT", envs.TLLM_ENGINE_READY_TIMEOUT),
-                ("TLLM_ENGINE_CONTROL_TIMEOUT",
-                 envs.TLLM_ENGINE_CONTROL_TIMEOUT),
-            ):
+            for timeout_env, timeout in engine_timeouts.items():
                 if timeout_env not in env_overrides:
                     continue
                 override_raw = env_overrides[timeout_env]
-                override_str = ("" if override_raw is None else
-                                str(override_raw).strip())
-                same_timeout = False
-                if raw_proc is not None:
-                    proc_str = raw_proc.strip()
-                    if override_str == proc_str:
-                        same_timeout = True
-                    else:
-                        try:
-                            same_timeout = (
-                                float(override_str) == float(proc_str))
-                        except ValueError:
-                            same_timeout = False
+                override = ("" if override_raw is None else
+                            str(override_raw).strip())
+                try:
+                    same_timeout = (timeout is not None
+                                    and float(override) == timeout)
+                except ValueError:
+                    same_timeout = False
                 if not same_timeout:
                     raise click.UsageError(
                         f"{timeout_env} must be set in the process environment "
@@ -2390,10 +2385,6 @@ def serve(
                         subagent_affinity_auth_key=internal_disagg_auth_key)
         else:
             if engine_endpoint is not None:
-                if disagg_cluster_config is not None or server_role is not None:
-                    raise click.UsageError(
-                        "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                        "do not set disagg_cluster or --server_role")
                 try:
                     import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
                 except ImportError as error:
@@ -2402,7 +2393,7 @@ def serve(
                         "Restore its runtime with `python -m pip install "
                         "\"grpcio>=1.73.1,<2\" "
                         "\"grpcio-health-checking>=1.73.1,<1.82\" "
-                        "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                        "\"protobuf>=6.33.6,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
                     ) from error
             # Default: launch OpenAI HTTP server
             launch_server(

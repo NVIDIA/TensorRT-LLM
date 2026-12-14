@@ -255,6 +255,10 @@ def _priming_backend(trace, route, fail_at=None):
         _parent_graph_bucket=16,
         ep_size=1,
         ep_rank=0,
+        tactic_autotune=False,
+        _slot_of_expert=None,
+        _adaptive_router_buckets=set(),
+        layer_load_balancer=None,
         _adaptive_route_launch=route,
         _acquire_buffers=lambda **kwargs: SimpleNamespace(
             topk_idx_local=torch.zeros((0, 2), dtype=torch.int32),

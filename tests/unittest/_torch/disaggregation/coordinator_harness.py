@@ -85,6 +85,8 @@ class CoordinatorHarness:
     harness instead, and that object then defines those sizes.
     """
 
+    taken_fences: list[int]
+
     def __init__(
         self,
         *,

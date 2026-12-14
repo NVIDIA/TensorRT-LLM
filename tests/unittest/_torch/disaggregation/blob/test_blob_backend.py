@@ -288,6 +288,7 @@ def three_rows(store: MemoryStore, objects_in_store: bool, **options) -> Endpoin
 def test_a_row_fault_stops_a_fetch(store: MemoryStore) -> None:
     reader = three_rows(store, objects_in_store=True, controlled=True)
     driver = reader.driver.inner
+    assert isinstance(driver, MemoryDriver)
     attempt = reader.backend.fetch(reader.view("A", "B", "C"), None)
     op_a, op_b, op_c = (reader.op(name) for name in "ABC")
     driver.fail(op_a, "row lost")
@@ -308,6 +309,7 @@ def test_a_row_fault_stops_a_fetch(store: MemoryStore) -> None:
 def test_a_row_fault_leaves_the_rest_of_a_publish_to_go_on(store: MemoryStore) -> None:
     writer = three_rows(store, objects_in_store=False, controlled=True)
     driver = writer.driver.inner
+    assert isinstance(driver, MemoryDriver)
     attempt = writer.backend.publish(writer.view("A", "B", "C"), None)
     op_a, op_b, op_c = (writer.op(name) for name in "ABC")
     driver.fail(op_a, "row lost")
@@ -1245,7 +1247,7 @@ def test_shutdown_returns_once_every_open_attempt_has_an_unprovable_call(
     driver.end_access(op_c)
     shutter.join(PROMPT_S)
     assert labels == [frozenset({never_quiesces.label, "region:0"})]
-    assert other.quiesced() and not op_b.access_ended
+    assert other.quiesced() and not driver.access_ended(op_b)
     started = time.monotonic()
     assert reader.backend.shutdown(WAIT_S) == frozenset({never_quiesces.label, "region:0"})
     assert time.monotonic() - started < PROMPT_S

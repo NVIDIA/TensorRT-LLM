@@ -73,7 +73,8 @@ add_th_common_family(
   trtllmGenQKVProcessOp.cpp
   csa2SparseContextOp.cpp
   csa2SparseDecodeOp.cpp
-  csa2IndexerOp.cpp)
+  csa2IndexerOp.cpp
+  csa2Sm103Op.cpp)
 target_include_directories(th_common_attention
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
 # pagedFp8ContextFmhaOp.cpp includes the trtllm-gen FMHA runner headers (see
@@ -202,6 +203,8 @@ add_library(
   $<TARGET_OBJECTS:th_common_visual_gen>
   $<TARGET_OBJECTS:th_common_decoding>)
 tllm_localize_cutlass_runtime_helpers(th_common)
+include(tllm_cubin_archive)
+tllm_configure_cubin_lrodata_layout(th_common)
 set_property(TARGET th_common PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_target_properties(th_common PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED
                                                            ON)

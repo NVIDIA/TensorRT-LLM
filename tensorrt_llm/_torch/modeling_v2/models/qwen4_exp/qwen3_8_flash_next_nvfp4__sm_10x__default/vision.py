@@ -17,6 +17,7 @@ graph: the tower is eager and reads the request's grid on the host.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import NamedTuple
 
@@ -280,7 +281,7 @@ def _rope_tables(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The 2-D rotary's per-row fp32 `cos` / `sin`, `[rows, head_dim // 2]` each and
     contiguous: the height angles, then the width angles, as `vision_rope_2d_packed_qk`
-    takes them. Built once per tower call and shared by every block.
+    takes them. Shared by every block and kept per grid by `_cached_rope_tables`.
 
     Each axis owns half of the `head_dim // 2` rotation pairs. The angles are formed in
     fp64 and rounded once to fp32: the largest is `(side - 1)` radians, and fp32 throughout
@@ -290,6 +291,28 @@ def _rope_tables(
     pos = _merge_order_positions(grid, merge).to(torch.float64)
     angles = (pos[:, :, None] * inv_freq).flatten(1).to(device=device, dtype=torch.float32)
     return angles.cos().contiguous(), angles.sin().contiguous()
+
+
+#: Grids whose rotary tables `_cached_rope_tables` keeps; an entry is at most 9 MiB (`cos` and
+#: `sin` of `VISION_CALL_MAX_PATCHES` rows).
+_ROPE_TABLES_CACHE_SIZE = 16
+
+
+@functools.lru_cache(maxsize=_ROPE_TABLES_CACHE_SIZE)
+def _cached_rope_tables(
+    grid: tuple[tuple[int, int, int], ...],
+    merge: int,
+    theta: float,
+    head_dim: int,
+    device: torch.device,
+    stream: torch.cuda.Stream | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_rope_tables` of the most recent grids, which repeat across requests; the tower only
+    reads them.
+
+    `stream` only keys the cache: each table is read on the stream it was allocated on, so the
+    caching allocator reuses its memory after eviction only behind those reads."""
+    return _rope_tables(grid, merge, theta, head_dim, device)
 
 
 class VisionTower:
@@ -403,7 +426,14 @@ class VisionTower:
         if self._ws is None:
             self._ws = torch.empty([0], dtype=torch.int8, device=dev)
         # The rotary's angles, once for all blocks.
-        cos, sin = _rope_tables(grid, self.merge, VISION_ROPE_THETA, self.head_dim, dev)
+        cos, sin = _cached_rope_tables(
+            tuple(grid),
+            self.merge,
+            VISION_ROPE_THETA,
+            self.head_dim,
+            dev,
+            torch.cuda.current_stream(dev),
+        )
 
         # ---- patch embedding + absolute position ----------------------------
         V = self._w

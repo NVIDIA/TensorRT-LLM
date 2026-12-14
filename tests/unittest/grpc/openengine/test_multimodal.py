@@ -132,6 +132,8 @@ class _ImageInputProcessor(BaseMultimodalInputProcessor):
 class _AudioInputProcessor:
     """Registered processor that does not use BaseMultimodalInputProcessor."""
 
+    supports_token_ids_input: bool
+
     _registered_model_type = _ImageConfig.model_type
     supported_modalities = frozenset({"image", "video", "audio"})
 
@@ -193,6 +195,8 @@ class _ResultHandle:
 
 
 class _ImageLlm:
+    _executor: SimpleNamespace
+
     def __init__(self, input_processor, config) -> None:
         self.input_processor = input_processor
         self._hf_model_config = config
