@@ -7,6 +7,11 @@ import torch
 
 from tensorrt_llm._torch.modules.qwen4_exp.hyper_connection import Qwen4ExpHyperConnection
 from tensorrt_llm._torch.modules.qwen4_exp.hyper_connection_kernels import (
+    _hc_combine_kernel,
+    _hc_combine_norm_kernel,
+    _hc_gate_mix_kernel,
+    _hc_moe_finalize_combine_norm_kernel,
+    _hc_silu_kernel,
     hc_combine_norm,
     hc_moe_finalize_combine_norm,
 )
@@ -424,3 +429,160 @@ def test_deferred_moe_finalize_matches_staged_combine_norm_and_graph(
             eps,
             hc_count,
         )
+
+
+def test_qwen4_exp_hc_kernels_int64_row_offsets():
+    """Verify all five Qwen4-Exp HC Triton kernels avoid int32 row-offset wrap at >= 2^31."""
+    if not torch.cuda.is_available():
+        pytest.skip("Qwen4-Exp HC Triton kernels require CUDA")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 10 * (1 << 30):
+        pytest.skip("Need >= 10 GiB free CUDA memory for >= 2^31 element offset test")
+
+    half_elems = 1 << 31
+    stride_row = 1 << 30
+    hidden_size = 64
+    hc_count = 4
+    width = hidden_size * hc_count
+    # Place base at slab[2^31:] so an int32 wrap of 2 * 2^30 -> -2^31 hits slab[0:width]
+    # instead of faulting, while the true int64 offset hits slab[2^32:2^32 + width].
+    slab = torch.empty(2 * half_elems + 512, dtype=torch.bfloat16, device="cuda")
+    try:
+        view = torch.as_strided(slab[half_elems:], (3, width), (stride_row, 1))
+        slab[:width].fill_(7.0)
+        for row_idx in range(3):
+            offset = half_elems + row_idx * stride_row
+            slab[offset : offset + width].fill_(2.0)
+
+        # 1. _hc_silu_kernel (input at >= 2^31, then output at >= 2^31)
+        out_w = torch.empty((3, width), dtype=torch.bfloat16, device="cuda")
+        _hc_silu_kernel[(3,)](
+            view,
+            out_w,
+            stride_row,
+            out_w.stride(0),
+            width=width,
+            hc_count=hc_count,
+            block_size=width,
+            launch_with_pdl=False,
+        )
+        torch.testing.assert_close(out_w[2], out_w[0], rtol=0.0, atol=0.0)
+
+        compact_in = torch.full((3, width), 2.0, dtype=torch.bfloat16, device="cuda")
+        _hc_silu_kernel[(3,)](
+            compact_in,
+            view,
+            compact_in.stride(0),
+            stride_row,
+            width=width,
+            hc_count=hc_count,
+            block_size=width,
+            launch_with_pdl=False,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(
+            slab[2 * half_elems : 2 * half_elems + width], out_w[0], rtol=0.0, atol=0.0
+        )
+
+        # Reset valid rows to 2.0 for remaining kernels.
+        for row_idx in range(3):
+            offset = half_elems + row_idx * stride_row
+            slab[offset : offset + width].fill_(2.0)
+
+        # 2. _hc_gate_mix_kernel
+        gate = torch.zeros((3, width), dtype=torch.bfloat16, device="cuda")
+        out_h = torch.empty((3, hidden_size), dtype=torch.bfloat16, device="cuda")
+        _hc_gate_mix_kernel[(3, 1)](
+            view,
+            gate,
+            out_h,
+            stride_row,
+            gate.stride(0),
+            out_h.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            block_size=hidden_size,
+            launch_with_pdl=False,
+        )
+        torch.testing.assert_close(out_h[2], out_h[0], rtol=0.0, atol=0.0)
+
+        # 3. _hc_combine_kernel
+        block = torch.ones((3, hidden_size), dtype=torch.bfloat16, device="cuda")
+        inj = torch.zeros((3, hc_count), dtype=torch.bfloat16, device="cuda")
+        _hc_combine_kernel[(3, 1)](
+            view,
+            block,
+            inj,
+            out_w,
+            stride_row,
+            block.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            block_size=hidden_size,
+            launch_with_pdl=False,
+        )
+        torch.testing.assert_close(out_w[2], out_w[0], rtol=0.0, atol=0.0)
+
+        # 4. _hc_combine_norm_kernel
+        weight = torch.zeros((width,), dtype=torch.bfloat16, device="cuda")
+        normed_w = torch.empty((3, width), dtype=torch.bfloat16, device="cuda")
+        _hc_combine_norm_kernel[(3, hc_count)](
+            view,
+            block,
+            inj,
+            weight,
+            out_w,
+            normed_w,
+            stride_row,
+            block.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            normed_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        torch.testing.assert_close(out_w[2], out_w[0], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(normed_w[2], normed_w[0], rtol=0.0, atol=0.0)
+
+        # 5. _hc_moe_finalize_combine_norm_kernel
+        shared_out = torch.ones((3, hidden_size), dtype=torch.bfloat16, device="cuda")
+        shared_gate = torch.zeros((3, 1), dtype=torch.bfloat16, device="cuda")
+        _hc_moe_finalize_combine_norm_kernel[(3, hc_count)](
+            view,
+            block,
+            shared_out,
+            shared_gate,
+            inj,
+            weight,
+            out_w,
+            normed_w,
+            stride_row,
+            block.stride(0),
+            shared_out.stride(0),
+            shared_gate.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            normed_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(out_w[2], out_w[0], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(normed_w[2], normed_w[0], rtol=0.0, atol=0.0)
+    finally:
+        del slab
+        torch.cuda.empty_cache()
