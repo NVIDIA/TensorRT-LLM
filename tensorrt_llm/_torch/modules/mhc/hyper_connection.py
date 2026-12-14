@@ -6,6 +6,7 @@
 import functools
 import os
 from dataclasses import dataclass
+from types import ModuleType
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
 if TYPE_CHECKING:
@@ -662,6 +663,26 @@ class mHC(nn.Module):
             layer_input.view(*outer_shape, self.hidden_size),
         )
 
+    def _tc_kernel(self, num_tokens: int) -> ModuleType:
+        """Select the same tcgen05 specialization for capture readiness and launch."""
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+        if (
+            not self.replicated
+            and TC_MIN_ROWS <= num_tokens <= 2048
+            and self.mult == 4
+            and self.fn.dtype == torch.float32
+            and self.fn.is_cuda
+            and self.fn.device.index == torch.cuda.current_device()
+            and torch.cuda.get_device_capability() == (10, 3)
+            and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+        ):
+            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+            if v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size):
+                return v2
+        return tc
+
     def coefficient_kernel_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` can run the CuTe DSL coefficient kernel of
         ``num_tokens`` rows now."""
@@ -674,8 +695,7 @@ class mHC(nn.Module):
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
-
+                tc = self._tc_kernel(num_tokens)
                 return not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters)
             if num_tokens > MMA_SYNC_MAX_TOKENS:
                 return False
@@ -847,8 +867,7 @@ class mHC(nn.Module):
         # Without the tcgen05 weight (another architecture or hidden size) these rows take the
         # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
         if self.tc_rows(m):
-            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
-
+            tc = self._tc_kernel(m)
             pre, post, comb = tc.mhc_coefficients_tc(
                 residual.view(m, n, self.hidden_size),
                 self._tc_weight,

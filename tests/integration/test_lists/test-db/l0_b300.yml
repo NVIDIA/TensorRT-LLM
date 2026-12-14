@@ -74,6 +74,7 @@ l0_b300:
   - unittest/_torch/disaggregation
   # ------------- modules (non-MoE) ---------------
   - unittest/_torch/modules/test_top_k.py
+  - unittest/_torch/modules/test_mhc.py::test_sm103_mhc_coef_v2
   - unittest/_torch/modules/test_qwen4_exp_hyper_connection.py
   - unittest/_torch/modules/test_qwen4_exp_ple.py
   - unittest/_torch/modules/test_qwen4_exp_ple_kernels.py

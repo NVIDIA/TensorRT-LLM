@@ -4074,6 +4074,74 @@ def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch):
 
 
 @requires_cuda
+def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both grids and changed-input graph replay must preserve every FP32 coefficient."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("tcgen05 mHC V2 targets SM103")
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+    # Nine tiles need 36 work items, so only the smaller grid loops. The last warp is partial.
+    m = 1025
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
+    assert module._tc_kernel(m) is v2
+    assert module._tc_kernel(2049) is tc
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
+        assert module._tc_kernel(m) is tc
+    with monkeypatch.context() as guard:
+        guard.setattr(module, "replicated", True)
+        assert module._tc_kernel(m) is tc
+    assert module.coefficient_kernel_ready(m)
+    assert module._tc_weight is not None and module._tc_counters is not None
+    residual = _residual(m, V41_REAL_HIDDEN_SIZE)
+    args = (
+        residual,
+        module._tc_weight,
+        module.scale,
+        module.base,
+        module.norm_eps,
+        module.eps,
+        module.sinkhorn_eps,
+        module.post_mult_value,
+        module.sinkhorn_iters,
+        module._tc_counters,
+    )
+    expected = tc.mhc_coefficients_tc(*args)
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+        torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
+    for cap, deferred in ((32, False), (64, False), (64, True)):
+        actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
+        for got, want in zip(actual, expected):
+            assert torch.equal(got, want)
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    with autotune(skip_dynamic_tuning_buckets=True):
+        module.lagged_coefficients(residual)
+    entries = tuner.profiling_cache.get_specific_custom_op("mhc_coef_tc_v2::max_ctas")
+    assert entries and all(tactic in (32, 64) for _, tactic, _ in entries.values())
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert module.coefficient_kernel_ready(m)
+        outputs = module.lagged_coefficients(residual, release_after_wait=True)
+    for _ in range(2):
+        residual.normal_()
+        graph.replay()
+        for got, want in zip(outputs, tc.mhc_coefficients_tc(*args)):
+            assert torch.equal(got.view_as(want), want)
+        assert not module._tc_counters.any()
+
+
+@requires_cuda
 @pytest.mark.parametrize("num_tokens", [6, 12, 24, 48, 96, 128])
 def test_sm103_mhc_coef_exact_and_cuda_graph(num_tokens: int):
     """SM103 cluster mHC coefficient kernel matches FP64 reference, stays ready in CG & replays."""
