@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import bisect
 import enum
 import os
 import time
@@ -33,7 +34,11 @@ from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    find_mm_aligned_boundary_above,
+    find_mm_aligned_boundary_below,
     get_draft_token_length,
+    get_mm_bidirectional_runs,
+    mm_boundary_splits_run,
     rewind_context_after_cache_drop,
 )
 from . import ctx_decoder_batch
@@ -2675,17 +2680,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = min(chunk_size, sizing_budget)
         oop_gate_budget_chunk = chunk_size
 
-        # Round down to chunk_unit_size boundary only when not hitting the end
-        # or a checkpoint.
-        if chunk_size < budget_context_remaining and not (
-            force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
-        ):
-            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
-
         if pregrown > 0:
             if chunk_size < pregrown:
                 return ScheduleAction.SKIP, 0, False
             chunk_size = pregrown
+        elif chunk_size < budget_context_remaining and not (
+            force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
+        ):
+            # Round down to chunk_unit_size boundary only when not hitting the end
+            # or a checkpoint.
+            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
 
         if chunk_size <= 0:
             # Out of token budget rather than out of pages, so releasing pages
@@ -2969,13 +2973,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # exists as a Mock (truthy) and `.get` returns another Mock (also
         # truthy). Require an actual dict — that's also what the input
         # processor writes in inputs/registry.py.
-        mm_data = getattr(req, "py_multimodal_data", None)
-        if not isinstance(mm_data, dict):
-            return chunk_size
-        if not mm_data.get("mm_bidirectional_blocks", False):
-            return chunk_size
-        cumsum = mm_data.get("multimodal_embed_mask_cumsum")
-        if cumsum is None:
+        runs = get_mm_bidirectional_runs(req)
+        if not runs:
             return chunk_size
 
         unit_size = self.chunk_unit_size
@@ -2985,55 +2984,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         if end_abs >= prompt_len or end_abs <= 0:
             return chunk_size
 
-        # Cumsum is INCLUSIVE [P] (length prompt_len) with
-        # cumsum[i] = sum(mask[0..i]). So mask[i] = cumsum[i]-cumsum[i-1] for
-        # i>=1, and mask[0] = cumsum[0]. Aligned with inputs/registry.py
-        # (``embed_mask.cumsum(0)``) and MultimodalRuntimeData.
-        #
-        # Three-cumsum boundary-in-block detection: positions end_abs-1 and
-        # end_abs are both MM iff mask[end_abs-1]==1 AND mask[end_abs]==1.
-        # Gemma4's HF processor wraps every soft-token run with non-MM
-        # specials (boi/eoi/boa/eoa, embed_mask=0), so two consecutive
-        # embed_mask=1 positions always belong to the same block.
-        cs_prev = int(cumsum[end_abs - 1].item())
-        cs_cur = int(cumsum[end_abs].item())
-        if (cs_cur - cs_prev) != 1:
-            return chunk_size  # mask[end_abs] != 1
-        if end_abs == 1:
-            if cs_prev != 1:
-                return chunk_size  # mask[0] != 1
-        else:
-            if (cs_prev - int(cumsum[end_abs - 2].item())) != 1:
-                return chunk_size  # mask[end_abs - 1] != 1
+        run_idx = bisect.bisect_left(runs, (end_abs, -1)) - 1
+        if run_idx < 0 or not (runs[run_idx][0] < end_abs < runs[run_idx][1]):
+            return chunk_size
 
-        # --- compute block extent (forward + backward walks from end_abs) ---
-        # Forward walk: advance while position block_end_abs is MM
-        # (mask[block_end_abs] == cumsum[block_end_abs]-cumsum[block_end_abs-1]).
-        # Final block_end_abs is the first non-MM position (exclusive end),
-        # or prompt_len if the block extends through EOS.
-        # Backward walk uses ``> 0`` (not ``> lo``) so block_size below
-        # reflects the TRUE block size — important for the impossibility
-        # check, which must not be undercounted if a prior iteration somehow
-        # advanced into a block (would otherwise mask a real config error).
-        block_end_abs = end_abs
-        while block_end_abs < prompt_len:
-            if (int(cumsum[block_end_abs].item()) - int(cumsum[block_end_abs - 1].item())) != 1:
-                break
-            block_end_abs += 1
-
-        # Backward walk: decrement while position (block_start_abs - 1) is MM.
-        # Final block_start_abs is the first MM position (inclusive start),
-        # or 0 if the block extends to BOS.
-        block_start_abs = end_abs
-        while block_start_abs > 1:
-            if (
-                int(cumsum[block_start_abs - 1].item()) - int(cumsum[block_start_abs - 2].item())
-            ) != 1:
-                break
-            block_start_abs -= 1
-        # Position 0: mask[0] == cumsum[0]; no cumsum[-1] sentinel.
-        if block_start_abs == 1 and int(cumsum[0].item()) == 1:
-            block_start_abs = 0
+        block_start_abs, block_end_abs = runs[run_idx]
 
         # --- impossibility check ---
         # If the block itself exceeds max_context_length, no chunk size can
@@ -3049,28 +3004,17 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"livelock. Increase max_num_tokens to at least {block_size}."
             )
 
-        def _is_mm(pos: int) -> bool:
-            return (
-                int(cumsum[0].item()) == 1
-                if pos == 0
-                else (int(cumsum[pos].item()) - int(cumsum[pos - 1].item())) == 1
-            )
-
         # --- snap-up target ---
         # Round up to unit_size so setPrepopulatedPromptLen's downstream
         # floor() doesn't clip the extension back into the block.
         if unit_size > 0 and block_end_abs < prompt_len:
-            up_block_end = ((block_end_abs + unit_size - 1) // unit_size) * unit_size
+            initial_up_end = min(
+                ((block_end_abs + unit_size - 1) // unit_size) * unit_size, prompt_len
+            )
         else:
-            up_block_end = block_end_abs
-        up_block_end = min(up_block_end, prompt_len)
-        while 0 < up_block_end < prompt_len and _is_mm(up_block_end - 1) and _is_mm(up_block_end):
-            while up_block_end < prompt_len and _is_mm(up_block_end):
-                up_block_end += 1
-            if unit_size > 0 and up_block_end < prompt_len:
-                up_block_end = min(
-                    ((up_block_end + unit_size - 1) // unit_size) * unit_size, prompt_len
-                )
+            initial_up_end = min(block_end_abs, prompt_len)
+        up_crossed_mm = initial_up_end < prompt_len and mm_boundary_splits_run(runs, initial_up_end)
+        up_block_end = find_mm_aligned_boundary_above(runs, block_end_abs, prompt_len, unit_size)
         up_chunk_size = up_block_end - lo
 
         up_fits_budget = remaining_budget is None or up_chunk_size <= remaining_budget
@@ -3081,15 +3025,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # --- snap-down fallback ---
         # Round down to unit_size so the next chunk starts on a kv-block boundary.
-        if unit_size > 0:
-            down_block_start = (block_start_abs // unit_size) * unit_size
-        else:
-            down_block_start = block_start_abs
-        while down_block_start > lo and _is_mm(down_block_start - 1) and _is_mm(down_block_start):
-            while down_block_start > lo and _is_mm(down_block_start - 1):
-                down_block_start -= 1
-            if unit_size > 0:
-                down_block_start = (down_block_start // unit_size) * unit_size
+        down_block_start = find_mm_aligned_boundary_below(runs, block_start_abs, lo, unit_size)
 
         # Allow snap-up past a per-request cap only when snap-down would zero the chunk.
         up_fits_limit = limit is None or up_chunk_size <= limit or down_block_start <= lo
@@ -3102,25 +3038,75 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             return up_chunk_size
 
-        if down_block_start <= lo:
-            logger.warning(
-                "req %s: MM block at chunk left edge "
-                "(lo=%s, block=[%s, %s)); snap-up does not fit "
-                "(up_size=%s, budget=%s, max_ctx=%s, ctx_rem=%s) and "
-                "snap-down would zero the chunk. Deferring request to next "
-                "iteration to preserve bidirectional MM attention.",
-                req.py_request_id,
-                lo,
-                block_start_abs,
-                block_end_abs,
-                up_chunk_size,
-                remaining_budget,
-                self.max_context_length,
-                context_remaining,
-            )
-            return 0
+        if down_block_start > lo:
+            return down_block_start - lo
 
-        return down_block_start - lo
+        tpb = (
+            self.tokens_per_block
+            if isinstance(self.tokens_per_block, int) and self.tokens_per_block > 0
+            else 0
+        )
+        has_earlier_mm = run_idx > 0 and runs[run_idx - 1][1] > lo
+        next_run_start = runs[run_idx + 1][0] if run_idx + 1 < len(runs) else prompt_len
+        prev_run_end = runs[run_idx - 1][1] if run_idx > 0 else 0
+
+        exact_up_allowed = up_crossed_mm or not up_fits_max_ctx
+        exact_up_fits_max_ctx = False
+        if exact_up_allowed:
+            exact_up_end = block_end_abs
+            if 0 < tpb < unit_size and block_end_abs < prompt_len:
+                tpb_up = min(((block_end_abs + tpb - 1) // tpb) * tpb, prompt_len)
+                tpb_up_chunk = tpb_up - lo
+                if (
+                    block_end_abs < tpb_up <= next_run_start
+                    and (remaining_budget is None or tpb_up_chunk <= remaining_budget)
+                    and (self.max_context_length is None or tpb_up_chunk <= self.max_context_length)
+                    and tpb_up_chunk <= context_remaining
+                    and (limit is None or tpb_up_chunk <= limit or not has_earlier_mm)
+                ):
+                    exact_up_end = tpb_up
+            exact_up_chunk = exact_up_end - lo
+            exact_up_fits_budget = remaining_budget is None or exact_up_chunk <= remaining_budget
+            exact_up_fits_max_ctx = (
+                self.max_context_length is None or exact_up_chunk <= self.max_context_length
+            )
+            exact_up_fits_remaining = exact_up_chunk <= context_remaining
+            exact_up_fits_limit = limit is None or exact_up_chunk <= limit or not has_earlier_mm
+            if (
+                exact_up_fits_budget
+                and exact_up_fits_max_ctx
+                and exact_up_fits_remaining
+                and exact_up_fits_limit
+                and exact_up_chunk > chunk_size
+            ):
+                return exact_up_chunk
+
+        if block_start_abs > lo and (
+            has_earlier_mm or not (up_fits_max_ctx or exact_up_fits_max_ctx)
+        ):
+            exact_down_end = block_start_abs
+            if 0 < tpb < unit_size:
+                tpb_down = (block_start_abs // tpb) * tpb
+                if tpb_down > lo and tpb_down >= prev_run_end:
+                    exact_down_end = tpb_down
+            return exact_down_end - lo
+
+        logger.warning(
+            "req %s: MM block at chunk left edge "
+            "(lo=%s, block=[%s, %s)); snap-up does not fit "
+            "(up_size=%s, budget=%s, max_ctx=%s, ctx_rem=%s) and "
+            "snap-down would zero the chunk. Deferring request to next "
+            "iteration to preserve bidirectional MM attention.",
+            req.py_request_id,
+            lo,
+            block_start_abs,
+            block_end_abs,
+            up_chunk_size,
+            remaining_budget,
+            self.max_context_length,
+            context_remaining,
+        )
+        return 0
 
     @staticmethod
     def _get_optional_encoder_output_len(req: LlmRequest) -> Optional[int]:

@@ -3,6 +3,7 @@
 
 """Request schedulers used by the PyTorch executor."""
 
+import bisect
 import dataclasses
 import inspect
 from abc import ABC, abstractmethod
@@ -26,10 +27,14 @@ from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     MultimodalEncoderRequestState,
+    find_mm_aligned_boundary_below,
+    get_mm_bidirectional_runs,
     get_mm_context_chunk_start,
     get_mm_items_for_chunk,
+    get_mm_next_chunk_end,
     get_mm_pending_items,
     make_mm_encoder_transient_cache_key,
+    mm_boundary_splits_run,
     release_consumed_mm_items,
 )
 
@@ -1131,8 +1136,21 @@ class MultimodalScheduler(RequestScheduler):
             chunk.end,
         )
         aligned_end = (limit // unit_size) * unit_size
+        runs = get_mm_bidirectional_runs(request)
+        if runs:
+            aligned_end = find_mm_aligned_boundary_below(runs, limit, begin, unit_size)
+            if aligned_end <= begin and begin < limit:
+                exact_end = find_mm_aligned_boundary_below(runs, limit, begin, 1)
+                if exact_end > begin:
+                    run_idx = bisect.bisect_left(runs, (exact_end, -1)) - 1
+                    if run_idx >= 0 and runs[run_idx][1] > begin:
+                        aligned_end = exact_end
         snapshot_end = max(
-            (point for point in request.expect_snapshot_points if begin < point <= limit),
+            (
+                point
+                for point in request.expect_snapshot_points
+                if begin < point <= limit and not mm_boundary_splits_run(runs, point)
+            ),
             default=0,
         )
         return max(0, max(aligned_end, snapshot_end) - begin)
@@ -1278,7 +1296,7 @@ class MultimodalScheduler(RequestScheduler):
                 # A request that cannot run any chunk keeps the items of its
                 # smallest next chunk, so their outputs accumulate when they
                 # do not fit one encoder step together.
-                kept_end = begin + (request.context_chunk_size or self.context_chunk_unit_size or 0)
+                kept_end = get_mm_next_chunk_end(request, begin, self.context_chunk_unit_size or 0)
                 final_items = set(get_mm_items_for_chunk(request, begin, kept_end))
                 for item_idx in chunk_items:
                     if item_idx not in final_items:

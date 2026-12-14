@@ -2774,6 +2774,39 @@ def test_record_branch_snapshot_point(
     assert request.expect_snapshot_points == expected
 
 
+@pytest.mark.cpu_only
+def test_branch_and_waiter_snapshot_points_do_not_split_bidirectional_block() -> None:
+    manager = make_host_cache_manager()
+    manager._record_branch_snapshots = True
+    manager.tokens_per_block = 32
+    mask = torch.zeros(256, dtype=torch.int64)
+    mask[40:170] = 1
+    mask[172:240] = 1
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[0] * 256,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": mask.cumsum(0),
+    }
+    request.expect_snapshot_points = []
+    kv_cache = Mock(num_committed_tokens=0, capacity=0)
+    kv_cache._get_num_reusable_tokens_before_pruning.return_value = 172
+
+    manager._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=256)
+    assert request.expect_snapshot_points == [32]
+
+    request.expect_snapshot_points = []
+    assert manager._add_waiter_snapshot_point(request, 172) is False
+    assert request.expect_snapshot_points == []
+    assert manager._add_waiter_snapshot_point(request, 32) is True
+    assert request.expect_snapshot_points == [32]
+
+
 def test_generation_allocation_reserves_dynamic_width() -> None:
     request = LlmRequest(
         request_id=80,

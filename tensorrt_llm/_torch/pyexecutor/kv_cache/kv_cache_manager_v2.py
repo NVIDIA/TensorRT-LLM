@@ -151,7 +151,10 @@ from ..kv_cache_stats import (
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    find_mm_aligned_boundary_below,
     get_draft_token_length,
+    get_mm_bidirectional_runs,
+    mm_boundary_splits_run,
     rewind_context_after_cache_drop,
 )
 from ..resource_manager import (
@@ -7915,6 +7918,11 @@ class KVCacheManagerV2(BaseResourceManager):
         point = _swa_branch_snapshot_point(
             divergence, num_lookup_tokens, reused, req.prompt_len, self.tokens_per_block
         )
+        if point is not None:
+            runs = get_mm_bidirectional_runs(req)
+            if runs and mm_boundary_splits_run(runs, point):
+                clipped = find_mm_aligned_boundary_below(runs, point, reused, self.tokens_per_block)
+                point = clipped if clipped > reused else None
         # A fresh lookup replaces the point of an earlier lookup of this request.
         # Points requested by waiting requests (request_prefix_snapshot) may
         # already be in the list, so they are merged back in.
@@ -7985,6 +7993,9 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(owner.py_request_id)
         if kv_cache is not None:
             allocated_end = max(allocated_end, kv_cache.capacity - self._kv_alloc_extra_tokens)
+        runs = get_mm_bidirectional_runs(owner)
+        if runs and mm_boundary_splits_run(runs, point):
+            return False
         if not allocated_end < point < owner.prompt_len:
             return False
         if self._waiter_snapshot_points is None:

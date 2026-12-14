@@ -642,6 +642,155 @@ def test_scheduler_encodes_only_the_items_of_the_prompt_window(
     assert bound_items == [item_idx in expected_items for item_idx in range(2)]
 
 
+def test_scheduler_trim_before_unavailable_item_preserves_bidirectional_block():
+    scheduler = _scheduler(
+        max_batch_size=1,
+        max_num_tokens=1,
+        base_scheduler=_BaseScheduler(chunk_size=160),
+        context_chunk_unit_size=32,
+    )
+    request = make_mm_request(1, [1, 1], embedding_lengths=[100, 100], prompt_len=220)
+    mask = torch.zeros(220, dtype=torch.int64)
+    mask[6:106] = 1
+    mask[108:208] = 1
+    request.py_multimodal_data["mm_bidirectional_blocks"] = True
+    request.py_multimodal_data["multimodal_embed_mask_cumsum"] = mask.cumsum(0)
+
+    output = scheduler.schedule_request([request], set())
+
+    assert output.scheduled_mm_encoder_items == {1: [0]}
+    assert output.context_requests == [request]
+    assert request.context_chunk_size == 108
+
+
+def test_scheduler_trim_ignores_snapshot_point_splitting_bidirectional_block():
+    scheduler = _scheduler(
+        max_batch_size=1,
+        max_num_tokens=1,
+        base_scheduler=_BaseScheduler(chunk_size=192),
+        context_chunk_unit_size=32,
+    )
+    request = make_mm_request(1, [1, 1], embedding_lengths=[130, 50], prompt_len=240)
+    mask = torch.zeros(240, dtype=torch.int64)
+    mask[40:170] = 1
+    mask[172:222] = 1
+    request.py_multimodal_data["mm_bidirectional_blocks"] = True
+    request.py_multimodal_data["multimodal_embed_mask_cumsum"] = mask.cumsum(0)
+    request.expect_snapshot_points = [160]
+
+    output = scheduler.schedule_request([request], set())
+
+    assert output.context_requests == [request]
+    assert request.context_chunk_size == 32
+
+
+def test_admission_allows_single_bidirectional_item_budget_across_shared_unit():
+    request = make_mm_request(1, [1, 1], embedding_lengths=[100, 100], prompt_len=220)
+    mask = torch.zeros(220, dtype=torch.int64)
+    mask[6:106] = 1
+    mask[108:208] = 1
+    request.py_multimodal_data["mm_bidirectional_blocks"] = True
+    request.py_multimodal_data["multimodal_embed_mask_cumsum"] = mask.cumsum(0)
+
+    # Separate bidirectional runs sharing one 32-token unit can be consumed one at a time.
+    initialize_multimodal_encoder_request(
+        request,
+        max_num_tokens=4,
+        max_output_bytes=400,
+        bytes_per_encoder_embedding=4,
+        context_chunk_unit_size=32,
+    )
+
+    # Two items inside one contiguous bidirectional run still must fit together.
+    contiguous_mask = torch.zeros(220, dtype=torch.int64)
+    contiguous_mask[6:206] = 1
+    request.py_multimodal_data["multimodal_embed_mask_cumsum"] = contiguous_mask.cumsum(0)
+    with pytest.raises(ValueError, match="needs 800 bytes of resident encoder output"):
+        initialize_multimodal_encoder_request(
+            request,
+            max_num_tokens=4,
+            max_output_bytes=400,
+            bytes_per_encoder_embedding=4,
+            context_chunk_unit_size=32,
+        )
+
+
+def test_multi_item_bidirectional_run_accumulates_across_encoder_steps():
+    scheduler = _scheduler(
+        max_batch_size=1,
+        max_num_tokens=1,
+        base_scheduler=_BaseScheduler(chunk_size=320),
+        context_chunk_unit_size=32,
+        cache_capacity=300 * _BYTES_PER_ROW,
+    )
+    request = make_mm_request(1, [1, 1, 1], embedding_lengths=[100, 100, 100], prompt_len=320)
+    mask = torch.zeros(320, dtype=torch.int64)
+    mask[6:306] = 1
+    request.py_multimodal_data["mm_bidirectional_blocks"] = True
+    request.py_multimodal_data["multimodal_embed_mask_cumsum"] = mask.cumsum(0)
+
+    state = request.py_mm_encoder_state
+    assert state is not None
+    for expected_item in (0, 1):
+        output = scheduler.schedule_request([request], set())
+        assert output.scheduled_mm_encoder_items == {1: [expected_item]}
+        assert output.context_requests == []
+        key = state.item_cache_keys[expected_item]
+        assert key is not None
+        scheduler.encoder_cache.commit(key, torch.zeros(100, 1))
+        state.mark_cache_key_ready(key)
+
+    final_output = scheduler.schedule_request([request], set())
+    assert final_output.scheduled_mm_encoder_items == {1: [2]}
+    assert final_output.context_requests == [request]
+    assert request.context_chunk_size == 320
+
+    # A ready run followed by a multi-item run whose later item cannot fit in
+    # cache yet trims cleanly to the boundary between runs instead of stalling.
+    split_scheduler = _scheduler(
+        max_batch_size=2,
+        max_num_tokens=2,
+        base_scheduler=_BaseScheduler(chunk_size=None),
+        context_chunk_unit_size=32,
+        cache_capacity=200 * _BYTES_PER_ROW,
+    )
+    split_runs = [(6, 106), (108, 308)]
+    split_req = make_mm_request(2, [1, 1, 1], embedding_lengths=[100, 100, 100], prompt_len=320)
+    split_mask = torch.zeros(320, dtype=torch.int64)
+    for run_start, run_end in split_runs:
+        split_mask[run_start:run_end] = 1
+    split_req.py_multimodal_data["mm_bidirectional_blocks"] = True
+    split_req.py_multimodal_data["multimodal_embed_mask_cumsum"] = split_mask.cumsum(0)
+    initialize_multimodal_encoder_request(
+        split_req,
+        max_num_tokens=2,
+        max_output_bytes=200 * _BYTES_PER_ROW,
+        bytes_per_encoder_embedding=_BYTES_PER_ROW,
+        context_chunk_unit_size=32,
+    )
+    chunks = []
+    for _ in range(4):
+        if split_req.context_remaining_length <= 0:
+            break
+        step_out = split_scheduler.schedule_request([split_req], set())
+        split_state = split_req.py_mm_encoder_state
+        assert split_state is not None
+        for item_idx in (step_out.scheduled_mm_encoder_items or {}).get(2, []):
+            key = split_state.item_cache_keys[item_idx]
+            assert key is not None
+            split_scheduler.encoder_cache.commit(key, torch.zeros(100, 1))
+            split_state.mark_cache_key_ready(key)
+        assert step_out.context_requests == [split_req]
+        end_pos = split_req.context_current_position + split_req.context_chunk_size
+        for run_start, run_end in split_runs:
+            assert not (run_start < end_pos < run_end)
+        chunks.append(split_req.context_chunk_size)
+        split_req.move_to_next_context_chunk()
+        release_consumed_mm_items(split_req, split_scheduler.encoder_cache)
+    assert split_req.context_remaining_length == 0
+    assert chunks == [108, 212]
+
+
 def test_first_chunk_reclaims_an_output_another_request_is_consuming():
     # Each request holds the item at its chunk start and needs the next item
     # in the same chunk; with the cache full, neither could progress unless
@@ -1294,6 +1443,25 @@ def test_mm_admission_charges_next_chunk_after_context_advance() -> None:
 
     assert not admitted
     assert [item.id for item in waiting] == [2, 3]
+
+    # A multi-item bidirectional run whose first item is already ready still
+    # charges its remaining unready items beyond the first chunk unit.
+    bidir_active = make_mm_request(
+        10, [4, 4, 4], embedding_lengths=[100, 100, 100], ready=(0,), prompt_len=320
+    )
+    bidir_mask = torch.zeros(320, dtype=torch.int64)
+    bidir_mask[6:306] = 1
+    bidir_active.py_multimodal_data["mm_bidirectional_blocks"] = True
+    bidir_active.py_multimodal_data["multimodal_embed_mask_cumsum"] = bidir_mask.cumsum(0)
+    bidir_active.context_chunk_size = 0
+
+    bidir_waiting = FCFSWaitingQueue([_waiting_item(11, [4])])
+    bidir_executor = _executor_for_mm_admission([bidir_active], max_batch_size=1, max_num_tokens=8)
+    bidir_executor.scheduler.context_chunk_unit_size = 32
+
+    bidir_admitted, _ = bidir_executor._pop_from_waiting_queue(bidir_waiting, 1)
+    assert not bidir_admitted
+    assert [item.id for item in bidir_waiting] == [11]
 
 
 def test_mm_admission_passes_oversized_request_to_validation():
