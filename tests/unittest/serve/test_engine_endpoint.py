@@ -384,7 +384,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         _atomic_write_text(state_file, json.dumps(STATE))
 
     def _build_capabilities():
-        return pb.capabilities_pb2.Capabilities(
+        caps = pb.capabilities_pb2.Capabilities(
             model=pb.capabilities_pb2.ModelCapabilities(
                 engine_name="external-custom-engine",
                 engine_build="0.1",
@@ -429,6 +429,10 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
             guided=pb.capabilities_pb2.GuidedDecodingCapabilities(kinds=[]),
             metrics=pb.capabilities_pb2.MetricsCapabilities(perf=True, iteration_stats=True),
         )
+        tokenizer_eos = json.loads(sys.argv[5])
+        if tokenizer_eos:
+            caps.tokenizer.eos_token_ids.extend(tokenizer_eos)
+        return caps
 
     def _make_limits():
         return pb.session_pb2.SessionLimits(
@@ -799,7 +803,7 @@ def _make_minimal_model_dir(model_dir: Path) -> Path:
 
 @contextmanager
 def _spawn_external_custom_engine_proc(
-    tmp_path: Path, *, name_prefix: str = "engine"
+    tmp_path: Path, *, name_prefix: str = "engine", tokenizer_eos: tuple[int, ...] = ()
 ) -> Iterator[tuple[str, Path, subprocess.Popen[str]]]:
     script_path = tmp_path / f"external_custom_{name_prefix}.py"
     port_file = tmp_path / f"{name_prefix}.port"
@@ -815,6 +819,7 @@ def _spawn_external_custom_engine_proc(
             str(port_file),
             str(state_file),
             installed_pkg_root,
+            json.dumps(tokenizer_eos),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1611,7 +1616,13 @@ def test_llm_construction_via_env_endpoint_on_cpu(
         encoding="utf-8",
     )
 
-    with _spawn_external_custom_engine(tmp_path) as (endpoint, _state_file):
+    # An unresolved tokenizer source leaves the loaded generation config as the only
+    # local source of the second EOS in the engine fingerprint.
+    monkeypatch.setattr(_SimpleChatTokenizer, "name_or_path", str(tmp_path / "missing_tokenizer"))
+    (model_dir / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [2, 9]}), encoding="utf-8"
+    )
+    with _spawn_external_custom_engine_proc(tmp_path, tokenizer_eos=(2, 9)) as (endpoint, _, _proc):
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
         monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
         monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
@@ -1636,6 +1647,9 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             assert llm._hf_model_config is not None
             assert llm._hf_model_config.architectures == ["UnregisteredCustomEngineForCausalLM"]
             assert isinstance(llm._executor, GenerationExecutorGrpcProxy)
+            assert not llm._executor._verify_tokenizer_files
+            fingerprint = llm._executor.capabilities.capabilities.tokenizer
+            assert list(fingerprint.eos_token_ids) == [2, 9]
             assert llm._check_health() is True
             output = llm.generate(
                 "hi",

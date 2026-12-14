@@ -271,6 +271,7 @@ def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
     proxy = object.__new__(GenerationExecutorGrpcProxy)
     proxy._check_fingerprint = True
     proxy._verify_tokenizer_files = False
+    proxy._generation_eos_token_ids = ()
     proxy._tokenizer = tok
     proxy._hf_model_dir = str(tmp_path)
     proxy._tokenizer_dir = ""
@@ -287,6 +288,15 @@ def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
     caps_files_only.tokenizer.eos_token_ids.append(9)
     with pytest.raises(EngineStartupError, match="eos_token_ids"):
         proxy._verify_tokenizer_fingerprint()
+
+    # Combine the tokenizer's 2 with the cached generation EOS without probing either directory.
+    proxy._generation_eos_token_ids = (9,)
+    with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
+        proxy._verify_tokenizer_fingerprint()
+    proxy._generation_eos_token_ids = (7,)
+    with pytest.raises(EngineStartupError, match="eos_token_ids"):
+        proxy._verify_tokenizer_fingerprint()
+    proxy._generation_eos_token_ids = ()
     proxy._capabilities = CapabilityCache(caps_bad)
     with pytest.raises(EngineStartupError, match="vocab_size"):
         proxy._verify_tokenizer_fingerprint()

@@ -699,6 +699,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         want_iteration_stats: bool = False,
         check_tokenizer_fingerprint: bool = True,
         verify_tokenizer_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
         grpc_options: Sequence[tuple[str, object]] = (),
         wait_ready: bool = True,
         start_health_watcher: bool = True,
@@ -733,6 +734,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 CAP-02 fingerprint at startup and after each reconnect.
             verify_tokenizer_files: Include tokenizer file hashes in that comparison; when
                 False only vocab size and the EOS and BOS ids are compared.
+            generation_eos_token_ids: EOS IDs from the loaded generation config for fingerprint
+                checks when local tokenizer files are unavailable.
             grpc_options: Extra ``grpc.aio`` channel options.
             wait_ready: Block until the engine is ready before returning.
             start_health_watcher: Start the background health watch.
@@ -835,6 +838,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._want_iteration_stats = bool(want_iteration_stats)
         self._check_fingerprint = bool(check_tokenizer_fingerprint)
         self._verify_tokenizer_files = bool(verify_tokenizer_files)
+        self._generation_eos_token_ids = generation_eos_token_ids
         self._grpc_options: list[tuple[str, object]] = list(grpc_options)
         self._on_engine_lost = on_engine_lost
 
@@ -1061,6 +1065,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._hf_model_dir or None,
             tokenizer_dir=self._tokenizer_dir or None,
             verify_files=self._verify_tokenizer_files,
+            generation_eos_token_ids=self._generation_eos_token_ids,
         )
         return snapshot.tokenizer
 

@@ -2771,6 +2771,12 @@ class _TorchLLM(BaseLLM):
         # Create the standard executor for generate()/generate_async()
         # TODO: revisit gather_context_logits
         return_logits = self.args.gather_generation_logits
+        remote_kwargs: dict[str, tuple[int, ...]] = {}
+        if self._is_remote_engine_frontend and self._generation_config is not None:
+            eos = self._generation_config.eos_token_id
+            if eos is not None:
+                eos_ids = (eos, ) if isinstance(eos, int) else tuple(eos)
+                remote_kwargs["generation_eos_token_ids"] = eos_ids
         self._executor = self._executor_cls.create(
             model_world_size=self.args.parallel_config.world_size,
             mpi_session=self.mpi_session,
@@ -2786,7 +2792,8 @@ class _TorchLLM(BaseLLM):
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
             tokenizer_dir=self._tokenizer_dir,
-            llm_args=self.args)
+            llm_args=self.args,
+            **remote_kwargs)
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:
         """Validate that only arguments supported by the PyTorch backend are passed.

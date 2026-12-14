@@ -103,6 +103,7 @@ def compute_local_tokenizer_fingerprint(
     model_dir: str | os.PathLike[str] | None = None,
     *,
     tokenizer_dir: str | os.PathLike[str] | None = None,
+    generation_eos_token_ids: tuple[int, ...] = (),
 ) -> LocalTokenizerFingerprint:
     """Compute canonical CAP-02 tokenizer fingerprint from tokenizer, tokenizer_dir, and model_dir."""
     hf_tokenizer = getattr(tokenizer, "tokenizer", None)
@@ -138,6 +139,9 @@ def compute_local_tokenizer_fingerprint(
         cfg = json.loads(gen_cfg.read_text(encoding="utf-8"))
         if isinstance(cfg, dict):
             eos_ids.update(_token_ids(cfg.get("eos_token_id")))
+    elif generation_eos_token_ids:
+        # The frontend may already have loaded the generation config before connecting.
+        eos_ids.update(_token_ids(generation_eos_token_ids))
     if tok_root is not None:
         for name in FINGERPRINT_FILES:
             path = tok_root / name
@@ -428,11 +432,12 @@ class CapabilityCache:
         tokenizer_dir: str | os.PathLike[str] | None = None,
         strict: bool = True,
         verify_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
     ) -> list[FingerprintMismatch]:
         """Verify local tokenizer against CAP-02 TokenizerFingerprint.
 
-        With ``verify_files=False``, compare only in-memory fields without reading either
-        directory. Strict checks raise EngineStartupError on computation errors or mismatches.
+        With ``verify_files=False``, include the loaded generation config's EOS IDs without
+        reading either directory. Strict checks raise EngineStartupError on errors or mismatches.
         """
         caps = self._caps
         if not caps.HasField("tokenizer"):
@@ -450,6 +455,7 @@ class CapabilityCache:
                 tokenizer,
                 model_dir if verify_files else None,
                 tokenizer_dir=tokenizer_dir if verify_files else None,
+                generation_eos_token_ids=() if verify_files else generation_eos_token_ids,
             )
         except (NotImplementedError, OSError, TypeError, ValueError) as exc:
             if strict:
