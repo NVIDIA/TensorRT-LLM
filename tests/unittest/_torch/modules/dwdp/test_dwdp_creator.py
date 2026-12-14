@@ -223,12 +223,16 @@ def _create(
         return SimpleNamespace(
             try_prepare_estimation=lambda encoder_profile_scope=None: kv_cache == "estimated",
             release_encoder_profile_output=lambda: None,
+            # The serving phase is rebuilt: this test pins the DWDP hand-off, not in-place expansion.
+            can_reuse_kv_cache_manager_after_estimation=lambda _resources, _max_seq_len: False,
             build_managers=lambda _resources, estimating: log.append(
                 ("build_managers", estimating)
             ),
             # Ends the profiling phase, as KvCacheCreator.configure_kv_cache_capacity does.
             configure_kv_cache_capacity=lambda executor: executor.release_resources(),
             teardown_managers=lambda _resources: None,
+            # The startup rollback calls it first, so a failure reports its own error.
+            close_remote_donor=lambda _error=None: None,
         )
 
     def create_py_executor_instance(**kwargs: object) -> PyExecutor:
@@ -236,6 +240,7 @@ def _create(
         log.append(("executor", *given))
         executor = object.__new__(PyExecutor)  # with what the creator and _prime_dwdp read
         executor._metrics, executor.start_worker = {}, lambda: None
+        executor._resources_released = False
         executor.peft_cache_config = kwargs["peft_cache_config"]
         executor.dwdp_manager, executor.dense_dwdp_manager = given
 
@@ -243,12 +248,14 @@ def _create(
             """Log the managers ``PyExecutor.release_resources`` would exit."""
             log.append(("release", executor.dwdp_manager, executor.dense_dwdp_manager))
             executor.dwdp_manager = executor.dense_dwdp_manager = None
+            executor._resources_released = True
 
         def rebind_resources(resources: SimpleNamespace) -> None:
             """Bind the serving phase's managers, as ``_initialize_execution`` does."""
             log.append("rebind")
             executor.dwdp_manager = resources.dwdp_manager
             executor.dense_dwdp_manager = resources.dense_dwdp_manager
+            executor._resources_released = False
 
         executor.release_resources = release_resources
         executor.rebind_resources = rebind_resources

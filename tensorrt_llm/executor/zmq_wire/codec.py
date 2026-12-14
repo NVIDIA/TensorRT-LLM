@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Full bidirectional trtllm.engine.v1 (v1.1) codec for the ZeroMQ executor transport.
+"""Full bidirectional trtllm.engine.v1 (v1.2) codec for the ZeroMQ executor transport.
 
 Covers the feature families of aggregated serving:
   1. prompt_tokens, encoder_input_tokens, multimodal (MEDIA + PREPROCESSED + CAP-20 extensions
      + large tensors via INLINE / SHM / CUDA_IPC / BLOB_FETCH)
-  2. SamplingParams (all 23 optional/repeated/enum fields incl. use_beam_search, sparse logit_bias)
+  2. SamplingParams (including beam search, sparse logit_bias, watermarking and decoder prefix)
   3. StopParams (7 fields: max_tokens, min_tokens, end_id, pad_id, ignore_eos, sequences, bad_sequences)
   4. OutputOptions (logprobs, logprob_rank, prompt_logprobs, prompt_logprob_rank, tensors, metrics,
      return_expanded_prompt)
@@ -37,6 +37,7 @@ import datetime
 import enum
 import inspect
 import json
+import math
 import struct
 import sys
 import threading
@@ -692,6 +693,7 @@ class DecodedRequest:
     arrival_time_ns: Optional[int] = None
     # Raw protobuf message preserved for zero-loss inspection / digest computation
     raw_proto: Optional[ProtoMessage] = None
+    prompt_tail_omitted_tokens: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -707,6 +709,36 @@ class DecodedCancelBatch:
 # ============================================================================
 # Request Encoding Helpers
 # ============================================================================
+
+
+# The high bit of the client-to-worker SubmitBatch sub-tag marks a dense bias length
+# for a single IPC request. The protobuf payload retains only the non-zero biases.
+DENSE_BIAS_SIZE_SUB_TAG = 1 << 31
+
+
+def _is_sparse_embedding_bias(bias: object) -> bool:
+    return isinstance(bias, tuple) and (not bias or isinstance(bias[0], (tuple, list)))
+
+
+def dense_embedding_bias_size(sp: object) -> int | None:
+    """Return the original dense bias length for the IPC worker's vocabulary check."""
+    bias = getattr(sp, "embedding_bias", None)
+    if (
+        bias is None
+        or getattr(sp, "logit_bias", None) is not None
+        or _is_sparse_embedding_bias(bias)
+    ):
+        return None
+    shape = getattr(bias, "shape", None)
+    if shape is not None:
+        if len(shape) != 1:
+            raise ValueError(f"embedding_bias must be 1D, got shape {tuple(shape)}")
+        size = int(shape[0])
+    else:
+        size = len(bias)
+    if size >= DENSE_BIAS_SIZE_SUB_TAG:
+        raise ValueError("embedding_bias length exceeds the ZeroMQ request limit")
+    return size
 
 
 def _extract_logit_bias(sp: object) -> list[ProtoMessage]:
@@ -735,9 +767,7 @@ def _extract_logit_bias(sp: object) -> list[ProtoMessage]:
     # Sparse tuple form: tuple of (token_id, bias) pairs.
     # Preserve all entries (including bias == 0.0) so worker-side _validate_embedding_bias
     # still rejects out-of-range indices such as ((-1, 0.0),).
-    if isinstance(emb_bias, tuple) and (
-        len(emb_bias) == 0 or isinstance(emb_bias[0], (tuple, list))
-    ):
+    if _is_sparse_embedding_bias(emb_bias):
         for tid, bias in emb_bias:
             entries.append(pb.request_pb2.LogitBias(token_id=int(tid), bias=float(bias)))
         return entries
@@ -762,13 +792,17 @@ def _extract_logit_bias(sp: object) -> list[ProtoMessage]:
             raise ValueError("embedding_bias must be 1D, got nested sequence")
     for tid, bias in enumerate(vals):
         fval = float(bias)
+        if not math.isfinite(fval) or abs(fval) > float.fromhex("0x1.fffffep+127"):
+            raise ValueError("embedding_bias values must be finite float32 numbers")
         if fval != 0.0:
             entries.append(pb.request_pb2.LogitBias(token_id=tid, bias=fval))
     return entries
 
 
-def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> ProtoMessage:
-    """Encode SamplingParams (all 23 proto fields) into request_pb2.SamplingParams."""
+def _encode_sampling_params(
+    sp: object, msg: Optional[pb.request_pb2.SamplingParams] = None
+) -> pb.request_pb2.SamplingParams:
+    """Encode the engine-facing sampling fields into request_pb2.SamplingParams."""
     if msg is None:
         msg = pb.request_pb2.SamplingParams()
     use_beam = bool(getattr(sp, "use_beam_search", False))
@@ -793,6 +827,11 @@ def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> P
     bwa = getattr(sp, "beam_width_array", None)
     if bwa:
         msg.beam_width_array.extend(int(x) for x in bwa)
+
+    watermarking = getattr(sp, "watermarking", None)
+    if watermarking is not None:
+        msg.watermarking = watermarking
+    msg.decoder_output_token_prefix.extend(getattr(sp, "_decoder_output_token_prefix", ()) or ())
 
     # All optional scalar fields
     optional_float_fields = (
@@ -841,15 +880,15 @@ def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> P
     return msg
 
 
-def _encode_stop_params(sp: object, msg: Optional[ProtoMessage] = None) -> ProtoMessage:
+def _encode_stop_params(
+    sp: object, msg: Optional[pb.request_pb2.StopParams] = None
+) -> pb.request_pb2.StopParams:
     """Encode StopParams (all 7 fields) into request_pb2.StopParams."""
     if msg is None:
         msg = pb.request_pb2.StopParams()
     max_tokens = getattr(sp, "max_tokens", None)
     if max_tokens is not None:
-        prefix = getattr(sp, "_decoder_output_token_prefix", ())
-        adj = int(max_tokens) - len(prefix)
-        msg.max_tokens = max(0, adj)
+        msg.max_tokens = int(max_tokens)
     min_tokens = getattr(sp, "min_tokens", None)
     if min_tokens is not None:
         msg.min_tokens = int(min_tokens)
@@ -1786,60 +1825,14 @@ def _encode_multimodal(
     return msg
 
 
-# SamplingParams fields the rank-0 worker reads that serve_engine.v1 has no field for, with the
-# value that needs none. Fields only the client reads (detokenization, stop strings, simple
-# logprobs formatting) are absent.
-_UNCARRIED_SAMPLING_DEFAULTS: tuple[tuple[str, object], ...] = (
-    ("exclude_input_from_output", True),
-    ("watermarking", None),
-    ("_decoder_output_token_prefix", ()),
-)
-# GenerationRequest fields likewise. ``arrival_time`` is carried via Request.arrival_time_ns.
-_UNCARRIED_REQUEST_DEFAULTS: tuple[tuple[str, object], ...] = (("prompt_adapter_request", None),)
-
-
-def _is_dense_embedding_bias(emb_bias: object) -> bool:
-    """Return True for a dense embedding_bias (tensor / ndarray / list), False for sparse tuples."""
-    if emb_bias is None:
-        return False
-    if isinstance(emb_bias, tuple) and (
-        len(emb_bias) == 0 or isinstance(emb_bias[0], (tuple, list))
-    ):
-        return False
-    return True
-
-
 def uncarried_field_reason(req: object) -> Optional[str]:
-    """Return why ``req`` sets a field serve_engine.v1 cannot carry, or None if it sets none."""
-    sp = getattr(req, "sampling_params", None)
-    for owner, name_defaults in (
-        ("sampling_params", _UNCARRIED_SAMPLING_DEFAULTS),
-        ("request", _UNCARRIED_REQUEST_DEFAULTS),
-    ):
-        obj = sp if owner == "sampling_params" else req
-        if obj is None:
-            continue
-        for name, default in name_defaults:
-            value = getattr(obj, name, default)
-            if value is None and default is None:
-                continue
-            if isinstance(default, tuple):
-                if tuple(value or ()) == default:
-                    continue
-            elif value is default or value == default:
-                continue
-            return f"its {owner}.{name}={value!r} has no serve_engine.v1 field"
+    """Return why the request sets a field serve_engine.v1 cannot carry, if any."""
+    if getattr(req, "prompt_adapter_request", None) is not None:
+        return "its prompt_adapter_request is deprecated and unsupported by the PyTorch engine"
     # Rows or identity-only (a generation-only disagg request): the frame would carry
     # only the placeholder ids.
     if getattr(req, "prompt_embeds", None) is not None:
         return "its prompt_embeds has no serve_engine.v1 field"
-    if sp is not None:
-        emb_bias = getattr(sp, "embedding_bias", None)
-        if _is_dense_embedding_bias(emb_bias):
-            return (
-                "its dense sampling_params.embedding_bias shape/length requires C++ "
-                "tensor validation that sparse LogitBias cannot express"
-            )
     mm_params = getattr(req, "multimodal_params", None)
     if mm_params is not None and not isinstance(mm_params, Mapping):
         if getattr(mm_params, "embeddings", None):
@@ -1969,7 +1962,13 @@ def _encode_requests_into(
                 f"Request {handle} cannot use the serve_engine.v1 ZeroMQ wire: {reason}"
             )
         dp = getattr(req, "disaggregated_params", None)
-        phase, disagg_msg = disagg_codec.encode_request_disagg(dp)
+        tail = getattr(req, "_prompt_tail_tokens", 0)
+        omitted = len(prompt_tokens) - tail if 0 < tail < len(prompt_tokens) else 0
+        if omitted:
+            prompt_tokens = prompt_tokens[omitted:]
+        phase, disagg_msg = disagg_codec.encode_request_disagg(
+            dp, prompt_tail_omitted_tokens=omitted
+        )
 
         pb_req = batch.requests.add()
         pb_req.handle = handle
@@ -2060,15 +2059,17 @@ def _encode_requests_into(
 # ============================================================================
 
 
-def _decode_sampling_params(msg: ProtoMessage) -> dict[str, object]:
+def _decode_sampling_params(msg: pb.request_pb2.SamplingParams) -> dict[str, object]:
     out: dict[str, object] = {
         "num_sequences": int(msg.num_sequences) if msg.num_sequences else 1,
         "beam_width": int(msg.beam_width) if msg.beam_width else 0,
         "num_return_beams": int(msg.num_return_beams) if msg.HasField("num_return_beams") else None,
         "beam_width_array": list(msg.beam_width_array) if msg.beam_width_array else None,
+        "decoder_output_token_prefix": tuple(msg.decoder_output_token_prefix),
         "logprobs_mode": _PROTO_TO_LOGPROBS_MODE_STR.get(msg.logprobs_mode, "raw"),
     }
     for fname in (
+        "watermarking",
         "temperature",
         "top_k",
         "top_p",
@@ -2273,7 +2274,7 @@ def _decode_multimodal(
 
 
 def decode_request_proto(
-    req: ProtoMessage,
+    req: pb.request_pb2.Request,
     *,
     blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
@@ -2419,6 +2420,7 @@ def decode_request_proto(
         disagg=disagg,
         arrival_time_ns=int(req.arrival_time_ns) if req.HasField("arrival_time_ns") else None,
         raw_proto=req,
+        prompt_tail_omitted_tokens=req.disagg.prompt_tail_omitted_tokens,
     )
 
 
@@ -2900,6 +2902,14 @@ class _FastZmqStepResult:
         "decoding_iter",
         "avg_decoded_tokens_per_iter",
     )
+
+    is_final: bool
+    is_request_done: bool
+    output_token_ids: list[list[int]]
+    cum_log_probs: Optional[list[Optional[float]]]
+    log_probs: Optional[list[Optional[list[object]]]]
+    finish_reasons: list[ZmqFinishReason]
+    cached_tokens: int
 
     context_phase_params: object = None
     signed_handoff: object = None
@@ -3601,6 +3611,7 @@ def _build_frame_rows(
     beam_cids: Optional[Collection[int]] = None,
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
     from tensorrt_llm.executor.utils import ErrorResponse
@@ -3609,6 +3620,7 @@ def _build_frame_rows(
 
     frame_rows: list[wc.FrameRow] = []
     emitted_ctx_chunks_by_handle: dict[int, tuple[int, int, int]] = {}
+    emitted_eff_max_handles: set[int] = set()
     batch_token_counts: dict[tuple[int, int], int] = {}
 
     for rsp in responses:
@@ -3800,8 +3812,15 @@ def _build_frame_rows(
                 ctx_stats_triple is not None
                 and emitted_ctx_chunks_by_handle.get(handle) != ctx_stats_triple
             )
+            client_eff_max = (
+                effective_max_tokens_by_client.get(handle)
+                if effective_max_tokens_by_client is not None
+                and handle not in emitted_eff_max_handles
+                else None
+            )
             has_prompt_info = s_idx == 0 and (
                 (flags & wc.ROW_FLAG_FIRST_ROW) != 0
+                or client_eff_max is not None
                 or wrapper_prompt_lp is not None
                 or getattr(res, "prompt_logprobs", None) is not None
                 or getattr(res, "context_logits", None) is not None
@@ -3818,7 +3837,10 @@ def _build_frame_rows(
                 exp_pt = getattr(res, "expanded_prompt_tokens", None)
                 if exp_pt:
                     pi.expanded_prompt_tokens.extend(int(t) for t in exp_pt)
-                pi.max_tokens = int(getattr(res, "effective_max_tokens", 0) or 0)
+                eff_max = getattr(res, "effective_max_tokens", None) or client_eff_max
+                pi.max_tokens = int(eff_max or 0)
+                if client_eff_max is not None:
+                    emitted_eff_max_handles.add(handle)
                 pi.max_tokens_clamped = bool(getattr(res, "max_tokens_clamped", False))
                 if ctx_usage is not None and is_non_final_row:
                     pi.prefill_usage.CopyFrom(disagg_codec.encode_prefill_usage(ctx_usage))
@@ -4343,6 +4365,7 @@ def encode_step_responses_bytes(
     beam_cids: Optional[Collection[int]] = None,
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     backend: str | None = None,
 ) -> bytes:
@@ -4353,7 +4376,13 @@ def encode_step_responses_bytes(
     bytes without a Frame.FromString / ServerMessage.SerializeToString round-trip.
     """
     ts = emit_time_ns or time.monotonic_ns()
-    if not acks and not iteration_stats and not lora_set_changed and not beam_cids:
+    if (
+        not acks
+        and not iteration_stats
+        and not lora_set_changed
+        and not beam_cids
+        and not effective_max_tokens_by_client
+    ):
         native = _native.resolve(backend)
         encode_step_fast = getattr(native, "encode_step_fast", None) if native is not None else None
         if callable(encode_step_fast):
@@ -4403,6 +4432,7 @@ def encode_step_responses_bytes(
             beam_cids=beam_cids,
             streaming_cids=streaming_cids,
             prompt_len_by_client=prompt_len_by_client,
+            effective_max_tokens_by_client=effective_max_tokens_by_client,
             prior_token_counts=prior_token_counts,
         )
         out = wc.encode_frame_bytes(

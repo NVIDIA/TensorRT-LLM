@@ -69,7 +69,8 @@ Transforms:
 * NVFP4 routed-expert stacks, laid out for the trunk's routed backend
   (`trunk_moe_backend`): `[up ; gate]`, then 128x4 scale swizzle. trtllm-gen also
   interleaves FC1 row by row and 32-row block shuffles weight and scale bytes (FC2:
-  shuffle only); CuteDSL interleaves FC1 in 64-row up/gate groups and leaves FC2 in
+  shuffle only); CuteDSL interleaves FC1 in 64-row up/gate groups on SM103 or
+  16-row gate/up groups on SM107 and leaves FC2 in
   checkpoint row order. Under trtllm-gen a second copy of the window in the CuteDSL
   layout (`fc*_cd`) is declared when the core keeps it (`moe_prefill_copy`);
 * n-gram table: 128 row chunks concatenated into one `[rows, 160]` buffer (the hash
@@ -446,20 +447,24 @@ def _interleave_perm(rows: int, device) -> torch.Tensor:
 _CUTEDSL_GATE_UP_GROUP = 64
 
 
-def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
+def _group_interleave_perm(rows: int, group: int, device, *, gate_first: bool) -> torch.Tensor:
     """Gather index that interleaves the `[up | gate]` halves of a `2*I` row stack in
-    `group`-row blocks: up[0:g], gate[0:g], up[g:2g], gate[g:2g], ..."""
+    `group`-row blocks, starting each pair with the selected operand."""
     assert rows % (2 * group) == 0, (rows, group)
     idx = torch.arange(rows, device=device).view(2, rows // (2 * group), group)
+    if gate_first:
+        idx = idx.flip(0)
     return idx.transpose(0, 1).reshape(-1)
 
 
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     """The FC1 row gather of the trunk's routed backend. trtllm-gen: interleave then
-    32-row block shuffle, composed into one gather. CuteDSL: the 64-row group
-    interleave alone."""
+    32-row block shuffle, composed into one gather. CuteDSL interleaves the two
+    operands in the group size and order required by the FC1 epilogue."""
     if d.trunk_moe_backend == "CUTEDSL":
-        return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device)
+        if d.cutedsl_rubin_layout:
+            return _group_interleave_perm(rows, 16, device, gate_first=True)
+        return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device, gate_first=False)
     return _interleave_perm(rows, device)[_block32_perm(rows, device)]
 
 
@@ -595,8 +600,8 @@ def _fc2_cut(unit: int) -> Callable:
     return cut
 
 
-#: The layout argument of the second, CuteDSL-layout expert copy (`fc*_cd`).
-_CUTEDSL_LAYOUT = SimpleNamespace(trunk_moe_backend="CUTEDSL")
+#: The layout argument of the SM103-only second CuteDSL expert copy (`fc*_cd`, `moe_prefill_copy`).
+_CUTEDSL_LAYOUT = SimpleNamespace(trunk_moe_backend="CUTEDSL", cutedsl_rubin_layout=False)
 
 
 def _expert_fc1_w_cd(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
@@ -1528,6 +1533,7 @@ class Qwen4ExpDefaultWeights:
             core.model_config.mapping,
             mtp_enabled=getattr(core.model_config, "spec_config", None) is not None,
             trunk_moe_backend=core.trunk_moe_backend,
+            cutedsl_rubin_layout=core.cutedsl_rubin_layout,
             moe_prefill_copy=core.moe_prefill_copy,
             dtype=core.model_config.torch_dtype,
             mtp_nvfp4=quant_config.quant_algo == QuantAlgo.NVFP4,
@@ -1708,6 +1714,7 @@ def rank_dims(
     moe_prefill_copy: bool,
     dtype: torch.dtype,
     mtp_nvfp4: bool = False,
+    cutedsl_rubin_layout: bool = False,
 ) -> SimpleNamespace:
     """Every width the table declares at rank `mapping.rank`, and the shares behind them.
 
@@ -1717,6 +1724,7 @@ def rank_dims(
         mapping: this rank's `Mapping`.
         mtp_enabled: whether the engine has a `speculative_config` (the MTP module is live).
         trunk_moe_backend: the routed backend the trunk runs, which picks the expert layout.
+        cutedsl_rubin_layout: use Rubin's gate-first FC1 layout for the CUTEDSL trunk.
         moe_prefill_copy: whether the core keeps the CuteDSL-layout copy of its window.
         dtype: the activation dtype, which every unquantized weight is declared in.
         mtp_nvfp4: whether the checkpoint stores the draft experts as packed NVFP4.
@@ -1836,6 +1844,7 @@ def rank_dims(
         # --- engine choices ---
         mtp_enabled=mtp_enabled,
         trunk_moe_backend=trunk_moe_backend,
+        cutedsl_rubin_layout=cutedsl_rubin_layout,
         moe_prefill_copy=moe_prefill_copy,
         dtype=dtype,
     )

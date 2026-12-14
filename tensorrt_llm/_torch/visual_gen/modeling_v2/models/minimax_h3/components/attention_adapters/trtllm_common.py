@@ -14,6 +14,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase, H3PaddingDelivery
+from .runtime import H3AttentionRuntime
 
 
 @torch.compile
@@ -118,9 +119,7 @@ def trim_host_prefix(
 
 
 class H3TrtllmAttentionBase(H3AdapterBase):
-    """Shared head geometry, metadata state, and host-prefix padding delivery for TRTLLM adapters."""
-
-    needs_metadata_state = True
+    """Shared head geometry, runtime resource handle, and host-prefix padding delivery for TRTLLM adapters."""
 
     @classmethod
     def padding_delivery(cls, attention_config: AttentionConfig) -> H3PaddingDelivery:
@@ -128,27 +127,40 @@ class H3TrtllmAttentionBase(H3AdapterBase):
             return H3PaddingDelivery.NONE
         return H3PaddingDelivery.HOST_PREFIX
 
+    @staticmethod
+    def check_device_support(device: torch.device | str) -> None:
+        if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+            return
+        if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)):
+            raise NotImplementedError(
+                "MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. "
+                "Other architectures need model-specific numerical validation; "
+                "use VANILLA for MiniMax-H3 or CUTEDSL for FastH3."
+            )
+
     def __init__(
         self,
         *,
         num_heads: int,
         head_dim: int,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
+        attention_metadata_state: dict | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
     ) -> None:
-        """Initialize shared TRTLLM attention geometry and metadata state.
+        """Initialize shared TRTLLM attention geometry and runtime resource handle.
 
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            attention_metadata_state: Model-scoped mutable cache dictionary.
+            runtime: Shared ``H3AttentionRuntime`` holding workspaces and plan caches.
+            attention_metadata_state: Optional metadata dict stored on ``self.metadata_state``
+                for subclass compatibility (e.g. ``H3PrimsDenseAttention``).
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
         """
         super().__init__(num_heads=num_heads, head_dim=head_dim)
-        if attention_metadata_state is None:
-            raise ValueError("TRTLLM attention requires model-scoped attention metadata state.")
         self.num_kv_heads = num_kv_heads or num_heads
         self.layer_idx = layer_idx
+        self.runtime = runtime if runtime is not None else H3AttentionRuntime()
         self.metadata_state = attention_metadata_state

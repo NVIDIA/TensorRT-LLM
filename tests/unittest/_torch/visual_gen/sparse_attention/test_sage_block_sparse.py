@@ -188,7 +188,7 @@ def _assert_sparse_sage_active(
     assert isinstance(quant_config, SageQuantAttentionConfig)
     qk_dtype = torch.int8 if quant_config.qk_dtype == "int8" else torch.float8_e4m3fn
     for wrapper in wrappers:
-        state = wrapper._plan_state
+        state = wrapper.plan_state
         assert state is not None and state.sage is not None
         assert state.use_block_sparse
         assert state.use_proxy_routes == proxy
@@ -350,7 +350,7 @@ def test_sage_smooth_v_matches_unquantized_attention(case: str) -> None:
     wrappers = _sparse_wrappers(candidate)
     assert wrappers, "V smoothing bypassed the PrimTS kernels"
     for wrapper in wrappers:
-        state = wrapper._plan_state
+        state = wrapper.plan_state
         assert state.sage is not None and state.sage.v_mean
         assert state.use_block_sparse == (case == "sol_proxy")
     _assert_parity(actual, expected, label=f"Sage fp8 smooth_v, {case}", qk_dtype="fp8")

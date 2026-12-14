@@ -2726,10 +2726,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return (self.use_tvm_ffi, 'gelu_fp4out')
 
     # a/b: fp4, scale: fp8, output: fp4 + sfc, fused non-gated GELU(tanh)
-    @torch.library.custom_op(
-        "trtllm::cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell",
+                    mutates_args=())
     def cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -3076,10 +3074,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return c_tensor, raw_sf_tensor
 
     # a/b: fp4, scale: fp8, output: fp4 + raw sf (deferred), fused non-gated GELU(tanh)
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_dense_gemm_gelu_deferred_fp4out_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+        mutates_args=())
     def cute_dsl_nvfp4_dense_gemm_gelu_deferred_fp4out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -5709,9 +5706,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return c_tensor
 
     # a/b: fp8, scale: fp32, output: bf16
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_gemm_blackwell",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_gemm_blackwell", mutates_args=())
     def cute_dsl_fp8_gemm_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -6064,9 +6059,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
 
     # a/b: fp8, scale: fp32, output: bf16
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_bmm_blackwell",
-                             mutates_args=("output", ),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_bmm_blackwell",
+                    mutates_args=("output", ))
     def cute_dsl_fp8_bmm_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -10223,9 +10217,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      context_lens, schedule_meta, num_phys_blocks, exp_B)
             return logits
 
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits", mutates_args=())
     def cute_dsl_fp8_paged_mqa_logits(
         q: torch.Tensor,
         kv_fused: torch.Tensor,
@@ -18463,6 +18455,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     if a_path == "tma" and cluster_shape_mn[1] > 1:
                         continue
 
+                    if k % mma_tiler_k != 0:
+                        continue
+
                     mma_tiler = (mma_tiler_m, mma_n, mma_tiler_k)
                     mma_inst_shape = (mma_inst_m, mma_n, mma_inst_k)
 
@@ -18673,6 +18668,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     a_path = "cpasync"
                 assert mma_tiler[
                     0] >= self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
+                if n % (mma_tiler[1] * cluster_shape_mn[1]) != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with N={n}: "
+                        f"mma_n={mma_tiler[1]} and cluster_n={cluster_shape_mn[1]} "
+                        "require N to be divisible by their product.")
+                if k % mma_tiler[2] != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with K={k}: "
+                        f"Rubin FC1 requires K to be divisible by mma_k={mma_tiler[2]}."
+                    )
 
                 # c_stride_m for locality domain strided output (0 = default contiguous)
                 c_stride_m_val = cutlass.Int64(
