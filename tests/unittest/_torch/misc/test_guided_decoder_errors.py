@@ -62,6 +62,7 @@ class _FakeCapturableDecoder:
 def _request(request_id: int):
     return SimpleNamespace(
         py_request_id=request_id,
+        py_result=Mock(),
         py_batch_idx=None,
         is_attention_dp_dummy=False,
         is_cuda_graph_dummy=False,
@@ -184,7 +185,7 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor._transfer_held_failures = {}
     executor.is_shutdown = False
     executor._intake_window = threading.Event()
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = Mock(tp_size=1, cp_size=1, world_size=1)
     executor._disagg_coordinator = MagicMock()  # read through the `disagg` property
     executor.resource_manager = MagicMock()
     executor.resource_manager.resource_managers.get.return_value = None
@@ -330,7 +331,7 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(
     executor.active_requests = [*batch.all_requests(), _request(9)]
     executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
     executor._beam_relay_stream = None
-    executor.dist = Mock(is_last_pp_rank=True, is_second_last_pp_rank=False)
+    executor.dist = Mock(tp_size=1, cp_size=1, is_last_pp_rank=True, is_second_last_pp_rank=False)
     executor.send_handles = [None]
     executor.wait_on_pp_send_handles = Mock()
     executor.executed_batch_response_queue = Mock()
@@ -339,7 +340,7 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(
         sample_state=SimpleNamespace(
             batch_no=1,
             device=None,
-            requests=[],
+            requests=batch.all_requests(),
             host=None,
             nonfinite_requests=[],
             sampler_event=Mock(synchronize=lambda: log.append(("synchronize", 1))),

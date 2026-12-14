@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+__extra_import_path__ = ["../disaggregation"]
+
 import dataclasses
 import functools
 import gc
@@ -28,6 +30,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from coordinator_harness import CoordinatorHarness
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
@@ -35,6 +38,7 @@ from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
+from tensorrt_llm._torch.pyexecutor import py_executor
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         LlmRequestState,
                                                         LlmRequestType,
@@ -622,9 +626,12 @@ def test_logits_processor_sees_beam_hypotheses(
 
 
 @pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("beam_width_array", [None, [2, 3, 4]],
+                         ids=["fixed", "widening"])
 def test_beam_search_disagg_first_token_is_end_id(
     fixed_params,
     model_kwargs: dict[str, Any],
+    beam_width_array: list[int] | None,
 ) -> None:
     """A context phase that finishes on its only token still hands off.
 
@@ -643,12 +650,15 @@ def test_beam_search_disagg_first_token_is_end_id(
     once to see what the beams sample, then declare beam 0's token the end id
     and rerun, so the context step finishes on its first and only token.
     """
+    if beam_width_array:
+        fixed_params = fixed_params | {"max_beam_width": max(beam_width_array)}
     beam_width = fixed_params["max_beam_width"]
     base_params = SamplingParams(
         max_tokens=fixed_params["max_tokens"],
         n=beam_width,
         best_of=beam_width,
         use_beam_search=True,
+        beam_width_array=beam_width_array,
         end_id=-1,
         include_stop_str_in_output=True,
     )
@@ -2076,7 +2086,10 @@ def test_beam_search_handoff_keeps_receiving_rank_in_step(
 
 
 @pytest.mark.threadleak(enabled=False)
-def test_beam_search_handoff_returns_context_only_first_tokens() -> None:
+@pytest.mark.parametrize("beam_width_array", [None, [2, 3, 4]],
+                         ids=["fixed", "widening"])
+def test_beam_search_handoff_returns_context_only_first_tokens(
+    beam_width_array: list[int] | None, ) -> None:
     """A pipeline-parallel rank that does not sample returns the sampled first tokens.
 
     A context-only (disaggregated prefill) request ends with its context step
@@ -2086,14 +2099,16 @@ def test_beam_search_handoff_returns_context_only_first_tokens() -> None:
     sampling rank and another that only receives its host state, and check
     that both return the first tokens and log-probs selected by the logits.
     """
-    beam_width = 3
+    beam_width = max(beam_width_array) if beam_width_array else 3
+    active_width = beam_width_array[0] if beam_width_array else beam_width
     vocab_size = 32
     prompts = [[1, 2, 3], [4, 5, 6, 7]]
     request_ids = [71, 29]
     seq_slots = [2, 0]
     sampling_params = SamplingParams(n=beam_width,
                                      best_of=beam_width,
-                                     use_beam_search=True)
+                                     use_beam_search=True,
+                                     beam_width_array=beam_width_array)
 
     def make_sampler() -> TorchSampler:
         return TorchSampler(
@@ -2107,18 +2122,21 @@ def test_beam_search_handoff_returns_context_only_first_tokens() -> None:
                 share_beam_search_state=True,
             ))
 
-    def make_requests() -> list[LlmRequest]:
+    def make_requests(
+        request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        max_new_tokens=1,
+    ) -> list[LlmRequest]:
         return [
             LlmRequest(
                 request_id=request_id,
                 seq_slot=slot,
                 input_tokens=prompt,
-                max_new_tokens=4,
+                max_new_tokens=max_new_tokens,
                 end_id=-1,
                 sampling_config=SamplingConfig(
                     sampling_params._get_sampling_config()),
                 is_streaming=False,
-                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+                llm_request_type=request_type,
             )
             for request_id, slot, prompt in zip(request_ids, seq_slots, prompts)
         ]
@@ -2132,10 +2150,13 @@ def test_beam_search_handoff_returns_context_only_first_tokens() -> None:
 
     scheduled = ScheduledRequests()
     scheduled.context_requests_last_chunk = sampled_requests
-    expected_tokens = [[8, 3, 17], [12, 5, 21]]
+    expected_tokens = [[8, 3, 17, 14][:beam_width], [12, 5, 21,
+                                                     18][:beam_width]]
     logits = torch.full((len(prompts), vocab_size), -10.0)
-    logits[0, expected_tokens[0]] = torch.tensor([4.0, 2.0, 1.0])
-    logits[1, expected_tokens[1]] = torch.tensor([1.0, 0.0, -2.0])
+    logits[0, expected_tokens[0]] = torch.tensor([4.0, 2.0, 1.0,
+                                                  -2.0][:beam_width])
+    logits[1, expected_tokens[1]] = torch.tensor([1.0, 0.0, -2.0,
+                                                  -3.0][:beam_width])
     expected_log_probs = logits.log_softmax(-1)
     state = sampling_rank.sample_async(
         scheduled,
@@ -2161,12 +2182,118 @@ def test_beam_search_handoff_returns_context_only_first_tokens() -> None:
             first_gen_log_probs = request.py_result.first_gen_log_probs
             assert first_gen_log_probs is not None
             assert len(first_gen_log_probs) == beam_width
-            for beam, token in enumerate(expected_tokens[row]):
+            for beam, token in enumerate(expected_tokens[row][:active_width]):
                 assert request.get_tokens(beam) == prompts[row] + [token]
                 assert list(first_gen_log_probs[beam]) == [token]
                 assert first_gen_log_probs[beam][
                     token].logprob == pytest.approx(
                         expected_log_probs[row, token].item())
+            for beam in range(active_width, beam_width):
+                assert request.get_tokens(beam) == prompts[row]
+                assert list(first_gen_log_probs[beam]) == [prompts[row][-1]]
+                assert first_gen_log_probs[beam][prompts[row]
+                                                 [-1]].logprob == float("-inf")
+            assert request.is_finished_due_to_length
+
+    harness = CoordinatorHarness()
+    harness.send(*received_requests)
+    native_handoffs = []
+    for request in received_requests:
+        assert harness.in_transfer(request)
+        response = request.create_response()
+        assert response is not None
+        handoff = response.result.get_result().context_phase_params
+        assert handoff is not None
+        assert list(handoff.first_gen_tokens) == [
+            request.get_tokens(beam)[-1] for beam in range(beam_width)
+        ]
+        native_handoffs.append(handoff)
+
+    generation_sampler, reference_sampler = make_sampler(), make_sampler()
+    generation_requests = [
+        LlmRequest(
+            request_id=request_id,
+            seq_slot=slot,
+            input_tokens=prompt,
+            max_new_tokens=4,
+            end_id=-1,
+            sampling_config=SamplingConfig(
+                sampling_params._get_sampling_config()),
+            is_streaming=False,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+            context_phase_params=handoff,
+        ) for request_id, slot, prompt, handoff in zip(request_ids, seq_slots,
+                                                       prompts, native_handoffs)
+    ]
+    admission = ScheduledRequests()
+    admission.context_requests_last_chunk = generation_requests
+    generation_sampler.setup_sampler_step(admission)
+    executor = PyExecutor.__new__(PyExecutor)
+    executor.sampler = generation_sampler
+    for request, context in zip(generation_requests, received_requests):
+        request.py_decoding_iter = request.decoding_iter = 1
+        request.py_disaggregated_params = DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_log_probs=context.py_result.first_gen_log_probs,
+        )
+        assert executor._update_sampler_state_for_disagg_gen_request(
+            request, beam_width, request.context_phase_params.first_gen_tokens)
+        py_executor._import_first_gen_tokens(request, beam_width)
+        for beam in range(active_width, beam_width):
+            assert request.get_tokens(beam) == prompts[request_ids.index(
+                request.py_request_id)]
+
+    reference_requests = make_requests(
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 4)
+    reference_batch = ScheduledRequests()
+    reference_batch.context_requests_last_chunk = reference_requests
+    reference_state = reference_sampler.sample_async(
+        reference_batch,
+        model_outputs={"logits": logits.cuda()},
+        num_context_logits_prefix_sum=list(range(len(prompts) + 1)),
+    )
+    reference_sampler.update_requests(reference_state)
+    generator = torch.Generator(device="cuda").manual_seed(47)
+    for step in range(1, 4):
+        step_logits = torch.randn(
+            (len(prompts) * beam_width, vocab_size),
+            device="cuda",
+            generator=generator,
+        )
+        width = beam_width_array[min(step,
+                                     len(beam_width_array) -
+                                     1)] if beam_width_array else beam_width
+        for sampler, requests in (
+            (reference_sampler, reference_requests),
+            (generation_sampler, generation_requests),
+        ):
+            for request in requests:
+                request.state = LlmRequestState.GENERATION_IN_PROGRESS
+                request.decoding_iter = request.py_decoding_iter
+            batch = ScheduledRequests()
+            batch.generation_requests = requests
+            sampled = sampler.sample_async(
+                batch,
+                model_outputs={"logits": step_logits},
+                num_context_logits_prefix_sum=[0],
+            )
+            assert sampled.sampler_event is not None
+            sampled.sampler_event.synchronize()
+            assert sampled.host.beam_relay.beam_widths == [width] * len(prompts)
+            sampler.prepare_pp_relay(sampled)
+            sampler.update_requests(sampled)
+        for generated, reference in zip(generation_requests,
+                                        reference_requests):
+            assert [
+                generated.get_tokens(beam) for beam in range(beam_width)
+            ] == [reference.get_tokens(beam) for beam in range(beam_width)]
+            assert torch.equal(
+                generation_sampler.store.beam_search_store.cum_log_probs[
+                    generated.py_seq_slot, :width],
+                reference_sampler.store.beam_search_store.cum_log_probs[
+                    reference.py_seq_slot, :width],
+            )
+    assert all(request.is_finished for request in generation_requests)
 
 
 @pytest.fixture

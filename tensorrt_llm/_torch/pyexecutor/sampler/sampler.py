@@ -1737,9 +1737,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                             .tolist()
                         )
                     first_gen_tokens = [
-                        new_tokens_list[0][req.py_seq_slot][beam_idx]
-                        for beam_idx in range(beam_width)
+                        req.get_tokens(beam_idx)[-1] for beam_idx in range(beam_width)
                     ]
+                    active_beam_width = _get_beam_width_out(req)
+                    first_gen_scores[active_beam_width:] = [float("-inf")] * (
+                        beam_width - active_beam_width
+                    )
                     first_gen_log_probs = [
                         {token_id: Logprob(logprob=log_prob, rank=None)}
                         for token_id, log_prob in zip(first_gen_tokens, first_gen_scores)

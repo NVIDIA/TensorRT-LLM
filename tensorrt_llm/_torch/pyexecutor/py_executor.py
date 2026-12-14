@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import atexit
+import copy
 import dataclasses
 import datetime
 import itertools
@@ -934,7 +935,7 @@ def _rebuild_disagg_imported_cache(resource_manager: ResourceManager,
 def _import_first_gen_tokens(req: LlmRequest, beam_width: int) -> None:
     """Append the context server's first token of each beam to ``req``."""
     first_gen_tokens = req.context_phase_params.first_gen_tokens
-    for beam in range(0, beam_width):
+    for beam in range(min(beam_width, req.get_beam_width_by_iter())):
         req.add_new_token(first_gen_tokens[beam], beam)
 
 
@@ -6521,21 +6522,53 @@ class PyExecutor:
         if executed_batch is not None:
             with torch.cuda.nvtx.range("_handle_executed_batch_pp"):
                 scheduled_requests = executed_batch.scheduled_requests
-                if executed_batch.relay_error is not None:
+                resource_batch = scheduled_requests
+                relay_errors = [executed_batch.relay_error]
+                if not self.enable_attention_dp and (self.dist.tp_size > 1
+                                                     or self.dist.cp_size > 1):
+                    relay_errors = self.dist.tp_cp_allgather(
+                        executed_batch.relay_error, small_payload=True)
+                elif self.dist.cp_size > 1:
+                    relay_errors = self.dist.cp_allgather(
+                        executed_batch.relay_error, small_payload=True)
+                relay_error = next(
+                    (error for error in relay_errors if error is not None),
+                    None)
+                if relay_error is not None:
                     # A receiver can still have this microbatch's forward in flight.
                     sampler_event = executed_batch.sample_state.sampler_event
                     if sampler_event is not None:
                         sampler_event.synchronize()
                     batch_ids = {
                         id(req)
-                        for req in scheduled_requests.all_requests()
+                        for req in executed_batch.sample_state.requests
                     }
                     active_batch = [
                         req for req in self.active_requests
                         if id(req) in batch_ids
                     ]
-                    self._handle_errors(executed_batch.relay_error,
-                                        requests=active_batch)
+                    if active_batch:
+                        self._handle_errors(relay_error, requests=active_batch)
+                    surviving_ids = {
+                        id(req)
+                        for req in self.active_requests
+                        if id(req) not in batch_ids
+                    }
+                    resource_batch = copy.copy(scheduled_requests)
+                    resource_batch.context_requests_chunking = [
+                        req
+                        for req in scheduled_requests.context_requests_chunking
+                        if id(req) in surviving_ids
+                    ]
+                    resource_batch.context_requests_last_chunk = [
+                        req for req in
+                        scheduled_requests.context_requests_last_chunk
+                        if id(req) in surviving_ids
+                    ]
+                    resource_batch.generation_requests = [
+                        req for req in scheduled_requests.generation_requests
+                        if id(req) in surviving_ids
+                    ]
                     # The relay error supersedes guided failures for this batch.
                     self._take_capturable_guided_failures(executed_batch)
                 else:
@@ -6546,11 +6579,10 @@ class PyExecutor:
                             executed_batch.sample_state,
                             iteration_id=self.iter_counter)
 
-                    if self._is_kv_manager_v2:
-                        # Finalize V2 KV before transfer/response handling can
-                        # terminate the request.
-                        self._update_v2_context_resources(scheduled_requests)
-                        self._update_v2_generation_resources(scheduled_requests)
+                if self._is_kv_manager_v2:
+                    self._update_v2_context_resources(resource_batch)
+                    self._update_v2_generation_resources(resource_batch)
+                if relay_error is None:
                     self._handle_guided_decoder_errors(
                         scheduled_requests,
                         executed_batch.guided_decoder_failures)
@@ -6567,7 +6599,7 @@ class PyExecutor:
                         ]
                         self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
-                if executed_batch.relay_error is None:
+                if relay_error is None:
                     self._handle_nonfinite_logits(executed_batch.sample_state)
                 # Rides on _handle_responses' gather; see
                 # _process_previous_batch.
@@ -6580,12 +6612,11 @@ class PyExecutor:
                 # Complete ctx send sessions AFTER responses are created so
                 # _handle_responses sees the request before it is terminated.
                 self.disagg.reap_context_sends(0)
-                if executed_batch.relay_error is None:
-                    self.resource_manager.update_resources(
-                        scheduled_requests,
-                        self.model_engine.attn_metadata,
-                        self.model_engine.kv_cache_dtype_byte_size,
-                        skip_kv_cache_manager=self._is_kv_manager_v2)
+                self.resource_manager.update_resources(
+                    resource_batch,
+                    self.model_engine.attn_metadata,
+                    self.model_engine.kv_cache_dtype_byte_size,
+                    skip_kv_cache_manager=self._is_kv_manager_v2)
 
                 self._remove_inflight_ids(scheduled_requests)
 
@@ -14143,7 +14174,8 @@ class PyExecutor:
         end_id = req.py_end_id
         if end_id is not None and end_id >= 0:
             finished_beams = [
-                beam_idx for beam_idx in range(beam_width)
+                beam_idx for beam_idx in range(
+                    min(beam_width, req.get_beam_width_by_iter()))
                 if first_gen_tokens[beam_idx] == end_id
             ]
             if finished_beams:
