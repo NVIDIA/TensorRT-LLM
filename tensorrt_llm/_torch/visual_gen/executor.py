@@ -12,9 +12,10 @@ import time
 import traceback
 import weakref
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -51,6 +52,9 @@ THREAD_TIMEOUT = 5.0
 WORKER_TIMEOUT = 2.0
 EXT_WORKER_TEARDOWN_TIMEOUT = 30.0
 WORKER_SPAWN_SHUTDOWN_TIMEOUT = 5.0
+# A dedicated CPU group keeps request completion signals separate from model collectives.
+REQUEST_COMPLETION_TIMEOUT = 60.0
+REQUEST_FAILURE_TIMEOUT = 10.0
 
 # Module-local seams keep lifecycle tests from monkeypatching process-wide
 # module objects used by unrelated threads and tests.
@@ -60,6 +64,58 @@ _get_mp_context = mp.get_context
 _register_atexit = atexit.register
 _get_process_id = os.getpid
 _start_coordinator_watchdog = start_coordinator_watchdog
+
+
+@contextmanager
+def _request_completion_rendezvous(executor: "DiffusionExecutor") -> Iterator[None]:
+    """Agree on CE request completion before rank 0 publishes an output handle."""
+    world_size = getattr(executor, "world_size", 1)
+    if (
+        not isinstance(world_size, int)
+        or world_size < 2
+        or getattr(executor.pipeline, "_ulysses_ce_context", None) is None
+    ):
+        yield
+        return
+
+    group = getattr(executor, "_request_status_group", None)
+    if group is None:
+        try:
+            group = dist.new_group(
+                backend="gloo", timeout=timedelta(seconds=REQUEST_COMPLETION_TIMEOUT)
+            )
+            executor._request_status_group = group
+        except Exception as e:
+            raise CeTransportUnrecoverableError(
+                "Could not create the Ulysses CE request status group; restart the process group."
+            ) from e
+
+    def agree(failed: bool) -> None:
+        status = torch.tensor([int(failed)], dtype=torch.int32)
+        try:
+            if failed:
+                dist.set_timeout(timedelta(seconds=REQUEST_FAILURE_TIMEOUT), group)
+            try:
+                dist.all_reduce(status, group=group)
+            finally:
+                if failed:
+                    dist.set_timeout(timedelta(seconds=REQUEST_COMPLETION_TIMEOUT), group)
+        except Exception as e:
+            raise CeTransportUnrecoverableError(
+                "Ulysses CE request completion agreement failed; restart the process group."
+            ) from e
+        if not failed and int(status.item()) != 0:
+            raise CeTransportUnrecoverableError(
+                "Ulysses CE request failed on another rank; restart the process group."
+            )
+
+    try:
+        yield
+    except Exception:
+        agree(failed=True)
+        raise
+    else:
+        agree(failed=False)
 
 
 # Default cap on the size of the iteration-stats snapshot buffer used by the
@@ -486,6 +542,7 @@ class DiffusionExecutor:
         self.requests_ipc = None
         self.rank = dist.get_rank()
         self.world_size = dist.get_world_size()
+        self._request_status_group = None
         self.response_queue = queue.Queue()
         self.sender_thread = None
         if self.world_size > 1:
@@ -723,66 +780,70 @@ class DiffusionExecutor:
         if log_cuda_memory:
             self._reset_cuda_peak_memory_stats()
         try:
-            self._merge_defaults(req)
-            # Include request preparation in executor-side generation latency.
-            # Model-specific preparation runs before the warmup lookup so it
-            # can resolve shape-dependent request fields such as output size.
-            generation_start = time.perf_counter()
-            self.pipeline.prepare_request(req)
-            cache_key = self.pipeline.request_warmup_cache_key(req)
-            cache_key_is_resolved = all(value is not None for value in cache_key)
-            if (
-                cache_key_is_resolved
-                and self.pipeline._warmed_up_shapes
-                and cache_key not in self.pipeline._warmed_up_shapes
-            ):
-                if self.pipeline._uses_blockwise_cuda_graphs():
-                    # Block graphs are captured only during warmup.
-                    slower = (
-                        "It runs without CUDA graphs, and its first request is also slower "
-                        "due to torch.compile recompilation."
-                    )
-                else:
-                    slower = (
-                        "First request with this shape will be slower due to "
-                        "torch.compile recompilation or CUDA graph capture."
-                    )
-                logger.warning(
-                    f"Requested shape {cache_key} was not warmed up. {slower} "
-                    f"Warmed-up shapes: {self.pipeline._warmed_up_shapes}"
-                )
-            output = self.pipeline.run_inference(req)
-            if log_cuda_memory:
-                self._log_cuda_peak_memory(req.request_id)
-            generation = time.perf_counter() - generation_start  # seconds
-
-            if self.rank == 0:
-                outputs = split_batch_output(output, req.batch_info) if req.batch_info else [output]
-                # CUDA IPC handles are invalid within the producing process, so
-                # a same-process client takes the media via in-process handoff.
-                # Build the entire batch before publishing any handle. If a later
-                # handoff fails after CE ran, this worker must exit; an earlier
-                # published CUDA IPC handle would then lose its producer.
-                responses = []
-                for request_id, request_output in zip(request_ids, outputs, strict=True):
-                    try:
-                        request_output.to_handle(local=self.in_client_process)
-                    except Exception as e:
-                        if getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
-                            raise
-                        logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
-                        response = DiffusionResponse(
-                            request_id=request_id,
-                            error_msg=str(e),
-                            error_type=self.pipeline.classify_request_failure(e),
+            responses: List[DiffusionResponse] = []
+            with _request_completion_rendezvous(self):
+                self._merge_defaults(req)
+                # Include request preparation in executor-side generation latency.
+                # Model-specific preparation runs before the warmup lookup so it
+                # can resolve shape-dependent request fields such as output size.
+                generation_start = time.perf_counter()
+                self.pipeline.prepare_request(req)
+                cache_key = self.pipeline.request_warmup_cache_key(req)
+                cache_key_is_resolved = all(value is not None for value in cache_key)
+                if (
+                    cache_key_is_resolved
+                    and self.pipeline._warmed_up_shapes
+                    and cache_key not in self.pipeline._warmed_up_shapes
+                ):
+                    if self.pipeline._uses_blockwise_cuda_graphs():
+                        # Block graphs are captured only during warmup.
+                        slower = (
+                            "It runs without CUDA graphs, and its first request is also slower "
+                            "due to torch.compile recompilation."
                         )
                     else:
-                        response = DiffusionResponse(
-                            request_id=request_id,
-                            output=request_output,
-                            generation=generation,
+                        slower = (
+                            "First request with this shape will be slower due to "
+                            "torch.compile recompilation or CUDA graph capture."
                         )
-                    responses.append(response)
+                    logger.warning(
+                        f"Requested shape {cache_key} was not warmed up. {slower} "
+                        f"Warmed-up shapes: {self.pipeline._warmed_up_shapes}"
+                    )
+                output = self.pipeline.run_inference(req)
+                if log_cuda_memory:
+                    self._log_cuda_peak_memory(req.request_id)
+                generation = time.perf_counter() - generation_start  # seconds
+
+                if self.rank == 0:
+                    outputs = (
+                        split_batch_output(output, req.batch_info) if req.batch_info else [output]
+                    )
+                    # CUDA IPC handles are invalid within the producing process, so
+                    # a same-process client takes the media via in-process handoff.
+                    # Build the entire batch before publishing any handle. If a later
+                    # handoff fails after CE ran, this worker must exit; an earlier
+                    # published CUDA IPC handle would then lose its producer.
+                    for request_id, request_output in zip(request_ids, outputs, strict=True):
+                        try:
+                            request_output.to_handle(local=self.in_client_process)
+                        except Exception as e:
+                            if getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
+                                raise
+                            logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
+                            response = DiffusionResponse(
+                                request_id=request_id,
+                                error_msg=str(e),
+                                error_type=self.pipeline.classify_request_failure(e),
+                            )
+                        else:
+                            response = DiffusionResponse(
+                                request_id=request_id,
+                                output=request_output,
+                                generation=generation,
+                            )
+                        responses.append(response)
+            if self.rank == 0:
                 for response in responses:
                     self.response_queue.put(response)
                     pending_request_ids.popleft()
