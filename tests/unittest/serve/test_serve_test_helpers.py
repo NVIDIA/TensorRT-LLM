@@ -15,6 +15,7 @@
 """Self-tests of the serve test seam: the helpers other serve tests build on."""
 
 import asyncio
+import functools
 import json
 import os
 import subprocess
@@ -327,15 +328,8 @@ def test_serve_cpu_runner_bounds_each_entry(
         )
     cpu_list = tmp_path / "l0_cpu.yml"
     cpu_list.write_text("tests:\n" + "".join(f"  - {target}\n" for target in targets))
-    read_text = Path.read_text
-
-    def read_cpu_list(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
-        return read_text(
-            cpu_list if path == cpu_tests.CPU_LIST else path, encoding=encoding, errors=errors
-        )
-
     monkeypatch.setattr(cpu_tests, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(Path, "read_text", read_cpu_list)
+    monkeypatch.setattr(cpu_tests, "select_entries", functools.partial(select_entries, cpu_list))
     monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
     calls = []
 
