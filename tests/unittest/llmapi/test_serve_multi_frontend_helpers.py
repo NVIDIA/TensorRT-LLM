@@ -47,6 +47,7 @@ from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, ServerRole
 from tensorrt_llm.serve import _frontend_processes, openai_server
+from tensorrt_llm.serve._base import app_builder
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._frontend_processes import _watch_attached_frontends
 from tensorrt_llm.serve.api.anthropic.serving import (
@@ -246,14 +247,14 @@ def test_forwarding_timeout_warns_that_a_delivered_post_can_still_execute(tmp_pa
 
 def _capture_http_servers(monkeypatch: pytest.MonkeyPatch) -> list[uvicorn.Server]:
     servers = []
-    create_server = openai_server.create_uvicorn_server
+    create_server = app_builder.create_uvicorn_server
 
     def capture(config: uvicorn.Config) -> uvicorn.Server:
         server = create_server(config)
         servers.append(server)
         return server
 
-    monkeypatch.setattr(openai_server, "create_uvicorn_server", capture)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", capture)
     return servers
 
 
@@ -303,7 +304,7 @@ def _isolated_uvicorn_logging(tmp_path: Path) -> Iterator[None]:
 
     try:
         with mock.patch.object(
-            openai_server, "uvicorn", SimpleNamespace(Config=config_without_logging)
+            app_builder, "uvicorn", SimpleNamespace(Config=config_without_logging)
         ):
             yield
     finally:
@@ -477,7 +478,7 @@ def test_cluster_registration_waits_for_attached_affinity_listeners(
     use_disagg_cluster: bool,
 ) -> None:
     captured = []
-    create_server = openai_server.create_uvicorn_server
+    create_server = app_builder.create_uvicorn_server
 
     def capture(config: uvicorn.Config) -> uvicorn.Server:
         server = create_server(config)
@@ -485,7 +486,7 @@ def test_cluster_registration_waits_for_attached_affinity_listeners(
         captured.append(server)
         return server
 
-    monkeypatch.setattr(openai_server, "create_uvicorn_server", capture)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", capture)
     monkeypatch.setenv("TLLM_FRONTEND_READY_TIMEOUT", "5" if start_attached else "0.1")
 
     async def run() -> None:

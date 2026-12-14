@@ -78,6 +78,7 @@ from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
 from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.serve._base.app_builder import build_http_app, serve_uvicorn
 from tensorrt_llm.serve._base.errors import (EngineFatalError, ServingError,
                                              error_body, serving_error)
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
@@ -191,7 +192,6 @@ from tensorrt_llm.version import __version__ as VERSION
 from .._utils import (AdjustedSteadyClock,
                       get_global_steady_clock_now_in_seconds,
                       set_prometheus_multiproc_dir)
-from ._telemetry import create_uvicorn_server
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
 if TYPE_CHECKING:
@@ -1082,29 +1082,19 @@ class OpenAIServer(_VideoRoutesMixin):
             BaseMediaIO.clear_executor(self._media_load_executor)
             self._media_load_executor.shutdown(wait=False, cancel_futures=True)
 
-        self.app = FastAPI(lifespan=lifespan)
-        self.app.router.route_class = _MsgspecRoute
-        if enable_checkpoint_mode:
-            from tensorrt_llm.executor.checkpoint import CheckpointLifecycle
-            from tensorrt_llm.serve.checkpoint import (
-                ExecutorCheckpointBackend, register_checkpoint_routes)
-            checkpoint_backend = ExecutorCheckpointBackend(generator)
-            self.checkpoint_lifecycle = CheckpointLifecycle(checkpoint_backend)
-            register_checkpoint_routes(
-                self.app,
-                self.checkpoint_lifecycle,
-                self._require_runtime_control_auth,
-                checkpoint_backend.ingress,
-                self._check_health,
-                passive_paths=frozenset({
-                    "/health", "/memory_status", "/metrics", "/version",
-                    "/v1/models", "/energy_metrics"
-                }),
-                passive_prefixes=("/prometheus/metrics", ))
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
-                                                  "0") == "1"
+        self.app = build_http_app(
+            lifespan=lifespan,
+            route_class=_MsgspecRoute,
+            dialect_error_renderers=self._install_error_handlers,
+            routers=[
+                functools.partial(self._install_routes,
+                                  enable_checkpoint_mode=enable_checkpoint_mode)
+            ],
+            middleware=self._install_middleware)
 
-        @self.app.exception_handler(RequestValidationError)
+    def _install_error_handlers(self, app: FastAPI) -> None:
+
+        @app.exception_handler(RequestValidationError)
         async def validation_exception_handler(request, exc):
             if request.url.path.startswith("/v1/messages"):
                 # Anthropic clients expect a 400 with the Anthropic error
@@ -1130,11 +1120,34 @@ class OpenAIServer(_VideoRoutesMixin):
                     len(detail) - 4096)
             return JSONResponse(status_code=400, content={"error": detail})
 
-        @self.app.exception_handler(NotImplementedError)
+        @app.exception_handler(NotImplementedError)
         async def not_implemented_exception_handler(
                 request: Request, exc: NotImplementedError) -> Response:
             del request
             return self._create_not_supported_error(str(exc))
+
+    def _install_routes(self, app: FastAPI, *,
+                        enable_checkpoint_mode: bool) -> None:
+        self.app = app
+        if enable_checkpoint_mode:
+            from tensorrt_llm.executor.checkpoint import CheckpointLifecycle
+            from tensorrt_llm.serve.checkpoint import (
+                ExecutorCheckpointBackend, register_checkpoint_routes)
+            checkpoint_backend = ExecutorCheckpointBackend(self.generator)
+            self.checkpoint_lifecycle = CheckpointLifecycle(checkpoint_backend)
+            register_checkpoint_routes(
+                self.app,
+                self.checkpoint_lifecycle,
+                self._require_runtime_control_auth,
+                checkpoint_backend.ingress,
+                self._check_health,
+                passive_paths=frozenset({
+                    "/health", "/memory_status", "/metrics", "/version",
+                    "/v1/models", "/energy_metrics"
+                }),
+                passive_prefixes=("/prometheus/metrics", ))
+        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
+                                                  "0") == "1"
 
         # Every role serves the system endpoints. The composition root owns
         # the health probe's executor inspection and shutdown side effects.
@@ -1181,8 +1194,9 @@ class OpenAIServer(_VideoRoutesMixin):
             if self.server_role is None:
                 mount_decision_endpoints(self.app, self)
 
+    def _install_middleware(self, app: FastAPI) -> None:
         if self._collect_perf_metrics:
-            register_middlewares(self.app,
+            register_middlewares(app,
                                  collect_perf_metrics=True,
                                  expose_perf_metrics=self._expose_perf_metrics,
                                  perf_metrics_writer=self._perf_metrics_writer,
@@ -1191,7 +1205,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                      self.metrics_collector.log_input_processing
                                      if self.metrics_collector else None))
         else:
-            register_middlewares(self.app,
+            register_middlewares(app,
                                  collect_perf_metrics=False,
                                  adjusted_clock=self._adjusted_steady_clock)
 
@@ -4978,21 +4992,25 @@ class OpenAIServer(_VideoRoutesMixin):
             self._frontend_affinity_ready_path.unlink(missing_ok=True)
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
-        config_kwargs = {}
         shutdown_timeout = self.graceful_shutdown_timeout
         if shutdown_timeout is not None:
-            config_kwargs["timeout_graceful_shutdown"] = shutdown_timeout
             logger.info(f"graceful_shutdown_timeout={shutdown_timeout}: "
                         "uvicorn graceful shutdown cancels request handlers "
                         f"still running after {shutdown_timeout}s")
-        config = uvicorn.Config(self.app,
+        try:
+            await serve_uvicorn(self.app,
                                 host=host,
                                 port=port,
+                                sockets=sockets,
                                 log_level="info",
                                 timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
-                                **config_kwargs)
-        server = create_uvicorn_server(config)
+                                timeout_graceful_shutdown=shutdown_timeout,
+                                before_start=self._wait_for_launcher,
+                                after_start=self._register_after_serving)
+        finally:
+            self._registration_task = None
 
+    async def _wait_for_launcher(self) -> None:
         if self._launcher_watchdog is not None:
             try:
                 await self._launcher_watchdog.wait_until_ready()
@@ -5000,37 +5018,27 @@ class OpenAIServer(_VideoRoutesMixin):
                 await self._launcher_forwarder.close()
                 raise
 
-        async def _register_after_serving() -> None:
-            with _StartupTimer("http_server_start"):
-                while not server.started:
-                    await asyncio.sleep(0.1)
-            try:
-                await self._wait_for_frontend_affinity_ports()
-                if server.should_exit:
-                    return
-                if (self._multi_frontend is not None
-                        and self._multi_frontend.is_launcher
-                        and self._frontend_affinity_ready_path is not None):
-                    self._frontend_affinity_ready_path.touch()
-                self._frontend_affinity_ready = True
-                if self.disagg_cluster_worker:
-                    with _StartupTimer(
-                            f"service_registration/{self.disagg_cluster_worker.worker_info.worker_id}"
-                    ):
-                        await self.disagg_cluster_worker.register_worker(
-                            validator=lambda: not server.should_exit)
-            except Exception as error:
-                logger.error(f"Frontend startup failed: {error}")
-                server.should_exit = True
-                raise
-
-        registration_task = asyncio.create_task(_register_after_serving())
-        self._registration_task = registration_task
+    async def _register_after_serving(self, server: uvicorn.Server) -> None:
+        self._registration_task = asyncio.current_task()
+        with _StartupTimer("http_server_start"):
+            while not server.started:
+                await asyncio.sleep(0.1)
         try:
-            await server.serve(sockets=sockets)
-            if registration_task.done() and not registration_task.cancelled():
-                await registration_task
-        finally:
-            registration_task.cancel()
-            await asyncio.gather(registration_task, return_exceptions=True)
-            self._registration_task = None
+            await self._wait_for_frontend_affinity_ports()
+            if server.should_exit:
+                return
+            if (self._multi_frontend is not None
+                    and self._multi_frontend.is_launcher
+                    and self._frontend_affinity_ready_path is not None):
+                self._frontend_affinity_ready_path.touch()
+            self._frontend_affinity_ready = True
+            if self.disagg_cluster_worker:
+                with _StartupTimer(
+                        f"service_registration/{self.disagg_cluster_worker.worker_info.worker_id}"
+                ):
+                    await self.disagg_cluster_worker.register_worker(
+                        validator=lambda: not server.should_exit)
+        except Exception as error:
+            logger.error(f"Frontend startup failed: {error}")
+            server.should_exit = True
+            raise

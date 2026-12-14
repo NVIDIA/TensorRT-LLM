@@ -39,9 +39,9 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve._base.app_builder import build_http_app, serve_uvicorn
 from tensorrt_llm.serve._base.errors import EngineFatalError, ServingError
 from tensorrt_llm.serve._base.request_context import RequestContext
-from tensorrt_llm.serve._telemetry import create_uvicorn_server
 from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
 from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest, AnthropicMessagesRequest)
@@ -383,23 +383,19 @@ class OpenAIDisaggServer:
             await self._service.teardown()
             await self._perf_metrics_writer.close()
 
-        self.app = FastAPI(lifespan=lifespan)
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS", "0") == "1"
-        self.app.router.route_class = KvHintsRoute
+        self.app = build_http_app(
+            lifespan=lifespan,
+            route_class=KvHintsRoute,
+            dialect_error_renderers=self._install_error_handlers,
+            routers=[self._install_routes],
+            middleware=self._install_middleware)
 
-        if self._collect_perf_metrics:
-            register_middlewares(self.app,
-                                 collect_perf_metrics=True,
-                                 expose_perf_metrics=self._expose_perf_metrics,
-                                 perf_metrics_writer=self._perf_metrics_writer)
-        else:
-            register_middlewares(self.app, collect_perf_metrics=False)
-
+    def _install_error_handlers(self, app: FastAPI) -> None:
         # Log request-body validation failures so a client/server schema mismatch
         # shows up server-side. Throttled (first, then every 1000th) to avoid
         # flooding the event loop when every request fails identically.
         self._val_err_n = 0
-        @self.app.exception_handler(RequestValidationError)
+        @app.exception_handler(RequestValidationError)
         async def validation_exception_handler(request: Request, exc):
             self._perf_metrics_collector.validation_exceptions.inc()
             # Anthropic clients parse the error envelope, so every /v1/messages
@@ -423,7 +419,19 @@ class OpenAIDisaggServer:
                     f"(n={self._val_err_n}): {brief}")
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
+    def _install_routes(self, app: FastAPI) -> None:
+        self.app = app
+        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS", "0") == "1"
         self.register_routes()
+
+    def _install_middleware(self, app: FastAPI) -> None:
+        if self._collect_perf_metrics:
+            register_middlewares(app,
+                                 collect_perf_metrics=True,
+                                 expose_perf_metrics=self._expose_perf_metrics,
+                                 perf_metrics_writer=self._perf_metrics_writer)
+        else:
+            register_middlewares(app, collect_perf_metrics=False)
 
     def _create_client(self, router: Router, role: ServerRole, max_retries: int = 1) -> OpenAIClient:
         async def disagg_id_generator():
@@ -837,23 +845,12 @@ class OpenAIDisaggServer:
         return JSONResponse(content={"version": VERSION})
 
     async def __call__(self, host: str, port: int, sockets: list[socket.socket] | None = None):
-        keep_alive_timeout = self._config.server_keep_alive_timeout
-        config = uvicorn.Config(self.app,
-                                host=host,
-                                port=port,
-                                log_level=logger.level,
-                                timeout_keep_alive=keep_alive_timeout)
-        server = create_uvicorn_server(config)
-        if not isinstance(self._coordinator, DisaggCoordinatorService):
-            await server.serve(sockets=sockets)
-            return
-        watcher = asyncio.create_task(
-            self._fail_seat_waiters_at_shutdown(server))
-        try:
-            await server.serve(sockets=sockets)
-        finally:
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+        watcher = (self._fail_seat_waiters_at_shutdown
+                   if isinstance(self._coordinator, DisaggCoordinatorService) else None)
+        await serve_uvicorn(self.app, host=host, port=port, sockets=sockets,
+                            log_level=logger.level,
+                            timeout_keep_alive=self._config.server_keep_alive_timeout,
+                            after_start=watcher, propagate_task_error=False)
 
     async def _fail_seat_waiters_at_shutdown(self,
                                              server: uvicorn.Server) -> None:
