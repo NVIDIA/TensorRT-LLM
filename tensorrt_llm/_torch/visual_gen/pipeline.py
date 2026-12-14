@@ -21,12 +21,13 @@ from typing import (
     Set,
     Tuple,
     Type,
+    Union,
 )
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, SkipValidation, model_validator
 
 from tensorrt_llm._torch.autotuner import autotune
 from tensorrt_llm._torch.nccl_window_graph import release_nccl_window_graph_owner
@@ -129,6 +130,19 @@ class RefSlotSpec(StrictBaseModel):
 # ``public()`` form, so the callables never leave the worker.
 
 
+SessionInputValue = Union[
+    torch.Tensor,
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    List[Any],
+    Dict[str, Any],
+    None,
+]
+
+
 class SessionInputSpec(StrictBaseModel):
     """One named input the pipeline accepts during a session.
 
@@ -142,7 +156,8 @@ class SessionInputSpec(StrictBaseModel):
     ``ValueError`` for a bad value. ``default`` is the value a live input holds
     until its first submit; a live input must declare one, and a declared
     default, ``None`` included, passes the type check and the validator like a
-    submitted value.
+    submitted value. ``description`` optionally describes the input's meaning
+    for remote clients discovering capabilities at runtime.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
@@ -152,10 +167,11 @@ class SessionInputSpec(StrictBaseModel):
     dtype: Optional[torch.dtype] = None
     shape: Optional[Tuple[int, ...]] = None
     policy: Literal["queued", "live"] = "queued"
-    validator: Optional[Callable[[Any], None]] = None
-    default: Any = None
+    validator: Optional[Callable[[SessionInputValue], None]] = None
+    default: SkipValidation[SessionInputValue] = None
+    description: Optional[str] = None
 
-    def mismatch(self, value: Any) -> Optional[str]:
+    def mismatch(self, value: SessionInputValue) -> Optional[str]:
         """Why ``value`` is not of the declared type, or ``None`` when it is.
         ``None`` is never a mismatch: it stands for a value left unset."""
         if self.type != "tensor":
@@ -205,10 +221,12 @@ class SessionInputSpec(StrictBaseModel):
 class SessionStreamSpec(StrictBaseModel):
     """One named output stream the pipeline produces.
 
-    ``max_shape`` is the largest tensor one result may carry for this stream; the
-    slot pool sizes its buffers from it. ``axis`` is the dimension counted by a
-    result's ``position`` (frames, samples or predictions). ``placement`` is where
-    the slot buffer lives: shared page-locked host memory or device memory.
+    ``kind`` names the stream modality (for example ``"video"``, ``"audio"``,
+    ``"tensor"``, or ``"latent"``). ``max_shape`` is the largest tensor one
+    result may carry for this stream; the slot pool sizes its buffers from it.
+    ``axis`` is the dimension counted by a result's ``position`` (frames,
+    samples or predictions). ``placement`` is where the slot buffer lives:
+    shared page-locked host memory or device memory.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)

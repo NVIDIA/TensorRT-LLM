@@ -19,6 +19,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import (
     ImageEditRequest,
     ImageGenerationRequest,
+    SessionOpenRequest,
     VideoGenerationRequest,
 )
 
@@ -58,7 +59,7 @@ _NO_SEMANTIC_FIELD_WARNINGS: Dict[str, str] = {
 
 
 def _warn_if_set_with_no_semantic(
-    request: ImageGenerationRequest | VideoGenerationRequest,
+    request: ImageGenerationRequest | VideoGenerationRequest | SessionOpenRequest,
     loaded_model_id: Optional[str] = None,
 ) -> None:
     """Log WARNING for OpenAI-shape fields the engine cannot honor.
@@ -194,7 +195,10 @@ def _reference_transport(ref: Any) -> tuple[Any, str, Optional[str]]:
 
 
 def request_reads_files(
-    request: ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest,
+    request: ImageGenerationRequest
+    | ImageEditRequest
+    | VideoGenerationRequest
+    | SessionOpenRequest,
 ) -> bool:
     """Whether `parse_visual_gen_params` reads a file for ``request``.
 
@@ -209,7 +213,9 @@ def request_reads_files(
     return False
 
 
-def _validate_video_reference_counts(request: VideoGenerationRequest, generator: VisualGen) -> None:
+def _validate_video_reference_counts(
+    request: VideoGenerationRequest | SessionOpenRequest, generator: VisualGen
+) -> None:
     """Reject unsupported or oversized explicit slots before reading uploads.
 
     The aggregate maximum is a necessary upper bound derived from pipeline
@@ -233,7 +239,9 @@ def _validate_video_reference_counts(request: VideoGenerationRequest, generator:
                 raise ValueError(f"'{field}' accepts at most {limit} references, got {count}.")
 
 
-def _build_reference_lists(request: VideoGenerationRequest) -> Dict[str, List[MediaRef]]:
+def _build_reference_lists(
+    request: VideoGenerationRequest | SessionOpenRequest,
+) -> Dict[str, List[MediaRef]]:
     """Normalize the HTTP reference fields into lists of ``MediaRef`` objects.
 
     Each of ``image_reference`` / ``video_reference`` / ``audio_reference`` is
@@ -498,7 +506,10 @@ def _apply_deprecated_input_reference(
 
 
 def parse_visual_gen_params(
-    request: ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest,
+    request: ImageGenerationRequest
+    | ImageEditRequest
+    | VideoGenerationRequest
+    | SessionOpenRequest,
     generator: VisualGen,
 ) -> VisualGenParams:
     """Translate an HTTP request into :class:`VisualGenParams`.
@@ -555,7 +566,7 @@ def parse_visual_gen_params(
         _validate_image_edit_request_limits(request, generator)
         params.image_reference = _build_image_edit_reference_list(request.image)
 
-    elif isinstance(request, VideoGenerationRequest):
+    elif isinstance(request, (VideoGenerationRequest, SessionOpenRequest)):
         _validate_video_reference_counts(request, generator)
         if request.frame_rate is not None:
             params.frame_rate = request.frame_rate
@@ -587,7 +598,8 @@ def parse_visual_gen_params(
         for field, refs in _build_reference_lists(request).items():
             if refs:
                 setattr(params, field, refs)
-        _apply_deprecated_input_reference(request.input_reference, params)
+        if hasattr(request, "input_reference"):
+            _apply_deprecated_input_reference(request.input_reference, params)
 
     _warn_if_set_with_no_semantic(request, getattr(generator, "model", None))
     _decode_inline_media(request.extra_params, generator.extra_param_specs)
