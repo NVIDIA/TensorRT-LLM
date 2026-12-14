@@ -591,7 +591,7 @@ a one-time warning and are ignored:
 * `TLLM_SPEC_HOST_ACCEL`: Master opt-in switch (default `0`).
 * `TLLM_SPEC_HOST_FUSED_UPDATE`: Per-loop override for `SpecSampler.update_requests`
   (`fused_update`). Declines and falls back to Python on non-CPU/non-`int32`/non-contiguous
-  host snapshots, ragged `verify_lens` steps, or non-plain request subclasses
+  host snapshots, ragged `verify_lens` steps, target-logprob steps, or non-plain request subclasses
   (`__setattr__`/`__getattr__`/`__slots__`/MRO descriptors).
 * `TLLM_SPEC_HOST_SCAN_SAMPLE`: Per-loop override for `SpecSampler.sample_async`
   (`scan_sample2`).

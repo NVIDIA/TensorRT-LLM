@@ -106,6 +106,8 @@ def _state(
     runtime_draft_len=DRAFT_LEN,
     verify_lens=None,
     draft_lens=...,
+    log_probs=None,
+    unscored_request_ids=None,
 ):
     host = SampleStateTensorsSpec(
         new_tokens=torch.tensor(new_tokens, dtype=torch.int32),
@@ -114,6 +116,8 @@ def _state(
             -1, DRAFT_LEN
         ),
         verify_lens=verify_lens,
+        log_probs=log_probs,
+        unscored_request_ids=unscored_request_ids,
     )
     return SampleStateSpec(
         requests=requests,
@@ -208,7 +212,11 @@ def _clear_envs(mp: pytest.MonkeyPatch) -> None:
 
 
 def _spec_req(
-    rid: int, *, slot: int | None = None, cls: type[LlmRequest] = LlmRequest
+    rid: int,
+    *,
+    slot: int | None = None,
+    cls: type[LlmRequest] = LlmRequest,
+    logprobs: bool = False,
 ) -> LlmRequest:
     sc = SamplingConfig(SamplingParams()._get_sampling_config())
     seq_slot = rid if slot is None else slot
@@ -220,6 +228,8 @@ def _spec_req(
         sampling_config=sc,
         is_streaming=False,
         end_id=END_ID,
+        return_log_probs=logprobs,
+        logprobs_simple_format=logprobs,
     )
     req.state = LlmRequestState.GENERATION_IN_PROGRESS
     return req
@@ -358,6 +368,41 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
         and rr.py_num_draft_tokens_verified == 1
         and ("spec_host", "declined", "fused_update", "ragged verify_lens") in logger._appeared_keys
     )
+    lp_ask, lp_peer = _spec_req(10, slot=1, logprobs=True), _spec_req(11, slot=0)
+    lp_scores = torch.tensor(
+        [[-0.1, -0.2, -0.3, -0.4], [-0.5, -0.6, -0.7, -0.8]], dtype=torch.float32
+    )
+    nt_lp = [[[3], [4]], [[6], [END_ID]], [[8], [6]], [[0], [9]]]
+    sampler.update_requests(_state([lp_ask, lp_peer], nt_lp, [3, 4], log_probs=lp_scores))
+    assert spec_host.counters()["fused_update_calls"] == calls0
+    assert ("spec_host", "declined", "fused_update", "target logprobs") in logger._appeared_keys
+    assert lp_ask.get_tokens(0) == [1, 2, 4, END_ID]
+    assert lp_ask.state == LlmRequestState.GENERATION_COMPLETE
+    assert lp_ask.py_result.log_probs == [lp_scores[0, :2].tolist()]
+    assert lp_peer.get_tokens(0) == [1, 2, 3, 6, 8]
+    assert lp_peer.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert lp_peer.py_result.log_probs is None
+    us_ask, us_peer = _spec_req(12, slot=0, logprobs=True), _spec_req(13, slot=1)
+    nt_us = [[[4], [3]], [[END_ID], [6]], [[6], [8]], [[0], [0]]]
+    sampler.update_requests(_state([us_peer, us_ask], nt_us, [3, 2], unscored_request_ids=[12]))
+    assert spec_host.counters()["fused_update_calls"] == calls0
+    assert (
+        "spec_host",
+        "declined",
+        "fused_update",
+        "unscored target logprobs",
+    ) in logger._appeared_keys
+    assert us_ask.state == LlmRequestState.GENERATION_COMPLETE
+    assert us_ask.is_finished_due_to_cancellation
+    assert us_ask.get_tokens(0) == [1, 2] and us_ask.py_result.log_probs is None
+    assert us_peer.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert us_peer.get_tokens(0) == [1, 2, 3, 6]
+    emp_req = _spec_req(14, slot=0)
+    sampler.update_requests(
+        _state([emp_req], [[[3]], [[4]], [[6]], [[8]]], [2], unscored_request_ids=[])
+    )
+    assert spec_host.counters()["fused_update_calls"] == calls0 + 1
+    assert emp_req.get_tokens(0) == [1, 2, 3, 4]
     dyn_req = type("DynReq", (LlmRequest,), {})
     assert _spec_req(0, cls=dyn_req).py_seq_slot == 0
     assert spec_host.type_check(dyn_req) == (True, "")

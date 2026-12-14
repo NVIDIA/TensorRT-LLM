@@ -1005,6 +1005,12 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if host.verify_lens is not None:
             spec_host.log_declined("fused_update", "ragged verify_lens")
             return False
+        if host.log_probs is not None or host.unscored_request_ids:
+            spec_host.log_declined(
+                "fused_update",
+                "target logprobs" if host.log_probs is not None else "unscored target logprobs",
+            )
+            return False
         nt, lens, drafts = host.new_tokens, host.new_tokens_lens, host.next_draft_tokens
         nt_s, lens_s, dr_s = nt.shape, lens.shape, drafts.shape
         rlen = getattr(state, "runtime_draft_len", self.draft_len)
