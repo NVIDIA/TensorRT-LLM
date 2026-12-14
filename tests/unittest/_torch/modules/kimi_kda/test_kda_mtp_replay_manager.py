@@ -726,29 +726,40 @@ def test_kda_mtp_replay_history_follows_a_suspended_request(slot_taken):
 
 
 @pytest.mark.parametrize(
-    "commits", [True, False, "not_a_mamba_manager"], ids=["replay_state", "other_state", "other"]
+    "commits",
+    [True, False, "not_a_mamba_manager", "no_contract"],
+    ids=["replay_state", "other_state", "other", "no_contract"],
 )
 @pytest.mark.parametrize("num_contexts", [1, 3], ids=["mixed", "contexts_only"])
 def test_skip_drafting_commits_replay_states(commits, num_contexts):
-    """A step without drafts still commits its generation tokens to a replay state.
-
-    Only a recurrent-state manager is asked; another object with the same
-    attribute is not.
-    """
+    """A step without drafts still commits its generation tokens through the acceptance event."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import (
+        SpeculativeAcceptance,
+        SpeculativeAcceptancePhase,
+    )
     from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
+    events = []
     calls = []
 
     class ReplayManager(MambaHybridCacheManagerV2):
         commits_every_generation_step = commits is True
 
+        def on_speculative_acceptance(
+            self, acceptance: SpeculativeAcceptance, phase: SpeculativeAcceptancePhase
+        ) -> None:
+            events.append((acceptance, phase))
+            super().on_speculative_acceptance(acceptance, phase)
+
         def update_mamba_states(self, **kwargs):
             calls.append(kwargs)
 
-    if commits == "not_a_mamba_manager":
+    if commits == "no_contract":
+        manager = SimpleNamespace(on_speculative_acceptance=lambda *args: events.append(args))
+    elif commits == "not_a_mamba_manager":
         manager = SimpleNamespace(
             commits_every_generation_step=True,
             update_mamba_states=lambda **kwargs: calls.append(kwargs),
@@ -773,10 +784,18 @@ def test_skip_drafting_commits_replay_states(commits, num_contexts):
         worker, None, None, None, torch.zeros(3, 8), attn_metadata, SimpleNamespace(), None
     )
 
-    assert out["new_tokens"][:, 0].tolist() == [5, 6, 7]
+    assert out["next_new_tokens"].tolist() == [[5], [6], [7]]
+    out["next_new_tokens"][0, 0] = 0
+    assert out["new_tokens"].tolist() == [[5], [6], [7]]
     if commits is not True or num_contexts == 3:
+        assert events == []
         assert calls == []
         return
+    ((acceptance, phase),) = events
+    assert phase is SpeculativeAcceptancePhase.BASE_STATE
+    assert (acceptance.num_contexts, acceptance.num_gens) == (1, 2)
+    assert acceptance.num_accepted_tokens is out["new_tokens_lens"]
+    assert acceptance.leaf_positions is None
     (call,) = calls
     assert call["attn_metadata"] is attn_metadata
     assert call["num_accepted_tokens"].tolist() == [1, 1, 1]
