@@ -7,6 +7,7 @@ import asyncio
 import base64
 import binascii
 import os
+import threading
 from collections.abc import Mapping
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -41,6 +42,31 @@ IMAGE_EDIT_MAX_OUTPUT_IMAGES = 64
 PATH_REFERENCE_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 _IMAGE_EDIT_INPUT_FORMATS = {"PNG", "JPEG"}
 _INVALID_IMAGE_EDIT_INPUT_MESSAGE = "image edit input is not a PNG/JPEG image"
+# Longest ``extra_params`` string a log line shows verbatim; a longer one (a long caption, or
+# base64 media under a key that is not decoded) is shown as its first
+# ``_LOG_STR_HEAD_CHARS`` characters and its length.
+_LOG_MAX_STR_CHARS = 256
+_LOG_STR_HEAD_CHARS = 32
+# Keys whose base64 string values are decoded at any depth inside a structured extra param
+# whose spec type contains ``bytes`` but is not in ``_TOP_LEVEL_BYTES_TYPES`` (e.g.
+# ``dict_with_bytes``: per-camera ``views[i].control`` / ``views[i].vision``).
+_INLINE_MEDIA_KEYS = frozenset({"control", "vision"})
+# Extra-param spec types whose value itself may be ``bytes``: a top-level string of such a
+# param is decoded as a whole, and of an object value only a top-level ``control`` string is
+# decoded. Other types that contain ``bytes`` (e.g. ``dict_with_bytes``) only take bytes
+# inside a structured value, under ``_INLINE_MEDIA_KEYS``.
+_TOP_LEVEL_BYTES_TYPES = frozenset({"bytes", "bool_or_bytes_or_dict"})
+# Deepest container nesting of an extra param that the media decoder and the log summarizer
+# walk. Far above the real shapes (``multiview.views[i].control`` is three levels deep) and
+# far below Python's recursion limit; the decoder rejects deeper values as a client error.
+_MAX_EXTRA_PARAM_DEPTH = 32
+# Base64 characters decoded per call (whole 4-character groups, 1 MiB) when a string is
+# longer, so that a large media payload is decoded in bounded steps rather than one call.
+_B64_CHUNK_CHARS = 1 << 20
+# Held for every base64 decode call. A decode call holds the GIL from start to end, so
+# concurrent request parses take turns: at most one of them competes with the event loop
+# thread for the GIL at a time. Waiting threads are not served in arrival order.
+_B64_DECODE_LOCK = threading.Lock()
 
 # Per-field warnings for OpenAI-shaped knobs that the engine has no
 # semantic for. Each entry maps the request attribute to the message
@@ -209,6 +235,30 @@ def request_reads_files(
     return False
 
 
+def request_decodes_inline_media(
+    request: ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest,
+    specs: Mapping[str, Any] | None,
+) -> bool:
+    """Whether `parse_visual_gen_params` may base64-decode media in ``request.extra_params``.
+
+    True when an extra param whose spec type accepts ``bytes`` (``specs``, the generator's
+    extra-param specs) holds a string under a top-level bytes type or a structured value
+    (see `_decode_inline_media`). Nothing is decoded to decide.
+    """
+    extra_params = getattr(request, "extra_params", None)
+    if not extra_params or not specs:
+        return False
+    for key, value in extra_params.items():
+        spec_type = getattr(specs.get(key), "type", "")
+        if "bytes" not in spec_type:
+            continue
+        if isinstance(value, str) and spec_type in _TOP_LEVEL_BYTES_TYPES:
+            return True
+        if isinstance(value, (Mapping, list, tuple)):
+            return True
+    return False
+
+
 def _validate_video_reference_counts(request: VideoGenerationRequest, generator: VisualGen) -> None:
     """Reject unsupported or oversized explicit slots before reading uploads.
 
@@ -357,31 +407,135 @@ def _decode_inline_media(extra_params: dict | None, specs) -> None:
     JSON has no byte type, so a client can only inline binary as base64. Any
     extra param whose spec accepts ``bytes`` is decoded here, at the HTTP
     boundary, so pipelines keep a bytes-only contract and never parse
-    transport encodings. Values that already arrived as bytes (multipart)
-    pass through.
+    transport encodings. When the spec type accepts top-level bytes
+    (``_TOP_LEVEL_BYTES_TYPES``), a string value is decoded as a whole and, of an
+    object value, only a top-level ``control`` string is decoded. For other spec
+    types that contain ``bytes`` (e.g. ``dict_with_bytes``), a string value
+    passes through; inside a structured value (objects and lists, at any depth
+    up to ``_MAX_EXTRA_PARAM_DEPTH``), strings under the media keys ``control``
+    and ``vision`` are decoded, into copies of the containers that hold them;
+    strings under other keys are not. Values that are already bytes, ``None``
+    and other types pass through for the pipeline's own validator to judge.
+
+    Raises:
+        ValueError: on a media string that is not valid base64, or a structured
+            value nested deeper than ``_MAX_EXTRA_PARAM_DEPTH``.
     """
     if not extra_params:
         return
     for key, value in list(extra_params.items()):
         spec = specs.get(key) if specs else None
-        if spec is None or "bytes" not in getattr(spec, "type", ""):
+        spec_type = getattr(spec, "type", "")
+        if "bytes" not in spec_type:
             continue
-        if isinstance(value, Mapping):
-            inner = value.get("control")
-            if isinstance(inner, str):
-                extra_params[key] = {**value, "control": _b64(key, inner)}
-        elif isinstance(value, str):
-            extra_params[key] = _b64(key, value)
+        label = f"extra_params['{key}']"
+        if spec_type in _TOP_LEVEL_BYTES_TYPES:
+            if isinstance(value, str):
+                extra_params[key] = _b64(label, value)
+            elif isinstance(value, Mapping) and isinstance(value.get("control"), str):
+                control = _b64(f"{label}.control", value["control"])
+                extra_params[key] = {**value, "control": control}
+            continue
+        decoded = _decode_nested_media(value, label)
+        if decoded is not value:
+            extra_params[key] = decoded
 
 
-def _b64(key: str, value: str) -> bytes:
+def _decode_nested_media(value: Any, label: str, depth: int = 0) -> Any:
+    """Return ``value`` with the base64 strings under ``_INLINE_MEDIA_KEYS`` decoded.
+
+    Containers are copied only where something below them is decoded, so the
+    caller's objects are never mutated and untouched branches are shared.
+    ``depth`` is the number of containers above ``value``; a container at depth
+    ``_MAX_EXTRA_PARAM_DEPTH`` raises ``ValueError``.
+    """
+    if isinstance(value, (Mapping, list, tuple)) and depth >= _MAX_EXTRA_PARAM_DEPTH:
+        raise ValueError(f"{label} is nested more than {_MAX_EXTRA_PARAM_DEPTH} levels deep.")
+    if isinstance(value, Mapping):
+        updates = {}
+        for name, child in value.items():
+            child_label = f"{label}.{name}"
+            if name in _INLINE_MEDIA_KEYS and isinstance(child, str):
+                new_child = _b64(child_label, child)
+            else:
+                new_child = _decode_nested_media(child, child_label, depth + 1)
+            if new_child is not child:
+                updates[name] = new_child
+        return {**value, **updates} if updates else value
+    if isinstance(value, (list, tuple)):
+        items = [
+            _decode_nested_media(item, f"{label}[{index}]", depth + 1)
+            for index, item in enumerate(value)
+        ]
+        if all(new is old for new, old in zip(items, value)):
+            return value
+        return items if isinstance(value, list) else tuple(items)
+    return value
+
+
+def _b64(label: str, value: str) -> bytes:
+    """Strictly decode the base64 string ``value``; ``label`` names it in the error.
+
+    A string longer than ``_B64_CHUNK_CHARS`` is decoded in chunks of that many characters
+    (whole 4-character groups), each by its own ``base64.b64decode(chunk, validate=True)``
+    call. Valid base64 decodes to the bytes of one call. Padding (``=``) in any chunk but the
+    last is rejected, and the last chunk may not start with ``=``, so a run of ``=`` that
+    crosses a chunk boundary is rejected even where one call would accept it. Every decode call
+    holds ``_B64_DECODE_LOCK``.
+
+    Raises:
+        ValueError: if ``value`` is not valid base64 data (a ``data:`` URI is not); the message
+            states that rule.
+    """
     try:
-        return base64.b64decode(value, validate=True)
+        if len(value) <= _B64_CHUNK_CHARS:
+            with _B64_DECODE_LOCK:
+                return base64.b64decode(value, validate=True)
+        parts = []
+        for start in range(0, len(value), _B64_CHUNK_CHARS):
+            chunk = value[start : start + _B64_CHUNK_CHARS]
+            if start + _B64_CHUNK_CHARS < len(value) and "=" in chunk:
+                raise ValueError("base64 padding before the end of the data")
+            with _B64_DECODE_LOCK:
+                parts.append(base64.b64decode(chunk, validate=True))
+        return b"".join(parts)
     except ValueError as exc:  # binascii.Error subclasses ValueError
         raise ValueError(
-            f"extra_params['{key}'] must be base64-encoded media bytes; "
-            "it is not valid base64 data."
+            f"{label} must be base64-encoded media bytes as plain base64 text, without a data: "
+            "URI prefix; it is not valid base64 data."
         ) from exc
+
+
+def _summarize_for_log(value: Any, depth: int = 0) -> Any:
+    """Return ``value`` with media payloads replaced by their size, at any nesting depth.
+
+    Bytes objects become ``<N bytes>``. Strings longer than ``_LOG_MAX_STR_CHARS`` become
+    their first ``_LOG_STR_HEAD_CHARS`` characters followed by ``... <N chars>``.
+    ``depth`` is the number of containers above ``value``; a container at depth
+    ``_MAX_EXTRA_PARAM_DEPTH`` becomes a placeholder, so a log line never raises.
+    """
+    if isinstance(value, (Mapping, list, tuple)) and depth >= _MAX_EXTRA_PARAM_DEPTH:
+        return f"<{type(value).__name__} nested more than {_MAX_EXTRA_PARAM_DEPTH} levels deep>"
+    if isinstance(value, (bytes, bytearray)):
+        return f"<{len(value)} bytes>"
+    if isinstance(value, str) and len(value) > _LOG_MAX_STR_CHARS:
+        return f"{value[:_LOG_STR_HEAD_CHARS]}... <{len(value)} chars>"
+    if isinstance(value, Mapping):
+        return {key: _summarize_for_log(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_summarize_for_log(item, depth + 1) for item in value]
+    return value
+
+
+def params_for_log(params: VisualGenParams) -> VisualGenParams:
+    """Return ``params`` for a log line.
+
+    Inline media bytes and long strings in ``extra_params`` are shown by their size (see
+    ``_summarize_for_log``).
+    """
+    if not params.extra_params:
+        return params
+    return params.model_copy(update={"extra_params": _summarize_for_log(params.extra_params)})
 
 
 def _decode_base64_media(value: str) -> Optional[bytes]:
@@ -513,8 +667,10 @@ def parse_visual_gen_params(
     strict-key/type/range checks (400 via ``ValueError``).
 
     Reads every multipart upload and every ``format='path'`` reference (under
-    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``), so it blocks for a request for which
-    `request_reads_files` is true; run that one off the event loop.
+    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``) and base64-decodes the media in
+    ``extra_params``, so it blocks for a request for which `request_reads_files`
+    or `request_decodes_inline_media` is true; run that one off the event loop
+    (the server runs it on the media-load pool).
     """
     params = generator.default_params
 
