@@ -9,6 +9,13 @@ SPDX-License-Identifier: Apache-2.0
 
 `LLM.generate` and `LLM.generate_async` accept precomputed input embeddings for some or all prompt positions, on the PyTorch backend. The rows replace the token embeddings at those positions; everything after the embedding layer is unchanged. Use this to feed embeddings produced outside the model (for example soft prompts or a separate encoder) without writing a custom model.
 
+If your rows come from a vision-language model's own image or video encoder, use `multi_modal_embeddings` instead (see [Precomputed image and video embeddings](#precomputed-image-and-video-embeddings)): the model then expands the placeholders and computes multimodal positions itself, and the restrictions below on `prompt_embeds` do not apply.
+
+| Rows you have | LLM API input | `trtllm-serve` | Speculative decoding |
+|---|---|---|---|
+| Output of the input embedding layer (soft prompts, a custom encoder, a whole prompt) | `prompt_embeds` | `prompt_embeds` (see [trtllm-serve](../commands/trtllm-serve/trtllm-serve.rst)) | Rejected |
+| Output of a VLM's image or video encoder | `multi_modal_embeddings` | `image_embeds`, `video_embeds` chat parts | Supported |
+
 ## Usage
 
 A prompt given entirely as embeddings:
@@ -37,6 +44,24 @@ out = llm.generate(
 ```
 
 On Qwen2-VL, Qwen2.5-VL and Qwen3-VL the same keys combine with `multi_modal_data`. The mask then indexes the ids before the image or video placeholder expands, and must not select a placeholder.
+
+## Precomputed image and video embeddings
+
+Vision-language models that accept attached embeddings (Qwen2.5-VL, Qwen3-VL, Qwen3.5, LLaVA-NeXT and others that support multimodal disaggregated serving) take them as `multi_modal_embeddings`, one item per placeholder in prompt order. The prompt keeps one image or video placeholder per item, as the chat template renders it. Each item is a dict holding the encoder rows as `mm_embeddings` plus the grid and timing the encoder saw:
+
+```python
+item = {
+    "mm_embeddings": rows,              # [num_rows, width] from this checkpoint's vision encoder
+    "video_grid_thw": [t, h, w],        # from the model's video processor
+    "fps": 30.0,                        # Qwen3-VL / Qwen3.5: source frame rate of the indices
+    "frames_indices": [0, 7, 15, ...],  # Qwen3-VL / Qwen3.5: sampled source frames
+}
+out = llm.generate({"prompt": prompt, "multi_modal_embeddings": {"video": [item]}}, sampling_params)
+```
+
+Images take `{"image": [{"mm_embeddings": rows, "image_grid_thw": [1, h, w]}]}`. Qwen2.5-VL video items take `second_per_grid_ts` instead of `fps` and `frames_indices`; Qwen3-VL and Qwen3.5 also accept `video_timestamps` (one per temporal patch). The row width is the text model's `hidden_size` for Qwen2.5-VL and Qwen3.5, and `hidden_size * (1 + len(deepstack_visual_indexes))` for Qwen3-VL.
+
+The rows must come from the vision encoder of the same checkpoint; nothing checks this, and rows from another model only change the output. With rows from TensorRT-LLM's encoder and the grid and timing of the raw-media request, the output matches the raw-media request; rows from another implementation of the same encoder are numerically close but not bit-identical. Attached embeddings work with `LLM.preprocess`, chunked prefill, KV cache reuse (keyed on the rows and their metadata) and speculative decoding. `trtllm-serve` takes the same items as `image_embeds` and `video_embeds` chat parts.
 
 ## Supported models
 
