@@ -436,7 +436,10 @@ def _sync_local_error(
     payload = None if local_err is None else (local_rank, type(local_err).__name__, str(local_err))
     errors = local_comm.allgather(payload)
     if after_sync is not None:
-        after_sync()
+        try:
+            after_sync()
+        except OSError:
+            pass
     first_err = next((e for e in errors if e is not None), None)
     if first_err is not None:
         if local_err is not None:
@@ -461,7 +464,10 @@ def _drop_page_cache(path: Path) -> None:
     except OSError:
         pass
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 # --- which layers carry a weight ---
@@ -988,17 +994,21 @@ class MistralLarge4Weights(ABC):
             pre_err = exc
         if local_comm is not None:
             _sync_local_error(local_comm, local_rank, pre_err, "checkpoint scalar loading")
+        shard_names: list[str] = []
+        if local_comm is not None:
+            gathered_shards = local_comm.allgather(list(by_file) if shards is not None else None)
+            if any(names is None for names in gathered_shards):
+                shards = None
+            else:
+                shard_names = sorted({n for names in gathered_shards for n in names})
+        elif shards is not None:
+            shard_names = sorted(by_file)
         if shards is None:
             for param, ckpt, index, transform, shard in streamed:
                 fill(param, ckpt, weights[ckpt], index, transform, shard)
         else:
             directory, _ = shards
             on_device = model.lm_head.weight.device.type == "cuda"
-            shard_names = (
-                sorted({n for names in local_comm.allgather(list(by_file)) for n in names})
-                if local_comm is not None
-                else sorted(by_file)
-            )
             for name in shard_names:
                 fpath = directory / name
                 _warm_shard(fpath, local_rank, local_size)

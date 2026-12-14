@@ -1325,17 +1325,7 @@ def test_streamed_load_coordinates_local_ranks_on_shard_union(tmp_path, monkeypa
         assert loop_events == expected
 
 
-@pytest.mark.parametrize("fail_stage", ["index", "scalars", "shard"])
-def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_path, monkeypatch):
-    """A failure on one local rank during index discovery, scalar reading, or shard reading
-    reaches the collective error sync so healthy sibling ranks exit instead of blocking."""
-    ck = _tiny_checkpoint(4)
-    _write_shards(ck, tmp_path)
-    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
-    assert len(shard_names) >= 2
-    fail_shard = shard_names[0]
-
-    local_size = 2
+def _make_shared_local_comms(local_size: int):
     barrier = threading.Barrier(local_size, timeout=5.0)
     slots: list[object] = [None] * local_size
 
@@ -1359,7 +1349,45 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
             barrier.wait()
             return gathered
 
-    comms = [_SharedLocalComm(r) for r in range(local_size)]
+    return barrier, [_SharedLocalComm(r) for r in range(local_size)]
+
+
+def _run_local_workers(local_size: int, barrier: threading.Barrier, fn, stage: str):
+    raised: list[BaseException | None] = [None] * local_size
+
+    def _worker(rank: int) -> None:
+        try:
+            fn(rank)
+        except BaseException as exc:  # noqa: BLE001
+            raised[rank] = exc
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(local_size)]
+    for t in threads:
+        t.start()
+    try:
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), f"worker thread deadlocked during {stage}"
+    finally:
+        for t in threads:
+            if t.is_alive():
+                barrier.abort()
+                t.join(timeout=2.0)
+    return raised
+
+
+@pytest.mark.parametrize("fail_stage", ["index", "scalars", "shard"])
+def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_path, monkeypatch):
+    """A failure on one local rank during index discovery, scalar reading, or shard reading
+    reaches the collective error sync so healthy sibling ranks exit instead of blocking."""
+    ck = _tiny_checkpoint(4)
+    _write_shards(ck, tmp_path)
+    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
+    assert len(shard_names) >= 2
+    fail_shard = shard_names[0]
+
+    local_size = 2
+    barrier, comms = _make_shared_local_comms(local_size)
     tls = threading.local()
     warmed = [False] * local_size
     dropped: list[tuple[int, str]] = []
@@ -1403,28 +1431,12 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
     monkeypatch.setattr(WT, "safe_open", _open)
     monkeypatch.setattr(WT, "_drop_page_cache", _drop)
 
-    raised: list[BaseException | None] = [None] * local_size
-
     def _worker(rank: int) -> None:
         tls.rank = rank
         loaded = _Shell(_TINY[4], 4, rank, "cpu")
-        try:
-            W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
-        except BaseException as exc:  # noqa: BLE001
-            raised[rank] = exc
+        W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
 
-    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(local_size)]
-    for t in threads:
-        t.start()
-    try:
-        for t in threads:
-            t.join(timeout=10.0)
-            assert not t.is_alive(), f"worker thread deadlocked during {fail_stage} failure"
-    finally:
-        for t in threads:
-            if t.is_alive():
-                barrier.abort()
-                t.join(timeout=2.0)
+    raised = _run_local_workers(local_size, barrier, _worker, f"{fail_stage} failure")
 
     expected_msg, expected_context, expected_dropped = {
         "index": ("simulated index read error", "checkpoint index discovery", []),
@@ -1438,6 +1450,118 @@ def test_streamed_load_propagates_rank_failure_without_deadlock(fail_stage, tmp_
     assert f"Local rank 1 failed during {expected_context}" in str(raised[0])
     assert f"OSError: {expected_msg}" in str(raised[0])
     assert dropped == expected_dropped
+
+
+def test_streamed_load_ignores_drop_page_cache_oserror(tmp_path, monkeypatch):
+    """Advisory page-cache eviction errors (including `os.close` `OSError`) on local rank 0
+    must never leave sibling ranks waiting at the next shard's collective or mask a sibling
+    read error."""
+    ck = _tiny_checkpoint(4)
+    _write_shards(ck, tmp_path)
+    shard_names = sorted(p.name for p in tmp_path.glob("*.safetensors"))
+    assert len(shard_names) >= 2
+    first_shard = tmp_path / shard_names[0]
+
+    # Direct `_drop_page_cache`: `os.close` raising OSError must be swallowed.
+    real_close = WT.os.close
+    close_calls = 0
+
+    def _failing_close(fd):
+        nonlocal close_calls
+        close_calls += 1
+        real_close(fd)
+        raise OSError("simulated close error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(WT.os, "close", _failing_close)
+        WT._drop_page_cache(first_shard)
+    assert close_calls == 1
+
+    # Multi-rank coordinated load: `after_sync` raising OSError on a non-final shard must not
+    # unwind rank 0 or strand peers at the next shard's barrier.
+    local_size = 2
+    barrier, comms = _make_shared_local_comms(local_size)
+    drop_attempts: list[str] = []
+
+    def _failing_drop(path):
+        drop_attempts.append(Path(path).name)
+        if Path(path).name == shard_names[0]:
+            raise OSError("simulated rank-0 cache drop error")
+
+    monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
+    monkeypatch.setattr(WT, "_warm_shard", lambda *_a, **_kw: None)
+    monkeypatch.setattr(WT, "_drop_page_cache", _failing_drop)
+
+    shells: list[object] = [None] * local_size
+
+    def _worker(rank: int) -> None:
+        loaded = _Shell(_TINY[4], 4, rank, "cpu")
+        W.MODEL_WEIGHTS.load_checkpoint(loaded, tmp_path)
+        shells[rank] = loaded
+
+    raised = _run_local_workers(local_size, barrier, _worker, "drop-cache OSError")
+    assert raised == [None, None]
+    assert drop_attempts == shard_names
+
+    # If a sibling failed on the same shard, the sibling error is still reported after an
+    # `after_sync` OSError on local rank 0.
+    barrier2, comms2 = _make_shared_local_comms(local_size)
+
+    def _sync_worker(rank: int) -> None:
+        WT._sync_local_error(
+            comms2[rank],
+            rank,
+            OSError("sibling shard failure") if rank == 1 else None,
+            "loading shard 0",
+            after_sync=(lambda: _failing_drop(first_shard)) if rank == 0 else None,
+        )
+
+    raised2 = _run_local_workers(local_size, barrier2, _sync_worker, "drop-cache + sibling error")
+    assert isinstance(raised2[1], OSError)
+    assert isinstance(raised2[0], RuntimeError)
+    assert "Local rank 1 failed during loading shard 0: OSError: sibling shard failure" in str(
+        raised2[0]
+    )
+
+
+def test_load_agrees_on_dict_fallback_when_shard_index_diverges(tmp_path, monkeypatch):
+    """When `load` is given a weight dict and ranks disagree on whether `_shard_files` can
+    reopen checkpoint shards, all local ranks agree to fall back to the dict instead of
+    entering the shard-name collective asymmetrically."""
+    ck = _tiny_checkpoint(4)
+    _write_shards(ck, tmp_path)
+    _, weight_map = WT.checkpoint_shards(tmp_path)
+
+    local_size = 2
+    barrier, comms = _make_shared_local_comms(local_size)
+    warm_calls: list[str] = []
+
+    def _divergent_shard_files(core, _weights):
+        return (tmp_path, weight_map) if core.model_config.mapping.rank == 0 else None
+
+    monkeypatch.setattr(WT, "_local_shard_comm", lambda core: comms[core.model_config.mapping.rank])
+    monkeypatch.setattr(WT, "_shard_files", _divergent_shard_files)
+    monkeypatch.setattr(WT, "_warm_shard", lambda path, *_a: warm_calls.append(Path(path).name))
+
+    shells: list[object] = [None] * local_size
+
+    def _worker(rank: int) -> None:
+        loaded = _Shell(_TINY[4], 4, rank, "cpu")
+        W.MODEL_WEIGHTS.load(loaded, dict(ck))
+        shells[rank] = loaded
+
+    raised = _run_local_workers(local_size, barrier, _worker, "mixed shard/dict mode")
+    assert raised == [None, None]
+    assert warm_calls == []
+
+    monkeypatch.setattr(WT, "_local_shard_comm", lambda _core: None)
+    for rank in range(local_size):
+        ref = _Shell(_TINY[4], 4, rank, "cpu")
+        W.MODEL_WEIGHTS.load(ref, dict(ck))
+        got, want = dict(shells[rank].named_parameters()), dict(ref.named_parameters())
+        assert set(got) == set(want)
+        for key in want:
+            assert torch.equal(_bytes(got[key].data), _bytes(want[key].data)), (rank, key)
 
 
 @_WORLDS
