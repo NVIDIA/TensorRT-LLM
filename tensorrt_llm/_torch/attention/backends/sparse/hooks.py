@@ -8,10 +8,10 @@ subclass directly.
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Optional
 
+from .params import SparseRuntimeParams
 from .skip_softmax import SkipSoftmaxParams
 
 if TYPE_CHECKING:
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from ...mla import MLA
     from ..interface import AttentionForwardArgs, AttentionMask, AttentionMetadata
     from ..trtllm import TrtllmAttention
-    from .params import SparseRuntimeParams
 
 __all__ = [
     "AttentionSparseHooks",
@@ -250,16 +249,33 @@ def prepare_sparse_runtime_params(
     block_sparse_inputs = backend.block_sparse_attn_predict(q, k, v, metadata, forward_args)
     has_attn_indices = attn_indices is not None or attn_offsets is not None
     sparse_params = backend.sparse_params
-    runtime_params = replace(
-        forward_args.sparse_runtime_params,
+    indices_block_size = sparse_params.indices_block_size if has_attn_indices else 0
+    base = forward_args.sparse_runtime_params
+    is_skip_softmax = isinstance(sparse_params, SkipSoftmaxParams)
+    if (
+        not is_skip_softmax
+        and base.sparse_kv_indices is kv_indices
+        and base.sparse_kv_offsets is kv_offsets
+        and base.sparse_attn_indices is attn_indices
+        and base.sparse_attn_offsets is attn_offsets
+        and base.sparse_attn_indices_block_size == indices_block_size
+        and base.block_sparse_inputs is block_sparse_inputs
+    ):
+        return base
+    runtime_params = SparseRuntimeParams(
         sparse_kv_indices=kv_indices,
         sparse_kv_offsets=kv_offsets,
         sparse_attn_indices=attn_indices,
         sparse_attn_offsets=attn_offsets,
-        sparse_attn_indices_block_size=sparse_params.indices_block_size if has_attn_indices else 0,
+        sparse_attn_indices_block_size=indices_block_size,
+        sparse_attn_kv_lens=base.sparse_attn_kv_lens,
+        aux_kv_cache_pool_ptr=base.aux_kv_cache_pool_ptr,
+        max_num_ctas_per_seq_kv=base.max_num_ctas_per_seq_kv,
+        threshold_scale_factor_prefill=base.threshold_scale_factor_prefill,
+        threshold_scale_factor_decode=base.threshold_scale_factor_decode,
         block_sparse_inputs=block_sparse_inputs,
     )
-    if isinstance(sparse_params, SkipSoftmaxParams):
+    if is_skip_softmax:
         runtime_params = sparse_params.scheduler.get_runtime_params(
             runtime_params=runtime_params,
             timestep=forward_args.timestep,

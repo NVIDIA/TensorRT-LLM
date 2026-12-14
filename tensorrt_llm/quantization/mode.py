@@ -228,24 +228,9 @@ class QuantMode(IntFlag):
         return self._any(self.INT4_WEIGHTS | self.INT8_WEIGHTS)
 
     def has_any_quant(self, exclude_kv_cache: bool = False):
-        has_quant = self._any(self.INT4_WEIGHTS
-                              | self.INT8_WEIGHTS
-                              | self.ACTIVATIONS
-                              | self.FP8_QDQ | self.FP8_ROWWISE
-                              | self.W4A8_QSERVE
-                              | self.FP8_1x128_128x128
-                              | self.NVFP4
-                              | self.W4A8_NVFP4_FP8
-                              | self.W4A8_MXFP4_FP8
-                              | self.W4A16_MXFP4
-                              | self.W4A8_MXFP4_MXFP8
-                              | self.MXFP8
-                              | self.NVFP4_PLUS)
-        if exclude_kv_cache:
-            return has_quant
-
-        return has_quant | self._any(self.INT8_KV_CACHE | self.FP8_KV_CACHE
-                                     | self.NVFP4_KV_CACHE)
+        mask = (_ANY_QUANT_EXCL_KV_MASK
+                if exclude_kv_cache else _ANY_QUANT_ALL_MASK)
+        return (int(self) & mask) != 0
 
     def set_int8_kv_cache(self):
         return self | self.INT8_KV_CACHE
@@ -519,6 +504,25 @@ class QuantMode(IntFlag):
             'weight_only_precision':
             'int8' if self.is_int8_weight_only() else 'int4',
         }
+
+
+_ANY_QUANT_EXCL_KV_MASK = int(QuantMode.INT4_WEIGHTS
+                              | QuantMode.INT8_WEIGHTS
+                              | QuantMode.ACTIVATIONS
+                              | QuantMode.FP8_QDQ
+                              | QuantMode.FP8_ROWWISE
+                              | QuantMode.W4A8_QSERVE
+                              | QuantMode.FP8_1x128_128x128
+                              | QuantMode.NVFP4
+                              | QuantMode.W4A8_NVFP4_FP8
+                              | QuantMode.W4A8_MXFP4_FP8
+                              | QuantMode.W4A16_MXFP4
+                              | QuantMode.W4A8_MXFP4_MXFP8
+                              | QuantMode.MXFP8
+                              | QuantMode.NVFP4_PLUS)
+_ANY_QUANT_ALL_MASK = _ANY_QUANT_EXCL_KV_MASK | int(QuantMode.INT8_KV_CACHE
+                                                    | QuantMode.FP8_KV_CACHE
+                                                    | QuantMode.NVFP4_KV_CACHE)
 
 
 class GroupwiseQuantAlgo:

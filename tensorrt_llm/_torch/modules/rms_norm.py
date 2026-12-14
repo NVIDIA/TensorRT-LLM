@@ -41,6 +41,7 @@ _WS_MAX_N = 16384
 # Measured at N=7168 on GB200 (ws first overtakes at M=4096, ~6% faster;
 # M<=3072 favors reduce_fusion).
 _WS_M_THRESHOLD = 4096
+_FLASHINFER_NORM_OPS = None
 
 
 class Fp8NormOutput(NamedTuple):
@@ -217,10 +218,19 @@ class RMSNorm(nn.Module):
                 )
         elif IS_FLASHINFER_AVAILABLE and hidden_states.dtype in (
                 torch.float16, torch.bfloat16):
-            from ..custom_ops import (flashinfer_fused_add_rmsnorm,
-                                      flashinfer_gemma_fused_add_rmsnorm,
-                                      flashinfer_gemma_rmsnorm,
-                                      flashinfer_rmsnorm)
+            global _FLASHINFER_NORM_OPS
+            if _FLASHINFER_NORM_OPS is None:
+                from ..custom_ops import (flashinfer_fused_add_rmsnorm,
+                                          flashinfer_gemma_fused_add_rmsnorm,
+                                          flashinfer_gemma_rmsnorm,
+                                          flashinfer_rmsnorm)
+                _FLASHINFER_NORM_OPS = (flashinfer_fused_add_rmsnorm,
+                                        flashinfer_gemma_fused_add_rmsnorm,
+                                        flashinfer_gemma_rmsnorm,
+                                        flashinfer_rmsnorm)
+            (flashinfer_fused_add_rmsnorm, flashinfer_gemma_fused_add_rmsnorm,
+             flashinfer_gemma_rmsnorm,
+             flashinfer_rmsnorm) = (_FLASHINFER_NORM_OPS)
             if residual is not None:
                 if not self.use_gemma:
                     flashinfer_fused_add_rmsnorm(hidden_states, residual,
