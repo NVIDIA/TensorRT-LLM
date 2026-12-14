@@ -159,10 +159,18 @@ def _build_mixed_batch(
     for i, ((h, w), n_crops) in enumerate(zip(grids, valid_counts)):
         input_embeds[i, :n_crops] = torch.randn((n_crops, 3, crop_size, crop_size))
         attn_mask[i, :n_crops] = 1.0
-        if partial_last_row_for_first and i == 0:
-            # Simulate a non-square image (e.g. 384x303) whose bottom rows in the
-            # local crop are padded out in image_attention_mask.
-            attn_mask[i, 1, -2:, :] = 0.0
+        if partial_last_row_for_first:
+            if i == 0:
+                # Simulate a non-square image (e.g. 384x303) whose bottom rows in the
+                # bottom local crops are padded out in image_attention_mask.
+                attn_mask[i, 1 + (h - 1) * w : 1 + h * w, -2:, :] = 0.0
+            else:
+                # Give later images distinct partially padded masks across crops (bottom
+                # rows and right-edge columns) so crop-order swaps are caught.
+                if h > 1:
+                    attn_mask[i, 1 + (h - 1) * w : 1 + h * w, -2:, :] = 0.0
+                for row in range(h):
+                    attn_mask[i, 1 + row * w + (w - 1), :, -2:] = 0.0
         if poison_padded_with_nan and n_crops < max_crops:
             input_embeds[i, n_crops:] = float("nan")
 
