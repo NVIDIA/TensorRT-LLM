@@ -12,8 +12,8 @@ SHARED_WIDTH = 10240
 SHARED_DOWN_SCALES = (0.004359654150903225, 6.035714149475098)
 
 
-def supports_relu2_fp8(rows: int) -> bool:
-    return 0 < rows <= MAX_ROWS
+def supports_relu2_fp8(rows: int, max_rows: int = MAX_ROWS) -> bool:
+    return 0 < rows <= min(max_rows, MAX_ROWS)
 
 
 class Relu2StaticFp8(OpWrapper):

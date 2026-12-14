@@ -18,7 +18,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.moe.fp4_block_scale_m
     ACT_TYPE_RELU2,
     fp4_block_scale_moe_relu2,
 )
-from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2LayerCache
 
 from . import weights as _weights
 
@@ -79,25 +78,10 @@ class _Moe(NamedTuple):
     out2_scale: torch.Tensor
 
 
-class _Bound(NamedTuple):
-    """Everything taken off one KV cache manager: the attention layers' pool rows and the
-    mamba layers' conv and SSM state pools."""
-
-    cm: object
-    pool_row: dict
-    conv: dict
-    ssm: dict
-    verify_states: dict[int, Mamba2LayerCache]
-    stochastic_rounding: bool
-    philox_rounds: int
-    seed_base: int
-
-
 def _dp_pad_rows(md: AttentionMetadata, num_tokens: int, rank: int) -> int:
     counts = [int(count) for count in md.all_rank_num_tokens]
-    assert len(counts) == 4 and counts[rank] == num_tokens, (
-        f"ADP rank {rank} has {num_tokens} tokens, but metadata reports {counts}"
-    )
+    if len(counts) != 4 or not 0 <= rank < 4 or counts[rank] != num_tokens:
+        raise ValueError(f"ADP rank {rank} has {num_tokens} tokens, but metadata reports {counts}")
     return max(counts) - num_tokens
 
 
@@ -251,7 +235,8 @@ def _layer_views(core) -> list:
         elif kind == "attention":
             L = _Attention(qkv=w[f"l{i}_qkv_w"].t(), o=w[f"l{i}_o_w"].t())
         else:
-            assert kind == "moe", kind
+            if kind != "moe":
+                raise ValueError(f"Unsupported Ultra block type {kind!r} at layer {i}")
             fc1_is = w[f"l{i}_ex_fc1_is"]
             fc2_is = w[f"l{i}_ex_fc2_is"]
             fc1_ws2 = w[f"l{i}_ex_fc1_ws2"]

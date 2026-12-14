@@ -15,6 +15,7 @@ from torch import nn
 
 from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch import memory as memory_mod
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.models.checkpoints import memory_init, model_hooks
 from tensorrt_llm._torch.models.checkpoints.gms import model_loading as gms_loading
@@ -256,6 +257,45 @@ def _tiny_profile_registry() -> PostTransformProfileRegistry:
             ),
         )
     )
+
+
+@pytest.mark.parametrize(
+    "collective,peer_error",
+    [(False, None), (True, None), (True, "RuntimeError: construction failed")],
+    ids=["ordinary", "collective", "peer-failed"],
+)
+def test_gms_load_agreement(
+    monkeypatch: pytest.MonkeyPatch, collective: bool, peer_error: str | None
+) -> None:
+    events = []
+    loader = _make_loader(monkeypatch, events=events)
+    config = loader._load_and_validate_config.return_value
+
+    def resolve_target(*_args: object) -> SimpleNamespace:
+        loader._needs_load_agreement = collective
+        return config
+
+    def gather(report: str | None) -> list[str | None]:
+        events.append("agree")
+        return [report, peer_error]
+
+    loader._load_and_validate_config.side_effect = resolve_target
+    monkeypatch.setattr(Distributed, "get", lambda _: SimpleNamespace(allgather=gather))
+    if collective:
+        model = memory_init.AutoModelForCausalLM.from_config.return_value
+        model.finalize_collective_load = lambda: events.append("finalize")
+    _install_gms_backend(monkeypatch, _build_gms_backend(is_rw=False, events=events))
+    checkpoint = MagicMock(checkpoint_format="HF")
+
+    if peer_error:
+        with pytest.raises(RuntimeError, match="Rank 1 failed to load the model: " + peer_error):
+            loader.load("/ckpt", checkpoint)
+        gms_loading.load_gms_weights.assert_not_called()
+        assert events == ["agree"]
+    else:
+        loader.load("/ckpt", checkpoint)
+        read = ["setup_aliases", "materialize", "cache_derived_state"]
+        assert events == (["agree", *read, "agree", "finalize"] if collective else read)
 
 
 @pytest.mark.parametrize(

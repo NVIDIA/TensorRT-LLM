@@ -19,6 +19,7 @@ if sys.version_info[:2] >= (3, 12):
 else:
     from typing_extensions import override
 
+from tensorrt_llm._torch.pyexecutor.config_utils import is_speculation_gate_enabled
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     MambaLayerCache,
@@ -551,14 +552,9 @@ def mamba2_has_variable_draft_width(
     spec_config: object | None, max_batch_size: int | None = None
 ) -> bool:
     """Replay needs a full verify window on every subsequent generation step."""
-    scheduled = (
-        getattr(spec_config, "draft_len_schedule", None) is not None
-        or getattr(spec_config, "max_concurrency", None) is not None
-    )
-    if not scheduled:
-        return (getattr(spec_config, "acceptance_rate_window_size", None) or 0) > 0 and (
-            getattr(spec_config, "acceptance_rate_threshold", None) or 0
-        ) > 0
+    schedule = getattr(spec_config, "draft_len_schedule", None)
+    if schedule is None and getattr(spec_config, "max_concurrency", None) is None:
+        return is_speculation_gate_enabled(spec_config)
 
     # A schedule is only proven safe for linear one-engine MTP-Eagle. Do not
     # infer a cap from CUDA graph sizes: eager batches can exceed those sizes.
@@ -570,7 +566,7 @@ def mamba2_has_variable_draft_width(
         return True
     allocated = spec_config.tokens_per_gen_step - 1
     widths = _reachable_draft_lengths(spec_config, max_batch_size or 1)
-    if max(spec_config.draft_len_schedule.values()) > min(width, allocated):
+    if schedule and max(schedule.values()) > min(width, allocated):
         raise ValueError("Mamba2 draft length exceeds the allocated verify window")
     return not max_batch_size or allocated != width or widths != {allocated}
 

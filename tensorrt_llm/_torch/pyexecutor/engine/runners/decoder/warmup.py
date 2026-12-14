@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
-from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
+from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only, is_speculation_gate_enabled
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManager,
     ResourceManagerType,
@@ -332,10 +332,7 @@ def _generation_draft_lens(config: DecoderRunnerConfig) -> list[int]:
             draft_lens.add(0)
     if spec_config.max_concurrency is not None and not spec_config.spec_dec_mode.use_one_engine():
         draft_lens.add(0)
-    if (
-        spec_config.acceptance_rate_window_size
-        and spec_config.acceptance_rate_threshold is not None
-    ):
+    if is_speculation_gate_enabled(spec_config):
         draft_lens.add(0)
     draft_lens.discard(static_draft_len)
     return [static_draft_len, *sorted(draft_lens, reverse=True)]

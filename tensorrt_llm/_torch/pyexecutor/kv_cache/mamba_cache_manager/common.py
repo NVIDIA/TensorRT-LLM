@@ -32,7 +32,10 @@ else:
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
+from tensorrt_llm._torch.pyexecutor.config_utils import (
+    is_speculation_gate_enabled,
+    mamba_effective_tp_size,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -328,18 +331,19 @@ def _reachable_draft_lengths(
         and hasattr(spec_dec_mode, "support_dynamic_draft_len")
         and spec_dec_mode.support_dynamic_draft_len()
     )
-    if (
-        draft_len_schedule is None
-        and supports_dynamic_draft_len
-        and getattr(spec_config, "max_concurrency", None) is not None
-        and getattr(spec_config, "max_draft_len", None) is not None
-    ):
-        # The first config validation may precede checkpoint width resolution.
-        # Translate the alias on the serving config too, so the scheduler agrees.
-        spec_config.validate_max_concurrency_and_draft_len_schedule_mutually_exclusive()
-        draft_len_schedule = spec_config.draft_len_schedule
-    if draft_len_schedule and supports_dynamic_draft_len:
-        runtime_draft_lengths = set()
+    max_concurrency = getattr(spec_config, "max_concurrency", None)
+    max_draft_len = getattr(spec_config, "max_draft_len", None)
+    # Sizing may inspect a partially resolved config. Interpret the cutoff
+    # locally so queries never change the scheduler's config.
+    if draft_len_schedule is None and max_concurrency is not None and max_draft_len is not None:
+        draft_len_schedule = {max_concurrency: max_draft_len}
+
+    max_draft_len = max_draft_len or 0
+    max_total_draft_tokens = getattr(spec_config, "max_total_draft_tokens", 0) or 0
+    is_linear_tree = getattr(spec_config, "is_linear_tree", max_draft_len == max_total_draft_tokens)
+    # Warmup always runs the static width, even if no scheduled batch reaches it.
+    runtime_draft_lengths = {max_draft_len if is_linear_tree else max_total_draft_tokens}
+    if draft_len_schedule is not None and supports_dynamic_draft_len:
         first_uncovered_batch_size = 1
         for batch_size_threshold, draft_len in draft_len_schedule.items():
             if first_uncovered_batch_size > max_batch_size:
@@ -349,22 +353,8 @@ def _reachable_draft_lengths(
                 first_uncovered_batch_size = batch_size_threshold + 1
         if first_uncovered_batch_size <= max_batch_size:
             runtime_draft_lengths.add(0)
-    else:
-        max_draft_len = getattr(spec_config, "max_draft_len", 0) or 0
-        max_total_draft_tokens = getattr(spec_config, "max_total_draft_tokens", 0) or 0
-        is_linear_tree = getattr(
-            spec_config,
-            "is_linear_tree",
-            max_draft_len == max_total_draft_tokens,
-        )
-        static_draft_len = max_draft_len if is_linear_tree else max_total_draft_tokens
-        runtime_draft_lengths = {static_draft_len or 0}
 
-    if (
-        include_acceptance_gate
-        and (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0
-        and (getattr(spec_config, "acceptance_rate_threshold", 0) or 0) > 0
-    ):
+    if include_acceptance_gate and is_speculation_gate_enabled(spec_config):
         runtime_draft_lengths.add(0)
     return runtime_draft_lengths
 

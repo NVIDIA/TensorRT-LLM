@@ -493,6 +493,13 @@ def is_minimax_m3(sparse_attention_config):
     return sparse_attention_config is not None and sparse_attention_config.algorithm == "minimax_m3"
 
 
+def is_speculation_gate_enabled(spec_config: object | None) -> bool:
+    """Only a positive threshold can trip the gate for a nonnegative acceptance rate."""
+    window = getattr(spec_config, 'acceptance_rate_window_size', None)
+    threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
+    return (window or 0) > 0 and (threshold or 0) > 0
+
+
 def is_decode_only(
         sparse_attention_config: Optional[SparseAttentionConfig]) -> bool:
     """True when the sparse attention config restricts the worker to decode.

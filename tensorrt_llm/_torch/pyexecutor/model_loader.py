@@ -1784,6 +1784,10 @@ class ModelLoader:
                     self.spec_config.speculative_model)
 
         elif load_format == LoadFormat.GMS:
+            # Report construction and identity failures before any peer opens
+            # a GMS session or commits weights to its shared pool.
+            if self._needs_load_agreement:
+                _agree_on_load(self.mapping)
             gms_result = gms_loading.load_gms_weights(
                 model,
                 gms_config=self.llm_args.gms_config,

@@ -176,3 +176,12 @@ class GatherInitialStateFp32(OpWrapper):
 
 
 gather_initial_state_fp32 = GatherInitialStateFp32()
+
+
+def gather_and_mask_initial_state(
+    pool: torch.Tensor, indices: torch.Tensor, has_initial_state: torch.Tensor
+) -> torch.Tensor:
+    """Read the selected slots in FP32 and clear recycled state for fresh prompts."""
+    initial = pool[indices].to(torch.float32)
+    initial.masked_fill_(~has_initial_state.view(-1, 1, 1, 1), 0)
+    return initial

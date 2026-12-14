@@ -125,3 +125,17 @@ def test_transport_is_finalized_for_target_and_draft(monkeypatch, peer_scale):
     monkeypatch.setattr(Distributed, "get", lambda _: SimpleNamespace(allgather=gather))
     ModelingV2Nemotron3UltraNvfp4Sm100Dep4.finalize_collective_load(shell)
     assert core.compact_moe == draft.compact_moe == (peer_scale == 1.0)
+
+
+def test_adp_padding_rejects_inconsistent_rank_metadata():
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.layers import (  # noqa: E501
+        _dp_pad_rows,
+    )
+
+    md = SimpleNamespace(all_rank_num_tokens=[2, 4, 1, 0])
+    assert _dp_pad_rows(md, 0, 3) == 4
+    with pytest.raises(ValueError, match="ADP rank 2"):
+        _dp_pad_rows(md, 2, 2)
+    md.all_rank_num_tokens = [2, 4, 1]
+    with pytest.raises(ValueError, match="ADP rank 3"):
+        _dp_pad_rows(md, 0, 3)

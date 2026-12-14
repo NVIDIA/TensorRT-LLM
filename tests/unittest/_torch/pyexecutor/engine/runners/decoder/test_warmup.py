@@ -765,6 +765,13 @@ def test_attention_warmup_covers_enabled_request_phases(
             ),
             [(3, True), (0, True)],
         ),
+        # A zero threshold cannot disable speculation, so replay needs only the static width.
+        (
+            MTPDecodingConfig(
+                max_draft_len=3, acceptance_rate_window_size=8, acceptance_rate_threshold=0.0
+            ),
+            [(3, True)],
+        ),
         # A drafter pads its drafts back to the static length...
         (NGramDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 4: 1}), [(3, True)]),
         # ...and runs without speculation where its schedule gives zero,
@@ -793,6 +800,7 @@ def test_attention_warmup_covers_enabled_request_phases(
         "schedule-covers-batch",
         "mtp-max-concurrency",
         "acceptance",
+        "zero-acceptance-threshold",
         "drafter-schedule",
         "drafter-schedule-zero",
         "drafter-schedule-below-smallest",

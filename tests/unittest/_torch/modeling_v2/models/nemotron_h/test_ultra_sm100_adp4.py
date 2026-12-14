@@ -609,3 +609,86 @@ def test_adp4_trunk_and_mtp_declare_full_attention_shapes_on_meta() -> None:
     assert draft.w["shared_up"].shape == (10240, 8192)
     assert draft.w["expert_up"].shape == (128, 5120, 2048)
     assert all(param.device.type == "meta" for param in (*trunk.values(), *draft.parameters()))
+
+
+@pytest.mark.parametrize("layout,compact", [("dep4", True), ("dep4", False), ("tep4", False)])
+def test_dummy_weights_preserve_ultra_calibration(
+    monkeypatch: pytest.MonkeyPatch, layout: str, compact: bool
+) -> None:
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
+
+    module = import_module(f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.modeling")
+    config = _model_config(_mapping(enable_attention_dp=layout == "dep4"))
+    # Keep all three layer kinds and two experts per rank in a CPU-sized model.
+    cfg = config.pretrained_config
+    cfg.torch_dtype = config.torch_dtype
+    cfg.vocab_size = cfg.hidden_size = cfg.moe_shared_expert_intermediate_size = 32
+    cfg.moe_latent_size = cfg.moe_intermediate_size = 16
+    cfg.mamba_num_heads = cfg.n_groups = cfg.num_attention_heads = 4
+    cfg.head_dim = cfg.mamba_head_dim = cfg.ssm_state_size = 8
+    cfg.n_routed_experts, cfg.num_experts_per_tok = 8, 2
+    if layout == "dep4":
+        monkeypatch.setattr(module, "mpi_disabled", lambda: False)
+        monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", str(int(compact)))
+        config.moe_backend_requested = "CUTEDSL" if compact else "TRTLLM"
+        core = module.NemotronUltraDep4ModelingV2(config)
+    else:
+        core = module.NemotronUltraTep4ModelingV2(config)
+    draft = core.mtp_layer_cls(config, layer_idx=3)
+    initialize_dummy_weights(torch.nn.ModuleList([core, draft]))
+
+    if layout == "dep4":
+        comm = SimpleNamespace(allgather=lambda status: [status] * 4)
+        monkeypatch.setattr(Distributed, "get", lambda _: comm)
+        shell = SimpleNamespace(model=core, draft_model=SimpleNamespace(mtp_layers=[draft]))
+        module.ModelingV2Nemotron3UltraNvfp4Sm100Dep4.finalize_collective_load(shell)
+        assert core.compact_moe == draft.compact_moe == compact
+
+    for key in ("l1_k_scale", "l1_v_scale", "l0_in_proj_is", "l0_out_proj_ws", "l2_sh_down_is"):
+        assert torch.all(core.w[key] == 1)
+    for projection in ("fc1", "fc2"):
+        prefix = f"l2_ex_{projection}"
+        assert torch.all(core.w[f"{prefix}_is"] == 1)
+        assert torch.all(core.w[f"{prefix}_ws2"] == 1)
+        assert torch.all(core.w[f"{prefix}_s"].view(torch.float8_e4m3fn).float() == 1)
+    assert torch.all(core.w["l0_A"] < 0)
+    assert torch.equal(core.w["l0_D"], core.w["l0_D"].bfloat16().float())
+    assert torch.all(draft.w["gate_bias"].abs() <= 1e-3)
+
+
+def test_hybrid_pool_binding_checks_each_layer_and_capture(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.cache import bind_cache_manager
+
+    dims = SimpleNamespace(
+        attn_layers=[1],
+        mamba_layers=[0, 2],
+        conv_r=2,
+        conv_kernel=3,
+        heads_r=1,
+        head_dim_ssm=2,
+        ssm_state=3,
+    )
+    config = _model_config(_mapping())
+    quant = config.quant_config
+    quant.mamba_ssm_cache_dtype = torch.float16
+    quant.mamba_ssm_stochastic_rounding = False
+    quant.mamba_ssm_philox_rounds = 0
+    states = {i: torch.empty(4, 1, 2, 3, dtype=torch.float16) for i in dims.mamba_layers}
+    manager = SimpleNamespace(
+        get_conv_states=lambda _: torch.empty(4, 2, 2),
+        get_ssm_states=states.__getitem__,
+        layer_offsets={1: 7},
+    )
+    md = SimpleNamespace(
+        kv_cache_manager=manager, effective_beam_width=1, cache_indirection=None, is_cross=False
+    )
+    bound = bind_cache_manager(md, dims, config, None)
+    assert bound.pool_row == {1: 7} and bound.ssm[2] is states[2]
+    states[2] = states[2].float()
+    with pytest.raises(RuntimeError, match="Layer 2 SSM"):
+        bind_cache_manager(md, dims, config, None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    md.kv_cache_manager = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="during CUDA graph capture"):
+        bind_cache_manager(md, dims, config, bound)

@@ -116,7 +116,7 @@ from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
 from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
-from .config_utils import is_decode_only
+from .config_utils import is_decode_only, is_speculation_gate_enabled
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
                                             is_one_token_request)
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
@@ -1522,11 +1522,10 @@ class PyExecutor:
         self.speculation_permanently_disabled = False
         self.speculation_gate = None
         spec_config = self.model_engine.spec_config
-        if spec_config is not None:
-            window = getattr(spec_config, 'acceptance_rate_window_size', None)
-            threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
-            if window and threshold is not None:
-                self.speculation_gate = SpeculationGate(window, threshold)
+        if is_speculation_gate_enabled(spec_config):
+            self.speculation_gate = SpeculationGate(
+                spec_config.acceptance_rate_window_size,
+                spec_config.acceptance_rate_threshold)
 
         self._dspark_cost_profiler = None
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):

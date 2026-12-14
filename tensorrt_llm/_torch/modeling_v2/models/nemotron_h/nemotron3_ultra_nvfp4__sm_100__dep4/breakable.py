@@ -28,7 +28,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.gemm.cublas_scaled_mm
     cublas_scaled_mm,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.rms_norm_gated_grouped import (  # noqa: E501
-    MAX_FP8_NORM_ROWS,
     rms_norm_gated_grouped,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.relu2_static_fp8 import (  # noqa: E501
@@ -43,9 +42,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.causal_conv1d_fwd
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.causal_conv1d_update import (  # noqa: E501
     causal_conv1d_update,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.gather_initial_state_fp32 import (  # noqa: E501
-    gather_initial_state_fp32,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_combined import (  # noqa: E501
     store_final_state,
@@ -187,15 +183,7 @@ class BreakablePrefillTarget:
             cm = xbc_ctx[:, din + gn :].reshape(1, nct, groups, st)
             initial = None
             if mm.use_initial_states:
-                if core.ssm_init_fusion:
-                    initial = gather_initial_state_fp32(ssm_state, si_ctx, hi)
-                    logger.info_once(
-                        "Ultra Modeling V2 ADP4 breakable SSM initial-state fusion executed",
-                        key="ultra_breakable_ssm_init_fusion_executed",
-                    )
-                else:
-                    initial = ssm_state[si_ctx].to(torch.float32)
-                    initial.masked_fill_(~hi.view(nc, 1, 1, 1), 0)
+                initial = core.initial_state(ssm_state, si_ctx, hi)
             final = prefill_scan(
                 xs,
                 dt[:nct].unsqueeze(0),
@@ -289,8 +277,8 @@ class BreakablePrefillTarget:
             "Ultra Modeling V2 ADP4 breakable prefill body executed",
             key="ultra_breakable_prefill_body_executed",
         )
-        norm_fp8 = core.mamba_norm_fp8 and 0 < num_tokens <= MAX_FP8_NORM_ROWS
-        shared_fp8 = core.shared_relu2_fp8 and supports_relu2_fp8(num_tokens)
+        norm_fp8 = 0 < num_tokens <= core.max_norm_fp8_rows
+        shared_fp8 = supports_relu2_fp8(num_tokens, core.max_shared_fp8_rows)
         seeds = rounding_seeds(core._bound, len(self._layers), 2, h.device)
         attention_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
         x = flashinfer_rmsnorm(h, self._norm0, self._eps)

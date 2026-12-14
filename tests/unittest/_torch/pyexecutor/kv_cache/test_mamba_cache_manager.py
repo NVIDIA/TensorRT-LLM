@@ -8895,13 +8895,29 @@ def test_mamba2_effective_cap_selects_one_replay_policy(monkeypatch, schedule):
 @pytest.mark.cpu_only
 def test_mamba2_schedule_after_checkpoint_width_resolution():
     from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
 
     config = MTPDecodingConfig(max_concurrency=16)
-    config.max_draft_len = config.max_total_draft_tokens = 5
-    assert not mamba2_has_variable_draft_width(config, 16)
-    assert config.draft_len_schedule == {16: 5}
-    assert mamba2_has_variable_draft_width(config, 17)
-    assert _get_num_cuda_graph_padding_dummy_slots(config, 17) == 2
+    update_spec_config_from_model_config(config, SimpleNamespace(num_nextn_predict_layers=1))
+    assert config.draft_len_schedule == {16: 1}
+    clipped = MTPDecodingConfig(max_concurrency=16, max_draft_len=5)
+    update_spec_config_from_model_config(clipped, SimpleNamespace(num_nextn_predict_layers=2))
+    assert clipped.draft_len_schedule == {16: 2}
+
+    # A read-only sizing query must also handle a cutoff before translation.
+    pending = MTPDecodingConfig(max_concurrency=16)
+    pending.max_draft_len = pending.max_total_draft_tokens = 5
+    assert not mamba2_has_variable_draft_width(pending, 16)
+    assert mamba2_has_variable_draft_width(pending, 17)
+    assert _get_num_cuda_graph_padding_dummy_slots(pending, 17) == 2
+    assert pending.draft_len_schedule is None
+
+    # An empty internal schedule yields zero at runtime and full width during warmup.
+    empty = MTPDecodingConfig(max_draft_len=5)
+    empty.draft_len_schedule = {}
+    assert mamba2_has_variable_draft_width(empty, 16)
+    assert _get_num_cuda_graph_padding_dummy_slots(empty, 16) == 2
+
     # The width was unknown when this config was validated.
     oversize = MTPDecodingConfig(draft_len_schedule={1: 5, 2: 6})
     oversize.max_draft_len = oversize.max_total_draft_tokens = 5

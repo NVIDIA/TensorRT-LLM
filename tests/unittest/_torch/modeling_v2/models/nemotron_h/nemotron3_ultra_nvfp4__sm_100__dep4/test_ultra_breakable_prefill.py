@@ -14,18 +14,24 @@ import pytest
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.cache import BoundCache
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
     breakable,
+    modeling,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.breakable import (
     BreakablePrefillTarget,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.layers import (
-    _Bound,
+    _Attention,
     _Mamba,
+    _Moe,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.cake_ssd_fp32 import CakeSsdRunners
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.gather_initial_state_fp32 import (
+    gather_initial_state_fp32,
+)
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 
 HEADS, HEAD_DIM, GROUPS, STATE_DIM = 256, 64, 8, 128
@@ -40,8 +46,19 @@ def _random(shape, generator, dtype=torch.bfloat16, scale=0.1):
     return torch.randn(shape, device="cuda", dtype=dtype, generator=generator) * scale
 
 
+def _decoder(dims, bound):
+    cls = modeling.NemotronUltraDep4ModelingV2
+    core = cls.__new__(cls)
+    nn.Module.__init__(core)
+    core.dims, core._bound = dims, bound
+    core.max_norm_fp8_rows = core.max_shared_fp8_rows = 0
+    return core
+
+
 def _target(generator):
     dims = SimpleNamespace(
+        q_width_r=4,
+        norm_group=INNER // GROUPS,
         d_inner_r=INNER,
         gn_r=GROUP_WIDTH,
         conv_r=CONV,
@@ -65,7 +82,7 @@ def _target(generator):
         dt_bias=bias,
         dt_bias_hd=bias[:, None].expand(HEADS, HEAD_DIM),
     )
-    bound = _Bound(
+    bound = BoundCache(
         cm=None,
         pool_row={},
         conv={0: _random((SLOTS, CONV, 3), generator)},
@@ -76,10 +93,16 @@ def _target(generator):
         seed_base=12345,
     )
     target = BreakablePrefillTarget.__new__(BreakablePrefillTarget)
-    target.core = SimpleNamespace(
-        dims=dims, _bound=bound, ssm_init_fusion=True, cake_ssd=True, cake_runners=CakeSsdRunners()
-    )
-    target._layers = [(_Mamba(**values), None)]
+    target.core = _decoder(dims, bound)
+    target.core.initial_state = gather_initial_state_fp32
+    target.core.cake_runners = CakeSsdRunners()
+    target.core.side_stream = torch.cuda.Stream()
+    target.core.compact_moe = True
+    target.core.model_config = SimpleNamespace(mapping=None)
+    target.core.moe_token_cap = BUCKET
+    target.core.dp_group = target.core.dp_process_group = None
+    target.core.moe_output_norm = lambda out, shared, residual, *_: (out + shared, residual)
+    target._layers = [(_Mamba(**values), None), (_Moe(**dict.fromkeys(_Moe._fields)), None)]
     target._step = None
     return target
 
@@ -108,33 +131,47 @@ def _metadata(lengths, context_slots, carried, generation_slots=()):
         num_tokens=nt,
         seq_lens=torch.tensor([*lengths, *([1] * len(generation_slots))], dtype=torch.int32),
         mamba_metadata=mm,
+        kv_cache_manager=None,
+        padded_num_tokens=None,
+        all_rank_num_tokens=[BUCKET] * 4,
     )
 
 
-class _Body(nn.Module):
-    def __init__(self, target, inputs, seeds):
-        super().__init__()
-        self.target, self.inputs, self.seeds = target, inputs, seeds
-
-    def forward(self):
-        # Projection-shaped copy is a captured segment. The generation convolution
-        # updates its xBC columns in place, so every call needs fresh projected rows.
-        projected = self.inputs * 1
-        out = torch.full((BUCKET, HEADS, HEAD_DIM), torch.nan, device="cuda", dtype=torch.bfloat16)
-        eager_on_graph(projected, out, self.seeds, 0, inner=self.target._mamba_core)
-        return out.clone()
+def _shell(target, monkeypatch):
+    # Exercise both real forwards without allocating an Ultra checkpoint or LM head.
+    cls = modeling.ModelingV2Nemotron3UltraNvfp4Sm100Dep4
+    shell = cls.__new__(cls)
+    nn.Module.__init__(shell)
+    shell.model = target.core
+    shell.model._breakable = target
+    shell.spec_worker = shell.lm_head = None
+    shell.logits_processor = SimpleNamespace(forward=lambda x, *_: x)
+    target._norm0, target._eps = None, 1e-5
+    monkeypatch.setattr(breakable, "flashinfer_rmsnorm", lambda x, *_: x)
+    monkeypatch.setattr(breakable, "flashinfer_fused_add_rmsnorm", lambda x, r, *_: (x, r))
+    monkeypatch.setattr(breakable, "cublas_mm", lambda x, _: x)
+    return shell
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
     reason="requires GB200/SM100",
 )
-def test_ultra_breakable_mamba_refreshes_metadata_and_states():
+def test_ultra_breakable_mamba_refreshes_metadata_and_states(monkeypatch):
     generator = torch.Generator(device="cuda").manual_seed(921744)
     target = _target(generator)
     inputs = _random((BUCKET, PROJECTED), generator)
     seeds = torch.tensor([717321, 827491], device="cuda", dtype=torch.int64)
-    body = _Body(target, inputs, seeds)
+    shell = _shell(target, monkeypatch)
+    # Keep the real Mamba boundary and MoE side-stream fork/join. Cloning the
+    # projection protects the inputs from the in-place generation convolution.
+    monkeypatch.setattr(breakable, "rounding_seeds", lambda *_: seeds[None])
+    monkeypatch.setattr(breakable, "static_quantize_e4m3_per_tensor", lambda x, _: x)
+    monkeypatch.setattr(breakable, "cublas_scaled_mm", lambda x, *a, **kw: x.clone())
+    monkeypatch.setattr(breakable, "rms_norm_gated_grouped", lambda x, *a, **kw: x)
+    monkeypatch.setattr(breakable, "_compact_routed_experts", lambda layer, x, *a, **kw: x.clone())
+    monkeypatch.setattr(breakable, "reducescatter", lambda x, *_: x)
+
     bound = target.core._bound
     conv, ssm = bound.conv[0], bound.ssm[0]
     initial_conv, initial_ssm = conv.clone(), ssm.clone()
@@ -151,12 +188,15 @@ def test_ultra_breakable_mamba_refreshes_metadata_and_states():
     )
     # Warm all dynamic boundary paths and their stream-local Cake plans before
     # capture. Their Python must still run with new metadata at every replay.
-    for _, lengths, slots, carried, gen_slots in cases:
-        target.begin_step(_metadata(lengths, slots, carried, gen_slots), None)
-        body()
+    with enable_breakable_cuda_graph():
+        for _, lengths, slots, carried, gen_slots in cases:
+            shell(_metadata(lengths, slots, carried, gen_slots), inputs_embeds=inputs)
     torch.cuda.synchronize()
-    target.begin_step(_metadata((256,), (1,), (False,)), None)
-    runner = BreakableCUDAGraphRunner(body)
+    md = _metadata((BUCKET,), (1,), (False,))
+    runner = BreakableCUDAGraphRunner(shell.model)
+
+    def body():
+        return shell(md, inputs_embeds=inputs)
 
     def engine_forward():
         return runner.capture_model_body(body) if runner.is_capturing else body()
@@ -165,21 +205,22 @@ def test_ultra_breakable_mamba_refreshes_metadata_and_states():
     assert runner.has_graph(BUCKET)
 
     for index, (name, lengths, slots, carried, gen_slots) in enumerate(cases):
-        target.begin_step(_metadata(lengths, slots, carried, gen_slots), None)
+        md = _metadata(lengths, slots, carried, gen_slots)
         inputs.copy_(_random(inputs.shape, generator))
         seeds.add_(index + 1)
         conv.copy_(initial_conv)
         ssm.copy_(initial_ssm)
-        expected = body()
-        expected_conv, expected_ssm = conv.clone(), ssm.clone()
+        actual = runner.execute(BUCKET, body)
+        actual_conv, actual_ssm = conv.clone(), ssm.clone()
         conv.copy_(initial_conv)
         ssm.copy_(initial_ssm)
-        actual = runner.execute(BUCKET, body)
+        with enable_breakable_cuda_graph():
+            expected = body()
         torch.cuda.synchronize()
         for label, result, reference in (
             ("output", actual, expected),
-            ("conv_state", conv, expected_conv),
-            ("ssm_state", ssm, expected_ssm),
+            ("conv_state", actual_conv, conv),
+            ("ssm_state", actual_ssm, ssm),
         ):
             torch.testing.assert_close(result, reference, rtol=0, atol=0, msg=f"{name}: {label}")
         active = sum(lengths) + len(gen_slots)
@@ -188,23 +229,28 @@ def test_ultra_breakable_mamba_refreshes_metadata_and_states():
     runner.clear()
 
 
-def test_attention_reuses_output_across_context_mixed_and_idle_steps(monkeypatch):
+@pytest.mark.cpu_only
+def test_shell_refreshes_attention_across_context_mixed_and_idle_steps(monkeypatch):
     target = BreakablePrefillTarget.__new__(BreakablePrefillTarget)
-    target.core = SimpleNamespace(
-        dims=SimpleNamespace(q_heads_r=64, kv_heads=2, head_dim=128),
-        _bound=SimpleNamespace(pool_row={0: 0}),
-        kv_unit_scale=None,
+    target.core = _decoder(
+        SimpleNamespace(q_heads_r=1, q_width_r=4, kv_heads=1, head_dim=4),
+        SimpleNamespace(cm=None, pool_row={0: 0}, stochastic_rounding=False),
     )
-    out = torch.full((8, 4), -1.0)
-    qkv = torch.arange(32, dtype=out.dtype).view_as(out)
+    target.core.kv_unit_scale = torch.ones(1)
+    target._layers = [(_Attention(qkv=torch.eye(4), o=torch.eye(4)), None)]
+    target._step = None
+    shell = _shell(target, monkeypatch)
+    qkv = torch.arange(32, dtype=torch.float32).reshape(8, 4)
 
-    def write_attention(q, output, **kwargs):
+    def write_attention(q, output, slot, **kwargs):
         assert torch.count_nonzero(output) == 0
-        output.copy_(q)
+        output.copy_(q + slot)
 
     monkeypatch.setattr(breakable, "thop_attention", write_attention)
-    monkeypatch.setattr(breakable, "attention_step_args", lambda md: {})
-    for context, generation in [(8, 0), (3, 0), (2, 2), (0, 1), (0, 0)]:
+    monkeypatch.setattr(
+        breakable, "attention_step_args", lambda md: {"slot": md.kv_cache_block_offsets[0]}
+    )
+    for slot, (context, generation) in enumerate([(8, 0), (3, 0), (2, 2), (0, 1), (0, 0)]):
         md = SimpleNamespace(
             num_contexts=int(context > 0),
             num_ctx_tokens=context,
@@ -214,9 +260,13 @@ def test_attention_reuses_output_across_context_mixed_and_idle_steps(monkeypatch
                 ([context] if context else []) + [1] * generation, dtype=torch.int32
             ),
             max_seq_len=98304,
+            kv_cache_manager=None,
+            padded_num_tokens=None,
+            all_rank_num_tokens=[8] * 4,
+            kv_cache_block_offsets=[slot],
         )
-        target.begin_step(md, None)
-        target._attention_core(qkv, out, 0)
+        with enable_breakable_cuda_graph():
+            out = shell(md, inputs_embeds=qkv)
         active = context + generation
-        torch.testing.assert_close(out[:active], qkv[:active])
+        torch.testing.assert_close(out[:active], qkv[:active] + slot)
         assert torch.count_nonzero(out[active:]) == 0

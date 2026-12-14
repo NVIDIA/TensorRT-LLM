@@ -76,12 +76,12 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.stochastic_state_
 )
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
-from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2LayerCache
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
-from tensorrt_llm.logger import logger
 
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..cache import BoundCache, bind_cache_manager
+from ..dummy_weights import restore_dummy_weight_invariants
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from . import weights as _weights
 
@@ -150,20 +150,6 @@ class _Moe(NamedTuple):
     out1_scale: torch.Tensor
     out1_gate_scale: torch.Tensor
     out2_scale: torch.Tensor
-
-
-class _Bound(NamedTuple):
-    """Everything taken off one KV cache manager: the attention layers' pool rows and the
-    mamba layers' conv and SSM state pools."""
-
-    cm: object
-    pool_row: dict
-    conv: dict
-    ssm: dict
-    verify_states: dict[int, Mamba2LayerCache]
-    stochastic_rounding: bool
-    philox_rounds: int
-    seed_base: int
 
 
 def _expert_chunk(layer: _Moe, x: torch.Tensor, d) -> torch.Tensor:
@@ -247,7 +233,8 @@ def _layer_views(core) -> list:
         elif kind == "attention":
             L = _Attention(qkv=w[f"l{i}_qkv_w"].t(), o=w[f"l{i}_o_w"].t())
         else:
-            assert kind == "moe", kind
+            if kind != "moe":
+                raise ValueError(f"Unsupported Ultra block type {kind!r} at layer {i}")
             fc1_is = w[f"l{i}_ex_fc1_is"]
             fc2_is = w[f"l{i}_ex_fc2_is"]
             fc1_ws2 = w[f"l{i}_ex_fc1_ws2"]
@@ -291,8 +278,7 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         self.tp_group = list(mapping.tp_group)
         self.moe_token_cap = moe_token_cap(model_config)
         self.aux_stream_dict = {}
-        self._bound: "_Bound | None" = None
-        self._binds = 0
+        self._bound: BoundCache | None = None
         self._prefill: "PrefillTarget | None" = None
         self._decode: "DecodeTarget | None" = None
 
@@ -304,6 +290,9 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
 
     def embed_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
         return nn.functional.embedding(token_ids, self.w["embed"])
+
+    def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
+        restore_dummy_weight_invariants(self.w)
 
     def post_load_weights(self) -> None:
         """Construct the two targets, now that the weights are real.
@@ -322,91 +311,8 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
 
-    def _bind_cache_manager(self, md) -> None:
-        """Take every pool view this model reads from one KV cache manager.
-
-        Called once per manager rather than once per model: with capacity
-        estimation the engine builds a throwaway manager, warms up on it and then
-        builds the real one under the same module, and a view held across the swap
-        would dangle silently.
-        """
-        cm = md.kv_cache_manager
-        assert cm is not None, "a paged KV cache is required"
-        assert not (self._binds and torch.cuda.is_current_stream_capturing()), (
-            f"the KV cache manager changed to {type(cm).__name__} during CUDA graph capture"
-        )
-        self._binds += 1
-        d = self.dims
-        for name in ("get_conv_states", "get_ssm_states", "layer_offsets"):
-            assert hasattr(cm, name), (
-                f"{type(cm).__name__} has no {name}: the runtime allocated no hybrid "
-                "recurrent-state pool for this model"
-            )
-        # thop_attention addresses the KV pool by the layer's pool row; counting
-        # attention layers instead would alias layers with finite, plausible output.
-        pool_row = {i: cm.layer_offsets[i] for i in d.attn_layers}
-        conv = {i: cm.get_conv_states(i) for i in d.mamba_layers}
-        ssm = {i: cm.get_ssm_states(i) for i in d.mamba_layers}
-        c0, s0 = conv[d.mamba_layers[0]], ssm[d.mamba_layers[0]]
-        assert c0.shape[1:] == (d.conv_r, d.conv_kernel - 1), (
-            f"conv state pool {tuple(c0.shape)}: expected [slots, {d.conv_r}, {d.conv_kernel - 1}]"
-        )
-        assert s0.shape[1:] == (d.heads_r, d.head_dim_ssm, d.ssm_state), (
-            f"ssm state pool {tuple(s0.shape)}: expected "
-            f"[slots, {d.heads_r}, {d.head_dim_ssm}, {d.ssm_state}]"
-        )
-        quant = self.model_config.quant_config
-        ssm_dtype = quant.mamba_ssm_cache_dtype
-        assert s0.dtype == ssm_dtype, f"SSM state pool has dtype {s0.dtype}, expected {ssm_dtype}"
-        assert md.effective_beam_width == 1, "beam search is not implemented"
-        assert md.cache_indirection is None, "beam search is not implemented"
-        assert not md.is_cross, "cross attention is not implemented"
-        verify_states = {}
-        replay = False
-        intermediate_bytes = 0
-        if self.model_config.spec_config is not None:
-            for layer in d.mamba_layers:
-                cache = cm.mamba_layer_cache(layer)
-                if cache.intermediate_conv_window is None:
-                    raise RuntimeError("MTP requires the Mamba intermediate convolution cache")
-                if cache.intermediate_ssm is None:
-                    replay = True
-                    if (
-                        cache.old_x is None
-                        or cache.old_B is None
-                        or cache.old_dt is None
-                        or cache.old_dA_cumsum is None
-                        or cache.cache_buf_idx is None
-                        or cache.prev_num_accepted_tokens is None
-                    ):
-                        raise RuntimeError(
-                            "MTP requires Mamba SSM replay history or intermediate state"
-                        )
-                else:
-                    assert cache.intermediate_ssm.dtype == ssm_dtype, (
-                        f"MTP intermediate SSM state has dtype {cache.intermediate_ssm.dtype}, "
-                        f"expected {ssm_dtype}"
-                    )
-                    intermediate_bytes += (
-                        cache.intermediate_ssm.numel() * cache.intermediate_ssm.element_size()
-                    )
-                verify_states[layer] = cache
-        logger.info(
-            f"Ultra Modeling V2 Mamba cache uses SSM {s0.dtype}, convolution {c0.dtype}, "
-            f"and {intermediate_bytes / (1 << 30):.2f} GiB of intermediate SSM state, "
-            f"replay={replay}, stochastic_rounding={quant.mamba_ssm_stochastic_rounding}, "
-            f"philox_rounds={quant.mamba_ssm_philox_rounds}"
-        )
-        self._bound = _Bound(
-            cm,
-            pool_row,
-            conv,
-            ssm,
-            verify_states,
-            quant.mamba_ssm_stochastic_rounding,
-            quant.mamba_ssm_philox_rounds,
-            self.model_config.mapping.tp_rank << 60,
-        )
+    def _bind_cache_manager(self, md: AttentionMetadata) -> None:
+        self._bound = bind_cache_manager(md, self.dims, self.model_config, self._bound)
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """One host-side integer read: a mixed batch goes to prefill, so prefill is the

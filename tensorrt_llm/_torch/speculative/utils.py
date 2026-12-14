@@ -1004,9 +1004,19 @@ def update_spec_config_from_model_config(spec_config,
             f"num_nextn_predict_layers ({spec_config.num_nextn_predict_layers}); "
             f"using max_draft_len={effective_draft_len} draft tokens.")
         spec_config.max_draft_len = effective_draft_len
+        # Refresh only an inferred cutoff if the checkpoint clipped its width.
+        if spec_config._translated_from_max_concurrency:
+            spec_config.draft_len_schedule = None
 
     if not spec_config.use_dynamic_tree:
         spec_config.max_total_draft_tokens = spec_config.max_draft_len
+
+    # The initial config validation cannot translate max_concurrency until
+    # the checkpoint supplies max_draft_len.
+    if (spec_config.max_concurrency is not None
+            and spec_config.draft_len_schedule is None):
+        spec_config.validate_max_concurrency_and_draft_len_schedule_mutually_exclusive(
+        )
 
 
 def update_spec_config_from_loaded_model(spec_config, model) -> None:
