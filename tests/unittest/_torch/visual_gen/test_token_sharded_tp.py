@@ -770,8 +770,9 @@ def test_uses_ce_gather_rule(monkeypatch):
 
 def test_copy_engine_lifecycle_probe_fallback(monkeypatch):
     """A failed probe keeps the NCCL gather (the state warns, the helper stays quiet); the
-    group's state is shared by its helpers, sized by every noted consumer whose K the fused
-    op can take, and released by the first close()."""
+    group's state is shared by its helpers, sized by eligible FP8 consumers, and released
+    by the first close()."""
+    monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     mod, warnings, validated = _fake_ce_module(monkeypatch, probe_ok=False)
     plan = TokenShardPlan.build(2, 8, 2, 0)
     ts = simulated_helper(plan, gather_mode="copy_engine")

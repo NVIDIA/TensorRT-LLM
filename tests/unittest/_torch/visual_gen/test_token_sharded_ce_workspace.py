@@ -515,6 +515,68 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     assert workspace._replays == submitted
 
 
+@pytest.mark.parametrize("state_exists", [False, True])
+@pytest.mark.parametrize("include_fp8", [False, True])
+def test_gather_pool_sizes_only_eligible_fp8_consumers(monkeypatch, state_exists, include_fp8):
+    from tensorrt_llm._torch.modules.linear import (
+        FP8BlockScalesLinearMethod,
+        Linear,
+        NVFP4LinearMethod,
+        UnquantizedLinearMethod,
+    )
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_tp as tp_module
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import (
+        CeAllGather,
+        RegionLayout,
+    )
+
+    # Only dispatch metadata is needed: no weights, native ops or GPU allocation.
+    def consumer(k, method, **kwargs):
+        linear = Linear.__new__(Linear)
+        vars(linear).update(
+            in_features=k,
+            quant_method=method.__new__(method),
+            _weights_created=state_exists,
+            use_cute_dsl_blockscaling_mm=False,
+            disable_deep_gemm=False,
+        )
+        vars(linear).update(kwargs)
+        return linear
+
+    ce = _Transport()
+    workspace = CeAllGather(ce, 2, 0, torch.device("cpu"))
+    tp, state = _tp_with_workspace(monkeypatch, "gather", workspace)
+    monkeypatch.setattr(tp_module, "is_sm_100f", lambda: True)
+    tp._ce_consumers, tp._ce_validated = [], False
+    if not state_exists:
+        tp._ce_state = None
+    consumers = [
+        consumer(512, UnquantizedLinearMethod),
+        consumer(1024, NVFP4LinearMethod),
+        consumer(640, FP8BlockScalesLinearMethod, disable_deep_gemm=True),
+        consumer(768, FP8BlockScalesLinearMethod, use_cute_dsl_blockscaling_mm=True),
+        consumer(192, FP8BlockScalesLinearMethod),
+    ]
+    if include_fp8:
+        consumers.append(consumer(128, FP8BlockScalesLinearMethod))
+    for linear in consumers:
+        tp.note_consumer(linear)
+    if not state_exists:
+        # Conversion precedes weight loading; eligibility is resolved at state creation.
+        assert not state.consumer_ks
+        for linear in consumers:
+            linear._weights_created = True
+    assert tp._ensure_ce_state() is state
+    assert state.consumer_ks == ({128} if include_fp8 else set())
+    state.prepare(SimpleNamespace(local_rows=4))
+    if include_fp8:
+        assert workspace.covers(RegionLayout(4, 128))
+        assert not workspace.covers(RegionLayout(4, 512))
+    else:
+        assert ce.pool.layout is None
+    tp.close()
+
+
 @pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
 def test_oversized_shape_keeps_captured_pool_and_uses_nccl(monkeypatch, protocol):
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import CeAllGather

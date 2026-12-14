@@ -504,6 +504,18 @@ def _note_row_consumer(state: "CeReduceScatterState", consumer: nn.Module) -> No
         state.note_row_consumer(k)
 
 
+def _note_gather_consumer(state: "CeGatherState", consumer: nn.Module) -> None:
+    """Size the gather pool only for consumers on the DeepGEMM FP8 block-scale path.
+
+    Check when registering with the state, after weight loading for consumers recorded
+    during conversion. BF16 and NVFP4 consumers use NCCL and need no symmetric storage.
+    """
+    if fp8_block_scale_prequant_ok(consumer):
+        k = _ce_consumer_k(consumer)
+        if k is not None:
+            state.note_consumer(k)
+
+
 def _check_gather_mode(gather_mode: GatherMode | None) -> GatherMode:
     mode = DEFAULT_GATHER_MODE if gather_mode is None else gather_mode
     if mode not in GATHER_MODES:
@@ -1023,15 +1035,16 @@ class TokenShardedTP:
     def note_consumer(self, consumer: nn.Module) -> None:
         """Record a column projection converted for this TP (the adapters' ``prepare()``).
 
-        In the copy-engine mode its ``in_features`` (``K``) sizes the group's symmetric pool
-        and its FP8 operands are validated once at the first effective :meth:`begin` (the
-        weights are final only after loading, so not here). A no-op in the NCCL mode.
+        In the copy-engine mode an eligible FP8 consumer's ``in_features`` (``K``) sizes the
+        group's symmetric pool and its operands are validated at the first effective
+        :meth:`begin` (the weights are final only after loading, so not here). A no-op in
+        the NCCL mode.
         """
         if self.gather_mode != "copy_engine":
             return
         self._ce_consumers.append(consumer)
-        if self._ce_state is not None and _ce_consumer_k(consumer) is not None:
-            self._ce_state.note_consumer(_ce_consumer_k(consumer))
+        if self._ce_state is not None:
+            _note_gather_consumer(self._ce_state, consumer)
 
     @property
     def effective_gather_mode(self) -> GatherMode:
@@ -1174,9 +1187,7 @@ class TokenShardedTP:
             if state is None:
                 state = mod.register_state(mod.CeGatherState(self.group, self.group_name))
             for consumer in self._ce_consumers:
-                k = _ce_consumer_k(consumer)
-                if k is not None:
-                    state.note_consumer(k)
+                _note_gather_consumer(state, consumer)
             self._ce_state = state
         return self._ce_state
 
