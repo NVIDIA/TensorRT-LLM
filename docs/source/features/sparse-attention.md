@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Sparse Attention
 
 - [Overview](#overview)
@@ -444,20 +447,41 @@ model, at three parallel layouts:
 | `flash_nvfp4__sm_103__dep` | 8 or 32 ranks, attention DP, MoE EP over every rank; DSpark or no speculation |
 | `flash_nvfp4__sm_103__tep8_moe_tp4_ep2` | 8 ranks, tensor-parallel attention, MoE TP4 x EP2; DSpark or no speculation |
 
-They need an FP8 KV cache of 528-byte scaled SWA records
-(`kv_cache_config.dtype: fp8_ds_mla`) with 128-token blocks,
-and a checkpoint with a vision tower only with `disable_mm_encoder: true`
-(image requests are then refused). A deployment with a setting a target does
-not implement runs the built-in model instead, with a log line naming the
-setting: other MoE backends (each target runs AUTO and the backend it
-implements: CUTEDSL for `dep2`, TRTLLM or MEGAMOE_CUTEDSL for `dep`, TRTLLM
-for `tep8_moe_tp4_ep2`), expert load balancers other than MegaMoE's static and
-warmup placement, low-precision MoE combine where a target combines in bf16,
-the CSA2 options `use_fp8_staging: false`, `use_cute_dsl_paged_mqa_logits`,
-`use_gvr_emission` and the temporal-hint GVR engine, `FORCE_DETERMINISTIC`,
-LoRA, `torch_compile_config`, piecewise prefill CUDA graphs, dummy weights, the
-Ray orchestrator, `bounded_replay_on_generation`, and more than 13 DSpark
-drafts per step. The full list is `limits.py` of that family.
+These targets require an FP8 KV cache with 528-byte scaled SWA records
+(`kv_cache_config.dtype: fp8_ds_mla`) and 128-token blocks. With a vision
+checkpoint and the encoder enabled, all three targets serve image requests.
+With `disable_mm_encoder: true`, they accept only text for prefill.
+
+For disaggregated image serving, leave `bounded_replay_on_generation` off.
+Remote-tail replay supports only text prompts. Without
+`conditional_disagg_config`, context servers handle all prefill.
+You can then set `disable_mm_encoder: true` under `generation_servers`.
+Omit this setting at the top level because context servers inherit it.
+Generation servers then skip tower construction and encoder profiling.
+They still accept generation-only requests for image prompts. With
+`conditional_disagg_config`, keep the encoder enabled because generation
+servers can prefill image prompts locally.
+
+With `modeling_v2: auto`, the router logs the reason for a refusal and
+selects the built-in model. For image deployments, the shared router
+declines `vision_gpu_normalize`, `encoder_cuda_graph` and
+`encoder_attention_backend` under `multimodal_config`. The built-in model
+also rejects an `encoder_attention_backend` override.
+
+The family's `limits.py` checks other settings, including the following.
+
+- Each target accepts `AUTO` for the MoE backend. `dep2` also accepts
+  `CUTEDSL`, `dep` accepts `TRTLLM` or `MEGAMOE_CUTEDSL`, and
+  `tep8_moe_tp4_ep2` accepts `TRTLLM`.
+- Only MegaMoE supports expert load balancing, with static or warmup placement.
+  `dep2` and the `TRTLLM` backend on `dep` decline low-precision MoE combine.
+- The targets decline the CSA2 options `use_fp8_staging: false`,
+  `use_cute_dsl_paged_mqa_logits`, `use_gvr_emission` and the temporal-hint
+  GVR engine.
+- They also decline `FORCE_DETERMINISTIC=1`, LoRA, `torch_compile_config`,
+  piecewise prefill CUDA graphs, dummy weights and the Ray orchestrator.
+  The released checkpoint allows at most 13 DSpark drafts per step on `dep`
+  and `tep8_moe_tp4_ep2`.
 
 Set `modeling_v2: off` to serve these layouts with the built-in model, or
 `modeling_v2: require` to fail instead of falling back.

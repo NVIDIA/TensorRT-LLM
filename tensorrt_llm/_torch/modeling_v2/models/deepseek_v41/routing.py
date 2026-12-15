@@ -11,8 +11,9 @@ raises that error.
 The same checkpoint is published with a vision tower, whose ``architectures[0]``
 is ``DeepseekV41ForConditionalGeneration`` and whose text model is nested under
 ``text_config``; both names land here and the text model is what is routed on.
-With the image encoder on (``disable_mm_encoder`` off), ``dep2``, ``dep`` and
-``tep8_moe_tp4_ep2`` route to their ``*Images`` classes (``vision/image_model.py``);
+With the image encoder on, ``dep2``, ``dep`` and ``tep8_moe_tp4_ep2`` route to
+their ``*ForConditionalGenerationV2`` classes. Each target defines its class
+in ``modeling.py`` and inherits the composite from ``vision/image_model.py``.
 ``default`` and the sm120 target serve text only and decline vision checkpoints
 with the encoder on. With ``disable_mm_encoder`` on, every target routes to its
 text class, which refuses a context request that carries image input
@@ -241,26 +242,26 @@ def route(
     if name == "dep2":
         from .flash_nvfp4__sm_103__dep2.modeling import (
             ModelingV2DeepseekV41FlashNvfp4Sm103Dep2,
-            ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images,
+            DeepseekV41FlashNvfp4Sm103Dep2ForConditionalGenerationV2,
         )
         if images:
-            return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images
+            return DeepseekV41FlashNvfp4Sm103Dep2ForConditionalGenerationV2
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
     if name == "dep":
         from .flash_nvfp4__sm_103__dep.modeling import (
             ModelingV2DeepseekV41FlashNvfp4Sm103Dep,
-            ModelingV2DeepseekV41FlashNvfp4Sm103DepImages,
+            DeepseekV41FlashNvfp4Sm103DepForConditionalGenerationV2,
         )
         if images:
-            return ModelingV2DeepseekV41FlashNvfp4Sm103DepImages
+            return DeepseekV41FlashNvfp4Sm103DepForConditionalGenerationV2
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep
     if name == "tep8":
         from .flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling import (
             ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2,
-            ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images,
+            DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2ForConditionalGenerationV2,
         )
         if images:
-            return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images
+            return DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2ForConditionalGenerationV2
         return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
     from .flash_nvfp4__sm_103__default.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Default
     return ModelingV2DeepseekV41FlashNvfp4Sm103Default

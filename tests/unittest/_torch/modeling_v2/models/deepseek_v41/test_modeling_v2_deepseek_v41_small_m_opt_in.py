@@ -13,7 +13,7 @@ GEMMs and their fused SwiGLU-quantize), the regression the flag's absence caused
 
 import importlib
 import tempfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -42,13 +42,11 @@ def _modeling(target):
     return importlib.import_module(f"{_PKG}.{target}.modeling")
 
 
-def _target_class(mod):
+def _target_class(mod: ModuleType) -> type[nn.Module]:
     (cls,) = [
         v
         for k, v in vars(mod).items()
-        if k.startswith("ModelingV2DeepseekV41")
-        and not k.endswith("Images")
-        and isinstance(v, type)
+        if k.startswith("ModelingV2DeepseekV41") and isinstance(v, type)
     ]
     return cls
 

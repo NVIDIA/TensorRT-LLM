@@ -150,6 +150,14 @@ def test_construction_and_checkpoint_ownership(disable, monkeypatch):
     assert weights.mark_consumed("model.layers.0") == 1
 
 
+def test_composite_exposes_only_available_decoder_hooks() -> None:
+    model = _model()
+    model.llm.prepare_request_inputs = lambda: "prepared"
+    assert model.prepare_request_inputs() == "prepared"
+    assert getattr(model, "prepare_adp_inputs", None) is None
+    assert not hasattr(model, "prepare_adp_inputs")
+
+
 def test_embedding_dtype_uses_configured_activations() -> None:
     model = _model(text_dtype=torch.bfloat16)
     assert model.text_embedding_layer.weight.dtype == torch.float32

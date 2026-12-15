@@ -1638,8 +1638,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         self.model.post_load()
 
 
-class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images(DeepseekV41ImageModel):
+class DeepseekV41FlashNvfp4Sm103Dep2ForConditionalGenerationV2(DeepseekV41ImageModel):
     """Image + text requests on the dep2 target: the family's image encoder in front of
     `ModelingV2DeepseekV41FlashNvfp4Sm103Dep2` (`vision/image_model.py`)."""
 
-    TEXT_TARGET = ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
+    llm_class = ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
