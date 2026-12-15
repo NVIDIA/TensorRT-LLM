@@ -107,7 +107,7 @@ def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
     Only one-model MTP-Eagle whose MTP layer declares ``takes_prompt_embeds_rows``
     gives the drafter the rows; every other drafter would read placeholder ids.
     """
-    from .._torch.pyexecutor.engine.runners.common import mtp_draft_layer
+    from .._torch.pyexecutor.engine.runners.common import get_speculative_model
     from ..llmapi.llm_args import MTPDecodingConfig
     spec_config = llm_args.speculative_config
     mode = spec_config.spec_dec_mode
@@ -124,11 +124,10 @@ def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
         return "MTP-Eagle drafting over the target KV cache"
     if llm_args.parallel_config.pp_size > 1:
         return "pipeline parallelism"
-    draft_layer = mtp_draft_layer(engine.model_engine.model)
-    if draft_layer is None:
-        return "MTP without a separate MTP draft layer"
-    if not getattr(draft_layer, "takes_prompt_embeds_rows", False):
-        return f"MTP drafter {type(draft_layer).__name__}"
+    draft_model = getattr(get_speculative_model(engine.model_engine.model),
+                          "draft_model", None)
+    if getattr(draft_model, "takes_prompt_embeds_rows", False) is not True:
+        return "an MTP drafter that does not read prompt-embedding rows"
     target_keys_rows = getattr(getattr(engine, "kv_cache_manager", None),
                                "keys_prompt_embeds_rows", False)
     draft_manager = getattr(engine, "draft_kv_cache_manager", None)

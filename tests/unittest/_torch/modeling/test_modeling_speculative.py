@@ -906,11 +906,24 @@ def test_replacement_owns_quantized_mtp_head_across_architectures(
 
 
 @pytest.mark.cpu_only
-def test_mtp_drafter_builds_the_target_models_own_layer():
-    """A target model that names ``mtp_layer_cls`` gets that layer, whatever its model type."""
+@pytest.mark.parametrize(
+    "takes_rows, mode, reads_rows",
+    [
+        (True, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, True),
+        (False, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
+        (True, SpeculativeDecodingMode.MTP, False),
+    ],
+)
+def test_mtp_drafter_builds_the_target_models_own_layer(
+    takes_rows: bool, mode: SpeculativeDecodingMode, reads_rows: bool
+) -> None:
+    """A target model that names ``mtp_layer_cls`` gets that layer, whatever its model type.
+    Only the MTP-Eagle drafter reads prompt-embedding rows, when its layer declares it takes them."""
     built = []
 
     class OwnedMTPLayer(nn.Module):
+        takes_prompt_embeds_rows = takes_rows
+
         def __init__(self, model_config, layer_idx, aux_stream_dict):
             super().__init__()
             built.append(layer_idx)
@@ -927,7 +940,7 @@ def test_mtp_drafter_builds_the_target_models_own_layer():
         spec_config=SimpleNamespace(
             uses_replacement_heads=False,
             max_draft_len=3,
-            spec_dec_mode=SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            spec_dec_mode=mode,
         ),
     )
     with torch.device("cpu"):
@@ -939,6 +952,7 @@ def test_mtp_drafter_builds_the_target_models_own_layer():
     assert [type(layer) for layer in draft.mtp_layers] == [OwnedMTPLayer]
     assert built == [2]
     assert draft.lm_head is target_head
+    assert draft.takes_prompt_embeds_rows is reads_rows
 
 
 @pytest.mark.parametrize("requested_backend", ["TRTLLM", "AUTO"])

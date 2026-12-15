@@ -1507,6 +1507,11 @@ class MTPForCausalLM(nn.Module):
         self.folds_kv_lens_increment = folds_kv_lens_increment
         self.takes_kept_rows = takes_kept_rows
         self.promotes_target_state_beside = promotes_target_state_beside
+        # Whether draft step 0 reads prompt-embedding rows: only the MTP-Eagle
+        # loop hands them to a layer that declares it takes them.
+        self.takes_prompt_embeds_rows = (
+            spec_dec_mode.is_mtp_eagle_one_model()
+            and getattr(mtp_layer, "takes_prompt_embeds_rows", False))
         dwdp_manager = get_global_dwdp_manager()
         if dwdp_manager is not None and mtp_repeat_count > 1:
             for layer_idx in range(mtp_num_layers):

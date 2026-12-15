@@ -1407,6 +1407,7 @@ def _prompt_embeds_worker(torch_dtype: str,
     [
         ("speculative_decoding",
          r"with speculative decoding \(the engine is not set up\)"),
+        ("speculative_decoding_admitted", None),
         ("attention_dp", "with attention data parallelism"),
         ("context_parallel", "with context parallelism"),
         ("model_refusal", "by SimpleNamespace: it reads token ids"),
@@ -1430,10 +1431,11 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     worker = _prompt_embeds_worker(
         "bfloat16" if case.endswith("bfloat16_limit") else "float16")
     rows, prompt_len = torch.ones(2, 4), 2
-    if case == "speculative_decoding":
-        # Refused until setup_engine records the engine's verdict.
+    if case.startswith("speculative_decoding"):
+        # Refused until setup_engine records the engine's verdict (None admits).
         worker.llm_args.speculative_config = object()
         worker._speculative_prompt_embeds_reason = (
+            None if case.endswith("admitted") else
             BaseWorker._speculative_prompt_embeds_reason)
     elif case == "attention_dp":
         worker.llm_args.parallel_config.enable_attention_dp = True
@@ -1471,8 +1473,7 @@ def _speculative_prompt_embeds_engine(
         draft_manager_cls: type | None) -> SimpleNamespace:
     """An engine with ``draft_model`` as its drafter.
 
-    Modules and managers are left unconstructed: only their class
-    declarations are read.
+    Managers are left unconstructed: only their class declarations are read.
     """
     model = SimpleNamespace(spec_worker=object(), draft_model=draft_model)
     return SimpleNamespace(
@@ -1493,18 +1494,15 @@ def _speculative_prompt_embeds_engine(
     ("relaxed_acceptance", "relaxed acceptance"),
     ("shared_target_kv", "over the target KV cache"),
     ("pipeline_parallel", "pipeline parallelism"),
-    ("other_mtp_layer", "MTP drafter DeepseekV3MTP"),
+    ("drafter_without_rows", "MTP drafter that does not read"),
     ("draft_manager_keys_ids", "draft KV cache manager \\(KVCacheManager\\)"),
     ("v1_target_and_draft", None),
-    ("mtp_inside_the_model", "MTP without a separate MTP draft layer"),
-    ("empty_mtp_layers", "MTP without a separate MTP draft layer"),
+    ("mtp_inside_the_model", "MTP drafter that does not read"),
 ])
 def test_speculative_prompt_embeds_allowlist(case: str,
                                              match: str | None) -> None:
-    # Only one-model MTP-Eagle with a row-reading MTP layer admits
+    # Only one-model MTP-Eagle with a row-reading drafter admits
     # prompt_embeds; each other mode is named in the reason.
-    from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV3MTP
-    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
     from tensorrt_llm.executor.base_worker import \
         _speculative_prompt_embeds_unsupported_reason
@@ -1533,12 +1531,10 @@ def test_speculative_prompt_embeds_allowlist(case: str,
         speculative_config=config,
         parallel_config=SimpleNamespace(
             pp_size=2 if case == "pipeline_parallel" else 1))
-    layer = object.__new__(DeepseekV3MTP if case ==
-                           "other_mtp_layer" else Qwen3NextMTP)
     draft_model = {
         "mtp_inside_the_model": None,
-        "empty_mtp_layers": SimpleNamespace(mtp_layers=[]),
-    }.get(case, SimpleNamespace(mtp_layers=[layer]))
+        "drafter_without_rows": SimpleNamespace(takes_prompt_embeds_rows=False),
+    }.get(case, SimpleNamespace(takes_prompt_embeds_rows=True))
     engine = _speculative_prompt_embeds_engine(
         draft_model,
         KVCacheManager if case == "v1_target_and_draft" else KVCacheManagerV2, {
@@ -1593,7 +1589,7 @@ def test_setup_engine_records_speculative_prompt_embeds_reason(
     BaseWorker.setup_engine(worker)
     assert worker.engine is engine
     assert worker._speculative_prompt_embeds_reason == (
-        "MTP without a separate MTP draft layer")
+        "an MTP drafter that does not read prompt-embedding rows")
 
 
 @pytest.mark.cpu_only

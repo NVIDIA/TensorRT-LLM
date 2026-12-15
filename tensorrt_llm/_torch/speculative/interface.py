@@ -967,8 +967,9 @@ class SpecMetadata:
     gather_ids: Optional[torch.Tensor] = None
     # Prompt-embedding rows of the step-0 draft input: (dst [K] int64 rows of
     # the context draft input, rows [K, hidden]). Row r of the context draft
-    # input reads the prompt token at r's position + 1. Set by input
-    # preparation every step; the draft loop hands it to draft step 0.
+    # input reads the prompt token at r's position + 1. Set by each full input
+    # preparation (fast paths carry no context rows); the worker takes it off
+    # at the start of each forward and hands it to draft step 0.
     prompt_embeds_draft_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # The number of tokens for speculative model/layer
     num_tokens: int = 0

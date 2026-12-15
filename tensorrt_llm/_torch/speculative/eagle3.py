@@ -749,8 +749,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata=attn_metadata,
                     spec_metadata=spec_metadata,
                     draft_model=draft_model)
-                # Only an MTP layer that declares takes_prompt_embeds_rows
-                # gets any; the draft loop drops them after step 0.
+                # Only a drafter with takes_prompt_embeds_rows gets any; the
+                # draft loop drops them after step 0.
                 if prompt_embeds_rows is not None:
                     inputs["prompt_embeds_rows"] = prompt_embeds_rows
 

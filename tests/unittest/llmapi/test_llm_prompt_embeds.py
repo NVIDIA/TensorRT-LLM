@@ -379,24 +379,36 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
         # position (64) takes one.
         assert mask[63] and mask[64]
         embeds = [_placeholder_request(ids[0], mask, table), ids[1]]
-        params = SamplingParams(max_tokens=4, temperature=0.0)
+        params = SamplingParams(max_tokens=24, temperature=0.0, return_perf_metrics=True)
 
-        def step0_fc_inputs(requests: list, salt: str) -> tuple[torch.Tensor, list[int]]:
+        def assert_same_acceptance(want: object, got: object) -> None:
+            accepted = [
+                o.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
+                for o in (want, got)
+            ]
+            assert accepted[0] > 0 and accepted[1] == accepted[0], accepted
+
+        def step0_fc_inputs(requests: list, salt: str) -> tuple[torch.Tensor, list[int], list]:
             captured.clear()
             outputs = llm.generate(requests, params, cache_salt=salt)
             cached = [output.cached_tokens for output in outputs]
             # Every context token not served from the cache reaches step 0.
             assert sum(t.shape[0] for t in captured) == sum(map(len, ids)) - sum(cached)
-            return torch.cat(captured), cached
+            return torch.cat(captured), cached, [output.outputs[0] for output in outputs]
 
         for run in range(2):
             # The second run reuses the first one's blocks, so its context
             # starts past the cached prefix.
-            expected, expected_cached = step0_fc_inputs(ids, "ids")
-            actual, cached = step0_fc_inputs(embeds, "embeds")
+            expected, expected_cached, want = step0_fc_inputs(ids, "ids")
+            actual, cached, got = step0_fc_inputs(embeds, "embeds")
             assert cached == expected_cached, run
             assert (cached[0] > 0) == (run == 1), cached
             torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+            # The batch mixes a request with rows and one without.
+            for w, g in zip(want, got, strict=True):
+                assert len(w.token_ids) > 0
+                assert list(g.token_ids) == list(w.token_ids), run
+                assert_same_acceptance(w, g)
         # The drafts the rows produce leave the greedy output and the accepted
         # draft count on the token-id path, also when streaming; n=2 children
         # share the parent's rows.
@@ -415,18 +427,11 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             assert result.finished and len(result.outputs) == n
             return result.outputs
 
-        def assert_same_acceptance(want: object, got: object) -> None:
-            accepted = [
-                o.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
-                for o in (want, got)
-            ]
-            assert accepted[0] > 0 and accepted[1] == accepted[0], accepted
-
         for want_request, got_request in zip(ids, embeds):
+            (want,) = greedy(want_request)
+            assert len(want.token_ids) > 0
             for streaming in (False, True):
-                (want,) = greedy(want_request)
                 (got,) = greedy(got_request, streaming=streaming)
-                assert len(want.token_ids) > 0
                 assert len(got.token_ids) == len(want.token_ids), streaming
                 for step, pair in enumerate(zip(want.token_ids, got.token_ids, strict=True)):
                     assert pair[0] == pair[1], (streaming, step, pair)

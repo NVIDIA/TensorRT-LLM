@@ -186,8 +186,6 @@ def test_input_preparer_configured_confidence_flags(enabled: bool | None, fused:
     assert inputs._dspark_device_windows is bool(enabled and fused)
     assert inputs.previous_verify_lens == ([] if enabled else None)
     assert inputs.has_previous_device_draft is False
-    # A drafter without an MTP layer that reads them gets no prompt-embedding rows.
-    assert inputs._drafter_takes_prompt_embeds is False
 
 
 @pytest.mark.cpu_only
@@ -369,7 +367,7 @@ def test_breakable_prefill_replays_multimodal_or_mrope_delta_batches_only_with_s
 ) -> None:
     """Multimodal parameters require fresh inputs on replay, and so do cached mRoPE deltas
     when a wrapper builds them outside the text body it replays. A batch whose only
-    prompt-embedding row is a draft row stays eager."""
+    prompt-embedding row is a draft row replays: the drafter runs outside the graph."""
     body = object.__new__(DecoderModelForCausalLM)
     preparer = object.__new__(DecoderInputPreparer)
     preparer._config = SimpleNamespace(
@@ -400,19 +398,10 @@ def test_breakable_prefill_replays_multimodal_or_mrope_delta_batches_only_with_s
         lists=HostLists(
             multimodal_params_list=multimodal_params,
             mrope_delta_read_seq_slots=delta_read_slots,
-            prompt_embeds_draft_tail_rows=[(object(), 0)] if draft_rows else [],
+            prompt_embeds_draft_tail_src_rows=[(object(), 0)] if draft_rows else [],
         ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)
-    # Padding is forced on so the breakable eligibility alone decides replay;
-    # the padding request itself is checked separately.
-    padding_allowed = []
-
-    def pad_tokens(*args, allow_prefill_cuda_graph: bool) -> int:
-        padding_allowed.append(allow_prefill_cuda_graph)
-        return DecoderInputPreparer.pad_tokens(preparer, *args, allow_prefill_cuda_graph=True)
-
-    preparer.pad_tokens = pad_tokens
     incoming_flag = get_per_request_prefill_cuda_graph_flag()
     try:
         preparer._pad_inputs(
@@ -423,8 +412,7 @@ def test_breakable_prefill_replays_multimodal_or_mrope_delta_batches_only_with_s
             False,
             is_dummy=False,
         )
-        assert padding_allowed == [not draft_rows]
-        replays = (stages_inputs or not requires_staging) and not draft_rows
+        replays = stages_inputs or not requires_staging
         assert host.virtual_num_tokens == (8 if replays else 5)
         assert attn_metadata.padded_num_tokens == (8 if replays else None)
         assert get_per_request_prefill_cuda_graph_flag() is replays
@@ -467,7 +455,10 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
     hidden = 4
     # One host per TP rank: rank 0 packs the requests' rows, the peers their
     # broadcast copies without them.
-    hosts = [SimpleNamespace(lists=HostLists(), prompt_embeds_num_rows=0) for _ in range(tp_size)]
+    hosts = [
+        SimpleNamespace(lists=HostLists(), prompt_embeds_num_rows=0, pack_draft_rows=drafts)
+        for _ in range(tp_size)
+    ]
     expected_target, expected_draft, context_start = [], [], 0
     for name in cases:
         prompt_len, positions, begin, num_tokens = _DRAFT_CHUNKS[name]
@@ -485,7 +476,6 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
                     begin,
                     num_tokens,
                     context_start,
-                    drafts,
                 )
         else:
             rows = torch.empty(0, hidden)
@@ -496,8 +486,7 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
             expected_draft.append(row_of.get(p + 1, zero) if drafts else zero)
         context_start += num_tokens
 
-    # A pass with any row on either input runs eager (prefill graphs replay
-    # the embedding lookup from ids), the tail-only chunk included.
+    # A pass with any row on either input ships rows, the tail-only chunk included.
     has_rows = any(bool(row.any()) for row in expected_target + expected_draft)
     assert [host.lists.has_prompt_embeds_rows() for host in hosts] == [has_rows] * tp_size
     sent = []

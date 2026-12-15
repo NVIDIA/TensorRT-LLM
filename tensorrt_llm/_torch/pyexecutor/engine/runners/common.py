@@ -250,13 +250,6 @@ def get_speculative_model(model: Any) -> Any:
     return model
 
 
-def mtp_draft_layer(model: Any) -> Any:
-    """The first MTP layer of ``model``'s one-model drafter, or None."""
-    draft_model = getattr(get_speculative_model(model), "draft_model", None)
-    mtp_layers = getattr(draft_model, "mtp_layers", None)
-    return mtp_layers[0] if mtp_layers else None
-
-
 def get_position_id_offset(model: Any) -> int:
     offset = getattr(get_top_level_model(model), "position_id_offset", 0)
     return 0 if offset is None else int(offset)
