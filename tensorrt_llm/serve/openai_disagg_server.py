@@ -299,12 +299,13 @@ def _with_route_dialect(endpoint: Callable, dialect: str) -> Callable:
         def wrapped(*args, **kwargs):
             return endpoint(*args, **kwargs)
 
+    sig: Optional[inspect.Signature] = None
     try:
         sig = inspect.signature(endpoint)
         hints = get_type_hints(endpoint, include_extras=True)
     except (AttributeError, NameError, TypeError, ValueError):
         hints = {}
-    if hints:
+    if sig is not None and hints:
         params = [
             p.replace(annotation=hints.get(p.name, p.annotation))
             for p in sig.parameters.values()
