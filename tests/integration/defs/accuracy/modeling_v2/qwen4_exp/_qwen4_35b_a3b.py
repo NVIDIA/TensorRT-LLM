@@ -267,7 +267,7 @@ def _assert_video_is_described(llm: LLM) -> None:
     assert path.is_file(), f"the video fixture is missing: {path}"
     request = _nvfp4_accuracy_helpers()._media_request(
         llm.tokenizer,
-        llm.input_processor.processor,
+        getattr(llm.input_processor, "processor"),
         _VIDEO_QUESTION,
         [("video", load_video(str(path), num_frames=_VIDEO_FRAMES))],
     )
