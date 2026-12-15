@@ -105,6 +105,7 @@ def _make_executor(
     exe.kv_connector_manager = kv_connector_manager
     exe.is_warmup = is_warmup
     exe.is_shutdown = is_shutdown
+    exe.uses_direct_postproc = False
     exe.drafter = drafter
 
     # Iteration throttle state.  The throttle keys on iter_counter, the

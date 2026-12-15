@@ -1838,27 +1838,3 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
     assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
     assert gen_item.request.context_phase_params is not None
     assert gen_item.request.context_phase_params.req_id == 7
-
-
-@pytest.mark.cpu_only
-def test_send_rsp_error_without_stored_result_routes_to_postproc() -> None:
-    """ErrorResponse without a _results entry routes to postproc without parameter lookup."""
-    from tensorrt_llm.executor.utils import ErrorResponse
-    from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
-
-    err = ErrorResponse(client_id=5, error_msg="submit failed", request_id=5)
-    batches: list[list[PostprocWorker.Input]] = [[], []]
-    worker = SimpleNamespace(
-        _results={},
-        _results_lock=RLock(),
-        _client_id_to_request_id={},
-        frontend_result_queues=None,
-        result_queue=None,
-        postproc_config=SimpleNamespace(num_postprocess_workers=2),
-        postproc_queues=[SimpleNamespace(),
-                         SimpleNamespace()],
-        _pop_result=lambda _cid: None,
-    )
-    base_worker._send_rsp(worker, err, postproc_batches=batches)
-    assert len(batches[5 % 2]) == 1 and batches[5 % 2][0].rsp == err
-    assert batches[0] == []

@@ -1074,6 +1074,13 @@ class OpenAIServer(_VideoRoutesMixin):
         self._iteration_stats_buffer: Optional[deque] = None
         # Rank-adjusted clock mapped to the disaggregated server's clock domain.
         self._adjusted_steady_clock = AdjustedSteadyClock()
+        # For offloaded attached GEN frontends (co-located on the coordinator),
+        # local HTTP timestamps stay on the unshifted coordinator steady clock
+        # while remote GEN engine timestamps are translated via _remote_gen_clock.
+        self._remote_gen_clock: Optional[AdjustedSteadyClock] = (
+            AdjustedSteadyClock()
+            if self._is_offload_attached_frontend else None)
+        self._remote_gen_clock_calibrated: bool = False
 
         # Energy monitoring
         self.energy_monitor = None
@@ -2357,6 +2364,15 @@ class OpenAIServer(_VideoRoutesMixin):
             await self.disagg_cluster_worker.deregister_worker()
 
     def _apply_shared_clock_offset(self, offset: float) -> None:
+        if getattr(self, "_is_offload_attached_frontend", False):
+            if self._remote_gen_clock is None:
+                self._remote_gen_clock = AdjustedSteadyClock()
+            self._remote_gen_clock.set_reference_offset(offset)
+            self._remote_gen_clock_calibrated = True
+            logger.info(
+                f"Following remote GEN steady clock offset (remote GEN -> "
+                f"coordinator reference): {offset} second")
+            return
         self._adjusted_steady_clock.set_reference_offset(offset)
         logger.info(f"Following the launcher's steady clock offset between "
                     f"local and disagg server: {offset} second")
@@ -2609,8 +2625,22 @@ class OpenAIServer(_VideoRoutesMixin):
                                            "server_first_token_time", None):
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
-            record = build_request_metrics_record(
-                res, raw_request, adjusted_clock=self._adjusted_steady_clock)
+            if getattr(self, "_is_offload_attached_frontend", False):
+                calibrated = bool(
+                    getattr(self, "_remote_gen_clock_calibrated", False)
+                    and self._remote_gen_clock is not None)
+                record = build_request_metrics_record(
+                    res,
+                    raw_request,
+                    adjusted_clock=(self._remote_gen_clock
+                                    if calibrated else None),
+                    omit_uncalibrated_engine_times=not calibrated,
+                )
+            else:
+                record = build_request_metrics_record(
+                    res,
+                    raw_request,
+                    adjusted_clock=self._adjusted_steady_clock)
             if record is not None and raw_request is not None:
                 raw_request.state.perf_metrics_records.append(record)
         if self.metrics_collector:

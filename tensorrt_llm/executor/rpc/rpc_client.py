@@ -92,19 +92,24 @@ class RPCClient:
                  address: str,
                  hmac_key: bytes,
                  timeout: Optional[float] = None,
-                 num_workers: int = 4):
+                 num_workers: int = 4,
+                 *,
+                 force_router: bool = False):
         '''
         Args:
             address: The ZMQ address to connect to.
             hmac_key: The HMAC key for encryption.
             timeout: The timeout (seconds) for RPC calls.
             num_workers: The number of workers for the RPC client.
+            force_router: When True, always use DEALER (multi-peer ROUTER server)
+                regardless of TLLM_LLMAPI_ZMQ_PAIR.
         '''
         self._address = address
         self._timeout = timeout
 
         # Check if PAIR mode is enabled via environment variable
-        use_pair_mode = os.environ.get('TLLM_LLMAPI_ZMQ_PAIR', '0') != '0'
+        use_pair_mode = (not force_router
+                         and os.environ.get('TLLM_LLMAPI_ZMQ_PAIR', '0') != '0')
         socket_type = zmq.PAIR if use_pair_mode else zmq.DEALER
 
         if use_pair_mode:

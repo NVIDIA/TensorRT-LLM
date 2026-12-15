@@ -924,6 +924,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         "PyExecutor",
         {
             "shutdown",
+            "_close_direct_postproc",
             "_release_execution_resources",
             "_release_execution_pools",
             "_shutdown_resource_managers",

@@ -765,11 +765,19 @@ def launch_server(
         # land on a sibling that has no record of the previous response.
         # Disable storage group-wide (OpenAIServer.enable_store).
         if not os.getenv("TRTLLM_RESPONSES_API_DISABLE_STORE"):
-            logger.warning(
-                "num_serve_frontends > 1: stateful Responses API storage "
-                "(store/previous_response_id) is disabled; the per-frontend "
-                "in-memory store cannot be shared across frontends. Pass "
-                "--num_serve_frontends 1 to keep it.")
+            if offload_frontend_dir is not None:
+                logger.warning(
+                    "offload_generation_frontend: stateful Responses API "
+                    "storage (store/previous_response_id) is disabled because "
+                    "offload requires multiple frontends and "
+                    "num_postprocess_workers > 0; the per-frontend in-memory "
+                    "store cannot be shared across frontends.")
+            else:
+                logger.warning(
+                    "num_serve_frontends > 1: stateful Responses API storage "
+                    "(store/previous_response_id) is disabled; the per-frontend "
+                    "in-memory store cannot be shared across frontends. Pass "
+                    "--num_serve_frontends 1 to keep it.")
         os.environ["TRTLLM_RESPONSES_API_DISABLE_STORE"] = "1"
 
     address_family = _listener_address_family("server", host, port)
@@ -904,6 +912,19 @@ def launch_server(
                     serve_graceful_shutdown_timeout_s,
                     enable_prompt_embeds=enable_prompt_embeds)
                 _apply_fastapi_middlewares(server.app, middleware)
+                if multi_frontend.is_launcher and offload_frontend_dir is not None:
+                    from tensorrt_llm.serve._offload_frontend import \
+                        install_offload_readiness_gate
+                    assert internal_disagg_auth_key is not None
+                    install_offload_readiness_gate(
+                        server.app,
+                        offload_frontend_dir,
+                        getattr(llm, "_executor", None),
+                        internal_disagg_auth_key,
+                        os.environ.get(
+                            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID)
+                        or None,
+                    )
 
                 # Optionally disable GC (default: not disabled)
                 if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
@@ -2578,8 +2599,12 @@ def serve(
                         explicit_gen_idx=offload_gen_instance_idx)
                 except ValueError as exc:
                     raise click.UsageError(str(exc)) from exc
+                offload_dep_id = (os.environ.get(
+                    DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID) or None)
                 offload_frontend_dir = offload_gen_instance_dir(
-                    offload_disagg_config_file, gen_idx)
+                    offload_disagg_config_file,
+                    gen_idx,
+                    deployment_id=offload_dep_id)
                 offload_bind_interface = (
                     offload_dcfg.offload_generation_frontend_bind_interface)
                 sa_opts: dict[str, Any] = {
@@ -3218,6 +3243,19 @@ def disaggregated(
         maybe_rewrite_offloaded_gen_urls, run_with_offload_watch,
         start_offload_gen_managers)
     disagg_cfg = parse_disagg_config_file(config_file)
+    if getattr(disagg_cfg, "offload_generation_frontend", False):
+        if metadata_server_config_file:
+            raise click.BadParameter(
+                "offload_generation_frontend does not support "
+                "--metadata_server_config_file",
+                param_hint="--metadata_server_config_file")
+        from tensorrt_llm.executor.zmq_wire.transport import get_zmq_wire_mode
+        wire_mode = get_zmq_wire_mode()
+        if wire_mode != "off":
+            raise click.UsageError(
+                "offload_generation_frontend is unsupported with "
+                f"TLLM_ENGINE_PROTO_MODE={wire_mode!r}; "
+                "set TLLM_ENGINE_PROTO_MODE=off.")
     maybe_rewrite_offloaded_gen_urls(disagg_cfg)
     if schedule_style:
         disagg_cfg.schedule_style = schedule_style
@@ -3367,6 +3405,8 @@ def _launch_disagg_fleet(disagg_cfg, config_file, metadata_server_config_file,
     if metadata_server_config_file:
         base_env[DisaggWorkerEnvs.TLLM_DISAGG_METADATA_CONFIG_FILE] = \
             os.path.abspath(metadata_server_config_file)
+    else:
+        base_env.pop(DisaggWorkerEnvs.TLLM_DISAGG_METADATA_CONFIG_FILE, None)
     base_env[DisaggWorkerEnvs.TLLM_DISAGG_REQUEST_TIMEOUT] = str(
         request_timeout)
     base_env[DisaggWorkerEnvs.TLLM_DISAGG_SERVER_START_TIMEOUT] = str(
@@ -3649,13 +3689,18 @@ def _drain_disagg_fleet(fleet: list, timeout_s: float) -> None:
         if process.poll() is None:
             process.terminate()
     deadline = time.monotonic() + timeout_s
+    survivors = []
     for process in fleet:
         if process.poll() is None:
             try:
                 process.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                survivors.append(process)
+    for process in survivors:
+        if process.poll() is None:
+            process.kill()
+    for process in survivors:
+        process.wait()
 
 
 def _init_fleet_worker_process():
@@ -3711,6 +3756,16 @@ def _build_disagg_server_from_env() -> "OpenAIDisaggServer":
     from tensorrt_llm.serve._offload_frontend import \
         maybe_rewrite_offloaded_gen_urls
     disagg_cfg = parse_disagg_config_file(config_file)
+    if getattr(disagg_cfg, "offload_generation_frontend", False):
+        if metadata_config_file:
+            raise ValueError("offload_generation_frontend does not support "
+                             "metadata_server_config_file")
+        from tensorrt_llm.executor.zmq_wire.transport import get_zmq_wire_mode
+        wire_mode = get_zmq_wire_mode()
+        if wire_mode != "off":
+            raise ValueError("offload_generation_frontend is unsupported with "
+                             f"TLLM_ENGINE_PROTO_MODE={wire_mode!r}; "
+                             "set TLLM_ENGINE_PROTO_MODE=off.")
     maybe_rewrite_offloaded_gen_urls(disagg_cfg)
     schedule_style = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SCHEDULE_STYLE)
     if schedule_style:
@@ -4102,7 +4157,11 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
         idx_int = int(instance_idx)
         gen_idx = sum(1 for sc in disagg_config.server_configs[:idx_int]
                       if sc.type != "ctx")
-        offload_dir = offload_gen_instance_dir(disagg_config_file, gen_idx)
+        offload_dep_id = (os.environ.get(
+            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID) or None)
+        offload_dir = offload_gen_instance_dir(disagg_config_file,
+                                               gen_idx,
+                                               deployment_id=offload_dep_id)
         os.makedirs(offload_dir, mode=0o700, exist_ok=True)
         launch_kwargs["offload_frontend_dir"] = offload_dir
         launch_kwargs["offload_bind_interface"] = (

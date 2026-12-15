@@ -68,8 +68,8 @@ def _base_cfg() -> dict:
         "internal_request_auth_key": "test-cluster-secret",
         "context_servers": {"num_instances": 1, "urls": ["ctx0:8001"]},
         "generation_servers": {
-            "num_instances": 2,
-            "urls": ["gen0:8003", "gen1:8004"],
+            "num_instances": 1,
+            "urls": ["gen0:8003"],
             "num_serve_frontends": 3,
             "num_postprocess_workers": 2,
         },
@@ -136,6 +136,12 @@ def test_offload_config_validation_url_rewrite_and_cpu_frontend(tmp_path, monkey
             lambda c: c["generation_servers"].__setitem__("num_postprocess_workers", 0),
             "num_postprocess_workers",
         ),
+        (
+            lambda c: c["generation_servers"].update(
+                {"num_instances": 2, "urls": ["gen0:8003", "gen1:8004"]}
+            ),
+            "exactly one static generation server",
+        ),
     )
     for mut, err in cases:
         cfg = _base_cfg()
@@ -159,7 +165,7 @@ def test_offload_config_validation_url_rewrite_and_cpu_frontend(tmp_path, monkey
     )
     maybe_rewrite_offloaded_gen_urls(cfg_on)
     gens = [(s.hostname, s.port) for s in cfg_on.server_configs if s.type != "ctx"]
-    assert gens == [("127.0.0.1", 19677), ("127.0.0.1", 19678)]
+    assert gens == [("127.0.0.1", 19677)]
     assert all(s.hostname == "ctx0" for s in cfg_on.server_configs if s.type == "ctx")
 
     cfg_yaml = tmp_path / "disagg.yaml"
@@ -169,6 +175,7 @@ def test_offload_config_validation_url_rewrite_and_cpu_frontend(tmp_path, monkey
         torch.cuda, "device_count", lambda: (_ for _ in ()).throw(AssertionError("no CUDA"))
     )
     monkeypatch.setattr(serve_mod, "launch_server", lambda **kw: captured.update(kw))
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     fe_spec = {
         "disagg_config_file": str(cfg_yaml),
         "instance_idx": 1,
@@ -178,7 +185,10 @@ def test_offload_config_validation_url_rewrite_and_cpu_frontend(tmp_path, monkey
         "gpus_per_node": 4,
     }
     monkeypatch.setenv("TLLM_OFFLOAD_FE_SPEC", json.dumps(fe_spec))
-    run_offload_attached_frontend()
+    try:
+        run_offload_attached_frontend()
+    finally:
+        monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     assert captured["llm_args"]["gpus_per_node"] == 4 and captured["port"] == 19677
 
 
@@ -271,7 +281,7 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
     write_signed_manifest(
         str(dm), dp_doc, auth_key=auth, session_nonce=nonce, purpose="manifest:direct_ppw"
     )
-    meta_tx = ZeroMqQueue(meta_addr, is_server=False, socket_type=zmq.PUSH)
+    meta_tx = ZeroMqQueue(meta_addr, is_server=False, socket_type=zmq.DEALER)
 
     worker = BaseWorker.__new__(BaseWorker)
     worker.rank, worker.doing_shutdown = 0, True
@@ -412,6 +422,10 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
         assert {o.client_id for o in outs0} == {cid_r0, cid_r1} and not ppw_errs
     finally:
         if ppw_t.is_alive():
+            try:
+                ppw.request_stop()
+            except Exception:
+                pass
             try:
                 feedin_q.put(None)
             except Exception:
@@ -646,7 +660,7 @@ def test_postproc_error_cleanup_zero_leak_and_codec_fidelity(tmp_path):
         meta_ipc_addr=meta_addr,
     )
     ppw._tokenizer = _StubTok()  # type: ignore[assignment]
-    meta_tx = ZeroMqQueue(meta_addr, is_server=False, socket_type=zmq.PUSH)
+    meta_tx = ZeroMqQueue(meta_addr, is_server=False, socket_type=zmq.DEALER)
     dir_ctx = zmq.Context()
     dir_tx = dir_ctx.socket(zmq.PUSH)
     dir_tx.setsockopt(zmq.LINGER, 0)
@@ -731,17 +745,21 @@ def test_postproc_error_cleanup_zero_leak_and_codec_fidelity(tmp_path):
         )
         assert not ppw_errs
     finally:
-        feedin_q.put(None)
-        t.join(timeout=5.0)
+        try:
+            ppw.request_stop()
+            feedin_q.put(None)
+            t.join(timeout=5.0)
+        finally:
+            dir_tx.close()
+            dir_ctx.term()
+            for q in [meta_tx, feedin_q, *lanes]:
+                if q.socket is not None:
+                    q.socket.setsockopt(zmq.LINGER, 0)
+                q.close()
+        assert not t.is_alive()
         assert not ppw_errs
         assert ppw._direct_pull_sock is None and ppw._direct_pull_ctx is None
         assert ppw._meta_pull_pipe is None
-        dir_tx.close()
-        dir_ctx.term()
-        for q in [meta_tx, feedin_q, *lanes]:
-            if q.socket is not None:
-                q.socket.setsockopt(zmq.LINGER, 0)
-            q.close()
 
 
 def test_security_dos_resilience_manifest_freshness_and_manager_lifecycle(tmp_path):
@@ -812,7 +830,7 @@ def test_security_dos_resilience_manifest_freshness_and_manager_lifecycle(tmp_pa
     rogue.connect(res_q.address[0])
     try:
         rogue.send(b"\x53\x01forged-proto" + b"\x00" * 32)
-        assert px._get_result_queue_item() == (False, None)
+        assert px.dispatch_result_task() is True
     finally:
         rogue.close()
         res_q.close()
@@ -831,10 +849,15 @@ def test_security_dos_resilience_manifest_freshness_and_manager_lifecycle(tmp_pa
     rogue2.connect(req_q.address[0])
     try:
         rogue2.send(b"\x53\x01forged-serve-engine" + b"\x00" * 32)
+        valid_req = GenerationRequest([1, 2], SamplingParams(max_tokens=1))
+        valid_req.set_id(77)
+        tx_valid.put(valid_req)
         tx_valid.put(None)
-        assert (
-            list(_incoming_requests(req_q, worker=SimpleNamespace(), ignore_hmac_errors=True)) == []
+        got_reqs = list(
+            _incoming_requests(req_q, worker=SimpleNamespace(), ignore_hmac_errors=True)
         )
+        assert len(got_reqs) == 1 and isinstance(got_reqs[0], GenerationRequest)
+        assert got_reqs[0].id == 77
     finally:
         rogue2.close()
         tx_valid.close()
@@ -954,50 +977,67 @@ def test_review_hardening_regressions(tmp_path, monkeypatch):
         bp_release.set()
         sender_bp.close(timeout_s=3.0)
 
-    # Thread #6 & #14: small join cap emits terminal ErrorResponse(should_abort=True) instead of silent drop.
-    feedin_q = ZeroMqQueue(
-        ("tcp://127.0.0.1:*", keys.ppw_feedins[0]), is_server=True, socket_type=zmq.PAIR
-    )
-    feedin_q.socket.setsockopt(zmq.SNDTIMEO, 1000)
-    feedin_q.socket.setsockopt(zmq.LINGER, 0)
-    lanes = [
-        ZeroMqQueue(
-            (f"ipc://{tmp_path}/cap_r_{i}.sock", keys.frontend),
-            is_server=True,
-            socket_type=zmq.PULL,
+    # Thread #6 & #14 (A180): small join cap emits terminal ErrorResponse(should_abort=True)
+    # on one asyncio loop and awaits task completion before closing pipes.
+    async def _run_join_cap_check() -> None:
+        feedin_q = ZeroMqQueue(
+            ("tcp://127.0.0.1:*", keys.ppw_feedins[0]), is_server=True, socket_type=zmq.PAIR
         )
-        for i in range(2)
-    ]
-    meta_addr = (f"ipc://{tmp_path}/cap_m_0.sock", keys.ppw_meta)
-    ppw = PostprocWorker(
-        feedin_q.address,
-        [q.address for q in lanes],
-        tokenizer_dir=None,  # type: ignore[arg-type]
-        record_creator=PostprocWorker.default_record_creator,
-        direct_pull_hmac=keys.direct_ppw,
-        direct_bind_ip="127.0.0.1",
-        meta_ipc_addr=meta_addr,
-    )
-    ppw._tokenizer = _StubTok()  # type: ignore[assignment]
-    ppw._MAX_PENDING_DIRECT_JOINS = 2
-    meta_tx = ZeroMqQueue(meta_addr, is_server=False, socket_type=zmq.PUSH)
-    t_ppw = threading.Thread(target=lambda: asyncio.run(ppw._batched_put()), daemon=True)
-    t_ppw.start()
-    try:
-        for i in range(1, 4):
-            req = GenerationRequest([1, 2], SamplingParams(max_tokens=2))
-            req.set_id(namespace_client_id(1, i))
-            meta_tx.put(build_direct_reg_fp_msg(req))
-        evicted = lanes[1].get(timeout=3.0)
-        assert len(evicted) == 1 and isinstance(evicted[0], ErrorResponse)
-        assert evicted[0].client_id == namespace_client_id(1, 1) and evicted[0].should_abort is True
-    finally:
-        feedin_q.put(None)
-        t_ppw.join(timeout=5.0)
-        for q in [meta_tx, feedin_q, *lanes, ppw._pull_pipe, *ppw._push_pipes]:
-            if q.socket is not None:
-                q.socket.setsockopt(zmq.LINGER, 0)
-            q.close()
+        feedin_q.socket.setsockopt(zmq.SNDTIMEO, 1000)
+        feedin_q.socket.setsockopt(zmq.LINGER, 0)
+        lanes = [
+            ZeroMqQueue(
+                (f"ipc://{tmp_path}/cap_r_{i}.sock", keys.frontend),
+                is_server=True,
+                socket_type=zmq.PULL,
+            )
+            for i in range(2)
+        ]
+        meta_addr = (f"ipc://{tmp_path}/cap_m_0.sock", keys.ppw_meta)
+        ppw = PostprocWorker(
+            feedin_q.address,
+            [q.address for q in lanes],
+            tokenizer_dir=None,  # type: ignore[arg-type]
+            record_creator=PostprocWorker.default_record_creator,
+            direct_pull_hmac=keys.direct_ppw,
+            direct_bind_ip="127.0.0.1",
+            meta_ipc_addr=meta_addr,
+        )
+        ppw._tokenizer = _StubTok()  # type: ignore[assignment]
+        ppw._MAX_PENDING_DIRECT_JOINS = 2
+        meta_tx = ZeroMqQueue(meta_addr, is_server=False, socket_type=zmq.DEALER)
+        meta_tx.setup_lazily()
+        meta_tx.socket.setsockopt(zmq.SNDTIMEO, 1000)
+        ppw_task = asyncio.create_task(ppw._batched_put())
+        try:
+            for i in range(1, 4):
+                req = GenerationRequest([1, 2], SamplingParams(max_tokens=2))
+                req.set_id(namespace_client_id(1, i))
+                meta_tx.put(build_direct_reg_fp_msg(req))
+            evicted = await asyncio.to_thread(lanes[1].get, 3.0)
+            assert len(evicted) == 1 and isinstance(evicted[0], ErrorResponse)
+            assert (
+                evicted[0].client_id == namespace_client_id(1, 1)
+                and evicted[0].should_abort is True
+            )
+        finally:
+            try:
+                ppw.request_stop()
+                feedin_q.put(None)
+                await asyncio.wait_for(ppw_task, timeout=5.0)
+            except BaseException:
+                ppw_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await ppw_task
+            finally:
+                for q in [meta_tx, feedin_q, *lanes, ppw._pull_pipe, *ppw._push_pipes]:
+                    if q.socket is not None:
+                        q.socket.setsockopt(zmq.LINGER, 0)
+                    q.close()
+
+    import contextlib
+
+    asyncio.run(_run_join_cap_check())
 
     # Thread #7: _cleanup_resources terminates frontends BEFORE PPWs.
     order: list[str] = []
@@ -1010,17 +1050,22 @@ def test_review_hardening_regressions(tmp_path, monkeypatch):
     mgr_order._cleanup_resources()
     assert order == ["fe0", "fe1", "ppw0"]
 
-    # Thread #9: live GEN-first manifest (old created_at, live socket) attaches; abandoned manifest times out.
+    # Thread #9: live GEN-first manifest (old created_at, live socket + live RPC session) attaches;
+    # abandoned manifest times out.
     srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv_sock.bind(("127.0.0.1", 0))
     srv_sock.listen(1)
     live_port = srv_sock.getsockname()[1]
+    monkeypatch.setattr(ofe, "_probe_offload_rpc_session", lambda *a, **k: 7)
     try:
         m_live = tmp_path / "live_attach.json"
         write_signed_manifest(
             str(m_live),
             {
-                "attach_info": {"request_addr": f"tcp://127.0.0.1:{live_port}"},
+                "attach_info": {
+                    "request_addr": f"tcp://127.0.0.1:{live_port}",
+                    "rpc_addr": f"tcp://127.0.0.1:{live_port}",
+                },
                 "deployment_id": None,
                 "created_at": time.time() - 60.0,
             },
@@ -1031,8 +1076,8 @@ def test_review_hardening_regressions(tmp_path, monkeypatch):
         mgr_live = OffloadGenFrontendManager(
             str(m_live), local_port=19879, auth_key="k", attach_timeout_s=2.0
         )
-        got_m, got_n = mgr_live._wait_for_live_manifest()
-        assert got_m is not None and got_n == "n-live"
+        got_m, got_n, got_epoch = mgr_live._wait_for_live_manifest()
+        assert got_m is not None and got_n == "n-live" and got_epoch == 7
     finally:
         srv_sock.close()
 
@@ -1040,7 +1085,10 @@ def test_review_hardening_regressions(tmp_path, monkeypatch):
     write_signed_manifest(
         str(m_dead),
         {
-            "attach_info": {"request_addr": f"tcp://127.0.0.1:{dead_port}"},
+            "attach_info": {
+                "request_addr": f"tcp://127.0.0.1:{dead_port}",
+                "rpc_addr": f"tcp://127.0.0.1:{dead_port}",
+            },
             "deployment_id": None,
             "created_at": time.time(),
         },
@@ -1163,79 +1211,93 @@ def test_round2_review_regressions(tmp_path, monkeypatch):
         tx.close()
         srv.close()
 
-    # Thread #26: per-client chunk cap in _pending_direct emits ErrorResponse(should_abort=True) and clears backlog.
+    # Thread #26 (A180): per-client chunk cap in _pending_direct emits ErrorResponse(should_abort=True)
+    # on one asyncio loop and awaits task completion before closing pipes.
     auth, nonce = b"r2-auth-key", "r2-nonce"
     keys = derive_offload_keys(auth, nonce, 1)
-    feedin_q = ZeroMqQueue(
-        ("tcp://127.0.0.1:*", keys.ppw_feedins[0]), is_server=True, socket_type=zmq.PAIR
-    )
-    feedin_q.socket.setsockopt(zmq.SNDTIMEO, 1000)
-    feedin_q.socket.setsockopt(zmq.LINGER, 0)
-    lanes = [
-        ZeroMqQueue(
-            (f"ipc://{tmp_path}/c_r_{i}.sock", keys.frontend), is_server=True, socket_type=zmq.PULL
-        )
-        for i in range(2)
-    ]
-    meta_addr = (f"ipc://{tmp_path}/c_m_0.sock", keys.ppw_meta)
-    ppw = PostprocWorker(
-        feedin_q.address,
-        [q.address for q in lanes],
-        tokenizer_dir=None,  # type: ignore[arg-type]
-        record_creator=PostprocWorker.default_record_creator,
-        direct_pull_hmac=keys.direct_ppw,
-        direct_bind_ip="127.0.0.1",
-        meta_ipc_addr=meta_addr,
-    )
-    ppw._tokenizer = _StubTok()  # type: ignore[assignment]
-    ppw._MAX_PENDING_CHUNKS_PER_CLIENT = 2
-    d_tx = zctx.socket(zmq.PUSH)
-    d_tx.setsockopt(zmq.LINGER, 0)
-    d_tx.connect(ppw._direct_pull_endpoint)
-    t_ppw = threading.Thread(target=lambda: asyncio.run(ppw._batched_put()), daemon=True)
-    t_ppw.start()
-    try:
-        cid_ov = namespace_client_id(1, 55)
-        for step in range(3):
-            chunk = encode_response_item(55, _synth_rsp(55, cid_ov, [step], False))
-            d_tx.send(pack_direct_frame(FRAME_DIRECT_RESPONSES, [chunk], keys.direct_ppw))
-        got_ov = lanes[1].get(timeout=3.0)
-        assert len(got_ov) == 1 and isinstance(got_ov[0], ErrorResponse)
-        assert got_ov[0].client_id == cid_ov and got_ov[0].should_abort is True
-        assert cid_ov not in ppw._pending_direct
-    finally:
-        feedin_q.put(None)
-        t_ppw.join(timeout=5.0)
-        d_tx.close()
-        for q in [feedin_q, *lanes, ppw._pull_pipe, *ppw._push_pipes]:
-            if q.socket is not None:
-                q.socket.setsockopt(zmq.LINGER, 0)
-            q.close()
 
-    # Thread #28: start_offload_gen_managers rolls back earlier managers if a later start() fails.
+    async def _run_chunk_cap_check() -> None:
+        import contextlib
+
+        feedin_q = ZeroMqQueue(
+            ("tcp://127.0.0.1:*", keys.ppw_feedins[0]), is_server=True, socket_type=zmq.PAIR
+        )
+        feedin_q.socket.setsockopt(zmq.SNDTIMEO, 1000)
+        feedin_q.socket.setsockopt(zmq.LINGER, 0)
+        lanes = [
+            ZeroMqQueue(
+                (f"ipc://{tmp_path}/c_r_{i}.sock", keys.frontend),
+                is_server=True,
+                socket_type=zmq.PULL,
+            )
+            for i in range(2)
+        ]
+        meta_addr = (f"ipc://{tmp_path}/c_m_0.sock", keys.ppw_meta)
+        ppw = PostprocWorker(
+            feedin_q.address,
+            [q.address for q in lanes],
+            tokenizer_dir=None,  # type: ignore[arg-type]
+            record_creator=PostprocWorker.default_record_creator,
+            direct_pull_hmac=keys.direct_ppw,
+            direct_bind_ip="127.0.0.1",
+            meta_ipc_addr=meta_addr,
+        )
+        ppw._tokenizer = _StubTok()  # type: ignore[assignment]
+        ppw._MAX_PENDING_CHUNKS_PER_CLIENT = 2
+        d_tx = zctx.socket(zmq.PUSH)
+        d_tx.setsockopt(zmq.LINGER, 0)
+        d_tx.setsockopt(zmq.SNDTIMEO, 1000)
+        d_tx.connect(ppw._direct_pull_endpoint)
+        ppw_task = asyncio.create_task(ppw._batched_put())
+        try:
+            cid_ov = namespace_client_id(1, 55)
+            for step in range(3):
+                chunk = encode_response_item(55, _synth_rsp(55, cid_ov, [step], False))
+                d_tx.send(pack_direct_frame(FRAME_DIRECT_RESPONSES, [chunk], keys.direct_ppw))
+            got_ov = await asyncio.to_thread(lanes[1].get, 3.0)
+            assert len(got_ov) == 1 and isinstance(got_ov[0], ErrorResponse)
+            assert got_ov[0].client_id == cid_ov and got_ov[0].should_abort is True
+            assert cid_ov not in ppw._pending_direct
+        finally:
+            try:
+                feedin_q.put(None)
+                await asyncio.wait_for(ppw_task, timeout=5.0)
+            except BaseException:
+                ppw_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await ppw_task
+            finally:
+                d_tx.close()
+                for q in [feedin_q, *lanes, ppw._pull_pipe, *ppw._push_pipes]:
+                    if q.socket is not None:
+                        q.socket.setsockopt(zmq.LINGER, 0)
+                    q.close()
+
+    asyncio.run(_run_chunk_cap_check())
+
+    # Thread #28: start_offload_gen_managers rolls back ownership if manager start() fails.
     stopped: list[int] = []
-    created: list[int] = []
+    acquired: list[int] = []
 
     class _StubMgr:
         def __init__(self, *_a, **_kw) -> None:
-            self.idx = len(created)
-            created.append(self.idx)
+            self.idx = len(acquired)
+
+        def acquire_ownership(self) -> None:
+            acquired.append(self.idx)
 
         def start(self) -> None:
-            if self.idx == 1:
-                raise RuntimeError("boom on second manager")
+            raise RuntimeError("boom on manager start")
 
         def stop(self) -> None:
             stopped.append(self.idx)
 
     monkeypatch.setattr(ofe, "OffloadGenFrontendManager", _StubMgr)
     cfg2 = _base_cfg()
-    cfg2["generation_servers"]["num_instances"] = 2
-    cfg2["generation_servers"]["urls"] = ["10.0.0.2:8003", "10.0.0.3:8003"]
     dcfg2 = extract_disagg_cfg(**cfg2, offload_generation_frontend=True)
-    with pytest.raises(RuntimeError, match="boom on second manager"):
+    with pytest.raises(RuntimeError, match="boom on manager start"):
         ofe.start_offload_gen_managers(dcfg2, str(tmp_path / "disagg.yaml"), "dep-2")
-    assert stopped == [0]
+    assert acquired == [0] and stopped == [0]
 
     # Thread #29: coordinator restart reloads replacement PPW endpoints and delivers responses.
     p1 = zctx.socket(zmq.PULL)
@@ -1385,57 +1447,66 @@ def test_round3_review_regressions(tmp_path, monkeypatch):
     import subprocess
     import sys
 
-    # Thread #34: with ZMQ_IMMEDIATE=1, sending to an unavailable PPW endpoint does NOT prematurely
-    # retire client_id; once replacement PPW manifest appears, response delivers and retires afterward.
+    # Thread #34 (A81): with ZMQ_IMMEDIATE=1, keep dead port bound (not listening), gate forced
+    # reload deterministically on replacement publication, verify send precedes retirement.
     auth, nonce = b"r3-auth-key", "r3-nonce"
     keys = derive_offload_keys(auth, nonce, 1)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        dead_port = probe.getsockname()[1]
+    dead_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     zctx = zmq.Context()
     live_pull = zctx.socket(zmq.PULL)
-    live_pull.setsockopt(zmq.LINGER, 0)
-    live_pull.bind("tcp://127.0.0.1:*")
-    live_ep = live_pull.getsockopt_string(zmq.LAST_ENDPOINT)
-    mp = tmp_path / ".offnode_ppw_direct.json"
-    write_signed_manifest(
-        str(mp),
-        {"ppw_direct_addrs": [f"tcp://127.0.0.1:{dead_port}"], "num_ppw": 1},
-        auth_key=auth,
-        session_nonce=nonce,
-        purpose="manifest:direct_ppw",
-    )
-    retired: list[int] = []
-    ocfg = OffloadWorkerConfig(
-        str(tmp_path / "ep.json"),
-        str(mp),
-        "127.0.0.1",
-        nonce,
-        auth,
-        keys.direct_ppw,
-        keys.ppw_feedins,
-    )
-    sender = DirectPostprocSender(
-        ocfg, rank=0, send_timeout_ms=250, on_retire_client_ids=retired.extend
-    )
+    sender = None
     try:
-        # Thread #34/#20: confirm sender actually connected & attempted send to old dead_port before replacing.
-        old_attempted = threading.Event()
-        orig_open = sender._open_push
+        dead_sock.bind(("127.0.0.1", 0))
+        dead_port = dead_sock.getsockname()[1]
+        live_pull.setsockopt(zmq.LINGER, 0)
+        live_pull.bind("tcp://127.0.0.1:*")
+        live_ep = live_pull.getsockopt_string(zmq.LAST_ENDPOINT)
+        mp = tmp_path / ".offnode_ppw_direct.json"
+        write_signed_manifest(
+            str(mp),
+            {"ppw_direct_addrs": [f"tcp://127.0.0.1:{dead_port}"], "num_ppw": 1},
+            auth_key=auth,
+            session_nonce=nonce,
+            purpose="manifest:direct_ppw",
+        )
+        events_order: list[str] = []
+        retired: list[int] = []
+        reload_hit = threading.Event()
+        replacement_published = threading.Event()
+        ocfg = OffloadWorkerConfig(
+            str(tmp_path / "ep.json"),
+            str(mp),
+            "127.0.0.1",
+            nonce,
+            auth,
+            keys.direct_ppw,
+            keys.ppw_feedins,
+        )
 
-        def _track_open(c, addr):
-            s = orig_open(c, addr)
-            if f":{dead_port}" in addr:
-                old_attempted.set()
-            return s
+        def _on_retire(cids: list[int]) -> None:
+            events_order.append("retire")
+            retired.extend(cids)
 
-        sender._open_push = _track_open  # type: ignore[method-assign]
+        sender = DirectPostprocSender(
+            ocfg, rank=0, send_timeout_ms=100, on_retire_client_ids=_on_retire
+        )
+        orig_reload = sender._maybe_reload_ppw_socks
+
+        def _gated_reload(ctx, socks, *, force=False):
+            if force:
+                reload_hit.set()
+                assert replacement_published.wait(timeout=5.0)
+            res = orig_reload(ctx, socks, force=force)
+            if force:
+                events_order.append("reloaded")
+            return res
+
+        sender._maybe_reload_ppw_socks = _gated_reload  # type: ignore[method-assign]
         cid = namespace_client_id(1, 91)
         sender.send_responses([(91, _synth_rsp(91, cid, [1], True))])
-        assert old_attempted.wait(timeout=3.0)
+        assert reload_hit.wait(timeout=3.0)
         # Must NOT have retired while connected only to unavailable dead_port.
         assert retired == []
-        # Publish live replacement PPW so reload retry delivers to live_pull and retires afterward.
         write_signed_manifest(
             str(mp),
             {"ppw_direct_addrs": [live_ep], "num_ppw": 1},
@@ -1443,24 +1514,33 @@ def test_round3_review_regressions(tmp_path, monkeypatch):
             session_nonce=nonce,
             purpose="manifest:direct_ppw",
         )
+        replacement_published.set()
         assert live_pull.poll(timeout=3000)
         ftype, body = unpack_direct_frame(live_pull.recv(), keys.direct_ppw)
         assert ftype == FRAME_DIRECT_RESPONSES and len(body) == 1
-        dl = time.monotonic() + 2.0
-        while cid not in retired and time.monotonic() < dl:
-            time.sleep(0.02)
+        assert sender.close(timeout_s=3.0) is None
         assert retired == [cid] and sender.error is None
+        assert events_order.index("reloaded") < events_order.index("retire")
     finally:
-        sender.close(timeout_s=3.0)
+        if sender is not None:
+            sender.close(timeout_s=3.0)
+        dead_sock.close()
         live_pull.close()
         zctx.term()
 
-    # Thread #38: TRTLLM_DISAGG_COORDINATOR_PORT collision with offload_generation_frontend_port rejected.
+    # Thread #38 / A178: TRTLLM_DISAGG_COORDINATOR_PORT only collides when the coordinator
+    # control port (not num_workers > 1 worker-rank config parsing) overlaps offload ports.
     monkeypatch.setenv("TRTLLM_DISAGG_COORDINATOR_PORT", "18677")
     cfg_env = _base_cfg()
     cfg_env["num_workers"] = 2
+    parsed_env = extract_disagg_cfg(**cfg_env, offload_generation_frontend=True)
+    assert parsed_env.offload_generation_frontend is True
     with pytest.raises(ValueError, match="collides"):
-        extract_disagg_cfg(**cfg_env, offload_generation_frontend=True)
+        extract_disagg_cfg(
+            **_base_cfg(),
+            offload_generation_frontend=True,
+            offload_generation_frontend_port=8000,
+        )
     monkeypatch.delenv("TRTLLM_DISAGG_COORDINATOR_PORT", raising=False)
 
     # Thread #39 / Round-5 #17: child armed with arm_parent_death_signal releases listener on supervisor SIGKILL,
@@ -1536,11 +1616,7 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
     )
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
     from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-    from tensorrt_llm.serve._offload_frontend import (
-        OffloadGenFrontendManager,
-        SharedClockOffset,
-        _sync_remote_gen_clock,
-    )
+    from tensorrt_llm.serve._offload_frontend import OffloadGenFrontendManager, SharedClockOffset
 
     # #3: _close_direct_postproc propagates close() error into _event_loop_error without clobbering existing error.
     ex_drain = _stub_ex(0, 2)
@@ -1588,6 +1664,7 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
         _has_background_error=lambda: False,
         _results={},
         _client_id_to_request_id={},
+        _refused_client_ids=set(),
         _direct_postproc_enabled=False,
         postproc_config=SimpleNamespace(enabled=True, num_postprocess_workers=1),
     )
@@ -1645,20 +1722,28 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
     )
     assert isinstance(wrapped, ErrorResponse) and wrapped.client_id == rsp_empty.client_id
 
-    # #14: ErrorResponse(should_abort=True) preserves original error even if abort() raises.
+    # #14 (N3): ErrorResponse(should_abort=True) preserves original error even if abort() raises,
+    # and calls abort() exactly once.
     reported: list[str] = []
+    abort_calls = {"n": 0}
+
+    def _failing_abort() -> None:
+        abort_calls["n"] += 1
+        raise RuntimeError("cancel send failed")
+
     gr = GenerationResult.__new__(GenerationResult)
     gr._error_msg = None
     gr._done = False
     gr._aborted = False
-    gr.abort = lambda: (_ for _ in ()).throw(RuntimeError("cancel send failed"))  # type: ignore[method-assign]
+    gr.abort = _failing_abort  # type: ignore[method-assign]
     gr._background_error_handler = lambda: reported.append  # type: ignore[assignment]
     gr._handle_response(ErrorResponse(42, "original ppw error", 42, should_abort=True))
+    assert abort_calls["n"] == 1
     assert gr._done is True and gr._error_msg == "original ppw error"
     assert reported == ["original ppw error"]
 
-    # #15/#16 & Round-5 #18/#19: drive OffloadGenFrontendManager._run() end-to-end with a distinct
-    # GEN-side config path in the signed manifest and a clock endpoint that first fails (503) then recovers.
+    # #15/#16 & N2/N3: drive OffloadGenFrontendManager._run() end-to-end with a distinct
+    # GEN-side config path, ephemeral port, and a clock endpoint that first fails (503) then recovers.
     calls = {"n": 0}
 
     class _ClockHandler(BaseHTTPRequestHandler):
@@ -1683,18 +1768,7 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
     t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
     t_srv.start()
     try:
-        clk_dir = tmp_path / "clk_retry"
-        clk_dir.mkdir()
-        sclk = SharedClockOffset(str(clk_dir))
         url = f"http://127.0.0.1:{srv.server_address[1]}"
-        assert _sync_remote_gen_clock(url, sclk) is False
-        assert _sync_remote_gen_clock(url, sclk) is True
-        assert abs(sclk.poll() + 5.0) < 0.5
-
-        # Now drive OffloadGenFrontendManager._run() itself to verify both:
-        # (a) TLLM_OFFLOAD_FE_SPEC receives coordinator_config_file (not GEN-side path) + instance_idx
-        # (b) monitor tick retries clock calibration and publishes offset without restarting frontends.
-        calls["n"] = 0
         from tensorrt_llm.serve import _offload_frontend as _ofe
 
         att_dir = tmp_path / "mgr_alias_dir"
@@ -1717,7 +1791,9 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
                 },
                 "num_frontends": 2,
                 "tokenizer_dir": str(tmp_path),
-                "postproc_hook": None,
+                "trust_remote_code": False,
+                "input_processor_runs_without_gpu": True,
+                "post_processor_hook": None,
                 "disagg_launch": {
                     "disagg_config_file": "/mnt/gen/disagg.yaml",
                     "instance_idx": 3,
@@ -1732,14 +1808,16 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
         )
         captured_fe_specs: list[dict] = []
         fe_spawn_calls = {"n": 0}
+        sync_outcomes: list[str] = []
         clock_ready = threading.Event()
         orig_sync = _ofe._sync_remote_gen_clock
 
-        def _tracking_sync(l_url, clk):
-            ok = orig_sync(l_url, clk)
-            if ok:
+        def _tracking_sync(l_url, clk, **kw):
+            qual, delay = orig_sync(l_url, clk, **kw)
+            sync_outcomes.append(qual)
+            if qual == "fine":
                 clock_ready.set()
-            return ok
+            return qual, delay
 
         class _LiveProc:
             pid = 99999
@@ -1765,12 +1843,17 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
             target.extend(procs)
             return procs
 
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_s:
+            free_s.bind(("127.0.0.1", 0))
+            ephemeral_port = free_s.getsockname()[1]
+
         monkeypatch.setattr(_ofe, "_sync_remote_gen_clock", _tracking_sync)
         monkeypatch.setattr(_ofe, "probe_tcp_endpoint", lambda *a, **k: True)
+        monkeypatch.setattr(_ofe, "_probe_offload_rpc_session", lambda *a, **k: 1)
         monkeypatch.setattr(OffloadGenFrontendManager, "_spawn_group", _fake_spawn_group)
         mgr_alias = OffloadGenFrontendManager(
             str(att_file),
-            local_port=18677,
+            local_port=ephemeral_port,
             auth_key="k-mgr-alias",
             coordinator_config_file="/mnt/coord/disagg.yaml",
         )
@@ -1780,6 +1863,7 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
             assert clock_ready.wait(timeout=5.0), (
                 "Manager failed to retry clock sync on monitor tick"
             )
+            assert sync_outcomes[0] == "none" and "fine" in sync_outcomes[1:]
             assert fe_spawn_calls["n"] == 1
             assert len(captured_fe_specs) == 1
             assert captured_fe_specs[0]["disagg_config_file"] == "/mnt/coord/disagg.yaml"
@@ -1985,7 +2069,8 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
         resolve_offload_bind_ip(bind_host="localhost", allow_loopback=False)
     monkeypatch.undo()
 
-    # #8: non-ASCII manifest_mac raises HmacVerificationError (not TypeError) and waiter retries until valid.
+    # #8 (R3): non-ASCII manifest_mac raises HmacVerificationError and waiter retries after first
+    # failed read (event-gated, no sleep).
     bad_dir = tmp_path / "bad_mac_dir"
     bad_dir.mkdir(mode=0o700)
     bad_file = bad_dir / "manifest.json"
@@ -1996,14 +2081,32 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
     with pytest.raises(HmacVerificationError):
         read_signed_manifest(str(bad_file), auth_key=b"k-mac", purpose="manifest:attach")
 
+    first_bad_seen = threading.Event()
+    orig_read_mf = ofe_mod.read_signed_manifest
+
+    def _spy_read_mf(*a, **k):
+        try:
+            return orig_read_mf(*a, **k)
+        except HmacVerificationError:
+            first_bad_seen.set()
+            raise
+
+    monkeypatch.setattr(ofe_mod, "read_signed_manifest", _spy_read_mf)
     monkeypatch.setattr(ofe_mod, "probe_tcp_endpoint", lambda *a, **k: True)
+    monkeypatch.setattr(ofe_mod, "_probe_offload_rpc_session", lambda *a, **k: 2)
     mgr_mac = ofe_mod.OffloadGenFrontendManager(str(bad_file), local_port=18688, auth_key="k-mac")
 
     def _replace_with_valid():
-        time.sleep(0.15)
+        assert first_bad_seen.wait(timeout=3.0)
         write_signed_manifest(
             str(bad_file),
-            {"attach_info": {"request_addr": "tcp://127.0.0.1:49999"}, "ok": True},
+            {
+                "attach_info": {
+                    "request_addr": "tcp://127.0.0.1:49999",
+                    "rpc_addr": "tcp://127.0.0.1:49998",
+                },
+                "ok": True,
+            },
             auth_key=b"k-mac",
             session_nonce="n-good",
             purpose="manifest:attach",
@@ -2012,8 +2115,10 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
     t_rep = threading.Thread(target=_replace_with_valid, daemon=True)
     t_rep.start()
     try:
-        doc_ok, nonce_ok = mgr_mac._wait_for_live_manifest()
-        assert doc_ok is not None and doc_ok["ok"] is True and nonce_ok == "n-good"
+        doc_ok, nonce_ok, epoch_ok = mgr_mac._wait_for_live_manifest()
+        assert (
+            doc_ok is not None and doc_ok["ok"] is True and nonce_ok == "n-good" and epoch_ok == 2
+        )
     finally:
         t_rep.join(timeout=3.0)
     monkeypatch.undo()
@@ -2064,7 +2169,8 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
         s_stub._open_pushes(_FakeCtx(), ["tcp://127.0.0.1:1", "tcp://127.0.0.1:2"])
     assert closed_count["n"] == 2
 
-    # #11: 2-PPW partial manifest replacement delivers lane 0 EXACTLY ONCE and lane 1 to replacement.
+    # #11 (A81): 2-PPW partial manifest replacement delivers lane 0 EXACTLY ONCE and lane 1 to
+    # replacement; dead port stays bound (not listening) and reload gates on publication.
     p_dir = tmp_path / "partial_reload"
     p_dir.mkdir(mode=0o700)
     p_mf = str(p_dir / ".offnode_ppw_direct.json")
@@ -2072,49 +2178,77 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
     zctx = zmq.Context()
     s0 = zctx.socket(zmq.PULL)
     s1_live = zctx.socket(zmq.PULL)
-    p0 = s0.bind_to_random_port("tcp://127.0.0.1")
-    p1_live = s1_live.bind_to_random_port("tcp://127.0.0.1")
     dead_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    dead_probe.bind(("127.0.0.1", 0))
-    dead_p1 = dead_probe.getsockname()[1]
-    dead_probe.close()
-    write_signed_manifest(
-        p_mf,
-        {"ppw_direct_addrs": [f"tcp://127.0.0.1:{p0}", f"tcp://127.0.0.1:{dead_p1}"]},
-        auth_key=b"k-part",
-        session_nonce="nonce-part",
-        purpose="manifest:direct_ppw",
-    )
-    p_cfg = OffloadWorkerConfig(
-        endpoints_path=str(p_dir / "ep.json"),
-        direct_ppw_endpoints_file=p_mf,
-        bind_ip="127.0.0.1",
-        session_nonce="nonce-part",
-        auth_key=b"k-part",
-        direct_ppw_hmac=p_keys.direct_ppw,
-        ppw_feedin_hmacs=p_keys.ppw_feedins,
-    )
-    p_retired: list[int] = []
-    tried_dead = threading.Event()
-    orig_open_push = DirectPostprocSender._open_push
-
-    def _hook_open(self_s, ctx, addr):
-        if addr.endswith(f":{dead_p1}"):
-            tried_dead.set()
-        return orig_open_push(self_s, ctx, addr)
-
-    monkeypatch.setattr(DirectPostprocSender, "_open_push", _hook_open)
-    p_sender = DirectPostprocSender(
-        p_cfg,
-        rank=0,
-        on_retire_client_ids=p_retired.extend,
-        send_timeout_ms=150,
-    )
+    p_sender = None
     try:
+        p0 = s0.bind_to_random_port("tcp://127.0.0.1")
+        p1_live = s1_live.bind_to_random_port("tcp://127.0.0.1")
+        dead_probe.bind(("127.0.0.1", 0))
+        dead_p1 = dead_probe.getsockname()[1]
+        write_signed_manifest(
+            p_mf,
+            {"ppw_direct_addrs": [f"tcp://127.0.0.1:{p0}", f"tcp://127.0.0.1:{dead_p1}"]},
+            auth_key=b"k-part",
+            session_nonce="nonce-part",
+            purpose="manifest:direct_ppw",
+        )
+        p_cfg = OffloadWorkerConfig(
+            endpoints_path=str(p_dir / "ep.json"),
+            direct_ppw_endpoints_file=p_mf,
+            bind_ip="127.0.0.1",
+            session_nonce="nonce-part",
+            auth_key=b"k-part",
+            direct_ppw_hmac=p_keys.direct_ppw,
+            ppw_feedin_hmacs=p_keys.ppw_feedins,
+        )
+        p_retired: list[int] = []
+        p_order: list[str] = []
+        reload_waiting = threading.Event()
+        manifest_updated = threading.Event()
+        lane0_sends = {"n": 0}
+
+        sock_lanes: dict[int, int] = {}
+
+        def _p_retire(cids: list[int]) -> None:
+            p_order.append(f"retire:{sorted(cids)}")
+            p_retired.extend(cids)
+
+        p_sender = DirectPostprocSender(
+            p_cfg,
+            rank=0,
+            on_retire_client_ids=_p_retire,
+            send_timeout_ms=100,
+        )
+        orig_open = p_sender._open_push
+        orig_send_nb = p_sender._sock_send_noblock
+        orig_p_reload = p_sender._maybe_reload_ppw_socks
+
+        def _wrapped_open(ctx, addr):
+            sock = orig_open(ctx, addr)
+            sock_lanes[id(sock)] = 0 if addr.endswith(f":{p0}") else 1
+            return sock
+
+        def _counted_send(sock, frame):
+            orig_send_nb(sock, frame)
+            if sock_lanes.get(id(sock)) == 0:
+                lane0_sends["n"] += 1
+            else:
+                p_order.append("lane1_sent")
+
+        def _gated_p_reload(ctx, socks, *, force=False):
+            if force:
+                reload_waiting.set()
+                assert manifest_updated.wait(timeout=5.0)
+            return orig_p_reload(ctx, socks, force=force)
+
+        p_sender._open_push = _wrapped_open  # type: ignore[method-assign]
+        p_sender._sock_send_noblock = _counted_send  # type: ignore[method-assign]
+        p_sender._maybe_reload_ppw_socks = _gated_p_reload  # type: ignore[method-assign]
+
         r_lane0 = _synth_rsp(100, namespace_client_id(1, 2), [11], True)  # cid % 2 == 0
         r_lane1 = _synth_rsp(101, namespace_client_id(1, 3), [22], True)  # cid % 2 == 1
         p_sender.send_responses([(100, r_lane0), (101, r_lane1)])
-        assert tried_dead.wait(timeout=3.0)
+        assert reload_waiting.wait(timeout=3.0)
         write_signed_manifest(
             p_mf,
             {"ppw_direct_addrs": [f"tcp://127.0.0.1:{p0}", f"tcp://127.0.0.1:{p1_live}"]},
@@ -2122,21 +2256,27 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
             session_nonce="nonce-part",
             purpose="manifest:direct_ppw",
         )
-        assert p_sender.close() is None
+        manifest_updated.set()
+        assert p_sender.close(timeout_s=3.0) is None
         s0.setsockopt(zmq.RCVTIMEO, 1000)
         s1_live.setsockopt(zmq.RCVTIMEO, 1000)
         f0 = s0.recv()
         f1 = s1_live.recv()
         assert unpack_direct_frame(f0, p_keys.direct_ppw)[1][0][2] == r_lane0.client_id
         assert unpack_direct_frame(f1, p_keys.direct_ppw)[1][0][2] == r_lane1.client_id
+        assert lane0_sends["n"] == 1
         # Crucial: lane 0 MUST NOT receive a duplicate second copy after lane 1's partial reload.
         s0.setsockopt(zmq.RCVTIMEO, 200)
         with pytest.raises(zmq.Again):
             s0.recv()
         assert set(p_retired) == {r_lane0.client_id, r_lane1.client_id}
+        assert p_order.index("lane1_sent") < max(
+            i for i, ev in enumerate(p_order) if ev.startswith("retire:")
+        )
     finally:
-        monkeypatch.undo()
-        p_sender.close()
+        if p_sender is not None:
+            p_sender.close(timeout_s=3.0)
+        dead_probe.close()
         s0.close(linger=0)
         s1_live.close(linger=0)
         zctx.term()
@@ -2190,7 +2330,7 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
             meta_ipc_addr=meta_addr,
         )
         ppw._tokenizer = _StubTok()  # type: ignore[assignment]
-        meta_q = IpcQueue(meta_addr, is_server=False, socket_type=zmq.PUSH, name="r5_meta_tx")
+        meta_q = IpcQueue(meta_addr, is_server=False, socket_type=zmq.DEALER, name="r5_meta_tx")
         direct_tx = z.socket(zmq.PUSH)
         direct_tx.setsockopt(zmq.LINGER, 0)
         direct_tx.connect(ppw._direct_pull_endpoint)
@@ -2240,9 +2380,9 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
             p_rb._direct_ppw_meta_queues = [SimpleNamespace(put=sent_meta.append)]
             p_rb._direct_ppw_meta_lock = threading.Lock()
             p_rb._request_sender = _ClosedSender()
-            assert p_rb._send_request(req_rb) is False
-            assert len(sent_meta) == 2
-            assert sent_meta[0][0] == "REG_FP" and sent_meta[1] == ("DEREG_FP", cid_rb)
+            with pytest.raises(RuntimeError, match="background request writer"):
+                p_rb._send_request(req_rb)
+            assert sent_meta == []
 
             # Also verify unbatched request_queue.put() failure emits DEREG_FP rollback.
             sent_unbatched: list = []
@@ -2265,8 +2405,8 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
             req_early.set_id(cid_early)
             meta_q.put(
                 [
-                    sent_meta[0],
-                    sent_meta[1],
+                    sent_unbatched[0],
+                    sent_unbatched[1],
                     build_direct_dereg_fp_msg(cid_early),
                     build_direct_reg_fp_msg(req_early),
                     build_direct_dereg_fp_msg(c2),
@@ -2430,17 +2570,30 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
     mgrs_1800 = ofe_mod.start_offload_gen_managers(
         dcfg, str(disagg_yaml), None, server_start_timeout=1800
     )
-    assert len(mgrs_1800) == 1
-    assert mgrs_1800[0]._attach_timeout_s == 1800.0
-    assert mgrs_1800[0]._fallback_model == str(coord_model)
-    assert mgrs_1800[0]._fallback_tokenizer_dir == str(coord_tok)
+    try:
+        assert len(mgrs_1800) == 1
+        assert mgrs_1800[0]._attach_timeout_s == 1800.0
+        assert mgrs_1800[0]._fallback_model == str(coord_model)
+        assert mgrs_1800[0]._fallback_tokenizer_dir == str(coord_tok)
+    finally:
+        for m in mgrs_1800:
+            m.stop()
 
     mgrs_short = ofe_mod.start_offload_gen_managers(
         dcfg, str(disagg_yaml), None, server_start_timeout=120
     )
-    assert mgrs_short[0]._attach_timeout_s == 600.0
+    try:
+        assert mgrs_short[0]._attach_timeout_s == 600.0
+    finally:
+        for m in mgrs_short:
+            m.stop()
+
     mgrs_default = ofe_mod.start_offload_gen_managers(dcfg, str(disagg_yaml), None)
-    assert mgrs_default[0]._attach_timeout_s == 600.0
+    try:
+        assert mgrs_default[0]._attach_timeout_s == 600.0
+    finally:
+        for m in mgrs_default:
+            m.stop()
     monkeypatch.undo()
 
     # 1c & 4a. Manager._run + run_offload_attached_frontend resolve unreachable /raid paths and standalone config.
@@ -2521,6 +2674,8 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
             "gpus_per_node": 2,
             "model": missing_raid_model,
             "tokenizer_dir": missing_raid_tok,
+            "trust_remote_code": False,
+            "input_processor_runs_without_gpu": True,
             "post_processor_hook": None,
             "disagg_launch": {
                 "disagg_config_file": str(gen_mount / "disagg_sa.yaml"),
@@ -2567,6 +2722,7 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
         return [SimpleNamespace(poll=lambda: None)]
 
     monkeypatch.setattr(ofe_mod, "probe_tcp_endpoint", lambda *a, **k: True)
+    monkeypatch.setattr(ofe_mod, "_probe_offload_rpc_session", lambda *a, **k: 1)
     monkeypatch.setattr(mgr_sa, "_spawn_group", _fake_spawn_sa)
     mgr_sa._run()
     mgr_sa.stop()
@@ -2606,7 +2762,7 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
         hostname="127.0.0.1",
         port=8000,
         internal_request_auth_key="k-multi",
-        offload_generation_frontend=True,
+        offload_generation_frontend=False,
         context_servers={"num_instances": 1, "urls": ["10.0.0.1:8001"]},
         generation_servers={
             "num_instances": 2,
@@ -2751,3 +2907,493 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
     res_sym = runner.invoke(serve_mod.serve, [str(gen_local_model), "--config", str(bad_sym_gen)])
     assert res_sym.exit_code != 0 and "not a symlink" in res_sym.output
     monkeypatch.undo()
+
+
+@pytest.mark.cpu_only
+def test_offload_session_epoch_rpc_ownership_and_ipc_bounds(tmp_path, monkeypatch):
+    """Verify RPC session/epoch probing, deployment-scoped dirs, owner locks, and UDS path bounds."""
+    from tensorrt_llm.executor.rpc.rpc_server import RPCServer
+    from tensorrt_llm.executor.worker import GenerationExecutorWorker
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
+    from tensorrt_llm.serve import _offload_frontend as ofe_mod
+
+    # A20 + A100: authenticated TCP RPCServer (force_router=True) verifies live session identity
+    # and mints monotonically increasing attach epochs that keep frontend client IDs disjoint.
+    auth_key = b"k-rpc-epoch"
+    nonce = "nonce-live-session"
+    keys = derive_offload_keys(auth_key, nonce, 1)
+
+    class _ProbeWorkerStub:
+        def __init__(self) -> None:
+            self._offload_attach_epoch_lock = threading.Lock()
+            self._offload_attach_epoch = 0
+            self._offload_session_identity = {
+                "session_nonce": nonce,
+                "req_addr": "tcp://127.0.0.1:45555",
+                "deployment_id": "dep-alpha",
+            }
+
+        claim_offload_attach_epoch = GenerationExecutorWorker.claim_offload_attach_epoch
+
+    worker_stub = _ProbeWorkerStub()
+    rpc_srv = RPCServer(worker_stub, hmac_key=keys.rpc)
+    rpc_srv.bind("tcp://127.0.0.1:*", force_router=True)
+    rpc_srv.start()
+    try:
+        ep1 = ofe_mod._probe_offload_rpc_session(
+            rpc_srv.address, keys.rpc, nonce, "tcp://127.0.0.1:45555", "dep-alpha"
+        )
+        ep2 = ofe_mod._probe_offload_rpc_session(
+            rpc_srv.address, keys.rpc, nonce, "tcp://127.0.0.1:45555", "dep-alpha"
+        )
+        assert (ep1, ep2) == (1, 2)
+        with pytest.raises(ValueError, match="rejected offload session nonce"):
+            ofe_mod._probe_offload_rpc_session(
+                rpc_srv.address, keys.rpc, "wrong-nonce", "tcp://127.0.0.1:45555", "dep-alpha"
+            )
+        with pytest.raises(ValueError, match="identity mismatch"):
+            ofe_mod._probe_offload_rpc_session(
+                rpc_srv.address, keys.rpc, nonce, "tcp://127.0.0.1:49999", "dep-alpha"
+            )
+        with pytest.raises(ValueError, match="deployment_id mismatch"):
+            ofe_mod._probe_offload_rpc_session(
+                rpc_srv.address, keys.rpc, nonce, "tcp://127.0.0.1:45555", "dep-beta"
+            )
+    finally:
+        rpc_srv.shutdown()
+
+    # Client IDs stay disjoint across coordinator restart attach epochs for the same frontend_id.
+    fe_a = object.__new__(GenerationExecutorFrontendProxy)
+    fe_a._frontend_id = 1
+    fe_a._num_frontends = 2
+    fe_a._attach_epoch = 1
+    fe_a._last_client_id = 0
+    fe_b = object.__new__(GenerationExecutorFrontendProxy)
+    fe_b._frontend_id = 1
+    fe_b._num_frontends = 2
+    fe_b._attach_epoch = 2
+    fe_b._last_client_id = 0
+    cid_a = fe_a._get_next_client_id()
+    cid_b = fe_b._get_next_client_id()
+    assert cid_a != cid_b
+    from tensorrt_llm.executor.utils import get_frontend_id
+
+    assert get_frontend_id(cid_a) == 1 and get_frontend_id(cid_b) == 1
+
+    # A60: neighboring disagg YAMLs in one directory get distinct rendezvous dirs; explicit
+    # deployment_id produces identical dir tag across cross-mount path aliases.
+    dir_a = ofe_mod.offload_gen_instance_dir(str(tmp_path / "a.yaml"), 0)
+    dir_b = ofe_mod.offload_gen_instance_dir(str(tmp_path / "b.yaml"), 0)
+    assert dir_a != dir_b
+    dir_dep1 = ofe_mod.offload_gen_instance_dir(
+        str(tmp_path / "x.yaml"), 0, deployment_id="shared-dep"
+    )
+    dir_dep2 = ofe_mod.offload_gen_instance_dir(
+        str(tmp_path / "y.yaml"), 0, deployment_id="shared-dep"
+    )
+    assert dir_dep1 == dir_dep2
+
+    # A41: exclusive owner lock rejects a concurrent second coordinator synchronously.
+    lock_dir = str(tmp_path / "owned_slot")
+    fd1 = ofe_mod._acquire_owner_lock(lock_dir)
+    try:
+        with pytest.raises(RuntimeError, match="already owns"):
+            ofe_mod._acquire_owner_lock(lock_dir)
+    finally:
+        ofe_mod._release_owner_lock(fd1)
+    fd2 = ofe_mod._acquire_owner_lock(lock_dir)
+    ofe_mod._release_owner_lock(fd2)
+
+    # A169: _create_offload_ipc_dir falls back to /tmp when TMPDIR exceeds Linux 107B sun_path limit.
+    deep_tmp = tmp_path / ("d" * 40) / ("e" * 40) / ("f" * 20)
+    deep_tmp.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(deep_tmp))
+    ipc_dir = ofe_mod._create_offload_ipc_dir(num_frontends=16, num_feedins=8)
+    try:
+        assert ipc_dir.startswith("/tmp/")
+        assert len(os.path.join(ipc_dir, "ppw_meta_7.sock").encode("utf-8")) <= 107
+        assert len(os.path.join(ipc_dir, "result_15.sock").encode("utf-8")) <= 107
+    finally:
+        import shutil
+
+        shutil.rmtree(ipc_dir, ignore_errors=True)
+
+    # A179: TLLM_ENGINE_ENDPOINT is scrubbed from child frontend env.
+    assert "TLLM_ENGINE_ENDPOINT" in ofe_mod._SCRUB_ENV
+    assert ofe_mod._is_loopback_host_name("localhost.") is True
+    assert ofe_mod._is_loopback_host_name("127.0.0.1") is True
+    assert ofe_mod._is_loopback_host_name("10.0.0.5") is False
+
+
+@pytest.mark.cpu_only
+def test_offload_manifest_guards_readiness_gate_and_clock_metrics(tmp_path, monkeypatch):
+    """Verify manifest guards (A65/A84/A166), readiness gate (A150/A185), and clock/metrics (A53/A125)."""
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    from tensorrt_llm.serve import _offload_frontend as ofe_mod
+    from tensorrt_llm.serve.openai_server import OpenAIServer
+    from tensorrt_llm.serve.perf_metrics import (
+        AdjustedSteadyClock,
+        build_metrics_headers,
+        build_request_metrics_record,
+    )
+
+    # A84: tokenizer resolution preserves skip_tokenizer_init=True -> None and never emits objects.
+    assert (
+        ofe_mod._resolve_manifest_tokenizer_dir(
+            SimpleNamespace(skip_tokenizer_init=True, tokenizer="/tok", model="/m")
+        )
+        is None
+    )
+    assert (
+        ofe_mod._resolve_manifest_tokenizer_dir(
+            SimpleNamespace(
+                skip_tokenizer_init=False,
+                postprocess_tokenizer_dir=None,
+                _configured_tokenizer="/cfg/tok",
+                tokenizer=SimpleNamespace(name_or_path="/wrapped/tok"),
+                model="/m",
+            )
+        )
+        == "/cfg/tok"
+    )
+    assert (
+        ofe_mod._resolve_manifest_tokenizer_dir(
+            SimpleNamespace(
+                skip_tokenizer_init=False,
+                postprocess_tokenizer_dir=None,
+                _configured_tokenizer=None,
+                tokenizer=SimpleNamespace(name_or_path="/wrapped/tok"),
+                model="/m",
+            )
+        )
+        == "/wrapped/tok"
+    )
+
+    # A65 & A166: manager rejects manifests missing trust_remote_code or GPU-requiring input processor
+    # before spawning any child group.
+    for bad_fields, match in (
+        ({"input_processor_runs_without_gpu": True}, "trust_remote_code"),
+        (
+            {"trust_remote_code": False, "input_processor_runs_without_gpu": False},
+            "runs_without_gpu",
+        ),
+    ):
+        gdir = tmp_path / f"guard_{match}"
+        gdir.mkdir(mode=0o700)
+        gfile = gdir / ".offnode_gen_attach.json"
+        payload = {
+            "attach_info": {
+                "request_addr": "tcp://127.0.0.1:49999",
+                "rpc_addr": "tcp://127.0.0.1:49998",
+                "launcher_result_addr": "tcp://127.0.0.1:49997",
+                "ppw_feedin_addrs": ["tcp://127.0.0.1:49996"],
+                "model_world_size": 1,
+                "gen_ip": "127.0.0.1",
+            },
+            "num_frontends": 2,
+            "gpus_per_node": 1,
+            "model": "/m",
+            "disagg_launch": {"disagg_config_file": "/d.yaml", "instance_idx": 1},
+            **bad_fields,
+        }
+        write_signed_manifest(
+            str(gfile), payload, auth_key=b"k-g", session_nonce="n-g", purpose="manifest:attach"
+        )
+        spawned = []
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_s:
+            free_s.bind(("127.0.0.1", 0))
+            free_port = free_s.getsockname()[1]
+        mgr = ofe_mod.OffloadGenFrontendManager(str(gfile), local_port=free_port, auth_key="k-g")
+        monkeypatch.setattr(ofe_mod, "probe_tcp_endpoint", lambda *a, **k: True)
+        monkeypatch.setattr(ofe_mod, "_probe_offload_rpc_session", lambda *a, **k: 1)
+        monkeypatch.setattr(mgr, "_spawn_group", lambda *a, **k: spawned.append(a))
+        mgr._run()
+        assert spawned == []
+        assert isinstance(mgr.startup_error, ValueError) and match in str(mgr.startup_error)
+
+    # A150: readiness gate blocks generation endpoints with 503 until signed .offnode_ppw_ready.json
+    # arrives for the live session while keeping /health and /steady_clock_offset 200.
+    gate_dir = tmp_path / "gate_dir"
+    gate_dir.mkdir(mode=0o700)
+    app = FastAPI()
+
+    @app.get("/health")
+    async def _health():
+        return {"ok": True}
+
+    @app.get("/steady_clock_offset")
+    async def _clk():
+        return {"receive_ts": 1.0, "transmit_ts": 1.0}
+
+    @app.get("/health_generate")
+    async def _hgen():
+        return {"ok": True}
+
+    @app.post("/v1/completions")
+    async def _comp():
+        return {"id": "ok"}
+
+    fake_ex = SimpleNamespace(
+        _offload_cfg=SimpleNamespace(session_nonce="n-gate"),
+        _offload_attach={"ppw_feedin_addrs": ["tcp://127.0.0.1:1", "tcp://127.0.0.1:2"]},
+    )
+    ofe_mod.install_offload_readiness_gate(app, str(gate_dir), fake_ex, "k-gate", "dep-gate")
+    client = TestClient(app)
+    assert client.get("/health").status_code == 200
+    assert client.get("/steady_clock_offset").status_code == 200
+    assert client.get("/health_generate").status_code == 503
+    assert client.post("/v1/completions").status_code == 503
+    write_signed_manifest(
+        str(gate_dir / ofe_mod.OFFLOAD_PPW_READY_FILENAME),
+        {"num_ppw": 2, "deployment_id": "dep-gate"},
+        auth_key="k-gate",
+        session_nonce="n-gate",
+        purpose="manifest:ppw_ready",
+    )
+    assert client.get("/health_generate").status_code == 200
+    assert client.post("/v1/completions").status_code == 200
+
+    # A125 + A53: clock quality gating (fine <= 10ms, coarse 10..50ms only if |offset| > delay/2)
+    # and uncalibrated remote GEN timestamp omission with preserved local HTTP & same-host durations.
+    from datetime import timedelta
+
+    from tensorrt_llm.serve.multi_frontend import SharedClockOffset
+
+    clk_dir = tmp_path / "clk_a125"
+    clk_dir.mkdir()
+    sclk = SharedClockOffset(str(clk_dir))
+    probes = [
+        (0.030, 0.005),  # 30ms RTT, |offset|=5ms <= delay/2=15ms -> noisy, reject
+        (0.030, 0.080),  # 30ms RTT, |offset|=80ms > 15ms -> coarse accept
+        (0.004, 0.081),  # 4ms RTT -> fine accept
+    ]
+    probe_idx = [0]
+    clock_vals = iter([100.0, 100.030, 200.0, 200.030, 300.0, 300.004])
+    monkeypatch.setattr(
+        "tensorrt_llm._utils.get_steady_clock_now_in_seconds", lambda: next(clock_vals)
+    )
+
+    def _fake_urlopen(_url, timeout=2.0):
+        idx = probe_idx[0]
+        probe_idx[0] = idx + 1
+        delay, offset = probes[idx]
+        t0 = (idx + 1) * 100.0
+        t12 = t0 + delay / 2.0 + offset
+        body = json.dumps({"receive_ts": t12, "transmit_ts": t12}).encode()
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return body
+
+        return _Resp()
+
+    monkeypatch.setattr(ofe_mod.urllib.request, "urlopen", _fake_urlopen)
+    q1, d1 = ofe_mod._sync_remote_gen_clock("http://gen:8003", sclk, max_probes=1, warmup=False)
+    assert q1 == "none" and d1 is None and sclk.poll() is None
+    q2, d2 = ofe_mod._sync_remote_gen_clock("http://gen:8003", sclk, max_probes=1, warmup=False)
+    assert q2 == "coarse" and d2 is not None and abs(sclk.poll() + 0.080) < 1e-6
+    q3, d3 = ofe_mod._sync_remote_gen_clock(
+        "http://gen:8003", sclk, best_delay=d2, max_probes=1, warmup=False
+    )
+    assert q3 == "fine" and d3 is not None and abs(sclk.poll() + 0.081) < 1e-6
+
+    # Verify OpenAIServer._apply_shared_clock_offset shifts only _remote_gen_clock on offload.
+    offload_srv = SimpleNamespace(
+        _is_offload_attached_frontend=True,
+        _adjusted_steady_clock=AdjustedSteadyClock(),
+        _remote_gen_clock=AdjustedSteadyClock(),
+        _remote_gen_clock_calibrated=False,
+    )
+    OpenAIServer._apply_shared_clock_offset(offload_srv, -2.5)  # type: ignore[arg-type]
+    assert offload_srv._adjusted_steady_clock._reference_offset == 0.0
+    assert offload_srv._remote_gen_clock._reference_offset == -2.5
+    assert offload_srv._remote_gen_clock_calibrated is True
+
+    # Uncalibrated remote GEN omits raw GEN timestamps while keeping local HTTP & GEN durations.
+    timing = SimpleNamespace(
+        arrival_time=timedelta(seconds=500.0),
+        first_scheduled_time=timedelta(seconds=500.010),
+        first_token_time=timedelta(seconds=500.050),
+        last_token_time=timedelta(seconds=500.200),
+        kv_cache_transfer_start=timedelta(seconds=500.002),
+        kv_cache_transfer_end=timedelta(seconds=500.007),
+        kv_cache_size=1024,
+    )
+    kv_m = SimpleNamespace(
+        num_total_allocated_blocks=4,
+        num_new_allocated_blocks=1,
+        num_reused_blocks=3,
+        num_missed_blocks=1,
+        kv_cache_hit_rate=0.75,
+    )
+    spec_m = SimpleNamespace(
+        acceptance_rate=0.0,
+        total_accepted_draft_tokens=0,
+        total_draft_tokens=0,
+    )
+    perf_m = SimpleNamespace(
+        first_iter=1,
+        last_iter=5,
+        timing_metrics=timing,
+        kv_cache_metrics=kv_m,
+        speculative_decoding=spec_m,
+    )
+    res_obj = SimpleNamespace(outputs=[SimpleNamespace(request_perf_metrics=perf_m)])
+    raw_req = SimpleNamespace(
+        state=SimpleNamespace(
+            server_arrival_time=10.0,
+            server_first_token_time=10.06,
+            input_processing_metrics={},
+        )
+    )
+    rec_uncal = build_request_metrics_record(
+        res_obj, raw_req, phase="gen", omit_uncalibrated_engine_times=True
+    )
+    assert rec_uncal is not None
+    gen_tm = rec_uncal["phases"]["gen"]["timing_metrics"]
+    assert gen_tm["arrival_time"] is None
+    assert gen_tm["server_arrival_time"] == 10.0
+    hdrs = build_metrics_headers([rec_uncal])
+    assert "gen_ttft;dur=50.000000" in hdrs["Server-Timing"]
+    assert "gen_kv_transfer;dur=5.000000" in hdrs["Server-Timing"]
+
+
+@pytest.mark.cpu_only
+def test_offload_multimodal_rejection_cancel_settlement_and_group_filtering(tmp_path, monkeypatch):
+    """Verify A40 multimodal rejection, A175 cancel settlement, A50 group filter, and A80 close."""
+    from fastapi import HTTPException
+
+    from tensorrt_llm.llmapi.engine_client.proxy import _DirectMetaGrantCoordinator
+    from tensorrt_llm.serve.openai_disagg_service import (
+        OpenAIDisaggregatedService,
+        _request_has_raw_media,
+    )
+
+    # A40: raw media detection & pre-reservation rejection on gen_first and conditional/gen-only ctx_first.
+    chat_with_img = SimpleNamespace(
+        messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}],
+        multi_modal_data=None,
+        media=None,
+        input=None,
+    )
+    chat_text_only = SimpleNamespace(
+        messages=[{"role": "user", "content": "hello"}],
+        multi_modal_data=None,
+        media=None,
+        input=None,
+    )
+    assert _request_has_raw_media(chat_with_img) is True
+    assert _request_has_raw_media(chat_text_only) is False
+
+    svc_stub = SimpleNamespace(
+        _config=SimpleNamespace(offload_generation_frontend=True),
+        conditional_disagg_config=object(),
+        _get_arrival_time=lambda _h: (_ for _ in ()).throw(
+            AssertionError("must fail before setup")
+        ),
+    )
+    with pytest.raises(HTTPException) as exc_gf:
+        asyncio.run(
+            OpenAIDisaggregatedService._send_disagg_request_gen_first(svc_stub, chat_with_img)
+        )  # type: ignore[arg-type]
+    assert exc_gf.value.status_code == 400
+    with pytest.raises(HTTPException) as exc_cf:
+        asyncio.run(
+            OpenAIDisaggregatedService._send_disagg_request_ctx_first(svc_stub, chat_with_img)
+        )  # type: ignore[arg-type]
+    assert exc_cf.value.status_code == 400
+
+    # A175: _DirectMetaGrantCoordinator.cancel_request settles pre-GEN queued requests with
+    # ErrorResponse(..., should_abort=False) so callers never hang.
+    settled: list[tuple[int, ErrorResponse]] = []
+    coord = object.__new__(_DirectMetaGrantCoordinator)
+    coord._num_lanes = 1
+    coord._lock = threading.Lock()
+    coord._closed = False
+    coord._to_send = [[(42, ("REG_FP", 42), b"frame", "res-obj")]]
+    coord._in_flight = [{}]
+    coord._cancelled_before_send = set()
+    coord._control_frames = []
+    coord._wake = lambda: None
+    coord._fail_result = lambda cid, _res, err: settled.append((cid, err))
+    assert coord.cancel_request(42) is True
+    assert len(settled) == 1 and settled[0][0] == 42
+    assert isinstance(settled[0][1], ErrorResponse) and settled[0][1].should_abort is False
+
+    # A50: PyExecutor._filter_direct_sequence_group_responses delivers group-ending response once,
+    # drops late siblings for the same (parent_id, client_id), and allows client_id reuse.
+    ex = _stub_ex(rank=1, ws=2)
+    ex._direct_ended_groups = {}
+    r_err1 = LlmResponse(
+        request_id=10,
+        error_msg="group failed",
+        client_id=100,
+        ends_sequence_group=True,
+    )
+    r_late = LlmResponse(
+        request_id=10,
+        error_msg="late sibling",
+        client_id=100,
+        ends_sequence_group=False,
+    )
+    r_other_client = LlmResponse(
+        request_id=10,
+        error_msg="different client",
+        client_id=200,
+        ends_sequence_group=True,
+    )
+    out = ex._filter_direct_sequence_group_responses(
+        [(10, r_err1), (11, r_late), (10, r_other_client)]
+    )
+    assert [r.client_id for _, r in out] == [100, 200]
+    ex._retire_direct_ended_group(10, 100)
+    assert (10, 100) not in ex._direct_ended_groups and (10, 200) in ex._direct_ended_groups
+
+    # A80: DirectPostprocSender.close() tries an already-present manifest once for queued work
+    # and clears callbacks on return so engine references cannot leak.
+    auth, nonce = b"k-a80", "n-a80"
+    keys = derive_offload_keys(auth, nonce, 1)
+    zctx = zmq.Context()
+    pull = zctx.socket(zmq.PULL)
+    pull.setsockopt(zmq.LINGER, 0)
+    pull.bind("tcp://127.0.0.1:*")
+    ep = pull.getsockopt_string(zmq.LAST_ENDPOINT)
+    mf = tmp_path / ".offnode_ppw_direct.json"
+    write_signed_manifest(
+        str(mf),
+        {"ppw_direct_addrs": [ep], "num_ppw": 1},
+        auth_key=auth,
+        session_nonce=nonce,
+        purpose="manifest:direct_ppw",
+    )
+    ocfg = OffloadWorkerConfig(
+        str(tmp_path / "ep_a80.json"),
+        str(mf),
+        "127.0.0.1",
+        nonce,
+        auth,
+        keys.direct_ppw,
+        keys.ppw_feedins,
+    )
+    sender = DirectPostprocSender(ocfg, rank=0, on_error=lambda _e: None)
+    try:
+        cid = namespace_client_id(1, 303)
+        sender.send_responses([(303, _synth_rsp(303, cid, [9], True))])
+        assert sender.close(timeout_s=3.0) is None
+        assert sender._on_error is None and sender._on_retire is None
+        assert pull.poll(timeout=2000)
+        ftype, body = unpack_direct_frame(pull.recv(), keys.direct_ppw)
+        assert ftype == FRAME_DIRECT_RESPONSES and len(body) == 1
+    finally:
+        pull.close()
+        zctx.term()

@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import ipaddress
 import json
+import math
 import os
 import shutil
 import socket
@@ -23,10 +26,12 @@ from typing import Any, Coroutine, Optional, Sequence
 import yaml
 
 from tensorrt_llm.executor.direct_postproc import (
+    OFFLOAD_GEN_ERROR_FILENAME,
     _is_unspecified_host,
     arm_parent_death_signal,
     derive_offload_keys,
     probe_tcp_endpoint,
+    read_offload_gen_error,
     read_signed_manifest,
     resolve_offload_bind_ip,
     write_signed_manifest,
@@ -37,6 +42,7 @@ from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig, parse_disagg_co
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._frontend_processes import (
     FrontendStartupCancelled,
+    _input_processor_runs_without_gpu,
     _terminate_attached_frontends,
     _wait_attached_frontends_ready,
 )
@@ -44,8 +50,16 @@ from tensorrt_llm.serve.multi_frontend import SharedClockOffset
 
 OFFLOAD_ATTACH_FILENAME = ".offnode_gen_attach.json"
 OFFLOAD_DIRECT_PPW_FILENAME = ".offnode_ppw_direct.json"
+OFFLOAD_PPW_READY_FILENAME = ".offnode_ppw_ready.json"
+OFFLOAD_OWNER_LOCK_FILENAME = ".offnode_owner.lock"
+_MAX_UDS_PATH_BYTES = 107
+_OFFLOAD_CLOCK_GOOD_DELAY_S = 0.005
+_OFFLOAD_CLOCK_FINE_DELAY_S = 0.010
+_OFFLOAD_CLOCK_COARSE_MAX_DELAY_S = 0.050
+_OFFLOAD_CLOCK_REFINE_INTERVAL_S = 10.0
 _SCRUB_ENV = (
     "WEB_CONCURRENCY",
+    "TLLM_ENGINE_ENDPOINT",
     "TLLM_SPAWN_PROXY_PROCESS",
     "TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR",
     "TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY",
@@ -217,17 +231,296 @@ def resolve_standalone_offload_gen_index(
     )
 
 
-def offload_gen_instance_dir(config_file: str, gen_idx: int) -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(config_file)), f".offnode_gen_{gen_idx}")
+def offload_gen_instance_dir(
+    config_file: str,
+    gen_idx: int,
+    *,
+    deployment_id: Optional[str] = None,
+) -> str:
+    """Return a deployment-scoped private rendezvous directory beside ``config_file``.
+
+    When ``deployment_id`` is explicitly shared, the directory tag derives from
+    ``deployment_id`` so cross-mount aliases match. Otherwise it derives from
+    the config filename so neighboring YAMLs in the same directory never erase
+    or overwrite each other's manifests.
+    """
+    abs_cfg = os.path.abspath(config_file)
+    if deployment_id:
+        scope_key = f"dep:{deployment_id}"
+    else:
+        scope_key = f"cfg:{os.path.basename(abs_cfg)}"
+    tag = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(os.path.dirname(abs_cfg), f".offnode_gen_{gen_idx}_{tag}")
 
 
 def prepare_offload_dir(offload_dir: str) -> None:
     _ensure_private_dir(offload_dir)
-    for name in (OFFLOAD_ATTACH_FILENAME, OFFLOAD_DIRECT_PPW_FILENAME):
+    for name in (
+        OFFLOAD_ATTACH_FILENAME,
+        OFFLOAD_DIRECT_PPW_FILENAME,
+        OFFLOAD_PPW_READY_FILENAME,
+        OFFLOAD_GEN_ERROR_FILENAME,
+    ):
         try:
             os.unlink(os.path.join(offload_dir, name))
         except OSError:
             pass
+
+
+def _is_loopback_host_name(host: Optional[str]) -> bool:
+    h = (host or "").strip().lower().strip("[]").rstrip(".")
+    if not h:
+        return False
+    if h in ("localhost", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _acquire_owner_lock(offload_dir: str) -> int:
+    """Acquire a non-blocking exclusive owner lock in ``offload_dir``.
+
+    Rejects a second simultaneous coordinator targeting the same GEN offload
+    instance before children start or routes are exposed.
+    """
+    _ensure_private_dir(offload_dir)
+    lock_path = os.path.join(offload_dir, OFFLOAD_OWNER_LOCK_FILENAME)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise ValueError(
+            f"Offload owner lock must be a regular file, not a symlink: {lock_path!r}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Offload owner lock is not a regular file: {lock_path!r}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"Offload owner lock {lock_path!r} is owned by uid {st.st_uid}, "
+                f"expected {os.getuid()}"
+            )
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        if sys.platform != "win32":
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Another coordinator already owns offloaded GEN directory {offload_dir!r}"
+                ) from exc
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{socket.gethostname()}:{os.getpid()}\n".encode("utf-8"))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _release_owner_lock(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        if sys.platform != "win32":
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _create_offload_ipc_dir(num_frontends: int, num_feedins: int) -> str:
+    """Create a private UDS directory whose longest socket path fits Linux sun_path (107 B)."""
+    max_fe = max(1, num_frontends - 1)
+    max_ppw = max(0, num_feedins - 1)
+    longest_names = (f"result_{max_fe}.sock", f"ppw_meta_{max_ppw}.sock")
+
+    def _fits(directory: str) -> bool:
+        return all(
+            len(os.path.join(directory, name).encode("utf-8")) <= _MAX_UDS_PATH_BYTES
+            for name in longest_names
+        )
+
+    candidate = tempfile.mkdtemp(prefix="trtllm_offload_gen_fe_")
+    if _fits(candidate):
+        return candidate
+    shutil.rmtree(candidate, ignore_errors=True)
+    fallback = tempfile.mkdtemp(prefix="tllm_og_", dir="/tmp")
+    if _fits(fallback):
+        return fallback
+    shutil.rmtree(fallback, ignore_errors=True)
+    raise ValueError(
+        f"Offload UDS paths exceed Linux {_MAX_UDS_PATH_BYTES}-byte sun_path limit "
+        f"even under /tmp (num_frontends={num_frontends}, num_feedins={num_feedins})"
+    )
+
+
+def _probe_offload_rpc_session(
+    rpc_addr: str,
+    rpc_hmac: bytes,
+    session_nonce: str,
+    expected_req_addr: str,
+    expected_deployment_id: Optional[str],
+    *,
+    timeout_s: float = 2.0,
+) -> int:
+    """Verify the live GEN rank-0 RPC session and mint a disjoint attach epoch."""
+    from tensorrt_llm.executor.rpc.rpc_client import RPCClient
+
+    client = RPCClient(
+        rpc_addr,
+        hmac_key=rpc_hmac,
+        timeout=timeout_s,
+        num_workers=1,
+        force_router=True,
+    )
+    try:
+        reply = client.claim_offload_attach_epoch(session_nonce).remote()
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+    if not isinstance(reply, dict) or reply.get("matched") is not True:
+        raise ValueError(
+            f"GEN RPC endpoint {rpc_addr!r} rejected offload session nonce (abandoned manifest)"
+        )
+    if reply.get("session_nonce") != session_nonce or reply.get("req_addr") != expected_req_addr:
+        raise ValueError(
+            f"GEN RPC session identity mismatch on {rpc_addr!r}: "
+            f"expected req_addr={expected_req_addr!r}, got {reply.get('req_addr')!r}"
+        )
+    if expected_deployment_id is not None and reply.get("deployment_id") != expected_deployment_id:
+        raise ValueError(
+            f"GEN RPC deployment_id mismatch on {rpc_addr!r}: "
+            f"expected {expected_deployment_id!r}, got {reply.get('deployment_id')!r}"
+        )
+    epoch = reply.get("attach_epoch")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"GEN RPC returned invalid attach_epoch: {epoch!r}")
+    return epoch
+
+
+_OFFLOAD_GATED_PATHS = frozenset(
+    (
+        "/health_generate",
+        "/v1/completions",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+    )
+)
+
+
+def install_offload_readiness_gate(
+    app: Any,
+    offload_dir: str,
+    executor: Any,
+    auth_key: str,
+    deployment_id: Optional[str],
+) -> None:
+    """Gate launcher-0 generation endpoints with HTTP 503 until all coordinator PPWs connect.
+
+    Keeps manifest publication, ``/health``, and ``/steady_clock_offset`` probes live.
+    """
+    offload_cfg = getattr(executor, "_offload_cfg", None)
+    if offload_cfg is None:
+        return
+    expected_nonce = offload_cfg.session_nonce
+    ready_path = os.path.join(offload_dir, OFFLOAD_PPW_READY_FILENAME)
+    att = getattr(executor, "_offload_attach", None) or {}
+    expected_num_ppw = len(att.get("ppw_feedin_addrs", []))
+
+    cache_lock = threading.Lock()
+    cache_state: dict[str, Any] = {"mtime_ns": None, "ready": False}
+
+    def _is_ppw_ready() -> bool:
+        try:
+            st = os.stat(ready_path)
+        except OSError:
+            with cache_lock:
+                cache_state["mtime_ns"] = None
+                cache_state["ready"] = False
+            return False
+        with cache_lock:
+            if cache_state["mtime_ns"] == st.st_mtime_ns and cache_state["ready"]:
+                return True
+        try:
+            doc, nonce = read_signed_manifest(
+                ready_path,
+                auth_key=auth_key,
+                expected_deployment_id=deployment_id,
+                purpose="manifest:ppw_ready",
+            )
+            ok = (
+                nonce == expected_nonce
+                and isinstance(doc.get("num_ppw"), int)
+                and doc["num_ppw"] >= expected_num_ppw
+            )
+        except (OSError, ValueError, HmacVerificationError):
+            ok = False
+        with cache_lock:
+            cache_state["mtime_ns"] = st.st_mtime_ns
+            cache_state["ready"] = ok
+        return ok
+
+    from starlette.responses import JSONResponse
+
+    class _OffloadReadinessGateMiddleware:
+        def __init__(self, asgi_app: Any) -> None:
+            self.app = asgi_app
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") == "http":
+                path = scope.get("path", "")
+                if path in _OFFLOAD_GATED_PATHS and not _is_ppw_ready():
+                    resp = JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": (
+                                "Offloaded generation PostprocWorkers have not finished "
+                                "connecting to this GEN launcher yet."
+                            )
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
+
+    app.add_middleware(_OffloadReadinessGateMiddleware)
+
+
+def _resolve_manifest_tokenizer_dir(llm_args: Any) -> Optional[str]:
+    """Resolve a JSON-serializable tokenizer path/identifier for the coordinator PPW."""
+    if getattr(llm_args, "skip_tokenizer_init", False):
+        return None
+    for candidate in (
+        getattr(llm_args, "postprocess_tokenizer_dir", None),
+        getattr(llm_args, "_configured_tokenizer", None),
+        getattr(llm_args, "tokenizer", None),
+    ):
+        if isinstance(candidate, (str, Path)) and str(candidate):
+            return str(candidate)
+    tok_obj = getattr(llm_args, "tokenizer", None)
+    if tok_obj is not None:
+        inner = getattr(tok_obj, "tokenizer", tok_obj)
+        name_or_path = getattr(inner, "name_or_path", None)
+        if isinstance(name_or_path, (str, Path)) and str(name_or_path):
+            return str(name_or_path)
+    model_val = getattr(llm_args, "model", None)
+    return str(model_val) if isinstance(model_val, (str, Path)) and str(model_val) else None
 
 
 def publish_offload_attach_manifest(
@@ -246,12 +539,7 @@ def publish_offload_attach_manifest(
     _ensure_private_dir(offload_dir)
     path, ex = os.path.join(offload_dir, OFFLOAD_ATTACH_FILENAME), llm._executor
     assert isinstance(ex, GenerationExecutorProxy) and ex._offload_cfg is not None
-    raw_tok = (
-        llm.args.postprocess_tokenizer_dir
-        or (llm.args.tokenizer if isinstance(llm.args.tokenizer, (str, Path)) else None)
-        or llm.args.model
-    )
-    tok = str(raw_tok) if raw_tok is not None else None
+    tok = _resolve_manifest_tokenizer_dir(llm.args)
     l_host = launcher_host
     if not l_host or _is_unspecified_host(l_host):
         l_host = ex._offload_cfg.bind_ip
@@ -262,6 +550,8 @@ def publish_offload_attach_manifest(
         "gpus_per_node": llm.args.gpus_per_node,
         "model": str(llm.args.model),
         "tokenizer_dir": tok,
+        "trust_remote_code": bool(getattr(llm.args, "trust_remote_code", False)),
+        "input_processor_runs_without_gpu": bool(_input_processor_runs_without_gpu(llm)),
         "post_processor_hook": llm.args.post_processor_hook,
         "disagg_launch": disagg_launch,
         "deployment_id": deployment_id,
@@ -277,8 +567,23 @@ def publish_offload_attach_manifest(
     return path
 
 
-def _sync_remote_gen_clock(launcher_url: str, shared_clock: SharedClockOffset) -> bool:
-    """Best-effort NTP steady-clock sync against the remote GEN launcher."""
+def _sync_remote_gen_clock(
+    launcher_url: str,
+    shared_clock: SharedClockOffset,
+    *,
+    best_delay: Optional[float] = None,
+    max_probes: int = 5,
+    warmup: bool = True,
+) -> tuple[str, Optional[float]]:
+    """Bounded NTP steady-clock sync against the remote GEN launcher.
+
+    Returns ``(quality, published_delay)`` where ``quality`` is:
+      - ``"fine"``: RTT ``<= 10 ms`` (matching ``OpenAIDisaggServer``); final.
+      - ``"coarse"``: ``10 ms < RTT <= 50 ms`` AND ``|offset| > delay / 2``
+        (strictly improves error bound over zero correction) and strictly
+        tighter than ``best_delay``; caller should continue bounded refinement.
+      - ``"none"``: no sample improved the bound; nothing published.
+    """
     from tensorrt_llm._utils import get_steady_clock_now_in_seconds
 
     url = f"{launcher_url.rstrip('/')}/steady_clock_offset"
@@ -294,32 +599,42 @@ def _sync_remote_gen_clock(launcher_url: str, shared_clock: SharedClockOffset) -
             t1, t2 = float(data["receive_ts"]), float(data["transmit_ts"])
             delay = (t3 - t0) - (t2 - t1)
             offset = ((t1 - t0) + (t2 - t3)) / 2.0
+            if not (math.isfinite(delay) and math.isfinite(offset)) or delay < 0:
+                return None, None
             return delay, offset
         except Exception:
             return None, None
 
-    _probe()  # warm-up probe (discarded)
+    if warmup:
+        _probe()  # warm-up probe (discarded)
     best: Optional[tuple[float, float]] = None
-    for _ in range(5):
+    for _ in range(max(1, int(max_probes))):
         delay, offset = _probe()
         if delay is None or offset is None:
             break
         if best is None or delay < best[0]:
             best = (delay, offset)
-        if best[0] <= 0.005:
+        if best[0] <= _OFFLOAD_CLOCK_GOOD_DELAY_S:
             break
-    if best is None or best[0] > 0.05:
-        return False
+    if best is None or best[0] > _OFFLOAD_CLOCK_COARSE_MAX_DELAY_S:
+        return "none", best_delay
+    delay, offset = best
+    if delay <= _OFFLOAD_CLOCK_FINE_DELAY_S:
+        quality = "fine"
+    elif abs(offset) > delay / 2.0 and (best_delay is None or delay < best_delay):
+        quality = "coarse"
+    else:
+        return "none", best_delay
     try:
-        shared_clock.publish(-best[1])
+        shared_clock.publish(-offset)
         logger.info(
-            f"Synced remote GEN steady clock from {url}: "
-            f"delay={best[0] * 1e3:.2f}ms, offset={-best[1]:.6f}s"
+            f"Synced remote GEN steady clock ({quality}) from {url}: "
+            f"delay={delay * 1e3:.2f}ms, offset={-offset:.6f}s"
         )
-        return True
+        return quality, delay
     except OSError as exc:
         logger.warning(f"Failed publishing remote GEN steady clock offset: {exc}")
-        return False
+        return "none", best_delay
 
 
 _STANDALONE_LLM_OPTION_KEYS = (
@@ -519,7 +834,8 @@ def start_offload_gen_managers(
                 nfe = other.get("num_serve_frontends", 1)
                 if isinstance(nfe, int) and not isinstance(nfe, bool) and nfe > 1:
                     attach = os.path.join(
-                        offload_gen_instance_dir(config_file, gen_idx), OFFLOAD_ATTACH_FILENAME
+                        offload_gen_instance_dir(config_file, gen_idx, deployment_id=deployment_id),
+                        OFFLOAD_ATTACH_FILENAME,
                     )
                     fb_model = str(other["model"]) if other.get("model") else ctx_model
                     raw_fb_tok = (
@@ -540,8 +856,11 @@ def start_offload_gen_managers(
                         fallback_model=fb_model,
                         fallback_tokenizer_dir=fb_tok,
                     )
-                    mgr.start()
+                    # Synchronously claim exclusive GEN-slot ownership and reserve
+                    # the local listener port before exposing coordinator routes.
+                    mgr.acquire_ownership()
                     managers.append(mgr)
+                    mgr.start()
                 gen_idx += 1
     except Exception:
         for started_mgr in managers:
@@ -571,7 +890,9 @@ class OffloadGenFrontendManager:
     ) -> None:
         self._attach_file = attach_file
         parent = os.path.dirname(os.path.abspath(attach_file))
+        self._offload_dir = parent
         self._direct_ppw_file = os.path.join(parent, OFFLOAD_DIRECT_PPW_FILENAME)
+        self._ppw_ready_file = os.path.join(parent, OFFLOAD_PPW_READY_FILENAME)
         self._local_port, self._auth_key = local_port, auth_key
         self._bind_host, self._bind_interface = bind_host, bind_interface
         self._deployment_id = deployment_id
@@ -584,11 +905,49 @@ class OffloadGenFrontendManager:
         self._stop_event, self._lock = threading.Event(), threading.Lock()
         self._fe_procs: list[subprocess.Popen] = []
         self._ppw_procs: list[subprocess.Popen] = []
+        self._owner_lock_fd: Optional[int] = None
         self._port_lock: Optional[socket.socket] = None
         self._ipc_dir: Optional[str] = None
         self._published_direct_file = False
+        self._published_ready_file = False
         self.startup_error: Optional[Exception] = None
         self._thread = threading.Thread(target=self._run, name="offload_gen_fe_mgr", daemon=True)
+
+    def acquire_ownership(self) -> None:
+        """Claim exclusive GEN-slot ownership and reserve the coordinator loopback port."""
+        from tensorrt_llm.commands.serve import _reserve_multi_frontend_port
+
+        owner_fd: Optional[int] = None
+        port_lock: Optional[socket.socket] = None
+        with self._lock:
+            need_owner = self._owner_lock_fd is None
+            need_port = self._port_lock is None
+        if not need_owner and not need_port:
+            return
+        try:
+            if need_owner:
+                owner_fd = _acquire_owner_lock(self._offload_dir)
+            if need_port:
+                port_lock = _reserve_multi_frontend_port(
+                    "127.0.0.1", self._local_port, socket.AF_INET
+                )
+            with self._lock:
+                if self._stop_event.is_set():
+                    raise FrontendStartupCancelled()
+                if owner_fd is not None:
+                    self._owner_lock_fd = owner_fd
+                    owner_fd = None
+                if port_lock is not None:
+                    self._port_lock = port_lock
+                    port_lock = None
+        except BaseException:
+            if port_lock is not None:
+                try:
+                    port_lock.close()
+                except OSError:
+                    pass
+            _release_owner_lock(owner_fd)
+            raise
 
     def start(self) -> None:
         self._thread.start()
@@ -630,7 +989,7 @@ class OffloadGenFrontendManager:
                 except OSError:
                     pass
 
-    def _wait_for_live_manifest(self) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    def _wait_for_live_manifest(self) -> tuple[Optional[dict[str, Any]], Optional[str], int]:
         deadline = time.monotonic() + self._attach_timeout_s
         last_warn = 0.0
         last_err: Optional[str] = None
@@ -645,14 +1004,28 @@ class OffloadGenFrontendManager:
                     )
                     att = manifest.get("attach_info")
                     req_addr = att.get("request_addr") if isinstance(att, dict) else None
+                    rpc_addr = att.get("rpc_addr") if isinstance(att, dict) else None
                     if not isinstance(req_addr, str) or not probe_tcp_endpoint(req_addr, 1.0):
                         raise ValueError(
                             f"Manifest GEN endpoint {req_addr!r} is unreachable (abandoned manifest)"
                         )
-                    return manifest, nonce
+                    if not isinstance(rpc_addr, str) or not rpc_addr:
+                        raise ValueError("Offload attach manifest is missing attach_info.rpc_addr")
+                    feedins = list(att.get("ppw_feedin_addrs", [])) if isinstance(att, dict) else []
+                    keys = derive_offload_keys(self._auth_key, nonce, len(feedins))
+                    rem = max(0.25, min(2.0, deadline - time.monotonic()))
+                    attach_epoch = _probe_offload_rpc_session(
+                        rpc_addr,
+                        keys.rpc,
+                        nonce,
+                        req_addr,
+                        self._deployment_id,
+                        timeout_s=rem,
+                    )
+                    return manifest, nonce, attach_epoch
                 except OSError as exc:
                     last_err = str(exc)
-                except (ValueError, HmacVerificationError) as exc:
+                except (ValueError, HmacVerificationError, TimeoutError, RuntimeError) as exc:
                     last_err = str(exc)
                     now = time.monotonic()
                     if now - last_warn >= 5.0:
@@ -666,15 +1039,25 @@ class OffloadGenFrontendManager:
                     f"manifest {self._attach_file} (last error: {last_err})"
                 )
             self._stop_event.wait(0.25)
-        return None, None
+        return None, None, 0
 
     def _run(self) -> None:
         try:
-            manifest, nonce = self._wait_for_live_manifest()
+            self.acquire_ownership()
+            manifest, nonce, attach_epoch = self._wait_for_live_manifest()
             if manifest is None or nonce is None or self._stop_event.is_set():
                 return
 
-            from tensorrt_llm.commands.serve import _reserve_multi_frontend_port
+            if not isinstance(manifest.get("trust_remote_code"), bool):
+                raise ValueError(
+                    "Offload attach manifest missing required boolean 'trust_remote_code'"
+                )
+            if manifest.get("input_processor_runs_without_gpu") is not True:
+                raise ValueError(
+                    "Offloaded GEN frontend requires an input processor with "
+                    "runs_without_gpu=True (or DefaultInputProcessor), got "
+                    f"{manifest.get('input_processor_runs_without_gpu')!r}"
+                )
 
             att, num_fe = manifest["attach_info"], int(manifest["num_frontends"])
             feedins = list(att.get("ppw_feedin_addrs", []))
@@ -682,19 +1065,28 @@ class OffloadGenFrontendManager:
             keys = derive_offload_keys(self._auth_key, nonce, len(feedins))
             gen_ip = str(att.get("gen_ip", ""))
             allow_lo = gen_ip.startswith("127.") or self._bind_interface == "lo"
-            coord_ip = resolve_offload_bind_ip(
-                bind_host=self._bind_host,
-                interface=self._bind_interface,
-                allow_loopback=allow_lo,
-            )
-            port_lock = _reserve_multi_frontend_port("127.0.0.1", self._local_port, socket.AF_INET)
-            ipc_dir = tempfile.mkdtemp(prefix="trtllm_offload_gen_fe_")
+            coord_ip: Optional[str] = None
+            if direct_on:
+                eff_bind_host = self._bind_host
+                if (
+                    not allow_lo
+                    and self._bind_interface is None
+                    and _is_loopback_host_name(eff_bind_host)
+                ):
+                    # Keep the coordinator's private localhost HTTP listener
+                    # while resolving a reachable non-loopback node IPv4 for
+                    # cross-node direct PPW sockets.
+                    eff_bind_host = None
+                coord_ip = resolve_offload_bind_ip(
+                    bind_host=eff_bind_host,
+                    interface=self._bind_interface,
+                    allow_loopback=allow_lo,
+                )
+            ipc_dir = _create_offload_ipc_dir(num_fe, len(feedins))
             with self._lock:
                 if self._stop_event.is_set():
-                    port_lock.close()
                     shutil.rmtree(ipc_dir, ignore_errors=True)
                     return
-                self._port_lock = port_lock
                 self._ipc_dir = ipc_dir
 
             res_addrs = [att["launcher_result_addr"]] + [
@@ -717,11 +1109,17 @@ class OffloadGenFrontendManager:
             meta_addrs = [f"ipc://{ipc_dir}/ppw_meta_{i}.sock" for i in range(len(feedins))]
             port_files = [f"{ipc_dir}/ppw_direct_port_{i}.txt" for i in range(len(feedins))]
             feedouts = [[a, fe_hex] for a in res_addrs]
-            ppw_tokenizer_dir = _resolve_coordinator_path(
-                manifest.get("tokenizer_dir"),
-                self._fallback_tokenizer_dir,
-                self._fallback_model,
+            raw_manifest_tok = manifest.get("tokenizer_dir")
+            ppw_tokenizer_dir = (
+                None
+                if raw_manifest_tok is None
+                else _resolve_coordinator_path(
+                    raw_manifest_tok,
+                    self._fallback_tokenizer_dir,
+                    self._fallback_model,
+                )
             )
+            trust_remote_code = bool(manifest["trust_remote_code"])
             ppw_envs = []
             for i, f_addr in enumerate(feedins):
                 spec = {
@@ -729,6 +1127,7 @@ class OffloadGenFrontendManager:
                     "feedin_hmac": keys.ppw_feedins[i].hex(),
                     "feedout_addrs": feedouts,
                     "tokenizer_dir": ppw_tokenizer_dir,
+                    "trust_remote_code": trust_remote_code,
                     "post_processor_hook": manifest.get("post_processor_hook"),
                     "direct_pull_hmac": keys.direct_ppw.hex() if direct_on else None,
                     "direct_bind_ip": coord_ip if direct_on else None,
@@ -747,8 +1146,27 @@ class OffloadGenFrontendManager:
             if self._stop_event.is_set():
                 return
 
+            if ppw_procs:
+                _ensure_private_dir(os.path.dirname(self._ppw_ready_file))
+                with self._lock:
+                    if self._stop_event.is_set():
+                        return
+                    write_signed_manifest(
+                        self._ppw_ready_file,
+                        {
+                            "num_ppw": len(ppw_procs),
+                            "deployment_id": manifest.get("deployment_id"),
+                        },
+                        auth_key=self._auth_key,
+                        session_nonce=nonce,
+                        purpose="manifest:ppw_ready",
+                    )
+                    self._published_ready_file = True
+
             fe_att: dict[str, Any] = {
                 "mode": "classic",
+                "offnode": True,
+                "attach_epoch": attach_epoch,
                 "request_addr": att["request_addr"],
                 "result_addrs": res_addrs,
                 "hmac_key": fe_hex,
@@ -830,11 +1248,19 @@ class OffloadGenFrontendManager:
 
             launcher_url = manifest.get("launcher_url")
             shared_clock = SharedClockOffset(ipc_dir)
-            clock_synced = True
+            clock_fine = True
+            clock_best_delay: Optional[float] = None
             clock_retry_budget = 0
+            clock_next_refine = 0.0
             if isinstance(launcher_url, str) and launcher_url:
-                clock_synced = _sync_remote_gen_clock(launcher_url, shared_clock)
-                clock_retry_budget = 0 if clock_synced else 10
+                clock_quality, clock_best_delay = _sync_remote_gen_clock(launcher_url, shared_clock)
+                clock_fine = clock_quality == "fine"
+                clock_retry_budget = 0 if clock_fine else 10
+                clock_next_refine = time.monotonic() + (
+                    _OFFLOAD_CLOCK_REFINE_INTERVAL_S
+                    if clock_quality == "coarse"
+                    else self._remote_probe_interval_s
+                )
 
             logger.info(
                 f"Offloaded GEN frontends ready on 127.0.0.1:{self._local_port}: "
@@ -844,28 +1270,67 @@ class OffloadGenFrontendManager:
             # Monitor local child liveness AND remote GEN launcher reachability.
             req_addr = str(att["request_addr"])
             last_probe, probe_failures = time.monotonic(), 0
+            reported_exited_fe: set[int] = set()
             while not self._stop_event.wait(0.5):
+                gen_fatal = read_offload_gen_error(
+                    self._offload_dir,
+                    auth_key=self._auth_key,
+                    expected_session_nonce=nonce,
+                    expected_deployment_id=self._deployment_id,
+                )
+                if gen_fatal is not None:
+                    raise RuntimeError(f"Remote GEN session failed fatally: {gen_fatal}")
                 for idx, p in enumerate(ppw_procs):
                     if (rc := p.poll()) is not None:
                         raise RuntimeError(
                             f"Offloaded PostprocWorker {idx} (pid {p.pid}) exited unexpectedly (rc={rc})"
                         )
-                if fe_procs and all(p.poll() is not None for p in fe_procs):
-                    codes = [p.poll() for p in fe_procs]
-                    raise RuntimeError(
-                        f"All offloaded GEN frontends on 127.0.0.1:{self._local_port} exited (rcs={codes})"
-                    )
+                if fe_procs:
+                    polled_rcs = [(fid, p, p.poll()) for fid, p in enumerate(fe_procs, start=1)]
+                    newly_exited = [
+                        (fid, p, rc)
+                        for fid, p, rc in polled_rcs
+                        if rc is not None and fid not in reported_exited_fe
+                    ]
+                    for fid, _p, _rc in newly_exited:
+                        reported_exited_fe.add(fid)
+                    remaining_live = sum(1 for _fid, _p, rc in polled_rcs if rc is None)
+                    if not self._stop_event.is_set():
+                        for fid, p, rc in newly_exited:
+                            logger.error(
+                                f"Offloaded GEN frontend {fid} (pid {p.pid}) on "
+                                f"127.0.0.1:{self._local_port} exited unexpectedly (rc={rc}); "
+                                f"{remaining_live} local frontends remaining"
+                            )
+                    if remaining_live == 0:
+                        codes = [rc for _fid, _p, rc in polled_rcs]
+                        raise RuntimeError(
+                            f"All offloaded GEN frontends on 127.0.0.1:{self._local_port} exited (rcs={codes})"
+                        )
                 now = time.monotonic()
                 if now - last_probe >= self._remote_probe_interval_s:
                     last_probe = now
                     if (
-                        not clock_synced
+                        not clock_fine
                         and clock_retry_budget > 0
+                        and now >= clock_next_refine
                         and isinstance(launcher_url, str)
                         and launcher_url
                     ):
                         clock_retry_budget -= 1
-                        clock_synced = _sync_remote_gen_clock(launcher_url, shared_clock)
+                        clock_quality, clock_best_delay = _sync_remote_gen_clock(
+                            launcher_url,
+                            shared_clock,
+                            best_delay=clock_best_delay,
+                            max_probes=1,
+                            warmup=False,
+                        )
+                        clock_fine = clock_quality == "fine"
+                        clock_next_refine = time.monotonic() + (
+                            _OFFLOAD_CLOCK_REFINE_INTERVAL_S
+                            if clock_best_delay is not None
+                            else self._remote_probe_interval_s
+                        )
                     if probe_tcp_endpoint(req_addr, timeout_s=1.0):
                         probe_failures = 0
                     else:
@@ -891,6 +1356,8 @@ class OffloadGenFrontendManager:
             port_lock, self._port_lock = self._port_lock, None
             ipc_dir, self._ipc_dir = self._ipc_dir, None
             unlink_direct, self._published_direct_file = self._published_direct_file, False
+            unlink_ready, self._published_ready_file = self._published_ready_file, False
+            owner_lock_fd, self._owner_lock_fd = self._owner_lock_fd, None
         # Drain attached frontends first so in-flight requests still receive PPW outputs.
         if fe_procs:
             _terminate_attached_frontends(fe_procs)
@@ -908,6 +1375,13 @@ class OffloadGenFrontendManager:
                 os.unlink(self._direct_ppw_file)
             except OSError:
                 pass
+        if unlink_ready:
+            try:
+                os.unlink(self._ppw_ready_file)
+            except OSError:
+                pass
+        # Release GEN-slot ownership only after final manifest cleanup completes.
+        _release_owner_lock(owner_lock_fd)
 
     def stop(self) -> None:
         self._stop_event.set()

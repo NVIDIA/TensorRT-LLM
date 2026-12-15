@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import array
 import collections
 import ctypes
 import hashlib
@@ -22,7 +23,7 @@ import threading
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, ClassVar, NamedTuple, Optional
 from urllib.parse import urlparse
 
 import msgpack
@@ -36,6 +37,11 @@ from .utils import ErrorResponse, OffloadWorkerConfig, ResponseWrapper, get_metr
 DIRECT_FRAME_MAGIC = 0x44
 FRAME_DIRECT_RESPONSES, FRAME_RETIRE_CLIENT_IDS, FRAME_FALLBACK_RESPONSES = 1, 2, 3
 _VALID_TYPES = frozenset((1, 2, 3))
+OFFLOAD_REMOTE_ZMQ_HWM = 1024
+OFFLOAD_GEN_ERROR_FILENAME = ".offnode_gen_error.json"
+OFFLOAD_PPW_READY_FILENAME = ".offnode_ppw_ready.json"
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
 _SCALARS = (
     "is_final",
     "ends_after_context",
@@ -88,6 +94,10 @@ class OffloadDerivedKeys(NamedTuple):
 
 @dataclass(slots=True)
 class _DirectPyResult:
+    mm_embedding_handles: ClassVar[None] = None
+    mrope_position_ids_handle: ClassVar[None] = None
+    mrope_position_deltas_handle: ClassVar[None] = None
+
     log_probs: Any = None
     cum_log_probs: Any = None
     first_gen_log_probs: Any = None
@@ -101,6 +111,14 @@ class _DirectPyResult:
     mrope_position_ids: Any = None
     mrope_position_deltas: Any = None
     encoder_output: Any = None
+
+    @property
+    def _context_logits(self) -> Any:
+        return self.context_logits
+
+    @_context_logits.setter
+    def _context_logits(self, value: Any) -> None:
+        self.context_logits = value
 
 
 def _is_unspecified_host(host: str) -> bool:
@@ -391,6 +409,137 @@ def read_signed_manifest(
     return payload, nonce
 
 
+def offload_deployment_scope_tag(config_file: str, deployment_id: Optional[str] = None) -> str:
+    """Return a stable per-deployment scope tag for offload manifest directories.
+
+    When an explicit ``deployment_id`` is provided it scopes the directory
+    directly (supporting aliases that cannot be normalized across mounts).
+    Otherwise the config basename within the shared backing directory scopes
+    co-located configs without leaking mount-prefix differences across nodes.
+    """
+    if deployment_id:
+        digest = hashlib.sha256(deployment_id.encode("utf-8")).hexdigest()[:16]
+        return f"dep_{digest}"
+    base = os.path.basename(os.path.abspath(config_file)) or "disagg"
+    digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
+    return f"cfg_{digest}"
+
+
+def write_offload_gen_error(
+    offload_dir: str,
+    *,
+    auth_key: bytes,
+    session_nonce: str,
+    deployment_id: Optional[str],
+    error_msg: str,
+) -> Optional[str]:
+    """Write a signed GEN session-fatal notification for coordinator-side observers."""
+    if not offload_dir or not auth_key or not session_nonce:
+        return None
+    path = os.path.join(offload_dir, OFFLOAD_GEN_ERROR_FILENAME)
+    payload: dict[str, Any] = {
+        "error": str(error_msg),
+        "created_at": time.time(),
+    }
+    if deployment_id is not None:
+        payload["deployment_id"] = deployment_id
+    try:
+        write_signed_manifest(
+            path,
+            payload,
+            auth_key=auth_key,
+            session_nonce=session_nonce,
+            purpose="manifest:gen_error",
+        )
+        return path
+    except OSError as exc:
+        logger.warning(f"Failed writing GEN session error manifest {path}: {exc}")
+        return None
+
+
+def read_offload_gen_error(
+    offload_dir: str,
+    *,
+    auth_key: bytes | str,
+    expected_session_nonce: str,
+    expected_deployment_id: Optional[str] = None,
+) -> Optional[str]:
+    """Return the signed GEN session-fatal error message if present for this session."""
+    if not offload_dir or not auth_key or not expected_session_nonce:
+        return None
+    path = os.path.join(offload_dir, OFFLOAD_GEN_ERROR_FILENAME)
+    if not os.path.exists(path):
+        return None
+    try:
+        payload, _ = read_signed_manifest(
+            path,
+            auth_key=auth_key,
+            expected_deployment_id=expected_deployment_id,
+            expected_session_nonce=expected_session_nonce,
+            purpose="manifest:gen_error",
+        )
+    except (OSError, ValueError, HmacVerificationError):
+        return None
+    err = payload.get("error")
+    return str(err) if err else "GEN session terminated with fatal error"
+
+
+def write_offload_ppw_ready(
+    offload_dir: str,
+    *,
+    auth_key: bytes | str,
+    session_nonce: str,
+    deployment_id: Optional[str],
+    num_ppw: int,
+) -> str:
+    """Write a signed coordinator-side PPW readiness marker bound to the live GEN session."""
+    path = os.path.join(offload_dir, OFFLOAD_PPW_READY_FILENAME)
+    payload: dict[str, Any] = {
+        "num_ppw": int(num_ppw),
+        "coordinator_pid": os.getpid(),
+        "created_at": time.time(),
+    }
+    if deployment_id is not None:
+        payload["deployment_id"] = deployment_id
+    write_signed_manifest(
+        path,
+        payload,
+        auth_key=auth_key,
+        session_nonce=session_nonce,
+        purpose="manifest:ppw_ready",
+    )
+    return path
+
+
+def read_offload_ppw_ready(
+    offload_dir: str,
+    *,
+    auth_key: bytes | str,
+    expected_session_nonce: str,
+    expected_deployment_id: Optional[str] = None,
+    expected_num_ppw: Optional[int] = None,
+) -> bool:
+    """Return True iff the coordinator signed a PPW readiness marker for this GEN session."""
+    if not offload_dir or not auth_key or not expected_session_nonce:
+        return False
+    path = os.path.join(offload_dir, OFFLOAD_PPW_READY_FILENAME)
+    if not os.path.exists(path):
+        return False
+    try:
+        payload, _ = read_signed_manifest(
+            path,
+            auth_key=auth_key,
+            expected_deployment_id=expected_deployment_id,
+            expected_session_nonce=expected_session_nonce,
+            purpose="manifest:ppw_ready",
+        )
+    except (OSError, ValueError, HmacVerificationError):
+        return False
+    if expected_num_ppw is not None and payload.get("num_ppw") != int(expected_num_ppw):
+        return False
+    return True
+
+
 def pack_direct_frame(frame_type: int, body: Any, hmac_key: bytes) -> bytes:
     if frame_type not in _VALID_TYPES:
         raise ValueError(f"Unknown direct frame type: {frame_type!r}")
@@ -401,21 +550,65 @@ def pack_direct_frame(frame_type: int, body: Any, hmac_key: bytes) -> bytes:
 def unpack_direct_frame(raw: bytes, hmac_key: bytes) -> tuple[int, Any]:
     if len(raw) < 34:
         raise HmacVerificationError("Direct postproc frame HMAC verification failed")
-    if not hmac.compare_digest(hmac.new(hmac_key, raw[:-32], hashlib.sha256).digest(), raw[-32:]):
+    mv = memoryview(raw)
+    if not hmac.compare_digest(hmac.new(hmac_key, mv[:-32], hashlib.sha256).digest(), mv[-32:]):
         raise HmacVerificationError("Direct postproc frame HMAC verification failed")
     if raw[0] != DIRECT_FRAME_MAGIC or raw[1] not in _VALID_TYPES:
         raise ValueError(f"Invalid direct frame header: {raw[:2]!r}")
-    return int(raw[1]), msgpack.unpackb(raw[2:-32], raw=False, strict_map_key=False)
+    return int(raw[1]), msgpack.unpackb(mv[2:-32], raw=False, strict_map_key=False)
 
 
 def build_direct_dereg_fp_msg(client_id: int) -> tuple[str, int]:
     return ("DEREG_FP", int(client_id))
 
 
+def _compact_host_tensor(val: Any) -> Any:
+    if val is None:
+        return None
+    if hasattr(val, "detach") and hasattr(val, "cpu"):
+        t = val.detach().contiguous().cpu()
+        if hasattr(t, "untyped_storage") and hasattr(t, "numel") and hasattr(t, "element_size"):
+            expected_bytes = int(t.numel()) * int(t.element_size())
+            if int(t.untyped_storage().nbytes()) > expected_bytes:
+                t = t.clone()
+        return t
+    if isinstance(val, dict):
+        return {k: _compact_host_tensor(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_compact_host_tensor(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_compact_host_tensor(v) for v in val)
+    return val
+
+
+def pack_reg_fp_prompt_ids(prompt_ids: Any) -> Any:
+    """Pack eligible int32 prompt token ID lists into a compact byte buffer."""
+    if not isinstance(prompt_ids, list) or not prompt_ids:
+        return prompt_ids
+    for tok in prompt_ids:
+        if type(tok) is not int or tok < _INT32_MIN or tok > _INT32_MAX:
+            return prompt_ids
+    return ("I32", array.array("i", prompt_ids).tobytes())
+
+
+def unpack_reg_fp_prompt_ids(prompt_ids: Any) -> Any:
+    """Restore a packed int32 prompt token ID buffer back to a Python int list."""
+    if (
+        type(prompt_ids) is tuple
+        and len(prompt_ids) == 2
+        and prompt_ids[0] == "I32"
+        and isinstance(prompt_ids[1], (bytes, bytearray, memoryview))
+    ):
+        arr = array.array("i")
+        arr.frombytes(prompt_ids[1])
+        return arr.tolist()
+    return prompt_ids
+
+
 def build_direct_reg_fp_msg(req: Any) -> tuple:
     sp, dp = req.sampling_params, req.disaggregated_params
     if dp is not None and getattr(dp, "request_type", None) == "generation_only":
-        dp = (
+        base_dp = (
             "GD",
             dp.first_gen_tokens,
             dp.ctx_request_id,
@@ -426,9 +619,16 @@ def build_direct_reg_fp_msg(req: Any) -> tuple:
             getattr(dp, "ctx_usage", None),
             getattr(dp, "remote_tail_start", None),
         )
+        fglp = getattr(dp, "first_gen_log_probs", None)
+        fgl = getattr(dp, "first_gen_logits", None)
+        dt = getattr(dp, "draft_tokens", None)
+        if fglp is not None or fgl is not None or dt is not None:
+            dp = (*base_dp, fglp, _compact_host_tensor(fgl), dt)
+        else:
+            dp = base_dp
     has_plp = sp is not None and getattr(sp, "prompt_logprobs", None) is not None
     base = ("REG_FP", req.id, sp, req.postproc_params, dp, req.streaming)
-    return (*base, req.prompt_token_ids) if has_plp else base
+    return (*base, pack_reg_fp_prompt_ids(req.prompt_token_ids)) if has_plp else base
 
 
 def decode_reg_fp_dp(dp: Any) -> Any:
@@ -452,6 +652,17 @@ def decode_reg_fp_dp(dp: Any) -> Any:
                     "remote_tail_start",
                 ),
                 dp[4:9],
+            ):
+                if val is not None and hasattr(out, attr):
+                    setattr(out, attr, val)
+        if len(dp) >= 12:
+            for attr, val in zip(
+                (
+                    "first_gen_log_probs",
+                    "first_gen_logits",
+                    "draft_tokens",
+                ),
+                dp[9:12],
             ):
                 if val is not None and hasattr(out, attr):
                     setattr(out, attr, val)
@@ -540,6 +751,27 @@ def encode_response_item(rid: int, rsp: Any) -> list[Any]:
     return ["R", req_id, rsp.client_id, tag, payload, meta, py]
 
 
+def peek_direct_item_envelope(item: Any) -> Optional[tuple[int, int, bool]]:
+    """Extract (client_id, request_id, is_final) from a raw direct item without full decode."""
+    if not isinstance(item, (list, tuple)) or not item:
+        return None
+    try:
+        tag = item[0]
+        if tag == "E" and len(item) >= 4:
+            cid = int(item[1])
+            req_id = int(item[3])
+            is_final = not bool(item[4]) if len(item) >= 5 else True
+            return cid, req_id, is_final
+        if tag == "R" and len(item) >= 6 and isinstance(item[5], (list, tuple)) and item[5]:
+            req_id = int(item[1])
+            cid = int(item[2])
+            is_final = bool(item[5][0])
+            return cid, req_id, is_final
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def decode_response_item(item: list[Any]) -> tuple[int, Any]:
     if item[0] == "E":
         should_abort = bool(item[4]) if len(item) >= 5 else False
@@ -585,31 +817,69 @@ def _clear_prompt_logit_fields(result: Any) -> None:
                 setattr(py_res, attr, None)
 
 
-def wrap_direct_postproc_response(rsp: Any, sp: Any, prompt_ids: Any, return_perf: bool) -> Any:
+def wrap_direct_postproc_response(
+    rsp: Any,
+    sp: Any,
+    prompt_ids: Any,
+    return_perf: bool,
+    scored_seq_indices: Optional[set[int]] = None,
+) -> Any:
     """Compute prompt logprobs (reusing BaseWorker logic) and perf metrics in PostprocWorker."""
     lp, res = None, getattr(rsp, "result", None)
     has_ctx = res is not None and (
         getattr(res, "context_logits", None) is not None
         or getattr(res, "context_prompt_logprob_rows", None) is not None
     )
-    if sp and prompt_ids and getattr(sp, "prompt_logprobs", None) is not None and has_ctx:
+    pids = unpack_reg_fp_prompt_ids(prompt_ids) if prompt_ids is not None else None
+    should_score = False
+    seq_key: Optional[int] = None
+    if sp and pids and getattr(sp, "prompt_logprobs", None) is not None and has_ctx:
+        if scored_seq_indices is None:
+            should_score = True
+        elif getattr(sp, "use_beam_search", False):
+            seq_key = 0
+            should_score = seq_key not in scored_seq_indices
+        else:
+            try:
+                native = res.get_result() if hasattr(res, "get_result") else res
+            except Exception as exc:
+                non_final = not bool(getattr(res, "is_final", True))
+                return ErrorResponse(
+                    rsp.client_id, str(exc), rsp.request_id, should_abort=non_final
+                )
+            raw_seq_idx = getattr(native, "sequence_index", None)
+            if isinstance(raw_seq_idx, int) and not isinstance(raw_seq_idx, bool):
+                seq_key = raw_seq_idx
+                should_score = seq_key not in scored_seq_indices
+    if should_score:
         from .base_worker import _compute_pytorch_prompt_logprobs
 
         fmt = getattr(sp, "prompt_logprobs_simple_format", False)
         lpp = SimpleNamespace(prompt_logprobs=sp.prompt_logprobs, prompt_logprobs_simple_format=fmt)
-        req_ns = SimpleNamespace(prompt_token_ids=prompt_ids)
+        req_ns = SimpleNamespace(prompt_token_ids=pids)
         stub = SimpleNamespace(_logprob_params=lpp, _streaming=False, _generation_request=req_ns)
         try:
             lp = _compute_pytorch_prompt_logprobs(stub, rsp)  # type: ignore[arg-type]
         except Exception as exc:
-            non_final = not getattr(res, "is_final", True)
+            non_final = not bool(getattr(res, "is_final", True))
             return ErrorResponse(rsp.client_id, str(exc), rsp.request_id, should_abort=non_final)
+        if scored_seq_indices is not None and seq_key is not None:
+            scored_seq_indices.add(seq_key)
         _clear_prompt_logit_fields(res)
     elif res is not None and has_ctx:
         # Clear residual context logits on non-prompt-logprobs or follow-up chunks so
         # PostprocWorker._handle_input never rejects unexpected context logits.
         _clear_prompt_logit_fields(res)
-    req_pm = get_metrics_dict(rsp) if return_perf else None
+    try:
+        req_pm = get_metrics_dict(rsp) if return_perf else None
+    except Exception as exc:
+        non_final = not bool(getattr(res, "is_final", True))
+        return ErrorResponse(
+            rsp.client_id,
+            f"Postprocessing error: {exc}",
+            getattr(rsp, "request_id", -1),
+            should_abort=non_final,
+        )
     return ResponseWrapper(rsp, lp, req_pm) if (lp is not None or req_pm is not None) else rsp
 
 
@@ -700,6 +970,8 @@ class DirectPostprocSender:
         # Queue carries (is_fallback, responses, est_bytes) so encoding + HMAC run off the GPU thread.
         self._q: collections.deque[tuple[bool, list[tuple[int, Any]], int]] = collections.deque()
         self._q_bytes, self._stop, self._error, self._cv = 0, False, None, threading.Condition()
+        self._drain_deadline: Optional[float] = None
+        self._abandon_dequeue: bool = False
         self._thread = threading.Thread(
             target=self._loop, name=f"adp_direct_ppw_r{rank}", daemon=True
         )
@@ -716,13 +988,20 @@ class DirectPostprocSender:
         except OSError:
             return None
 
+    def _effective_send_deadline(self) -> float:
+        live_dl = time.monotonic() + (self._send_ms / 1000.0)
+        drain_dl = self._drain_deadline
+        return min(live_dl, drain_dl) if drain_dl is not None else live_dl
+
     def _ensure_ppw_addrs(self) -> list[str]:
         if self._ppw_addrs is not None:
             return self._ppw_addrs
-        dl, ep, err, c = time.monotonic() + self._wait_s, None, None, self._cfg
-        while time.monotonic() < dl:
-            if self._stop:
-                raise RuntimeError("DirectPostprocSender closed while waiting for PPW manifest")
+        dl, ep, err_msg, c = time.monotonic() + self._wait_s, None, None, self._cfg
+        if self._drain_deadline is not None:
+            dl = min(dl, self._drain_deadline)
+        attempted = False
+        while not attempted or time.monotonic() < dl:
+            attempted = True
             if os.path.isfile(c.direct_ppw_endpoints_file):
                 try:
                     sig = self._manifest_sig()
@@ -737,11 +1016,16 @@ class DirectPostprocSender:
                     self._last_manifest_check = time.monotonic()
                     break
                 except (OSError, ValueError, HmacVerificationError) as exc:
-                    err = exc
+                    err_msg = f"{type(exc).__name__}: {exc}"
+            if self._stop:
+                raise RuntimeError(
+                    "DirectPostprocSender closed while waiting for PPW manifest"
+                    + (f": {err_msg}" if err_msg else "")
+                )
             time.sleep(0.05)
         if ep is None or not ep.get("ppw_direct_addrs"):
             raise RuntimeError(
-                f"DirectPostprocSender failed loading {c.direct_ppw_endpoints_file}: {err}"
+                f"DirectPostprocSender failed loading {c.direct_ppw_endpoints_file}: {err_msg}"
             )
         self._ppw_addrs = list(ep["ppw_direct_addrs"])
         return self._ppw_addrs
@@ -751,9 +1035,9 @@ class DirectPostprocSender:
     ) -> tuple[list[zmq.Socket], set[int]]:
         """Reload PPW endpoints when the manifest changes (e.g. coordinator restart).
 
-        Only lanes whose address changed are closed and reconnected so live
-        unchanged lanes keep their sockets (preventing both duplicate retries
-        and LINGER=0 drops of queued chunks).
+        Lane count must remain fixed across reload so client_id % num_ppw never
+        re-buckets in-flight work. Only lanes whose address changed are closed
+        and reconnected so live unchanged lanes keep their sockets.
         """
         now = time.monotonic()
         if not force and now - self._last_manifest_check < 0.5:
@@ -778,51 +1062,45 @@ class DirectPostprocSender:
         if not new_addrs or new_addrs == self._ppw_addrs:
             return ppw_socks, set()
         old_addrs = self._ppw_addrs
-        if len(new_addrs) == len(old_addrs) == len(ppw_socks):
-            changed = {i for i, (a, b) in enumerate(zip(old_addrs, new_addrs)) if a != b}
-            opened: dict[int, zmq.Socket] = {}
-            try:
-                for i in sorted(changed):
-                    opened[i] = self._open_push(ctx, new_addrs[i])
-            except Exception:
-                for s in opened.values():
-                    s.close(linger=0)
-                raise
-            new_socks = list(ppw_socks)
-            for i, s in opened.items():
-                try:
-                    new_socks[i].close(linger=0)
-                except Exception:
-                    pass
-                new_socks[i] = s
-            self._ppw_addrs = new_addrs
-            logger.info(
-                f"[RANK {self._rank}] DirectPostprocSender reconnected "
-                f"{len(changed)}/{len(new_socks)} replacement PPW endpoint(s)"
+        assert old_addrs is not None
+        if len(new_addrs) != len(old_addrs) or len(new_addrs) != len(ppw_socks):
+            raise RuntimeError(
+                f"DirectPostprocSender manifest lane count changed from "
+                f"{len(old_addrs)} to {len(new_addrs)}; fixed lane count required"
             )
-            return new_socks, changed
-        new_socks = self._open_pushes(ctx, new_addrs)
-        for old_sock in ppw_socks:
+        changed = {i for i, (a, b) in enumerate(zip(old_addrs, new_addrs)) if a != b}
+        opened: dict[int, zmq.Socket] = {}
+        try:
+            for i in sorted(changed):
+                opened[i] = self._open_push(ctx, new_addrs[i])
+        except Exception:
+            for s in opened.values():
+                s.close(linger=0)
+            raise
+        new_socks = list(ppw_socks)
+        for i, s in opened.items():
             try:
-                old_sock.close(linger=0)
+                new_socks[i].close(linger=0)
             except Exception:
                 pass
+            new_socks[i] = s
         self._ppw_addrs = new_addrs
         logger.info(
-            f"[RANK {self._rank}] DirectPostprocSender reconnected to "
-            f"{len(new_socks)} replacement PPW endpoint(s)"
+            f"[RANK {self._rank}] DirectPostprocSender reconnected "
+            f"{len(changed)}/{len(new_socks)} replacement PPW endpoint(s)"
         )
-        return new_socks, set(range(len(new_socks)))
+        return new_socks, changed
 
     def _fail(self, exc: Exception) -> None:
         with self._cv:
             self._error, self._q_bytes = self._error or exc, 0
             self._q.clear()
+            on_err = self._on_error
             self._cv.notify_all()
         logger.error(f"[RANK {self._rank}] DirectPostprocSender failed: {exc}")
-        if self._on_error is not None:
+        if on_err is not None:
             try:
-                self._on_error(exc)
+                on_err(exc)
             except Exception:
                 pass
 
@@ -852,6 +1130,155 @@ class DirectPostprocSender:
             raise
         return socks
 
+    def _sock_send_noblock(self, sock: zmq.Socket, frame: bytes) -> None:
+        sock.send(frame, flags=zmq.NOBLOCK)
+
+    def _send_bounded(self, sock: zmq.Socket, frame: bytes) -> None:
+        try:
+            self._sock_send_noblock(sock, frame)
+            return
+        except zmq.Again:
+            pass
+        dl = self._effective_send_deadline()
+        poller = zmq.Poller()
+        poller.register(sock, zmq.POLLOUT)
+        while True:
+            rem_ms = int((dl - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                raise zmq.Again("Resource temporarily unavailable")
+            events = dict(poller.poll(timeout=rem_ms))
+            if sock in events and (events[sock] & zmq.POLLOUT):
+                try:
+                    self._sock_send_noblock(sock, frame)
+                    return
+                except zmq.Again:
+                    continue
+
+    def _retire_accepted(
+        self, accepted_finished: list[int], ctrl_sock: Optional[zmq.Socket]
+    ) -> None:
+        if not accepted_finished:
+            return
+        with self._cv:
+            on_retire = self._on_retire
+        if on_retire is not None:
+            on_retire(accepted_finished)
+        elif ctrl_sock is not None and self._ctrl_hmac is not None:
+            self._send_bounded(
+                ctrl_sock,
+                pack_direct_frame(FRAME_RETIRE_CLIENT_IDS, accepted_finished, self._ctrl_hmac),
+            )
+
+    def _process_batch(
+        self,
+        ctx: zmq.Context,
+        is_fb: bool,
+        responses: list[tuple[int, Any]],
+        ppw_socks: list[zmq.Socket],
+        ctrl_sock: Optional[zmq.Socket],
+    ) -> list[zmq.Socket]:
+        if is_fb:
+            if ctrl_sock is not None and self._ctrl_hmac is not None:
+                body = [encode_response_item(r, s) for r, s in responses]
+                frame = pack_direct_frame(FRAME_FALLBACK_RESPONSES, body, self._ctrl_hmac)
+                del body
+                self._send_bounded(ctrl_sock, frame)
+            return ppw_socks
+
+        if not ppw_socks:
+            addrs = self._ensure_ppw_addrs()
+            ppw_socks = self._open_pushes(ctx, addrs)
+        else:
+            ppw_socks, _ = self._maybe_reload_ppw_socks(ctx, ppw_socks)
+
+        num_ppw = len(ppw_socks)
+        k = self._cfg.direct_ppw_hmac
+        buckets: list[Optional[list[list[Any]]]] = [[] for _ in range(num_ppw)]
+        lane_finished: dict[int, list[int]] = {}
+        for rid, rsp in responses:
+            if (cid := getattr(rsp, "client_id", None)) is None:
+                continue
+            w = cid % num_ppw
+            b = buckets[w]
+            assert b is not None
+            b.append(encode_response_item(rid, rsp))
+            is_err = getattr(rsp, "error_msg", None) is not None
+            if is_err or getattr(getattr(rsp, "result", None), "is_final", False):
+                lane_finished.setdefault(w, []).append(int(cid))
+        del responses
+
+        pending_frames: dict[int, bytes] = {}
+        for w in range(num_ppw):
+            b = buckets[w]
+            buckets[w] = None
+            if b:
+                pending_frames[w] = pack_direct_frame(FRAME_DIRECT_RESPONSES, b, k)
+                del b
+        del buckets
+
+        accepted_finished: list[int] = []
+        try:
+            for attempt in range(2):
+                # First try non-blocking delivery on every unsent lane so writable
+                # lanes proceed without blocking behind a full/stalled lane.
+                for w in list(pending_frames):
+                    try:
+                        self._sock_send_noblock(ppw_socks[w], pending_frames[w])
+                        del pending_frames[w]
+                        if (fin := lane_finished.pop(w, None)) is not None:
+                            accepted_finished.extend(fin)
+                    except zmq.Again:
+                        pass
+                if not pending_frames:
+                    break
+
+                # Poll ONLY unsent lanes together under one bounded deadline.
+                dl = self._effective_send_deadline()
+                while pending_frames:
+                    rem_ms = int((dl - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        break
+                    poller = zmq.Poller()
+                    sock_to_lane: dict[zmq.Socket, int] = {}
+                    for w in pending_frames:
+                        s = ppw_socks[w]
+                        poller.register(s, zmq.POLLOUT)
+                        sock_to_lane[s] = w
+                    events = dict(poller.poll(timeout=rem_ms))
+                    if not events:
+                        break
+                    for s, mask in events.items():
+                        if not (mask & zmq.POLLOUT):
+                            continue
+                        w = sock_to_lane[s]
+                        frame = pending_frames.get(w)
+                        if frame is None:
+                            continue
+                        try:
+                            self._sock_send_noblock(s, frame)
+                            del pending_frames[w]
+                            if (fin := lane_finished.pop(w, None)) is not None:
+                                accepted_finished.extend(fin)
+                        except zmq.Again:
+                            pass
+
+                if not pending_frames:
+                    break
+                if attempt == 0:
+                    ppw_socks, changed = self._maybe_reload_ppw_socks(ctx, ppw_socks, force=True)
+                    if changed & pending_frames.keys():
+                        continue
+                raise zmq.Again("Resource temporarily unavailable")
+        finally:
+            # Retire only unambiguous accepted finals once, even on partial failure.
+            if accepted_finished:
+                try:
+                    self._retire_accepted(accepted_finished, ctrl_sock)
+                except Exception:
+                    if not pending_frames:
+                        raise
+        return ppw_socks
+
     def _loop(self) -> None:
         ctx, ppw_socks, ctrl_sock, failed = zmq.Context(), [], None, False
         try:
@@ -859,65 +1286,25 @@ class DirectPostprocSender:
                 ctrl_sock = self._open_push(ctx, self._ctrl_addr)
             while True:
                 with self._cv:
-                    while not self._q and not self._stop and self._error is None:
+                    while (
+                        not self._q
+                        and not self._stop
+                        and self._error is None
+                        and not self._abandon_dequeue
+                    ):
                         self._cv.wait()
-                    if self._error is not None or (self._stop and not self._q):
-                        failed = self._error is not None
+                    if (
+                        self._abandon_dequeue
+                        or self._error is not None
+                        or (self._stop and not self._q)
+                    ):
+                        failed = self._error is not None or self._abandon_dequeue
                         return
                     is_fb, responses, est_b = self._q.popleft()
                     self._q_bytes -= est_b
                     self._cv.notify_all()
-                if is_fb:
-                    if ctrl_sock is not None and self._ctrl_hmac is not None:
-                        body = [encode_response_item(r, s) for r, s in responses]
-                        ctrl_sock.send(
-                            pack_direct_frame(FRAME_FALLBACK_RESPONSES, body, self._ctrl_hmac)
-                        )
-                    continue
-                if not ppw_socks:
-                    addrs = self._ensure_ppw_addrs()
-                    ppw_socks = self._open_pushes(ctx, addrs)
-                else:
-                    ppw_socks, _ = self._maybe_reload_ppw_socks(ctx, ppw_socks)
-                k = self._cfg.direct_ppw_hmac
-                sent_lanes: set[int] = set()
-                for attempt in range(2):
-                    num_ppw = len(ppw_socks)
-                    buckets: list[list[list[Any]]] = [[] for _ in range(num_ppw)]
-                    finished: list[int] = []
-                    for rid, rsp in responses:
-                        if (cid := getattr(rsp, "client_id", None)) is None:
-                            continue
-                        buckets[cid % num_ppw].append(encode_response_item(rid, rsp))
-                        is_err = getattr(rsp, "error_msg", None) is not None
-                        if is_err or getattr(getattr(rsp, "result", None), "is_final", False):
-                            finished.append(int(cid))
-                    try:
-                        for w, b in enumerate(buckets):
-                            if b and w not in sent_lanes:
-                                ppw_socks[w].send(pack_direct_frame(FRAME_DIRECT_RESPONSES, b, k))
-                                sent_lanes.add(w)
-                        break
-                    except zmq.Again:
-                        if attempt == 0:
-                            prev_num = num_ppw
-                            ppw_socks, changed = self._maybe_reload_ppw_socks(
-                                ctx, ppw_socks, force=True
-                            )
-                            if changed:
-                                if len(ppw_socks) != prev_num:
-                                    sent_lanes.clear()
-                                else:
-                                    sent_lanes -= changed
-                                continue
-                        raise
-                if finished:
-                    if self._on_retire is not None:
-                        self._on_retire(finished)
-                    elif ctrl_sock is not None and self._ctrl_hmac is not None:
-                        ctrl_sock.send(
-                            pack_direct_frame(FRAME_RETIRE_CLIENT_IDS, finished, self._ctrl_hmac)
-                        )
+                ppw_socks = self._process_batch(ctx, is_fb, responses, ppw_socks, ctrl_sock)
+                del responses
         except Exception as exc:
             failed = True
             self._fail(RuntimeError(f"DirectPostprocSender send failed: {exc}"))
@@ -965,16 +1352,29 @@ class DirectPostprocSender:
     def close(self, timeout_s: float = 5.0) -> Optional[Exception]:
         with self._cv:
             self._stop = True
+            if self._drain_deadline is None:
+                self._drain_deadline = time.monotonic() + max(0.0, timeout_s)
             self._cv.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout_s)
-        if self._error is not None:
-            return self._error
         if self._thread.is_alive():
+            with self._cv:
+                self._abandon_dequeue = True
+                self._q.clear()
+                self._q_bytes = 0
+                self._on_error = None
+                self._on_retire = None
+                self._cv.notify_all()
+                err = self._error
+            if err is not None:
+                return err
             return TimeoutError(
                 f"DirectPostprocSender rank {self._rank} did not drain within {timeout_s:.1f}s"
             )
-        return None
+        with self._cv:
+            self._on_error = None
+            self._on_retire = None
+            return self._error
 
 
 class Rank0DirectControlServer:
@@ -986,18 +1386,20 @@ class Rank0DirectControlServer:
         *,
         on_retire: Optional[Callable[[list[int]], None]] = None,
         on_fallback: Optional[Callable[[list[tuple[int, Any]]], None]] = None,
+        on_fatal: Optional[Callable[[Exception], None]] = None,
     ) -> None:
         endpoint = f"tcp://{bind_ip}:*"
         assert_non_wildcard_tcp_endpoint(endpoint)
         self.hmac_key, self._ctx = os.urandom(32), zmq.Context()
         self._sock: Optional[zmq.Socket] = None
+        self._fatal_error: Optional[Exception] = None
         try:
             sock = self._ctx.socket(zmq.PULL)
             self._sock = sock
             sock.setsockopt(zmq.LINGER, 0)
             sock.bind(endpoint)
             self.address: str = sock.getsockopt_string(zmq.LAST_ENDPOINT)
-            self._on_retire, self._on_fallback = on_retire, on_fallback
+            self._on_retire, self._on_fallback, self._on_fatal = on_retire, on_fallback, on_fatal
             self._stop = threading.Event()
             self._thread = threading.Thread(
                 target=self._loop, name="rank0_direct_control", daemon=True
@@ -1008,12 +1410,31 @@ class Rank0DirectControlServer:
             self._sock = None
             raise
 
+    @property
+    def fatal_error(self) -> Optional[Exception]:
+        return self._fatal_error
+
     def set_handlers(
         self,
         on_retire: Callable[[list[int]], None],
         on_fallback: Callable[[list[tuple[int, Any]]], None],
+        *,
+        on_fatal: Optional[Callable[[Exception], None]] = None,
     ) -> None:
         self._on_retire, self._on_fallback = on_retire, on_fallback
+        if on_fatal is not None:
+            self._on_fatal = on_fatal
+
+    def _latch_fatal(self, exc: Exception) -> None:
+        if self._fatal_error is None:
+            self._fatal_error = exc
+        self._stop.set()
+        logger.error(f"Rank0DirectControlServer fatal dispatch failure: {exc}")
+        if self._on_fatal is not None:
+            try:
+                self._on_fatal(exc)
+            except Exception:
+                pass
 
     def _loop(self) -> None:
         assert self._sock is not None
@@ -1023,17 +1444,19 @@ class Rank0DirectControlServer:
             while not self._stop.is_set():
                 if not poller.poll(timeout=50):
                     continue
-                while True:
+                while not self._stop.is_set():
                     try:
                         raw = self._sock.recv(flags=zmq.NOBLOCK)
                     except zmq.Again:
                         break
                     try:
                         ftype, body = unpack_direct_frame(raw, self.hmac_key)
-                        if ftype == FRAME_RETIRE_CLIENT_IDS and self._on_retire is not None:
-                            self._on_retire([int(cid) for cid in body])
-                        elif ftype == FRAME_FALLBACK_RESPONSES and self._on_fallback is not None:
-                            decoded_fb: list[tuple[int, Any]] = []
+                        if ftype == FRAME_RETIRE_CLIENT_IDS:
+                            cids = [int(cid) for cid in body]
+                            decoded_fb = None
+                        elif ftype == FRAME_FALLBACK_RESPONSES:
+                            cids = None
+                            decoded_fb = []
                             for item in body:
                                 try:
                                     decoded_fb.append(decode_response_item(item))
@@ -1041,11 +1464,20 @@ class Rank0DirectControlServer:
                                     logger.warning(
                                         f"Rank 0 dropped invalid fallback item: {item_exc}"
                                     )
-                            if decoded_fb:
-                                self._on_fallback(decoded_fb)
+                        else:
+                            continue
                     except Exception as exc:
                         logger.warning(f"Rank 0 dropped invalid control frame: {exc}")
                         continue
+
+                    try:
+                        if cids is not None and self._on_retire is not None:
+                            self._on_retire(cids)
+                        elif decoded_fb and self._on_fallback is not None:
+                            self._on_fallback(decoded_fb)
+                    except Exception as dispatch_exc:
+                        self._latch_fatal(dispatch_exc)
+                        return
         finally:
             _close_zmq([self._sock], self._ctx, linger=0)
 

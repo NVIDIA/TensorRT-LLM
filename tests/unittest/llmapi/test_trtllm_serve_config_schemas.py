@@ -151,8 +151,51 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (
             generator.DISAGG_SCHEMA,
-            {"offload_generation_frontend": True, "internal_request_auth_key": "k"},
+            {
+                "offload_generation_frontend": True,
+                "internal_request_auth_key": "k",
+                "generation_servers": {
+                    "urls": ["10.0.0.2:8002"],
+                    "num_serve_frontends": 2,
+                    "num_postprocess_workers": 1,
+                },
+            },
             True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "offload_generation_frontend": True,
+                "num_serve_frontends": 2,
+                "num_postprocess_workers": 1,
+                "generation_servers": {
+                    "urls": ["10.0.0.2:8002"],
+                    "internal_request_auth_key": "k",
+                },
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "offload_generation_frontend": True,
+                "internal_request_auth_key": "k",
+                "generation_servers": {
+                    "urls": ["10.0.0.2:8002", "10.0.0.3:8003"],
+                    "num_serve_frontends": 2,
+                    "num_postprocess_workers": 1,
+                },
+            },
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "offload_generation_frontend": True,
+                "internal_request_auth_key": "k",
+                "generation_servers": {"urls": ["10.0.0.2:8002"]},
+            },
+            False,
         ),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend": True}, False),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend": "yes"}, False),

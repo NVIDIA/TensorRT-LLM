@@ -75,6 +75,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         phases=phases,
         terminated=[],
         is_shutdown=False,
+        uses_direct_postproc=False,
         _event_loop_error=None,
         _fatal_error=None,
         _event_loop_error_delivered=threading.Event(),

@@ -10846,6 +10846,7 @@
     "offload_generation_frontend_disagg_config": {
       "anyOf": [
         {
+          "description": "Path to the shared disaggregated config YAML enabling offload_generation_frontend for a standalone generation worker.",
           "minLength": 1,
           "type": "string"
         },
@@ -10857,6 +10858,7 @@
     "offload_generation_frontend_instance_idx": {
       "anyOf": [
         {
+          "description": "Optional 0-based generation_servers index matching this standalone generation worker when offload_generation_frontend_disagg_config is set.",
           "minimum": 0,
           "type": "integer"
         },
