@@ -95,8 +95,10 @@ def _delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
     return {key: after[key] - before[key] for key in before}
 
 
-# A waiter thread's own bound: far past a healthy wake, so only a missed one meets it.
-_WAIT_S = 10
+# A waiter thread's own bound: longer than all of the parent's waits after the thread starts
+# waiting (its park check, then its join), so a result that the parent sees comes from a wake,
+# not from this bound.
+_WAIT_S = 30
 # A child process's own bound: longer than all of the parent's waits after the child starts
 # waiting, so a result that the parent receives comes from a wake, not from this bound.
 _CHILD_WAIT_S = 30
@@ -876,7 +878,10 @@ def _receive_within(connection, seconds: float = 10):
     return connection.recv()
 
 
-def _echo_in_child(name: str, nonce: int, impl: str, rounds: int, connection) -> None:
+def _echo_in_child(name: str, nonce: int, impl: str, rounds: int, connection, parent_end) -> None:
+    # The fork copied the parent's end of the pipe too: closed first, the parent's close of its
+    # own then ends this process's receive at once.
+    parent_end.close()
     rng = random.Random(2)
     leader = NodeWakeGroup.attach(name, nonce, impl=impl)
     reply = NodeWakeGroup.create(impl=impl)
@@ -904,15 +909,16 @@ def test_cross_process_ping_pong_loses_no_wake(make_group, impl) -> None:
     context = multiprocessing.get_context("fork")
     parent, child_end = context.Pipe()
     child = context.Process(
-        target=_echo_in_child, args=(group.name, group.nonce, impl, rounds, child_end)
+        target=_echo_in_child, args=(group.name, group.nonce, impl, rounds, child_end, parent)
     )
     child.start()
-    # The child holds its own end, so a child that exits early ends the parent's receive.
+    # Each process holds only its own end, so either one's close or exit ends the other's receive.
     child_end.close()
     rng = random.Random(1)
-    reply = None
+    reply = named = None
     try:
-        reply = NodeWakeGroup.attach(*_receive_within(parent), impl=impl)
+        named = _receive_within(parent)
+        reply = NodeWakeGroup.attach(*named, impl=impl)
         parent.send(True)
         seen = 0
         for value in range(1, rounds + 1):
@@ -929,4 +935,11 @@ def test_cross_process_ping_pong_loses_no_wake(make_group, impl) -> None:
             child.join(10)
         if reply is not None:
             reply.close()
+        if named is not None:
+            # The child removes its reply group's name once the parent has attached, and on its
+            # way out; a child stopped before either leaves it, which goes here.
+            try:
+                os.unlink(os.path.join(cpu_wake._SHM_DIR, named[0]))
+            except FileNotFoundError:
+                pass
     assert child.exitcode == 0

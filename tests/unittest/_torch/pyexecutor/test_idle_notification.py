@@ -2098,7 +2098,10 @@ def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatc
     a notice. The other drop tests raise FrameAuthError themselves; this one gets the error from
     ZeroMqQueue, so a queue that raised another error for such a frame fails here. The runtime
     waits for a notice without a bound; here each wait has one, so a notice that never arrives
-    fails the test with queue.Empty instead of holding it."""
+    fails the test with queue.Empty instead of holding it. Every send is bounded too: a client
+    that never connects to its peer fails its send instead of holding the test."""
+    import zmq
+
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
@@ -2119,7 +2122,7 @@ def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatc
                 address=value,
                 is_server=False,
                 name="idle-request-notification",
-                socket_options=runtime._zmq_queue_limits(),
+                socket_options={**runtime._zmq_queue_limits(), zmq.SNDTIMEO: 5000},
             )
             leaders.append(leader)
             forged = bytearray(leader._prepare_data(runtime._ZMQ_HELLO))
@@ -2448,6 +2451,19 @@ def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met,
                     )
                     assert taken == (["shutdown"], 1)
                     assert queues[0].pending == [(1, True, 1)]
+            elif notice == "no_notice":
+                # The shutdown request was already queued: an ordinary count carries it, and no
+                # notice goes out.
+                broadcast = Mock(side_effect=[1])
+                taken = notification.count(
+                    0,
+                    ["shutdown"],
+                    broadcast,
+                    lambda: pytest.fail("an ordinary count's leader waited for a request"),
+                )
+                assert taken == (["shutdown"], 1)
+                broadcast.assert_called_once_with(1)
+                assert queues[0].pending == []
             executor._event_loop_completed = True
     assert comm.Ibarrier.call_count == 1
     comm.Free.assert_not_called()
@@ -5292,7 +5308,10 @@ def test_a_follower_without_rdma_reads_its_own_socket_alone(monkeypatch, failure
         hold=failure == "hello",
     )
     _use_fake_niql(monkeypatch, fabric)
-    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.1)
+    if failure == "hello":
+        # Only this case waits out the hello's bound, since its RDMA hellos never come: keep the
+        # bound short here alone, so that elsewhere a slow leader is not taken for a lost hello.
+        monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.1)
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     world = _ThreadWorld(3)
@@ -5492,6 +5511,25 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
     monkeypatch.setattr(logger, "warning", warning)
     world = _ThreadWorld(3)
     tiers = [runtime.WakeTier.REMOTE] * 3
+    # Rank 2 closes its queue pair only once the leader's last flush of its link has returned. A
+    # flush that meets a closed peer fails even for a delivered notice, as NIQL's flush marker
+    # does, and the leader then rightly fails its loop: that is another test's case.
+    leader_done, flushed = threading.Event(), threading.Event()
+    flush, close = _FakeChannel.flush, _FakeChannel.close
+
+    def flush_then_release_rank_2(self, deadline):
+        confirmed = flush(self, deadline)
+        if leader_done.is_set() and self.peer is not None and self.peer.rank == 2:
+            flushed.set()
+        return confirmed
+
+    def close_after_the_leaders_flush(self):
+        if self.rank == 2:
+            assert flushed.wait(10), "the leader's last flush of rank 2's link never returned"
+        close(self)
+
+    monkeypatch.setattr(_FakeChannel, "flush", flush_then_release_rank_2)
+    monkeypatch.setattr(_FakeChannel, "close", close_after_the_leaders_flush)
 
     def run(rank):
         _RANK.value = rank
@@ -5508,6 +5546,8 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
                 lambda count: comm.bcast(count),
                 (lambda: ["shutdown"]) if rank == 0 else None,
             )
+            if rank == 0:
+                leader_done.set()
             ended = time.monotonic()
         return time.monotonic() - ended
 
@@ -5517,6 +5557,7 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
     assert [kinds[-1] for kinds in world.kinds] == ["ibarrier", "ibarrier", "bcast"]
     assert world.freed == [False, False, False]
     assert all(channel.closed for channel in fabric.channels)
+    assert fabric.peer_dead == 0
     assert waits[0] >= 0.2 and waits[1] >= 0.2
     assert len(runtime._UNMET_MEETINGS) == 2
     assert [call.args[0] for call in warning.call_args_list] == [
@@ -5822,12 +5863,12 @@ def test_the_worker_thread_enters_the_runtime_before_anything_that_can_raise(mon
 
 def _run_rdma_world(monkeypatch, fabric: _FakeNiql, size: int):
     """Run one idle notice through ``size`` ranks on ``fabric``; return each rank's
-    transport, remote info and count, and rank zero's last log line."""
+    transport, remote info and count, and rank zero's last log line. Every follower that is
+    sent a hello gets it, so the hellos keep the runtime's bound."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.logger import logger
 
     _use_fake_niql(monkeypatch, fabric)
-    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.1)
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     world = _ThreadWorld(size)
@@ -8248,7 +8289,7 @@ def _channel(endpoint: int, lib=None):
 
 
 @pytest.mark.parametrize("waiters", [0x64, None])
-def test_group_sends_every_notice_and_the_node_value_in_one_call(waiters) -> None:
+def test_group_sends_every_notice_and_the_node_value_in_one_call(monkeypatch, waiters) -> None:
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     keys = [remote_wake.new_key() for _ in range(3)]
@@ -8260,14 +8301,22 @@ def test_group_sends_every_notice_and_the_node_value_in_one_call(waiters) -> Non
     assert library.members.fds == 0
     prepared = remote_wake.notice_record(2, True, 0)
     fanout.prepare([prepared, remote_wake.notice_record(2, True, None)])
+    # Every record sealed from here on: the prepared one goes out as it was sealed ahead.
+    seal, sealed = remote_wake.seal, []
+
+    def counted(key: bytes, record: bytes) -> bytes:
+        sealed.append(record)
+        return seal(key, record)
+
+    monkeypatch.setattr(remote_wake, "seal", counted)
     fanout.send(prepared, 5)
-    # A record that was not prepared is sealed when it is sent.
+    assert sealed == [], sealed
+    # A record that was not prepared is sealed when it is sent, once for each follower.
     unprepared = remote_wake.notice_record(2, True, 7)
     fanout.send(unprepared, 6)
+    assert sealed == [unprepared] * 3, sealed
     for call, record in zip(library.calls, (prepared, unprepared)):
-        assert call.posted == [
-            (0x1000 + rank, remote_wake.seal(keys[rank - 1], record)) for rank in (1, 2, 3)
-        ]
+        assert call.posted == [(0x1000 + rank, seal(keys[rank - 1], record)) for rank in (1, 2, 3)]
     assert [call.value for call in library.calls] == [5, 6]
     assert (fanout.publishes, fanout.wakes) == (2, 2)
 
@@ -8628,6 +8677,9 @@ def test_removed_switches_are_not_read(monkeypatch) -> None:
     assert isinstance(result, IdleNotificationRuntime)
     assert (result._send, result._measure) == ("auto", True)
     select.assert_called_once_with(comm, 1, eligible=True)
+    # The wake allgather sends this rank's wake switches and its short host name, and nothing more.
+    wake = comm.allgather.call_args_list[2].args[0]
+    assert wake == (*_WAKE_DEFAULTS, "worker"), wake
     assert all(
         not str(call.args[0]).startswith(("socket", "loop", "on"))
         for call in comm.allgather.call_args_list
