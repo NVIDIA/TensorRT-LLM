@@ -164,8 +164,8 @@ def route(
     TP4, MoE TP4/EP1, PP1, a BF16 or FP8 KV cache, no attention data parallelism, without
     speculative decoding or with the DFlash drafter ``speculation_refusal`` admits.
     ``kv_cache_quant_algo`` is the effective engine setting, including runtime overrides; an
-    FP8 cache holds the target's and the drafter's K/V with per-layer scales the checkpoint
-    loader supplies. No other engine choice in ``model_config`` or ``llm_args`` selects a
+    FP8 cache holds the target's and the drafter's K/V with per-layer scales from the
+    calibration file. No other engine choice in ``model_config`` or ``llm_args`` selects a
     different target.
     """
     from tensorrt_llm.quantization.mode import QuantAlgo
@@ -211,28 +211,17 @@ def route(
 
     if matches_deployment and speculation is None and engine is None:
         from .full_model_nvfp4__sm_103__tp4.weights import (
-            BeamNvfp4CheckpointLoader,
             resolve_kv_cache_scales,
             validate_scale_selection,
         )
 
-        loader = getattr(llm_args, "checkpoint_loader", None)
-        registered_format = (
-            loader is None and getattr(llm_args, "checkpoint_format", None) == "beam_nvfp4"
-        )
-        if not registered_format and not isinstance(loader, BeamNvfp4CheckpointLoader):
-            raise NoTarget(
-                "this Beam target requires checkpoint_format='beam_nvfp4' or "
-                "checkpoint_loader=BeamNvfp4CheckpointLoader(); "
-                "the default HF checkpoint loader cannot populate its packed weights"
-            )
+        if getattr(llm_args, "checkpoint_loader", None) is not None or getattr(
+            llm_args, "checkpoint_format", None
+        ) not in (None, "HF"):
+            raise NoTarget("Beam uses load_checkpoint with the default HF checkpoint format")
         fp8 = kv_cache_quant_algo == QuantAlgo.FP8
         try:
-            table = (
-                resolve_kv_cache_scales(getattr(llm_args, "beam_kv_cache_scale_file", None))
-                if registered_format
-                else loader.kv_cache_scales
-            )
+            table = resolve_kv_cache_scales(getattr(llm_args, "beam_kv_cache_scale_file", None))
             validate_scale_selection(table, fp8=fp8, has_drafter=spec_config is not None)
         except ValueError as exc:
             raise NoTarget(str(exc)) from exc
@@ -240,6 +229,8 @@ def route(
         if refusal is None:
             from .full_model_nvfp4__sm_103__tp4.modeling import ModelingV2BeamFullModelNvfp4Sm103Tp4
 
+            # Carry the exact table validated here into the model-owned load on each rank.
+            model_config.extra_attrs["beam_kv_cache_scales"] = table
             return ModelingV2BeamFullModelNvfp4Sm103Tp4
 
     raise NoTarget(
