@@ -412,7 +412,6 @@ def test_native_linear_instances_keep_fusions_and_survive_offload(algorithm):
                 dtype=torch.bfloat16,
                 config=config,
                 use_cute_dsl_blockscaling_mm=algorithm == "NVFP4",
-                fuse_bf16_gate_up_swiglu=True,
             )
             self.mlp.down_proj.all_reduce.register_buffer("routing_workspace", torch.empty(1))
 

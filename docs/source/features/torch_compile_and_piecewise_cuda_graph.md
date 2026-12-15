@@ -427,3 +427,23 @@ Notes:
           n |= n >> 32
           return n + 1
       ```
+
+### BCG MoE padding
+
+DeepSeek-V4.1 decoder pass graphs use the configured replay window to space
+capture buckets, with a denser grid for smaller and midsize batches. This
+reduces padded rows during replay at the cost of more captures during warmup.
+The largest bucket still respects the configured token and request capacities
+and the 8,064-row decoder graph limit. The decoder pass runs eagerly when the
+busiest attention-DP rank retains more decoder rows than the largest bucket.
+
+Decoder breakable prefill graphs exclude bucket-padding routes from MoE dispatch and
+expert compute when using NVLinkOneSided with TRTLLM-Gen, CUTLASS, DeepGEMM, or
+CuteDSL backends that declare trim support. Other combinations retain padding;
+router and shared-expert computation is unchanged. PCG does not use this mask.
+Set `TLLM_MOE_TRIM_GRAPH_PADDING=0` before starting the process to disable
+trimming for comparison; this does not disable BCG itself.
+
+Kimi K3 BCG requires the indexed state pool, optimized full-rank KDA decode,
+and finalized decode projection weights. Unsupported configurations fail during
+initialization, before graph capture.

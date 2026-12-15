@@ -42,6 +42,7 @@ namespace
 // expressed in bytes. (VariableSizeRegions exercises the genuinely variable case.)
 constexpr std::uint64_t kBase = 0x100000ULL; // arena base device address (Grant.addr = kBase + offset)
 constexpr std::uint32_t kRegion = 0x1000ULL; // 4096B: one "slot"-sized region (== buddy min block)
+constexpr b::RequestToken kToken{};          // request token of flows whose token a test does not inspect
 
 // Scheduler over an arena holding exactly `nRegions` regions of kRegion bytes.
 b::CreditScheduler makeSched(std::uint32_t nRegions, std::uint32_t maxInflightChunksPerRequest)
@@ -98,7 +99,7 @@ void expectLargeChunkProgressWithBoundedSenderConcurrency(std::uint32_t numSende
             slot.nextRid = thread;
             slot.flow = makeFlow(sender, slot.nextRid);
             slot.nextRid += threadsPerSender;
-            auto grants = s.onWant(slot.flow, want(1));
+            auto grants = s.onWant(slot.flow, want(1), kToken);
             ASSERT_EQ(grants.size(), 1U);
             slot.heldOffset = grants.front().offset;
             flowToSlot.emplace(slot.flow, slots.size());
@@ -109,7 +110,7 @@ void expectLargeChunkProgressWithBoundedSenderConcurrency(std::uint32_t numSende
 
     std::string const largeFlow = std::string("largePeer\x1f") + "0";
     std::uint32_t const largeBytes = (numSmallFlows / 2) * kRegion;
-    EXPECT_TRUE(s.onWant(largeFlow, {largeBytes}).empty());
+    EXPECT_TRUE(s.onWant(largeFlow, {largeBytes}, kToken).empty());
 
     bool largeGranted = false;
     std::size_t nextSlot = 0;
@@ -159,7 +160,7 @@ void expectLargeChunkProgressWithBoundedSenderConcurrency(std::uint32_t numSende
         slot.flow = makeFlow(slot.sender, slot.nextRid);
         slot.nextRid += threadsPerSender;
         flowToSlot.emplace(slot.flow, nextSlot);
-        recordGrants(s.onWant(slot.flow, want(1)));
+        recordGrants(s.onWant(slot.flow, want(1), kToken));
         nextSlot = (nextSlot + 1) % slots.size();
     }
 
@@ -235,7 +236,7 @@ TEST(CreditScheduler, SingleWantGrantsMinOfCapAndArena)
          })
     {
         auto s = makeSched(tc.nRegions, tc.cap);
-        auto g = s.onWant("A", want(tc.wantChunks));
+        auto g = s.onWant("A", want(tc.wantChunks), kToken);
         std::string const ctx = " nRegions=" + std::to_string(tc.nRegions) + " cap=" + std::to_string(tc.cap)
             + " want=" + std::to_string(tc.wantChunks);
         EXPECT_EQ(g.size(), tc.expectGrants) << ctx;
@@ -249,7 +250,7 @@ TEST(CreditScheduler, RecyclingOnScatterDone)
 {
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
     Mirror m;
-    m.grant(s.onWant("A", want(10))); // K=10 > N=4 -> gets 4
+    m.grant(s.onWant("A", want(10), kToken)); // K=10 > N=4 -> gets 4
     EXPECT_EQ(s.heldCount("A"), 4u);
     // Complete one chunk: its region frees and is immediately re-granted (remaining still > 0).
     auto firstOff = m.owner.begin()->first;
@@ -266,8 +267,8 @@ TEST(CreditScheduler, BoundedInflightLimitGivesFairSplit)
     // With a per-request limit of four on an eight-region arena, two senders split it evenly.
     auto s = makeSched(/*nRegions=*/8, /*maxInflightChunksPerRequest=*/4);
     Mirror m;
-    m.grant(s.onWant("A", want(100)));
-    m.grant(s.onWant("B", want(100)));
+    m.grant(s.onWant("A", want(100), kToken));
+    m.grant(s.onWant("B", want(100), kToken));
     EXPECT_EQ(s.heldCount("A"), 4u);
     EXPECT_EQ(s.heldCount("B"), 4u);
     EXPECT_EQ(freeRegions(s), 0u);
@@ -278,9 +279,9 @@ TEST(CreditScheduler, MoreSendersThanRegionsNoStarvation)
 {
     auto s = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/16);
     Mirror m;
-    m.grant(s.onWant("A", want(5)));
-    m.grant(s.onWant("B", want(5)));
-    m.grant(s.onWant("C", want(5)));
+    m.grant(s.onWant("A", want(5), kToken));
+    m.grant(s.onWant("B", want(5), kToken));
+    m.grant(s.onWant("C", want(5), kToken));
     EXPECT_EQ(s.heldCount("A") + s.heldCount("B") + s.heldCount("C"), 2u);
     EXPECT_EQ(freeRegions(s), 0u);
 
@@ -316,8 +317,8 @@ TEST(CreditScheduler, MoreSendersThanRegionsNoStarvation)
 TEST(CreditScheduler, PeerGoneReclaimsNoDoubleFree)
 {
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
-    (void) s.onWant("A", want(2));
-    (void) s.onWant("B", want(2));
+    (void) s.onWant("A", want(2), kToken);
+    (void) s.onWant("B", want(2), kToken);
     checkConservation(s, {"A", "B"}, 4);
     std::vector<std::uint64_t> deferred;
     (void) s.reclaimFlow("A", {}, deferred); // A's held regions return to the arena (none busy)
@@ -332,9 +333,9 @@ TEST(CreditScheduler, PeerGoneMidRecycleHandsRegionsToWaiter)
     // AND immediately re-granted to the starved waiter B, with no double-free and no region lost.
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
     Mirror m;
-    m.grant(s.onWant("A", want(100))); // A grabs all 4
+    m.grant(s.onWant("A", want(100), kToken)); // A grabs all 4
     EXPECT_EQ(s.heldCount("A"), 4u);
-    m.grant(s.onWant("B", want(100))); // B wants 4 but nothing free yet
+    m.grant(s.onWant("B", want(100), kToken)); // B wants 4 but nothing free yet
     EXPECT_EQ(s.heldCount("B"), 0u);
 
     m.freeOwnedBy([](std::string const& owner) { return owner == "A"; }); // mirror: A no longer owns these
@@ -357,9 +358,9 @@ TEST(CreditScheduler, ReclaimByPrefixDropsAllFlowsOfPeer)
     std::string const p2 = std::string("p2") + sep + "1";
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
     Mirror m;
-    m.grant(s.onWant(p1a, want(2)));
-    m.grant(s.onWant(p1b, want(2))); // p1 now holds all 4 across two flows
-    m.grant(s.onWant(p2, want(4)));  // p2 waits (nothing free)
+    m.grant(s.onWant(p1a, want(2), kToken));
+    m.grant(s.onWant(p1b, want(2), kToken)); // p1 now holds all 4 across two flows
+    m.grant(s.onWant(p2, want(4), kToken));  // p2 waits (nothing free)
     EXPECT_EQ(s.heldCount(p1a) + s.heldCount(p1b), 4u);
     EXPECT_EQ(s.heldCount(p2), 0u);
 
@@ -392,7 +393,7 @@ TEST(CreditScheduler, CompletedFlowsReclaimedNoTombstoneLeak)
     for (int rid = 0; rid < 1000; ++rid)
     {
         std::string const key = std::string("peerA\x1f") + std::to_string(rid);
-        auto g = s.onWant(key, want(2));
+        auto g = s.onWant(key, want(2), kToken);
         ASSERT_EQ(g.size(), 2u);
         (void) s.onScatterDone(key, g[0].offset); // one still held -> flow kept
         EXPECT_EQ(s.trackedFlows(), 1u);
@@ -411,7 +412,7 @@ TEST(CreditScheduler, LastFlowLeavingRingResetsCursorAndRingRefills)
     // verify scheduling still rotates fairly from a sane cursor.
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
     std::string const k1 = std::string("p\x1f") + "1";
-    auto g = s.onWant(k1, want(1));
+    auto g = s.onWant(k1, want(1), kToken);
     ASSERT_EQ(g.size(), 1u);
     (void) s.onScatterDone(k1, g[0].offset); // last held drains -> flow erased -> ring now EMPTY
     EXPECT_EQ(s.trackedFlows(), 0u);
@@ -420,8 +421,8 @@ TEST(CreditScheduler, LastFlowLeavingRingResetsCursorAndRingRefills)
     // Ring refills after going empty; grants keep alternating (cursor was reset, not left dangling).
     std::string const k2 = std::string("p\x1f") + "2";
     std::string const k3 = std::string("p\x1f") + "3";
-    auto g2 = s.onWant(k2, want(2));
-    auto g3 = s.onWant(k3, want(2));
+    auto g2 = s.onWant(k2, want(2), kToken);
+    auto g3 = s.onWant(k3, want(2), kToken);
     ASSERT_EQ(g2.size() + g3.size(), 4u);
     Mirror m;
     m.grant(g2);
@@ -444,13 +445,13 @@ TEST(CreditScheduler, CancelledFlowReclaimed)
     std::string const k1 = std::string("p\x1f") + "1";
     std::string const k2 = std::string("p\x1f") + "2";
     // Empty WANT with nothing in flight -> no tombstone created.
-    (void) s.onWant(k1, want(0));
+    (void) s.onWant(k1, want(0), kToken);
     EXPECT_EQ(s.trackedFlows(), 0u);
     // Grant, then cancel while regions are still held -> kept until they drain, then reclaimed.
-    auto g = s.onWant(k2, want(2));
+    auto g = s.onWant(k2, want(2), kToken);
     ASSERT_EQ(g.size(), 2u);
-    (void) s.onWant(k2, want(0));    // cancel; 2 regions still in flight
-    EXPECT_EQ(s.trackedFlows(), 1u); // must stay until held drains (regions still leased)
+    (void) s.onWant(k2, want(0), kToken); // cancel; 2 regions still in flight
+    EXPECT_EQ(s.trackedFlows(), 1u);      // must stay until held drains (regions still leased)
     (void) s.onScatterDone(k2, g[0].offset);
     (void) s.onScatterDone(k2, g[1].offset);
     EXPECT_EQ(s.trackedFlows(), 0u); // reclaimed after the last held region returns
@@ -467,7 +468,7 @@ TEST(CreditScheduler, ReclaimDefersBusyRegionThenFreeOrphan)
     std::string const prefixA = std::string("A\x1f");
     std::string const keyB = std::string("B\x1f") + "1";
 
-    auto g = s.onWant(keyA, want(2));
+    auto g = s.onWant(keyA, want(2), kToken);
     ASSERT_EQ(g.size(), 2u); // A holds both regions
     std::uint64_t const busyOff = g[0].offset;
     std::uint64_t const idleOff = g[1].offset;
@@ -482,7 +483,7 @@ TEST(CreditScheduler, ReclaimDefersBusyRegionThenFreeOrphan)
     EXPECT_EQ(freeRegions(s), 1u);   // only the idle region is free; busy one is in limbo
 
     // A new sender B wanting 2 may take only the idle region — NEVER the busy (in-limbo) one.
-    auto gb = s.onWant(keyB, want(2));
+    auto gb = s.onWant(keyB, want(2), kToken);
     ASSERT_EQ(gb.size(), 1u);
     EXPECT_EQ(gb[0].offset, idleOff);
     EXPECT_EQ(freeRegions(s), 0u);
@@ -508,7 +509,7 @@ TEST(CreditScheduler, FreeOrphanRegionIgnoresNonOrphan)
     // never-deferred region is a no-op (defense in depth against a stray caller).
     auto s = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/16);
     std::string const flow = std::string("A\x1f") + "1";
-    auto g = s.onWant(flow, want(1));
+    auto g = s.onWant(flow, want(1), kToken);
     ASSERT_EQ(g.size(), 1u);
     auto const live = g[0].offset; // a live region, never reclaim-deferred
     EXPECT_EQ(s.heldCount(flow), 1u);
@@ -529,7 +530,7 @@ TEST(CreditScheduler, ReclaimFlowFreesHeldDefersBusyAndHeldByFlow)
     // defer any whose scatter is still running; heldByFlow lets the transport drop late DATA.
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
     std::string const flow = std::string("p\x1f") + "1";
-    auto g = s.onWant(flow, want(3));
+    auto g = s.onWant(flow, want(3), kToken);
     ASSERT_EQ(g.size(), 3u); // 3 held, 1 free
 
     EXPECT_TRUE(s.heldByFlow(flow, g[0].offset));
@@ -576,7 +577,7 @@ TEST(CreditScheduler, ReceiverReclaimQuarantinesUnwrittenRegionsUntilReaped)
     auto s = makeTimedSched(/*nRegions=*/2, /*maxInflight=*/16, now);
     std::string const flowA = std::string("A\x1f") + "1";
     std::string const flowB = std::string("B\x1f") + "1";
-    auto g = s.onWant(flowA, want(2));
+    auto g = s.onWant(flowA, want(2), kToken);
     ASSERT_EQ(g.size(), 2u);
 
     std::vector<std::uint64_t> deferred;
@@ -588,7 +589,7 @@ TEST(CreditScheduler, ReceiverReclaimQuarantinesUnwrittenRegionsUntilReaped)
     EXPECT_EQ(freeRegions(s), 0u);                  // ...but NOTHING went back to the arena
 
     // A new flow must not be granted a quarantined region, and reaping early frees nothing.
-    EXPECT_TRUE(s.onWant(flowB, want(1)).empty());
+    EXPECT_TRUE(s.onWant(flowB, want(1), kToken).empty());
     EXPECT_TRUE(s.reapQuarantine().empty());
     EXPECT_EQ(freeRegions(s), 0u);
 
@@ -613,7 +614,7 @@ TEST(CreditScheduler, ReceiverReclaimBusyRegionsDeferAsOrphansNotQuarantine)
     auto now = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
     auto s = makeTimedSched(/*nRegions=*/2, /*maxInflight=*/16, now);
     std::string const flow = std::string("A\x1f") + "1";
-    auto g = s.onWant(flow, want(2));
+    auto g = s.onWant(flow, want(2), kToken);
     ASSERT_EQ(g.size(), 2u);
 
     std::unordered_set<std::uint64_t> busy{g[0].offset};
@@ -638,9 +639,9 @@ TEST(CreditScheduler, StaleFlowsReportsIdleFlowsOnly)
     auto s = makeTimedSched(/*nRegions=*/2, /*maxInflight=*/1, now);
     std::string const dead = std::string("A\x1f") + "1";
     std::string const live = std::string("B\x1f") + "1";
-    auto ga = s.onWant(dead, want(1));
+    auto ga = s.onWant(dead, want(1), kToken);
     ASSERT_EQ(ga.size(), 1u);
-    auto gb = s.onWant(live, want(2)); // one granted, one pending (in-flight cap 1)
+    auto gb = s.onWant(live, want(2), kToken); // one granted, one pending (in-flight cap 1)
     ASSERT_EQ(gb.size(), 1u);
 
     // t+40s: `live` completes its first chunk -> frees the region + gets its next grant = progress.
@@ -677,10 +678,10 @@ TEST(CreditScheduler, DrainModeIsTimeBoxed)
     std::string const big = std::string("A\x1f") + "1";    // wants the WHOLE arena: never fits
     std::string const late = std::string("D\x1f") + "1";   // arrives while the drain is active
     Mirror m;
-    m.grant(s.onWant(silent, want(1)));
-    m.grant(s.onWant(busy, want(100)));
+    m.grant(s.onWant(silent, want(1), kToken));
+    m.grant(s.onWant(busy, want(100), kToken));
     ASSERT_EQ(s.heldCount(busy), 2u);
-    EXPECT_TRUE(s.onWant(big, {8 * kRegion}).empty());
+    EXPECT_TRUE(s.onWant(big, {8 * kRegion}, kToken).empty());
 
     // Each completion frees one region and re-grants it to `busy`; once enough grants have bypassed
     // `big`, the drain latches and the re-grant is withheld (empty result while `busy` still wants).
@@ -706,7 +707,7 @@ TEST(CreditScheduler, DrainModeIsTimeBoxed)
     }
     ASSERT_TRUE(latched) << "drain never latched on the blocked head";
     EXPECT_EQ(s.heldCount(busy), 1u);
-    EXPECT_TRUE(s.onWant(late, want(1)).empty()) << "drain did not withhold grants from other flows";
+    EXPECT_TRUE(s.onWant(late, want(1), kToken).empty()) << "drain did not withhold grants from other flows";
     EXPECT_TRUE(s.pollDrain().empty()) << "pollDrain abandoned a drain that has not timed out";
 
     // Quiet system: no further scheduler event arrives. Past the time-box the periodic pollDrain()
@@ -738,7 +739,7 @@ TEST(CreditScheduler, SharedArenaLocalAndRemoteShareOneAllocator)
     EXPECT_EQ(freeRegions(s), 2u);
 
     // Remote flow wants 4 but only 2 are free now (local holds 2) -> gets 2.
-    auto g = s.onWant(flow, want(4));
+    auto g = s.onWant(flow, want(4), kToken);
     EXPECT_EQ(g.size(), 2u);
     EXPECT_EQ(s.heldCount(flow), 2u);
     EXPECT_EQ(freeRegions(s), 0u);
@@ -805,7 +806,7 @@ TEST(CreditScheduler, EagerLocalCappedAtHalfArena)
 TEST(CreditScheduler, ScatterDoneIdempotentForUnknownRegion)
 {
     auto s = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/16);
-    (void) s.onWant("A", want(1));            // A holds 1, 3 free
+    (void) s.onWant("A", want(1), kToken);    // A holds 1, 3 free
     auto before = freeRegions(s);
     auto re = s.onScatterDone("A", 0x999000); // an offset A never held
     EXPECT_TRUE(re.empty());
@@ -816,9 +817,9 @@ TEST(CreditScheduler, ScatterDoneIdempotentForUnknownRegion)
 TEST(CreditScheduler, WantEmptyStopsGranting)
 {
     auto s = makeSched(/*nRegions=*/8, /*maxInflightChunksPerRequest=*/16);
-    (void) s.onWant("A", want(4));
+    (void) s.onWant("A", want(4), kToken);
     EXPECT_EQ(s.heldCount("A"), 4u);
-    auto g = s.onWant("A", want(0)); // cancel further grants
+    auto g = s.onWant("A", want(0), kToken); // cancel further grants
     EXPECT_TRUE(g.empty());
     EXPECT_EQ(s.activeFlows(), 0u);
 }
@@ -833,7 +834,7 @@ TEST(CreditScheduler, VariableSizeRegionsPackAndBackpressure)
 
     // Chunk sizes: 1, 2, 4, 1 regions (total 8 -> exactly fills the arena).
     std::vector<std::uint32_t> sizes{kRegion, 2 * kRegion, 4 * kRegion, kRegion};
-    auto g = s.onWant("A", sizes);
+    auto g = s.onWant("A", sizes, kToken);
     ASSERT_EQ(g.size(), 4u);
     EXPECT_EQ(g[0].len, kRegion);
     EXPECT_EQ(g[1].len, 2 * kRegion);
@@ -852,7 +853,7 @@ TEST(CreditScheduler, VariableSizeRegionsPackAndBackpressure)
 
     // Free the 4-region chunk; a fresh flow wanting a 4-region chunk can now be granted.
     (void) s.onScatterDone("A", g[2].offset);
-    auto g2 = s.onWant("B", std::vector<std::uint32_t>{4 * kRegion});
+    auto g2 = s.onWant("B", std::vector<std::uint32_t>{4 * kRegion}, kToken);
     ASSERT_EQ(g2.size(), 1u);
     EXPECT_EQ(g2[0].len, 4 * kRegion);
 }
@@ -865,4 +866,29 @@ TEST(CreditScheduler, ManySingleThreadSendersCannotStarveLargeChunk)
 TEST(CreditScheduler, FourThreadsPerSenderCannotStarveLargeChunk)
 {
     expectLargeChunkProgressWithBoundedSenderConcurrency(/*numSenders=*/4, /*threadsPerSender=*/4);
+}
+
+// Every grant of a flow carries the request token of the WANT that created the flow, also when a later
+// WANT for the flow carries another token and when the grant is issued later, as a region frees.
+TEST(CreditScheduler, GrantsCarryTheTokenOfTheWantThatCreatedTheFlow)
+{
+    auto s = makeSched(/*nRegions=*/1, /*maxInflightChunksPerRequest=*/4);
+    b::RequestToken tokenA{};
+    tokenA.bytes.fill(0xA1);
+    b::RequestToken tokenB{};
+    tokenB.bytes.fill(0xB2);
+    auto const grantsA = s.onWant("A", want(1), tokenA);
+    ASSERT_EQ(grantsA.size(), 1u);
+    EXPECT_EQ(grantsA[0].requestToken, tokenA);
+    EXPECT_TRUE(s.onWant("B", want(1), tokenB).empty()); // the arena is full: B waits
+    EXPECT_EQ(s.requestToken("A"), tokenA);
+    EXPECT_EQ(s.requestToken("B"), tokenB);
+    EXPECT_TRUE(s.onWant("B", want(1), tokenA).empty());
+    EXPECT_EQ(s.requestToken("B"), tokenB);
+
+    auto const grantsB = s.onScatterDone("A", grantsA[0].offset); // A finishes; its region goes to B
+    ASSERT_EQ(grantsB.size(), 1u);
+    EXPECT_EQ(grantsB[0].flow, "B");
+    EXPECT_EQ(grantsB[0].requestToken, tokenB);
+    EXPECT_FALSE(s.requestToken("A").has_value());
 }

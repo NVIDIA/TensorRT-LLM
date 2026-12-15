@@ -28,9 +28,10 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
 if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    from tensorrt_llm.visual_gen.args import BaseQuantAttentionConfig
 
 LOG2E = math.log2(math.e)
 
@@ -39,14 +40,13 @@ LOG2E = math.log2(math.e)
 SUPPORTED_SMS = frozenset({107})
 
 
-def is_per_tensor_fp8(cfg: Optional["QuantAttentionConfig"]) -> bool:
-    """Whether a ``QuantAttentionConfig`` is the per-tensor FP8 recipe (e4m3 Q/K/V, one scale each)."""
+def is_per_tensor_fp8(cfg: Optional["BaseQuantAttentionConfig"]) -> bool:
+    """Whether a config is the per-tensor FP8 recipe (e4m3 Q/K/V, one scale each)."""
     return (
-        cfg is not None
-        and not cfg.vc_attention
+        isinstance(cfg, QuantAttentionConfig)
         and cfg.qk_dtype == "fp8"
         and cfg.v_dtype == "fp8"
-        and (cfg.q_block_size, cfg.k_block_size, cfg.v_block_size) == (0, 0, 0)
+        and cfg.v_scale_granularity == "per_tensor"
     )
 
 

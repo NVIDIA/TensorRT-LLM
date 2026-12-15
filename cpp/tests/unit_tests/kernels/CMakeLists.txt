@@ -71,6 +71,17 @@ macro(remove_compile_definition TARGET_NAME DEFINITION)
 endmacro()
 
 add_tllm_gtest(
+  preQuantScaleKernelTest
+  OWNER
+  kernel
+  SOURCES
+  preQuantScaleKernelTest.cu
+  LINK_LIBRARIES
+  tllm::kernel_pre_quant_scale
+  LABELS
+  "unit;kernels;quantization;gpu")
+
+add_tllm_gtest(
   mixtureOfExpertsTest
   OWNER
   kernel
@@ -186,6 +197,21 @@ add_tllm_gtest(
   Threads::Threads
   LABELS
   "unit;kernels;moe-communication;gpu")
+add_tllm_gtest(
+  moeRebalanceHaloRTest
+  OWNER
+  kernel
+  SOURCES
+  moe/moeRebalanceHaloRTest.cpp
+  LINK_LIBRARIES
+  tllm::common_headers
+  Threads::Threads
+  LABELS
+  "unit;kernels;moe-load-balance;host"
+  # A lane that skips a collective deadlocks the host warp; fail instead of
+  # stalling the kernels group.
+  TIMEOUT
+  120)
 
 add_tllm_gtest(
   routingKernelsTest
@@ -326,6 +352,11 @@ add_tllm_gtest(
   ${fmha_test_libraries}
   LABELS
   "unit;kernel;host")
+include(tllm_cubin_archive)
+foreach(_fmha_test fmhaDsv4EpilogueFusionTest fmhaHead104Test
+                   fmhaMaskSelectionTest)
+  tllm_configure_cubin_lrodata_layout(${_fmha_test})
+endforeach()
 
 add_tllm_gtest(
   nvfp4ColdPageKernelsTest

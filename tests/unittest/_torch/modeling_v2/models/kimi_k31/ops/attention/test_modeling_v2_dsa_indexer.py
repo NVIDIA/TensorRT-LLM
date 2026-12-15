@@ -90,19 +90,26 @@ def create_dsa_cache_manager(
     # manager V2 (K31_RUNTIME_HOOKS.kv_cache_manager_cls). Layers 0..num_layers-1
     # are the DSA MLA layers under test; one trailing KDA layer completes
     # the hybrid layout without shifting their layer indices.
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+    mamba_mask = [False] * num_layers + [True]
+    attn_mask = [True] * num_layers + [False]
     cache_manager = KimiK3DSAHybridCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=4,
-        mamba_head_dim=8,
-        mamba_num_layers=1,
-        mamba_layer_mask=[False] * num_layers + [True],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=4,
+            head_dim=8,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=kv_cache_config,
         kv_cache_type=CacheTypeCpp.SELFKONLY,
-        num_layers=num_layers,
         num_kv_heads=1,  # MQA
         head_dim=head_dim,
         tokens_per_block=tokens_per_block,
@@ -110,7 +117,7 @@ def create_dsa_cache_manager(
         max_batch_size=batch_size,
         mapping=mapping,
         dtype=DataType.HALF,
-        layer_mask=[True] * num_layers + [False],
+        layer_mask=attn_mask,
         sparse_attention_config=sparse_attn_config,
         pretrained_config=pretrained_config,
     )

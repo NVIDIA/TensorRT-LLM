@@ -1,26 +1,42 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The eplb catalog entry: slot layouts, layer registration and the routing op.
+"""The eplb catalog entry: slot layouts, layer registration, each expert call's routing,
+the routing op and, under online EPLB, the layer's part in moving experts between slots.
 
-Slot layouts and registration are plain Python and run on the CPU. The routing op
-and the sum over EP ranks of a slot-routed MoE layer need a GPU.
+Slot layouts, registration, the routing of an expert call (`eplb_call`) and the online
+protocol a layer follows with the balancer are plain Python and run on the CPU. The
+routing op, the sum over EP ranks of a slot-routed MoE layer and a real online balancer
+moving experts need a GPU.
 """
 
 from __future__ import annotations
 
+import gc
+import os
+import weakref
 import zlib
 from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from torch import nn
 
+import tensorrt_llm.bindings.internal.runtime as _tbr
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_module
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbSlots, eplb_call
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
+    EplbLayer,
+    EplbLayers,
+    EplbSlots,
+    eplb_call,
+    rows_within,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_route as op
+from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
+    MoeLoadBalancerIterContext,
     get_moe_load_balancer,
 )
 from tensorrt_llm._utils import get_sm_version
@@ -31,6 +47,10 @@ from _cells import certified_cells  # noqa: E402 — needs the path declared abo
 from _validating import validating  # noqa: E402 — needs the path declared above
 
 requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+requires_host_accessible = pytest.mark.skipif(
+    not torch.cuda.is_available() or not _tbr.is_host_accessible_device_memory_supported(),
+    reason="online EPLB needs host-accessible device memory",
+)
 # The NVFP4 MoE runner the numerical test drives is certified on sm_100 and sm_103 only.
 requires_sm10x = pytest.mark.skipif(
     not torch.cuda.is_available() or get_sm_version() not in (100, 103),
@@ -138,7 +158,531 @@ def test_registering_adds_the_layer_with_its_placement(mocked_runtime):
     assert get_moe_load_balancer() is None
 
 
+# --- online EPLB: what a layer tells the balancer (CPU) -----------------------------------------
+
+
+class _Layer:
+    """A balancer layer that records what `EplbLayer` asks of it, in order; with `log`, also
+    `(name, step)` in a log several layers share, the order a forward asks them in."""
+
+    def __init__(self, online: bool, load_expert_ids=(), *, log=None, name=None):
+        self.online = online
+        self.load_expert_ids = list(load_expert_ids)
+        self.calls: list = []
+        self.log, self.name = log, name
+        self.host_tensor_sharer = MagicMock()
+        self.slots: dict = {}
+
+    def _record(self, call) -> None:
+        self.calls.append(call)
+        if self.log is not None:
+            self.log.append((self.name, call if isinstance(call, str) else call[0]))
+
+    def is_dynamic_routing(self):
+        return self.online
+
+    def get_load_expert_ids(self):
+        return self.load_expert_ids
+
+    def start_wait_gpu_stage(self):
+        self._record("wait")
+
+    def done_wait_gpu_stage(self):
+        self._record("waited")
+
+    def update_statistic_with_global_ids(self, ids, is_first_stage, is_last_stage):
+        self._record(("count", ids.tolist(), is_first_stage, is_last_stage))
+
+    def start_set_cpu_stage(self):
+        self._record("set")
+
+    def done_set_cpu_stage(self):
+        self._record("done")
+
+    def make_tensor_host_accessible(self, t):
+        # New storage with the same contents, as the engine's migration gives.
+        t.set_(t.clone())
+        self._record(("migrate", t.data_ptr()))
+
+    def register_weight_slot(self, local, name, t):
+        self.slots[(local, name)] = t
+
+
+@pytest.fixture
+def no_route(monkeypatch) -> list:
+    """The routing op returns the ids it is given, and the fixture the replica rule each call
+    asked for (`offset_by_ep_rank`): the protocol is the subject here."""
+    offsets: list = []
+
+    def route(ids, layer, offset):
+        offsets.append(offset)
+        return ids
+
+    monkeypatch.setattr(eplb_module, "eplb_route", route)
+    return offsets
+
+
+def _ids(*rows):
+    return torch.tensor(rows, dtype=torch.int32)
+
+
+def _route(eplb, ids, **kwargs):
+    """One expert call's routing, as a target runs it: the slot ids `eplb_call` yields.
+    Static and online EPLB hold no plan."""
+    with eplb_call(eplb, ids, **kwargs) as (slot_ids, plan):
+        assert plan is None
+        return slot_ids
+
+
+def _online(**kwargs) -> tuple[EplbLayer, _Layer]:
+    layer = _Layer(online=True, **kwargs)
+    return EplbLayer(layer, EplbSlots.without_eplb(8, 2, 0)), layer
+
+
+@pytest.mark.cpu_only
+def test_a_layer_run_once_a_forward_counts_and_hands_back_once(no_route):
+    """A trunk layer: taken on its first chunk, every chunk counted, the statistic complete on
+    the last chunk, then handed back -- and the next forward takes it again."""
+    eplb, layer = _online()
+    _route(eplb, _ids([0, 1], [2, 3]))
+    _route(eplb, _ids([4, 5]), last=True)
+    eplb.close()
+    assert layer.calls == [
+        "wait",
+        "waited",
+        ("count", [[0, 1], [2, 3]], True, False),
+        ("count", [[4, 5]], False, True),
+        "set",
+        "done",
+    ]
+    layer.calls.clear()
+    _route(eplb, _ids([6, 7]), last=True)
+    eplb.close()
+    assert layer.calls == ["wait", "waited", ("count", [[6, 7]], True, True), "set", "done"]
+
+
+@pytest.mark.cpu_only
+def test_a_layer_run_once_a_draft_step_completes_its_count_when_handed_back(no_route):
+    """The MTP layer runs once per draft step and does not know which step is the last, so
+    `close` completes the statistic with a call that counts no rows."""
+    eplb, layer = _online()
+    for step in range(3):
+        _route(eplb, _ids([step, 7]))
+    eplb.close()
+    assert layer.calls == [
+        "wait",
+        "waited",
+        ("count", [[0, 7]], True, False),
+        ("count", [[1, 7]], False, False),
+        ("count", [[2, 7]], False, False),
+        ("count", [], False, True),
+        "set",
+        "done",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_a_layer_that_ran_no_tokens_is_still_taken_and_handed_back(no_route):
+    """A forward that drafted nothing: the balancer waits for every layer every forward."""
+    eplb, layer = _online()
+    eplb.close()
+    assert layer.calls == ["wait", "waited", "set", "done"]
+
+
+@pytest.mark.cpu_only
+def test_padding_rows_are_left_out_of_the_count(no_route):
+    """Rows `rows` does not name are padding: counted out, whatever their ids; a chunk of
+    padding alone is routed but not counted."""
+    eplb, layer = _online()
+    ids = _ids([0, 1], [2, 3], [7, 7], [4, 5], [7, 7])
+    assert torch.equal(_route(eplb, ids, rows=((0, 2), (3, 4))), ids)
+    _route(eplb, _ids([7, 7]), rows=(), last=True)
+    eplb.close()
+    assert layer.calls == [
+        "wait",
+        "waited",
+        ("count", [[0, 1], [2, 3], [4, 5]], True, False),
+        ("count", [], False, True),
+        "set",
+        "done",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_prepare_starts_the_wait_that_the_first_call_finishes(no_route):
+    """`prepare`, before the router, starts waiting on the balancer's stream; the first call
+    finishes the wait, and neither repeats within the forward."""
+    eplb, layer = _online()
+    eplb.prepare()
+    assert layer.calls == ["wait"]
+    eplb.prepare()
+    _route(eplb, _ids([0, 1]))
+    _route(eplb, _ids([2, 3]), last=True)
+    assert layer.calls == [
+        "wait",
+        "waited",
+        ("count", [[0, 1]], True, False),
+        ("count", [[2, 3]], False, True),
+    ]
+
+
+@pytest.mark.cpu_only
+def test_release_hands_back_without_joining_and_close_joins(no_route):
+    """`release` hands the layer back on the balancer's stream, once, and leaves the forward's
+    stream running; `close` joins it. A call after the release would race the balancer's
+    rewrite of the slots, so it is refused."""
+    eplb, layer = _online()
+    _route(eplb, _ids([0, 1]), last=True)
+    eplb.release()
+    eplb.release()
+    assert layer.calls[-1] == "set" and "done" not in layer.calls
+    with pytest.raises(RuntimeError, match="after the layer was released"):
+        _route(eplb, _ids([2, 3]))
+    eplb.close()
+    assert layer.calls == ["wait", "waited", ("count", [[0, 1]], True, True), "set", "done"]
+
+
+@pytest.mark.cpu_only
+def test_a_call_routes_with_the_replica_rule_it_asks_for(no_route):
+    """Gathered rows keep the replica choice rank-independent by default; a call that routes
+    this rank's own tokens can offset it by the rank. Without EPLB nothing is routed."""
+    eplb, _ = _online()
+    _route(eplb, _ids([0, 1]))
+    _route(eplb, _ids([2, 3]), offset_by_ep_rank=True)
+    _route(None, _ids([4, 5]), offset_by_ep_rank=True)
+    assert no_route == [False, True]
+
+
+def _layers(*online: bool) -> tuple[EplbLayers, list]:
+    """A target's layers in run order, each on a recording balancer layer, and the log of
+    `(layer, step)` they share."""
+    log: list = []
+    layers = EplbLayers()
+    for i, on in enumerate(online):
+        layers.add(EplbLayer(_Layer(on, log=log, name=i), EplbSlots.without_eplb(8, 2, 0)))
+    return layers, log
+
+
+@pytest.mark.cpu_only
+def test_a_scope_hands_every_layer_back_in_order_and_joins_at_its_end(no_route):
+    """Two trunk layers that release themselves after their expert call, and a draft layer run
+    twice that nothing releases: the scope hands the draft layer back at its end, after the
+    trunk's, and the forward's stream joins the balancer's there, once per layer. The next
+    forward takes every layer afresh."""
+    layers, log = _layers(True, True, True)
+    trunk0, trunk1, draft = layers
+    with layers.forward_scope():
+        assert layers.in_scope
+        for layer in (trunk0, trunk1):
+            layer.prepare()
+            _route(layer, _ids([0, 1]), last=True)
+            layer.release()
+        for step in range(2):
+            draft.prepare()
+            _route(draft, _ids([step, 7]))
+        assert all(step != "done" for _, step in log)
+    assert not layers.in_scope
+    trunk = ["wait", "waited", "count", "set"]
+    assert log == [
+        *[(0, s) for s in trunk],
+        *[(1, s) for s in trunk],
+        *[(2, s) for s in ("wait", "waited", "count", "count", "count", "set")],
+        (0, "done"),
+        (1, "done"),
+        (2, "done"),
+    ]
+    log.clear()
+    with layers.forward_scope():
+        trunk0.prepare()
+    assert log[0] == (0, "wait")
+
+
+@pytest.mark.cpu_only
+def test_a_layer_left_open_goes_back_before_a_later_layer_is_taken(no_route):
+    """A layer its target did not release, and one the forward skipped: the next layer's first
+    step hands both back first, in order, so the GPU never waits for a layer the balancer
+    cannot reach -- which would hang the forward."""
+    layers, log = _layers(True, True, True)
+    first, _skipped, third = layers
+    with layers.forward_scope():
+        _route(first, _ids([0, 1]))
+        log.clear()
+        third.prepare()
+        assert log == [
+            (0, "count"),
+            (0, "set"),
+            (1, "wait"),
+            (1, "waited"),
+            (1, "set"),
+            (2, "wait"),
+        ]
+
+
+@pytest.mark.cpu_only
+def test_a_forward_that_raises_still_hands_every_layer_back(no_route):
+    """An error the engine recovers from, such as a first out-of-memory, ends the forward
+    half-run: the scope still hands every layer back in order and joins, so the balancer is
+    not left waiting on a layer, and the next forward takes every layer afresh."""
+    layers, log = _layers(True, True)
+    first, _second = layers
+    with pytest.raises(MemoryError):
+        with layers.forward_scope():
+            _route(first, _ids([0, 1]))
+            raise MemoryError("the first forward ran out of memory")
+    assert log == [
+        *[(0, s) for s in ("wait", "waited", "count", "count", "set")],
+        *[(1, s) for s in ("wait", "waited", "set")],
+        (0, "done"),
+        (1, "done"),
+    ]
+    log.clear()
+    with layers.forward_scope():
+        _route(first, _ids([0, 1]), last=True)
+    assert log[:2] == [(0, "wait"), (0, "waited")]
+
+
+class _FailingLayer(_Layer):
+    """A balancer layer whose `fail` step raises once, after the balancer has counted it, as
+    the engine's stage calls count a step before they run it."""
+
+    def __init__(self, *args, fail: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail = fail
+
+    def _record(self, call) -> None:
+        super()._record(call)
+        if call == self.fail:
+            self.fail = None
+            raise RuntimeError(f"layer {self.name}: {call} failed")
+
+
+def _slots() -> EplbSlots:
+    return EplbSlots.without_eplb(8, 2, 0)
+
+
+@pytest.mark.cpu_only
+def test_a_wait_that_raised_is_handed_back_and_not_started_again(no_route):
+    """A wait the balancer counted but that raised is finished and handed back when the scope
+    ends, not started again -- a second start the balancer refuses with an error of its own,
+    in place of the first -- and the next forward takes the layer afresh."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(EplbLayer(_FailingLayer(True, log=log, name=0, fail="wait"), _slots()))
+    with pytest.raises(RuntimeError, match="wait failed"):
+        with layers.forward_scope():
+            layer.prepare()
+    assert log == [(0, "wait"), (0, "waited"), (0, "set"), (0, "done")]
+    log.clear()
+    with layers.forward_scope():
+        _route(layer, _ids([0, 1]), last=True)
+    assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set"), (0, "done")]
+
+
+@pytest.mark.cpu_only
+def test_a_finished_wait_that_raised_is_not_finished_again(no_route):
+    """The same for the end of the wait: a `done` step that raised is not issued again when
+    the scope hands the layer back, and the next forward runs as usual."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(EplbLayer(_FailingLayer(True, log=log, name=0, fail="waited"), _slots()))
+    with pytest.raises(RuntimeError, match="waited failed"):
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=True)
+    assert log == [(0, "wait"), (0, "waited"), (0, "set"), (0, "done")]
+    log.clear()
+    with layers.forward_scope():
+        _route(layer, _ids([0, 1]), last=True)
+    assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set"), (0, "done")]
+
+
+@pytest.mark.cpu_only
+def test_a_hand_back_that_failed_refuses_every_later_forward(no_route):
+    """A hand-back that raises leaves the balancer waiting for that layer: the layers handed
+    back before it are still joined, and every later scope fails at once, naming why, rather
+    than running a forward that would wait forever or trip the balancer's stage checks."""
+    log: list = []
+    layers = EplbLayers()
+    first = layers.add(EplbLayer(_Layer(True, log=log, name=0), _slots()))
+    layers.add(EplbLayer(_FailingLayer(True, log=log, name=1, fail="set"), _slots()))
+    with pytest.raises(RuntimeError, match="set failed"):
+        with layers.forward_scope():
+            _route(first, _ids([0, 1]), last=True)
+    assert log == [
+        *[(0, s) for s in ("wait", "waited", "count", "set")],
+        *[(1, s) for s in ("wait", "waited", "set")],
+        (0, "done"),
+    ]
+    log.clear()
+    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+        with layers.forward_scope():
+            pass
+    assert log == []
+
+
+@pytest.mark.cpu_only
+def test_a_release_that_raised_is_not_issued_again(no_route):
+    """A target's own `release` whose hand-back raised: the scope does not issue the hand-back
+    a second time -- which the balancer would refuse with an error of its own -- but says the
+    hand-back failed, and later scopes are refused."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(EplbLayer(_FailingLayer(True, log=log, name=0, fail="set"), _slots()))
+    with pytest.raises(RuntimeError, match="failed earlier in this forward") as raised:
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=True)
+            layer.release()
+    assert "set failed" in str(raised.value.__context__)
+    assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set")]
+    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+        with layers.forward_scope():
+            pass
+
+
+@pytest.mark.cpu_only
+def test_nested_scopes_end_the_forward_once(no_route):
+    """The core's scope inside the shell's: only the outer one hands back and joins."""
+    layers, log = _layers(True)
+    (layer,) = layers
+    with layers.forward_scope():
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=True)
+        assert layers.in_scope and (0, "set") not in log
+    assert log[-2:] == [(0, "set"), (0, "done")]
+
+
+@pytest.mark.cpu_only
+def test_layers_go_with_their_registry_without_a_cycle_collection():
+    """A layer refers to its registry weakly: once the model drops the registry, the layers
+    and their balancer handles go at once, not at some later cycle collection that would
+    tear a dead balancer's layers down in the middle of another one's work."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        layers, _ = _layers(True, True)
+        gone = [weakref.ref(layer) for layer in layers]
+        del layers
+        assert all(ref() is None for ref in gone)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.cpu_only
+def test_without_online_eplb_the_scope_does_nothing(no_route):
+    """Static EPLB: the layers only route, inside a scope or not."""
+    layers, log = _layers(False, False)
+    first, _second = layers
+    with layers.forward_scope():
+        assert not layers.in_scope
+        first.prepare()
+        _route(first, _ids([0, 1]), last=True)
+        first.release()
+    assert log == []
+
+
+@pytest.mark.cpu_only
+def test_rows_within_a_chunk():
+    tokens = ((0, 5), (8, 13), (16, 18))
+    assert rows_within(None, 0, 4) is None
+    assert rows_within(tokens, 0, 4) == ((0, 4),)
+    assert rows_within(tokens, 4, 12) == ((0, 1), (4, 8))
+    assert rows_within(tokens, 13, 16) == ()
+    assert rows_within(tokens, 12, 20) == ((0, 1), (4, 6))
+
+
+@pytest.mark.cpu_only
+def test_without_online_eplb_a_layer_only_routes(no_route):
+    """Static EPLB: no statistic, no hand-over, no host copies, no binding."""
+    layer = _Layer(online=False, load_expert_ids=range(8))
+    eplb = EplbLayer(layer, EplbSlots.without_eplb(8, 2, 0))
+    weight = nn.Parameter(torch.arange(8.0).reshape(4, 2), requires_grad=False)
+    before = weight.data_ptr()
+    _route(eplb, _ids([0, 1]), last=True)
+    eplb.close()
+    eplb.share_experts({"w": weight}, lambda name, expert: pytest.fail("read an expert"))
+    eplb.bind_slots({"w": weight})
+    assert layer.calls == [] and layer.slots == {} and eplb.host_experts == ()
+    assert weight.data_ptr() == before
+    assert not layer.host_tensor_sharer.method_calls
+
+
+@pytest.mark.cpu_only
+def test_host_copies_are_this_ranks_share_of_the_experts():
+    """Each name: this rank's share of the experts handed over in the slot layout, every
+    other expert announced with a slot's shape and dtype; then the layer's copies go to
+    shared memory, once."""
+    eplb, layer = _online(load_expert_ids=(2, 3))
+    slot_weights = {"w": torch.zeros(4, 3, 2, dtype=torch.uint8), "s": torch.zeros(4)}
+    read = []
+
+    def expert_weight(name, expert):
+        read.append((name, expert))
+        return torch.full((3, 2), expert, dtype=torch.uint8) if name == "w" else torch.tensor(1.0)
+
+    eplb.share_experts(slot_weights, expert_weight)
+    assert eplb.host_experts == (2, 3)
+    assert read == [("w", 2), ("w", 3), ("s", 2), ("s", 3)]
+    calls = layer.host_tensor_sharer.method_calls
+    shared = [c.args[:2] for c in calls if c[0] == "share_host_tensor_with_shape"]
+    announced = [c.args for c in calls if c[0] == "pre_register_host_tensor_with_shape"]
+    assert shared == [(2, "w"), (3, "w"), (2, "s"), (3, "s")]
+    assert [a[:2] for a in announced] == [
+        (e, n) for n in ("w", "s") for e in range(8) if e not in (2, 3)
+    ]
+    assert {(a[1], a[2], tuple(a[3])) for a in announced} == {
+        ("w", torch.uint8, (3, 2)),
+        ("s", torch.float32, ()),
+    }
+    assert calls[-1][0] == "finalize_layer_weights"
+    assert [c[0] for c in calls].count("finalize_layer_weights") == 1
+
+
+@pytest.mark.cpu_only
+def test_a_copy_unlike_a_slot_is_refused():
+    eplb, _ = _online(load_expert_ids=(0,))
+    with pytest.raises(AssertionError, match="a slot is"):
+        eplb.share_experts({"w": torch.zeros(4, 3)}, lambda name, expert: torch.zeros(2))
+
+
+@pytest.mark.cpu_only
+def test_binding_moves_every_slot_weight_and_registers_each_slot():
+    """A parameter keeps its identity and takes the new storage; a plain tensor moves in
+    place; each slot is registered as a view of the new storage."""
+    eplb, layer = _online()
+    param = nn.Parameter(torch.arange(24.0).reshape(4, 6), requires_grad=False)
+    scale = torch.arange(4.0)
+    old = param.data_ptr(), scale.data_ptr()
+    eplb.bind_slots({"w": param, "s": scale})
+    assert (param.data_ptr(), scale.data_ptr()) != old
+    assert [c[1] for c in layer.calls] == [param.data_ptr(), scale.data_ptr()]
+    assert torch.equal(param, torch.arange(24.0).reshape(4, 6))
+    assert torch.equal(scale, torch.arange(4.0))
+    for local in range(4):
+        assert layer.slots[(local, "w")].data_ptr() == param[local].data_ptr()
+        assert layer.slots[(local, "s")].data_ptr() == scale[local].data_ptr()
+    assert len(layer.slots) == 8
+
+    # The loader may run a target's post-load hook twice: the slots stay as registered.
+    calls, ptrs = len(layer.calls), (param.data_ptr(), scale.data_ptr())
+    eplb.bind_slots({"w": param, "s": scale})
+    assert len(layer.calls) == calls and (param.data_ptr(), scale.data_ptr()) == ptrs
+    with pytest.raises(AssertionError, match="moved after the balancer registered them"):
+        eplb.bind_slots({"w": param, "s": torch.arange(4.0)})
+
+
 # --- the routing of one expert call (CPU) ---------------------------------------------------
+
+
+@pytest.mark.cpu_only
+def test_binding_a_view_of_a_larger_storage_is_refused():
+    """Binding gives the tensor bound new storage. A slice of a shared buffer would leave the
+    buffer's other views reading the old copy after a move, so each slot weight has to own its
+    whole storage."""
+    eplb, layer = _online()
+    shared = torch.zeros(8, 3)
+    with pytest.raises(AssertionError, match="storage"):
+        eplb.bind_slots({"w": shared[:4]})
+    assert layer.slots == {} and not layer.calls
 
 
 @pytest.mark.cpu_only
@@ -399,3 +943,129 @@ def test_slot_windows_sum_to_the_layer() -> None:
         )
     summed = sum(p.float() for p in parts).to(torch.bfloat16)
     _assert_moe_close(summed, want)
+
+
+# --- a real online balancer moves experts into slots (GPU) -----------------------------------
+
+
+@requires_host_accessible
+def test_an_online_balancer_moves_experts_into_slots() -> None:
+    """Rank 0 of two under online EPLB, through `EplbLayer` alone: host copies, binding, one
+    forward over two calls -- the first one's tokens all pick experts 6 and 7, the second
+    one's 2 and 3 -- whose statistic `close` completes, then a forward without updates,
+    which waits for the move.
+
+    The default placement holds 6 and 7 only on rank 1, and 2 and 3 only on rank 0. The
+    spare slots replicate experts of both calls -- a statistic that dropped either call, or
+    kept only the last, would replicate only one pair -- rank 0 holds some of the replicas
+    of 6 and 7, every one of its slots holds exactly the host copy of the expert the
+    balancer placed there -- the bytes and the scalar -- and the route sends each id to a
+    slot that holds it.
+    """
+    experts, ep_size, top_k = 8, 2, 2
+    config = MoeLoadBalancerConfig(num_slots=12, layer_updates_per_iter=1)
+    slots = EplbSlots.from_config(config, 3, experts, ep_size, 0)
+
+    def expert_weight(name: str, expert: int) -> torch.Tensor:
+        if name == "w":
+            return torch.full((4, 16), 10 + expert, dtype=torch.uint8, device="cuda")
+        return torch.tensor(0.5 + expert, dtype=torch.float32, device="cuda")
+
+    weights = {
+        "w": torch.stack([expert_weight("w", e) for e in slots.slot_experts]).contiguous(),
+        "s": torch.stack([expert_weight("s", e) for e in slots.slot_experts]).contiguous(),
+    }
+    balancer = MoeLoadBalancer(0, ep_size, 1, shared_memory_base_name=f"mv2_eplb_{os.getpid()}")
+    try:
+        with balancer:
+            eplb = EplbLayer.register(slots, top_k)
+        assert eplb.online and eplb.host_experts == tuple(range(experts))
+        eplb.share_experts(weights, expert_weight)
+        eplb.bind_slots(weights)
+        balancer.register_weight_slots_after_to_cuda()
+        balancer.finalize_model()
+
+        hot = torch.tensor([[6, 7]] * 40 + [[2, 3]] * 24, dtype=torch.int32, device="cuda")
+        for updates in (True, False):
+            balancer.set_iter_info(enable_statistic=True, enable_update_weights=updates)
+            with MoeLoadBalancerIterContext(balancer):
+                # Hand the layer back even when a call fails, or shutting the balancer down
+                # waits for it forever.
+                try:
+                    if updates:
+                        _route(eplb, hot[:40])
+                        _route(eplb, hot[40:])
+                    else:
+                        routed = _route(eplb, hot, last=True)
+                finally:
+                    eplb.close()
+        torch.cuda.synchronize()
+
+        placement = eplb.balancer_layer.get_old_rank_expert_ids()
+        mine = list(placement[0])
+        held = sum(placement, [])
+        replicated = {e for e in held if held.count(e) > 1}
+        assert replicated & {6, 7} and replicated & {2, 3}, placement
+        assert {6, 7} & set(mine), placement
+        for local, expert in enumerate(mine):
+            assert torch.equal(weights["w"][local], expert_weight("w", expert)), (local, expert)
+            assert torch.equal(weights["s"][local], expert_weight("s", expert)), (local, expert)
+        slot_expert = torch.tensor(sum(placement, []), dtype=torch.int32, device="cuda")
+        assert torch.equal(slot_expert[routed.long()], hot)
+    finally:
+        balancer.shutdown()
+
+
+@requires_host_accessible
+def test_scoped_layers_on_one_stream_move_experts_under_multi_stream() -> None:
+    """Two layers registered through `EplbLayers` share one balancer stream. Under multi-stream
+    -- as in a captured forward -- each forward runs in a scope: the first layer prepares before
+    its router stand-in, routes and releases; the second only routes, and the scope hands it
+    back. The waits and hand-backs run on the shared stream and the forward's joins once at
+    the scope's end; both layers' hot experts still move, and nothing waits forever."""
+    experts, ep_size, top_k = 8, 2, 2
+    config = MoeLoadBalancerConfig(num_slots=12, layer_updates_per_iter=2)
+    slots = [EplbSlots.from_config(config, i, experts, ep_size, 0) for i in (3, 4)]
+
+    def expert_weight(name: str, expert: int) -> torch.Tensor:
+        return torch.full((4, 16), 10 + expert, dtype=torch.uint8, device="cuda")
+
+    weights = [
+        {"w": torch.stack([expert_weight("w", e) for e in s.slot_experts]).contiguous()}
+        for s in slots
+    ]
+    balancer = MoeLoadBalancer(0, ep_size, 2, shared_memory_base_name=f"mv2_scope_{os.getpid()}")
+    try:
+        layers = EplbLayers()
+        with balancer:
+            first, second = (layers.register(s, top_k) for s in slots)
+        stream = first.balancer_layer.aux_stream
+        assert stream is not None and second.balancer_layer.aux_stream is stream
+        for eplb, w in zip((first, second), weights):
+            eplb.share_experts(w, expert_weight)
+            eplb.bind_slots(w)
+        balancer.register_weight_slots_after_to_cuda()
+        balancer.finalize_model()
+
+        hot = torch.tensor([[6, 7]] * 64, dtype=torch.int32, device="cuda")
+        routed = {}
+        for updates in (True, False):
+            balancer.set_iter_info(enable_statistic=True, enable_update_weights=updates)
+            with MoeLoadBalancerIterContext(balancer), with_multi_stream(True):
+                with layers.forward_scope():
+                    first.prepare()
+                    torch.cuda._sleep(1000)  # the router's work, which hides the wait
+                    routed[0] = _route(first, hot, last=True)
+                    first.release()
+                    routed[1] = _route(second, hot, last=True)
+        torch.cuda.synchronize()
+
+        for i, (eplb, w) in enumerate(zip((first, second), weights)):
+            placement = eplb.balancer_layer.get_old_rank_expert_ids()
+            assert {6, 7} & set(placement[0]), (i, placement)
+            for local, expert in enumerate(placement[0]):
+                assert torch.equal(w["w"][local], expert_weight("w", expert)), (i, local, expert)
+            slot_expert = torch.tensor(sum(placement, []), dtype=torch.int32, device="cuda")
+            assert torch.equal(slot_expert[routed[i].long()], hot), i
+    finally:
+        balancer.shutdown()

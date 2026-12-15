@@ -28,8 +28,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <regex>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/packageLocation.h"
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
 
 #include "cubin/kernelMetaInfo.h"
@@ -188,6 +190,7 @@ public:
         , mNumEltsPerSageAttnBlkP(numEltsPerSageAttnBlkP)
         , mNumEltsPerSageAttnBlkV(numEltsPerSageAttnBlkV)
     {
+        suppressTrtllmGenVerboseLogging();
     }
 
     void loadKernels()
@@ -325,14 +328,33 @@ public:
         {
             return true;
         }
-        // Dynamic sparse MLA uses cubin as a compiler issue in NVRTC path.
-        // This constraint can be removed when CUDA version upgrades to 13.2 or later.
-        if (isDynamicTokenSparse(options.mSparseType))
-        {
-            return false;
-        }
         return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
             && options.mDtypeKv != tg::Dtype::E2m1;
+    }
+
+    // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
+    // lowers the __launch_bounds__ and __block_size__ attributes of the cluster-size-1 variants to both .maxntid and
+    // .reqntid, which ptxas rejects. Returns why the loaded NVRTC cannot compile the kernel for these options, or
+    // nothing if it can.
+    static std::optional<std::string> nvrtcUnsupportedReason(FmhaOptions const& options)
+    {
+        constexpr int kMinNvrtcVersionForDynamicSparse = 13010;
+        if (!isDynamicTokenSparse(options.mSparseType))
+        {
+            return std::nullopt;
+        }
+        static int const nvrtcVersion = tg::CudaRunner::getNvRtcVersion();
+        if (nvrtcVersion >= kMinNvrtcVersionForDynamicSparse)
+        {
+            return std::nullopt;
+        }
+        std::string const prefix = "TRTLLM-Gen dynamic sparse MLA kernels require NVRTC 13.1 or later, but ";
+        if (nvrtcVersion == 0)
+        {
+            return prefix + "NVRTC could not be loaded or its version could not be queried.";
+        }
+        return prefix + "the loaded NVRTC version is " + std::to_string(nvrtcVersion / 1000) + "."
+            + std::to_string((nvrtcVersion % 1000) / 10) + ".";
     }
 
     std::pair<bool, std::string> checkIfKernelExist(RunnerParams const& params) const
@@ -370,6 +392,10 @@ public:
 
         if (usesNvrtc(params, options))
         {
+            if (auto const reason = nvrtcUnsupportedReason(options))
+            {
+                return std::make_pair(false, *reason);
+            }
             // For the NVRTC path, we return supported as long as autotuner successfully selected a kernel config.
             return std::make_pair(true, "NVRTC path is supported");
         }
@@ -499,7 +525,7 @@ private:
             // Compile exactly what run() compiles (same target arch), so the warmed kernel is the one run() hits.
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            mFmhaInterface.generateAndCompileKernel(fmhaConfig);
+            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -705,12 +731,19 @@ public:
         setFmhaData(params, options, fmhaData);
         fmha::checkSkipCorrThreshold(options, fmhaData.mMetaData.skipCorrThreshold);
 
+        // WAR for unit-scale kernels. Clear the device scale so the separate reduction uses 1.
+        if (options.mSkipsSoftmaxScale)
+        {
+            fmhaData.mScales.scaleSoftmaxLog2D = nullptr;
+            fmhaData.mScales.softmaxScale = 1.0F;
+        }
+
         if (usesNvrtc(params, options))
         {
             // nvrtc path - uses mFmhaInterface member for kernel caching
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            mFmhaInterface.generateAndCompileKernel(fmhaConfig);
+            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -721,7 +754,7 @@ public:
                     "batchSize=%d, maxSeqLenQ=%d, maxSeqLenKv=%d. This could affect performance measurement.",
                     compileElapsedMs, kernelName.c_str(), params.mBatchSize, params.mMaxSeqLenQ, params.mMaxSeqLenKv);
             }
-            mFmhaInterface.run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
+            getFmhaInterface().run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
         }
         else
         {
@@ -807,6 +840,8 @@ private:
     // The NVRTC config for the selected options; shared by run() and warmupOneKernel() so both produce the same kernel.
     FmhaConfig makeNvrtcConfig(FmhaOptions const& options, int32_t ctaDim, tg::CudaRunner::Grid const& grid) const
     {
+        auto const unsupportedReason = nvrtcUnsupportedReason(options);
+        TLLM_CHECK_WITH_INFO(!unsupportedReason.has_value(), "%s", unsupportedReason.value_or("").c_str());
         FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
         FmhaConfig fmhaConfig;
         fmhaConfig.mOptions = nvrtcOptions;
@@ -1126,135 +1161,43 @@ private:
 
     std::string const& getExecPath() const
     {
-        static std::string execPathStr;
-        if (execPathStr.empty())
-        {
-            // Get build directory relative path from CMake macro
-            // This is the relative path from project root to build directory
-            std::string buildRelPath = "cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha";
+        static constexpr std::string_view kDefaultBuildRelPath = "cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha";
 #ifdef TRTLLM_FMHA_BUILD_DIR
-            // Try to extract relative path from absolute path
-            // TRTLLM_FMHA_BUILD_DIR is the absolute build directory path
-            std::string buildAbsDir = TRTLLM_FMHA_BUILD_DIR;
-            // Extract relative path by finding "cpp/build" in the absolute path
-            size_t pos = buildAbsDir.find("cpp/build");
-            if (pos != std::string::npos)
-            {
-                buildRelPath = buildAbsDir.substr(pos);
-            }
-#endif
-
-            // Always use pip show to find installation location at runtime
-            char const* cmd = "pip show tensorrt_llm 2>/dev/null";
-
-            // Buffer to store the output
-            std::array<char, 128> buffer;
-            std::string result;
-            // Open pipe to command
-#ifdef _MSC_VER
-            FILE* pipe = _popen(cmd, "r");
+        static constexpr std::string_view kBuildAbsDir = TRTLLM_FMHA_BUILD_DIR;
+        static constexpr std::size_t kPos = kBuildAbsDir.find("cpp/build");
+        static constexpr std::string_view kBuildRelPath
+            = (kPos != std::string_view::npos) ? kBuildAbsDir.substr(kPos) : kDefaultBuildRelPath;
 #else
-            FILE* pipe = popen(cmd, "r");
+        static constexpr std::string_view kBuildAbsDir{};
+        static constexpr std::string_view kBuildRelPath = kDefaultBuildRelPath;
 #endif
-            if (pipe)
+        return tensorrt_llm::common::getFmhaExecPath(kBuildRelPath, kBuildAbsDir);
+    }
+
+    static void suppressTrtllmGenVerboseLogging()
+    {
+        static std::once_flag sOnce;
+        std::call_once(sOnce,
+            []()
             {
-                // Read the output
-                while (fgets(buffer.data(), buffer.size(), pipe) != nullptr)
-                {
-                    result += buffer.data();
-                }
-// Close the pipe
-#ifdef _MSC_VER
-                _pclose(pipe);
-#else
-                pclose(pipe);
-#endif
-                // Parse the location using regex
-                // `pip show tensorrt_llm` will output something like:
-                // Location: /usr/local/lib/python3.12/dist-packages
-                // Editable project location: /code
-                std::regex locationRegex("(Location|Editable project location): (.+)");
-                // Find all matches
-                auto match_begin = std::sregex_iterator(result.begin(), result.end(), locationRegex);
-                auto match_end = std::sregex_iterator();
+                // GenLog in libTrtLlmGen.a defaults to INFO verbosity; silence per-call
+                // FmhaAutoTuner selection messages on cubin paths without resolving NVRTC headers.
+                FmhaInterface interface("/", /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/false);
+                interface.setVerbose(false);
+            });
+    }
 
-                // Get the number of matches
-                auto match_count = std::distance(match_begin, match_end);
-
-                if (match_count > 0)
-                {
-                    std::string location;
-                    bool foundEditable = false;
-
-                    // First, try to find "Editable project location" (preferred)
-                    for (auto it = match_begin; it != match_end; ++it)
-                    {
-                        std::string matchType = it->str(1);
-                        if (matchType == "Editable project location")
-                        {
-                            location = it->str(2);
-                            foundEditable = true;
-                            break;
-                        }
-                    }
-
-                    // If not found, use "Location" as fallback
-                    if (!foundEditable)
-                    {
-                        for (auto it = match_begin; it != match_end; ++it)
-                        {
-                            std::string matchType = it->str(1);
-                            if (matchType == "Location")
-                            {
-                                location = it->str(2);
-                                break;
-                            }
-                        }
-                    }
-
-                    // If still not found, use the last match as fallback
-                    if (location.empty())
-                    {
-                        TLLM_LOG_WARNING("No location found, using the last match as fallback.");
-                        auto last_match_iter = match_begin;
-                        std::advance(last_match_iter, match_count - 1);
-                        location = last_match_iter->str(2);
-                    }
-
-                    // Trim whitespace
-                    location.erase(location.find_last_not_of(" \n\r\t") + 1);
-
-                    // Build the exec path: try candidate paths in order of priority.
-                    std::vector<std::filesystem::path> candidatePaths;
-                    if (foundEditable)
-                    {
-                        candidatePaths.push_back(std::filesystem::path(location) / buildRelPath);
-                    }
-                    auto fmhaIncludeSuffix
-                        = std::filesystem::path("tensorrt_llm") / "include" / "trtllm_gen_kernels" / "fmha";
-                    candidatePaths.push_back(std::filesystem::path(location) / fmhaIncludeSuffix);
-
-                    bool pathFound = false;
-                    for (auto const& candidate : candidatePaths)
-                    {
-                        if (std::filesystem::exists(candidate))
-                        {
-                            execPathStr = (candidate / "numb").string();
-                            pathFound = true;
-                            break;
-                        }
-                    }
-                    TLLM_CHECK_WITH_INFO(pathFound,
-                        "FMHA NVRTC kernel headers not found in any candidate path. "
-                        "FMHA JIT compilation may fail. Please check the installation of TensorRT-LLM.");
-                }
-            }
-            else
+    FmhaInterface& getFmhaInterface() const
+    {
+        std::call_once(mFmhaInterfaceOnce,
+            [this]()
             {
-                TLLM_LOG_WARNING("Failed to find TensorRT-LLM installation, NVRTC FMHA path will be unavailable.");
-            }
-        }
-        return execPathStr;
+                mFmhaInterface.emplace(std::filesystem::path(getExecPath()).parent_path().string(),
+                    /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/tensorrt_llm::common::getIntEnv("TRTLLM_TG_JIT_CACHE_ENABLE").value_or(1) != 0);
+            });
+        return *mFmhaInterface;
     }
 
     // Prepare pointers for TMA descriptors.
@@ -1787,7 +1730,8 @@ private:
     std::map<std::pair<uint64_t, int>, KernelInfo> mStageKvFunctions;
     std::once_flag mStageKvLoaded;
 
-    FmhaInterface mFmhaInterface{false, 1};
+    mutable std::once_flag mFmhaInterfaceOnce;
+    mutable std::optional<FmhaInterface> mFmhaInterface;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

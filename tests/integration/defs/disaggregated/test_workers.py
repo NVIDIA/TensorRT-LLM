@@ -35,7 +35,7 @@ from disagg_test_utils import (HEARTBEAT_INTERVAL, INACTIVE_TIMEOUT,
 from transformers import AutoTokenizer
 
 from tensorrt_llm import logger
-from tensorrt_llm.llmapi.disagg_utils import get_global_disagg_request_id
+from tensorrt_llm.disaggregated_params import get_global_disagg_request_id
 from tensorrt_llm.serve.disagg_auth import build_internal_disagg_auth_headers
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
 from tensorrt_llm.serve.openai_protocol import (CompletionRequest,
@@ -693,7 +693,6 @@ def background_workers(llm_venv, config_file: str):
         terminate(*ctx_workers, *gen_workers, disagg_server)
 
 
-@pytest.mark.skip(reason="https://nvbugs/5372970")
 def test_workers_conditional_disaggregation(disaggregated_test_root,
                                             disaggregated_example_root,
                                             llm_venv):

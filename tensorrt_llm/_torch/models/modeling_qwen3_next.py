@@ -1678,8 +1678,6 @@ class Qwen3NextAttention(Qwen3Attention):
                          attn_output_gate=True,
                          use_gemma_rms_norm=True,
                          use_gqa_decode_fmha=decode_kernels,
-                         cache_context_plan=decode_kernels
-                         and not model_config.mapping.enable_attention_dp,
                          fp8_output_gate=prefill_kernels,
                          context_fmha_head_dim_per_stage_kv=stage_kv_head_dim,
                          context_last_rows_only=context_last_rows_only)
@@ -2311,6 +2309,8 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
                                                        Qwen3NextConfig]):
     # load_weights below only pre-processes the dict and delegates to the
     # generic loader, which tolerates a torch.compile wrapper in the tree.
+    supports_prompt_embeds = True
+
     load_weights_strips_compile_wrapper = True
     model_specific_llm_args = frozenset(
         {"replicate_embedding", "mnnvl_allreduce_fp8_payload"})
@@ -2431,9 +2431,8 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
         """Use the Python transceiver for hybrid-state transfers."""
         return "PYTHON"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
@@ -2445,6 +2444,13 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
                                       quant_config=quant_config)
         return recurrent_state_spec_from_mamba_params(params,
                                                       conv_sections="q_k_v")
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the cache manager that holds the GDN state."""
+        from ..modules.fla.cache_manager import Qwen35HybridCacheManager
+
+        return Qwen35HybridCacheManager
 
     def load_weights(self,
                      weights: dict,

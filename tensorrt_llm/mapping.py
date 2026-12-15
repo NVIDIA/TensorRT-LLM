@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
-from typing import List
+from typing import TYPE_CHECKING, List
 
 import torch
 from strenum import StrEnum
@@ -587,6 +587,8 @@ class Mapping(MappingBase):
     - [3, 7]
     """
 
+    moe_ep_group: list[int]
+
     def __new__(cls, *args, **kwargs):
         if mpi_disabled():
             return super().__new__(DeviceMeshTopology)
@@ -687,12 +689,31 @@ class Mapping(MappingBase):
                        pp_size=self.world_size // tp_size,
                        enable_attention_dp=enable_attention_dp)
 
+    if TYPE_CHECKING:
+        # Both concrete topologies provide these rank groups.
+        @property
+        def tp_group(self) -> list[int]:
+            ...
+
+        @property
+        def pp_group(self) -> list[int]:
+            ...
+
+        @property
+        def cp_group(self) -> list[int]:
+            ...
+
+        @property
+        def moe_tp_group(self) -> list[int]:
+            ...
+
+        @property
+        def moe_ep_group(self) -> list[int]:
+            ...
+
     # DeviceMesh specific methods
     @property
     def tp_group_pg(self) -> ProcessGroup:
-        tp_group_pg = getattr(self, "_tp_group_pg", None)
-        if tp_group_pg is not None:
-            return tp_group_pg
         raise NotImplementedError("tp_group_pg is not implemented.")
 
     @property

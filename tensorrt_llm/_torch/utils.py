@@ -8,7 +8,7 @@ import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, auto
 from typing import Dict, List, Optional
 
 import torch
@@ -23,30 +23,41 @@ from tensorrt_llm.quantization.utils import fp4_utils
 is_torch_compiling_flag = False
 is_piecewise_running_flag = False
 
-aux_stream_name_list = [
-    'Attention',
-    'MoeShared',
-    'MoeChunkingOverlap',
-    'MoeBalancer',
-    'MoeOutputMemset',
-    'MoeFc2Alpha',
-    'EngramPrecompute',
-    'MlaIndexer',
-    'MlaIndexerAux',
-    'MlaCompressor',
-    'MoeSharedGate',
-    'MoeExpertPrefetch',
-    'MhcCoefficients',
-]
-AuxStreamType = Enum(
-    'AuxStreamType',
-    aux_stream_name_list,
-)
-EventType = Enum(
-    'EventType',
-    ['Main', *aux_stream_name_list],
-    start=0,
-)
+
+class AuxStreamType(Enum):
+    Attention = auto()
+    MoeShared = auto()
+    MoeChunkingOverlap = auto()
+    MoeBalancer = auto()
+    MoeOutputMemset = auto()
+    MoeFc2Alpha = auto()
+    EngramPrecompute = auto()
+    MlaIndexer = auto()
+    MlaIndexerAux = auto()
+    MlaCompressor = auto()
+    MoeSharedGate = auto()
+    MoeExpertPrefetch = auto()
+    MhcCoefficients = auto()
+
+
+aux_stream_name_list = list(AuxStreamType.__members__)
+
+
+class EventType(Enum):
+    Main = 0
+    Attention = AuxStreamType.Attention.value
+    MoeShared = AuxStreamType.MoeShared.value
+    MoeChunkingOverlap = AuxStreamType.MoeChunkingOverlap.value
+    MoeBalancer = AuxStreamType.MoeBalancer.value
+    MoeOutputMemset = AuxStreamType.MoeOutputMemset.value
+    MoeFc2Alpha = AuxStreamType.MoeFc2Alpha.value
+    EngramPrecompute = AuxStreamType.EngramPrecompute.value
+    MlaIndexer = AuxStreamType.MlaIndexer.value
+    MlaIndexerAux = AuxStreamType.MlaIndexerAux.value
+    MlaCompressor = AuxStreamType.MlaCompressor.value
+    MoeSharedGate = AuxStreamType.MoeSharedGate.value
+    MoeExpertPrefetch = AuxStreamType.MoeExpertPrefetch.value
+    MhcCoefficients = AuxStreamType.MhcCoefficients.value
 
 
 def is_gdn_replay_enabled() -> bool:
@@ -182,6 +193,16 @@ _model_extra_attrs = threading.local()
 
 def get_model_extra_attrs():
     return getattr(_model_extra_attrs, 'attrs', None)
+
+
+MOE_TRIM_GRAPH_PADDING = os.environ.get("TLLM_MOE_TRIM_GRAPH_PADDING",
+                                        "1") == "1"
+
+
+def get_moe_graph_padding() -> Optional[torch.Tensor]:
+    """Return the live device padding mask shared by BCG MoE layers."""
+    attrs = get_model_extra_attrs()
+    return attrs.get("moe_graph_padding") if attrs is not None else None
 
 
 def is_nvfp4_marlin_supported_sm(sm_version: int | None = None) -> bool:
@@ -622,8 +643,8 @@ def get_device_uuid(device_idx: int) -> str:
     """Get the UUID of a CUDA device using torch cuda api"""
 
     property = torch.cuda.get_device_properties(device_idx)
-    uuid = "GPU-" + str(property.uuid)
-    return uuid
+    uuid = str(property.uuid)
+    return uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid
 
 
 def maybe_compile(func=None, **compile_kwargs):

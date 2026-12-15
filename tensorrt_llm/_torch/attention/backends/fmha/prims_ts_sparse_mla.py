@@ -68,6 +68,7 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_v
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
@@ -140,7 +141,7 @@ def _plan_kernel_variants(
     seen = set()
     for rows in sorted(sizes, key=lambda r: (sizes[r], r), reverse=True):
         wrapper.plan(device, rows, heads, compile=False, **plan_kwargs)
-        spec = wrapper._state["compile_spec"]
+        spec = wrapper.state["compile_spec"]
         if spec in seen:
             continue
         seen.add(spec)
@@ -186,6 +187,7 @@ class _SparsePlan:
     wrapper: "BatchSparseMLADecodePagedTSWrapper"
 
 
+@fmha_lib("prims_ts_sparse_mla")
 class PrimsTSSparseMlaFmha(Fmha):
     """DeepSeek-V4 generation-phase sparse MLA on the PrimTS Blackwell kernels."""
 

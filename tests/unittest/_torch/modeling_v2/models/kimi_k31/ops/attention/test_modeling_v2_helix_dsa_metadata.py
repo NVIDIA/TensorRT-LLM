@@ -4,7 +4,8 @@
 Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K).
 
 CPU: the rank-local lengths under Helix, in the indexer K-cache table and in every length-taking preparation step;
-the token-sparse view; the decode Top-K's Helix bounds and CP merge.
+the token-sparse view; the decode Top-K's Helix bounds and CP merge; which deployments and steps the key-sharded
+decode Top-K serves.
 """
 
 from types import SimpleNamespace
@@ -257,3 +258,96 @@ def test_decode_top_k_merges_over_the_cp_ranks(monkeypatch, bounded):
     assert torch.equal(out, _merge_reference(scores, expected_local, other, 0))
     assert gathered["shape"] == (1, rows, k)
     assert torch.equal(kept["rows"], out)
+
+
+# --- the key-sharded decode Top-K's decisions ---
+
+#: A deployment and a step the key-sharded decode Top-K serves: CP 4 with the exchange over MNNVL, FP8 index keys on
+#: 64-token pages; 5 requests of 6-row verify windows with per-token bounds, behind 3 context rows.
+_KEY_SHARD = dict(
+    cp_size=4,
+    tp_size=1,
+    enable_attention_dp=False,
+    cp_config={"use_nccl_for_alltoall": False},
+    use_fp4=False,
+    enable_helix=True,
+    use_cute_dsl_paged_mqa_logits=True,
+    _indexer_compress_ratio=1,
+    _tokens_per_block=64,
+    num_generations=5,
+    num_tokens=33,
+    is_ragged_verify=False,
+    indexer_schedule_stale=False,
+    _helix_spec_tokens_valid=True,
+)
+
+
+def _key_shard_decided(**changes):
+    """The metadata of ``_KEY_SHARD`` with ``changes``, after the deployment's decision (made in ``__post_init__``)
+    and the step's (made in ``on_update_kv_lens``)."""
+    attrs = {**_KEY_SHARD, **changes}
+    mapping = SimpleNamespace(
+        **{k: attrs.pop(k) for k in ("cp_size", "tp_size", "enable_attention_dp", "cp_config")}
+    )
+    md = bare(
+        K31HelixDSAMetadata,
+        mapping=mapping,
+        kv_cache_manager=SimpleNamespace(use_fp4=attrs.pop("use_fp4")),
+        num_ctx_tokens=3,
+        helix_kv_bounds=torch.zeros(64, dtype=torch.int32),
+        **attrs,
+    )
+    md._helix_key_shard_served = helix._helix_key_shard_served(md)
+    md.helix_key_shard_next_n = helix._helix_key_shard_next_n(md)
+    return md
+
+
+@cpu_only
+def test_key_shard_serves_even_generation_rows_of_its_deployment():
+    md = _key_shard_decided()
+    assert md._helix_key_shard_served and md.helix_key_shard_next_n == 6
+    # A window wider than the logits tile fixed with the hook stays with the all-gather merge.
+    assert helix._helix_key_shard_top_k(None, 5, md, None, None, None, 3, 30) is False
+    # A plain decode step: one row per request, no per-token bounds.
+    plain = _key_shard_decided(num_tokens=8, _helix_spec_tokens_valid=False)
+    assert plain.helix_key_shard_next_n == 1
+
+
+@cpu_only
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(enable_helix=False),
+        dict(cp_size=3),
+        dict(tp_size=2),
+        dict(enable_attention_dp=True),
+        dict(cp_config={}),  # the CP exchange over NCCL, the default
+        dict(use_fp4=True),
+        dict(use_cute_dsl_paged_mqa_logits=False),
+        dict(_indexer_compress_ratio=4),
+        dict(_tokens_per_block=32),
+    ],
+    ids=lambda change: next(iter(change)),
+)
+def test_key_shard_is_not_served_to_other_deployments(change):
+    md = _key_shard_decided(**change)
+    assert not md._helix_key_shard_served and md.helix_key_shard_next_n == 0
+
+
+@cpu_only
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(is_ragged_verify=True),
+        dict(num_tokens=32),  # 29 generation rows over 5 requests
+        dict(indexer_schedule_stale=True),
+        dict(_helix_spec_tokens_valid=False),  # verify windows without per-token bounds
+        dict(num_generations=0),
+    ],
+    ids=lambda change: next(iter(change)),
+)
+def test_key_shard_leaves_other_steps_to_the_all_gather_merge(change):
+    md = _key_shard_decided(**change)
+    assert md._helix_key_shard_served and md.helix_key_shard_next_n == 0
+    # The engine's decode branch then fills the rows; the hook touches nothing.
+    assert helix._helix_key_shard_top_k(None, 8, md, None, None, None, 3, 30) is False

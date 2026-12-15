@@ -75,6 +75,13 @@ from cutlass.pipeline import (
 from cutlass.pipeline.sm90 import MbarrierArray
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from ..cutedsl_megamoe.helpers.cluster_pipeline import (
+    consumer_release_cluster,
+    consumer_wait_cluster,
+    producer_acquire_cluster,
+    producer_tail_cluster,
+)
+
 # Packaged as an intra-package module in TensorRT-LLM.
 from . import manual_mma_128dp_mxfp8 as manual_mma_128dp
 
@@ -2758,8 +2765,11 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     if cutlass.const_expr(self.use_l2_atomic_scheduler):
                         if cutlass.const_expr(self.use_cluster_scheduler_response):
                             if is_scheduler_leader_cta:
-                                fc1_scheduler_pipeline.producer_acquire(
-                                    fc1_scheduler_producer_state
+                                # Peers release the response slot at cluster scope:
+                                # acquire it at cluster scope before the next publish
+                                # overwrites it.
+                                producer_acquire_cluster(
+                                    fc1_scheduler_pipeline, fc1_scheduler_producer_state
                                 )
                                 fc1_tile_sched.publish_next_work(
                                     fc1_scheduler_pipeline.producer_get_barrier(
@@ -2767,9 +2777,16 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                     )
                                 )
                                 fc1_scheduler_producer_state.advance()
-                            fc1_scheduler_pipeline.consumer_wait(fc1_scheduler_consumer_state)
+                            # The leader's st.async releases at cluster scope:
+                            # acquire at cluster scope before reading the response,
+                            # and release the slot at cluster scope afterwards.
+                            consumer_wait_cluster(
+                                fc1_scheduler_pipeline, fc1_scheduler_consumer_state
+                            )
                             work_tile = fc1_tile_sched.get_published_work()
-                            fc1_scheduler_pipeline.consumer_release(fc1_scheduler_consumer_state)
+                            consumer_release_cluster(
+                                fc1_scheduler_pipeline, fc1_scheduler_consumer_state
+                            )
                             fc1_scheduler_consumer_state.advance()
                         else:
                             work_tile = fc1_tile_sched.claim_next_work_local()
@@ -2781,7 +2798,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 self.use_l2_atomic_scheduler and self.use_cluster_scheduler_response
             ):
                 if is_scheduler_leader_cta:
-                    fc1_scheduler_pipeline.producer_tail(fc1_scheduler_producer_state)
+                    producer_tail_cluster(fc1_scheduler_pipeline, fc1_scheduler_producer_state)
 
             # FC2 owns an independent work-ID stream. There is deliberately no
             # grid-wide phase fence: a fast cluster may start claiming FC2 as
@@ -2846,8 +2863,11 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     if cutlass.const_expr(self.use_l2_atomic_scheduler):
                         if cutlass.const_expr(self.use_cluster_scheduler_response):
                             if is_scheduler_leader_cta:
-                                fc2_scheduler_pipeline.producer_acquire(
-                                    fc2_scheduler_producer_state
+                                # Peers release the response slot at cluster scope:
+                                # acquire it at cluster scope before the next publish
+                                # overwrites it.
+                                producer_acquire_cluster(
+                                    fc2_scheduler_pipeline, fc2_scheduler_producer_state
                                 )
                                 fc2_tile_sched.publish_next_work(
                                     fc2_scheduler_pipeline.producer_get_barrier(
@@ -2855,9 +2875,16 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                     )
                                 )
                                 fc2_scheduler_producer_state.advance()
-                            fc2_scheduler_pipeline.consumer_wait(fc2_scheduler_consumer_state)
+                            # The leader's st.async releases at cluster scope:
+                            # acquire at cluster scope before reading the response,
+                            # and release the slot at cluster scope afterwards.
+                            consumer_wait_cluster(
+                                fc2_scheduler_pipeline, fc2_scheduler_consumer_state
+                            )
                             fc2_work_tile = fc2_tile_sched.get_published_work()
-                            fc2_scheduler_pipeline.consumer_release(fc2_scheduler_consumer_state)
+                            consumer_release_cluster(
+                                fc2_scheduler_pipeline, fc2_scheduler_consumer_state
+                            )
                             fc2_scheduler_consumer_state.advance()
                         else:
                             fc2_work_tile = fc2_tile_sched.claim_next_work_local()
@@ -2869,7 +2896,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 self.use_l2_atomic_scheduler and self.use_cluster_scheduler_response
             ):
                 if is_scheduler_leader_cta:
-                    fc2_scheduler_pipeline.producer_tail(fc2_scheduler_producer_state)
+                    producer_tail_cluster(fc2_scheduler_pipeline, fc2_scheduler_producer_state)
 
             tile_info_pipeline.producer_acquire(tile_info_producer_state)
             with cute.arch.elect_one():

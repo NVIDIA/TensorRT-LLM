@@ -9,7 +9,7 @@ import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 
@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _is_disagg_context_server,
     _mamba_effective_tp_size,
     _promote_intermediate_states,
+    _resolve_base_geometry_from_source,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
@@ -53,6 +54,7 @@ from .inforward_snapshot import InforwardSnapshotHost, InforwardSnapshots
 from .replay_region import REPLAY_STATE_REGION, GDNReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 MIN_REPLAY_HISTORY_SIZE = 16
@@ -1255,13 +1257,13 @@ def validate_gdn_layout(
 
 
 def _estimated_gdn_replay_state(
-    model_config, mapping: Mapping, **kwargs
+    model_config: ModelConfig, mapping: Mapping, **kwargs: Any
 ) -> tuple[GDNReplayState, MambaStateLayout] | None:
     """The replay state and layout a GDN manager built from these arguments declares."""
     spec_config = kwargs.get("spec_config")
     if spec_config is None or _is_disagg_context_server(kwargs.get("is_disagg", False)):
         return None
-    params, local_layers, _ = _get_local_mamba_cache_layout(
+    source, local_layers, _ = _get_local_mamba_cache_layout(
         model_config,
         mapping,
         spec_config=spec_config,
@@ -1270,38 +1272,30 @@ def _estimated_gdn_replay_state(
     )
     if not local_layers:
         return None
-    ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
-    use_replay, _ = _gdn_replay_gate(spec_config, ssm_cache_dtype)
+    geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="q_k_v")
+    if geometry.ssm_state_encoding is not None:
+        return None
+    use_replay, _ = _gdn_replay_gate(spec_config, geometry.ssm_state_dtype)
     if not use_replay:
         return None
-    tp_size = _mamba_effective_tp_size(mapping)
-    layer_ids = tuple(range(local_layers))
-    layout = MambaStateLayout(
-        layer_mask=(True,) * local_layers,
-        pp_layers=layer_ids,
-        mamba_pp_layers=layer_ids,
-        mapping=mapping,
-        conv_state_shape=(),
-        ssm_state_shape=(params.num_heads // tp_size, params.head_dim, params.state_size),
-        conv_state_dtype=params.dtype,
-        ssm_state_dtype=ssm_cache_dtype,
-        n_groups_per_rank=params.n_groups // tp_size,
-        max_batch_size=0,
-        state_index_capacity=0,
-        slot_capacity=None,
+    layout = geometry.to_estimation_layout(
+        local_layers,
+        mapping,
         spec_config=spec_config,
         conv_state_layout="q_k_v",
     )
     requested, reason = _flashinfer_ring_replay_reason(layout, spec_config, use_replay)
     if requested and reason is None:
         state = GDNReplayState(spec_config.tokens_per_gen_step, use_flashinfer_ring=True)
-    elif (
-        kwargs.get("gdn_mtp_replay", False)
-        and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None
-    ):
-        state = GDNMtpReplayState(spec_config.tokens_per_gen_step)
     else:
-        state = GDNReplayState(spec_config.tokens_per_gen_step)
+        gdn_mtp_replay = kwargs.get("gdn_mtp_replay")
+        if gdn_mtp_replay is None:
+            model = kwargs.get("model")
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if gdn_mtp_replay and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None:
+            state = GDNMtpReplayState(spec_config.tokens_per_gen_step)
+        else:
+            state = GDNReplayState(spec_config.tokens_per_gen_step)
     return state, layout
 
 
@@ -1348,22 +1342,32 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
     @override
     def __init__(
         self,
-        *args,
+        *,
         use_replay_state_update: bool | None = None,
-        gdn_fused_verify: bool = False,
-        gdn_mtp_replay: bool = False,
-        **kwargs,
+        gdn_fused_verify: bool | None = None,
+        gdn_mtp_replay: bool | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
+        **pool_args,
     ) -> None:
-        kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        pool_args.pop("mamba_ssm_stochastic_rounding", False)
+        if gdn_fused_verify is None:
+            gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        if gdn_mtp_replay is None:
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if model_config is not None:
+            # The manager tells its draft layers apart by the model's layer count.
+            pool_args.setdefault("pretrained_config", model_config.pretrained_config)
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         self._inforward_snapshots = InforwardSnapshots()
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(**pool_args)
 
     def get_replay_dummy_request_mask(self) -> torch.Tensor | None:
         """The batch-ordered dummy-request mask of the last state-index setup.
@@ -1576,6 +1580,32 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
         return isinstance(self._speculative_state, GDNMtpReplayState)
 
 
+def uses_gdn_fused_verify(model: torch.nn.Module) -> bool:
+    """Return whether a GDN layer of ``model`` verifies drafts with the fused kernels."""
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    return any(
+        module.fused_verify
+        for module in model.modules()
+        if isinstance(module, Qwen3NextGatedDeltaNet)
+    )
+
+
+def uses_gdn_mtp_replay(model: torch.nn.Module) -> bool:
+    """Whether ``model``'s GDN layers can verify drafts with the GDN MTP replay kernels.
+
+    They must be the PyTorch GDN mixer, and none may verify with the fused
+    kernels into an FP8 out_proj input (gdn_verify_tcgen05 / trtllm::gdn_verify),
+    which keep the cached replay history.
+    """
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    layers = [module for module in model.modules() if isinstance(module, Qwen3NextGatedDeltaNet)]
+    return bool(layers) and not any(
+        layer.fused_verify and layer.norm.fp8_scale is not None for layer in layers
+    )
+
+
 def get_gdn_cache_params(config, *, spec_config=None, quant_config=None):
     """Shared Qwen3.5/Qwen4 GDN geometry; attention and PLE stay model-owned."""
     from tensorrt_llm._torch.pyexecutor.config_utils import (
@@ -1609,4 +1639,6 @@ __all__ = [
     "select_gdn_replay_state",
     "validate_gdn_layout",
     "get_gdn_cache_params",
+    "uses_gdn_fused_verify",
+    "uses_gdn_mtp_replay",
 ]

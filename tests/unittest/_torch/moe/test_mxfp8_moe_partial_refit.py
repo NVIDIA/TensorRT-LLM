@@ -39,14 +39,14 @@ from typing import Dict
 
 import pytest
 import torch
-from _torch.moe.moe_test_utils import finalize_moe_refit, refit_moe_in_buckets
+from _torch.moe.moe_test_utils import (
+    finalize_moe_refit,
+    mxfp8_fused_fc12_skip_reason,
+    refit_moe_in_buckets,
+)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import getSMVersion
 
-from tensorrt_llm._torch.cute_dsl_utils import (
-    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
-    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
-)
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
@@ -84,17 +84,8 @@ BACKENDS = ["CUTLASS", "CUTEDSL"]
 def _skip_if_backend_unavailable(backend: str) -> None:
     if backend == "CUTLASS" and get_sm_version() not in (100, 103, 107):
         pytest.skip("CUTLASS MXFP8 MoE is limited to SM100/SM103/SM107 by can_implement")
-    if backend != "CUTEDSL":
-        return
-    sm = get_sm_version()
-    fused_fc12_ok = (sm == 107 and IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE) or (
-        sm in (100, 103) and IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE
-    )
-    if not fused_fc12_ok:
-        pytest.skip(
-            "CUTEDSL MXFP8 MoE requires Rubin (SM107) or Blackwell (SM100/SM103) "
-            "with a CuTe DSL build that supports the fused FC12 kernel"
-        )
+    if backend == "CUTEDSL" and (reason := mxfp8_fused_fc12_skip_reason()) is not None:
+        pytest.skip(reason)
 
 
 def _make_module(
@@ -510,4 +501,4 @@ def test_mxfp8_cutedsl_pre_reload_resets_interleave_state_of_rebuilt_fc1(
     MXFP8CuteDslFusedMoEMethod.__new__(MXFP8CuteDslFusedMoEMethod).pre_reload_weights(module)
 
     slots = module._cute_dsl_mxfp8_w3_w1_scale_interleaved
-    assert (not slots) is cleared, slots
+    assert slots == (set() if cleared else {0, 1, 2}), slots

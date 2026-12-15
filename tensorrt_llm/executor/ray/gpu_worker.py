@@ -32,17 +32,16 @@ from tensorrt_llm.executor.ray.utils import (_configure_deep_gemm_cache,
                                              control_action_decorator)
 
 from ... import TorchLlmArgs
-from ...llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
-                                         configure_moe_launch_queues,
-                                         uses_collective_shutdown)
+from ...llmapi.engine_client.result import GenerationResult
 from ...llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
 from ...llmapi.tokenizer import TokenizerBase
 from ...llmapi.utils import configure_cpu_affinity
+from .._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                 uses_collective_shutdown)
 from ..base_worker import BaseWorker
-from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
-from ..result import GenerationResult
 from ..rpc_worker_mixin import RpcWorkerMixin
+from ..utils import PostprocWorkerConfig
 
 if TYPE_CHECKING:
     from tensorrt_llm.logger import Logger
@@ -220,12 +219,13 @@ class RayWorkerWrapper:
         return id_mapping.index(phys_id)
 
     # Methods that a user-supplied WorkerExtension is explicitly allowed
-    # to override on the worker class. These are designated extension
-    # points: their BaseWorker implementations forward to the engine and
-    # the extension's override is expected to win for Ray deployments
-    # (e.g. RL workflows using torch.cuda.profiler directly). When one of
-    # these names collides, the extension's method is copied into the
-    # derived class dict so MRO resolves to it regardless of base order.
+    # to override on the worker class for ``collective_rpc`` workflows
+    # (e.g. RL workflows using torch.cuda.profiler directly). Engine-level
+    # profiling from ``LLM.start_profile`` / ``/start_profile`` routes through
+    # ``start_engine_profile`` / ``stop_engine_profile``, which extensions
+    # cannot override. When one of these names collides, the extension's method
+    # is copied into the derived class dict so MRO resolves to it regardless of
+    # base order.
     _EXTENSION_OVERRIDABLE_METHODS = frozenset({
         "start_profile",
         "stop_profile",
