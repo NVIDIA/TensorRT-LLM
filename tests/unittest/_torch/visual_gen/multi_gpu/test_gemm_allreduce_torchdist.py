@@ -438,7 +438,9 @@ def _run_nccl_only_rejection() -> None:
         dist.destroy_process_group(group)
 
 
-def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
+def _run_visual_gen_fp8_blockscale_linear(
+    rank: int, world_size: int, *, expect_fallback: bool = False
+) -> None:
     mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
     process_group = mapping.tp_group_pg
     linear = Linear(
@@ -485,6 +487,7 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
 
     assert not hasattr(linear, "_torch_dist_fp8_blockscale_gemm_allreduce_runner")
     output = linear(input)
+    assert linear.use_fused_gemm_allreduce == (not expect_fallback)
     assert linear._torch_dist_fp8_blockscale_gemm_allreduce_runner is not None
     torch.testing.assert_close(output, expected, rtol=2e-2, atol=1.25e-1)
 
@@ -561,7 +564,7 @@ def _workspace_limit_worker(rank: int, port: int) -> None:
             graph_runner.replay(key, (input,), {}), torch.full_like(captured, 256.5), rtol=0, atol=0
         )
         # Quantized dispatch must fall back too; existing raw graph bindings survive.
-        _run_visual_gen_fp8_blockscale_linear(rank, 2)
+        _run_visual_gen_fp8_blockscale_linear(rank, 2, expect_fallback=True)
         graph.replay()
         torch.testing.assert_close(captured, torch.full_like(captured, 256), rtol=0, atol=0)
     finally:
