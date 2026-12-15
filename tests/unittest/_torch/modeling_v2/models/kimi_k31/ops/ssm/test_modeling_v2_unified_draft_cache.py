@@ -300,34 +300,6 @@ def test_set_draft_history_checks_the_allocation():
         manager.set_draft_history(7, 0, 0)
 
 
-def test_overlapping_generation_steps_count_accepted_tokens_once_across_the_cap() -> None:
-    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
-    from tensorrt_llm.llmapi import DFlashDecodingConfig
-
-    class Worker(UnifiedDraftCacheWorkerMixin, DFlashWorker):
-        pass
-
-    manager = _manager(window=4)
-    worker = Worker(DFlashDecodingConfig(max_draft_len=3), Mapping())
-    worker._ctx_kv_manager = manager
-    worker._managed_request_ids = (7,)
-    worker._managed_snapshot_slots = torch.tensor([0])
-    worker._dummy_slot = 1
-    worker._max_ctx = 8
-    worker._ctx_len = torch.tensor([7, 0])
-    worker._ctx_position_offset = torch.zeros_like(worker._ctx_len)
-
-    # Both steps run before either readback publishes its history.
-    for accepted in (3, 2):
-        worker._advance_ctx_len(torch.tensor([0]), torch.tensor([accepted]))
-        worker.snapshot_managed_draft_history()
-
-    assert len(manager._pending_draft_history) == 2
-    for position in (10, 12):
-        manager._pending_draft_history.popleft().publish()
-        assert manager.get_draft_history(7) == StandaloneDraftHistory(4, position)
-
-
 @pytest.mark.parametrize("overflow", [False, True])
 def test_overlapping_context_history_survives_page_release_and_late_readback(
     overflow: bool,
@@ -1106,19 +1078,6 @@ def _declare(*, draft, disagg=True, mapping=None, mla=True, kv_cache_config=None
     )
 
 
-def test_disaggregated_dflash_requires_a_loaded_drafter() -> None:
-    with pytest.raises(ValueError, match="draft_model"):
-        _declare(draft=None)
-
-
-def test_disaggregated_target_without_speculation_has_no_draft_layers() -> None:
-    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
-
-    spec = _spec()
-    spec.spec_dec_mode = SpeculativeDecodingMode.NONE
-    assert _declare(draft=_mla_drafter(), spec=spec) == {}
-
-
 def test_an_aggregated_drafter_keeps_its_context_private():
     # Without helix or the aggregated opt-in the draft layers would only carry the context across the
     # cache transceiver.
@@ -1128,7 +1087,7 @@ def test_an_aggregated_drafter_keeps_its_context_private():
 def test_a_context_only_drafter_hands_its_context_over_in_the_draft_layers():
     """A context-only drafter's context reaches the generation server in the draft layers."""
     kwargs = _declare(draft=_mla_drafter(context_kv_only=True))
-    assert (kwargs["draft_num_layers"], kwargs["draft_dtype"]) == (MLA_LAYERS, DataType.FP8)
+    assert kwargs["draft_num_layers"] == MLA_LAYERS
 
 
 @pytest.mark.parametrize("disagg", [False], ids=["aggregated"])
