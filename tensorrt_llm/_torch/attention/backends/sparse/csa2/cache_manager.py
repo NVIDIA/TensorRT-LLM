@@ -1794,30 +1794,51 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._scratch_pools[pools, None],
             self._batch_rows[rows][None],
             0,
-            np.minimum(columns, limit - 1)[None],
+            np.clip(columns, 0, limit - 1)[None],
         ]
         allocated = (pages != BAD_PAGE_INDEX) & (columns[None] < limit)
         if self._batch_scratch is not None:
             ranges = self._batch_scratch[pools[:, None], rows[None]]
             allocated |= (columns[None] >= ranges[..., 0]) & (columns[None] < ranges[..., 1])
+        allocated &= columns >= 0
         return allocated[inverse.reshape(-1)]
 
     def batch_last_pages(self, specs, count: int, width: int) -> np.ndarray:
         """One past the last mapped page of each of the first ``count`` batch rows, as int64
-        ``[specs, count]``: ``batch_pages_allocated`` over columns ``[0, width)``, reduced per row."""
-        base = self.host_kv_cache_block_offsets.numpy()
+        ``[specs, count]``: ``batch_pages_allocated`` over columns ``[0, width)``, reduced per row.
+
+        Each call returns a fresh, writable array that the caller may modify in place.
+        """
+        base = self._host_block_offsets_np()
+        if base is None:
+            base = self.host_kv_cache_block_offsets.numpy()
         limit = min(width, base.shape[-1])
         if not count or limit == 0:
             return np.zeros((len(specs), count), dtype=np.int64)
         pools, inverse = self._batch_pools(specs)
         rows = self._batch_rows[:count]
+        inverse = inverse.reshape(-1)
+        # The executor serializes updates to these host rows with metadata preparation.
+        # The native scan reads the page table and batch indices while the GIL is released.
+        last = host_prep.batch_last_pages(
+            base,
+            self._scratch_pools,
+            pools,
+            rows,
+            inverse,
+            width,
+            BAD_PAGE_INDEX,
+            self._batch_scratch,
+        )
+        if last is not None:
+            return last
         mapped = base[self._scratch_pools[pools][:, None], rows[None], 0, :limit] != BAD_PAGE_INDEX
         last = np.where(mapped.any(axis=-1), limit - np.argmax(mapped[..., ::-1], axis=-1), 0)
         if self._batch_scratch is not None:
             begin, end = np.moveaxis(self._batch_scratch[pools, :count], -1, 0)
             scratch = np.where((begin < end) & (begin < width), np.minimum(end, width), 0)
             last = np.maximum(last, scratch)
-        return last[inverse.reshape(-1)]
+        return last[inverse]
 
     def _batch_pools(self, specs) -> tuple:
         """The distinct pools of ``specs`` and the index of each spec's pool among them."""
