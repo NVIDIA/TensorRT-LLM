@@ -13,6 +13,8 @@ for the overall CBTS architecture.
 |---|---|---|---|
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
+| `maintenance.py` | `MaintenanceRule` | `maintenanceonly` | Isolated changes to `jenkins/config/maintenance_stages.txt` |
+| `vendor.py` | `VendorRule` | `noop` | Verified vendor lock and patch updates alongside their managed source changes |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
@@ -23,6 +25,33 @@ for the overall CBTS architecture.
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
 | `import_sanity.py` | `ImportSanityRule` | `importsanityonly` | Python import/definition edits; existing package sanity with runtime coverage retained for mixed files |
 | `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
+
+## MaintenanceRule
+
+For a maintenance-only PR, keep package sanity and every stage restored by
+removing an entry from the maintenance list. Preserve full test lists and all
+shards. Expand wildcards against the static stage inventory for reporting and
+pass the patterns to Jenkins for jobs created at runtime. Only `*` is special.
+The command scope and effective maintenance list still apply. Follow the
+[recovery procedure](../../../../AGENTS.md#stage-maintenance) to explicitly
+request and confirm all recovered stages before merging.
+
+Pauses and reason-only edits keep package sanity. Mixed PRs and unavailable
+or invalid maintenance diffs defer to normal CI so another rule cannot narrow
+a restored stage.
+
+## VendorRule
+
+Recognize root and scoped `3rdparty/vendor_sources.lock.yaml` files. Only the
+tree and patch digests of existing entries may change. The vendor tool checks
+the current tree and patch, reverses the patch in an isolated temporary
+directory, then applies the previous patch and verifies the previous tree.
+No upstream checkout or network access is needed.
+
+Every changed managed path must appear in the PR. Only the verified lock and
+patch files are claimed. The source edits still go through the usual rules
+and coverage compatibility checks. A missing diff, digest mismatch, source
+revision change or unpaired patch leaves the metadata unclaimed.
 
 ## ImportSanityRule
 

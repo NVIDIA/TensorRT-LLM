@@ -81,6 +81,8 @@ class RuleResult:
     import_sanity_files: set[str] = field(default_factory=set)
     # Statically supported imports still need coverage and reference validation.
     import_coverage_files: set[str] = field(default_factory=set)
+    # Jenkins also matches restored wildcards against dynamically constructed jobs.
+    restored_stage_patterns: set[str] = field(default_factory=set)
 
 
 class Rule(ABC):
