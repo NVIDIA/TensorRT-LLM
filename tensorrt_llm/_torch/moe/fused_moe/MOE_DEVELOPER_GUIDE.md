@@ -309,7 +309,7 @@ same allocation order on all EP ranks. The hook depends on the backend:
   Size the buffer by the global slot count, which can exceed the expert
   count under EPLB.
 
-Do not defer inference workspace allocation to `run_moe`: the first forward
+Do not defer inference workspace allocation to `run_moe`. The first forward
 may skip a layer on some ranks or run under CUDA graph capture. Sharing a
 workspace also requires a compatible group, layout and non-overlapping use.
 
@@ -317,6 +317,8 @@ For multi-rank autotuning, MegaMoE CuTeDSL allocates a separate symmetric
 scratch buffer on demand in the [profiling pre-hook](../custom_ops/cute_dsl_megamoe_custom_op.py).
 With `DistributedTuningStrategy.MERGE`, all EP ranks enter the hook in
 lockstep only when a tuning cache miss requires profiling.
+Decoder warmup profiles MegaMoE eagerly and releases the scratch before
+capturing inference graphs.
 
 ### Forward must preserve row identity and storage lifetime
 
