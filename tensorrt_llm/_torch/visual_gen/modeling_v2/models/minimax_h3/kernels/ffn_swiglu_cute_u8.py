@@ -667,7 +667,7 @@ def _get_compiled(device: torch.device, banded: bool) -> Callable[..., None]:
 def _compiled_or_none(device: torch.device, rows: int) -> Callable[..., None] | None:
     """The compiled kernel for ``rows``, or None when it does not compile on ``device``.
 
-    Nothing is remembered about a failure: the caller keeps the answer (``GatedMLP`` asks
+    Nothing is remembered about a failure: the caller keeps the answer (``H3GateUpSwiGLU`` asks
     once, at load, through ``ffn_swiglu_cute_u8_variants``), and a later call compiles again.
     Errors from allocating or launching propagate to the caller.
     """

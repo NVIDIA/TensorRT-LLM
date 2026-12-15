@@ -993,55 +993,6 @@ def test_transformer_blocks_flatten_tokens_for_trt_gated_mlp() -> None:
     )
 
 
-@pytest.mark.parametrize("quant", [None, "fp8"], ids=["bf16", "dynamic-fp8"])
-def test_model_resolves_the_u8_bundle_once_and_hands_it_to_each_trunk_mlp(
-    monkeypatch, quant: str | None
-) -> None:
-    """One resolution per load, for the load's Ulysses size, reaches every trunk ``GatedMLP``
-    and no attention; a quantized load, which has no fused BF16 Gate+Up, never resolves it."""
-    resolved: list[int] = []
-    variants = frozenset({False})
-
-    def resolve(ulysses_size: int) -> frozenset[bool]:
-        resolved.append(ulysses_size)
-        return variants
-
-    monkeypatch.setattr(h3, "resolve_u8_projection_variants", resolve)
-    reports: list[tuple[frozenset[bool], list[nn.Module]]] = []
-    monkeypatch.setattr(
-        h3, "report_u8_projection_use", lambda v, mlps: reports.append((v, list(mlps)))
-    )
-    received: list[dict[str, object]] = []
-
-    class _RecordingGatedMLP(h3.GatedMLP):
-        def __init__(self, **kwargs: object) -> None:
-            received.append(kwargs)
-            super().__init__(**kwargs)
-
-    monkeypatch.setattr(h3, "GatedMLP", _RecordingGatedMLP)
-    config = (
-        _make_model_config(num_layers=2)
-        if quant is None
-        else _make_dynamic_fp8_model_config(num_layers=2)
-    )
-    model = h3.MiniMaxH3Transformer3DModel(config)
-    trunk = [block.ff for block in model.transformer_blocks]
-    assert len(trunk) == 2 and all(isinstance(ff, _RecordingGatedMLP) for ff in trunk)
-    trunk_kwargs = [kw for kw in received if "u8_projection_variants" in kw]
-    if quant is None:
-        assert resolved == [1]
-        assert [kw["u8_projection_variants"] for kw in trunk_kwargs] == [variants, variants]
-    else:
-        assert resolved == []
-        assert all(kw["u8_projection_variants"] == frozenset() for kw in trunk_kwargs)
-    assert len(trunk_kwargs) == 2  # the token refiner's MLPs take the default kernel only
-    # One report per load, after every trunk layer checked its shape.
-    assert len(reports) == 1 and reports[0][1] == trunk
-    assert reports[0][0] == (variants if quant is None else frozenset())
-    # The tiny projection does not have the U8 kernel's shape, so the layer keeps none.
-    assert all(ff._u8_variants == frozenset() and not ff.u8_projection_bundle for ff in trunk)
-
-
 @requires_cuda
 def test_forward_builds_timestep_modality_adaln_indices() -> None:
     model = h3.MiniMaxH3Transformer3DModel(_make_model_config()).to("cuda")

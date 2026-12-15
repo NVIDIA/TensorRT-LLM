@@ -224,9 +224,6 @@ class _RankSharder(H3SequenceSharder):
 class _RecordingBlock(nn.Module):
     """Stands in for the blocks: records its input, returns the rows it was given to return."""
 
-    # This test double only exercises the rank-local projection path.
-    u8_projection_bundle = False
-
     def __init__(self, output: torch.Tensor | None) -> None:
         super().__init__()
         self.output = output

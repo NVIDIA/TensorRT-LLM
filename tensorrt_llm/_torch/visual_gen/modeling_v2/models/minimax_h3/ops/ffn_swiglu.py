@@ -27,6 +27,15 @@ from ..kernels.ffn_swiglu_cute import (
     ffn_swiglu_cute_shape_ok,
     validate_gate_up_swiglu_inputs,
 )
+from ..kernels.ffn_swiglu_cute_u8 import (
+    BANDED_THRESHOLD,
+    U8_MAX_ROWS,
+    U8_MIN_ROWS,
+    ffn_swiglu_cute_u8,
+    ffn_swiglu_cute_u8_available,
+    ffn_swiglu_cute_u8_banded,
+    ffn_swiglu_cute_u8_variants,
+)
 
 SM107_LAYOUT = "row_major_contiguous_256b"
 SM107_ALIGNMENT_BYTES = 256
@@ -149,8 +158,47 @@ def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0] // 2))
 
 
+# The SM100 U8 kernel variants (by ``ffn_swiglu_cute_u8_banded`` value) that compiled on each
+# device, resolved at load by ``H3GateUpSwiGLU.supports_projection``. A device with no entry,
+# or a variant missing from its entry, keeps the stock SM100 kernel.
+_u8_variants: dict[int, frozenset[bool]] = {}
+
+
+def _resolve_u8_variants(device: torch.device | None) -> frozenset[bool]:
+    """Compile the U8 kernel variants for ``device`` once and say on rank 0 which rows they take."""
+    idx = device.index if device is not None and device.index is not None else None
+    idx = torch.cuda.current_device() if idx is None else idx
+    if idx not in _u8_variants:
+        variants = ffn_swiglu_cute_u8_variants(torch.device("cuda", idx))
+        _u8_variants[idx] = variants
+        rank0 = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        if variants and rank0:
+            spans = {
+                False: f"{U8_MIN_ROWS} to {BANDED_THRESHOLD - 1}",
+                True: f"{BANDED_THRESHOLD} to {U8_MAX_ROWS}",
+            }
+            rows = " and ".join(spans[banded] for banded in sorted(variants))
+            logger.info(
+                f"MiniMax-H3 GateUp+SwiGLU: the SM100 U8 kernel takes {rows} rows; "
+                "other rows keep the default kernel."
+            )
+    return _u8_variants[idx]
+
+
+def _u8_takes(x: torch.Tensor) -> bool:
+    """Whether the SM100 U8 kernel variant for these rows compiled at load on x's device."""
+    rows = x.shape[0]
+    return U8_MIN_ROWS <= rows <= U8_MAX_ROWS and ffn_swiglu_cute_u8_banded(
+        rows
+    ) in _u8_variants.get(x.device.index, frozenset())
+
+
 class H3GateUpSwiGLU(OpWrapper):
-    """Fused BF16 ``gate_up_proj + SwiGLU`` dispatching SM107 CuTe-DSL, SM100 CuTe-DSL, or QuACK."""
+    """Fused BF16 ``gate_up_proj + SwiGLU`` dispatching SM107 CuTe-DSL, SM100 CuTe-DSL, or QuACK.
+
+    On SM100, calls of 1,024 to 8,192 rows take the U8 2-CTA kernel when its variant for those
+    rows compiled at load (``supports_projection``); other rows take the stock SM100 kernel.
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_107})
     CELLS = (
@@ -193,6 +241,10 @@ class H3GateUpSwiGLU(OpWrapper):
             (out_features, in_features), in_features
         ):
             return _ensure_rubin_compiled(proj_dev) is not None
+        if ffn_swiglu_cute_u8_available() and ffn_swiglu_cute_shape_ok(
+            (out_features, in_features), in_features
+        ):
+            _resolve_u8_variants(proj_dev)
         return ffn_swiglu_cute_shape_ok(
             (out_features, in_features), in_features
         ) or gate_up_swiglu_quack_shape_ok(in_features, out_features // 2)
@@ -229,6 +281,8 @@ class H3GateUpSwiGLU(OpWrapper):
         if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
             weight.shape, x.shape[-1]
         ):
+            if _u8_takes(x):
+                return ffn_swiglu_cute_u8(x, weight)
             return ffn_swiglu_cute(x, weight)
         return quack_gate_up_swiglu(x, weight)
 
