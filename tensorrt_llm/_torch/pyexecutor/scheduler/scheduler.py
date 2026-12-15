@@ -430,13 +430,18 @@ class RequestScheduler(ABC):
         pass
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests whose KV pages a failed remote cache level took, which the
-        executor must fail, with their error messages.
+        """Requests the scheduler could not schedule (lost remote KV pages or an
+        oversized uncomputed bidirectional MM block), which the executor must fail
+        per request, with their error messages.
 
         Only the KV cache manager V2 scheduler loses pages this way; the
         default has none.
         """
         return []
+
+    def pending_failed_request_ids(self) -> frozenset[int]:
+        """Request IDs queued for per-request failure in the last scheduling pass."""
+        return frozenset()
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's disaggregated KV-transfer window
@@ -837,6 +842,9 @@ class MultimodalScheduler(RequestScheduler):
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
         return self.scheduler.take_lost_kv_requests()
+
+    def pending_failed_request_ids(self) -> frozenset[int]:
+        return self.scheduler.pending_failed_request_ids()
 
     def set_transfer_held_requests(self, requests: RequestList) -> None:
         self.scheduler.set_transfer_held_requests(requests)
@@ -1375,7 +1383,13 @@ class MultimodalScheduler(RequestScheduler):
         context_requests = [chunk.request for chunk in chunks]
         selects_whole_requests = self._selects_whole_requests(context_requests)
         output_capacity_blocked_ids: set[int] = set()
-        paused_ids = {request.request_id for request in scheduler_output.paused_requests}
+        pending_failed_fn = getattr(self.scheduler, "pending_failed_request_ids", None)
+        pending_failed_ids = pending_failed_fn() if callable(pending_failed_fn) else frozenset()
+        paused_ids = (
+            {request.request_id for request in scheduler_output.paused_requests}
+            | {request.request_id for request in (scheduler_output.failed_requests or ())}
+            | set(pending_failed_ids)
+        )
         if selects_whole_requests:
             self._select_items(context_requests, step)
             context_requests = [

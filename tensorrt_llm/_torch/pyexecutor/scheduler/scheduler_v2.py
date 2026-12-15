@@ -254,6 +254,10 @@ def _in_other_locality_domain(victim, locality_domain_id) -> bool:
     )
 
 
+class _OversizedBidirectionalMMBlockError(ValueError):
+    """Raised when a bidirectional MM run exceeds max_context_length."""
+
+
 class KVCacheV2Scheduler(RequestScheduler):
     """Interleaved scheduler for KV Cache Manager V2.
 
@@ -265,7 +269,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
     # _on_lost_kv_cache.
     _lost_kv_error: Optional[RemoteMemError] = None
-    # (request, error message) of requests that lost KV pages and cannot recompute them; take_lost_kv_requests.
+    # (request, error message) of unschedulable requests (lost KV or oversized MM block);
+    # drained via take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
@@ -2700,9 +2705,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         # A pre-grown chunk was MM-aligned from this same position when it was
         # first sized, and either snap direction would break the exact replay.
         if pregrown == 0:
-            chunk_size = self._align_chunk_to_mm_block(
-                req, chunk_size, hard_budget, context_remaining, limit=limit
-            )
+            try:
+                chunk_size = self._align_chunk_to_mm_block(
+                    req, chunk_size, hard_budget, context_remaining, limit=limit
+                )
+            except _OversizedBidirectionalMMBlockError as error:
+                logger.error("[V2Scheduler] %s", error)
+                self._record_unschedulable_request(req, str(error))
+                return ScheduleAction.SKIP, 0, False
         # Alignment returns 0 when no legal non-MM boundary fits this
         # iteration's budget — defer the request rather than schedule a chunk
         # that would split bidirectional MM attention.
@@ -2972,9 +2982,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         Last-resort defer (return 0): defer when no legal cut fits the current
         pass. We never let a bidirectional MM block straddle a chunk boundary.
 
-        Raises ``ValueError`` as a backstop if the block itself exceeds
-        ``max_context_length`` (normally rejected per request at admission in
-        ``PyExecutor._validate_request_budget``).
+        Raises ``_OversizedBidirectionalMMBlockError`` (a ``ValueError``
+        subclass) if the block itself exceeds ``max_context_length``;
+        ``_try_schedule_context_chunked`` catches it and queues the request
+        for per-request cleanup via ``take_lost_kv_requests``.
 
         Gated on ``mm_bidirectional_blocks`` written by the input processor —
         causal-MM models (Llava, Qwen-VL) skip this entirely.
@@ -3002,7 +3013,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # config error rather than letting the scheduler thrash silently.
         block_size = block_end_abs - block_start_abs
         if self.max_context_length is not None and block_size > self.max_context_length:
-            raise ValueError(
+            raise _OversizedBidirectionalMMBlockError(
                 f"req {req.py_request_id}: bidirectional multimodal block of "
                 f"{block_size} tokens exceeds max_context_length="
                 f"{self.max_context_length}. The block must fit in a single "
@@ -3395,9 +3406,20 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "drop the same pages or requests, so the executor stops instead of diverging from them."
                 )
 
+    def _record_unschedulable_request(self, req: LlmRequest, message: str) -> None:
+        """Queue *req* for per-request executor error cleanup via ``take_lost_kv_requests``."""
+        self._clear_request_runtime_state(req)
+        if all(lost is not req for lost, _ in self._lost_kv_requests):
+            self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
+
+    def pending_failed_request_ids(self) -> frozenset[int]:
+        """Request IDs queued for per-request failure in ``_lost_kv_requests``."""
+        return frozenset(req.request_id for req, _ in self._lost_kv_requests)
+
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests the last passes could neither schedule nor recompute after a remote cache level failed, with their
-        error messages; the executor fails them."""
+        """Requests the last passes could not schedule (lost remote KV pages or an uncomputed
+        bidirectional MM block exceeding ``max_context_length``), with their error messages;
+        the executor fails them per request."""
         lost, self._lost_kv_requests = self._lost_kv_requests, ()
         return list(lost)
 

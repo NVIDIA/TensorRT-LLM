@@ -154,6 +154,7 @@ from ..llm_request import (
     find_mm_aligned_boundary_below,
     get_draft_token_length,
     get_mm_bidirectional_runs,
+    get_mm_items_for_chunk,
     mm_boundary_splits_run,
     rewind_context_after_cache_drop,
 )
@@ -9366,9 +9367,29 @@ class KVCacheManagerV2(BaseResourceManager):
         for position, end in candidates:
             if position <= local_end or end <= position:
                 continue
+            if not self._is_connector_window_valid(req, position, end, scheduler_chunk):
+                continue
             if self._resize_for_served_prefix(req, kv_cache, position, end):
                 return position, end - position
         return None
+
+    @staticmethod
+    def _is_connector_window_valid(
+        req: LlmRequest, position: int, end: int, max_tokens: int
+    ) -> bool:
+        """Return whether ``[position, end)`` fits the scheduler's token charge,
+        preserves bidirectional MM runs, and uses only ready MM encoder items."""
+        if end - position > max_tokens:
+            return False
+        runs = get_mm_bidirectional_runs(req)
+        if runs and (mm_boundary_splits_run(runs, position) or mm_boundary_splits_run(runs, end)):
+            return False
+        state = getattr(req, "py_mm_encoder_state", None)
+        if state is not None and not all(
+            state.item_ready[item_idx] for item_idx in get_mm_items_for_chunk(req, position, end)
+        ):
+            return False
+        return True
 
     def _resize_for_served_prefix(self, req: LlmRequest, kv_cache, position: int, end: int) -> bool:
         """Cover ``[0, end)`` and set the history to ``position``, marking

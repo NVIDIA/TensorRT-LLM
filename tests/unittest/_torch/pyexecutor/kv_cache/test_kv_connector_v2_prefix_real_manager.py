@@ -39,11 +39,14 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import valid_page
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
+    MultimodalEncoderRequestState,
     SamplingConfig,
+    is_mm_context_chunk_ready,
     rewind_context_after_cache_drop,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, AttnLifeCycle, ReuseScope
@@ -332,6 +335,99 @@ def test_a_chunked_offer_beyond_the_chunk_grows_and_shifts(manager, connector):
     assert kv_cache.capacity >= 64 + TOKENS_PER_BLOCK
     assert kv_cache.history_length == 64
     assert connector.commits == [(request.py_request_id, 64, False)]
+
+
+def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
+    manager, connector
+) -> None:
+    """A post-selection connector shift must keep the final window within the
+    scheduler's token charge, preserve bidirectional MM runs, and use only
+    ready MM encoder items, while still honouring safe hits that cover an
+    oversized run and leave a fitting text suffix."""
+
+    def make_mm_request(
+        request_id: int,
+        prompt_len: int,
+        runs: list[tuple[int, int]],
+        item_ready: list[bool] | None = None,
+    ) -> LlmRequest:
+        req = make_request(request_id=request_id, prompt_len=prompt_len)
+        mask = torch.zeros(prompt_len, dtype=torch.int64)
+        for start_pos, end_pos in runs:
+            mask[start_pos:end_pos] = 1
+        req.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": mask.cumsum(0),
+        }
+        if item_ready is not None:
+            lengths = [end_pos - start_pos for start_pos, end_pos in runs]
+            req.py_mm_encoder_state = MultimodalEncoderRequestState(
+                item_metadata=MultimodalItemMetadata(
+                    [("image", idx) for idx in range(len(lengths))],
+                    lengths,
+                    lengths,
+                ),
+                item_ready=list(item_ready),
+            )
+        return req
+
+    def assert_valid_final_window(
+        req: LlmRequest, runs: list[tuple[int, int]], scheduled_tokens: int
+    ) -> None:
+        start = req.context_current_position
+        chunk = req.context_chunk_size
+        end = start + chunk
+        assert 0 < chunk <= scheduled_tokens
+        assert not any(run_start < start < run_end for run_start, run_end in runs)
+        assert not any(run_start < end < run_end for run_start, run_end in runs)
+        assert is_mm_context_chunk_ready(req)
+
+    # 1. Offer ending inside a ready run [80, 144): must not split the run or
+    # exceed the 64-token scheduling charge.
+    connector.num_matched = 128
+    partial_runs = [(80, 144)]
+    partial_req = make_mm_request(10, 224, partial_runs, item_ready=[True])
+    assert schedule(manager, partial_req, num_tokens=64)
+    partial_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(partial_req)
+    run(manager, partial_req)
+    assert_valid_final_window(partial_req, partial_runs, scheduled_tokens=64)
+    manager.free_resources(partial_req)
+
+    # 2. Shifted end splitting a run: offer=128 with chunk=108 would shift to
+    # [128, 224), splitting [130, 230).
+    split_runs = [(6, 56), (58, 108), (130, 230)]
+    split_req = make_mm_request(11, 240, split_runs, item_ready=[True, True, True])
+    assert schedule(manager, split_req, num_tokens=108)
+    split_req.context_chunk_size = 108
+    assert is_mm_context_chunk_ready(split_req)
+    run(manager, split_req)
+    assert_valid_final_window(split_req, split_runs, scheduled_tokens=108)
+    manager.free_resources(split_req)
+
+    # 3. Encoder readiness: original [0, 108) is ready (items 0 and 1 ready),
+    # while shifted [128, 224) would require unready item 2 for [130, 190).
+    unready_runs = [(6, 56), (58, 108), (130, 190)]
+    unready_req = make_mm_request(12, 240, unready_runs, item_ready=[True, True, False])
+    assert schedule(manager, unready_req, num_tokens=108)
+    unready_req.context_chunk_size = 108
+    assert is_mm_context_chunk_ready(unready_req)
+    run(manager, unready_req)
+    assert_valid_final_window(unready_req, unready_runs, scheduled_tokens=108)
+    manager.free_resources(unready_req)
+
+    # 4. Safe hit covering oversized run [80, 176) leaves 32-token text suffix.
+    connector.num_matched = 192
+    hit_runs = [(80, 176)]
+    hit_req = make_mm_request(13, 224, hit_runs, item_ready=[False])
+    assert schedule(manager, hit_req, num_tokens=64)
+    hit_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(hit_req)
+    run(manager, hit_req)
+    assert hit_req.context_current_position == 192
+    assert hit_req.context_chunk_size == 32
+    assert_valid_final_window(hit_req, hit_runs, scheduled_tokens=64)
+    manager.free_resources(hit_req)
 
 
 def test_a_second_pass_reports_one_allocation(manager, connector):

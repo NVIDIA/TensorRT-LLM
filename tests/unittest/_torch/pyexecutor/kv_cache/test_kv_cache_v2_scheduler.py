@@ -5578,6 +5578,30 @@ class TestMultimodalAwareChunkingV2:
         )
         assert out == expected
 
+    def test_oversized_bidirectional_mm_run_rewind_and_multi_run(self) -> None:
+        """Separately fitting multi-run prompts still schedule, while a failed
+        load rewound into an oversized run fails only that request via
+        ``take_lost_kv_requests``."""
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 32))
+
+        # Two 40-token runs (combined 80 > 64) fit separately and schedule cleanly.
+        multi_run_req = self._make_mm_req(1, context_remaining=160, mm_runs=[(2, 42), (44, 84)])
+        out = sched.schedule_request([multi_run_req], set())
+        assert ids(out.context_requests) == [1]
+        assert sched.take_lost_kv_requests() == []
+
+        # Failed load rewound back to position 0 on an oversized run [16, 112)
+        # fails per request without crashing the scheduler.
+        rewound_req = self._make_mm_req(3, context_remaining=160, mm_runs=[(16, 112)])
+        rewound_req.is_first_context_chunk = False
+        out = sched.schedule_request([rewound_req], set())
+        assert out.context_requests == []
+        assert sched.pending_failed_request_ids() == frozenset({3})
+        [(failed, message)] = sched.take_lost_kv_requests()
+        assert failed is rewound_req
+        assert "96 tokens exceeds max_context_length=64" in message
+
 
 class TestPrefixAwareSkip:
     """Prefix-aware skip — v2 port of v1's ``beneficialToSkip``.

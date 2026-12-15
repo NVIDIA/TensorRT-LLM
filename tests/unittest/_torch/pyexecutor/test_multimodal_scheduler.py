@@ -642,6 +642,45 @@ def test_scheduler_encodes_only_the_items_of_the_prompt_window(
     assert bound_items == [item_idx in expected_items for item_idx in range(2)]
 
 
+def test_eager_encoder_skips_failed_requests() -> None:
+    """MultimodalEagerEncoderScheduler must not reserve encoder items for a
+    request queued for terminal failure while keeping deferred requests eligible."""
+    failed_req = make_mm_request(1, [4])
+    deferred_req = make_mm_request(2, [4])
+
+    class _BaseWithFailure:
+        def schedule_request(self, active_requests, inflight_request_ids):
+            return SchedulerOutput(
+                encoder_requests=[],
+                context_requests=[],
+                generation_requests=[],
+                paused_requests=[],
+                failed_requests=[],
+                fitting_disagg_gen_init_requests=[],
+                num_fitting_requests=0,
+            )
+
+        def pending_failed_request_ids(self) -> frozenset[int]:
+            return frozenset({1})
+
+        def take_lost_kv_requests(self):
+            return [(failed_req, "oversized bidirectional block")]
+
+        def release_context_admission(self, req):
+            pass
+
+    scheduler = _scheduler(
+        max_batch_size=2,
+        max_num_tokens=16,
+        base_scheduler=_BaseWithFailure(),
+        scheduler_cls=MultimodalEagerEncoderScheduler,
+        context_chunk_unit_size=32,
+    )
+    out = scheduler.schedule_request([failed_req, deferred_req], set())
+    assert out.scheduled_mm_encoder_items == {2: [0]}
+    assert scheduler.pending_failed_request_ids() == frozenset({1})
+
+
 def test_scheduler_trim_before_unavailable_item_preserves_bidirectional_block() -> None:
     scheduler = _scheduler(
         max_batch_size=1,
