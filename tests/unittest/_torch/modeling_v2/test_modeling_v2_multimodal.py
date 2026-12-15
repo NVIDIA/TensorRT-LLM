@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -26,7 +27,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalParams,
 )
-from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+from tensorrt_llm.llmapi.llm_args import EncoderAttentionBackend, MultimodalConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -76,7 +77,13 @@ class _TinyModel(MultimodalModelForCausalLM):
     mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))}
 
 
-def _model(cls=_TinyModel, disable=False, text_dtype=torch.float32, **tower_configs):
+def _model(
+    cls: type[MultimodalModelForCausalLM] = _TinyModel,
+    disable: bool = False,
+    text_dtype: torch.dtype = torch.float32,
+    encoder_backends: dict[str, EncoderAttentionBackend] | None = None,
+    **tower_configs: Any,
+) -> MultimodalModelForCausalLM:
     config = PretrainedConfig(
         text_config=PretrainedConfig(hidden_size=1, torch_dtype=text_dtype),
         # Each declared tower has a subconfig unless the caller overrides it.
@@ -87,7 +94,9 @@ def _model(cls=_TinyModel, disable=False, text_dtype=torch.float32, **tower_conf
             pretrained_config=config,
             disable_mm_encoder=disable,
             modeling_v2_target=cls,
-            multimodal_config=MultimodalConfig(encoder_cache_max_bytes=4096),
+            multimodal_config=MultimodalConfig(
+                encoder_cache_max_bytes=4096, encoder_attention_backend=encoder_backends
+            ),
         )
     )
 
@@ -208,6 +217,42 @@ def test_composite_requires_a_config_for_each_declared_tower() -> None:
     config = PretrainedConfig(text_config=PretrainedConfig(hidden_size=1))
     with pytest.raises(ValueError, match="declares the 'vision' encoder.*no vision_config"):
         _TinyModel(ModelConfig(pretrained_config=config, modeling_v2_target=_TinyModel))
+
+
+def test_composite_can_add_tower_constructor_arguments() -> None:
+    built = []
+
+    class Tower(_TinyTower):
+        def __init__(self, config: PretrainedConfig, dtype: torch.dtype, **kwargs: Any) -> None:
+            super().__init__(config, dtype)
+            built.append(kwargs)
+
+    class Configurable(Tower):
+        supported_encoder_attention_backends = frozenset({"TRTLLM", "VANILLA"})
+
+    class Fixed(_TinyModel):
+        mm_encoder_specs = {"vision": MultimodalEncoderSpec(Tower, "model.visual.", ("image",))}
+
+    class Chosen(_TinyModel):
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(Configurable, "model.visual.", ("image",))
+        }
+
+    class Widened(Chosen):
+        def mm_encoder_kwargs(self, name: str) -> dict[str, Any]:
+            return {**super().mm_encoder_kwargs(name), "text_hidden": self.config.hidden_size}
+
+    _model(Fixed)
+    models = [_model(cls, encoder_backends={"vision": "VANILLA"}) for cls in (Chosen, Widened)]
+    fixed, chosen, widened = built
+    # By default only a tower with configurable attention gets a keyword: a config with its own
+    # backend. The decoder keeps its backend, and a composite's keyword is added to the default.
+    assert fixed == {}
+    assert list(chosen) == ["model_config"] and set(widened) == {"model_config", "text_hidden"}
+    assert widened["text_hidden"] == 1
+    for model, kwargs in zip(models, (chosen, widened)):
+        assert kwargs["model_config"].attn_backend == "VANILLA"
+        assert model.llm.model_config.attn_backend == model.model_config.attn_backend == "TRTLLM"
 
 
 @pytest.mark.parametrize("disable", [False, True], ids=["encoder", "disabled"])

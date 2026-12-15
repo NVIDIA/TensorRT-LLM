@@ -182,12 +182,9 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 tower_config = getattr(composite, f"{name}_config")
                 if tower_config is None:
                     continue
-                kwargs = {}
-                if self.supported_encoder_attention_backends[name]:
-                    kwargs["model_config"] = (
-                        model_config.copy_with().with_encoder_attention_backend(name)
-                    )
-                tower = spec.cls(tower_config, self.llm.model_config.torch_dtype, **kwargs)
+                tower = spec.cls(
+                    tower_config, self.llm.model_config.torch_dtype, **self.mm_encoder_kwargs(name)
+                )
                 self.mm_encoders[name] = tower
                 groups.append(EncoderGroup(spec.modalities, tower, tower.build_batched_input))
         self.mm_encoder_groups = tuple(groups)
@@ -196,6 +193,13 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         if layer_specs is not None:
             model_config.set_kv_cache_layer_specs(layer_specs)
         model_config.pretrained_config = self.config
+
+    def mm_encoder_kwargs(self, name: str) -> dict[str, Any]:
+        """Tower constructor keywords after its config and the decoder dtype. A composite
+        extends this for a value the tower config lacks; ``self.llm`` is already built."""
+        if not self.supported_encoder_attention_backends[name]:
+            return {}
+        return {"model_config": self.model_config.copy_with().with_encoder_attention_backend(name)}
 
     @property
     def language_model(self) -> DecoderModelForCausalLM:

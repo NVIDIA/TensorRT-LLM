@@ -278,8 +278,10 @@ class MyTargetForConditionalGenerationV2(MultimodalModelForCausalLM):
 ```
 
 Each spec constructs a tower with its checkpoint subconfig (for example,
-`vision_config`) and the decoder activation dtype. Construction fails when the
-checkpoint config has no subconfig for a declared tower.
+`vision_config`) and the decoder activation dtype. Override
+`mm_encoder_kwargs(name)` to pass extra keyword arguments to the tower
+constructor. Construction fails when the checkpoint config has no subconfig
+for a declared tower.
 A named subconfig set to `None` disables that tower.
 `weight_prefix` accepts one prefix or a tuple of disjoint prefixes for a tower
 and its projector. With `disable_mm_encoder`, the base skips tower construction
