@@ -161,10 +161,11 @@ Lifecycle and allocation
 the exchange (2, 4 or 8 ranks that are all ranks of the default group, SM100, SM103 or SM107
 on every rank, on one node with peer access and native peer atomics between its GPUs or on
 several nodes of one multi-node NVLink domain, symmetric memory; the symmetric-memory probe
-allocates one small block per rank and frees it again). The first exchange reserves the pool
-collectively with headroom for longer prompts. Single-host pools can grow beyond that headroom.
-A cross-host pool keeps its initial reservation, and a call too large for it uses all-to-all
-without a fresh rendezvous. Every rank sees the same shape and pool capacity.
+allocates one small block per rank and frees it again). A caller can reserve a cross-host
+pool for its packed row budget before the first exchange. Otherwise the first exchange
+reserves the pool collectively with headroom. Single-host pools can grow beyond that
+headroom. A cross-host pool keeps its initial reservation, and a call too large for it
+uses all-to-all without a fresh rendezvous. Every rank sees the same shape and pool capacity.
 
 The driver cannot allocate memory that PyTorch's allocator keeps cached. When the ranks agree
 that the driver refused, every rank frees its cached blocks and the group reserves once more.
@@ -207,6 +208,7 @@ from ._ulysses_peer_write_kernels import (
 )
 from .ce_transport import _peer_atomics_error
 from .symm_mem_pool import (
+    DEFAULT_ALIGN,
     DEFAULT_TIMEOUT_MS,
     SymmMemAllocationError,
     SymmMemPool,
@@ -412,6 +414,36 @@ class UlyssesPeerWrite:
                 f"Ulysses peer-write exchange is ready for {self.group.group_name}: "
                 f"{self.size} ranks, barrier deadline {self.timeout_ms} ms."
             )
+
+    def reserve_cross_host(self, sequence_rows: int, heads: int, dim: int) -> None:
+        """Reserve a fixed cross-host pool for a packed sequence before the first exchange.
+
+        Every rank of the prepared group must call this together with the same geometry.
+        An agreed allocation failure disables this optional exchange on every rank.
+        """
+        if not self.available or not self.spans_hosts or self._quarter_elements():
+            return
+        rows = (sequence_rows + self.size - 1) // self.size
+        # Each slot has four aligned planes. Bound the total in BF16 words, including
+        # the same row headroom that _reserve will add.
+        plane_alignment = max(_QUARTER_ALIGN, self.size * DEFAULT_ALIGN // 4)
+        alignment_words = plane_alignment // BF16_BYTES
+        max_plane_words = ((2**31 - 1) // (4 * alignment_words)) * alignment_words
+        max_capacity_rows = max_plane_words // (heads * dim)
+        rows = min(rows, max_capacity_rows - 64, max_capacity_rows * 64 // 65)
+        if rows < 1:
+            self._pool = None
+            self.unavailable_reason = (
+                "the exchange exceeds the 32-bit offsets of the peer-write kernels"
+            )
+            return
+        try:
+            self._reserve(rows, heads, dim)
+        except RuntimeError as exc:
+            if not isinstance(exc.__cause__, SymmMemAllocationError):
+                raise
+            if self.rank == 0:
+                logger.warning("%s", exc)
 
     def host_decline_reason(self) -> str:
         """Why the group cannot run peer writes, from what a rank knows without a collective.

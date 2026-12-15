@@ -128,7 +128,7 @@ class H3UlyssesPeerWriteExchanges:
         self._push_layers.setdefault(layer.peer_write, []).append(layer)
         self._warm_push(layer.peer_write)
 
-    def prepare(self) -> None:
+    def prepare(self, cross_host_geometry: tuple[int, int, int] | None = None) -> None:
         """Collectively decide, per group, whether its ranks can use the exchange.
 
         Every rank calls it at the same point of loading and outside compiled code: after the
@@ -137,9 +137,15 @@ class H3UlyssesPeerWriteExchanges:
         Then, on this rank alone, the PUSH kernel is compiled for every accepted group with
         layers that push (``add_push_layer``). A compile error is raised here, as a load error
         of this rank. A declined group compiles nothing.
+
+        Args:
+            cross_host_geometry: Full packed row budget, QKV heads and head dimension for the
+                fixed cross-host reservation. Omit it to let the first exchange reserve.
         """
         for exchange in self.exchanges.values():
             exchange.prepare()
+            if cross_host_geometry is not None:
+                exchange.reserve_cross_host(*cross_host_geometry)
         # Behind the collectives of every group of this runtime: a rank that raises here leaves
         # no peer in one of them.
         for exchange in list(self._push_layers):

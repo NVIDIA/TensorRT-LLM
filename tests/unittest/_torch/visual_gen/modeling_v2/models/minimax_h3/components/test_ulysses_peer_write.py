@@ -355,23 +355,25 @@ def test_cross_host_pool_declines_growth_without_dropping_its_reservation(monkey
     _, exchanges = build_cpu_exchanges(monkeypatch)(size)
     for exchange in exchanges:
         exchange.spans_hosts = True
+        runtime = H3UlyssesPeerWriteExchanges()
+        runtime.exchanges["world"] = exchange
+        runtime.prepare((size * 150, heads, dim))
     generator = torch.Generator().manual_seed(29)
     short = _cpu_inputs(size, 3, heads, dim, generator)
-    long = _cpu_inputs(size, 150, heads, dim, generator)
+    trunk = _cpu_inputs(size, 150, heads, dim, generator)
+    too_large = _cpu_inputs(size, 300, heads, dim, generator)
     reason = "the call exceeds the initial cross-host peer-write pool capacity"
     with torch.inference_mode():
         assert all(e.push_decline_reason(1, 3, heads, dim) is None for e in exchanges)
         _exchange_and_compare(exchanges, short)
-        for exchange, qkv in zip(exchanges, long, strict=True):
+        assert all(e.push_decline_reason(1, 150, heads, dim) is None for e in exchanges)
+        _exchange_and_compare(exchanges, trunk)
+        for exchange, qkv in zip(exchanges, too_large, strict=True):
             assert exchange.decline_reason(*qkv) == reason
-            assert exchange.push_decline_reason(1, 150, heads, dim) == reason
+            assert exchange.push_decline_reason(1, 300, heads, dim) == reason
             with pytest.raises(RuntimeError, match=reason):
                 exchange.exchange_qkv(*qkv)
             assert exchange.available and exchange.reallocations == 1
-        # A longer shape that fits the first reservation's headroom keeps that reservation.
-        assert all(e.push_decline_reason(1, 4, heads, dim) is None for e in exchanges)
-        _exchange_and_compare(exchanges, _cpu_inputs(size, 4, heads, dim, generator))
-        assert all(e.reallocations == 1 for e in exchanges)
         _exchange_and_compare(exchanges, short)
     assert all(e.reallocations == 1 for e in exchanges)
 
@@ -1173,11 +1175,16 @@ def test_h3_pipeline_prepares_the_exchanges_after_load() -> None:
     pipeline.post_load_weights()
     assert pipeline.attention_runtime.find_resource(H3UlyssesPeerWriteExchanges) is None
 
+    pipeline.transformer.config.num_attention_heads = 48
+    pipeline.transformer.config.attention_head_dim = 128
     exchange = Mock(spec=UlyssesPeerWrite)
     resource = pipeline.attention_runtime.get_resource(H3UlyssesPeerWriteExchanges)
     resource.exchanges["group"] = exchange
     pipeline.post_load_weights()
     exchange.prepare.assert_called_once_with()
+    exchange.reserve_cross_host.assert_called_once()
+    rows, heads, dim = exchange.reserve_cross_host.call_args.args
+    assert rows > 0 and (heads, dim) == (48, 128)
     exchange.release.assert_not_called()
     pipeline._release_attention_runtimes()
     exchange.release.assert_called_once_with()
