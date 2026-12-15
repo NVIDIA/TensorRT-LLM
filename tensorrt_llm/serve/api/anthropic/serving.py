@@ -23,7 +23,6 @@ import json
 import traceback
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from fastapi import Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
@@ -36,7 +35,8 @@ from tensorrt_llm.serve.api.anthropic.adapter import (
     AnthropicRequestError, AnthropicResponseError,
     anthropic_chat_error_response, anthropic_error_response,
     convert_anthropic_count_tokens_request, convert_anthropic_request,
-    convert_chat_response, reframe_openai_stream, wait_for_stream_start)
+    convert_chat_response, prompt_too_long_message, reframe_openai_stream,
+    wait_for_stream_start)
 from tensorrt_llm.serve.api.anthropic.batches import (AnthropicBatchStore,
                                                       BatchItemRunner,
                                                       BatchStoreFullError,
@@ -151,9 +151,16 @@ class AnthropicMessagesServing:
                 "message": "Internal server error"
             }
         except DialectNeutralError as e:
+            message = self._backend.error_message(e)
+            too_long = prompt_too_long_message(message)
+            if too_long is not None:
+                return "errored", {
+                    "type": "invalid_request_error",
+                    "message": too_long
+                }
             return "errored", {
                 "type": _error_type(e.status),
-                "message": self._backend.error_message(e)
+                "message": message
             }
         try:
             anthropic_response = convert_chat_response(
@@ -242,7 +249,7 @@ class AnthropicBatchesServing:
 
     def _batch_store(self) -> AnthropicBatchStore:
         """Created on first use so servers that never batch pay nothing."""
-        if getattr(self, "_anthropic_batch_store", None) is None:
+        if self._anthropic_batch_store is None:
             self._anthropic_batch_store = AnthropicBatchStore(
                 runner=self._run_batched_message)
         return self._anthropic_batch_store
@@ -262,10 +269,10 @@ class AnthropicBatchesServing:
 
     async def anthropic_list_batches(
             self,
-            # Validated here rather than clamped in the store: clamping turned
-            # limit=0 into 1 instead of a 400, and bounded the page against the
-            # retention limit, which is an unrelated quantity.
-            limit: int = Query(20, ge=1, le=100),
+            # Bounds are validated at the FastAPI route boundary rather than
+            # clamped in the store; a plain int default keeps direct Python
+            # callers working without passing Query objects into the store.
+            limit: int = 20,
             after_id: Optional[str] = None,
             before_id: Optional[str] = None) -> Response:
         try:

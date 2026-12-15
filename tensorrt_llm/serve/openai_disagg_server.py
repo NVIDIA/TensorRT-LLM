@@ -291,10 +291,9 @@ class _DisaggChatBackend:
             else:
                 if _wrap_accepts_hold_headers(wrap_fn):
                     wrapped = wrap_fn(entry_point,
-                                      ChatCompletionRequest,
                                       hold_headers_until_first_chunk=False)
                 else:
-                    wrapped = wrap_fn(entry_point, ChatCompletionRequest)
+                    wrapped = wrap_fn(entry_point)
                 outcome = await wrapped(request, ctx.http_request)
         except HTTPException as e:
             raise neutral_error(e.status_code, str(e.detail)) from e

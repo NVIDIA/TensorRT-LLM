@@ -371,8 +371,68 @@ def test_anthropic_messages_passes_through_wrap_entry_point_override(tmp_path, s
         )
         assert server.wrapped[-1] == (
             server._service.openai_chat_completion,
-            ChatCompletionRequest,
+            UCompletionRequest,
         )
+
+
+def test_anthropic_messages_uses_override_default_request_type_for_admission(
+    tmp_path, monkeypatch, server_cls
+):
+    """/v1/messages leaves request_type at the override's default rather than switching to ChatCompletionRequest."""
+    from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
+
+    async def _fake_chat_completion(self, request, hooks=None):
+        del self, request, hooks
+        return _chat_response()
+
+    monkeypatch.setattr(OpenAIDisaggregatedService, "openai_chat_completion", _fake_chat_completion)
+
+    class _DefaultRequestTypeGateAdaptor(server_cls):
+        def _wrap_entry_point(
+            self,
+            entry_point,
+            request_type=UCompletionRequest,
+            hold_headers_until_first_chunk=True,
+        ):
+            inner = super()._wrap_entry_point(
+                entry_point,
+                request_type,
+                hold_headers_until_first_chunk=hold_headers_until_first_chunk,
+            )
+            if request_type is not ChatCompletionRequest:
+
+                async def rejected(req: request_type, raw_req: Request) -> Response:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "rejected-non-chat-default-request-type"},
+                    )
+
+                return rejected
+            return inner
+
+    with isolated_serve_env(tmp_path) as env:
+        server = _DefaultRequestTypeGateAdaptor(_disagg_server_config(), req_timeout_secs=7)
+        client = env.client(server.app, lifespan=False)
+
+        chat_resp = client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert chat_resp.status_code == 200, chat_resp.text
+
+        msg_resp = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert msg_resp.status_code == 403
+        assert msg_resp.json()["error"] == {
+            "type": "invalid_request_error",
+            "message": "rejected-non-chat-default-request-type",
+        }
 
 
 def test_anthropic_messages_streaming_and_rejection_through_wrap_override(tmp_path, server_cls):

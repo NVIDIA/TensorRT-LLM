@@ -1127,6 +1127,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
     def _install_routes(self, app: FastAPI, *,
                         enable_checkpoint_mode: bool) -> None:
+        # Route registration helpers still read self.app; bind it here until
+        # they take app directly, and use app consistently within this method.
         self.app = app
         if enable_checkpoint_mode:
             from tensorrt_llm.executor.checkpoint import CheckpointLifecycle
@@ -1135,7 +1137,7 @@ class OpenAIServer(_VideoRoutesMixin):
             checkpoint_backend = ExecutorCheckpointBackend(self.generator)
             self.checkpoint_lifecycle = CheckpointLifecycle(checkpoint_backend)
             register_checkpoint_routes(
-                self.app,
+                app,
                 self.checkpoint_lifecycle,
                 self._require_runtime_control_auth,
                 checkpoint_backend.ingress,
@@ -1145,12 +1147,12 @@ class OpenAIServer(_VideoRoutesMixin):
                     "/v1/models", "/energy_metrics"
                 }),
                 passive_prefixes=("/prometheus/metrics", ))
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
-                                                  "0") == "1"
+        app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
+                                             "0") == "1"
 
         # Every role serves the system endpoints. The composition root owns
         # the health probe's executor inspection and shutdown side effects.
-        self.app.state.ops_serving_system = SystemServing(
+        app.state.ops_serving_system = SystemServing(
             model=self.model,
             health_probe=self._health_probe,
             readiness_probe=self._frontend_is_ready)
@@ -1162,12 +1164,12 @@ class OpenAIServer(_VideoRoutesMixin):
             if not caps.harmony_model:
                 messages = AnthropicMessagesServing(
                     _AggregatedChatBackend(self))
-                self.app.state.anthropic_serving_messages = messages
-                self.app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
+                app.state.anthropic_serving_messages = messages
+                app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
                     render_resources=lambda: RenderResources.from_server(self))
-                self.app.state.anthropic_serving_batches = AnthropicBatchesServing(
+                app.state.anthropic_serving_batches = AnthropicBatchesServing(
                     runner=messages.run_batched_message)
-        attach_routers(self.app, caps)
+        attach_routers(app, caps)
 
         if self.server_role is ServerRole.VISUAL_GEN:
             assert self._is_visual_gen, \
@@ -1189,13 +1191,13 @@ class OpenAIServer(_VideoRoutesMixin):
             self._init_encode_batcher()
             if self.server_role is ServerRole.EMBEDDING:
                 self.register_embedding_routes()
-                mount_decision_endpoints(self.app, self)
+                mount_decision_endpoints(app, self)
             else:
                 self.register_rerank_routes()
         else:
             self.register_routes()
             if self.server_role is None:
-                mount_decision_endpoints(self.app, self)
+                mount_decision_endpoints(app, self)
 
     def _install_middleware(self, app: FastAPI) -> None:
         if self._collect_perf_metrics:
@@ -2906,7 +2908,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                     request.tools, self.tool_parser,
                                     forced_tool_name))
                         except ValueError as e:
-                            raise InvalidRequestError(message=str(e))
+                            raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
                     else:
                         # Strict-tools path: structural tags with the existing

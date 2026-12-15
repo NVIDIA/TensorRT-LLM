@@ -21,12 +21,17 @@ import logging
 import pytest
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.logger import logger as trtllm_logger
 from tensorrt_llm.serve._base.errors import DialectNeutralError, EngineFatalError, neutral_error
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve.api.anthropic import serving as serving_module
 from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
-from tensorrt_llm.serve.api.anthropic.serving import AnthropicMessagesServing, _error_type
+from tensorrt_llm.serve.api.anthropic.serving import (
+    AnthropicBatchesServing,
+    AnthropicMessagesServing,
+    _error_type,
+)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
@@ -346,6 +351,37 @@ def test_batched_unconvertible_response_is_an_errored_item_with_one_log(error_re
     )
     assert len(error_records) == 1
     assert "Invalid response from OpenAI chat pipeline in batch" in error_records[0]
+
+
+def test_batched_message_rewrites_context_length_exceeded_to_anthropic_wording():
+    backend = _Backend(
+        error=_serving_error(400),
+        message=context_length_exceeded_message(1024, 1025),
+    )
+
+    assert _run_batched(backend, _request()) == (
+        "errored",
+        {
+            "type": "invalid_request_error",
+            "message": "prompt is too long: 1025 tokens > 1023 maximum",
+        },
+    )
+
+
+def test_list_batches_direct_call_uses_default_int_limit():
+    async def _noop_runner(_req):
+        return "succeeded", {}
+
+    serving = AnthropicBatchesServing(runner=_noop_runner)
+    response = asyncio.run(serving.anthropic_list_batches())
+
+    assert response.status_code == 200
+    assert _body(response) == {
+        "data": [],
+        "has_more": False,
+        "first_id": None,
+        "last_id": None,
+    }
 
 
 # -- _error_type ----------------------------------------------------------------
