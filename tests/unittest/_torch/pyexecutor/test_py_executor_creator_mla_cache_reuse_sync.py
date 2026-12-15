@@ -460,6 +460,7 @@ def _run_create_py_executor(
         llm_args=llm_args,
         checkpoint_dir=None,
     )
+    assert isinstance(py_executor, _DummyPyExecutor)
     assert created_executors == [py_executor]
     kv_cache_manager = py_executor.resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER
@@ -634,6 +635,8 @@ def test_executor_startup_releases_encoder_profile_after_failure(
                     max_position_embeddings=128,
                 ),
                 attn_backend="TRTLLM",
+                # As the model loader copies it from the LLM arguments below.
+                disable_mm_encoder=profile_state == "disabled",
                 multimodal_config=MultimodalConfig(
                     encoder_cache_max_bytes=0,
                     encoder_data_parallel_size=1 if compiled_encoder else None,

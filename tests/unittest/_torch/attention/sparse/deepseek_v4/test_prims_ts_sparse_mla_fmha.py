@@ -4,6 +4,7 @@
 
 import gc
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -121,7 +122,13 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
     )
 
     class _Owner:  # weak-referenceable stand-ins for TrtllmAttention / the manager
-        pass
+        pool: torch.Tensor
+        swa_pool_ptr: int
+        compress_pool_ptrs: dict[int, int]
+        pp_layers: list[int]
+        _compress_ratios: dict[int, int]
+        dtype: torch.dtype
+        get_buffers: Callable[[int, DeepseekV4AttentionType], torch.Tensor]
 
     def make_manager(rows: int) -> _Owner:
         manager = _Owner()
@@ -239,7 +246,8 @@ def test_offloaded_compressed_rows_need_their_arena(
     their compress pool whether or not offload is on."""
 
     class _Attn:
-        pass
+        compress_ratio: int
+        layer_idx: int
 
     attn = _Attn()
     attn.compress_ratio = compress_ratio
@@ -1138,9 +1146,10 @@ def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch)
     """One worker group serves all distinct layer profiles before local plan loading."""
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile as pp
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
+    from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode
 
     planned, fanned, workspace_calls = [], [], []
-    mla_decode = _fake_sparse_plan(monkeypatch, planned)
+    wrapper_type = _fake_sparse_plan(monkeypatch, planned)
     monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", "2")
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
@@ -1169,12 +1178,14 @@ def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch)
     assert workspace.numel() == 20 * 512
     representative = lib._get_plan(metadata=eager, rows=15, extra=512, **profile)
     assert len(planned) == 6
-    compiler = mla_decode.BatchSparseMLADecodePagedTSWrapper.compile_kernel
+    compiler = wrapper_type.compile_kernel
     misses = compiler.cache_info().misses
     with monkeypatch.context() as no_jit:
         no_jit.setenv("FLASHINFER_DISABLE_JIT", "1")
         next_plan = lib._get_plan(metadata=eager, rows=14, extra=512, **profile)
     assert next_plan is not representative and planned[6:] == [(14, 512)]
+    assert isinstance(next_plan.wrapper, wrapper_type)
+    assert isinstance(representative.wrapper, wrapper_type)
     assert next_plan.wrapper.state["compiled"] is representative.wrapper.state["compiled"]
     assert compiler.cache_info().misses == misses
     assert len(fanned) == 1
@@ -1306,7 +1317,7 @@ def _fake_sparse_plan(monkeypatch, planned, *, signature_div=8):
     monkeypatch.setattr(
         mla_decode, "get_prims_ts_sparse_mla_decode_workspace_size", lambda *a, **kw: 1024
     )
-    return mla_decode
+    return _FakeWrapper
 
 
 def _attn_and_profile():
@@ -1341,7 +1352,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
 
     planned, fanned = [], []
-    mla_decode = _fake_sparse_plan(monkeypatch, planned)
+    wrapper_type = _fake_sparse_plan(monkeypatch, planned)
     monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", "2")
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
@@ -1360,9 +1371,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     fresh = SimpleNamespace(**{**vars(eager), "fmha_plan_caches": {}})
     mod._warmup_profiles([mod._PlanProfile(lib, extra=64, **profile)], fresh)
     assert planned == [(20, 64), (15, 64), (7, 64)]
-    assert (
-        mla_decode.BatchSparseMLADecodePagedTSWrapper.discovery_rows == list(range(20, 0, -1)) * 2
-    )
+    assert wrapper_type.discovery_rows == list(range(20, 0, -1)) * 2
     assert len(fanned) == 2
     assert [p["plan_kwargs"]["max_extra_topk"] for p in fanned[1][0]] == [64, 64, 64]
     payloads, workers = fanned[0]
@@ -1373,7 +1382,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     json.dumps(payloads)
 
     # Only missing specializations go to workers; every new metadata still gets all its plans.
-    cached = mla_decode.BatchSparseMLADecodePagedTSWrapper.cached_specs
+    cached = wrapper_type.cached_specs
     for cached_bucket in (0, 1, 2):
         cached.add((cached_bucket, 32))
         planned.clear()
@@ -1402,7 +1411,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     # The smaller cached variant is still loaded after the larger variants miss.
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
     cached.add((0, 32))
-    mla_decode.BatchSparseMLADecodePagedTSWrapper.compile_kernel.cache_clear()
+    wrapper_type.compile_kernel.cache_clear()
     planned.clear()
     fresh = SimpleNamespace(**{**vars(eager), "fmha_plan_caches": {}})
     mod._warmup_profiles([mod._PlanProfile(lib, extra=32, **profile)], fresh)

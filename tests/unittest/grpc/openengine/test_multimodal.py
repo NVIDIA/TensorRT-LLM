@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -132,6 +133,8 @@ class _ImageInputProcessor(BaseMultimodalInputProcessor):
 class _AudioInputProcessor:
     """Registered processor that does not use BaseMultimodalInputProcessor."""
 
+    supports_token_ids_input: bool
+
     _registered_model_type = _ImageConfig.model_type
     supported_modalities = frozenset({"image", "video", "audio"})
 
@@ -193,6 +196,9 @@ class _ResultHandle:
 
 
 class _ImageLlm:
+    _executor: SimpleNamespace
+    _is_remote_engine_frontend: bool
+
     def __init__(self, input_processor, config) -> None:
         self.input_processor = input_processor
         self._hf_model_config = config
@@ -470,10 +476,19 @@ async def test_prompt_validation_token_ids_are_reused_only_on_compatible_paths(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disabled", [False, True])
-async def test_disabled_mm_encoder_agrees_between_discovery_and_generate(image_llm, disabled):
+@pytest.mark.parametrize("disabled,remote", [(False, False), (True, False), (False, True)])
+async def test_media_support_agrees_between_discovery_and_generate(
+    image_llm: tuple[SimpleNamespace, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: bool,
+    remote: bool,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
     capability_llm, _ = image_llm
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
+    llm._is_remote_engine_frontend = remote
+    llm._executor = SimpleNamespace(capabilities=CapabilityCache())
     llm.args.disable_mm_encoder = disabled
     llm.args.reasoning_parser = None
     llm.args.max_seq_len = 2048
@@ -484,9 +499,14 @@ async def test_disabled_mm_encoder_agrees_between_discovery_and_generate(image_l
         model_pb2.GetModelInfoRequest(model="image-model"), FakeServicerContext()
     )
 
-    assert info.supports_multimodal is (not disabled)
-    assert list(info.extra["trtllm_supported_modalities"]) == ([] if disabled else ["image"])
-    if disabled:
+    expected = frozenset() if disabled or remote else frozenset({"image"})
+    assert request_mapping.media_capabilities_for_model(llm).modalities == expected
+    assert inference.supported_media_modalities == expected
+    assert info.supports_multimodal is bool(expected)
+    assert list(info.extra["trtllm_supported_modalities"]) == sorted(expected)
+    if not expected:
+        load = AsyncMock()
+        monkeypatch.setattr(request_mapping, "_load_media_item", load)
         context = FakeServicerContext()
         request = generation_pb2.GenerateRequest(
             request_id="disabled-encoder",
@@ -500,6 +520,7 @@ async def test_disabled_mm_encoder_agrees_between_discovery_and_generate(image_l
             async for _ in inference.Generate(request, context):
                 pass
         assert context.abort_code == grpc.StatusCode.UNIMPLEMENTED
+        load.assert_not_called()
         assert llm.generate_kwargs is None
         assert inference.active_request_count() == 0
 
