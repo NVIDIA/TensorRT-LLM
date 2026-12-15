@@ -598,7 +598,7 @@ def ep2_allgather_dim0_p2p(
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
 
-    next_epoch = channel.host_epoch + 1
+    next_epoch = (channel.host_epoch + 1) & 0xFFFFFFFF
 
     # 1-way fast paths: sender avoids local copy; receiver unpacks into an owned tensor
     # so the symmetric P2P slot is released strictly after the unpack finishes.

@@ -294,8 +294,8 @@ __device__ __forceinline__ uint64_t globalTimerNs()
     return ns;
 }
 
-//! Upper bound (30 s) on cross-GPU spin waits before trapping with a diagnosable CUDA error.
-constexpr uint64_t kEngramSpinTimeoutNs = 30ULL * 1000ULL * 1000ULL * 1000ULL;
+//! Upper bound (300 s) on cross-GPU spin waits before trapping with a diagnosable CUDA error.
+constexpr uint64_t kEngramSpinTimeoutNs = 300ULL * 1000ULL * 1000ULL * 1000ULL;
 
 __device__ __forceinline__ float2 bf2U32ToF2(uint32_t raw)
 {
