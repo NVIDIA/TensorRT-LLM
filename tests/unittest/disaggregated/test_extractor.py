@@ -62,6 +62,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CacheTier,
     LayerId,
     SsmLayerConfig,
+    SsmLifeCycle,
 )
 
 
@@ -274,17 +275,17 @@ def test_layer_group_meta_serialization():
 
 
 def _fake_group_life_cycle(impl):
-    """Return a fake impl's ``get_group_life_cycle``.
+    """Derive the group's lifecycle from its first layer, including recurrent groups."""
 
-    Each group's attention life cycle has the window of its first layer's config, as the
-    native registry derives it, and none when the stub configures no such layer.
-    """
-
-    def get_group_life_cycle(group_id: int) -> AttnLifeCycle:
+    def get_group_life_cycle(group_id: int) -> AttnLifeCycle | SsmLifeCycle:
         layers = impl.init_config.layers
-        first_layer = int(impl.buffer_grouping[group_id][0].layer_id)
-        window = layers[first_layer].window_size if first_layer < len(layers) else None
-        return AttnLifeCycle(window, 0)
+        first = int(impl.buffer_grouping[group_id][0].layer_id)
+        if first >= len(layers):
+            return AttnLifeCycle(None, 0)
+        layer = layers[first]
+        if isinstance(layer, SsmLayerConfig):
+            return SsmLifeCycle(layer.reuse_policy)
+        return AttnLifeCycle(layer.window_size, 0)
 
     return get_group_life_cycle
 
@@ -360,9 +361,14 @@ def _make_fake_v2_manager(
         pool_group_descs=[pg_desc],
     )
     impl.get_group_life_cycle = _fake_group_life_cycle(impl)
+
+    def group_window_size(group: int) -> int | None:
+        lifecycle = impl.get_group_life_cycle(group)
+        return lifecycle.window_size if isinstance(lifecycle, AttnLifeCycle) else None
+
     return Mock(
         spec=KVCacheManagerV2,
-        layer_group_window_size=lambda group: impl.get_group_life_cycle(group).window_size,
+        layer_group_window_size=group_window_size,
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
