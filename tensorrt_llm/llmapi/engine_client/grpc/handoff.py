@@ -23,7 +23,11 @@ from tensorrt_llm.contracts.engine.v1.bindings import (
     output_pb2,
     request_pb2,
 )
-from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.disaggregated_params import (
+    SIGNED_HANDOFF_OPAQUE_MAGIC,
+    DisaggregatedParams,
+    DisaggScheduleStyle,
+)
 
 from .errors import EngineProtocolError, EngineValidationError, make_logprob
 
@@ -46,7 +50,6 @@ __all__ = [
 ]
 
 _BytesLike: TypeAlias = bytes | bytearray | memoryview
-SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
 _REQ_TYPE_TO_PHASE: dict[str, int] = {
     "context_and_generation": int(common_pb2.PHASE_AGGREGATED),
     "context_only": int(common_pb2.PHASE_CONTEXT_ONLY),
@@ -74,16 +77,27 @@ _BYTES_T = (bytes, bytearray, memoryview)
 
 
 class ContextTerminalCase(enum.Enum):
-    """Classification of context-only terminal responses."""
+    """Row-level classification of context-only terminal responses.
+
+    Describes the terminal row shape only; callers must inspect
+    ``ContextResponseHandoff.needs_generation`` to decide whether to dispatch a
+    generation leg.
+    """
 
     CONTEXT_DONE = "context_done"
     EARLY_STOP_SKIP_GEN = "early_stop_skip_gen"
-    REMOTE_TAIL_NEEDS_GEN = "remote_tail_needs_gen"
+    REMOTE_TAIL = "remote_tail"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ContextResponseHandoff:
-    """Decoded context-only terminal metadata and native DisaggregatedParams."""
+    """Decoded context-only terminal metadata and native DisaggregatedParams.
+
+    ``needs_generation`` is the sole dispatch signal: it is ``False`` both for
+    ``EARLY_STOP_SKIP_GEN`` and for ``GENERATION_FIRST`` ``CONTEXT_DONE`` /
+    ``REMOTE_TAIL`` rows (whose generation leg was already submitted with the
+    rendezvous ticket). ``terminal_case`` classifies the context row only.
+    """
 
     terminal_case: ContextTerminalCase
     needs_generation: bool
@@ -179,33 +193,36 @@ def schedule_style_to_proto(
     style: DisaggScheduleStyle | int | str | None, *, allow_none: bool = False
 ) -> int:
     """Map native ``DisaggScheduleStyle`` (0/1) or name to proto ``ScheduleStyle`` (1/2)."""
-    fld = "disagg.schedule_style"
+    field_name = "disagg.schedule_style"
     if style is None:
         if allow_none:
             return int(common_pb2.SCHEDULE_STYLE_UNSPECIFIED)
-        raise EngineValidationError("schedule_style is required.", field=fld)
-    val: int | None = None
+        raise EngineValidationError("schedule_style is required.", field=field_name)
+    proto_value: int | None = None
     if isinstance(style, str):
-        val = _STYLE_NAMES.get(style.strip().lower())
+        proto_value = _STYLE_NAMES.get(style.strip().lower())
     elif isinstance(style, int) and not isinstance(style, bool):
-        val = NATIVE_SCHEDULE_STYLE_TO_PROTO.get(int(style))
-    if val is None:
-        raise EngineValidationError(f"Unknown schedule_style: {style!r}.", field=fld)
-    return val
+        proto_value = NATIVE_SCHEDULE_STYLE_TO_PROTO.get(int(style))
+    if proto_value is None:
+        raise EngineValidationError(f"Unknown schedule_style: {style!r}.", field=field_name)
+    return proto_value
 
 
 def schedule_style_from_proto(
     proto_style: int, *, allow_unspecified: bool = False
 ) -> DisaggScheduleStyle | None:
     """Map proto ``ScheduleStyle`` (1/2) to native ``DisaggScheduleStyle`` (0/1)."""
-    fld = "disagg.schedule_style"
+    field_name = "disagg.schedule_style"
     if isinstance(proto_style, bool) or not isinstance(proto_style, int):
-        raise EngineValidationError("Proto ScheduleStyle must be int.", field=fld)
+        raise EngineValidationError("Proto ScheduleStyle must be int.", field=field_name)
     if proto_style == int(common_pb2.SCHEDULE_STYLE_UNSPECIFIED) and allow_unspecified:
         return None
-    if (native := PROTO_SCHEDULE_STYLE_TO_NATIVE.get(int(proto_style))) is None:
-        raise EngineValidationError(f"Invalid proto ScheduleStyle: {proto_style}.", field=fld)
-    return native
+    native_style = PROTO_SCHEDULE_STYLE_TO_NATIVE.get(int(proto_style))
+    if native_style is None:
+        raise EngineValidationError(
+            f"Invalid proto ScheduleStyle: {proto_style}.", field=field_name
+        )
+    return native_style
 
 
 def encode_prefill_usage(usage: object) -> common_pb2.PrefillUsage | None:
@@ -213,30 +230,48 @@ def encode_prefill_usage(usage: object) -> common_pb2.PrefillUsage | None:
     if usage is None:
         return None
     if isinstance(usage, common_pb2.PrefillUsage):
-        u = usage
-        return common_pb2.PrefillUsage(prompt_tokens=u.prompt_tokens, cached_tokens=u.cached_tokens)
-    k = "cached_tokens"
+        return common_pb2.PrefillUsage(
+            prompt_tokens=usage.prompt_tokens,
+            cached_tokens=usage.cached_tokens,
+        )
     if isinstance(usage, Mapping):
-        det = usage.get("prompt_tokens_details")
-        rp, rc0 = usage.get("prompt_tokens", 0), usage.get(k, 0)
+        details = usage.get("prompt_tokens_details")
+        raw_prompt_tokens = usage.get("prompt_tokens", 0)
+        flat_cached_tokens = usage.get("cached_tokens", 0)
     else:
-        det = getattr(usage, "prompt_tokens_details", None)
-        rp, rc0 = getattr(usage, "prompt_tokens", 0), getattr(usage, k, 0)
-    dc = det.get(k) if isinstance(det, Mapping) else getattr(det, k, None)
-    rc, fld = (rc0 if dc is None else dc), "disagg.prefill_usage"
+        details = getattr(usage, "prompt_tokens_details", None)
+        raw_prompt_tokens = getattr(usage, "prompt_tokens", 0)
+        flat_cached_tokens = getattr(usage, "cached_tokens", 0)
+    nested_cached_tokens = (
+        details.get("cached_tokens")
+        if isinstance(details, Mapping)
+        else getattr(details, "cached_tokens", None)
+    )
+    raw_cached_tokens = flat_cached_tokens if nested_cached_tokens is None else nested_cached_tokens
+    field_name = "disagg.prefill_usage"
     return common_pb2.PrefillUsage(
-        prompt_tokens=_uint(0 if rp is None else rp, _U32_MAX, fld, "prompt_tokens"),
-        cached_tokens=_uint(0 if rc is None else rc, _U32_MAX, fld, k),
+        prompt_tokens=_uint(
+            0 if raw_prompt_tokens is None else raw_prompt_tokens,
+            _U32_MAX,
+            field_name,
+            "prompt_tokens",
+        ),
+        cached_tokens=_uint(
+            0 if raw_cached_tokens is None else raw_cached_tokens,
+            _U32_MAX,
+            field_name,
+            "cached_tokens",
+        ),
     )
 
 
 def decode_prefill_usage(msg: common_pb2.PrefillUsage) -> dict[str, object]:
     """Decode ``PrefillUsage`` into the native ``ctx_usage`` dictionary."""
-    pt = int(msg.prompt_tokens)
+    prompt_tokens = int(msg.prompt_tokens)
     return {
-        "prompt_tokens": pt,
+        "prompt_tokens": prompt_tokens,
         "completion_tokens": 0,
-        "total_tokens": pt,
+        "total_tokens": prompt_tokens,
         "prompt_tokens_details": {"cached_tokens": int(msg.cached_tokens)},
     }
 
@@ -244,20 +279,27 @@ def decode_prefill_usage(msg: common_pb2.PrefillUsage) -> dict[str, object]:
 def _decode_first_lps(
     entries: Sequence[disagg_pb2.FirstTokenLogprob],
 ) -> list[float | dict[int, object]]:
-    out: list[float | dict[int, object]] = []
-    for e in entries:
-        tid, rk = int(e.token_id), int(e.rank)
-        if not e.topk and rk == 0:
-            v = float(e.logprob)
-            out.append({} if tid == -1 and math.isnan(v) else v)
+    decoded: list[float | dict[int, object]] = []
+    for entry in entries:
+        token_id = int(entry.token_id)
+        rank = int(entry.rank)
+        if not entry.topk and rank == 0:
+            logprob_value = float(entry.logprob)
+            decoded.append({} if token_id == -1 and math.isnan(logprob_value) else logprob_value)
             continue
-        slp = next((float(c.logprob) for c in e.topk if int(c.token_id) == tid), float(e.logprob))
-        rmap: dict[int, object] = {tid: make_logprob(logprob=slp, rank=rk or None)}
-        for pos, c in enumerate(e.topk, 1):
-            if (cid := int(c.token_id)) != tid:
-                rmap[cid] = make_logprob(logprob=float(c.logprob), rank=pos)
-        out.append(rmap)
-    return out
+        sampled_logprob = next(
+            (float(cand.logprob) for cand in entry.topk if int(cand.token_id) == token_id),
+            float(entry.logprob),
+        )
+        token_map: dict[int, object] = {
+            token_id: make_logprob(logprob=sampled_logprob, rank=rank or None)
+        }
+        for position, cand in enumerate(entry.topk, 1):
+            cand_id = int(cand.token_id)
+            if cand_id != token_id:
+                token_map[cand_id] = make_logprob(logprob=float(cand.logprob), rank=position)
+        decoded.append(token_map)
+    return decoded
 
 
 def _parse_handoff_readonly(
@@ -352,11 +394,13 @@ def _kv_handoff_to_disaggregated_params(
     style = PROTO_SCHEDULE_STYLE_TO_NATIVE.get(int(kv.schedule_style))
     if style is None:
         raise EngineProtocolError(f"Invalid KvHandoff schedule_style: {kv.schedule_style}.")
-    did = int(kv.disagg_request_id)
-    cid = int(kv.ctx_engine_request_id) if kv.HasField("ctx_engine_request_id") else did
-    tail = int(kv.remote_tail_start) if kv.HasField("remote_tail_start") else None
-    is_tail = tail is not None
-    mm = kv.multimodal if kv.HasField("multimodal") else None
+    disagg_request_id = int(kv.disagg_request_id)
+    ctx_request_id = (
+        int(kv.ctx_engine_request_id) if kv.HasField("ctx_engine_request_id") else disagg_request_id
+    )
+    remote_tail_start = int(kv.remote_tail_start) if kv.HasField("remote_tail_start") else None
+    is_tail = remote_tail_start is not None
+    multimodal = kv.multimodal if kv.HasField("multimodal") else None
     first_gen_tokens: list[int] = []
     draft_tokens: list[int] | None = []
     first_gen_log_probs: list[float | dict[int, object]] | None = None
@@ -377,17 +421,21 @@ def _kv_handoff_to_disaggregated_params(
             first_gen_tokens=first_gen_tokens,
             first_gen_log_probs=first_gen_log_probs,
             first_gen_logits=first_gen_logits,
-            ctx_request_id=cid,
+            ctx_request_id=ctx_request_id,
             opaque_state=wrapped_opaque_state,
             draft_tokens=draft_tokens,
-            disagg_request_id=did,
+            disagg_request_id=disagg_request_id,
             ctx_dp_rank=int(kv.ctx_dp_rank) if kv.HasField("ctx_dp_rank") else None,
             ctx_info_endpoint=kv.ctx_endpoint or None,
             schedule_style=style,
             ctx_usage=ctx_usage,
-            remote_tail_start=tail,
-            multimodal_positions=list(mm.positions) if (mm and mm.positions) else None,
-            multimodal_lengths=list(mm.lengths) if (mm and mm.lengths) else None,
+            remote_tail_start=remote_tail_start,
+            multimodal_positions=(
+                list(multimodal.positions) if (multimodal and multimodal.positions) else None
+            ),
+            multimodal_lengths=(
+                list(multimodal.lengths) if (multimodal and multimodal.lengths) else None
+            ),
         )
     except (ValueError, TypeError) as exc:
         raise EngineProtocolError(f"Malformed KvHandoff payload: {exc}") from exc
@@ -405,9 +453,15 @@ def decode_context_response(
     prefer_torch: bool = True,
     max_handoff_bytes: int | None = None,
 ) -> ContextResponseHandoff:
-    """Decode a context-only terminal row across all three context terminal cases."""
+    """Decode a context-only terminal row across all three context terminal cases.
+
+    Although ``common.proto`` documents ``FinalInfo.prefill_usage`` on
+    ``FINISH_REASON_CONTEXT_DONE``, an omitted ``prefill_usage`` is accepted
+    (yielding ``ctx_usage=None``) for compatibility with native TRT-LLM context
+    workers that emit ``FinalInfo.prefill_usage`` only when ``ctx_usage`` is set.
+    """
     limit = _validate_max_handoff_bytes(max_handoff_bytes)
-    fin = int(finish)
+    finish_reason = int(finish)
     extra = _parse_row_extra(row_extra)
     if extra is not None and extra.HasField("final_info"):
         final_info = extra.final_info
@@ -416,24 +470,31 @@ def decode_context_response(
         if usage is None and final_info.HasField("usage"):
             usage = final_info.usage
     ctx_usage = decode_prefill_usage(prefill_usage) if prefill_usage is not None else None
-    if fin in (common_pb2.FINISH_REASON_END_ID, common_pb2.FINISH_REASON_STOP_SEQUENCE):
+    if finish_reason in (
+        common_pb2.FINISH_REASON_END_ID,
+        common_pb2.FINISH_REASON_STOP_SEQUENCE,
+    ):
         if raw_signed_handoff is not None or (extra is not None and extra.HasField("handoff")):
             raise EngineProtocolError("Early-stop context row must not carry a SignedHandoff.")
-        emitted = [int(t) for t in row_tokens]
-        if not emitted:
+        emitted_tokens = [int(t) for t in row_tokens]
+        if not emitted_tokens:
             raise EngineProtocolError("Early-stop context row must carry the sampled token.")
-        comp = int(usage.completion_tokens) if (usage and usage.completion_tokens) else len(emitted)
+        completion_tokens = (
+            int(usage.completion_tokens)
+            if (usage and usage.completion_tokens)
+            else len(emitted_tokens)
+        )
         params = DisaggregatedParams(request_type="context_only", ctx_usage=ctx_usage)
         return ContextResponseHandoff(
             terminal_case=ContextTerminalCase.EARLY_STOP_SKIP_GEN,
             needs_generation=False,
             finish_reason="stop",
-            output_token_ids=emitted,
-            completion_tokens=comp,
+            output_token_ids=emitted_tokens,
+            completion_tokens=completion_tokens,
             disaggregated_params=params,
         )
-    if fin != common_pb2.FINISH_REASON_CONTEXT_DONE:
-        raise EngineProtocolError(f"Unsupported context-only finish reason: {fin}")
+    if finish_reason != common_pb2.FINISH_REASON_CONTEXT_DONE:
+        raise EngineProtocolError(f"Unsupported context-only finish reason: {finish_reason}")
     if row_tokens or (usage is not None and int(usage.completion_tokens) != 0):
         raise EngineProtocolError("CONTEXT_DONE requires empty tokens and completion_tokens=0.")
     if raw_signed_handoff is None:
@@ -456,9 +517,7 @@ def decode_context_response(
         prefer_torch=prefer_torch,
     )
     is_gen_first = int(kv.schedule_style) == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
-    terminal_case = (
-        ContextTerminalCase.REMOTE_TAIL_NEEDS_GEN if is_tail else ContextTerminalCase.CONTEXT_DONE
-    )
+    terminal_case = ContextTerminalCase.REMOTE_TAIL if is_tail else ContextTerminalCase.CONTEXT_DONE
     return ContextResponseHandoff(
         terminal_case=terminal_case,
         needs_generation=not is_gen_first,
@@ -478,32 +537,68 @@ def apply_generation_request_disagg(
     prompt_tail_omitted_tokens: int = 0,
     max_handoff_bytes: int | None = None,
 ) -> GenerationRequestHandoff:
-    """Populate ``PHASE_GENERATION_ONLY`` using raw ``SignedHandoff`` as authoritative envelope."""
+    """Populate ``PHASE_GENERATION_ONLY`` using raw ``SignedHandoff`` as authoritative envelope.
+
+    Populates only ``req.phase`` and ``req.disagg`` without modifying
+    ``req.prompt_tokens``. When ``result.kv_handoff`` carries a non-empty
+    ``expanded_prompt_tokens`` (media-mode rewrite), the caller is responsible
+    for replacing ``req.prompt_tokens`` with those tokens per ``request.proto``.
+    """
     _validate_phase_and_fields(req, params, int(common_pb2.PHASE_GENERATION_ONLY))
     limit = _validate_max_handoff_bytes(max_handoff_bytes)
-    omitted = _uint(prompt_tail_omitted_tokens, _U32_MAX, "disagg.prompt_tail_omitted_tokens", "n")
+    omitted_tokens = _uint(
+        prompt_tail_omitted_tokens, _U32_MAX, "disagg.prompt_tail_omitted_tokens", "n"
+    )
     raw = unwrap_signed_handoff_from_opaque_state(params.opaque_state, max_handoff_bytes=limit)
     signed, kv = _parse_handoff_readonly(
         raw, proto_err=False, max_handoff_bytes=limit, require_unsigned_gen_first=True
     )
-    env_id = int(kv.disagg_request_id)
-    exp_ctx = int(kv.ctx_engine_request_id) if kv.HasField("ctx_engine_request_id") else env_id
-    env_tail = int(kv.remote_tail_start) if kv.HasField("remote_tail_start") else None
-    for mirror, exp, max_v, fld, lbl in (
-        (params.disagg_request_id, env_id, _U64_MAX, "disagg.request_id", "disagg_request_id"),
-        (params.ctx_request_id, exp_ctx, _U64_MAX, "disagg.handoff", "ctx_request_id"),
-        (params.remote_tail_start, env_tail, _U32_MAX, "disagg.handoff", "remote_tail_start"),
-    ):
-        if mirror is not None and (exp is None or _uint(mirror, max_v, fld, lbl) != exp):
-            raise _herr(f"Mirror {lbl} conflicts with SignedHandoff.", fld)
-    env_s, outer = int(kv.schedule_style), params.schedule_style
-    if env_s not in PROTO_SCHEDULE_STYLE_TO_NATIVE:
-        raise _herr(f"Invalid KvHandoff schedule_style: {env_s}.", "disagg.schedule_style")
-    if outer is not None and schedule_style_to_proto(outer) != env_s:
+    envelope_request_id = int(kv.disagg_request_id)
+    expected_ctx_request_id = (
+        int(kv.ctx_engine_request_id)
+        if kv.HasField("ctx_engine_request_id")
+        else envelope_request_id
+    )
+    envelope_remote_tail = int(kv.remote_tail_start) if kv.HasField("remote_tail_start") else None
+    mirror_checks = (
+        (
+            params.disagg_request_id,
+            envelope_request_id,
+            _U64_MAX,
+            "disagg.request_id",
+            "disagg_request_id",
+        ),
+        (
+            params.ctx_request_id,
+            expected_ctx_request_id,
+            _U64_MAX,
+            "disagg.handoff",
+            "ctx_request_id",
+        ),
+        (
+            params.remote_tail_start,
+            envelope_remote_tail,
+            _U32_MAX,
+            "disagg.handoff",
+            "remote_tail_start",
+        ),
+    )
+    for mirror_val, expected_val, max_val, field_name, label in mirror_checks:
+        if mirror_val is not None and (
+            expected_val is None or _uint(mirror_val, max_val, field_name, label) != expected_val
+        ):
+            raise _herr(f"Mirror {label} conflicts with SignedHandoff.", field_name)
+    envelope_style = int(kv.schedule_style)
+    outer_style = params.schedule_style
+    if envelope_style not in PROTO_SCHEDULE_STYLE_TO_NATIVE:
+        raise _herr(f"Invalid KvHandoff schedule_style: {envelope_style}.", "disagg.schedule_style")
+    if outer_style is not None and schedule_style_to_proto(outer_style) != envelope_style:
         raise _herr("Mirror schedule_style conflicts with SignedHandoff.", "disagg.schedule_style")
-    if omitted > 0 and (
+    # request_digest hashes the full context prompt; omitting leading prompt tokens
+    # on the wire replaces them with zeros and would break host digest verification.
+    if omitted_tokens > 0 and (
         kv.HasField("remote_tail_start")
-        or env_s == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+        or envelope_style == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
         or bool(kv.request_digest)
         or int(kv.digest_version) != 0
     ):
@@ -516,10 +611,11 @@ def apply_generation_request_disagg(
     prefill = encode_prefill_usage(params.ctx_usage)
     req.phase = common_pb2.PHASE_GENERATION_ONLY
     req.ClearField("disagg")
-    req.disagg.request_id, req.disagg.schedule_style = env_id, env_s
+    req.disagg.request_id = envelope_request_id
+    req.disagg.schedule_style = envelope_style
     req.disagg.handoff.CopyFrom(signed)
     if prefill is not None:
         req.disagg.prefill_usage.CopyFrom(prefill)
-    if omitted:
-        req.disagg.prompt_tail_omitted_tokens = omitted
-    return GenerationRequestHandoff(env_id, env_s, raw, kv)
+    if omitted_tokens:
+        req.disagg.prompt_tail_omitted_tokens = omitted_tokens
+    return GenerationRequestHandoff(envelope_request_id, envelope_style, raw, kv)

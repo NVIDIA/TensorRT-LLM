@@ -33,6 +33,9 @@ class DisaggScheduleStyle(IntEnum):
     GENERATION_FIRST = 1
 
 
+SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
+
+
 @dataclass(slots=True, kw_only=True)
 class DisaggregatedParams:
     """Disaggregated serving parameters.
@@ -101,7 +104,8 @@ class DisaggregatedParams:
     def get_context_phase_params(self) -> tllme.ContextPhaseParams:
         if (
             isinstance(self.opaque_state, (bytes, bytearray, memoryview))
-            and memoryview(self.opaque_state)[:12].tobytes() == b"\x00TRTLLM_SH1\x00"
+            and memoryview(self.opaque_state)[: len(SIGNED_HANDOFF_OPAQUE_MAGIC)].tobytes()
+            == SIGNED_HANDOFF_OPAQUE_MAGIC
         ):
             raise ValueError(
                 "SignedHandoff-wrapped opaque_state is only valid for remote gRPC "
