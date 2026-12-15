@@ -1197,17 +1197,20 @@ def _narrow_weights(seed=11):
     return {
         **_tiny_weights(False),
         "fc.weight": rnd(hidden, TARGET_HIDDEN * NUM_CAPTURE),
-        "input_adapter.weight": rnd(hidden, TARGET_HIDDEN),
-        "output_adapter.weight": rnd(TARGET_HIDDEN, hidden),
+        # Stored in FP32 so the BF16 drafter has to convert them.
+        "input_adapter.weight": rnd(hidden, TARGET_HIDDEN).float(),
+        "output_adapter.weight": rnd(TARGET_HIDDEN, hidden).float(),
     }
 
 
-def _narrow_drafter(dflash2: bool = False):
+def _narrow_drafter(dflash2: bool = False, cls=DFlashForCausalLM):
     from tensorrt_llm._torch.model_config import ModelConfig
 
-    return DFlashForCausalLM(
-        ModelConfig(pretrained_config=_narrow_config(dflash2), attn_backend="TRTLLM")
-    )
+    return cls(ModelConfig(pretrained_config=_narrow_config(dflash2), attn_backend="TRTLLM"))
+
+
+class _DFlashSubclass(DFlashForCausalLM):
+    """Stands for the DSpark, LiLiCorr and Laguna drafters, which subclass DFlashForCausalLM."""
 
 
 @pytest.mark.cpu_only
@@ -1244,9 +1247,14 @@ def test_narrow_checkpoint_needs_both_adapters(key, transform):
 
 
 @needs_gpu
-def test_narrow_config_on_a_dflash2_drafter_is_rejected():
+@pytest.mark.parametrize(
+    "dflash2, cls",
+    [(True, DFlashForCausalLM), (False, _DFlashSubclass)],
+    ids=["dflash2", "subclass"],
+)
+def test_narrow_config_on_a_drafter_variant_is_rejected(dflash2, cls):
     with pytest.raises(NotImplementedError, match="supported only for generic DFlash"):
-        _narrow_drafter(dflash2=True)
+        _narrow_drafter(dflash2, cls)
 
 
 @needs_gpu
@@ -1262,12 +1270,16 @@ def test_narrow_block_decode_adapts_in_and_out_of_the_target_width():
 
     out = _run_block_decode(drafter, captured, noise_embedding)
 
-    input_adapter, output_adapter = drafter.input_adapter, drafter.output_adapter
+    # The reference applies the checkpoint's adapter weights, not the drafter's copies.
+    input_weight, output_weight = (
+        weights[f"{name}.weight"].to("cuda", torch.bfloat16)
+        for name in ("input_adapter", "output_adapter")
+    )
     drafter.input_adapter = drafter.output_adapter = None
     with torch.no_grad():
-        adapted = input_adapter(noise_embedding.to("cuda", torch.bfloat16))
+        adapted = F.linear(noise_embedding.to("cuda", torch.bfloat16), input_weight)
         inner = _run_block_decode(drafter, captured, adapted.float().cpu())
-        expected = output_adapter(inner.to("cuda", torch.bfloat16)).float().cpu()
+        expected = F.linear(inner.to("cuda", torch.bfloat16), output_weight).float().cpu()
 
     assert out.shape == (BLOCK, TARGET_HIDDEN)
     torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)

@@ -1363,9 +1363,12 @@ class DFlashForCausalLM(nn.Module):
                     f"of shape {list(shape)}; the checkpoint has "
                     f"{None if weight is None else list(weight.shape)}."
                 )
+        # The adapters sit on the draft's activation path, so they take the draft's
+        # dtype whatever dtype the checkpoint stores them in.
+        dtype = self.model.norm.weight.dtype
         for name, weight in adapter_weights.items():
             adapter = nn.Linear(
-                weight.shape[1], weight.shape[0], bias=False, device="cuda", dtype=weight.dtype
+                weight.shape[1], weight.shape[0], bias=False, device="cuda", dtype=dtype
             )
             adapter.weight.data.copy_(weight)
             setattr(self, name, adapter)
