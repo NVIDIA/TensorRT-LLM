@@ -25,7 +25,7 @@ from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
 from tensorrt_llm.media.encoding import save_videos
 
 
-@pytest.mark.parametrize("chunk_sizes", [(29,), (17, 1, 11)])
+@pytest.mark.parametrize("chunk_sizes", [(29,), (17, 1, 11)], ids=["single_chunk", "split_chunks"])
 def test_streamed_mp4_matches_whole_clip_encode(
     tmp_path: Path, _visual_gen_deps, chunk_sizes: tuple[int, ...]
 ) -> None:
