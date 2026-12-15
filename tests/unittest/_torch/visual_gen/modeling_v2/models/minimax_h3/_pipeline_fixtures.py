@@ -120,8 +120,10 @@ class _SyntheticInputs:
         num_latent_frames: int,
         latent_height: int,
         latent_width: int,
+        frame_sink=None,
     ) -> torch.Tensor:
         del rows, num_condition_rows, num_latent_frames, latent_height, latent_width
+        assert frame_sink is None
         return torch.zeros(1, 124, 32, 32, 3, dtype=torch.uint8)
 
     def _decode_audio(self, rows: torch.Tensor, num_audio_latents: int) -> torch.Tensor:

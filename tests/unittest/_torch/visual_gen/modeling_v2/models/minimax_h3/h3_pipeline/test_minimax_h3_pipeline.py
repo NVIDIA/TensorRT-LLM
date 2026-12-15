@@ -1297,6 +1297,7 @@ def test_infer_supports_a_last_frame_without_a_first_frame(
             num_frames=124,
             frame_rate=24.0,
             num_inference_steps=4,
+            _accepts_encoded_mp4=False,
         ),
     )
 
@@ -1328,11 +1329,13 @@ def test_infer_unwraps_the_executor_single_prompt_list() -> None:
             num_frames=124,
             frame_rate=24.0,
             num_inference_steps=2,
+            _accepts_encoded_mp4=False,
         ),
     )
 
     assert pipeline.infer(request) == "output"
     assert captured["prompt"] == "one public API prompt"
+    assert captured["stream_encode"] is False
 
 
 def test_prepare_request_derives_default_canvas_from_last_only_keyframe(
@@ -2129,9 +2132,9 @@ def test_h3_forward_decodes_only_on_vae_ranks(
     calls = []
     video_decode, audio_decode = pipeline._decode_video, pipeline._decode_audio
 
-    def decode_video(*args):
+    def decode_video(*args, **kwargs):
         calls.append("video")
-        return video_decode(*args)
+        return video_decode(*args, **kwargs)
 
     def decode_audio(*args):
         calls.append("audio")
