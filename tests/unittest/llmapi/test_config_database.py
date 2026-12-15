@@ -105,7 +105,6 @@ _BEAM_PINNED_DEFAULTS = (
     "pipeline_parallel_size",
     "enable_attention_dp",
     "attn_backend",
-    "enable_chunked_prefill",
     "max_num_tokens",
     "kv_cache_config.enable_block_reuse",
     "kv_cache_config.use_kv_cache_manager_v2",

@@ -286,8 +286,8 @@ def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
     assert args.reasoning_parser == "beam_harmony_text" and args.attn_backend == "TRTLLM"
     assert (args.tensor_parallel_size, args.pipeline_parallel_size) == (4, 1)
     assert (args.moe_tensor_parallel_size, args.moe_expert_parallel_size) == (4, 1)
-    assert not args.enable_attention_dp and not args.enable_chunked_prefill
-    assert (args.max_batch_size, args.max_seq_len, args.max_num_tokens) == (64, 69632, 8192)
+    assert not args.enable_attention_dp and args.enable_chunked_prefill
+    assert (args.max_batch_size, args.max_seq_len, args.max_num_tokens) == (64, 1048576, 8192)
     cache = args.kv_cache_config
     assert cache.dtype == "fp8" and cache.max_tokens == 4456448
     assert (
@@ -316,7 +316,7 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     drafter = _drafter_dir(tmp_path / "drafter")
     config = _materialize(_RECIPES[mode], tmp_path, drafter)
     kwargs = _serve_llm_kwargs(model, config)
-    assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is False
+    assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is True
     args = TorchLlmArgs(**kwargs)
     assert str(args.model) == model
     assert Path(args.beam_kv_cache_scale_file) == tmp_path / "beam-1.0-nvfp4-dflash2-kv-scales.json"
@@ -365,7 +365,7 @@ def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape, monkeypatc
     assert args.beam_kv_cache_scale_file == override
     assert args.max_batch_size == 4
     assert args.cuda_graph_config is None and args.disable_overlap_scheduler
-    assert args.kv_cache_config.dtype == "fp8" and not args.enable_chunked_prefill
+    assert args.kv_cache_config.dtype == "fp8" and args.enable_chunked_prefill
 
 
 def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape, monkeypatch):

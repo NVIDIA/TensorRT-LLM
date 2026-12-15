@@ -66,7 +66,7 @@ directory on each worker.
 | Speculative decoding | DFlash2 drafter (`decoding_type: DFlash`), seven proposals per step (eight verification rows), TRTLLM draft attention, strict greedy verification |
 | KV cache | One `KVCacheManagerV2` holding the target's 52 and the drafter's 5 KV layers, FP8 E4M3 with the explicit scale table; full-block prefix reuse enabled, partial-block reuse disabled |
 | Attention backend | TRTLLM |
-| Execution | Eager: CUDA graphs, overlap scheduling and chunked prefill disabled |
+| Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
 | Server | Native OpenAI-compatible server, one frontend, text-only |
 
 The recipes under `examples/configs/curated/` hold these settings:
@@ -121,7 +121,7 @@ The aggregated recipe uses the following limits.
 | Limit | Recipe value | Basis |
 |---|---|---|
 | Concurrent requests per engine step (`max_batch_size`) | 64 | In aggregated serving, 64 concurrent GSM8K requests were answered (64/64, finish reason `stop`). |
-| Prompt plus generated tokens per request (`max_seq_len`) | 69,632 | The 65,536-token completion allowance plus the rendered prompt. |
+| Prompt plus generated tokens per request (`max_seq_len`) | 1,048,576 | The target and drafter have the same context limit. Leave room for the reply. |
 | New token rows per engine step (`max_num_tokens`) | 8,192 | The target's maximum per model call. |
 | KV-cache sizing limit (`kv_cache_config.max_tokens`) | 4,456,448 | The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool. |
 
@@ -130,8 +130,8 @@ The aggregated recipe uses the following limits.
   `TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`.
 - `max_seq_len` bounds the prompt plus all generated tokens, including reasoning tokens. A
   configured capacity is not a claim of evaluated accuracy at that length.
-- With chunked prefill disabled, a prompt must fit `max_num_tokens` in one step.
-- In two aggregated launches on the same four GB300s, the server reached readiness in
+- Chunked prefill processes long prompts in steps of at most 8,192 tokens.
+- In two earlier launches with a shorter sequence limit on four GB300s, the server reached readiness in
   178 s with profiling enabled and 166 s with profiling skipped. Both launches allocated
   the same three pools on each rank, totaling 23,420,387,328 bytes per rank at 32 tokens
   per block.
@@ -142,10 +142,10 @@ The aggregated recipe uses the following limits.
   | Target, 512-token sliding window | 43 | 11,049 | 353,568 |
   | Drafter, 4,096-token sliding window | 5 | 95,436 | 3,053,952 |
 
-  A 69,632-token request needs 2,176 full-attention blocks. With no shared prefix, that
-  pool holds at most 24 such requests before scheduler reserves. The 64-request result
-  above was measured on shorter GSM8K requests, with about 103 GB of total memory in use
-  per GPU. Higher concurrency was not qualified.
+  At 32 tokens per block, a full-length request needs 32,768 full-attention blocks
+  before scheduler reserves. The pool above could hold only one such request.
+  Check the pool sizes in your startup log before choosing concurrency. The
+  64-request measurement used shorter GSM8K requests.
 - The drafter is trained with a larger block than the eight verification rows of this recipe, so
   the server logs a warning recommending a larger `max_draft_len`. Seven proposals is the
   qualified setting; the target accepts no other draft length.
@@ -241,10 +241,10 @@ llm = LLM(
     enable_attention_dp=False,
     attn_backend="TRTLLM",
     disable_overlap_scheduler=True,
-    enable_chunked_prefill=False,
+    enable_chunked_prefill=True,
     cuda_graph_config=None,
     max_batch_size=64,
-    max_seq_len=69632,
+    max_seq_len=1048576,
     max_num_tokens=8192,
     kv_cache_config=KvCacheConfig(
         enable_block_reuse=True,
@@ -294,7 +294,7 @@ speculative decoding) does not qualify this configuration.
   sizes and between fresh and reused-cache execution or speculative and ordinary decoding
   because the target's own numerics differ
   across these execution shapes. Exact token parity across these modes is not established.
-- Tool calling, CUDA graphs, overlap scheduling, chunked prefill, attention data parallelism,
+- Tool calling, CUDA graphs, overlap scheduling, attention data parallelism,
   other GPU architectures and other parallel layouts are not qualified by these recipes.
 
 The model's implementation and generated-input regression coverage are described in the

@@ -21,7 +21,7 @@ implementation.
 | Attention | TRTLLM backend; 512-token sliding attention and full attention according to the checkpoint's layer schedule |
 | KV cache | BF16 by default; opt-in FP8 E4M3 for target and drafter with explicit per-layer scales; native `KVCacheManagerV2`, full-block prefix reuse |
 | Generation | Native `TorchSampler` for ordinary decoding; native DFlash worker and speculative sampler for optional DFlash2 greedy decoding |
-| Execution | Eager; CUDA graphs, overlap scheduling, and chunked prefill disabled |
+| Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
 | Serving | One aggregated `trtllm-serve` server with streaming and non-streaming text |
 
 The expert provider currently dispatches selected experts in a host-driven loop.
@@ -82,9 +82,10 @@ HTTP 400 before generation, including streaming requests and `tool_choice: none`
 Omit `tools` or pass an empty list for text-only requests.
 
 
-The sequence limit includes prompt and generated tokens. With chunked prefill off,
-the prompt must also fit the per-step token budget; the model accepts at most 8192
-new token rows per call (`max_num_tokens`), and selection refuses a larger budget.
+The DFlash2 recipes allow up to 1,048,576 tokens across the prompt and reply.
+Chunked prefill handles long prompts in steps of at most 8,192 tokens
+(`max_num_tokens`). The drafter reserves extra positions for speculative lookahead
+without changing the request limit.
 Configured sequence capacity does not establish accuracy at the maximum sequence
 length. Shared KV capacity must cover concurrently active requests; do not infer
 capacity from batch size alone.
@@ -109,9 +110,8 @@ target verification rows) is the only draft length the target serves; selection
 refuses other draft lengths, schedules, rejection sampling and the overlap
 scheduler.
 
-Non-causal windowed draft block attention uses Torch SDPA over the drafter's
-paged KV layers because TRTLLM-Gen does not support that mask. Target verification
-retains TRTLLM attention. Accepted proposals must match the target's greedy choice
+FP8 draft attention reads scaled KV from the shared manager's pages using
+the TRTLLM backend. Target verification also uses TRTLLM attention. Accepted proposals must match the target's greedy choice
 on the verification logits; independent ordinary and speculative runs can still
 diverge at near ties when GEMM/collective shapes change.
 
@@ -218,5 +218,5 @@ manual-only and must not be registered in L0, nightly or long-running CI.
   live in the test tree alongside their generated-input tests.
 
 Other GPU architectures, parallel layouts, other speculative modes,
-CUDA graphs, overlap scheduling, chunked prefill and tool calling are not
+CUDA graphs, overlap scheduling and tool calling are not
 qualified by this implementation.
