@@ -16056,14 +16056,10 @@ class PyExecutor:
         self._prefetched_request_ids.discard(request.py_request_id)
         self.disagg.forget_request(request)
         for engine in (self.model_engine, self.draft_model_engine):
-            model = getattr(engine, "model", None)
-            release = getattr(model, "release_request_state", None)
+            release = getattr(getattr(engine, "model", None),
+                              "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
-            worker = getattr(model, "spec_worker", None)
-            release_tail = getattr(worker, "release_private_tail", None)
-            if release_tail is not None:
-                release_tail(request.py_request_id)
         if route_capture is not None:
             if for_recompute:
                 route_capture.prepare_recompute(request.py_request_id)
