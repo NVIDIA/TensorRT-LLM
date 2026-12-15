@@ -379,15 +379,25 @@ class PrefillTarget:
         Every FFN GEMM input is the 1 x 128 block-FP8 quantization of the row, a per-row
         function: each rank quantizes its own rows (and runs the router on them), and the
         gather moves FP8 rows, their scales and the router logits instead of BF16 rows every
-        rank would quantize again.
+        rank would quantize again. The three travel as one byte row per token, so the step
+        pays one all-gather per FFN instead of three.
         """
         comm = self.comm
+        hidden = x.shape[-1]
         x_fp8, x_scale = fp8_quantize_1x128(x)
-        x_fp8 = comm.gather(x_fp8.view(torch.uint8), num_tokens).view(torch.float8_e4m3fn)
-        # Gathered row-major, then returned to the K-block-major layout the GEMMs read.
-        x_scale = comm.gather(x_scale.t().contiguous(), num_tokens).t().contiguous()
-        if isinstance(mlp, MoeLayer):
-            logits = comm.gather(mlp.router_logits(x), num_tokens)
+        moe = isinstance(mlp, MoeLayer)
+        # Each token's row: its FP8 values, its FP32 1 x 128 scales (row-major), then for the
+        # MoE its FP32 router logits; every section is a multiple of 16 bytes.
+        parts = [x_fp8.view(torch.uint8), x_scale.t().contiguous().view(torch.uint8)]
+        if moe:
+            parts.append(mlp.router_logits(x).view(torch.uint8))
+        full = comm.gather(torch.cat(parts, dim=1), num_tokens)
+        scale_end = hidden + hidden // 128 * 4
+        x_fp8 = full[:, :hidden].contiguous().view(torch.float8_e4m3fn)
+        # Returned to the K-block-major layout the GEMMs read.
+        x_scale = full[:, hidden:scale_end].contiguous().view(torch.float32).t().contiguous()
+        if moe:
+            logits = full[:, scale_end:].contiguous().view(torch.float32)
             return mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace)
         return mlp.partial_from_fp8(x_fp8, x_scale)
 
