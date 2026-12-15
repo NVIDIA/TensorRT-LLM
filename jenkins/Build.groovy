@@ -162,6 +162,7 @@ def BUILD_CONFIGS = [
     (CPP_TEST_BUNDLE): true,
     (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=1 --nixl_root /opt/nvidia/nvda_nixl --mooncake_root /usr/local/Mooncake --micro_benchmarks",
     (TARNAME) : "TensorRT-LLM.tar.gz",
+    pythonTag: "cp312",
     platformTag: "manylinux_2_39_x86_64",
     wheelDirectory: "dlfw/",
     typeCheck: true,
@@ -178,6 +179,7 @@ def BUILD_CONFIGS = [
     (WHEEL_EXTRA_ARGS) : "--nixl_root /opt/nvidia/nvda_nixl --mooncake_root /usr/local/Mooncake",
     (TARNAME) : "TensorRT-LLM-GH200.tar.gz",
     (BUILD_JOBS_FOR_CONFIG): "8", // TODO: Remove after fix the build OOM issue on SBSA
+    pythonTag: "cp312",
     platformTag: "manylinux_2_39_aarch64",
     wheelDirectory: "dlfw/",
   ],
@@ -450,7 +452,7 @@ def artifactoryFailureMessage(String location, String path, String status, Strin
 // netrcPath.
 def cachedArtifactExists(String legacyPath, String netrcPath)
 {
-    def url = trtllm_utils.llmArtifactsUrl("aws", legacyPath)
+    def url = trtllm_utils.llmArtifactsUrl("aws", legacyPath).replace("+", "%2B")
     def status = artifactoryRequestStatus("HEAD", url, netrcPath)
     echo "Cached artifact ${url}: HTTP status ${status}"
     if (status == "200") {
@@ -481,8 +483,9 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
                 trtllm_utils.writeArtifactoryNetrc(netrcPath)
                 def absent = []
-                for (artifact in artifacts) {
-                    def legacyPath = "${reuseArtifactPath}/${artifact.key}"
+                def artifactKeys = artifacts.keySet().toList()
+                for (artifactKey in artifactKeys) {
+                    def legacyPath = "${reuseArtifactPath}/${artifactKey}"
                     if (!cachedArtifactExists(legacyPath, netrcPath)) {
                         absent.add(legacyPath)
                     }
@@ -491,12 +494,14 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                     error("Cached artifacts are not on aws: ${absent.join(', ')}")
                 }
                 def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
-                for (artifact in artifacts) {
-                    def sourcePath = "${sourceRoot}/${artifact.key}"
-                    def targetPath = "${targetRoot}/${artifact.key}"
+                for (artifactKey in artifactKeys) {
+                    def sourcePath = "${sourceRoot}/${artifactKey}"
+                    def targetPath = "${targetRoot}/${artifactKey}"
                     echo "Copying cached artifact ${sourcePath} to ${targetPath}"
                     def status = artifactoryRequestStatus(
-                        "POST", "${copyApi}/${sourcePath}?to=/${targetPath}", netrcPath)
+                        "POST",
+                        "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
+                        netrcPath)
                     if (!(status ==~ /2\d\d/)) {
                         error(artifactoryFailureMessage("aws", targetPath, status, "deploy"))
                     }
@@ -602,15 +607,24 @@ def consumesBoltForArch(cpuArch)
     return BOLT_CONSUME_ENABLED && (!triples || cpuArch in triples)
 }
 
-def prepareLLMBuild(pipeline, config, versionOverride)
+def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
 {
     def buildFlags = BUILD_CONFIGS[config]
     def tarName = buildFlags[TARNAME]
     def cpuArch = config.contains("linux_x86_64") ? X86_64_TRIPLE : AARCH64_TRIPLE
-    // Wheel filenames are determined by the build, so these configurations must
-    // run before their complete artifact map is available.
-    def artifacts = tarName && !buildFlags.containsKey("wheelDirectory") ? [(tarName): tarName] : [:]
+    def artifacts = [:]
+    if (tarName) {
+        artifacts[tarName] = tarName
+        if (buildFlags[CPP_TEST_BUNDLE]) {
+            artifacts["cpp-tests-${tarName}"] = "cpp-tests-${tarName}"
+        }
+    }
+    if (buildFlags.containsKey("wheelDirectory") && wheelVersion) {
+        def wheelName = "tensorrt_llm-${wheelVersion}-${buildFlags.pythonTag}-${buildFlags.pythonTag}-${buildFlags.platformTag}.whl"
+        artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = null
+    }
     def runner = {
+        artifacts.clear()
         def wheelEnv = !tarName ? ["CMAKE_POLICY_VERSION_MINIMUM=3.5"] : []
         withEnv(wheelEnv) {
             runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
@@ -1007,23 +1021,50 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
     }
 
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
+    def reuseArtifactPath = env.reuseArtifactPath
+    // Cached canonical tarballs do not prove BOLT succeeded, and their initial
+    // artifact map does not include the bolted variant. DLFW release wheels
+    // require this run's successful optimization when BOLT consume is enabled.
+    if (reuseArtifactPath && (BOLT_PUBLISH_VARIANT || consumesBoltForArch(cpu_arch))) {
+        echo "[bolt-consume] ignoring reuseArtifactPath: required BOLT artifacts must be produced by this run"
+        reuseArtifactPath = null
+    }
+
+    def wheelVersion = null
+    if (reuseArtifactPath) {
+        wheelVersion = versionOverride.trim()
+        if (!wheelVersion) {
+            def versionDir = pwd(tmp: true)
+            trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "tensorrt_llm/version.py", versionDir)
+            def versionLine = readFile("${versionDir}/version.py").readLines().find { it.startsWith("__version__") }
+            def parts = versionLine ? versionLine.split('"') : []
+            wheelVersion = parts.size() >= 2 ? parts[1].trim() : ""
+            if (!wheelVersion) {
+                echo "Could not parse __version__ from tensorrt_llm/version.py; disabling reuseArtifactPath"
+                reuseArtifactPath = null
+            }
+        }
+    }
+
     buildConfigs = [
         "Build TRT-LLM": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
             pipeline,
             cpu_arch == AARCH64_TRIPLE ?
                 CONFIG_LINUX_AARCH64 : CONFIG_LINUX_X86_64_VANILLA,
-            versionOverride),
+            versionOverride,
+            wheelVersion),
         "Build TRT-LLM LLVM": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
             pipeline,
             cpu_arch == AARCH64_TRIPLE ?
                 CONFIG_LINUX_AARCH64_LLVM : CONFIG_LINUX_X86_64_LLVM,
-            versionOverride),
+            versionOverride,
+            wheelVersion),
     ]
 
     if (cpu_arch == X86_64_TRIPLE) {
         buildConfigs += [
         "Build TRT-LLM SingleDevice": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
-            pipeline, CONFIG_LINUX_X86_64_SINGLE_DEVICE, versionOverride),
+            pipeline, CONFIG_LINUX_X86_64_SINGLE_DEVICE, versionOverride, wheelVersion),
         ]
     }
 
@@ -1044,7 +1085,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
             error("Missing wheel build image ${buildFlags.imageParameter ? "${buildFlags.imageParameter} / " : ""}${buildFlags.imageKey}")
         }
         buildConfigs["Build Wheel ${buildFlags.pythonTag}"] =
-            [image] + prepareLLMBuild(pipeline, config, versionOverride)
+            [image] + prepareLLMBuild(pipeline, config, versionOverride, wheelVersion)
     }
 
     rtServer (
@@ -1057,14 +1098,6 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         // The default value (if not configured) is 300 seconds:
         timeout: 300
     )
-    def reuseArtifactPath = env.reuseArtifactPath
-    // Cached canonical tarballs do not prove BOLT succeeded, and their initial
-    // artifact map does not include the bolted variant. DLFW release wheels
-    // require this run's successful optimization when BOLT consume is enabled.
-    if (reuseArtifactPath && (BOLT_PUBLISH_VARIANT || consumesBoltForArch(cpu_arch))) {
-        echo "[bolt-consume] ignoring reuseArtifactPath: required BOLT artifacts must be produced by this run"
-        reuseArtifactPath = null
-    }
 
     def k8s_cpu = "amd64"
     if (cpu_arch == AARCH64_TRIPLE) {

@@ -6859,6 +6859,7 @@ def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, bo
 {
     def expectedVersion = (versionOverride ?: "").trim()
     def kitmakerWheelUrls = []
+    def failures = []
 
     for (key in sanityCheckConfigs.keySet().toList()) {
         def values = sanityCheckConfigs[key]
@@ -6869,48 +6870,58 @@ def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, bo
         if (!needRepack && !needKitmaker) {
             continue
         }
-        def cpver = cpverFromSanityCheckKey(key)
-        def publicWheelDirectory = isDlfw ? "${cpu_arch}/dlfw" : cpu_arch
-        def wheelDir = "${ARTIFACT_PATH}/${publicWheelDirectory}"
-        def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
-        def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
-        def wheelArtifact = "${wheelDir}/${wheelName}"
+        try {
+            def cpver = cpverFromSanityCheckKey(key)
+            def publicWheelDirectory = isDlfw ? "${cpu_arch}/dlfw" : cpu_arch
+            def wheelDir = "${ARTIFACT_PATH}/${publicWheelDirectory}"
+            def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
+            def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
+            def wheelArtifact = "${wheelDir}/${wheelName}"
 
-        if (needRepack) {
-            def workDir = "${pwd(tmp: true)}/dlfw-repack-${UUID.randomUUID().toString()}"
-            def downloadedWheel = "${workDir}/${wheelName}"
-            def localWheelDir = "local-version"
-            sh "mkdir -p '${workDir}' && rm -rf '${localWheelDir}'"
-            try {
-                timeout(time: 40, unit: 'MINUTES') {
-                    fetchBuildArtifact(pipeline, wheelArtifact, downloadedWheel)
+            if (needRepack) {
+                def workDir = "${pwd(tmp: true)}/dlfw-repack-${UUID.randomUUID().toString()}"
+                def downloadedWheel = "${workDir}/${wheelName}"
+                def localWheelDir = "local-version"
+                sh "mkdir -p '${workDir}' && rm -rf '${localWheelDir}'"
+                try {
+                    timeout(time: 40, unit: 'MINUTES') {
+                        fetchBuildArtifact(pipeline, wheelArtifact, downloadedWheel)
+                    }
+                    trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/repack_wheel.py", "repack-scripts")
+                    def ngcVersion = sh(returnStdout: true, script: 'echo "$NVIDIA_PYTORCH_VERSION"').trim()
+                    if (!(ngcVersion ==~ /\d+\.\d+/)) {
+                        error("Invalid NVIDIA_PYTORCH_VERSION in the DLFW build image: '${ngcVersion}'")
+                    }
+                    def localVersion = "ngcpytorch${ngcVersion.replace('.', '')}"
+                    def localWheelPath = sh(returnStdout: true, script:
+                        "python3 'repack-scripts/repack_wheel.py' '${downloadedWheel}' '${localVersion}' " +
+                        "--output-dir '${localWheelDir}'").readLines().last().trim()
+                    def localWheelName = localWheelPath.tokenize('/').last()
+                    trtllm_utils.uploadArtifacts(
+                        "${localWheelDir}/${localWheelName}",
+                        trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/"),
+                        "aws")
+                } finally {
+                    sh "rm -rf '${workDir}' '${localWheelDir}'"
                 }
-                trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/repack_wheel.py", "repack-scripts")
-                def ngcVersion = sh(returnStdout: true, script: 'echo "$NVIDIA_PYTORCH_VERSION"').trim()
-                if (!(ngcVersion ==~ /\d+\.\d+/)) {
-                    error("Invalid NVIDIA_PYTORCH_VERSION in the DLFW build image: '${ngcVersion}'")
-                }
-                def localVersion = "ngcpytorch${ngcVersion.replace('.', '')}"
-                def localWheelPath = sh(returnStdout: true, script:
-                    "python3 'repack-scripts/repack_wheel.py' '${downloadedWheel}' '${localVersion}' " +
-                    "--output-dir '${localWheelDir}'").readLines().last().trim()
-                def localWheelName = localWheelPath.tokenize('/').last()
-                trtllm_utils.uploadArtifacts(
-                    "${localWheelDir}/${localWheelName}",
-                    trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/"),
-                    "aws")
-            } finally {
-                sh "rm -rf '${workDir}' '${localWheelDir}'"
             }
-        }
 
-        if (needKitmaker) {
-            kitmakerWheelUrls << trtllm_utils.llmArtifactsUrl("aws", wheelArtifact)
+            if (needKitmaker) {
+                kitmakerWheelUrls << trtllm_utils.llmArtifactsUrl("aws", wheelArtifact)
+            }
+        } catch (InterruptedException e) {
+            throw e
+        } catch (Exception e) {
+            echo "[wheel-release] ${key} failed: ${e}"
+            failures << "${key}: ${e.getMessage() ?: e}"
         }
     }
 
     if (kitmakerWheelUrls) {
         runKitmakerWheelDryRuns(pipeline, kitmakerWheelUrls, KITMAKER_PUBLISH_TO)
+    }
+    if (failures) {
+        error("Wheel release failed: ${failures.join('; ')}")
     }
 }
 
