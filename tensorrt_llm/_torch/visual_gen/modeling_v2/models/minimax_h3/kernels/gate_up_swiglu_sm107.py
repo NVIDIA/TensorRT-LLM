@@ -140,7 +140,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
             self.acc_dtype = cutlass.Float32
             self.cta_group = tcgen05.CtaGroup.TWO
             self.mma_inst_shape = (256, 256, 16)
-            self.mma_tiler = (512, 256, mma_tile_k)  # 2 x inst M -> Bkeep/Breuse
+            self.mma_tiler = (512, 256, mma_tile_k)  # Two M atoms per tile
             self.cluster_shape_mn = cluster_shape_mn
             self.fallback_cluster_shape_mn = fallback_cluster_shape_mn
             self.num_ab_stage = num_ab_stage
@@ -161,7 +161,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
             # each accumulator half drains while the other half still computes
             self.skew_kb = skew_kb
 
-        def _make_tiled_mma(self, b_collector_op=CollectorOp.DISCARD):
+        def _make_tiled_mma(self):
             # No M permutation: the 512-row MMA tile is 2 atoms of 256 rows; within atom c the
             # pair's CTA v owns rows 256c + 128v + [0, 128) (keep acc c=0, reuse acc c=1).
             return sm107_helpers.make_trivial_tiled_mma(
@@ -173,7 +173,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                 self.cta_group,
                 self.mma_inst_shape,
                 permutation_mnk=(1, 1, 1),
-                b_collector_op=b_collector_op,
+                b_collector_op=CollectorOp.DISCARD,
             )
 
         @cute.jit
@@ -194,8 +194,6 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                 stride=((K_DIM, D_HALF * K_DIM, HALF_TILE_N * K_DIM), 1),
             )
             wgt = cute.make_tensor(wgt.iterator, logical_weight_layout)
-            tiled_mma_bkeep = self._make_tiled_mma()
-            tiled_mma_breuse = self._make_tiled_mma()
 
             self.cluster_layout_vmnk = cute.tiled_divide(
                 cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
@@ -276,8 +274,6 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
 
             self.kernel(
                 tiled_mma,
-                tiled_mma_bkeep,
-                tiled_mma_breuse,
                 (tma_atom_a, fb_tma_atom_a),
                 (tma_tensor_a, fb_tma_tensor_a),
                 (tma_atom_b, fb_tma_atom_b),
@@ -300,8 +296,6 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
         def kernel(
             self,
             tiled_mma: cute.TiledMma,
-            tiled_mma_bkeep: cute.TiledMma,
-            tiled_mma_breuse: cute.TiledMma,
             tma_atom_a: Tuple[cute.CopyAtom, cute.CopyAtom],
             mA_mk: Tuple[cute.Tensor, cute.Tensor],
             tma_atom_b: Tuple[cute.CopyAtom, cute.CopyAtom],
@@ -321,8 +315,6 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
             if is_preferred_cluster:
                 self.kernel_impl(
                     tiled_mma,
-                    tiled_mma_bkeep,
-                    tiled_mma_breuse,
                     tma_atom_a[0],
                     mA_mk[0],
                     tma_atom_b[0],
@@ -337,8 +329,6 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
             else:
                 self.kernel_impl(
                     tiled_mma,
-                    tiled_mma_bkeep,
-                    tiled_mma_breuse,
                     tma_atom_a[1],
                     mA_mk[1],
                     tma_atom_b[1],
@@ -374,8 +364,6 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
         def kernel_impl(
             self,
             tiled_mma: cute.TiledMma,
-            tiled_mma_bkeep: cute.TiledMma,
-            tiled_mma_breuse: cute.TiledMma,
             tma_atom_a: cute.CopyAtom,
             mA_mk: cute.Tensor,
             tma_atom_b: cute.CopyAtom,
@@ -627,7 +615,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                     clc_consumer_state.advance()
                 clc_pipeline.producer_tail(clc_producer_state)
 
-            # ---------------- MMA warp (Bkeep / Breuse) ----------------
+            # ---------------- MMA warp ----------------
             if warp_idx == self.mma_warp_id:
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -683,9 +671,8 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                                     tCtAcc_reuse,
                                 )
                             h.release()
-                        # ---- middle: Bkeep/Breuse pairs share the B operand collector ----
-                        tiled_mma_bkeep.set(tcgen05.Field.ACCUMULATE, True)
-                        tiled_mma_breuse.set(tcgen05.Field.ACCUMULATE, True)
+                        # Both M atoms use the same shared-memory B fragment with collector DISCARD.
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                         peek_ab_full_status = ab_consumer.try_wait()
                         for k_tile in cutlass.range(skew, k_tile_cnt - skew, 1, unroll=2):
                             handle = ab_consumer.wait_and_advance(peek_ab_full_status)
@@ -694,14 +681,14 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                             for k_phase in cutlass.range_constexpr(num_kphase):
                                 tCrB_slice = tCrB_stage[(None, 0, k_phase)]
                                 cute.gemm(
-                                    tiled_mma_bkeep,
+                                    tiled_mma,
                                     tCtAcc_keep,
                                     tCrA_stage[(None, 0, k_phase)],
                                     tCrB_slice,
                                     tCtAcc_keep,
                                 )
                                 cute.gemm(
-                                    tiled_mma_breuse,
+                                    tiled_mma,
                                     tCtAcc_reuse,
                                     tCrA_stage[(None, 1, k_phase)],
                                     tCrB_slice,
