@@ -4599,6 +4599,58 @@ def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait
     )
 
 
+def test_a_failed_key_draw_in_a_followers_zeromq_queue_keeps_every_rank_on_the_existing_wait(
+    monkeypatch,
+) -> None:
+    """The leader's TCP connection to follower 1 is refused, so the group falls back to
+    ZeroMqQueue, here the real class. A follower's queue draws its HMAC key (os.urandom) once it
+    is bound, and the draw fails in follower 2's queue alone: the fallback votes on it as on a
+    failed bind, so every rank makes the same collectives and keeps the existing wait, with the
+    reason logged. Every other draw, the followers' TCP keys among them, reads as usual.
+    Fail-before: the draw's OSError left follower 2's worker before the endpoint gather, where
+    the other ranks waited for it."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+    from tensorrt_llm.logger import logger
+
+    construct, read, failed = ipc.ZeroMqQueue.__init__.__code__, os.urandom, []
+
+    def urandom(size: int) -> bytes:
+        # Only the draw that follower 2's ZeroMqQueue makes in its constructor fails.
+        if getattr(_RANK, "value", None) == 2 and sys._getframe(1).f_code is construct:
+            failed.append(size)
+            raise OSError(errno.EMFILE, "Too many open files")
+        return read(size)
+
+    monkeypatch.setattr(os, "urandom", urandom)
+    monkeypatch.setattr(runtime, "_REMOTE_SETUP_S", 1.0)
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    _use_fake_niql(monkeypatch, _FakeNiql(tcp_unreached=(1,)))
+    world = _ThreadWorld(3)
+    tiers = [runtime.WakeTier.REMOTE] * 3
+    addresses = [None, "127.0.0.1", "127.0.0.1"]
+
+    def run(rank):
+        _RANK.value = rank
+        worker = IdleNotificationRuntime(
+            world.comm(rank), addresses[rank], tiers, None, remote=("tcp",)
+        )
+        executor = _remote_executor(rank)
+        with worker.worker(executor):
+            installed = executor.request_broadcaster.idle_notification
+        return worker.remote_transport, installed, executor._idle_notification_runtime
+
+    assert _run_ranks(3, run) == [(None, None, None)] * 3
+    assert len(failed) == 1
+    assert world.kinds[0] == world.kinds[1] == world.kinds[2]
+    line = (
+        "MPI idle notification inactive (auto): remote follower 2 cannot open its ZeroMqQueue "
+        "(key: EMFILE); keeping existing wait"
+    )
+    assert [call.args[0] for call in info.call_args_list].count(line) == 3
+
+
 @pytest.mark.parametrize("failure", ["listen", "connect"])
 def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, failure) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -6003,6 +6055,72 @@ def test_a_failed_tcp_blob_read_on_the_leader_fails_only_that_pair(monkeypatch) 
     # Each end's channel, the leader's in the order it dials: follower 1's pair is open.
     ends = {(channel.rank, channel.tcp_count): channel.closed for channel in fabric.channels}
     assert ends == {(0, 1): False, (0, 2): True, (1, 1): False, (2, 1): True}
+
+
+def _fail_the_first_entropy_read(monkeypatch, rank: int) -> None:
+    """Make ``rank``'s first ``os.urandom`` call raise, as where the entropy read fails (EMFILE: no
+    file descriptor left for /dev/urandom); every later call reads as usual."""
+    read, failed = os.urandom, []
+
+    def urandom(size: int) -> bytes:
+        if getattr(_RANK, "value", None) == rank and not failed:
+            failed.append(size)
+            raise OSError(errno.EMFILE, "Too many open files")
+        return read(size)
+
+    monkeypatch.setattr(os, "urandom", urandom)
+
+
+def test_a_failed_key_draw_moves_only_its_rdma_follower_to_tcp(monkeypatch) -> None:
+    """A follower draws its MAC key (os.urandom) before it opens anything. A draw that raises fails
+    that follower in the setup's vote, as a channel that failed to open does: every rank takes the
+    same outcome, follower 2 moves to TCP with no RDMA domain or channel of its own opened, and
+    follower 1 keeps RDMA. Fail-before: follower 2 drew its key after its channel opened, outside
+    the guard, so its OSError left the setup with that channel and its domain open, while the
+    other ranks waited for it in the offers' gather."""
+    fabric = _FakeNiql(devices={1: "mlx5_0", 2: "mlx5_11"})
+    _fail_the_first_entropy_read(monkeypatch, 2)
+    results, message = _run_rdma_world(monkeypatch, fabric, 3)
+    assert [transport for transport, _, _ in results] == ["rdma+tcp", "rdma", "tcp"]
+    assert message.endswith("; rank 2: tcp (rdma: key: EMFILE)")
+    # Follower 1's receiving domain and the leader's on its rail: none for follower 2, all closed.
+    assert [(domain.device, domain.receiver) for domain in fabric.domains] == [
+        ("mlx5_0", True),
+        ("mlx5_0", False),
+    ]
+    assert all(domain.closed for domain in fabric.domains)
+
+
+def test_a_failed_key_draw_fails_only_its_tcp_pair_with_nothing_open(monkeypatch) -> None:
+    """A TCP follower draws its MAC key before it opens anything too. A draw that raises goes into
+    the setup's vote for that follower only: every rank makes the same collectives and agrees that
+    follower 2's pair failed, for which no rank opened a domain or a channel, while follower 1's
+    pair connects and stays open. Fail-before: follower 2's OSError left the setup with its
+    listener and its domain open, while the other ranks waited for it in the listeners' gather."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    fabric = _FakeNiql()
+    _use_fake_niql(monkeypatch, fabric)
+    _fail_the_first_entropy_read(monkeypatch, 2)
+    world = _ThreadWorld(3)
+    tiers = [runtime.WakeTier.REMOTE] * 3
+
+    def run(rank):
+        _RANK.value = rank
+        worker = IdleNotificationRuntime(
+            world.comm(rank), "127.0.0.1" if rank else None, tiers, None, remote=("tcp",)
+        )
+        _, failed, connected, _ = worker._setup_tcp(rank, [1, 2])
+        return failed, connected
+
+    assert _run_ranks(3, run) == [({2: "key: EMFILE"}, {1})] * 3
+    assert world.kinds[0] == world.kinds[1] == world.kinds[2]
+    # Follower 1's listener, then the leader's channel to it, each in a domain of its own.
+    assert [(channel.rank, channel.closed) for channel in fabric.channels] == [
+        (1, False),
+        (0, False),
+    ]
+    assert [domain.rank for domain in fabric.tcp_domains] == [1, 0]
 
 
 def test_rdma_followers_receive_on_their_fabric_card_and_the_summary_counts_tiers(
