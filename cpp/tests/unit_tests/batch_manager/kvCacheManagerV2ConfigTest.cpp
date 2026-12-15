@@ -828,7 +828,7 @@ TEST(KvCacheManagerV2ConfigTest, RemoteCacheTierConfigAsyncAndStagingValidation)
     EXPECT_THROW(mixedCounts.validate(), AssertionError);
 }
 
-TEST(KvCacheManagerV2ConfigTest, RequiredRegionIsTheOnlyRequiredSsmLifecycle)
+TEST(KvCacheManagerV2ConfigTest, RequiredRegionsCanShareACheckpointEndpoint)
 {
     // The replay-region layout with the SSM layers' state and conv buffers moved into a REQUIRED region declared
     // first: the SSM layers keep no buffers of their own.
@@ -869,11 +869,11 @@ TEST(KvCacheManagerV2ConfigTest, RequiredRegionIsTheOnlyRequiredSsmLifecycle)
         EXPECT_EQ(attributes.at(BufferId{layerId, "old_x"}).lifeCycleId, replayLc);
     }
 
-    // Beside it, an SSM layer buffer or a second region may take any policy but REQUIRED.
+    // Only REQUIRED groups constrain the endpoint, irrespective of how they declare their buffers.
     for (auto const policy : {ReusePolicy::PRIVATE, ReusePolicy::OPTIONAL, ReusePolicy::REQUIRED})
     {
         SCOPED_TRACE(static_cast<int>(policy));
-        bool const admitted = policy != ReusePolicy::REQUIRED;
+        size_t const expectedCount = policy == ReusePolicy::REQUIRED ? 2U : 1U;
         auto withLayerBuffer = config;
         std::get<SsmLayerConfig>(withLayerBuffer.layers[1])
             .buffers.push_back(BufferConfig{.role = "extra", .size = 64, .reusePolicy = policy});
@@ -883,14 +883,8 @@ TEST(KvCacheManagerV2ConfigTest, RequiredRegionIsTheOnlyRequiredSsmLifecycle)
         ASSERT_NO_THROW(withRegion.validate());
         for (auto const* candidate : {&withLayerBuffer, &withRegion})
         {
-            if (admitted)
-            {
-                EXPECT_NO_THROW(LifeCycleRegistry{*candidate});
-            }
-            else
-            {
-                EXPECT_THROW(LifeCycleRegistry{*candidate}, tensorrt_llm::common::TllmException);
-            }
+            LifeCycleRegistry const groups(*candidate);
+            EXPECT_EQ(groups.requiredSsmLifeCycleIds().size(), expectedCount);
         }
     }
 }

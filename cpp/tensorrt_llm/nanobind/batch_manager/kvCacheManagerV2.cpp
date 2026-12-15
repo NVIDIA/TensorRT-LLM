@@ -2305,8 +2305,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "commit",
             [](kv::KvCache& self, nb::object acceptedInputTokens, nb::object beamSearchIndices, bool isEnd,
-                bool ssmFromPending)
+                bool ssmFromPending, std::optional<std::vector<int>> const& snapshotGroups)
             {
+                if (snapshotGroups && ssmFromPending)
+                {
+                    throw nb::value_error("snapshot_groups cannot select a pending snapshot");
+                }
                 // An empty token list with is_end=True must still stop committing, so we do not
                 // early-return on empty; commit() handles it. beam_search_indices is only
                 // rejected when there are tokens, matching the reference ordering.
@@ -2324,11 +2328,25 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         TLLM_CHECK_WITH_INFO(!(self.textOnly() && !knownNoDigest),
                             "commit() received a digest token on a text_only sequence — hashing would be corrupted");
                         nb::gil_scoped_release release;
-                        self.commit(view, isEnd, ssmFromPending);
+                        if (snapshotGroups)
+                        {
+                            std::vector<kv::LifeCycleId> selected;
+                            selected.reserve(snapshotGroups->size());
+                            for (int const group : *snapshotGroups)
+                            {
+                                selected.emplace_back(group);
+                            }
+                            self.commitWithSnapshots(view, selected, isEnd);
+                        }
+                        else
+                        {
+                            self.commit(view, isEnd, ssmFromPending);
+                        }
                     });
             },
             nb::arg("accepted_input_tokens"), nb::arg("beam_search_indices").none() = nb::none(),
-            nb::arg("is_end") = false, nb::arg("ssm_from_pending") = false)
+            nb::arg("is_end") = false, nb::arg("ssm_from_pending") = false, nb::kw_only(),
+            nb::arg("snapshot_groups").none() = std::nullopt)
         .def("stop_committing", &kv::KvCache::stopCommitting, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "acquire_ssm_snapshot_slot", &kv::KvCache::acquireSsmSnapshotSlot, nb::call_guard<nb::gil_scoped_release>())
