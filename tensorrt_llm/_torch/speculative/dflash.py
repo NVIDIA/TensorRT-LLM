@@ -1498,12 +1498,8 @@ class DFlashWorker(SpecWorkerBase):
         hd: int,
         dtype: torch.dtype,
         kv_factor: int = 2,
-        required: bool = False,
     ) -> list[torch.Tensor] | None:
         """Per-layer views of the draft KV cache manager's pool, or None.
-
-        ``required`` (an FP8 context cache, which has no private arena) raises instead of
-        returning None when there is no manager or its pool does not match.
 
         The manager already funds a pool sized from the drafter's own config
         (K3 at TP8: 5 layers x 2 x 2 kv heads x 64 x 2B = 2560 B/token), and
@@ -1524,23 +1520,13 @@ class DFlashWorker(SpecWorkerBase):
             # No separate draft KV cache. Attention DP alone does NOT disable
             # it: _util.py skips that bail for an external drafter, which is
             # what DSpark is, so this drafter does get a manager under DP.
-            if required:
-                raise RuntimeError(
-                    f"DFlash: a {dtype} draft context cache lives in the draft KV cache "
-                    "manager's pool, and there is no draft KV cache manager"
-                )
             return None
         draft_layer_ids = tuple(getattr(draft_kv_cache_manager, "draft_layer_ids", ()))
         layer_ids = draft_layer_ids if draft_layer_ids else tuple(range(L))
         if len(layer_ids) != L:
-            if required:
-                raise RuntimeError(
-                    f"DFlash: draft KV cache manager exposes {len(layer_ids)} draft layers, "
-                    f"but the drafter requires {L}"
-                )
             logger.warning(
                 f"DFlash: KV cache manager exposes {len(layer_ids)} draft layers "
-                f"but the drafter has {L}; using the private ctx arena."
+                f"but the drafter has {L}."
             )
             return None
         self._ctx_layer_ids = layer_ids
@@ -1552,17 +1538,9 @@ class DFlashWorker(SpecWorkerBase):
         expected = (kv_factor, nkv, base.size(-2), hd)
         for i, layer in enumerate(layers):
             if tuple(layer.shape[1:]) != expected or layer.dtype != dtype:
-                if required:
-                    raise RuntimeError(
-                        f"DFlash: draft KV pool layer {i} is {tuple(layer.shape)} / "
-                        f"{layer.dtype}, not {('pages',) + expected} / {dtype}"
-                    )
-                # Fall back rather than fail: the private arena is what every
-                # DFlash model shipped with, so an unrecognized pool costs the
-                # old memory footprint, not the run.
                 logger.warning(
                     f"DFlash: draft KV pool layer {i} is {tuple(layer.shape)} / {layer.dtype}, "
-                    f"not {('pages',) + expected} / {dtype}; using the private ctx arena."
+                    f"not {('pages',) + expected} / {dtype}."
                 )
                 return None
         logger.info(
@@ -1950,9 +1928,13 @@ class DFlashWorker(SpecWorkerBase):
                     hd,
                     storage_dtype,
                     kv_factor,
-                    required=kv_scales is not None,
                 )
             )
+            if pool is None and kv_scales is not None:
+                raise RuntimeError(
+                    "DFlash: calibrated FP8 draft KV requires a compatible draft KV cache "
+                    "manager pool. The private context arena cannot store scaled FP8 KV."
+                )
             # The manager's page size wins when bound to it: its pool is already
             # carved, so the drafter adopts the geometry rather than imposing one.
             page_size = self._ctx_page_size if pool is None else pool[0].size(-2)

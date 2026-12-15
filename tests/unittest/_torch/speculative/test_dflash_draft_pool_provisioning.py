@@ -56,6 +56,30 @@ def _spec() -> DFlashDecodingConfig:
     return DFlashDecodingConfig(max_draft_len=K, attention_backend="TRTLLM")
 
 
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "wrong-dtype"])
+def test_scaled_draft_cannot_fall_back_to_private_arena(missing: bool) -> None:
+    worker = DFlashWorker(_spec(), Mapping(world_size=1, tp_size=1, rank=0))
+    draft = types.SimpleNamespace(
+        dflash_attention_backend="TRTLLM",
+        kv_cache_scales=(2.0,),
+        fp8_kv_cache_unsupported_reason=lambda: None,
+        _build_fused_kv_buffers=lambda: None,
+        _num_attn_layers=1,
+        _num_heads=8,
+        _num_kv_heads=KV_HEADS,
+        _head_dim=HEAD_DIM,
+    )
+    pool = torch.empty((1, 2, KV_HEADS, PAGE, HEAD_DIM), dtype=torch.bfloat16)
+    manager = None if missing else types.SimpleNamespace(get_buffers=lambda layer, kv_layout: pool)
+    with pytest.raises(RuntimeError, match="calibrated FP8 draft KV requires"):
+        worker._lazy_init_ctx_buffers(
+            draft,
+            types.SimpleNamespace(num_seq_slots=1),
+            types.SimpleNamespace(draft_kv_cache_block_offsets=None),
+            manager,
+        )
+
+
 def _manager() -> KVCacheManagerV2:
     return KVCacheManagerV2(
         KvCacheConfig(max_tokens=512 * PAGE, enable_block_reuse=False),
@@ -154,9 +178,8 @@ def _draft_pool_and_tables(mgr: KVCacheManagerV2):
     the target's layer)."""
     worker = DFlashWorker(_spec(), Mapping(world_size=1, tp_size=1, rank=0))
     worker._ctx_unified_cache = not mgr.is_draft
-    pool = worker._managed_ctx_pool(
-        mgr, 1, KV_HEADS, HEAD_DIM, torch.float8_e4m3fn, 2, required=True
-    )
+    pool = worker._managed_ctx_pool(mgr, 1, KV_HEADS, HEAD_DIM, torch.float8_e4m3fn, 2)
+    assert pool is not None
     assert worker._init_ctx_block_tables(mgr, pool, 2, 1, KV_HEADS, HEAD_DIM, PAGE)
     num_pools = getattr(mgr, "num_attention_op_pools", mgr.num_pools)
     offsets = torch.zeros(
