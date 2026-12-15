@@ -835,3 +835,8 @@ def compute_slots_for_batch(
 def tier_allocation_granularity(tier: Any, quota: int) -> int:
     """Return the unit a ``tier`` of ``quota`` bytes allocates its pools in."""
     return _cpp().tier_allocation_granularity(tier, quota)
+
+
+def gpu_allocation_granularity(manager: Any) -> int:
+    """Return the physical chunk granularity (bytes) of ``manager``'s GPU allocator."""
+    return _cpp().gpu_allocation_granularity(manager)
