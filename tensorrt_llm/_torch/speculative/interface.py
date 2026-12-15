@@ -954,6 +954,9 @@ class SpecMetadata:
     # Shape: [max_num_requests]. Final-chunk rows contain
     # INVALID_PROMPT_LOOKAHEAD_TOKEN.
     context_prompt_lookahead_tokens: Optional[torch.Tensor] = None
+    # Host: whether each context request's current chunk is its last, in batch
+    # order. Shape: (num_contexts).
+    context_last_chunk: Optional[List[bool]] = None
     # The request ID of each sequence in the batch.
     # The shape is (batch_size).
     request_ids: Optional[List[int]] = None

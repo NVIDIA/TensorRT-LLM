@@ -3544,6 +3544,9 @@ class DecoderInputPreparer:
                     for req in scheduled_requests.context_requests_chunking
                     if not req.is_dummy
                 )
+            spec_metadata.context_last_chunk = [
+                request.is_last_context_chunk for request in scheduled_requests.context_requests
+            ]
             spec_metadata.gather_ids = self._gather_ids_buffer.tensor[: len(host.lists.gather_ids)]
             # num_generations / num_tokens / seq_lens are set above, before the
             # attention-DP allgather that must agree with prepare().

@@ -1635,6 +1635,11 @@ class KvCacheCreator:
                         kv_cache_config)
                 extra_kwargs["shared_draft_block_width"] = (
                     self._unified_drafter_block_width())
+            elif hasattr(manager_cls, "unified_draft_cache_kwargs"):
+                extra_kwargs = {
+                    **self._unified_draft_cache_kwargs,
+                    **extra_kwargs,
+                }
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
@@ -2862,7 +2867,7 @@ class KvCacheCreator:
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         unified_layer_specs = None
         shared_draft_block_width = None
-        if not draft_specs:
+        if not draft_specs and not self._unified_draft_cache_kwargs:
             self._check_shared_draft_kv_request()
             if self._should_unify_dflash_kv_cache():
                 unified_layer_specs = self._build_unified_dflash_layer_specs(
@@ -2992,9 +2997,8 @@ class KvCacheCreator:
             # No drafter at all, so there is nothing to give a manager to.
             return False
         spec_dec_mode = self._speculative_config.spec_dec_mode
-        if spec_dec_mode.is_dspark() and self._unified_draft_cache_kwargs:
-            return False
-        if self._should_unify_dflash_kv_cache():
+        if self._unified_draft_cache_kwargs or self._should_unify_dflash_kv_cache(
+        ):
             return False
         # Narrower than is_external_drafter(): PARD and DRAFT_TARGET_ONE_MODEL
         # never reach the arena this carve-out exists for.
@@ -3062,12 +3066,13 @@ class KvCacheCreator:
         if drafter is None:
             return (backend == "TRTLLM"
                     and self._tokens_per_block in (16, 32, 64))
-        return drafter.reads_managed_ctx_pages(self._tokens_per_block)
+        fn = getattr(drafter, "reads_managed_ctx_pages", None)
+        return bool(fn(self._tokens_per_block)) if callable(fn) else False
 
     def _unified_drafter_reads_helix_pages(self) -> bool:
         """Whether the loaded drafter reads a context sharded over helix CP."""
         drafter = self._loaded_standalone_dspark_drafter()
-        return drafter is not None and drafter.reads_helix_sharded_ctx_pages
+        return bool(getattr(drafter, "reads_helix_sharded_ctx_pages", False))
 
     def _unified_target_manager_cls_supported(self) -> bool:
         """Whether the target's manager class can hold the drafter's layers.
@@ -3084,7 +3089,7 @@ class KvCacheCreator:
     def _unified_drafter_block_width(self) -> int:
         """Use the loaded checkpoint's slot convention for sizing and allocation."""
         draft_model = getattr(self._model_engine.model, "draft_model", None)
-        shift_label = draft_model is not None and draft_model.shift_label
+        shift_label = bool(getattr(draft_model, "shift_label", False))
         return get_draft_block_width(self._speculative_config,
                                      shift_label=shift_label)
 

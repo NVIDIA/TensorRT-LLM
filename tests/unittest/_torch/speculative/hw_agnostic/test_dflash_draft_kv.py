@@ -127,6 +127,7 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
 
     worker = object.__new__(DFlashWorker)
     worker._ctx_block_tables = object()
+    worker._ctx_kv_manager = None
     worker._ctx_block_counts = torch.tensor([300])
     worker._ctx_page_size = 64
     worker._max_ctx = 1 << 17

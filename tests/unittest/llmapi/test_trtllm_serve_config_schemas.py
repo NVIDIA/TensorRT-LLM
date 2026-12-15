@@ -2388,9 +2388,36 @@ def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planner
 
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
-@pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
-def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:
-    config = {"speculative_config": {"decoding_type": "DFlash", "spec_dec_variant": value}}
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("spec_dec_variant", None, True),
+        ("spec_dec_variant", 1, True),
+        ("spec_dec_variant", 0, False),
+        ("spec_dec_variant", 1.5, False),
+    ],
+)
+def test_dflash_speculative_config_schema(schemas, filename, field, value, valid) -> None:
+    config = {"speculative_config": {"decoding_type": "DFlash", field: value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("context_kv_only", False, True),
+        ("context_kv_only", True, True),
+        ("context_kv_only", "invalid", False),
+        ("context_kv_dtype", "auto", True),
+        ("context_kv_dtype", "fp8", False),
+    ],
+)
+def test_dspark_context_kv_schema(schemas, filename, field, value, valid) -> None:
+    config = {"speculative_config": {"decoding_type": "DSpark", "max_draft_len": 7, field: value}}
     if filename == generator.DISAGG_SCHEMA:
         config = {"context_servers": config}
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))

@@ -963,6 +963,34 @@ def test_shadow_plan_failure_warns_and_continues(
         weight_mapper.build_weight_load_plan.assert_not_called()
 
 
+def test_auto_load_reads_model_owned_draft_checkpoint_once() -> None:
+    events = []
+    checkpoint_loader = _RecordingCheckpointLoader(events)
+    mapping = Mapping()
+
+    class Target:
+        loads_draft_weights_internally = True
+
+        def load_weights(self, weights):
+            checkpoint_loader.load_weights("/draft", mapping)
+
+    load_model_from_auto_load_format(
+        checkpoint_loader,
+        "/target",
+        model_config=object(),
+        model=Target(),
+        mapping=mapping,
+        llm_args=None,
+        spec_config=SimpleNamespace(needs_separate_draft_weights=True, speculative_model="/draft"),
+        source_identity=None,
+        qualification=None,
+        metrics={},
+        startup_metadata={},
+    )
+
+    assert events == ["mapper_init", "read:/target", "read:/draft"]
+
+
 def test_draft_checkpoint_loads_after_target_with_its_own_mapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

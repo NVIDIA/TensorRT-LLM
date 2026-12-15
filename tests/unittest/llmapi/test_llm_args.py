@@ -1705,6 +1705,17 @@ def test_dflash_spec_dec_variant_unknown_until_checkpoint_read():
 
 
 @pytest.mark.cpu_only
+def test_dspark_context_kv_only_requires_standalone_checkpoint(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "deepseek_v41"}')
+    spec_cfg = DSparkDecodingConfig(max_draft_len=3,
+                                    speculative_model=tmp_path,
+                                    context_kv_only=True)
+    with pytest.raises(ValueError,
+                       match="context_kv_only requires a standalone DSpark"):
+        spec_cfg.resolve_from_checkpoint()
+
+
+@pytest.mark.cpu_only
 def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     # When the user leaves target_layer_ids unset, the checkpoint's ordered
     # dspark_target_layer_ids must be adopted verbatim.

@@ -67,7 +67,10 @@ def _generation_request(post_processors, tokens=(1, 2, 3)):
 def _engine(vocab_size=None, attention_dp=False):
     engine = object.__new__(DecoderRunner)
     engine._mapping = SimpleNamespace(
-        is_last_pp_rank=lambda: True, enable_attention_dp=attention_dp
+        is_last_pp_rank=lambda: True,
+        enable_attention_dp=attention_dp,
+        has_cp_helix=lambda: False,
+        tp_group_shares_requests=not attention_dp,
     )
     engine._model = SimpleNamespace(lm_head=SimpleNamespace(num_embeddings=vocab_size))
     return engine
@@ -146,6 +149,32 @@ def test_sharded_logits_drop_the_vocab_padding(monkeypatch):
     )
 
     assert seen == [(1, 1, 30)]
+
+
+def test_helix_post_processor_gathers_only_request_sharing_ranks(monkeypatch):
+    from tensorrt_llm.mapping import CpType, Mapping
+
+    engine = _engine(attention_dp=True)
+    engine._mapping = Mapping(
+        world_size=4,
+        rank=0,
+        tp_size=1,
+        cp_size=4,
+        cp_config={"cp_type": CpType.HELIX},
+        enable_attention_dp=True,
+    )
+    calls = _recording_allgather(monkeypatch, vocab=32)
+    seen = []
+    request = _generation_request(
+        [lambda req_id, rows, tokens, stream, client: seen.append(rows.shape[-1])]
+    )
+    engine._execute_logit_post_processors(
+        _scheduled(request),
+        {"logits": torch.ones(1, 8, dtype=torch.bfloat16), "logits_vocab_shard": True},
+    )
+    assert seen == [32]
+    ((_, group, _),) = calls
+    assert group.tp_size == 4 and group.cp_size == 1 and group.tp_group_shares_requests
 
 
 def test_sharded_logits_under_attention_dp_raise(monkeypatch):

@@ -1423,18 +1423,22 @@ class DecoderRunner(ScheduledModelRunner):
             # logits instead whenever a request needed them.
             return
 
-        vocab_shard = outputs.get("logits_vocab_shard", False)
-        if vocab_shard and self._mapping.enable_attention_dp:
-            raise RuntimeError(
-                "vocabulary-sharded spec-worker logits need every TP rank "
-                "to schedule the same requests, which attention DP does "
-                "not"
-            )
         if not any(
             getattr(request, "py_logits_post_processors", None)
             for request in scheduled_requests.all_requests()
         ):
             return
+
+        vocab_shard = outputs.get("logits_vocab_shard", False)
+        gather_mapping = self._mapping
+        if vocab_shard and gather_mapping.enable_attention_dp:
+            if gather_mapping.has_cp_helix():
+                gather_mapping = gather_mapping.repurpose_helix_cp_to_tp()
+            if not gather_mapping.tp_group_shares_requests:
+                raise RuntimeError(
+                    "vocabulary-sharded spec-worker logits require a TP group that shares "
+                    "requests under attention DP"
+                )
 
         if vocab_shard:
             # The spec worker kept the logits vocabulary-sharded (this TP
@@ -1443,7 +1447,9 @@ class DecoderRunner(ScheduledModelRunner):
             # schedules the same requests, so all of them take the gather.
             from tensorrt_llm._torch.distributed import allgather
 
-            logits_tensor = allgather(logits_tensor, self._mapping, dim=-1).float()
+            gathered = allgather(logits_tensor, gather_mapping, dim=-1)
+            assert isinstance(gathered, torch.Tensor)
+            logits_tensor = gathered.float()
             # Drop the vocabulary's TP padding, as the LM head's own gather
             # does.
             vocab_size = getattr(getattr(self._model, "lm_head", None), "num_embeddings", None)
