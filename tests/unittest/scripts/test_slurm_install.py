@@ -955,6 +955,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         "fatArtifactoryNetrcPathNode",
         "s3SecretKeyPathNode",
         '"${enrootConfigDirNode}/.credentials"',
+        '"${mxEnrootConfigDirNode}/.credentials"',
     }
     assert {
         remote for remote, found in entries.items() if any('mode: "600"' in e for e in found)
@@ -1279,6 +1280,14 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
     # copy brings nothing back.
     for name in ("SNAPSHOT_REQUIRES", "FINAL_REQUIRES"):
         assert f'"{name}=${{WORKSPACE}}/${{stageName}}/results.xml",' in batch
+
+
+def test_l0_require_final_slurm_results_accepts_empty_cbts_xml() -> None:
+    """Empty CBTS Slurm shards emit results-cbts-empty.xml instead of results.xml."""
+    body = _groovy_function_body(_l0_test_code_lines(), "requireFinalSlurmResults")
+    assert "!fileExists(finalXmlMarker)" in body
+    assert 'fileExists("${stageName}/results.xml")' in body
+    assert 'fileExists("${stageName}/results-cbts-empty.xml")' in body
 
 
 def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:

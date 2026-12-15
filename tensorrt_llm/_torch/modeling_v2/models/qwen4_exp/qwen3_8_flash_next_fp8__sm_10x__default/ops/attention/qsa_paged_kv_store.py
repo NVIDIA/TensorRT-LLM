@@ -101,7 +101,8 @@ def _engine(base: dict, member: str, segments, pages: int, **overrides) -> dict:
 class QsaPagedKvStore(OpWrapper):
     """Scatter every row's K and V into its request's page of the HND pool.
 
-    One Triton launch over `(rows, Hkv)`. For row t::
+    One Triton launch over `(rows, Hkv)`, or from 2048 rows over `(cdiv(rows, 16), Hkv)`.
+    For row t::
 
         page = block_table[request_indices[t], logical_positions[t] // tokens_per_block]
         slot = logical_positions[t] % tokens_per_block
@@ -159,10 +160,35 @@ class QsaPagedKvStore(OpWrapper):
             "mid-page chunk to 9215 and a request's first 1023",
             spec=_engine(_DEP4, "dep4", _PREFILL_8192, PAGES_DEP4),
         ),
+        # The multi-row kernel over a contiguous pool and a 292-column table. Each cell adds
+        # rows that resolve to no slot: a negative and an out-of-table request, a negative and
+        # an out-of-table position, a page past the pool and an unallocated page.
+        Cell(
+            why="65536 rows of one KV head on the multi-row kernel: 8 requests x 8192 off the "
+            "packed [6 + 1 + 1] row, plus rows that resolve to no slot",
+            spec=_spec(
+                ((0, 8192),) * 8, pages=2600, width=292, hkv=1, heads_q=6, hole="no_slot_rows"
+            ),
+        ),
+        Cell(
+            why="8197 rows into an e4m3 pool: the multi-row kernel's last program masked, "
+            "plus rows that resolve to no slot",
+            spec=_spec(
+                ((2047, 7169), (0, 1028)),
+                pages=1200,
+                width=292,
+                row_pad_heads=27,
+                cache_dtype=_F8,
+                hole="no_slot_rows",
+            ),
+        ),
     )
 
     note = """
-    Source: `qsa_triton_kernels__stable_jit._qsa_kv_store_stable_kernel` (Triton JIT).
+    Source: `qsa_triton_kernels__stable_jit._qsa_kv_store_stable_kernel` (Triton JIT), and
+    from 2048 rows `_qsa_kv_store_rows_stable_kernel` (16 rows of one KV head a program; unit
+    inner strides, a power-of-two head dim and contiguous metadata, else the one-row kernel).
+    Both are moves with one conversion, so they write the same bits.
 
     Preconditions:
       - destination slots are unique across the batch; two rows naming one (page, slot) both
@@ -171,16 +197,16 @@ class QsaPagedKvStore(OpWrapper):
         no stride for them.
       - both are cast to int32 in the kernel, so positions must stay below 2^31 (the engine's
         stay below 2^14).
-    Pool/table extents, the table's row stride and the row count are runtime ints, so one
+    Pool/table extents, the table's row stride and the row count are runtime ints, so each
     compiled kernel serves every pool and batch; CUDA-graph capturable, and a replay follows
     positions rewritten in place. Page ids are widened to int64 before the stride product.
 
     Not certified: duplicate destinations, multiple devices, a scaled fp8 pool, fp8 values past
-    448, the packed-QKV-row layout over a bf16 pool or at one KV head, fp16 rows, geometry other
-    than D 256 / Hkv 1-2 / 32-token pages, int32 positions or int64 request indices, head-major
-    rows, sliced or transposed tables, `rows == 0`, unresolvable rows other than a `-1` entry
-    or a negative position, positions past 9215, tables wider than 292 columns, and the FP8
-    checkpoint's engines at their own page counts.
+    448, fp16 rows, geometry other than D 256 / Hkv 1-2 / 32-token pages, int32 positions or
+    int64 request indices, head-major rows, sliced or transposed tables, `rows == 0`, positions
+    past 9215, tables wider than 292 columns, the FP8 checkpoint's engines at their own page
+    counts, and below 2048 rows the packed-QKV-row layout over a bf16 pool or at one KV head
+    and unresolvable rows other than a `-1` entry or a negative position.
     """
 
     def __call__(

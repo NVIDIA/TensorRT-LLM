@@ -41,6 +41,7 @@ from .components.attention_adapters import resolve_h3_attention_cls
 from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
+from .components.ulysses_peer_write_attention import H3UlyssesPeerWriteExchanges
 from .components.vae import (
     _prepare_audio_vae_decoder,
     _prepare_vae_decoder,
@@ -408,6 +409,13 @@ class H3PipelineBase(BasePipeline):
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
+        # Collective: every rank decides here whether its attention layers use the peer-write
+        # Ulysses exchange, once the weights are on the GPU and before the blocks are compiled.
+        # wake_up() does not repeat it: sleep needs a single rank, which has no Ulysses exchange.
+        for runtime in self._iter_attention_runtimes():
+            exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
+            if exchanges is not None:
+                exchanges.prepare()
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
             offloaded = (
@@ -899,6 +907,13 @@ class H3PipelineBase(BasePipeline):
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
     ) -> PipelineOutput:
+        # Collective: every rank starts a request here, also after a request that failed. An
+        # attention call that the last request abandoned on every rank is closed now, so that
+        # request does not cost this one; ranks that cannot be realigned raise here alike.
+        for runtime in self._iter_attention_runtimes():
+            exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
+            if exchanges is not None:
+                exchanges.recover()
         manager = getattr(self, "_sleep_manager", None)
         with manager.generation() if manager is not None else nullcontext():
             return self._forward(
