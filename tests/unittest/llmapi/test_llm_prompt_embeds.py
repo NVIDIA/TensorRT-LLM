@@ -410,8 +410,8 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             seen = [list(item.outputs[0].token_ids) for item in result]
             if streaming:
                 # Tokens arrive over several responses, each extending the last.
-                assert len(seen) > 1, seen
                 assert all(a == b[: len(a)] for a, b in zip(seen, seen[1:])), seen
+                assert any(0 < len(a) < len(seen[-1]) for a in seen), seen
             assert result.finished and len(result.outputs) == n
             return result.outputs
 
