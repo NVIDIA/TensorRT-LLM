@@ -2195,7 +2195,7 @@ def test_pipeline_accepts_masked_ulysses_backends(
         "__init__",
         lambda self, config: torch.nn.Module.__init__(self),
     )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     config = _ulysses_pipeline_config(2)
     config.attention.backend = backend
     config.attention.quant_attention_config = recipe
