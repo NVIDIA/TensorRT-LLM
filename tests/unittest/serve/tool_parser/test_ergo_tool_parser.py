@@ -15,6 +15,7 @@
 """Tests for the Ergo control-token tool-call format."""
 
 import json
+import time
 
 import pytest
 
@@ -407,6 +408,27 @@ def test_a_number_split_over_increments_reaches_the_client_whole(tools, pieces) 
     content, calls = _streamed(increments, tools)
     assert content == ""
     assert calls == [("get_time", {"offset": json.loads("".join(pieces))})]
+
+
+def test_a_long_digit_run_does_not_slow_the_increments_after_it(tools) -> None:
+    """The number hold looks at the end of the open call only.
+
+    Searching the whole call took over a second an increment once an argument held 20,000
+    digits.
+    """
+    digits = "7" * 20000
+    text = _call("get_weather", city=digits, unit="celsius") + SEARCH
+    cut = text.index(digits) + len(digits)
+    increments = [text[:cut]] + _pieces(text[cut:], 3)
+    parser = ErgoToolParser()
+    parser.parse_streaming_increment(increments[0], tools)
+    for piece in increments[1:]:
+        start = time.perf_counter()
+        parser.parse_streaming_increment(piece, tools)
+        assert time.perf_counter() - start < 0.5
+    content, calls = _streamed(increments, tools)
+    assert content == ""
+    assert calls == [("get_weather", {"city": digits, "unit": "celsius"}), SEARCH_CALL]
 
 
 def test_a_stream_cut_off_inside_a_number_keeps_the_arguments_before_it(tools) -> None:

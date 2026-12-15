@@ -25,8 +25,12 @@ from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import StreamingParseResult, StructureInfo, _GetInfoFunc
 
-#: A JSON number, or the start of one, at the end of the text.
-_NUMBER_TAIL = re.compile(r"-?\d[\d.eE+-]*\Z")
+#: The characters of a JSON number.
+_NUMBER_CHARS = "0123456789.eE+-"
+#: A JSON number, or the start of one, at the end of the text. Searched from where the run of
+#: number characters that ends the text starts: from the start of the text, the search
+#: backtracks through every earlier run and takes time quadratic in a long one's length.
+_NUMBER_TAIL = re.compile(r"-?[0-9][0-9.eE+-]*\Z")
 #: The inside of a string, up to its closing quote or to where the text ends. A backslash
 #: that ends the text is left for the character it escapes.
 _STRING_REST = re.compile(r'(?:[^"\\]|\\.)*', re.DOTALL)
@@ -277,7 +281,7 @@ class ErgoToolParser(BaseToolParser):
             # The base pass reports a number as soon as its text parses and sends only what
             # is appended after that, so `0.000` goes out as `0` and `0.00001` then adds
             # `e-05`. A number at the end of an open payload waits for the text that ends it.
-            number = _NUMBER_TAIL.search(text)
+            number = _NUMBER_TAIL.search(text, len(text.rstrip(_NUMBER_CHARS)))
             if number is not None:
                 text, self._held = text[: number.start()], number.group() + self._held
             # The base pass also writes a number past the float range, NaN and the
