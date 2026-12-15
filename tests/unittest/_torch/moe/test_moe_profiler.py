@@ -221,7 +221,9 @@ class _Moe:
     def _load_balancer_wait_for_statistic_allreduce(self) -> None:
         """The CPU fixture completes statistics updates synchronously."""
 
-    def _load_balancer_route(self, ids: torch.Tensor, use_dp: bool) -> torch.Tensor:
+    def _load_balancer_route(
+        self, ids: torch.Tensor, use_dp: bool, token_final_scales: torch.Tensor | None = None
+    ) -> torch.Tensor:
         self.ledger.append("remap")
         return ids + 4
 
