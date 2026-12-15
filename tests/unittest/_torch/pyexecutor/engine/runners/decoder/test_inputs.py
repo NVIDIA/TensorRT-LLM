@@ -186,6 +186,8 @@ def test_input_preparer_configured_confidence_flags(enabled: bool | None, fused:
     assert inputs._dspark_device_windows is bool(enabled and fused)
     assert inputs.previous_verify_lens == ([] if enabled else None)
     assert inputs.has_previous_device_draft is False
+    # Only a configured drafter gets prompt-embedding rows (and their eager passes).
+    assert inputs._drafter_takes_prompt_embeds is (spec_config is not None)
 
 
 @pytest.mark.cpu_only
@@ -209,6 +211,7 @@ def test_input_preparer_without_config_keeps_confidence_disabled() -> None:
     assert inputs._dspark_device_windows is False
     assert inputs.previous_verify_lens is None
     assert inputs.has_previous_device_draft is False
+    assert inputs._drafter_takes_prompt_embeds is False
 
 
 @pytest.mark.cpu_only

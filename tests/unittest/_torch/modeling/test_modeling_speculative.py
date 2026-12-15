@@ -475,6 +475,86 @@ def test_mtp_step0_reads_prompt_embeds_rows(monkeypatch: pytest.MonkeyPatch, tp_
         torch.testing.assert_close(step(), unchanged.chunk(tp_size, dim=-1)[tp_rank])
 
 
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused_input"])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_mtp_step0_prompt_embeds_rows_match_embedded_ids(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, fused: bool, tp_size: int
+) -> None:
+    # Float32 rows at placeholder ids give the fc input of ids whose embeddings
+    # are those rows, on the fused fc-input kernel and the unfused path alike.
+    from tensorrt_llm._torch.models.modeling_qwen3_next import (
+        Qwen3NextFullAttentionDecoderLayer,
+        Qwen3NextMTP,
+    )
+    from tensorrt_llm._torch.utils import EventType
+
+    if not torch.cuda.is_available():
+        pytest.skip("the fused fc-input kernel runs on the GPU")
+    monkeypatch.setattr(
+        Qwen3NextFullAttentionDecoderLayer,
+        "forward",
+        lambda self, **kwargs: (kwargs["hidden_states"], None),
+    )
+    torch.manual_seed(0)
+    num_tokens, hidden_size, vocab_size, device = 8, 64, 16, torch.device("cuda")
+    dst = torch.tensor([1, 4, 7], device=device)
+    rows = torch.randn(len(dst), hidden_size, device=device)
+    table = torch.randn(vocab_size + len(dst), hidden_size, device=device).to(dtype)
+    # The reference reads each row through an id of its own.
+    table[vocab_size:] = rows.to(dtype)
+    ids = torch.randint(0, vocab_size, (num_tokens,), device=device)
+    reference_ids = ids.clone()
+    reference_ids[dst] = torch.arange(vocab_size, vocab_size + len(dst), device=device)
+    ids[dst] = 0
+    embed_tokens = nn.Embedding(len(table), hidden_size, device=device, dtype=dtype)
+    embed_tokens.weight.copy_(table)
+    hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
+
+    def norm() -> RMSNorm:
+        module = RMSNorm(
+            hidden_size=hidden_size, eps=1e-6, dtype=dtype, device=device, use_gemma=True
+        )
+        module.weight.normal_()
+        return module
+
+    pre_fc_norm_embedding, pre_fc_norm_hidden = norm(), norm()
+    for tp_rank in range(tp_size):
+        model = Qwen3NextMTP.__new__(Qwen3NextMTP)
+        nn.Module.__init__(model)
+        model.pre_fc_norm_embedding = pre_fc_norm_embedding
+        model.pre_fc_norm_hidden = pre_fc_norm_hidden
+        model.fc = nn.Identity()
+        model.shared_head = nn.Module()
+        model.shared_head.norm = lambda hidden_states, residual: (hidden_states, None)
+        model.event_dict = {EventType.Main: None, EventType.MoeShared: None}
+        model.aux_stream = None
+        model.model_config = SimpleNamespace(
+            mapping=SimpleNamespace(tp_size=tp_size, tp_rank=tp_rank, enable_attention_dp=False)
+        )
+        model.decode_kernels = fused
+        model._fc_zero_residual = None
+
+        def step(input_ids: torch.Tensor, draft_rows: tuple | None) -> torch.Tensor:
+            return model(
+                input_ids=input_ids,
+                position_ids=torch.arange(num_tokens, device=device),
+                hidden_states=hidden_states,
+                embed_tokens=embed_tokens,
+                attn_metadata=SimpleNamespace(all_rank_num_tokens=None),
+                spec_metadata=SimpleNamespace(
+                    prompt_embeds_draft_rows=draft_rows,
+                    maybe_capture_hidden_states=lambda *args: None,
+                ),
+            )
+
+        expected = step(reference_ids, None)
+        actual = step(ids, (dst, rows))
+        assert actual.dtype == dtype
+        torch.testing.assert_close(actual, expected)
+
+
 def test_specdec_one_engine_reads_from_pretrained_config() -> None:
     """Default path: hidden_size/vocab_size come from pretrained_config."""
     hidden_size = 4096
