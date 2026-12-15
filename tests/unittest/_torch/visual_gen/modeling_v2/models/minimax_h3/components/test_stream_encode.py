@@ -392,9 +392,7 @@ def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) ->
     monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
     encoder = StreamingMp4Encoder(2, 24.0, 24000)
     # Never reads: the first frame (larger than a pipe buffer) stays in the write until the kill.
-    encoder._encoder.command = lambda *args: [
-        sys.executable, "-c", "import time; time.sleep(30)"
-    ]
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", "import time; time.sleep(30)"]
     waiting, spawned = threading.Event(), threading.Event()
     wait = encoder._wait
     popen = stream_encode.subprocess.Popen
@@ -465,6 +463,34 @@ def test_discard_while_preparing_command_does_not_spawn_ffmpeg(monkeypatch) -> N
     assert not abort.is_alive()
     assert not attempted.is_set()
     assert not os.path.exists(encoder.directory)
+
+
+def test_stalled_wav_write_does_not_block_finish(monkeypatch) -> None:
+    # Before ffmpeg starts there is no child to kill: the bounded writer join must end the wait.
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.05)
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    writing, release = threading.Event(), threading.Event()
+
+    def stalled_write(*args):
+        writing.set()
+        assert release.wait(30)
+        return os.path.join(encoder.directory, "audio.wav")
+
+    encoder._encoder.write_padded_wav = stalled_write
+    try:
+        encoder.set_audio(torch.zeros(2400))
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        assert writing.wait(10)
+        with pytest.raises(RuntimeError, match="timed out"):
+            encoder.finish()
+        assert encoder._aborted.is_set()
+        assert encoder._thread.is_alive()
+        assert not os.path.exists(encoder.directory)
+    finally:
+        release.set()
+        encoder._thread.join(timeout=10)
+    assert not encoder._thread.is_alive()
 
 
 def test_sink_failure_keeps_both_decode_participants_on_the_collective_path(monkeypatch) -> None:
