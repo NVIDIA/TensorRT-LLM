@@ -2423,6 +2423,35 @@ class TestCacheQuotaPerRequest:
         pool up to the 2 MiB allocation granularity: it insists on 68 MiB."""
         assert self._call(_v2_model_config(num_layers=1)) == 68 * (1 << 20)
 
+    @pytest.mark.parametrize(
+        "num_key_value_heads",
+        [3, [2, 4]],
+        ids=["scalar-kv-heads", "per-layer-kv-heads"],
+    )
+    def test_head_count_representation_preserves_quota_floor(
+        self, num_key_value_heads: int | list[int]
+    ) -> None:
+        mapping = Mapping(world_size=2, tp_size=2)
+        model_config = ModelConfig(
+            mapping=mapping,
+            pretrained_config=PretrainedConfig(
+                num_hidden_layers=2,
+                hidden_size=512,
+                num_attention_heads=8,
+                num_key_value_heads=num_key_value_heads,
+                head_dim=64,
+            ),
+        )
+        assert KVCacheManagerV2.get_cache_quota_per_request(
+            model_config,
+            mapping,
+            num_layers=2,
+            tokens_per_block=self.TPB,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False, avg_seq_len=8192),
+            max_seq_len=self.MSL,
+            is_draft=True,
+        ) == 52 * (1 << 20)
+
     def test_declines_without_runtime_constraints(self):
         """No avg_seq_len (or an explicit pool_ratio) means the runtime builds
         no capacity constraints, so there is no allocator floor to reserve."""

@@ -49,8 +49,11 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 //   message with a data dependency is DATA ("go scatter"), and the sender emits
 //   DATA *after* observing getXferStatus==SUCCESS, so the data is already landed
 //   at the remote regardless of which transport carries DATA. Messages sent from
-//   one peer MUST be delivered FIFO: GRANT entries are associated with chunks by
-//   order and do not carry an explicit chunk index.
+//   one peer MUST be delivered FIFO while its route stays in place: GRANT entries
+//   are associated with chunks by order and do not carry an explicit chunk index.
+//   A route that is removed and added again starts a new connection: messages
+//   still queued on the old one may be dropped, and those already sent on it may
+//   interleave with the new one's.
 //
 // Threading contract
 //   recv() is called only by the single IO-reactor thread. sendTo()/addPeer() may
