@@ -34,11 +34,7 @@ def test_mrope_positions_for_mixed_media_spans(first_is_video):
 
     def count_searches(frame, event, func):
         nonlocal searches
-        if (
-            frame.f_code is scan_code
-            and event == "c_call"
-            and func.__qualname__ == "list.index"
-        ):
+        if frame.f_code is scan_code and event == "c_call" and func.__qualname__ == "list.index":
             searches += 1
 
     previous_profile = sys.getprofile()
