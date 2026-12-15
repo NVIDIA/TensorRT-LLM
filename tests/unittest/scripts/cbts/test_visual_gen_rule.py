@@ -89,7 +89,7 @@ def test_serve_visual_gen_change_narrows_to_visual_gen_entries() -> None:
     assert result.handled_files == set(changed)
     assert result.affected_stages == {CPU_STAGE}
     assert result.sanity_relevant is False
-    assert set(result.block_filters[("l0_cpu", 0)]) == set(VISUAL_GEN_ENTRIES)
+    assert set().union(*result.block_filters[("l0_cpu", 0)].values()) == set(VISUAL_GEN_ENTRIES)
     assert compute_stage_test_counts(
         rule.yaml_index, stages, result.affected_stages, result.block_filters
     ) == {CPU_STAGE: len(VISUAL_GEN_ENTRIES)}
@@ -176,9 +176,12 @@ def test_covering_entries_rejects_missing_sibling_even_with_dot_or_quotes(ignore
     )
 
 
-@pytest.mark.parametrize("selector", ["-ktest_one", "-mcpu_only"])
+@pytest.mark.parametrize(
+    "selector",
+    ["-ktest_one", "-mcpu_only", "-vktest_one", "-vmcpu_only", "-vk", "-vm", "-qskfoo"],
+)
 def test_covering_entries_rejects_attached_k_or_m_selectors(selector: str) -> None:
-    """Attached pytest selectors (-kfoo / -mbar) must not count as full coverage."""
+    """Attached and clustered pytest selectors (-k/-m) must not count as full coverage."""
     from cbts.rules.visual_gen import _covering_entries_for_check, _covers_check
 
     assert not _covers_check(f"unittest/api_stability {selector}", "unittest/api_stability")
@@ -192,3 +195,21 @@ def test_covering_entries_rejects_attached_k_or_m_selectors(selector: str) -> No
         )
         == []
     )
+    assert (
+        _covering_entries_for_check(
+            [
+                f"unittest/api_stability {selector} --ignore=unittest/api_stability/visual_gen",
+                "unittest/api_stability/visual_gen/",
+            ],
+            "unittest/api_stability",
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("option", ["-v", "-qs", "-Wignore:mark", "-pno:cacheprovider"])
+def test_disallowed_selector_option_allows_non_selector_short_options(option: str) -> None:
+    """Non-selector short options and value-taking options whose values contain k/m stay allowed."""
+    from cbts.rules.visual_gen import _is_disallowed_selector_option
+
+    assert not _is_disallowed_selector_option(option)

@@ -164,14 +164,24 @@ _PUBLIC_SERVING_CHECKS = (
 )
 
 
+# Short pytest options that consume the remainder of the token as their argument.
+_VALUE_TAKING_SHORT_OPTIONS = frozenset({"c", "n", "o", "p", "r", "W"})
+
+
 def _is_disallowed_selector_option(option: str) -> bool:
-    """Whether ``option`` narrows pytest test selection (including attached -k/-m forms)."""
+    """Whether ``option`` narrows pytest test selection (including attached/clustered -k/-m)."""
     if option == "SKIP":
         return True
     name = option.split("=", 1)[0]
     if name in {"-k", "-m", "--ignore-glob", "--deselect"}:
         return True
-    return len(option) > 2 and option.startswith(("-k", "-m"))
+    if option.startswith("-") and not option.startswith("--") and len(option) > 1:
+        for ch in option[1:]:
+            if ch in {"k", "m"}:
+                return True
+            if ch in _VALUE_TAKING_SHORT_OPTIONS:
+                return False
+    return False
 
 
 def _covers_check(entry: str, check: str) -> bool:
