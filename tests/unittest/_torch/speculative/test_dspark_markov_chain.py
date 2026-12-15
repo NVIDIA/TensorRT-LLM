@@ -235,7 +235,7 @@ _HAS_SM103_MARKOV_OP = hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103")
 @torch.inference_mode()
 def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
     from tensorrt_llm._torch.attention.kernels.blackwell.dspark import tp_argmax
-    from tensorrt_llm._torch.speculative.dspark_markov_chain import try_markov_chain_sm103
+    from tensorrt_llm._torch.speculative.dspark_markov_chain import try_unsharded_markov_chain
 
     gen = torch.Generator(device="cuda").manual_seed(143)
     options = dict(device="cuda", dtype=torch.bfloat16, generator=gen)
@@ -260,8 +260,8 @@ def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
             tokens.append(token)
         return torch.stack(tokens, dim=1)
 
-    output = try_markov_chain_sm103(base, w2, w1, bonus)
-    assert output is not None
+    output = try_unsharded_markov_chain(base, w2, w1, bonus)
+    assert output is not None and output[0].dtype == torch.int32
     assert torch.equal(output[0], reference()) and output[1] is None
     op = torch.ops.trtllm.dspark_markov_chain_sm103.default
     if hops == 2:
@@ -278,22 +278,24 @@ def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
                 w1[:unsupported_vocab],
                 bonus,
             )
-            assert try_markov_chain_sm103(*args) is None
+            assert try_unsharded_markov_chain(*args) is None
             with pytest.raises(RuntimeError, match="Expected a Markov vocabulary"):
                 op(*args, False)
         more_hops = base.new_empty((1, 9, vocab))
-        assert try_markov_chain_sm103(more_hops, w2, w1, bonus) is None
+        assert try_unsharded_markov_chain(more_hops, w2, w1, bonus) is None
         with pytest.raises(RuntimeError, match="Expected 2 to 8 Markov hops"):
             op(more_hops, w2, w1, bonus, False)
         narrow = w1[:, :-1].contiguous()
-        assert try_markov_chain_sm103(base, narrow, narrow, bonus) is None
+        assert try_unsharded_markov_chain(base, narrow, narrow, bonus) is None
         with pytest.raises(RuntimeError, match=r"BF16 \[vocab, 256\] Markov weights"):
             op(base, narrow, narrow, bonus, False)
-    assert try_markov_chain_sm103(base.expand(2, -1, -1), w2, w1, bonus.expand(2)) is None
+    assert try_unsharded_markov_chain(base.expand(2, -1, -1), w2, w1, bonus.expand(2)) is None
     if vocab == 131072:
         larger_base = torch.empty((1, hops, vocab + 8), dtype=base.dtype, device=base.device)
         larger_weights = torch.empty((vocab + 8, RANK_DIM), dtype=w1.dtype, device=w1.device)
-        assert try_markov_chain_sm103(larger_base, larger_weights, larger_weights, bonus) is None
+        assert (
+            try_unsharded_markov_chain(larger_base, larger_weights, larger_weights, bonus) is None
+        )
         with pytest.raises(RuntimeError, match="Expected a Markov vocabulary"):
             op(larger_base, larger_weights, larger_weights, bonus, False)
 
@@ -301,7 +303,7 @@ def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
     for _ in range(2):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            output = try_markov_chain_sm103(base, w2, w1, bonus, next_tokens=True)
+            output = try_unsharded_markov_chain(base, w2, w1, bonus, next_tokens=True)
         assert output is not None
         graphs.append((graph, output))
 
@@ -325,7 +327,7 @@ def test_sm103_markov_hop_replay(vocab: int, hops: int) -> None:
         want = reference()
         if step % 4 == 2:
             assert want[0, 0].item() == vocab - 1
-        assert torch.equal(tokens, want)
+        assert tokens.dtype == torch.int32 and torch.equal(tokens, want)
         assert next_inputs is not None and next_inputs.dtype == torch.int32
         assert torch.equal(next_inputs, torch.cat((bonus.view(1, 1), want), dim=1).int())
 
@@ -367,9 +369,11 @@ def test_sm103_markov_hop_compact_proposal() -> None:
         )
         assert tokens is not None and tokens.tolist() == [[17, 23]]
         if _HAS_SM103_MARKOV_OP and inputs.shape[1] == hops:
+            assert tokens.dtype == torch.int32
             assert state.next_new_tokens is not None
             assert state.next_new_tokens.tolist() == [[15, 17, 23]]
         else:
+            assert tokens.dtype == torch.int64
             assert state.next_new_tokens is None
 
 

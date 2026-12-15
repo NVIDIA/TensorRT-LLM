@@ -38,7 +38,7 @@ void initializeMarkovChain(__nv_bfloat16 const* embeddings, int64_t const* bonus
 
 //! Reduce one BF16 base + BF16 bias row in FP32, then publish its token and optional next embedding.
 void launchMarkovHop(__nv_bfloat16 const* base, __nv_bfloat16 const* bias, __nv_bfloat16 const* embeddings, int vocab,
-    unsigned long long* candidates, int* arrivals, int64_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent,
+    unsigned long long* candidates, int* arrivals, int32_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent,
     cudaStream_t stream);
 
 } // namespace tensorrt_llm::kernels::dspark

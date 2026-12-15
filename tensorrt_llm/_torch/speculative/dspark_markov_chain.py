@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused DSpark Markov paths for full-vocabulary and vocabulary-sharded draft heads.
 
-``try_markov_chain_sm103`` uses the native per-hop selection for eligible full-vocabulary heads.
+``try_unsharded_markov_chain`` uses native per-hop selection for eligible full-vocabulary heads.
 ``markov_chain_fused`` runs ``DSparkMarkovChainKernel`` (``attention/kernels/blackwell/dspark``):
 the ``K`` sequential Markov positions of every row, each a ``W2`` shard GEMV, a local argmax and
 a cross-rank candidate exchange, in one persistent launch. The exchange runs on a one-shot
@@ -289,17 +289,18 @@ def markov_chain_supported(
     )
 
 
-def try_markov_chain_sm103(
+def try_unsharded_markov_chain(
     base: torch.Tensor,
     w2: torch.Tensor,
     w1: torch.Tensor,
     bonus: torch.Tensor,
     next_tokens: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
-    """Propose batch-one tokens over the full vocabulary on SM103, when supported.
+    """Propose batch-one tokens over the full vocabulary when native dispatch is available.
 
     Base logits are BF16 [1, K, vocab], BF16 weights are both [vocab, 256],
-    and the anchor is int64 [1]. Optional next inputs are int32 [1, K + 1].
+    and the anchor is int64 [1]. Proposals are int32 [1, K] and optional next inputs
+    are int32 [1, K + 1].
     """
     if base.ndim != 3 or not base.is_cuda:
         return None

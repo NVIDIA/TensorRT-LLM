@@ -74,7 +74,7 @@ __global__ void initialize(__nv_bfloat16 const* embeddings, int64_t const* bonus
 }
 
 __global__ void markovHop(uint4 const* base, uint4 const* bias, __nv_bfloat16 const* embeddings, int vocab,
-    Key* candidates, int* arrivals, int64_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent)
+    Key* candidates, int* arrivals, int32_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent)
 {
     int const thread = threadIdx.x;
     int const vector = blockIdx.x * kThreads + thread;
@@ -133,7 +133,7 @@ void initializeMarkovChain(__nv_bfloat16 const* embeddings, int64_t const* bonus
 }
 
 void launchMarkovHop(__nv_bfloat16 const* base, __nv_bfloat16 const* bias, __nv_bfloat16 const* embeddings, int vocab,
-    unsigned long long* candidates, int* arrivals, int64_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent,
+    unsigned long long* candidates, int* arrivals, int32_t* token, int32_t* nextToken, __nv_bfloat16* nextLatent,
     cudaStream_t stream)
 {
     int const parts = (vocab + kColumnsPerBlock - 1) / kColumnsPerBlock;

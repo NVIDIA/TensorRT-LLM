@@ -1880,9 +1880,11 @@ class CompactTPArgmax:
                 and ranks == 1
                 and local_vocab == vocab
             ):
-                from ..speculative.dspark_markov_chain import try_markov_chain_sm103
+                from ..speculative.dspark_markov_chain import try_unsharded_markov_chain
 
-                chain = try_markov_chain_sm103(base, self._w2, self._w1, bonus_tokens, next_tokens)
+                chain = try_unsharded_markov_chain(
+                    base, self._w2, self._w1, bonus_tokens, next_tokens
+                )
                 if chain is not None:
                     tokens, self.next_new_tokens = chain
                     if not capturing:

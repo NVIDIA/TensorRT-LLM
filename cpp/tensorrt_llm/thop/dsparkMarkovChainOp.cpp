@@ -62,7 +62,7 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> dsparkMarkovChain(
     auto const arrivals = at::empty({hops}, base.options().dtype(at::kInt));
     auto const candidates = at::empty(
         {(vocab + dspark::kColumnsPerBlock - 1) / dspark::kColumnsPerBlock}, base.options().dtype(at::kLong));
-    auto const tokens = at::empty({1, hops}, base.options().dtype(at::kLong));
+    auto const tokens = at::empty({1, hops}, base.options().dtype(at::kInt));
     std::optional<at::Tensor> next;
     int32_t* nextPtr = nullptr;
     if (nextTokens)
@@ -76,7 +76,7 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> dsparkMarkovChain(
     auto* latentPtr = static_cast<__nv_bfloat16*>(latent.mutable_data_ptr());
     auto* arrivalsPtr = arrivals.data_ptr<int>();
     auto* candidatePtr = static_cast<unsigned long long*>(candidates.mutable_data_ptr());
-    auto* tokenPtr = tokens.data_ptr<int64_t>();
+    auto* tokenPtr = tokens.data_ptr<int32_t>();
     dspark::initializeMarkovChain(
         embeddings, bonus.data_ptr<int64_t>(), vocab, hops, latentPtr, arrivalsPtr, nextPtr, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
