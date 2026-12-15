@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from tensorrt_llm import _profiler
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.distributed import AllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -58,6 +59,8 @@ from .kernels.moe.constants import GEN_TOKEN_BUCKETS
 from .ops.moe.cutlass_bf16 import cutlass_bf16_moe
 from .ops.moe.route_quant_nvfp4 import glm_route_quant_nvfp4
 from .weights import ExpertWeights, GlmCutlassBf16WeightLoader, GlmMegaMoENvfp4WeightLoader
+
+_PROFILE_MOE_ROUTING = _profiler.custom_region_enabled("moe")
 
 
 @dataclass(frozen=True)
@@ -281,6 +284,9 @@ class Glm52MegaMoENvfp4Experts(nn.Module):
                 x = x * self.fc31_act_scale
             if kernel.properties.masks_invalid_routes:
                 word = live_rows.current_word(x.device)
+
+        if _PROFILE_MOE_ROUTING and _profiler.custom_region_active("moe"):
+            _profiler.record_moe_routing(self.routing.layer_idx, self.routing.num_experts, ids[:n])
 
         output = megamoe_cutedsl_nvfp4(
             bucket=bucket,
