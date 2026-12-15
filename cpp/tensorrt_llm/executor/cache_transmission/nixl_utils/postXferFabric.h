@@ -151,7 +151,7 @@ public:
     void registerLocalRegions(VramRegionMap const& regions) noexcept;
 
     //! Remove deregistered local VRAM base addresses from the eligible VMM source map.
-    void deregisterLocalRegions(std::vector<std::uint64_t> const& bases);
+    void deregisterLocalRegions(std::vector<std::uint64_t> const& bases) noexcept;
 
     //! Export all local fabric-exportable VMM chunks covered by `localRegions` as a PXF2 blob.
     //! Non-VMM or non-local regions are skipped individually with a warning.
@@ -167,7 +167,7 @@ public:
 
     //! Cancel any pending import for `peerName` and detach its published mapping for deferred unmap
     //! once in-flight copies on the copy stream are proven complete.
-    void forgetPeer(std::string const& peerName);
+    void forgetPeer(std::string const& peerName) noexcept;
 
     //! Return true if and only if `peerName` currently has a published Fabric mapping ready for writes.
     [[nodiscard]] bool hasPeer(std::string const& peerName) const;
@@ -202,7 +202,9 @@ public:
 
     //! Non-blocking post-shutdown quiescence check using the transport's shutdown fence event.
     //! Never calls `cuStreamSynchronize` on the caller thread. Returns true once every batch
-    //! launched prior to `shutdown()` is proven complete on `mCopyStream`.
+    //! launched prior to `shutdown()` is proven complete on `mCopyStream`, and immediately
+    //! releases any retained peer mappings, events, copy stream, and primary context (if the
+    //! worker has exited).
     [[nodiscard]] bool checkShutdownQuiesced() noexcept;
 
     //! Non-blockingly request the background worker to drain `mCopyStream` up to at least `targetSeq`.
@@ -237,7 +239,7 @@ private:
     static void workerLoop(
         std::weak_ptr<PostXferFabricTransport> weakSelf, std::shared_ptr<WorkerContext> ctx) noexcept;
     [[nodiscard]] bool tryDrainCopyStream() noexcept;
-    void drainAndReleaseOnShutdown() noexcept;
+    void releaseShutdownResources() noexcept;
     void detachPeerLocked(std::string const& peerName) noexcept;
     void reapDetachedPeers() noexcept;
     void reapRetiredEventsLocked() noexcept;
@@ -259,7 +261,7 @@ private:
     std::atomic<std::uint64_t> mSubmitSeq{0};
     std::atomic<std::uint64_t> mDrainedSeq{0};
     std::atomic<std::uint32_t> mActiveStreamSyncs{0};
-    bool mResourcesReleased{false};
+    std::atomic<bool> mResourcesReleased{false};
 
     mutable std::mutex mDrainMutex;
     mutable std::mutex mStreamMutex;

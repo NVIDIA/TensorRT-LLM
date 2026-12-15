@@ -36,6 +36,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -877,7 +878,8 @@ TEST_F(PostXferFabricFixture, BoundedShutdownDoesNotHangOnStalledStreamSync)
     EXPECT_FALSE(t->checkShutdownQuiesced());
     EXPECT_GT(state->activeMappedChunks.load(), 0);
 
-    // Unpause the stalled sync; worker completes drain, marks stream drained, and destructor releases peer.
+    // Unpause the stalled sync; detached worker completes drain, marks stream drained, and immediately
+    // releases retained peer mappings, copy stream, and primary context before destructor runs.
     {
         std::lock_guard<std::mutex> lk(state->mu);
         state->pauseStreamSync.store(false);
@@ -885,10 +887,12 @@ TEST_F(PostXferFabricFixture, BoundedShutdownDoesNotHangOnStalledStreamSync)
     state->cv.notify_all();
     ASSERT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
     EXPECT_TRUE(t->isStreamDrained());
-    t.reset();
     EXPECT_EQ(state->activeMappedChunks.load(), 0);
     EXPECT_EQ(state->activeVaReservations.load(), 0);
     EXPECT_EQ(state->activeHandles.load(), 0);
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
+    t.reset();
     EXPECT_EQ(state->streamDestroyCalls.load(), 1);
     EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
 }
@@ -1006,10 +1010,16 @@ TEST_F(PostXferFabricFixture, StalledImportWithInFlightWriteShutdownIsBoundedAnd
     EXPECT_GT(state->activeMappedChunks.load(), 0);
 
     // Once the in-flight write completes while the import is STILL paused, the non-blocking
-    // quiescence check and status release succeed immediately without touching cuStreamSynchronize.
+    // quiescence check immediately unmaps retained peer handles (before destructor runs) without
+    // touching cuStreamSynchronize, while keeping the primary context retained until the detached
+    // worker exits.
     state->eventQuerySteady.store(CUDA_SUCCESS);
     EXPECT_TRUE(t->checkShutdownQuiesced());
     EXPECT_TRUE(t->isStreamDrained());
+    EXPECT_EQ(state->activeMappedChunks.load(), 0);
+    EXPECT_EQ(state->activeHandles.load(), 0);
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 0);
     EXPECT_TRUE(st->release());
     EXPECT_EQ(state->streamSyncCalls.load(), 0);
 
@@ -1020,10 +1030,13 @@ TEST_F(PostXferFabricFixture, StalledImportWithInFlightWriteShutdownIsBoundedAnd
     }
     state->cv.notify_all();
     ASSERT_TRUE(waitUntil([&]() { return t->isWorkerExited(); }, 5000));
+    EXPECT_EQ(state->activeVaReservations.load(), 0);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
     t.reset();
     EXPECT_EQ(state->activeMappedChunks.load(), 0);
     EXPECT_EQ(state->activeVaReservations.load(), 0);
     EXPECT_EQ(state->activeHandles.load(), 0);
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
     EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
 }
 
@@ -1344,12 +1357,18 @@ TEST_F(PostXferFabricFixture, ShutdownStartDoesNotProveCompletionBeforeDrainOrAf
     EXPECT_EQ(state->streamSyncCalls.load(), syncCallsAfterWorkerExit);
 
     // Once eventRecord succeeds, the non-blocking shutdown fence proves quiescence without calling
-    // cuStreamSynchronize on the caller thread, retiring st and allowing destructor cleanup.
+    // cuStreamSynchronize on the caller thread, retiring st and immediately releasing retained
+    // peer mappings, copy stream, and primary context before ~PostXferFabricTransport() runs.
     state->eventRecordResult.store(CUDA_SUCCESS);
     state->eventQuerySteady.store(CUDA_SUCCESS);
     EXPECT_TRUE(st->release());
     EXPECT_TRUE(t->isStreamDrained());
     EXPECT_EQ(state->streamSyncCalls.load(), syncCallsAfterWorkerExit);
+    EXPECT_EQ(state->activeMappedChunks.load(), 0);
+    EXPECT_EQ(state->activeVaReservations.load(), 0);
+    EXPECT_EQ(state->activeHandles.load(), 0);
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
 }
 
 TEST_F(PostXferFabricFixture, PreShutdownDrainDoesNotMarkLaterWriteDrainedAfterShutdown)
@@ -1908,6 +1927,49 @@ TEST_F(PostXferFabricFixture, RegisterLocalRegionsAndEnqueueImportPeerSurviveOom
 
     t->shutdown();
 #endif
+}
+
+TEST_F(PostXferFabricFixture, EventTrackedReleaseAfterUnquiescedShutdownReleasesPeerMappingsImmediately)
+{
+    auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL,
+        /*workerShutdownTimeoutMs=*/40);
+    ASSERT_NE(t, nullptr);
+
+    static_assert(noexcept(t->registerLocalRegions(std::declval<VramRegionMap const&>())));
+    static_assert(noexcept(t->deregisterLocalRegions(std::declval<std::vector<std::uint64_t> const&>())));
+    static_assert(noexcept(t->enqueueImportPeer(std::declval<std::string const&>(), std::declval<std::string const&>(),
+        std::declval<std::vector<VramRegionMeta> const&>())));
+    static_assert(noexcept(t->forgetPeer(std::declval<std::string const&>())));
+
+    state->eventQuerySteady.store(CUDA_ERROR_NOT_READY);
+    state->streamSyncResult.store(CUDA_ERROR_UNKNOWN);
+    TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
+    TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
+    auto st = t->trySubmitWrite("peer1", src, dst);
+    ASSERT_NE(st, nullptr);
+    EXPECT_EQ(st->wait(0), TransferState::kIN_PROGRESS);
+
+    // shutdown() completes worker exit, but copy-stream drain and shutdown fence both report not ready ->
+    // peer1 mappings remain retained.
+    t->shutdown();
+    ASSERT_TRUE(t->isWorkerExited());
+    EXPECT_FALSE(t->isStreamDrained());
+    EXPECT_GT(state->activeMappedChunks.load(), 0);
+    EXPECT_FALSE(st->release());
+
+    // Once the copy stream finishes, calling st->release() directly (without a separate
+    // checkShutdownQuiesced() call) must prove quiescence and immediately unmap peer1 before t.reset().
+    state->eventQuerySteady.store(CUDA_SUCCESS);
+    EXPECT_TRUE(st->release());
+    EXPECT_TRUE(t->isStreamDrained());
+    EXPECT_EQ(state->activeMappedChunks.load(), 0);
+    EXPECT_EQ(state->activeVaReservations.load(), 0);
+    EXPECT_EQ(state->activeHandles.load(), 0);
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
+    t.reset();
+    EXPECT_EQ(state->streamDestroyCalls.load(), 1);
+    EXPECT_EQ(state->primaryCtxReleaseCalls.load(), 1);
 }
 
 } // namespace

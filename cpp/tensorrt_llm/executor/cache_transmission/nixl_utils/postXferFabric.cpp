@@ -553,6 +553,7 @@ public:
         }
         if (t->isStreamDrained())
         {
+            (void) t->checkShutdownQuiesced();
             mQuiescent = true;
             if (mEvent != nullptr)
             {
@@ -570,6 +571,10 @@ public:
                 mQuiescent = true;
                 t->returnEvent(mEvent);
                 mEvent = nullptr;
+                if (t->isShutdown())
+                {
+                    (void) t->checkShutdownQuiesced();
+                }
                 return true;
             }
             return false;
@@ -579,6 +584,10 @@ public:
         // async drain non-blockingly; after shutdown, probe the non-blocking shutdown fence event.
         if (t->isSeqDrained(mSeq))
         {
+            if (t->isShutdown())
+            {
+                (void) t->checkShutdownQuiesced();
+            }
             mQuiescent = true;
             return true;
         }
@@ -1064,7 +1073,7 @@ void PostXferFabricTransport::startWorker()
 PostXferFabricTransport::~PostXferFabricTransport() noexcept
 {
     shutdown();
-    drainAndReleaseOnShutdown();
+    (void) checkShutdownQuiesced();
 }
 
 void PostXferFabricTransport::recycleEventLocked(CUevent event) noexcept
@@ -1102,11 +1111,11 @@ void PostXferFabricTransport::reapRetiredEventsLocked() noexcept
 void PostXferFabricTransport::releaseAllResourcesLocked() noexcept
 {
     // Caller holds mWorkerCtx->mutex, mStateMutex (unique), and mStreamMutex in lock order.
-    if (mResourcesReleased)
+    if (mResourcesReleased.load(std::memory_order_acquire))
     {
         return;
     }
-    mResourcesReleased = true;
+    mResourcesReleased.store(true, std::memory_order_release);
     {
         ScopedCudaContext ctxScope(mOps, mCuContext);
         for (CUevent ev : mAllEvents)
@@ -1154,14 +1163,8 @@ void PostXferFabricTransport::releaseAllResourcesLocked() noexcept
     }
 }
 
-void PostXferFabricTransport::drainAndReleaseOnShutdown() noexcept
+void PostXferFabricTransport::releaseShutdownResources() noexcept
 {
-    // Non-blocking check via the shutdown fence event: never run cuStreamSynchronize on caller
-    // threads (shutdown, destructor, release, or recovery polling).
-    if (!checkShutdownQuiesced())
-    {
-        return;
-    }
     // Acquire locks in strict documented order (mWorkerCtx->mutex -> mStateMutex -> mStreamMutex)
     // because a detached worker may still inspect ctx->detached under mWorkerCtx->mutex.
     std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
@@ -1685,11 +1688,18 @@ void PostXferFabricTransport::workerLoop(
         // exit wait bounds both worker teardown and a potentially stalled cuStreamSynchronize.
         if (auto self = weakSelf.lock())
         {
-            if (self->mShutdown.load(std::memory_order_acquire)
-                && self->mHasSubmittedCopies.load(std::memory_order_acquire)
-                && !self->mStreamDrained.load(std::memory_order_acquire))
+            if (self->mShutdown.load(std::memory_order_acquire))
             {
-                (void) self->tryDrainCopyStream();
+                if (self->mHasSubmittedCopies.load(std::memory_order_acquire)
+                    && !self->mStreamDrained.load(std::memory_order_acquire))
+                {
+                    (void) self->tryDrainCopyStream();
+                }
+                if (self->mStreamDrained.load(std::memory_order_acquire)
+                    && !self->mResourcesReleased.load(std::memory_order_acquire))
+                {
+                    self->releaseShutdownResources();
+                }
             }
         }
     }
@@ -1774,7 +1784,7 @@ void PostXferFabricTransport::shutdown() noexcept
         {
             // Worker did not exit within the bounded shutdown grace (e.g. blocked inside a CUDA
             // driver call). Detach it safely (worker holds shared_ptr<WorkerContext> and weak_ptr
-            // to transport); drainAndReleaseOnShutdown() probes quiescence non-blockingly and
+            // to transport); checkShutdownQuiesced() probes quiescence non-blockingly and
             // releases peer mappings once proven idle, while deferring primary-context release
             // until the worker thread actually exits.
             mWorkerThread.detach();
@@ -1791,7 +1801,7 @@ void PostXferFabricTransport::shutdown() noexcept
         }
     }
 
-    drainAndReleaseOnShutdown();
+    (void) checkShutdownQuiesced();
     if (!mStreamDrained.load(std::memory_order_acquire))
     {
         try
@@ -1907,7 +1917,7 @@ void PostXferFabricTransport::registerLocalRegions(VramRegionMap const& regions)
     }
 }
 
-void PostXferFabricTransport::deregisterLocalRegions(std::vector<std::uint64_t> const& bases)
+void PostXferFabricTransport::deregisterLocalRegions(std::vector<std::uint64_t> const& bases) noexcept
 {
     if (bases.empty())
     {
@@ -2170,7 +2180,7 @@ void PostXferFabricTransport::enqueueImportPeer(
     }
 }
 
-void PostXferFabricTransport::forgetPeer(std::string const& peerName)
+void PostXferFabricTransport::forgetPeer(std::string const& peerName) noexcept
 {
     std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
     if (mWorkerCtx->stop || mShutdown.load(std::memory_order_acquire))
@@ -2586,81 +2596,92 @@ bool PostXferFabricTransport::checkShutdownQuiesced() noexcept
 {
     if (mStreamDrained.load(std::memory_order_acquire))
     {
+        if (!mResourcesReleased.load(std::memory_order_acquire))
+        {
+            releaseShutdownResources();
+        }
         return true;
     }
     if (!mShutdown.load(std::memory_order_acquire))
     {
         return false;
     }
-    std::shared_lock<std::shared_mutex> stateLock(mStateMutex);
-    std::lock_guard<std::mutex> streamLock(mStreamMutex);
-    if (mStreamDrained.load(std::memory_order_acquire))
+    bool quiesced = false;
     {
-        return true;
-    }
-    std::uint64_t const finalSeq = mSubmitSeq.load(std::memory_order_acquire);
-    if (!mHasSubmittedCopies.load(std::memory_order_acquire) || mDrainedSeq.load(std::memory_order_acquire) >= finalSeq)
-    {
-        std::uint64_t prevDrained = mDrainedSeq.load(std::memory_order_acquire);
-        while (prevDrained < finalSeq && !mDrainedSeq.compare_exchange_weak(prevDrained, finalSeq))
+        std::shared_lock<std::shared_mutex> stateLock(mStateMutex);
+        std::lock_guard<std::mutex> streamLock(mStreamMutex);
+        if (mStreamDrained.load(std::memory_order_acquire))
         {
-        }
-        mStreamDrained.store(true, std::memory_order_release);
-        return true;
-    }
-    if (mResourcesReleased || mCopyStream == nullptr)
-    {
-        return false;
-    }
-    ScopedCudaContext ctxScope(mOps, mCuContext);
-    if (!ctxScope.ok())
-    {
-        return false;
-    }
-    if (mShutdownFenceEvent == nullptr)
-    {
-        if (!mFreeEvents.empty())
-        {
-            mShutdownFenceEvent = mFreeEvents.back();
-            mFreeEvents.pop_back();
+            quiesced = true;
         }
         else
         {
-            CUevent ev = nullptr;
-            if (mOps->eventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS || ev == nullptr)
+            std::uint64_t const finalSeq = mSubmitSeq.load(std::memory_order_acquire);
+            if (!mHasSubmittedCopies.load(std::memory_order_acquire)
+                || mDrainedSeq.load(std::memory_order_acquire) >= finalSeq)
             {
-                return false;
+                std::uint64_t prevDrained = mDrainedSeq.load(std::memory_order_acquire);
+                while (prevDrained < finalSeq && !mDrainedSeq.compare_exchange_weak(prevDrained, finalSeq))
+                {
+                }
+                mStreamDrained.store(true, std::memory_order_release);
+                quiesced = true;
             }
-            try
+            else if (!mResourcesReleased.load(std::memory_order_acquire) && mCopyStream != nullptr)
             {
-                mAllEvents.push_back(ev);
+                ScopedCudaContext ctxScope(mOps, mCuContext);
+                if (ctxScope.ok())
+                {
+                    if (mShutdownFenceEvent == nullptr)
+                    {
+                        if (!mFreeEvents.empty())
+                        {
+                            mShutdownFenceEvent = mFreeEvents.back();
+                            mFreeEvents.pop_back();
+                        }
+                        else
+                        {
+                            CUevent ev = nullptr;
+                            if (mOps->eventCreate(&ev, CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS && ev != nullptr)
+                            {
+                                try
+                                {
+                                    mAllEvents.push_back(ev);
+                                    mShutdownFenceEvent = ev;
+                                }
+                                catch (...)
+                                {
+                                    (void) mOps->eventDestroy(ev);
+                                }
+                            }
+                        }
+                    }
+                    if (mShutdownFenceEvent != nullptr && !mShutdownFenceRecorded)
+                    {
+                        if (mOps->eventRecord(mShutdownFenceEvent, mCopyStream) == CUDA_SUCCESS)
+                        {
+                            mShutdownFenceRecorded = true;
+                        }
+                    }
+                    if (mShutdownFenceEvent != nullptr && mShutdownFenceRecorded
+                        && mOps->eventQuery(mShutdownFenceEvent) == CUDA_SUCCESS)
+                    {
+                        std::uint64_t prevDrained = mDrainedSeq.load(std::memory_order_acquire);
+                        while (prevDrained < finalSeq && !mDrainedSeq.compare_exchange_weak(prevDrained, finalSeq))
+                        {
+                        }
+                        mStreamDrained.store(true, std::memory_order_release);
+                        quiesced = true;
+                    }
+                }
             }
-            catch (...)
-            {
-                (void) mOps->eventDestroy(ev);
-                return false;
-            }
-            mShutdownFenceEvent = ev;
         }
     }
-    if (!mShutdownFenceRecorded)
+    if (quiesced && !mResourcesReleased.load(std::memory_order_acquire))
     {
-        if (mOps->eventRecord(mShutdownFenceEvent, mCopyStream) != CUDA_SUCCESS)
-        {
-            return false;
-        }
-        mShutdownFenceRecorded = true;
+        releaseShutdownResources();
     }
-    if (mOps->eventQuery(mShutdownFenceEvent) != CUDA_SUCCESS)
-    {
-        return false;
-    }
-    std::uint64_t prevDrained = mDrainedSeq.load(std::memory_order_acquire);
-    while (prevDrained < finalSeq && !mDrainedSeq.compare_exchange_weak(prevDrained, finalSeq))
-    {
-    }
-    mStreamDrained.store(true, std::memory_order_release);
-    return true;
+    return quiesced;
 }
 
 bool PostXferFabricTransport::tryDrainCopyStream() noexcept
@@ -2693,7 +2714,7 @@ bool PostXferFabricTransport::tryDrainCopyStream() noexcept
                 return true;
             }
             std::lock_guard<std::mutex> streamLock(mStreamMutex);
-            if (mResourcesReleased || mCopyStream == nullptr)
+            if (mResourcesReleased.load(std::memory_order_acquire) || mCopyStream == nullptr)
             {
                 return mStreamDrained.load(std::memory_order_acquire);
             }
@@ -2722,7 +2743,7 @@ bool PostXferFabricTransport::tryDrainCopyStream() noexcept
             std::shared_lock<std::shared_mutex> stateLock(mStateMutex);
             std::lock_guard<std::mutex> streamLock(mStreamMutex);
             std::uint32_t const remaining = mActiveStreamSyncs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-            if (remaining == 0 && mResourcesReleased && mCopyStream != nullptr)
+            if (remaining == 0 && mResourcesReleased.load(std::memory_order_acquire) && mCopyStream != nullptr)
             {
                 ScopedCudaContext ctxScope(mOps, mCuContext);
                 (void) mOps->streamDestroy(mCopyStream);
@@ -2732,7 +2753,7 @@ bool PostXferFabricTransport::tryDrainCopyStream() noexcept
             {
                 return false;
             }
-            if (!mResourcesReleased)
+            if (!mResourcesReleased.load(std::memory_order_acquire))
             {
                 ScopedCudaContext ctxScope(mOps, mCuContext);
                 if (ctxScope.ok())
@@ -2750,8 +2771,8 @@ bool PostXferFabricTransport::tryDrainCopyStream() noexcept
                 {
                     mStreamDrained.store(true, std::memory_order_release);
                 }
-                else if (!mStreamDrained.load(std::memory_order_acquire) && !mResourcesReleased
-                    && mCopyStream != nullptr)
+                else if (!mStreamDrained.load(std::memory_order_acquire)
+                    && !mResourcesReleased.load(std::memory_order_acquire) && mCopyStream != nullptr)
                 {
                     // Another batch launched after seqBefore and before mShutdown fenced
                     // submissions. Re-sync once under mShutdown so every launched batch is covered.
