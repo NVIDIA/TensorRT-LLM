@@ -91,6 +91,9 @@ class ErgoToolParser(BaseToolParser):
     """
 
     needs_raw_special_tokens = True
+    # A named `tool_choice` is constrained to one whole frame (the `ergo`
+    # serving extension), so its call is read from the reply like any other.
+    extracts_forced_tool_calls = True
 
     def __init__(self) -> None:
         super().__init__()

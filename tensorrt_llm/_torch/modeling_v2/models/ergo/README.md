@@ -156,9 +156,10 @@ about 0.1 of each other.
   `--reasoning_parser auto --tool_parser auto` selects them from the `config.json` of a local
   checkpoint directory. For any other model argument, pass `--reasoning_parser ergo
   --tool_parser ergo`.
-* A named `tool_choice` is rendered with `enable_thinking=False`. The server writes the opening
-  of the call into the prompt and constrains the reply to its arguments, so the reply holds no
-  reasoning, and the call follows a closed reasoning block as the model writes one.
+* A named `tool_choice` is rendered with `enable_thinking=False` and its reply is constrained to
+  one whole call, `<ctrl3>{"name":"X","arguments":...}<ctrl4>`, so the reply holds no reasoning
+  and the call follows a closed reasoning block as the model writes one. The constraint is a
+  structural tag: set `guided_decoding_backend: xgrammar`.
 * The reasoning parser declares thinking bad words: tokens that must not follow the `<ctrl1>`
   that opens the reasoning block. The server adds them to a request only on
   `/v1/chat/completions` and on `/v1/messages`, which runs the same handler. It adds them only

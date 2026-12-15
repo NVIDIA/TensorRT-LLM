@@ -1430,6 +1430,54 @@ class TestExtensionHooks:
         apply_model_chat_extensions(request, "ergo")
         assert request.chat_template_kwargs == {"enable_thinking": True}
 
+    _ERGO_NAMED = {"type": "function", "function": {"name": "get_weather"}}
+
+    def _ergo_forced_decoding(self, request, tool_parser="ergo", backend="xgrammar"):
+        extension = serving_extensions.get_serving_extension("ergo")
+        return extension.forced_tool_call_decoding(
+            request, None, tool_parser=tool_parser, guided_decoding_backend=backend
+        )
+
+    def test_ergo_constrains_a_named_tool_choice_to_one_whole_call(self) -> None:
+        """The grammar holds the frame, so the reply can close it as the model does: `}}`."""
+        import xgrammar
+
+        request = _chat_request(tools=[_WEATHER_TOOL], tool_choice=self._ERGO_NAMED)
+        params = self._ergo_forced_decoding(request)
+        assert params is not None and params.structural_tag is not None
+        tokenizer = xgrammar.TokenizerInfo(
+            [bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256]
+        )
+        grammar = xgrammar.GrammarCompiler(tokenizer).compile_structural_tag(params.structural_tag)
+        matcher = xgrammar.GrammarMatcher(grammar)
+        call = '<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>'
+        assert matcher.accept_string(call) and matcher.accept_token(256)
+        # The reply ends with the frame.
+        matcher.reset()
+        assert not matcher.accept_string(call + "x")
+        # The arguments alone are not the reply, and neither is another tool's call.
+        matcher.reset()
+        assert not matcher.accept_string('{"city"')
+        matcher.reset()
+        assert not matcher.accept_string('<ctrl3>{"name":"search_web"')
+        # The arguments follow the tool's schema.
+        matcher.reset()
+        assert not matcher.accept_string('<ctrl3>{"name":"get_weather","arguments":{"city":1')
+
+    def test_ergo_leaves_other_forced_calls_to_the_generic_path(self) -> None:
+        named = _chat_request(tools=[_WEATHER_TOOL], tool_choice=self._ERGO_NAMED)
+        assert self._ergo_forced_decoding(named, tool_parser="qwen3") is None
+        required = _chat_request(tools=[_WEATHER_TOOL], tool_choice="required")
+        assert self._ergo_forced_decoding(required) is None
+
+    def test_ergo_refuses_a_named_tool_choice_it_cannot_constrain(self) -> None:
+        named = _chat_request(tools=[_WEATHER_TOOL], tool_choice=self._ERGO_NAMED)
+        with pytest.raises(ValueError, match="guided_decoding_backend='xgrammar'"):
+            self._ergo_forced_decoding(named, backend=None)
+        other = {"type": "function", "function": {"name": "search_web"}}
+        with pytest.raises(ValueError, match="'search_web' is not declared"):
+            self._ergo_forced_decoding(_chat_request(tools=[_WEATHER_TOOL], tool_choice=other))
+
 
 @pytest.mark.parametrize(
     "arguments,accepted",
