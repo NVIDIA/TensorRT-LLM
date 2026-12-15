@@ -429,6 +429,86 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
     assert_valid_final_window(hit_req, hit_runs, scheduled_tokens=64)
     manager.free_resources(hit_req)
 
+    # 5. Early connector source reservations: never expose an interior run
+    # boundary; trim to a safe full block before the run, release if none exists,
+    # and keep a complete reservation ending at a legal boundary.
+    connector.prefix_reservations_enabled = True
+    try:
+        # 5a. Offer=64 splits [40, 112); trim back to safe block boundary 32.
+        connector.num_matched = 64
+        trim_req = make_mm_request(14, 224, [(40, 112)], item_ready=[True])
+        assert manager.prepare_context(trim_req)
+        assert trim_req.context_current_position == 32
+        trimmed_res = connector.get_prefix_reservation(trim_req)
+        assert trimmed_res is not None and (trimmed_res.start, trimmed_res.end) == (0, 32)
+        manager.release_unused_connector_reservations(set())
+        manager.free_resources(trim_req)
+
+        # 5b. Offer=64 splits [16, 112) with no safe block boundary > 0; release.
+        release_req = make_mm_request(15, 224, [(16, 112)], item_ready=[True])
+        assert manager.prepare_context(release_req)
+        assert release_req.context_current_position == 0
+        assert connector.get_prefix_reservation(release_req) is None
+        manager.free_resources(release_req)
+
+        # 5c. Complete offer=128 ends past [16, 112); preserve for reuse.
+        connector.num_matched = 128
+        full_req = make_mm_request(16, 224, [(16, 112)], item_ready=[True])
+        assert manager.prepare_context(full_req)
+        assert full_req.context_current_position == 128
+        full_res = connector.get_prefix_reservation(full_req)
+        assert full_res is not None and (full_res.start, full_res.end) == (0, 128)
+        manager.release_unused_connector_reservations(set())
+        manager.free_resources(full_req)
+    finally:
+        connector.prefix_reservations_enabled = False
+
+    # 6. Warm local KV cache match ending inside a bidirectional MM run must
+    # rematch down to a safe block boundary (updating the real cache's
+    # num_committed_tokens, not only the Python cursor) before connector
+    # reservations are evaluated.
+    seed = manager.impl.create_kv_cache(
+        ReuseScope(lora_id=None, salt=manager._derive_reuse_salt(None))
+    )
+    assert seed.resume(manager._stream.cuda_stream)
+    assert seed.resize(2 * TOKENS_PER_BLOCK)
+    seed.commit(list(range(2 * TOKENS_PER_BLOCK)))
+    seed.close()
+
+    connector.prefix_reservations_enabled = True
+    try:
+        # 6a. Local radix tree holds [0, 64), splitting [40, 112); rematch to
+        # safe block boundary 32 and release unsafe 32-token connector offer.
+        connector.num_matched = 32
+        warm_trim_req = make_mm_request(18, 224, [(40, 112)], item_ready=[True])
+        assert manager.probe_context_reuse(warm_trim_req) == 64
+        assert manager.prepare_context(warm_trim_req)
+        assert warm_trim_req.context_current_position == 32
+        assert manager.kv_cache_map[18].num_committed_tokens == 32
+        assert connector.get_prefix_reservation(warm_trim_req) is None
+        manager.free_resources(warm_trim_req)
+
+        # 6b. Local radix tree holds [0, 64), splitting [6, 112) with no safe
+        # block boundary > 0; rematch to 0 and release unsafe connector offer.
+        warm_zero_req = make_mm_request(19, 224, [(6, 112)], item_ready=[True])
+        assert manager.probe_context_reuse(warm_zero_req) == 64
+        assert manager.prepare_context(warm_zero_req)
+        assert warm_zero_req.context_current_position == 0
+        assert manager.kv_cache_map[19].num_committed_tokens == 0
+        assert connector.get_prefix_reservation(warm_zero_req) is None
+        manager.free_resources(warm_zero_req)
+
+        # 6c. Local radix tree holds [0, 64), covering whole run [6, 56);
+        # preserve the full 64-token local match.
+        connector.num_matched = 0
+        warm_safe_req = make_mm_request(20, 224, [(6, 56)], item_ready=[True])
+        assert manager.prepare_context(warm_safe_req)
+        assert warm_safe_req.context_current_position == 64
+        assert manager.kv_cache_map[20].num_committed_tokens == 64
+        manager.free_resources(warm_safe_req)
+    finally:
+        connector.prefix_reservations_enabled = False
+
 
 def test_a_second_pass_reports_one_allocation(manager, connector):
     """An asynchronously loaded request re-enters on its first context chunk,

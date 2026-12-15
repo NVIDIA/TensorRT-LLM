@@ -7867,6 +7867,17 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = end // self.tokens_per_block * self.tokens_per_block
         return None if limit == kv_cache.num_committed_tokens else limit
 
+    def _mm_bidirectional_reuse_limit(self, req: LlmRequest, kv_cache: _KVCache) -> int | None:
+        """If the locally claimed prefix ends inside a bidirectional MM run,
+        return the largest block-aligned boundary before that run (or 0); else None."""
+        committed = kv_cache.num_committed_tokens
+        if committed <= 0 or req.is_disagg_generation_init_state:
+            return None
+        runs = get_mm_bidirectional_runs(req)
+        if not runs or not mm_boundary_splits_run(runs, committed):
+            return None
+        return find_mm_aligned_boundary_below(runs, committed, 0, self.tokens_per_block)
+
     def _context_reuse_tokens(
         self, req: LlmRequest, reuse_limit: int | None = None
     ) -> Sequence[TokenIdExt]:
@@ -8193,16 +8204,24 @@ class KVCacheManagerV2(BaseResourceManager):
                     and not self.is_draft
                     else 0
                 )
-                while (
-                    window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
-                ) is not None:
+                while True:
+                    window_limit = self._mixed_precision_reuse_limit(req, kv_cache, back_off)
+                    mm_limit = self._mm_bidirectional_reuse_limit(req, kv_cache)
+                    if window_limit is None and mm_limit is None:
+                        break
+                    rematch_limit = (
+                        mm_limit
+                        if window_limit is None
+                        else (window_limit if mm_limit is None else min(window_limit, mm_limit))
+                    )
                     self._remove_kv_cache(req.py_request_id)
-                    tokens = self._context_reuse_tokens(req, window_limit)
+                    tokens = self._context_reuse_tokens(req, rematch_limit)
                     num_lookup_tokens = len(tokens)
                     kv_cache = create(tokens)
                     if kv_cache is None:
                         return None
-                    back_off = 0
+                    if window_limit is not None:
+                        back_off = 0
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
@@ -9111,6 +9130,9 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = self.context_reuse_claim_limit(req)
         if limit is not None:
             end = min(end, limit)
+        runs = get_mm_bidirectional_runs(req)
+        if runs and mm_boundary_splits_run(runs, end):
+            end = find_mm_aligned_boundary_below(runs, end, local_end, self.tokens_per_block)
         if end <= local_end:
             self.kv_connector_manager.release_prefix_reservation(req)
             return

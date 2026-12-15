@@ -34,6 +34,7 @@ from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    MultimodalEncoderRequestState,
     find_mm_aligned_boundary_above,
     find_mm_aligned_boundary_below,
     get_draft_token_length,
@@ -774,7 +775,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self._swa_scratch_reuse:
             return 0
         kv_cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
-        if kv_cache is None:
+        if kv_cache is None or getattr(kv_cache, "enable_swa_scratch_reuse", True) is False:
             return 0
         grown = (
             kv_cache.capacity
@@ -1503,7 +1504,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if (
                     self.chunking_enabled
                     and req.state_value == self._context_init_state_value
-                    and not self._has_context_chunk_budget(budget)
+                    and not self._has_context_chunk_budget(
+                        budget, self._pregrown_context_tokens(req)
+                    )
                 ):
                     uncount(req)
                     continue
@@ -2491,13 +2494,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             return None
         return max(self._ctx_req_chunk_cap, self.chunk_unit_size)
 
-    def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
+    def _has_context_chunk_budget(self, budget: BudgetTracker, pregrown: int = 0) -> bool:
         remaining = budget.remaining_tokens
         return remaining is None or (
             remaining > 0
             and (
                 self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
                 or remaining >= self.chunk_unit_size
+                or (pregrown > 0 and remaining >= pregrown)
             )
         )
 
@@ -2563,7 +2567,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             # must not outlive that pass.
             req.py_mamba_inforward_snapshot_point = None
 
-        if not self._has_context_chunk_budget(budget):
+        if not self._has_context_chunk_budget(budget, self._pregrown_context_tokens(req)):
             return ScheduleAction.SKIP, 0, False
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
@@ -2576,6 +2580,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._oop_gate_fail_kind = "prepare"
             self._oop_gate_fail_chunk = 0
             return ScheduleAction.SKIP, 0, False
+        if self._swa_scratch_reuse and isinstance(
+            getattr(req, "py_mm_encoder_state", None), MultimodalEncoderRequestState
+        ):
+            # Chunked MM encoder item scheduling can shorten a context chunk after
+            # resize_context grew KV for the full chunk, so it needs persistent SWA
+            # pages for the next chunk's sliding window. Unchunked requests schedule
+            # whole requests in _try_schedule_context_full and keep scratch reuse.
+            kv_cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
+            if kv_cache is not None:
+                kv_cache.enable_swa_scratch_reuse = False
 
         if req.py_request_id in self._ctx_unverified_short:
             # Ordered as short on the router's estimate alone; the reuse claimed

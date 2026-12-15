@@ -5534,6 +5534,23 @@ class TestMultimodalAwareChunkingV2:
             assert ids(out.context_requests) == [0]
             assert req.context_chunk_size == 1089
 
+        # A pre-grown exact chunk smaller than chunk_unit_size must also replay
+        # under DEFAULT policy when remaining budget fits pregrown (< unit_size),
+        # while an ordinary request still requires chunk_unit_size.
+        small_mgr = make_kv_cache_manager(tokens_per_block=32)
+        small_mgr.enable_swa_scratch_reuse = True
+        small_sched = make_scheduler(small_mgr, max_num_tokens=60, ctx_chunk_config=(None, 64))
+        small_req = self._make_mm_req(1, context_remaining=200, mm_runs=[(2, 60), (62, 120)])
+        small_req.context_current_position = 2
+        small_req.context_remaining_length = 198
+        small_req.is_first_context_chunk = False
+        small_mgr.kv_cache_map[1].capacity = 2 + 58 + small_mgr.num_extra_kv_tokens
+        ordinary_req = make_ctx_request(2, context_remaining_length=200, prompt_len=200)
+
+        out = small_sched.schedule_request([ordinary_req, small_req], set())
+        assert ids(out.context_requests) == [1]
+        assert small_req.context_chunk_size == 58
+
     @pytest.mark.parametrize(
         (
             "unit",

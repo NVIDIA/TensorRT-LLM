@@ -407,6 +407,29 @@ def test_default_reuse_backs_off_a_rematch_that_ends_inside_a_block(make_manager
     manager.free_resources(reader)
 
 
+def test_mm_rematch_preserves_mixed_precision_recompute_backoff(make_manager) -> None:
+    """When a bidirectional MM boundary triggers the first rematch from a depth
+    whose high-precision window was complete to a depth whose window is missing,
+    mixed_precision_reuse='recompute' must still apply its last-N backoff."""
+    manager = make_manager(config=mixed_config(mixed_precision_reuse="recompute"))
+    tokens = list(range(640))
+    _cache_prompt(manager, tokens)
+
+    prompt = tokens + list(range(9000, 9032))
+    reader = _request(2, prompt)
+    mask = torch.zeros(len(prompt), dtype=torch.int64)
+    mask[520:650] = 1
+    reader.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": mask.cumsum(0),
+    }
+    assert manager.prepare_context(reader)
+    assert reader.context_current_position == 384
+    assert manager.kv_cache_map[2].num_committed_tokens == 384
+    assert manager._mixed_precision_low_prefix_len[2] == 384
+    manager.free_resources(reader)
+
+
 def test_disaggregated_context_request_computes_the_window_it_sends(make_manager):
     """A disaggregated context request sends its last window to the generation worker, so before a
     missing window it stops N tokens early, as with recompute, and computes that window itself."""
