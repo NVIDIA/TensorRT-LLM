@@ -27,6 +27,13 @@ from .core_types import StreamingParseResult, StructureInfo, _GetInfoFunc
 
 #: A JSON number, or the start of one, at the end of the text.
 _NUMBER_TAIL = re.compile(r"-?\d[\d.eE+-]*\Z")
+#: The inside of a string, up to its closing quote or to where the text ends. A backslash
+#: that ends the text is left for the character it escapes.
+_STRING_REST = re.compile(r'(?:[^"\\]|\\.)*', re.DOTALL)
+#: The quote that opens a string, a number or a bare word of a payload.
+_PAYLOAD_TOKEN = re.compile(r'"|-?(?:\d[\d.eE+-]*|[A-Za-z]+)')
+#: The constants `json.loads` and the partial-JSON pass accept and JSON does not have.
+_CONSTANTS = ("NaN", "Infinity")
 
 
 def _reject_constant(name: str) -> NoReturn:
@@ -40,6 +47,14 @@ def _finite_float(text: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{text} is out of range")
     return value
+
+
+def _out_of_range(number: str) -> bool:
+    """Whether the text of a number reads as an infinity. Text that is no number does not."""
+    try:
+        return not math.isfinite(float(number))
+    except ValueError:
+        return False
 
 
 class ErgoToolParser(BaseToolParser):
@@ -91,6 +106,9 @@ class ErgoToolParser(BaseToolParser):
         # number that may still grow, the text after the call it is reading,
         # then a tail that may still grow into `eot_token`.
         self._held = ""
+        # The open payload `_first_value_not_json` read last, how far it read, and whether
+        # a string is open there.
+        self._scanned, self._scan_at, self._scan_in_string = "", len(self.bot_token), False
 
     @property
     def single_call_stops(self) -> tuple[str, ...]:
@@ -142,6 +160,46 @@ class ErgoToolParser(BaseToolParser):
                 calls.extend(self.parse_base_json(call, tools))
         content.append(self._without_tokens(text[position:]))
         return StreamingParseResult(normal_text="".join(content), calls=calls)
+
+    def _first_value_not_json(self, payload: str) -> tuple[Optional[int], bool]:
+        """Where the open payload first holds a value that JSON cannot write.
+
+        Returns `(position, whole)`. `whole` is true for a number past the float range and
+        for NaN or an infinity. It is false for a bare word at the end of the text that may
+        still grow into NaN or an infinity. `position` is None when the payload holds
+        neither. Nothing inside a string is a value.
+
+        A payload grows by an increment at a time, so the scan goes on from where the last
+        one stopped: after the last token that was whole, or inside the open string.
+        """
+        if not payload.startswith(self._scanned):
+            # Another payload, or a `-` that has since joined the number held back.
+            self._scan_at, self._scan_in_string = len(self.bot_token), False
+        self._scanned, position = payload, self._scan_at
+        while position < len(payload):
+            if self._scan_in_string:
+                position = _STRING_REST.match(payload, position).end()
+                if position == len(payload) or payload[position] != '"':
+                    break
+                position, self._scan_in_string = position + 1, False
+            token = _PAYLOAD_TOKEN.search(payload, position)
+            if token is None:
+                break
+            text = token.group()
+            word = text.lstrip("-")
+            if text == '"':
+                self._scan_in_string = True
+            elif word in _CONSTANTS or (word[0].isdigit() and _out_of_range(text)):
+                self._scan_at = token.start()
+                return token.start(), True
+            elif token.end() == len(payload):
+                # It may still grow, so the next scan reads it again.
+                self._scan_at = token.start()
+                grows_into_one = any(constant.startswith(word) for constant in _CONSTANTS)
+                return (token.start(), False) if grows_into_one else (None, False)
+            position = token.end()
+        self._scan_at = position
+        return None, False
 
     def _end_reported_call(self) -> None:
         """Close the call whose name was reported, as the base pass does after a whole call."""
@@ -198,7 +256,9 @@ class ErgoToolParser(BaseToolParser):
         """Release the content and give the base pass one call at a time.
 
         A part of `<ctrl4>` at the end of the increment waits here for the
-        rest of it, and so does a number at the end of an open payload.
+        rest of it, and so does a number at the end of an open payload. A
+        value that JSON does not have, and the payload after it, wait for the
+        `<ctrl4>` that shows the payload is not a call.
 
         The base pass reports the name of a call before its payload is whole.
         When the whole payload then is not a call, the call ends there. The
@@ -217,6 +277,15 @@ class ErgoToolParser(BaseToolParser):
             number = _NUMBER_TAIL.search(text)
             if number is not None:
                 text, self._held = text[: number.start()], number.group() + self._held
+            # The base pass also writes a number past the float range, NaN and the
+            # infinities back as `Infinity` or `NaN`, which the whole payload is refused
+            # for. It gets the payload up to such a value only, and nothing of a payload
+            # whose name is not reported yet, so that one is content when it closes.
+            position, whole = self._first_value_not_json(text)
+            if position is not None:
+                if whole and not self.current_tool_name_sent:
+                    position = 0
+                text, self._held = text[:position], text[position:] + self._held
         result = super().parse_streaming_increment(text, tools)
         if content:
             result.normal_text = content + result.normal_text

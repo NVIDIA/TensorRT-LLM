@@ -178,21 +178,64 @@ def test_a_payload_that_is_not_a_call_is_content(tools, payload) -> None:
         assert _streamed([text[:cut], text[cut:]], tools) == expected, cut
 
 
-@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e400"])
-def test_a_payload_with_a_constant_that_is_not_json_is_content(tools, constant) -> None:
-    payload = '{"name":"get_weather","arguments":{"city":"Paris","limit":' + constant + "}}"
+# Values `json.loads` and the partial-JSON pass read and JSON cannot write back.
+NOT_JSON_VALUES = ["NaN", "Infinity", "-Infinity", "1e400", "-1e400"]
+
+
+@pytest.mark.parametrize("value", NOT_JSON_VALUES)
+def test_a_payload_with_a_value_that_is_not_json_is_content(tools, value) -> None:
+    payload = '{"name":"get_weather","arguments":{"city":"Paris","limit":' + value + "}}"
     text = "Checking." + BOT + payload + EOT + SEARCH
     expected = ("Checking." + payload, [SEARCH_CALL])
     assert _whole(text, tools) == expected
     # One increment brings the whole payload before a name is reported.
     assert _streamed([text], tools) == expected
-    # In smaller pieces the name is reported before the frame closes, so the call ends at its
-    # close like any other payload that breaks after its name, and the call after it is read.
+    # So does one that brings the name and the value, with the close in the next.
+    assert _streamed([text[: text.index(EOT)], text[text.index(EOT) :]], tools) == expected
+    # In smaller pieces the name is reported before the value arrives. The value and what
+    # follows it are not sent, the call ends at its close, and the call after it is read.
     for size in (1, 3, 7):
         _, content, calls = _stream(_pieces(text, size), tools)
         assert content == "Checking.", size
         assert [name for name, _ in calls] == ["get_weather", "search_web"], size
+        assert '{"city": "Paris"'.startswith(calls[0][1]), (size, calls[0][1])
         assert json.loads(calls[1][1]) == {"query": "rain < 5 mm"}, size
+
+
+@pytest.mark.parametrize("value", NOT_JSON_VALUES + ["[1e400]", '{"a":NaN}'])
+def test_a_value_that_is_not_json_is_not_streamed_after_the_name(tools, value) -> None:
+    """The name arrives in its own increment; nothing of the value reaches the client."""
+    increments = [
+        BOT + '{"name":"get_weather",',
+        '"arguments":{"limit":' + value + "}}",
+        EOT + SEARCH,
+    ]
+    _, content, calls = _stream(increments, tools)
+    assert content == ""
+    assert calls == [("get_weather", ""), ("search_web", '{"query": "rain < 5 mm"}')]
+
+
+@pytest.mark.parametrize("value", ["1e3", "-0.5", "true", "false", "null", "[1e30, null]"])
+def test_a_json_value_is_streamed_as_before(tools, value) -> None:
+    text = BOT + '{"name":"get_weather","arguments":{"limit":' + value + "}}" + EOT + SEARCH
+    expected = ("", [("get_weather", {"limit": json.loads(value)}), SEARCH_CALL])
+    assert _whole(text, tools) == expected
+    for size in (1, 3, 7):
+        assert _streamed(_pieces(text, size), tools) == expected, size
+    cut = text.index('"arguments"')
+    assert (
+        _streamed([text[:cut], text[cut : text.index(EOT)], text[text.index(EOT) :]], tools)
+        == expected
+    )
+
+
+def test_the_text_of_a_value_that_is_not_json_is_an_argument_inside_a_string(tools) -> None:
+    arguments = {"city": "NaN Infinity -Infinity 1e400 x", "unit": "1e400"}
+    text = _call("get_weather", **arguments) + SEARCH
+    expected = ("", [("get_weather", arguments), SEARCH_CALL])
+    assert _whole(text, tools) == expected
+    for size in (1, 2, 3, 7):
+        assert _streamed(_pieces(text, size), tools) == expected, size
 
 
 # Payloads that stream a name and then turn out not to be a call.
@@ -374,8 +417,9 @@ def test_a_stream_cut_off_inside_a_number_keeps_the_arguments_before_it(tools) -
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_a_reasoning_marker_in_an_argument_stays_in_the_call(tools, streaming) -> None:
-    """The reasoning parser leaves a `<ctrl1>` between `<ctrl3>` and `<ctrl4>` in the call."""
-    turn = "plan<ctrl2>" + _call("get_weather", city="a<ctrl1>b") + SEARCH + "<ctrl100>"
+    """The reasoning parser leaves the text between `<ctrl3>` and `<ctrl4>` as written."""
+    city = "a<ctrl1>b<ctrl2>c<eos>d"
+    turn = "plan<ctrl2>" + _call("get_weather", city=city) + SEARCH + "<ctrl100>"
     reasoning_parser = ReasoningParserFactory.create_reasoning_parser("ergo")
     if streaming:
         parsed = [reasoning_parser.parse_delta(delta) for delta in _pieces(turn, 7)]
@@ -387,4 +431,24 @@ def test_a_reasoning_marker_in_an_argument_stays_in_the_call(tools, streaming) -
         reasoning = result.reasoning_content
         content, calls = _whole(result.content, tools)
     assert (reasoning, content) == ("plan", "")
-    assert calls == [("get_weather", {"city": "a<ctrl1>b"}), SEARCH_CALL]
+    assert calls == [("get_weather", {"city": city}), SEARCH_CALL]
+
+
+def test_a_reasoning_marker_that_breaks_a_payload_is_not_removed(tools) -> None:
+    """`1<ctrl2>2` is not the number 12, so the payload is not a call.
+
+    The reasoning parser hands the payload over as the model wrote it.
+    """
+    payload = '{"name":"get_weather","arguments":{"limit":1<ctrl2>2}}'
+    turn = "plan<ctrl2>" + BOT + payload + EOT + SEARCH + "<ctrl100>"
+    result = ReasoningParserFactory.create_reasoning_parser("ergo").parse(turn)
+    assert result.reasoning_content == "plan"
+    assert _whole(result.content, tools) == (payload, [SEARCH_CALL])
+    # Streamed, the name is reported before the payload breaks, so the call ends there.
+    reasoning_parser = ReasoningParserFactory.create_reasoning_parser("ergo")
+    parsed = [reasoning_parser.parse_delta(delta) for delta in _pieces(turn, 7)]
+    parsed.append(reasoning_parser.finish())
+    _, content, calls = _stream([result.content for result in parsed], tools)
+    assert content == ""
+    assert [name for name, _ in calls] == ["get_weather", "search_web"]
+    assert "12" not in calls[0][1]

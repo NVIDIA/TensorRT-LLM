@@ -32,6 +32,8 @@ OPEN, CLOSE, END, EOS = "<ctrl1>", "<ctrl2>", "<ctrl100>", "<eos>"
 CALL = '<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>'
 # A call whose argument holds the text of the reasoning opener.
 ARG_CALL = '<ctrl3>{"name":"get_weather","arguments":{"city":"a<ctrl1>b"}}<ctrl4>'
+# A call whose argument holds the text of the reasoning close and of both turn ends.
+MARKED_CALL = '<ctrl3>{"name":"echo","arguments":{"text":"a<ctrl2>b<eos>c<ctrl100>d"}}<ctrl4>'
 
 # (model output, content, reasoning_content) with the reasoning block open in the prompt.
 THINKING_CASES = [
@@ -63,8 +65,22 @@ THINKING_CASES = [
     # Inside a frame a `<ctrl1>` is the call's text: both calls reach the tool parser whole.
     (f"r{CLOSE}c{ARG_CALL}{CALL}{END}", f"c{ARG_CALL}{CALL}", "r"),
     (f"plan{ARG_CALL}{CLOSE}Sure.{END}", f"{ARG_CALL}Sure.", "plan"),
-    # A `<ctrl2>` or a turn end inside a frame is dropped and the frame goes on.
-    (f'r{CLOSE}<ctrl3>{{"a":{CLOSE}1{END}}}<ctrl4>{OPEN}t{CLOSE}x', '<ctrl3>{"a":1}<ctrl4>x', "rt"),
+    # So is a `<ctrl2>` or a turn end: the tool parser gets the payload as the model wrote it,
+    # in a string and where it breaks the JSON.
+    (f"r{CLOSE}{MARKED_CALL}{END}", MARKED_CALL, "r"),
+    (f"plan{MARKED_CALL}{OPEN}t{CLOSE}x", f"{MARKED_CALL}x", "plant"),
+    (
+        f'r{CLOSE}<ctrl3>{{"limit":1{CLOSE}2}}<ctrl4>{END}',
+        f'<ctrl3>{{"limit":1{CLOSE}2}}<ctrl4>',
+        "r",
+    ),
+    # A turn end that a frame without its close ends in closed the turn.
+    (
+        f'plan<ctrl3>{{"name":"f","arguments":{{"city":"Par{END}',
+        '<ctrl3>{"name":"f","arguments":{"city":"Par',
+        "plan",
+    ),
+    (f'r{CLOSE}<ctrl3>{{"a":"x{EOS}y{END}{EOS}', f'<ctrl3>{{"a":"x{EOS}y', "r"),
     # Text that only looks like the start of a marker is text.
     (f"x <ctrl y < z{CLOSE}1 < 2{END}", "1 < 2", "x <ctrl y < z"),
 ]
