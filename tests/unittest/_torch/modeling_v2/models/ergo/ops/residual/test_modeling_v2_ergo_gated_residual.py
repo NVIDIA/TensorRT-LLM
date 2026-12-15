@@ -264,6 +264,31 @@ def test_feed_forward_join_guard(case) -> None:
         join_op.is_valid(*args)
 
 
+def _strided(vector: torch.Tensor) -> torch.Tensor:
+    """The same `[H]` values as every other element of a `[2 H]` buffer."""
+    return vector.repeat_interleave(2)[::2]
+
+
+def test_guards_refuse_a_per_channel_vector_that_is_not_a_contiguous_h() -> None:
+    """The kernels read a per-channel vector as `H` adjacent elements: a strided view has them
+    read its backing buffer, and a shorter one read past its end."""
+    # (guard, its arguments, the positions of its per-channel vectors)
+    g = torch.Generator(device="cuda").manual_seed(9)
+    guards = (
+        (prenorm_op.is_valid, (_rows(g, 3, 256), _weight(g, 256), EPS, BF16), (1,)),
+        (op.is_valid, _build(dict(tokens=3, hidden=256, branch_dtype=BF16), 3), (2, 3, 4, 5)),
+        (join_op.is_valid, _build_join(dict(tokens=3, hidden=256, dtype=BF16), 5), (2, 4, 5, 6, 7)),
+    )
+    for guard, built, vectors in guards:
+        guard(*built)
+        for position in vectors:
+            for wrong in (_strided(built[position]), built[position][:128].contiguous()):
+                args = list(built)
+                args[position] = wrong
+                with pytest.raises(AssertionError, match=r"\[H\]|adjacent"):
+                    guard(*args)
+
+
 def test_prenorm_guard_refuses_a_bf16_stream() -> None:
     g = torch.Generator(device="cuda").manual_seed(9)
     x, weight = _rows(g, 3, 256), _weight(g, 256)

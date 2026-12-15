@@ -61,8 +61,13 @@ def test_a_row_stride_wider_than_the_width_is_honoured() -> None:
     assert torch.equal(wide[:, 384:], before[:, 384:])
 
 
-def test_guard_refuses_strided_rows() -> None:
+def test_guard_refuses_strided_or_overlapping_rows() -> None:
     x = _rows(3, 64, 3)
     op.is_valid(x)
+    # A column slice has a row stride wider than its width: its rows stay apart.
+    op.is_valid(x[:, :32])
     with pytest.raises(AssertionError, match="dense rows"):
         op.is_valid(x[:, ::2])
+    # One row expanded to two: both programs would write the same addresses.
+    with pytest.raises(AssertionError, match="overlap"):
+        op.is_valid(x[:1].expand(2, -1))

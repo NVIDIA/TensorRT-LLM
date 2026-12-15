@@ -450,6 +450,29 @@ def test_an_unsplit_lm_head_takes_the_whole_vocabulary():
     assert torch.equal(model.lm_head.weight.data, tensors["output.weight"])
 
 
+def test_load_refuses_an_lm_head_with_fewer_rows_than_the_vocabulary():
+    """Only the rows past the vocabulary are zero. A 42-row `output.weight` would leave token
+    42 of the 43 a zero row on the last rank."""
+    cfg = _small_cfg()
+    tensors = _random_checkpoint(cfg, seed=0)
+    tensors["output.weight"] = tensors["output.weight"][:42]
+    with pytest.raises(ValueError, match=r"output\.weight has .* fewer rows than .* 43"):
+        _load(cfg, _TP4, _TP4.ranks - 1, tensors)
+
+
+def test_the_q_and_k_norm_weights_come_from_their_own_checkpoint_keys():
+    """Named here and not through the manifest: the two have one shape and one dtype, so a
+    table that swapped their keys would load, and pass the manifest checks above."""
+    cfg = _small_cfg()
+    tensors = _random_checkpoint(cfg, seed=0)
+    model, _ = _load(cfg, _TP4, 0, tensors)
+    for layer in range(cfg.num_hidden_layers):
+        q, k = (tensors[f"layers.{layer}.attention.{name}.weight"] for name in ("q_norm", "k_norm"))
+        assert not torch.equal(q, k)
+        assert torch.equal(model.model.w[f"l{layer}_q_norm"].data, q), layer
+        assert torch.equal(model.model.w[f"l{layer}_k_norm"].data, k), layer
+
+
 def test_load_refuses_a_checkpoint_key_the_table_does_not_name():
     cfg = _small_cfg()
     tensors = _random_checkpoint(cfg, seed=0)

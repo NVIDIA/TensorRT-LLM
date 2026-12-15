@@ -77,6 +77,9 @@ class ErgoRelu2(OpWrapper):
 
     def is_valid(self, x: torch.Tensor) -> None:
         assert x.dim() == 2 and x.stride(1) == 1, "x is [T, W] with dense rows"
+        assert x.shape[0] <= 1 or x.stride(0) >= x.shape[1], (
+            "rows do not overlap: a program writes its row while the others read theirs"
+        )
 
 
 ergo_relu2 = ErgoRelu2()

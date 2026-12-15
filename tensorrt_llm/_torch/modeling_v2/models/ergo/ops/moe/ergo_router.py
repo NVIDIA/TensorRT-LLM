@@ -164,6 +164,7 @@ class ErgoRouter(OpWrapper):
         )
         assert logits.is_contiguous(), "logits are a contiguous [T, E]"
         assert router_bias.dtype == torch.float32 and router_bias.shape == (logits.shape[1],)
+        assert router_bias.is_contiguous(), "the kernel reads the bias as adjacent elements"
         assert 0 < top_k <= logits.shape[1]
         assert logits.shape[1] <= _MAX_EXPERTS, "the kernel sorts at most 256 experts"
 

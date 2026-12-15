@@ -88,6 +88,49 @@ def _speculation(spec_config: DecodingBaseConfig | None) -> Tuple[str, bool]:
     return (f"{found} with {', '.join(missed)}" if missed else found), not missed
 
 
+def _config_attention_windows(
+    pretrained_config: PretrainedConfig, full: object, layers: object, every: object, local: object
+) -> Tuple[str, bool]:
+    """The windows the KV cache derives without a list, and whether they keep what is attended over.
+
+    The manager reads each layer's window from the config's `layer_types` and `sliding_window`
+    (`get_layer_attention_window`), and keeps every key where the config has no `layer_types`
+    or a window cannot be read. `ErgoConfig` derives the two fields from
+    `global_attention_every_n_layers` and `local_attention_window`, which the ModelCore reads.
+    A config.json with its own `layer_types`, or a field changed after loading, can leave the
+    two apart.
+    """
+    found = "kv_cache_config.max_attention_window unset"
+    if not getattr(pretrained_config, "layer_types", None) or not isinstance(layers, int):
+        return found, True
+    # Imported here: only a config with `layer_types` has windows to read.
+    from tensorrt_llm._torch.pyexecutor.config_utils import get_layer_attention_window
+
+    try:
+        derived = [get_layer_attention_window(pretrained_config, layer) for layer in range(layers)]
+    except (NotImplementedError, ValueError):
+        return found, True
+    if all(window is None for window in derived):
+        return found, True
+    found = (
+        f"{found}, the config's layer_types with sliding_window "
+        f"{getattr(pretrained_config, 'sliding_window', None)} against "
+        f"global_attention_every_n_layers {every} and local_attention_window {local}, "
+        f"max_seq_len {full}"
+    )
+    if not all(isinstance(size, int) and size > 0 for size in (every, local)):
+        # Without the checkpoint's attention pattern nothing can be compared.
+        return found, False
+    # Without a full length a window is short of every key.
+    whole = full if isinstance(full, int) and full > 0 else float("inf")
+    for layer, window in enumerate(derived):
+        kept = whole if window is None else min(window, whole)
+        attended = whole if (layer + 1) % every == 0 else min(local, whole)
+        if kept < attended:
+            return f"{found}: layer {layer} keeps {kept} keys", False
+    return found, True
+
+
 def _kept_attention_windows(
     pretrained_config: PretrainedConfig, model_config: ModelConfig, llm_args: TorchLlmArgs
 ) -> Tuple[str, bool]:
@@ -96,21 +139,21 @@ def _kept_attention_windows(
     Unset, the KV cache keeps every key or the window of each layer's `layer_types` entry. A
     list replaces that: the manager repeats it over the layers, clamps it to `max_seq_len` and
     keeps exactly those keys. The ModelCore attends over `local_attention_window` keys on a
-    local layer and over every key on a global one, whatever the list says, so a list that
-    keeps fewer on some layer has it read released pages.
+    local layer and over every key on a global one, whatever the list or `layer_types` says,
+    so a layer that keeps fewer has it read released pages.
     """
     windows = llm_args.kv_cache_config.max_attention_window
-    if windows is None:
-        return "kv_cache_config.max_attention_window unset", True
     full = (
         llm_args.max_seq_len
         or model_config.max_seq_len
         or getattr(pretrained_config, "max_position_embeddings", None)
     )
-    found = f"kv_cache_config.max_attention_window={list(windows)} with max_seq_len {full}"
     layers = getattr(pretrained_config, "num_hidden_layers", None)
     every = getattr(pretrained_config, "global_attention_every_n_layers", None)
     local = getattr(pretrained_config, "local_attention_window", None)
+    if windows is None:
+        return _config_attention_windows(pretrained_config, full, layers, every, local)
+    found = f"kv_cache_config.max_attention_window={list(windows)} with max_seq_len {full}"
     if not all(isinstance(size, int) and size > 0 for size in (full, layers, every, local)):
         # Without a full length, or the checkpoint's attention pattern, nothing can be compared.
         return found, False
@@ -180,9 +223,10 @@ def route(
         pretrained_config.hidden_size,
         getattr(pretrained_config, "num_experts", None),
     )
-    # The q/k norm kernel loads one head without a mask, which takes a power-of-two width.
+    # The head widths `fused_qk_norm_rope` runs, on the local layers. Each is a power of two,
+    # which the q/k norm kernel needs to load one head without a mask.
     head_dim = getattr(pretrained_config, "head_dim", None)
-    head_dim_served = isinstance(head_dim, int) and head_dim > 0 and head_dim & (head_dim - 1) == 0
+    head_dim_served = head_dim in (64, 128, 256)
     expert_quant = _expert_quant_method(pretrained_config)
     # The architecture options the ModelCore implements, at the values the checkpoint leaves
     # unset: no scale on the global-attention layers, experts routed the DeepSeek way, each
@@ -256,6 +300,7 @@ def route(
     # Engine settings the ModelCore does not read: it runs its own attention, routed experts
     # and sums, and has no LoRA, routed-expert capture or per-layer KV connector hooks.
     moe = llm_args.moe_config
+    load_format = str(getattr(llm_args.load_format, "name", llm_args.load_format)).upper()
 
     cold_window = getattr(llm_args.kv_cache_compression_config, "mixed_precision_high_window", None)
 
@@ -273,7 +318,7 @@ def route(
                 "64 layers, hidden 8192, 256 experts",
                 shape == (64, 8192, 256),
             ),
-            (f"head_dim {head_dim}", "a power of two", head_dim_served),
+            (f"head_dim {head_dim}", "64, 128 or 256", head_dim_served),
             (
                 f"routed experts {expert_quant or 'unquantized'}",
                 "mxfp4 only",
@@ -368,6 +413,11 @@ def route(
                 "unset: the attention does not copy each step's K/V into the history pages "
                 "(mixed_precision_kv_staging)",
                 cold_window is None,
+            ),
+            (
+                f"load_format {load_format}",
+                "not DUMMY: the dummy initializer has no values for the uint8 MXFP4 experts",
+                load_format != "DUMMY",
             ),
             (
                 f"{mapping.world_size} ranks on {nodes} node(s) with "

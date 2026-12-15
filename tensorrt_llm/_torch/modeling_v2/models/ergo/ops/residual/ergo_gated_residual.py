@@ -183,6 +183,7 @@ class ErgoPrenorm(OpWrapper):
         assert weight.dtype == torch.float32 and weight.shape == (x.shape[1],), (
             "the norm weight is fp32 [H] in the checkpoint"
         )
+        assert weight.is_contiguous(), "the kernel reads the norm weight as adjacent elements"
 
 
 class ErgoGatedResidual(OpWrapper):
@@ -282,6 +283,15 @@ class ErgoGatedResidual(OpWrapper):
         assert branch_coeff.dtype == torch.float32 and residual_coeff.dtype == torch.float32, (
             "the gate coefficients are fp32 (gate_coefficients)"
         )
+        for name, vector in (
+            ("norm_weight", norm_weight),
+            ("next_weight", next_weight),
+            ("branch_coeff", branch_coeff),
+            ("residual_coeff", residual_coeff),
+        ):
+            assert vector.shape == (residual.shape[-1],) and vector.is_contiguous(), (
+                f"{name} is a contiguous [H]: the kernel reads it as adjacent elements"
+            )
 
 
 class ErgoFeedForwardJoin(OpWrapper):
@@ -396,6 +406,9 @@ class ErgoFeedForwardJoin(OpWrapper):
             ("residual_coeff", residual_coeff),
         ):
             assert weight.dtype == torch.float32, f"{name} is fp32"
+            assert weight.shape == (residual.shape[-1],) and weight.is_contiguous(), (
+                f"{name} is a contiguous [H]: the kernel reads it as adjacent elements"
+            )
 
 
 ergo_prenorm = ErgoPrenorm()

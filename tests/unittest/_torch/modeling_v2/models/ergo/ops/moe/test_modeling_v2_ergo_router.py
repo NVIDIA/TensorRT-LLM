@@ -152,7 +152,9 @@ def test_weights_sum_to_a_scaling_factor_other_than_the_models() -> None:
     )
 
 
-@pytest.mark.parametrize("case", ["bf16_logits", "bf16_bias", "top_k_past_the_experts"])
+@pytest.mark.parametrize(
+    "case", ["bf16_logits", "bf16_bias", "strided_bias", "top_k_past_the_experts"]
+)
 def test_guard(case) -> None:
     logits, bias = _inputs(4, 16, 3)
     top_k, match = 4, None
@@ -160,6 +162,9 @@ def test_guard(case) -> None:
         logits, match = logits.to(torch.bfloat16), "fp32"
     elif case == "bf16_bias":
         bias = bias.to(torch.bfloat16)
+    elif case == "strided_bias":
+        # The same 16 values as every other element of a 32-element buffer.
+        bias, match = bias.repeat_interleave(2)[::2], "adjacent"
     else:
         top_k = 17
     with pytest.raises(AssertionError, match=match):

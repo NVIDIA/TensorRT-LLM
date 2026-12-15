@@ -414,7 +414,17 @@ class ErgoMxfp4DefaultWeights:
                 f"{core.model_config.mapping.tp_size}, fewer than the vocabulary's {vocab}"
             )
 
+        # This rank's vocabulary rows; none for a rank whose shard starts past the vocabulary.
+        end = max(min(start + rows, vocab), start)
+
         def _lm_head_rows(t: torch.Tensor, core) -> torch.Tensor:
+            # Only the rows past the vocabulary are padding: a checkpoint with fewer rows
+            # than the vocabulary would leave a token a zero row.
+            if t.shape[0] != end - start:
+                raise ValueError(
+                    f"checkpoint tensor output.weight has {t.shape[0]} of the vocabulary's "
+                    f"rows {start} to {end}: it holds fewer rows than the vocabulary's {vocab}"
+                )
             t = t.to(lm_head.dtype)
             if t.shape[0] == rows:
                 return t.contiguous()
@@ -422,7 +432,7 @@ class ErgoMxfp4DefaultWeights:
             out[: t.shape[0]] = t
             return out
 
-        fill(lm_head, "output.weight", slice(start, min(start + rows, vocab)), _lm_head_rows)
+        fill(lm_head, "output.weight", slice(start, end), _lm_head_rows)
 
         torch.cuda.synchronize()
         # Every key in this checkpoint is one the table names; nothing is meant to be left

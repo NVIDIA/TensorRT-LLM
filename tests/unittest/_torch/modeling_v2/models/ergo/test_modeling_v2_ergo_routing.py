@@ -20,6 +20,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ColdPageQuantizationCompressionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
+    LoadFormat,
     MoeConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
@@ -55,8 +56,6 @@ _TEP8_ONE_NODE = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1, gpu
 _DEP8_ONE_NODE = dict(_TEP8_ONE_NODE, enable_attention_dp=True)
 _NGRAM = NGramDecodingConfig(max_draft_len=3, max_matching_ngram_size=2)
 _MTP = MTPDecodingConfig(max_draft_len=3)
-# DSpark with a drafter checkpoint of its own: eight draft tokens a step.
-_DSPARK = DSparkDecodingConfig(max_draft_len=8, speculative_model=_DUMMY_MODEL)
 
 
 def _qualified(target) -> str:
@@ -70,6 +69,16 @@ def _on_sm103(monkeypatch):
     monkeypatch.setattr(_router_index, "_RESOLVED_MODES", _router_index._RESOLVED_MODES.copy())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: _SM103)
+
+
+@pytest.fixture
+def standalone_dspark(tmp_path):
+    """DSpark with a drafter checkpoint of its own: eight draft tokens a step.
+
+    The config tells a standalone drafter from an embedded one by the files at the drafter's
+    path, so the path is a directory of this test's own.
+    """
+    return DSparkDecodingConfig(max_draft_len=8, speculative_model=str(tmp_path))
 
 
 def _llm_args(mode="auto", **kwargs) -> TorchLlmArgs:
@@ -203,7 +212,10 @@ def test_a_refusal_states_only_the_requirements_not_met(monkeypatch):
         "pipeline-parallel",
     ],
 )
-def test_another_layout_does_not_match(mapping_kwargs, missed):
+def test_another_layout_does_not_match(monkeypatch, mapping_kwargs, missed):
+    # Sixteen ranks over two nodes are attention TP across nodes: without this the route
+    # would ask the hardware for its NVLink domain before it gets to the layout.
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     _assert_declined(_model_config(_ergo_config(), **mapping_kwargs), missed)
 
 
@@ -315,24 +327,24 @@ def test_speculative_decoding_other_than_dspark_does_not_match(spec_config, miss
     _assert_declined(config, missed)
 
 
-def _embedded_dspark():
+def _embedded_dspark(drafter_dir):
     """DSpark whose drafter is the target checkpoint's own `mtp.*` weights.
 
     The config resolves the flag from the checkpoint's weight index; this sets the resolved
     value.
     """
-    spec_config = DSparkDecodingConfig(max_draft_len=8, speculative_model=_DUMMY_MODEL)
+    spec_config = DSparkDecodingConfig(max_draft_len=8, speculative_model=str(drafter_dir))
     spec_config.__dict__["draft_is_embedded_in_target"] = True
     return spec_config
 
 
-def _confidence_scheduled_dspark():
+def _confidence_scheduled_dspark(drafter_dir):
     """DSpark that picks how many draft tokens each step verifies."""
     return DSparkDecodingConfig(
         max_draft_len=8,
-        speculative_model=_DUMMY_MODEL,
+        speculative_model=str(drafter_dir),
         enable_confidence_scheduling=True,
-        confidence_cost_table_path="/tmp/dummy_cost_table.json",
+        confidence_cost_table_path=str(drafter_dir / "cost_table.json"),
     )
 
 
@@ -344,29 +356,32 @@ def _confidence_scheduled_dspark():
     ],
     ids=["embedded drafter", "confidence scheduling"],
 )
-def test_dspark_other_than_standalone_at_one_draft_length_does_not_match(spec_config, missed):
+def test_dspark_other_than_standalone_at_one_draft_length_does_not_match(
+    tmp_path, spec_config, missed
+):
     """A drafter inside the target checkpoint and a per-step draft length are not served, and
-    the refusal says which of the two the deployment has."""
-    spec_config = spec_config()
+    the refusal says which of the two the deployment has. The drafter's path is this test's
+    own, so what the config reads there is only what the case sets."""
+    spec_config = spec_config(tmp_path)
     assert spec_config.spec_dec_mode.is_dspark()
     config = _model_config(_ergo_config(), spec_config=spec_config, **_TEP4)
     _assert_declined(config, f"speculative decoding DSparkDecodingConfig with {missed}")
 
 
-def test_standalone_dspark_matches_under_attention_tp():
-    config = _model_config(_ergo_config(), spec_config=_DSPARK, **_TEP4)
+def test_standalone_dspark_matches_under_attention_tp(standalone_dspark):
+    config = _model_config(_ergo_config(), spec_config=standalone_dspark, **_TEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
-def test_standalone_dspark_matches_over_an_fp8_kv_cache():
-    config = _model_config(_ergo_config(), spec_config=_DSPARK, **_TEP4)
+def test_standalone_dspark_matches_over_an_fp8_kv_cache(standalone_dspark):
+    config = _model_config(_ergo_config(), spec_config=standalone_dspark, **_TEP4)
     llm_args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="fp8"))
     assert _qualified(modeling_v2_resolve(config, llm_args)) == _TARGET
 
 
-def test_standalone_dspark_matches_under_attention_dp():
+def test_standalone_dspark_matches_under_attention_dp(standalone_dspark):
     """Under attention DP every rank drafts and verifies its own requests."""
-    config = _model_config(_ergo_config(), spec_config=_DSPARK, **_DEP4)
+    config = _model_config(_ergo_config(), spec_config=standalone_dspark, **_DEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
 
 
@@ -432,6 +447,20 @@ def test_attention_windows_that_keep_too_few_keys_do_not_match(windows, max_seq_
     )
 
 
+def test_layer_types_that_keep_fewer_keys_than_the_attention_pattern_do_not_match():
+    """Without a list the KV cache keeps the window of each layer's ``layer_types`` entry, and
+    the ModelCore attends by ``global_attention_every_n_layers``. A config.json whose own
+    ``layer_types`` put the global layer first leaves layer 3, a global layer of the
+    ModelCore, 512 keys."""
+    shifted = ["full_attention", "sliding_attention", "sliding_attention", "sliding_attention"]
+    config = _model_config(_ergo_config(layer_types=shifted * 16, sliding_window=512), **_TEP4)
+    _assert_declined(
+        config,
+        r"max_attention_window unset, the config's layer_types with sliding_window 512 "
+        r".*: layer 3 keeps 512 keys",
+    )
+
+
 @pytest.mark.parametrize(
     "settings, missed",
     [
@@ -456,6 +485,7 @@ def test_attention_windows_that_keep_too_few_keys_do_not_match(windows, max_seq_
             ),
             r"mixed_precision_first_n/last_n=\(0, 256\)",
         ),
+        (dict(load_format=LoadFormat.DUMMY), "load_format DUMMY"),
     ],
     ids=[
         "attention-backend",
@@ -466,6 +496,7 @@ def test_attention_windows_that_keep_too_few_keys_do_not_match(windows, max_seq_
         "routed-experts",
         "kv-connector",
         "mixed-precision-kv",
+        "dummy-weights",
     ],
 )
 def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, missed):
@@ -482,9 +513,18 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         (dict(num_experts=128), r"config shape \(64, 8192, 128\)"),
         (dict(num_experts=None), r"config shape \(64, 8192, None\)"),
         # The q/k norm kernel takes a power-of-two head width.
-        (dict(head_dim=96), r"head_dim 96 \(a power of two\)"),
+        (dict(head_dim=96), r"head_dim 96 \(64, 128 or 256\)"),
+        # A power of two that `fused_qk_norm_rope` has no kernel for.
+        (dict(head_dim=32), r"head_dim 32 \(64, 128 or 256\)"),
     ],
-    ids=["other-depth", "other-width", "other-expert-count", "no-experts", "other-head-width"],
+    ids=[
+        "other-depth",
+        "other-width",
+        "other-expert-count",
+        "no-experts",
+        "head-width-not-a-power-of-two",
+        "head-width-without-a-rope-kernel",
+    ],
 )
 def test_another_shape_does_not_match(config_kwargs, missed):
     _assert_declined(_model_config(_ergo_config(**config_kwargs)), missed)

@@ -110,9 +110,13 @@ def _stream(increments, tools) -> tuple[ErgoToolParser, str, list]:
 
 
 def _streamed(increments, tools) -> tuple[str, list]:
-    """The content and calls a client assembles from the increments and finish()."""
+    """The content and calls a client assembles from the increments and finish().
+
+    Every call here is a complete one, so its arguments are sent whole: a call that is named
+    and sent no arguments fails to load, a call without parameters included.
+    """
     _, content, calls = _stream(increments, tools)
-    return content, [(name, json.loads(arguments or "{}")) for name, arguments in calls]
+    return content, [(name, json.loads(arguments)) for name, arguments in calls]
 
 
 def _pieces(text, size) -> list[str]:

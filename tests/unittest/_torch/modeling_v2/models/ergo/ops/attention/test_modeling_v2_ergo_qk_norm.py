@@ -86,7 +86,9 @@ def test_a_zero_head_stays_zero() -> None:
     assert torch.count_nonzero(out) == 0 and torch.isfinite(out.float()).all()
 
 
-@pytest.mark.parametrize("case", ["bf16_weight", "one_weight_row", "head_dim_not_a_power_of_two"])
+@pytest.mark.parametrize(
+    "case", ["bf16_weight", "one_weight_row", "expanded_row", "head_dim_not_a_power_of_two"]
+)
 def test_guard(case) -> None:
     spec = dict(tokens=3, heads_q=4, heads_k=1, heads_v=1, head_dim=64)
     qkv, qk_weight = _inputs(spec, 3)
@@ -97,6 +99,9 @@ def test_guard(case) -> None:
         args[1], match = qk_weight.to(BF16), "fp32"
     elif case == "one_weight_row":
         args[1], match = qk_weight[:1].contiguous(), "fp32"
+    elif case == "expanded_row":
+        # One row as three: the programs of a head would all write the same addresses.
+        args[0], match = qkv[:1].expand(3, -1), "overlap"
     else:
         args[0] = torch.zeros(3, 6 * 48, dtype=BF16, device="cuda")
         args[1] = torch.ones(2, 48, device="cuda")

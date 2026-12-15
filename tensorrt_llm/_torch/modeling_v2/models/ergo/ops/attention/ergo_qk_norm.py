@@ -135,6 +135,9 @@ class ErgoQkNorm(OpWrapper):
         head_dim: int,
     ) -> None:
         assert qkv.dim() == 2 and qkv.stride(1) == 1, "qkv is [T, row] with dense rows"
+        assert qkv.shape[0] <= 1 or qkv.stride(0) >= qkv.shape[1], (
+            "rows do not overlap: a program writes its head while the others read theirs"
+        )
         assert qkv.shape[1] >= (heads_q + heads_k) * head_dim, (
             "a row holds the q heads, then the k heads, before anything else"
         )
