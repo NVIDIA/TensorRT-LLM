@@ -62,7 +62,7 @@ class ImportSanityRule(Rule):
                     iter_diff_deleted_post_lines(selection_diff),
                     pre_source=reconstruct_diff_pre_image(source, diff),
                 )
-                if facts.limitation:
+                if facts.limitation or phases.changed_default:
                     files.add(path)
                     if not phases.runtime_qualnames:
                         handled.add(path)

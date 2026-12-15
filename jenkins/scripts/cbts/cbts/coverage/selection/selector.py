@@ -16,11 +16,15 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from functools import cache
 from pathlib import Path
 
+from cbts.coverage.collection.pystart import read_source_config
 from cbts.coverage.selection.pytest_change_analysis import PytestDependencyError, PytestImpactIndex
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
@@ -61,7 +65,7 @@ class CoverageResult:
     n_untrusted: int = 0
     # functions with no DB rows (new/uninstrumented); bounded per `no_data_policy`
     no_data_funcs: list[str] = field(default_factory=list)
-    # Files without any test-attributed rows contribute no local runtime cases.
+    # Collectable files without test-attributed rows contribute no local runtime cases.
     zero_touch_files: set[str] = field(default_factory=set)
     # functions with no rows whose statically complete local callers provide the bound
     caller_bounded_funcs: list[str] = field(default_factory=list)
@@ -75,6 +79,13 @@ class CoverageResult:
 # Fallback for a changed function with no DB rows: whole file / its importers / nothing.
 NO_DATA_POLICIES = ("file", "importers", "ignore")
 DEFAULT_NO_DATA_POLICY = "file"
+
+
+@cache
+def _collection_patterns() -> tuple[str, ...]:
+    """Use the collector's repository-relative include patterns for files without rows."""
+    include = read_source_config().get("run", "include")
+    return tuple(line.strip() for line in include.splitlines() if line.strip())
 
 
 class CoverageSelector:
@@ -155,30 +166,37 @@ class CoverageSelector:
         self._zero_touch_files.clear()
         self._has_runtime_changes = False
         for path in residual_files:
-            if not self.db.file_has_touch_rows(canon(path)):
+            cf = canon(path)
+            if not self.db.file_has_touch_rows(cf):
+                # An excluded file can never have rows, even when tests call it.
+                # Check before retrying imports so sanity cannot mask this gap.
+                try:
+                    patterns = _collection_patterns()
+                except (OSError, configparser.Error) as exc:
+                    return set(), [], [], [], f"cannot read coverage collection config: {exc}"
+                if patterns and not any(fnmatchcase(cf, pattern) for pattern in patterns):
+                    return set(), [], [], [], f"outside coverage collection: {path}"
                 self._zero_touch_files.add(path)
             if path not in self._import_sanity_files:
                 self._has_runtime_changes = True
             elif path in self._zero_touch_files:
                 # Keep sanity and any independently resolved import targets.
                 self._sanity_fallbacks.add(path)
-            bounded = self._bounded_impacted_tests([path], diffs, selection_diffs)
-            if path in self._import_sanity_files and bounded[4] is not None:
-                # Recheck the runtime part independently for shared-state changes.
-                runtime = self._bounded_impacted_tests(
-                    [path], diffs, selection_diffs, runtime_only=True
+            for runtime_only in (False, True):
+                bounded = self._bounded_impacted_tests(
+                    [path], diffs, selection_diffs, runtime_only=runtime_only
                 )
-                if runtime[4] is not None:
-                    return runtime
-                bounded = runtime
+                tests, missing, caller_bounded, absent, decline = bounded
+                # A later unresolved reference does not invalidate earlier hits.
+                impacted.update(tests)
+                no_data.update(missing)
+                callers.update(caller_bounded)
+                if not decline:
+                    no_diff.extend(absent)
+                    break
+                if runtime_only or path not in self._import_sanity_files:
+                    return bounded
                 self._sanity_fallbacks.add(path)
-            tests, missing, caller_bounded, absent, decline = bounded
-            if decline is not None:
-                return bounded
-            impacted |= tests
-            no_data.update(missing)
-            callers.update(caller_bounded)
-            no_diff.extend(absent)
         return impacted, sorted(no_data), sorted(callers), no_diff, None
 
     def _bounded_impacted_tests(

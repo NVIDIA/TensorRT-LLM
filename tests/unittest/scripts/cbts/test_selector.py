@@ -298,6 +298,25 @@ def test_selector_does_not_borrow_core_coverage_for_nested_package_path(tmp_path
     assert missing.no_diff_files == [path]
 
 
+def test_zero_touch_outside_collection_declines_even_with_sanity_retry(tmp_path: Path) -> None:
+    path = "tests/integration/defs/common.py"
+    source = "def similarity_score(a, b):\n    return 0\n"
+    diff = "@@ -1,2 +1,2 @@\n def similarity_score(a, b):\n-    return 1\n+    return 0\n"
+
+    class ExcludedDB(_FakeDB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return False
+
+    selector = CoverageSelector(
+        ExcludedDB(), tmp_path, read_source=lambda _: source, import_sanity_files={path}
+    )
+    result = selector.decide([path], {path: diff})
+    assert not result.ok
+    assert path in result.reason
+    assert _coverage_decline_category(result.reason) == "outside_collection"
+    assert not result.skippable
+
+
 @pytest.mark.parametrize("path", ["tests/helper.cu", "examples/config.json", "setup.cfg"])
 def test_coverage_tier_declines_non_python_even_with_db_rows(tmp_path: Path, path: str) -> None:
     """DB presence cannot make the Python AST selector analyze another language."""
@@ -904,6 +923,21 @@ def test_uncovered_consumer_keeps_import_target_coverage(tmp_path: Path) -> None
     assert result.import_sanity_files == {path}
     assert result.zero_touch_files == {path}
     assert result.impacted == {"A10-PyTorch": {"test_new"}}
+
+
+def test_import_retry_preserves_target_and_runtime_consumer(tmp_path: Path) -> None:
+    path, diff = _write_import_replacement_files(tmp_path)
+    selector = CoverageSelector(
+        _ImportReplacementDB(),
+        tmp_path,
+        external_references=lambda _path, names: names & {"old_helper"},
+        import_sanity_files={path},
+    )
+    result = selector.decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert result.import_sanity_files == {path}
+    assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
+    assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
 
 
 def test_selector_keeps_external_check_for_rebound_import_binding(tmp_path: Path) -> None:
