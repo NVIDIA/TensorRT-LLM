@@ -584,6 +584,51 @@ def test_generate_async_refuses_a_prompt_embeds_that_does_not_fit(defect: str) -
     llm._executor.generate_async.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "position, layout, accepted",
+    [
+        (6, "video", True),
+        (8, "video", False),
+        (8, "no_layout", True),
+    ],
+    ids=["timestamp_between_frames", "on_a_frame", "no_multimodal_input"],
+)
+def test_prepared_prompt_embeds_positions_against_video_frames(
+    position: int, layout: str, accepted: bool
+) -> None:
+    """Prepared positions may take text between video frames, not a frame.
+
+    Multimodal params without a layout exclude nothing.
+    """
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+
+    # One video item over [3, 10) whose frames are the runs [3, 5) and [8, 10).
+    video = [1, 60, 50, 53, 53, 52, 61, 50, 53, 53, 52, 2]
+    multimodal_input = (
+        SimpleNamespace(
+            multimodal_item_run_cu_offsets=[0, 2],
+            multimodal_run_positions=[3, 8],
+            multimodal_run_lengths=[2, 2],
+        )
+        if layout == "video"
+        else None
+    )
+    prepared = PreprocessedInputs(
+        video,
+        multimodal_params=SimpleNamespace(multimodal_input=multimodal_input),
+        prompt_embeds=build_prompt_embeds(
+            video, _rows(1), [p == position for p in range(len(video))]
+        )[1],
+    )
+    llm = _preprocessing_llm(video)
+    if accepted:
+        assert _submitted_prompt_embeds(llm, prepared).positions.tolist() == [position]
+    else:
+        with pytest.raises(ValueError, match="multimodal placeholder"):
+            BaseLLM.generate_async(llm, prepared)
+        llm._executor.generate_async.assert_not_called()
+
+
 def test_preprocess_releases_exports_when_rows_do_not_fit() -> None:
     """A rejected placement releases the multimodal exports preprocess() just made."""
     from unittest.mock import patch
