@@ -185,6 +185,9 @@ CONTRACTS = (
             "tensorrt_llm.serve.openai_disagg_service",
             "tensorrt_llm.serve.openai_client",
             "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.disagg_coordinator",
+            "tensorrt_llm.serve.output_length_predictor",
+            "tensorrt_llm.serve.router",
             "tensorrt_llm.executor",
         ),
         # The stream guard classifies the executor's stream-ending exception types.

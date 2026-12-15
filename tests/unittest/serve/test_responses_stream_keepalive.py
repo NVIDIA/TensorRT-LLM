@@ -22,13 +22,15 @@ of the server (``keep_responses_stream_alive``), so these tests feed it the
 frames the streaming processor makes, with the pauses a generation has, and
 read what a client would.
 
-The interval is patched where the stream reads it. A keepalive can never come
-early, so the gaps between frames are asserted exactly; silent pauses are held
-open with ``asyncio.Event`` gates and released once the expected keepalive
-count has arrived.
+The interval is patched where the stream reads it. Real-timer tests hold silent
+pauses open with ``asyncio.Event`` gates until the expected keepalive count
+arrives and assert that each repeat is neither early nor late beyond a bounded
+scheduler-delay slack; short-gap tests drive ``responses_stream`` with a
+deterministic virtual clock so they do not depend on wall-clock sleeps.
 """
 
 import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -47,6 +49,9 @@ _INTERVAL = 0.1
 # A keepalive fires on a loop timer, which never runs early; the slack covers
 # the clock's resolution only.
 _EARLY_SLACK = 0.005
+# Upper bound factor on real-timer repeat gaps: generous enough to absorb CI
+# scheduler jitter while still rejecting a repeat delayed near 10x the interval.
+_MAX_LATE_FACTOR = 5.0
 
 
 def _event_type(frame):
@@ -116,6 +121,104 @@ async def _generation(steps, produced, opening=None):
             yield frame
 
 
+class _VirtualClock:
+    """Deterministic timer/clock driver scoped to ``responses_stream.asyncio``."""
+
+    def __init__(self, real_loop: asyncio.AbstractEventLoop) -> None:
+        self._real_loop = real_loop
+        self.now = 0.0
+        self._waiters: list[tuple[float, asyncio.Future[None], asyncio.Event]] = []
+        self._timer_armed = asyncio.Event()
+
+    def time(self) -> float:
+        return self.now
+
+    def next_deadline(self) -> float | None:
+        if not self._waiters:
+            return None
+        return min(deadline for deadline, _, _ in self._waiters)
+
+    def __getattr__(self, name: str):
+        return getattr(self._real_loop, name)
+
+    async def wait_for(self, coro, timeout):
+        if timeout is None:
+            return await coro
+        task = asyncio.ensure_future(coro)
+        deadline = self.now + timeout
+        entry: tuple[float, asyncio.Future[None], asyncio.Event] | None = None
+        timer: asyncio.Future[None] | None = None
+        finished: asyncio.Event | None = None
+        try:
+            if deadline <= self.now:
+                await asyncio.sleep(0)
+                if task.done():
+                    return task.result()
+                task.cancel()
+                try:
+                    return await task
+                except asyncio.CancelledError:
+                    raise asyncio.TimeoutError from None
+            timer = self._real_loop.create_future()
+            finished = asyncio.Event()
+            entry = (deadline, timer, finished)
+            self._waiters.append(entry)
+            self._timer_armed.set()
+            done, _ = await asyncio.wait((task, timer), return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return task.result()
+            task.cancel()
+            try:
+                return await task
+            except asyncio.CancelledError:
+                raise asyncio.TimeoutError from None
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            if entry is not None and entry in self._waiters:
+                self._waiters.remove(entry)
+            if timer is not None and not timer.done():
+                timer.cancel()
+            if finished is not None:
+                finished.set()
+
+    async def wait_until_armed(self) -> None:
+        while not self._waiters:
+            self._timer_armed.clear()
+            if self._waiters:
+                return
+            await self._timer_armed.wait()
+
+    async def advance(self, delta: float) -> None:
+        self.now += delta
+        due = [entry for entry in list(self._waiters) if entry[0] <= self.now]
+        for _, fut, _ in due:
+            if not fut.done():
+                fut.set_result(None)
+        for _, _, finished in due:
+            await finished.wait()
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+
+class _ClockAsyncio:
+    """Delegating proxy for ``responses_stream.asyncio`` backed by ``_VirtualClock``."""
+
+    def __init__(self, clock: _VirtualClock) -> None:
+        self._clock = clock
+
+    def get_running_loop(self) -> _VirtualClock:
+        return self._clock
+
+    def wait_for(self, coro, timeout):
+        return self._clock.wait_for(coro, timeout)
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+
 async def _send(monkeypatch, steps, interval=_INTERVAL, opening=None, on_frame=None):
     """(produced, sent): the frames made, and (arrival time, frame) of what a client gets."""
     monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", interval)
@@ -123,14 +226,54 @@ async def _send(monkeypatch, steps, interval=_INTERVAL, opening=None, on_frame=N
     loop = asyncio.get_running_loop()
 
     async def drain():
-        async for frame in keep_responses_stream_alive(_generation(steps, produced, opening)):
-            sent.append((loop.time(), frame))
-            if on_frame is not None:
-                on_frame(sent, frame)
-            assert len(sent) < 500, "the stream does not end"
+        async with contextlib.aclosing(
+            keep_responses_stream_alive(_generation(steps, produced, opening))
+        ) as stream:
+            async for frame in stream:
+                sent.append((loop.time(), frame))
+                if on_frame is not None:
+                    on_frame(sent, frame)
+                assert len(sent) < 500, "the stream does not end"
 
     await asyncio.wait_for(drain(), timeout=10)
     return produced, sent
+
+
+async def _send_with_clock(monkeypatch, steps, driver, interval=1.0):
+    """Run ``keep_responses_stream_alive`` under a ``_VirtualClock`` driven by ``driver``."""
+    clock = _VirtualClock(asyncio.get_running_loop())
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", interval)
+    monkeypatch.setattr(responses_stream, "asyncio", _ClockAsyncio(clock))
+    produced, sent = [], []
+    frame_arrived = asyncio.Event()
+
+    async def drain():
+        async with contextlib.aclosing(
+            keep_responses_stream_alive(_generation(steps, produced))
+        ) as stream:
+            async for frame in stream:
+                sent.append((clock.time(), frame))
+                frame_arrived.set()
+                assert len(sent) < 500, "the stream does not end"
+
+    drain_task = asyncio.create_task(drain())
+    driver_task = asyncio.create_task(driver(clock, sent, frame_arrived))
+    try:
+        await asyncio.wait_for(asyncio.gather(drain_task, driver_task), timeout=10)
+    finally:
+        for task in (driver_task, drain_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(driver_task, drain_task, return_exceptions=True)
+    return produced, sent
+
+
+async def _wait_for_condition(frame_arrived: asyncio.Event, predicate) -> None:
+    while not predicate():
+        frame_arrived.clear()
+        if predicate():
+            return
+        await frame_arrived.wait()
 
 
 def _release_after_keepalives(gate: asyncio.Event, count: int):
@@ -149,11 +292,15 @@ def _repeats(sent):
     return positions[1:]
 
 
-def _assert_never_early(sent, interval):
-    """Each repeated in_progress comes a whole interval after the frame before it."""
+def _assert_keepalive_timing(sent, interval, *, exact: bool = False):
+    """Each repeated in_progress arrives at the interval: never early and never overly late."""
     for position in _repeats(sent):
         gap = sent[position][0] - sent[position - 1][0]
-        assert gap >= interval - _EARLY_SLACK, (position, gap)
+        if exact:
+            assert gap == pytest.approx(interval), (position, gap)
+        else:
+            assert gap >= interval - _EARLY_SLACK, (position, gap)
+            assert gap <= interval * _MAX_LATE_FACTOR, (position, gap)
 
 
 def _first(sent, event_type):
@@ -174,23 +321,45 @@ async def test_the_repeated_frame_is_the_opening_in_progress(monkeypatch):
     for position in repeats:
         assert _without_number(sent[position][1]) == opening
         assert _event_data(sent[position][1])["sequence_number"] != 1
+    _assert_keepalive_timing(sent, _INTERVAL)
 
 
 @pytest.mark.asyncio
 async def test_nothing_before_the_interval_then_the_frame(monkeypatch):
     """A pause shorter than the interval sends nothing; a longer one sends the frame."""
-    gate = asyncio.Event()
-    _, sent = await _send(
-        monkeypatch,
-        [(0.03, "Hello"), (gate, " world")],
-        on_frame=_release_after_keepalives(gate, 1),
+    short_gate = asyncio.Event()
+    long_gate = asyncio.Event()
+    interval = 1.0
+
+    async def drive(clock: _VirtualClock, sent, frame_arrived: asyncio.Event):
+        await _wait_for_condition(frame_arrived, lambda: len(sent) >= 2)
+        await clock.wait_until_armed()
+        assert clock.next_deadline() == pytest.approx(interval)
+        await clock.advance(0.25)
+        assert _repeats(sent) == []
+        short_gate.set()
+        await _wait_for_condition(
+            frame_arrived,
+            lambda: any(_event_type(f) == "response.output_text.delta" for _, f in sent),
+        )
+        assert _repeats(sent) == []
+        await clock.wait_until_armed()
+        assert clock.next_deadline() == pytest.approx(0.25 + interval)
+        await clock.advance(0.75)
+        assert _repeats(sent) == []
+        await clock.advance(0.25)
+        await _wait_for_condition(frame_arrived, lambda: len(_repeats(sent)) >= 1)
+        long_gate.set()
+
+    _, sent = await _send_with_clock(
+        monkeypatch, [(short_gate, "Hello"), (long_gate, " world")], drive, interval=interval
     )
 
     repeats = _repeats(sent)
     first_delta = _first(sent, "response.output_text.delta")
     assert [i for i in repeats if i < first_delta] == []
-    assert len([i for i in repeats if i > first_delta]) >= 1
-    _assert_never_early(sent, _INTERVAL)
+    assert len([i for i in repeats if i > first_delta]) == 1
+    _assert_keepalive_timing(sent, interval, exact=True)
 
 
 @pytest.mark.asyncio
@@ -204,21 +373,47 @@ async def test_each_silent_interval_gets_one_keepalive(monkeypatch):
     repeats = _repeats(sent)
     assert len(repeats) >= 3, repeats
     assert repeats[0] == 2
-    _assert_never_early(sent, _INTERVAL)
+    _assert_keepalive_timing(sent, _INTERVAL)
 
 
 @pytest.mark.asyncio
 async def test_frames_reset_the_silence(monkeypatch):
     """A stream longer than the interval that is never silent for it gets no keepalive."""
-    gate = asyncio.Event()
-    steps = [(0.03, f"w{i} ") for i in range(8)] + [(gate, "done")]
-    _, sent = await _send(monkeypatch, steps, on_frame=_release_after_keepalives(gate, 1))
+    step_gates = [asyncio.Event() for _ in range(8)]
+    final_gate = asyncio.Event()
+    interval = 1.0
+    steps = [(gate, f"w{i} ") for i, gate in enumerate(step_gates)] + [(final_gate, "done")]
+
+    async def drive(clock: _VirtualClock, sent, frame_arrived: asyncio.Event):
+        await _wait_for_condition(frame_arrived, lambda: len(sent) >= 2)
+        for idx, gate in enumerate(step_gates, start=1):
+            await clock.wait_until_armed()
+            assert clock.next_deadline() == pytest.approx(clock.now + interval)
+            await clock.advance(0.25)
+            assert _repeats(sent) == []
+            gate.set()
+            await _wait_for_condition(
+                frame_arrived,
+                lambda n=idx: (
+                    sum(1 for _, f in sent if _event_type(f) == "response.output_text.delta") >= n
+                ),
+            )
+            assert _repeats(sent) == []
+        await clock.wait_until_armed()
+        assert clock.next_deadline() == pytest.approx(clock.now + interval)
+        await clock.advance(0.75)
+        assert _repeats(sent) == []
+        await clock.advance(0.25)
+        await _wait_for_condition(frame_arrived, lambda: len(_repeats(sent)) >= 1)
+        final_gate.set()
+
+    _, sent = await _send_with_clock(monkeypatch, steps, drive, interval=interval)
 
     repeats = _repeats(sent)
     deltas = [i for i, (_, f) in enumerate(sent) if _event_type(f) == "response.output_text.delta"]
     assert [i for i in repeats if i < deltas[-2]] == []
-    assert [i for i in repeats if i > deltas[-2]]
-    _assert_never_early(sent, _INTERVAL)
+    assert len([i for i in repeats if i > deltas[-2]]) == 1
+    _assert_keepalive_timing(sent, interval, exact=True)
 
 
 @pytest.mark.asyncio
@@ -278,9 +473,10 @@ async def _post_responses(app, body, on_send):
         return {"type": "http.disconnect"}
 
     sent = []
+    loop = asyncio.get_running_loop()
 
     async def send(message):
-        sent.append(message)
+        sent.append((loop.time(), message))
         if message["type"] == "http.response.body" and not message.get("more_body", False):
             completed.set()
         on_send(message)
@@ -315,7 +511,7 @@ async def test_the_responses_route_keeps_a_silent_stream_alive(monkeypatch, tmp_
     from test_common.serve.app_factory import AggConfig, isolated_serve_env
     from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
-    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", _INTERVAL)
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig())
         generator = server.generator
@@ -325,32 +521,42 @@ async def test_the_responses_route_keeps_a_silent_stream_alive(monkeypatch, tmp_
                 steps=(ScriptedStep(text="Hello", token_ids=(6,)),), hold_after_steps=True
             )
         )
-        in_progress = 0
+        saw_delta = False
+        post_delta_in_progress = 0
 
         def release_on_the_second_keepalive(message):
-            nonlocal in_progress
-            if message.get("body", b"").startswith(b"event: response.in_progress\n"):
-                in_progress += 1
-                if in_progress == 3:
+            nonlocal saw_delta, post_delta_in_progress
+            body_bytes = message.get("body", b"")
+            if body_bytes.startswith(b"event: response.output_text.delta\n"):
+                saw_delta = True
+            elif saw_delta and body_bytes.startswith(b"event: response.in_progress\n"):
+                post_delta_in_progress += 1
+                if post_delta_in_progress == 2:
                     generator.generate_calls[-1].result.release()
 
         body = {"model": "fake-model", "input": "hi", "stream": True, "store": False}
-        messages = await _post_responses(server.app, body, release_on_the_second_keepalive)
+        timed_messages = await _post_responses(server.app, body, release_on_the_second_keepalive)
 
+    messages = [m for _, m in timed_messages]
     start = next(m for m in messages if m["type"] == "http.response.start")
     assert start["status"] == 200
     assert dict(start["headers"])[b"content-type"].startswith(b"text/event-stream")
-    frames = [
-        m["body"].decode() for m in messages if m["type"] == "http.response.body" and m["body"]
+    timed_frames = [
+        (t, m["body"].decode())
+        for t, m in timed_messages
+        if m["type"] == "http.response.body" and m["body"]
     ]
+    frames = [frame for _, frame in timed_frames]
     assert messages[-1].get("more_body") is False
 
     types = [_event_type(f) for f in frames]
     assert types[:2] == ["response.created", "response.in_progress"]
+    first_delta = types.index("response.output_text.delta")
     repeats = [i for i, t in enumerate(types) if t == "response.in_progress"][1:]
-    assert len(repeats) >= 2
-    assert types.index("response.output_text.delta") < repeats[0]
+    post_delta_repeats = [i for i in repeats if i > first_delta]
+    assert len(post_delta_repeats) >= 2
     opening = _without_number(frames[1])
     assert all(_without_number(frames[i]) == opening for i in repeats)
+    _assert_keepalive_timing(timed_frames, _INTERVAL)
     assert [_event_data(f)["sequence_number"] for f in frames] == list(range(len(frames)))
     assert types[-1] == "response.completed"
