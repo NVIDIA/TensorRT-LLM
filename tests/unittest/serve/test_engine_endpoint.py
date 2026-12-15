@@ -2232,9 +2232,9 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prometheus request metrics populate via frontend steady clock when engine omits metrics.perf."""
-    import queue as stdlib_queue
-    import threading
     from datetime import timedelta
+
+    from test_common.engine_client import make_stub_proxy
 
     from tensorrt_llm.contracts.engine.v1 import wire_codec
     from tensorrt_llm.executor import GenerationRequest, GenerationResult
@@ -2242,23 +2242,7 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     from tensorrt_llm.metrics.collector import FINISH_REASON_LABEL
     from tensorrt_llm.metrics.enums import MetricNames
 
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
-    proxy._error_queue = stdlib_queue.Queue()
-    proxy._results = {}
-    proxy._results_lock = threading.Lock()
-    proxy._client_to_handle = {}
-    proxy._handle_to_client = {}
-    proxy._client_session_gen = {}
-    proxy._stop_entries_by_client = {}
-    proxy._frag_states = {}
-    proxy._wire_decode_logged_handles = set()
-    proxy._session_gen = 1
-    proxy._session = None
-    proxy._llm_args = None
-    proxy._max_queued_responses = 64
-    proxy._loop = None
-    proxy._thread = None
-    proxy.endpoint = "127.0.0.1:50051"
+    proxy = make_stub_proxy(endpoint="127.0.0.1:50051", max_queued_responses=64)
 
     clock_ticks = iter([100.25, 100.75])
     monkeypatch.setattr(
