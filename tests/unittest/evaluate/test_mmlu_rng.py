@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,7 +16,11 @@
 import csv
 from pathlib import Path
 
+import pytest
+
 from tensorrt_llm.evaluate.mmlu import MMLU
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _write_mmlu_fixture(root: Path, rows_per_subject: int = 12) -> None:
@@ -57,4 +61,5 @@ def test_mmlu_subsampling_isolated_from_interleaved_evaluators(tmp_path: Path):
     _ = list(ev_b.generate_samples())
 
     second_pass = [sample[0] for sample in ev_a.generate_samples()]
+    assert len(first_pass) == 114
     assert first_pass == second_pass
