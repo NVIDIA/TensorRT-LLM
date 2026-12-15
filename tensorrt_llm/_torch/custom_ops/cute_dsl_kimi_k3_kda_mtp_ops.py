@@ -43,6 +43,14 @@ Productization deltas vs the drop's host wrapper (``reference.py``):
   syncs.
 * The compile cache is keyed purely by dtype/shape/stride layouts and
   constexpr flags — no ``id()`` or ``data_ptr`` keys.
+* The runtime verify contract (packed rows, fused norm, BF16 output) builds
+  its kernels with TVM-FFI and keeps a launch plan per argument signature:
+  each tensor's dtype, shape, strides, 16-byte alignment class and 32-bit
+  addressability, plus the scalar arguments. Those are all the argument
+  checks, the kernel choice and the compile key read, so a call whose
+  signature was seen before skips them and launches the compiled kernel with
+  the torch tensors. Eager callers (mixed prefill steps) pay microseconds per
+  launch instead of a DLPack conversion of every operand.
 * Bias / ``pad_slot_id`` arguments (unsupported by the specialized kernel,
   previously validated-then-rejected) are dropped from the signature. Gated
   output norm and MXFP8 quantization are optional packed-layout epilogues.
@@ -957,6 +965,112 @@ def _try_flatten_args(
 _compiled_cache = {}
 
 
+class _VerifyLaunch(NamedTuple):
+    """A planned launch of the runtime verify contract (see the module docstring)."""
+
+    compiled: Callable[..., object]
+    two_cta: bool
+    use_flat_layout: bool
+    H: int
+    HV: int
+    K: int
+    V: int
+
+
+# Launch plans of the runtime verify contract, keyed by _verify_signature.
+_launch_plans = {}
+
+
+def _tensor_signature(tensor: Optional[torch.Tensor]):
+    """What the checks, the kernel choice and the compile key read from one operand."""
+    if tensor is None:
+        return None
+    return (
+        tensor.dtype,
+        tensor.shape,
+        tensor.stride(),
+        tensor.data_ptr() % 16,
+        _fits_32bit_stride(tensor),
+    )
+
+
+def _verify_signature(*tensors: Optional[torch.Tensor], scalars: tuple) -> tuple:
+    return (scalars, tuple(_tensor_signature(t) for t in tensors))
+
+
+def _launch_verify_plan(
+    plan: _VerifyLaunch,
+    *,
+    x_q,
+    x_k,
+    x_v,
+    w_q,
+    w_k,
+    w_v,
+    cs_q,
+    cs_k,
+    cs_v,
+    g,
+    beta,
+    A_log,
+    dt_bias,
+    recurrent_state,
+    k_cache,
+    g_cache,
+    v_cache,
+    beta_cache,
+    ssm_state_indices,
+    num_accepted_tokens,
+    onorm_g,
+    onorm_weight,
+    replay_state_indices,
+) -> torch.Tensor:
+    """Launch a planned verify: the operands of kda_mtp_decode_impl's contract branch, no checks."""
+    T_total = x_q.shape[1]
+    N = ssm_state_indices.shape[0]
+    out = torch.empty((1, T_total, plan.HV, plan.V), dtype=x_q.dtype, device=x_q.device)
+    if num_accepted_tokens.dtype != torch.int32:
+        num_accepted_tokens = num_accepted_tokens.to(torch.int32)
+    if plan.use_flat_layout:
+        h0 = recurrent_state.view(-1, plan.V, plan.K)
+        x_q = x_q.view(1, T_total, plan.H * plan.K)
+        x_k = x_k.view(1, T_total, plan.H * plan.K)
+        x_v = x_v.view(1, T_total, plan.HV * plan.V)
+    else:
+        h0 = recurrent_state
+    replay = ssm_state_indices if replay_state_indices is None else replay_state_indices
+    args = [
+        h0,
+        x_q,
+        x_k,
+        x_v,
+        w_q,
+        w_k,
+        w_v,
+        cs_q,
+        cs_k,
+        cs_v,
+        A_log,
+        g,
+        dt_bias,
+        beta,
+        onorm_g,
+        onorm_weight,
+        out,
+        k_cache,
+        g_cache,
+        v_cache,
+        beta_cache,
+        ssm_state_indices,
+        replay,
+        num_accepted_tokens,
+    ]
+    if plan.two_cta:
+        args += [out, out]  # MXFP8 output placeholders
+    plan.compiled(*args, N)
+    return out
+
+
 def kda_mtp_decode_impl(
     x_q: torch.Tensor,
     x_k: torch.Tensor,
@@ -1043,6 +1157,82 @@ def kda_mtp_decode_impl(
     ``quantize_output=True``, E4M3 ``[T_total, H*V]`` and packed UE8M0 scales
     in the flat uint8 R128c4 layout consumed by the CuTe MXFP8 GEMM.
     """
+    planned = (
+        packed_token_layout
+        and fuse_output_norm
+        and not quantize_output
+        and out is None
+        and cu_seqlens is None
+        and not regular_metadata_hint
+    )
+    signature = None
+    if planned:
+        signature = _verify_signature(
+            x_q,
+            x_k,
+            x_v,
+            w_q,
+            w_k,
+            w_v,
+            cs_q,
+            cs_k,
+            cs_v,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            recurrent_state,
+            k_cache,
+            g_cache,
+            v_cache,
+            beta_cache,
+            ssm_state_indices,
+            num_accepted_tokens,
+            onorm_g,
+            onorm_weight,
+            replay_state_indices,
+            scalars=(
+                x_q.device.index,
+                _bf16_math_enabled(),
+                num_spec,
+                float(lower_bound),
+                scale,
+                float(onorm_eps),
+                bool(zero_accepted_hint),
+                # The rule that chose the planned kernel: replacing it (a test forcing a kernel)
+                # must not reuse a plan it did not choose.
+                _select_verify_kernel,
+            ),
+        )
+        plan = _launch_plans.get(signature)
+        if plan is not None:
+            return _launch_verify_plan(
+                plan,
+                x_q=x_q,
+                x_k=x_k,
+                x_v=x_v,
+                w_q=w_q,
+                w_k=w_k,
+                w_v=w_v,
+                cs_q=cs_q,
+                cs_k=cs_k,
+                cs_v=cs_v,
+                g=g,
+                beta=beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                recurrent_state=recurrent_state,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                v_cache=v_cache,
+                beta_cache=beta_cache,
+                ssm_state_indices=ssm_state_indices,
+                num_accepted_tokens=num_accepted_tokens,
+                onorm_g=onorm_g,
+                onorm_weight=onorm_weight,
+                replay_state_indices=replay_state_indices,
+            )
+
     _, T_total, _, D = x_q.shape
     H = A_log.shape[0]
     HV = g.shape[2] if g.ndim == 4 else H
@@ -1251,19 +1441,35 @@ def kda_mtp_decode_impl(
         )
         key = (
             kernel,
+            "tvm-ffi",
             tuple(_layout_key(t, dynamic_layout=True, assumed_align=a) for t, a in args),
             tuple(sorted(constexprs.items())),
         )
-        if key not in _compiled_cache:
+        compiled = _compiled_cache.get(key)
+        if compiled is None:
             logger.info(f"kda_mtp_decode: compiling {kernel} variant {constexprs}")
-            _compiled_cache[key] = cute.compile(
+            # The TVM-FFI build takes the torch tensors themselves and launches on the
+            # current stream, so the launch needs no DLPack conversion of the operands.
+            compiled = cute.compile(
                 runner,
                 *[_dlpack_arg(t, assumed_align=a) for t, a in args],
                 N,
                 **constexprs,
-                stream=stream,
+                stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--enable-tvm-ffi",
             )
-        _compiled_cache[key](*[_dlpack_arg(t, assumed_align=a) for t, a in args], N, stream)
+            _compiled_cache[key] = compiled
+        compiled(*[t for t, _ in args], N)
+        if signature is not None:
+            _launch_plans[signature] = _VerifyLaunch(
+                compiled=compiled,
+                two_cta=kernel == "two_cta",
+                use_flat_layout=use_flat_layout,
+                H=H,
+                HV=HV,
+                K=K,
+                V=V_dim,
+            )
         if quantize_output:
             return out, output_scale
         return out
