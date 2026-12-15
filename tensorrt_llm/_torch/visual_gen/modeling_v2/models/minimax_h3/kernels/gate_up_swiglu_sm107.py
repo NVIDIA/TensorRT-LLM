@@ -834,7 +834,11 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
 
                     # ---- SwiGLU from registers (overlaps the next tile's MMAs) ----
                     for c in cutlass.range_constexpr(2):
-                        gRow = cute.local_tile(mOut[(row + c * 256, None)], (n_val,), (None,))
+                        # Index the row in 64 bits: row * D_HALF exceeds INT32_MAX from row 149,797; with a
+                        # 32-bit product the store first misplaces row 150,016, the base of 512-row tile 293.
+                        gRow = cute.local_tile(
+                            mOut[(cutlass.Int64(row) + c * 256, None)], (n_val,), (None,)
+                        )
                         for s in cutlass.range_constexpr(2):
                             for i in cutlass.range_constexpr(n_val // 2):
                                 g = (c * num_sub + s) * (n_val // 2) + i

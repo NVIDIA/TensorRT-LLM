@@ -320,11 +320,12 @@ def test_sm107_row_floor_and_layout_contract_cpu():
     assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(16, K_DIM - 64), w_other)
 
 
-# Small, uneven and tile-boundary row counts, and the served per-rank DiT rows at U8, U4, U2 and U1.
+# Small, uneven and tile-boundary row counts, the served per-rank DiT rows at U8, U4, U2 and U1, and
+# rows past 150,016, the first row a 32-bit output row offset misplaces.
 SM107_KERNEL_ROWS = (
     16, 17, 64, 127, 128, 129, 202, 255, 256, 257, 300, 511, 512, 513, 1000, 1023, 1024, 1025,
     2047, 2048, 2049, 4095, 4096, 4097, 4735, 4739, 8191, 8192, 8193, 9470, 9478, 12000,
-    18940, 18959, 24576, 37880, 37918, 40000,
+    18940, 18959, 24576, 37880, 37918, 40000, 150017, 150528,
 )  # fmt: skip
 
 

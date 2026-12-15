@@ -33,7 +33,7 @@ SM107_ALIGNMENT_BYTES = 256
 
 # The SM107 kernel's output equals the stock path's (F.linear + SwiGLU) bit for bit from 16 rows up,
 # as observed on the TRT-LLM 1.4.0rc6 runtime at small, uneven and tile-boundary row counts up to
-# 40,000; the stock GEMM's kernel choice belongs to the runtime's cuBLAS, so a new runtime is
+# 150,528; the stock GEMM's kernel choice belongs to the runtime's cuBLAS, so a new runtime is
 # measured again. Below 16 rows the stock GEMM takes a kernel with another summation order, so
 # those rows keep the stock path.
 SM107_MIN_ROWS = 16
