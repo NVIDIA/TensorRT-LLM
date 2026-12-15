@@ -156,16 +156,17 @@ def test_cublas_mm_every_tactic(m, n, k, use_bias):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("case", ["unaligned", "m17"])
+@pytest.mark.parametrize("case", ["unaligned", "m2", "m17"])
 def test_cublas_mm_tuned_fallback(case):
     from tensorrt_llm._torch.autotuner import autotune
 
     torch.manual_seed(29)
     if case == "unaligned":
         # A 16-byte offset keeps cuBLASLt's own alignment but fails the 256-byte guard.
-        x = torch.randn(2 * 256 + 8, device="cuda", dtype=torch.bfloat16)[8:].view(2, 256)
+        x = torch.randn(256 + 8, device="cuda", dtype=torch.bfloat16)[8:].view(1, 256)
     else:
-        x = torch.randn(17, 256, device="cuda", dtype=torch.bfloat16)
+        # Only M = 1 is tuned, so a larger M runs cublas_mm's choice, also while tuning.
+        x = torch.randn(int(case[1:]), 256, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(384, 256, device="cuda", dtype=torch.bfloat16)
     expected = torch.ops.trtllm.cublas_mm(x, w.t(), None, None)
     with autotune():
@@ -173,14 +174,14 @@ def test_cublas_mm_tuned_fallback(case):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def test_cublas_mm_tuned_tunes_small_m_from_large_m():
+def test_cublas_mm_tuned_tunes_m1_from_large_m():
     from tensorrt_llm._torch.autotuner import AutoTuner, autotune
     from tensorrt_llm._torch.custom_ops.torch_custom_ops import CublasLtBF16GemmRunner
 
     if torch.cuda.get_device_capability() != (12, 1):
         pytest.skip("BF16 tactic tuning requires SM121")
     torch.manual_seed(37)
-    # A shape no other test tunes, so a warmup batch of M = 64 must tune M = 1..16 by itself.
+    # A shape no other test tunes, so a warmup batch of M = 64 must tune M = 1 by itself.
     x = torch.randn(64, 320, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(448, 320, device="cuda", dtype=torch.bfloat16)
     expected = torch.ops.trtllm.cublas_mm(x, w.t(), None, None)
@@ -188,14 +189,13 @@ def test_cublas_mm_tuned_tunes_small_m_from_large_m():
         actual = torch.ops.trtllm.cublas_mm_tuned(x, w.t(), None, None)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     runner = CublasLtBF16GemmRunner(0, None, False)
-    for m in range(1, 17):
-        hit, *_ = AutoTuner.get().profiling_cache.search_cache(
-            "trtllm::cublas_mm_tuned::bf16",
-            [runner],
-            (torch.Size([m, 320]), w.t().shape),
-            runner.tuning_config,
-        )
-        assert hit, f"M = {m} was not tuned"
+    hit, *_ = AutoTuner.get().profiling_cache.search_cache(
+        "trtllm::cublas_mm_tuned::bf16",
+        [runner],
+        (torch.Size([1, 320]), w.t().shape),
+        runner.tuning_config,
+    )
+    assert hit, "M = 1 was not tuned"
 
 
 if __name__ == "__main__":
