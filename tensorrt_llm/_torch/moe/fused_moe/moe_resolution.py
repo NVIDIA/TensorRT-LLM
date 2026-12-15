@@ -904,6 +904,16 @@ def _reject_unsupported_activation(
     )
 
 
+def moe_reduction_group_error(moe_group_size: int, tp_size: int) -> str | None:
+    """Check that the TP reduction includes all ranks that compute expert outputs."""
+    if moe_group_size > tp_size:
+        return (
+            f"MoE spans {moe_group_size} ranks but the TP group covers only {tp_size}. "
+            "Use a mapping with all expert ranks in the same TP group."
+        )
+    return None
+
+
 def resolve_moe_impl(
     model_config: ModelConfig,
     *,
@@ -1031,18 +1041,16 @@ def resolve_moe_impl(
     # Ask all candidates so the report lists alternatives.
     rejected = []
     eligible: List[MoEImplClass] = []
-    # The layer combines expert outputs within the model's TP group. A wider
-    # expert group would leave partial results even after a backend fallback.
-    moe_group_size = deployment.tp_size * deployment.ep_size * deployment.cluster_size
+    group_error = moe_reduction_group_error(
+        deployment.tp_size * deployment.ep_size * deployment.cluster_size, deployment.parallel_size
+    )
     for candidate in request.candidates:
-        if moe_group_size > deployment.parallel_size:
+        if group_error is not None:
             rejected.append(
                 MoERejection(
                     _legacy_backend_name(candidate),
                     MoERejectReason.TOPOLOGY_UNSUPPORTED,
-                    f"MoE spans {moe_group_size} ranks but the TP group covers only "
-                    f"{deployment.parallel_size}. Use a mapping with all expert ranks "
-                    "in the same TP group.",
+                    group_error,
                 )
             )
             continue

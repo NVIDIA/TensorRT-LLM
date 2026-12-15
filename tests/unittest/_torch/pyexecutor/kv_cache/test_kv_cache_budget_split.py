@@ -733,23 +733,37 @@ def test_ulysses_kv_budget_matches_allocated_heads(heads: int, local_heads: int)
     assert cost == expected
 
 
-def test_ulysses_budget_rounds_each_layers_heads_before_averaging() -> None:
-    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES})
+@pytest.mark.parametrize("pp_size,rank,local_heads", [(1, 0, [1, 4]), (2, 0, [1]), (2, 2, [4])])
+def test_ulysses_kv_budget_matches_pipeline_stage(
+    pp_size: int, rank: int, local_heads: list[int]
+) -> None:
+    mapping = Mapping(
+        world_size=2 * pp_size,
+        rank=rank,
+        pp_size=pp_size,
+        cp_size=2,
+        cp_config={"cp_type": CpType.ULYSSES},
+    )
+    heads: list[int | None] = [1, 8]
     model_config = ModelConfig(
         mapping=mapping,
         pretrained_config=PretrainedConfig(
-            num_hidden_layers=2,
+            num_hidden_layers=len(heads),
             hidden_size=1024,
             num_attention_heads=8,
-            num_key_value_heads=[1, 8],
+            num_key_value_heads=heads,
             head_dim=128,
         ),
     )
-    # Each rank holds one head in the first layer and four in the second.
-    cost, _ = KVCacheManagerV2.get_cache_size_per_token(
-        model_config, mapping, num_layers=2, tokens_per_block=32
+    manager = make_host_cache_manager(
+        mapping=mapping, num_kv_heads=heads, cache_type=CacheType.SELF
     )
-    assert cost == (1 + 4) * 128 * 2 * 2  # K and V in FP16
+    assert manager.num_kv_heads_per_layer == local_heads
+    expected = manager.get_cache_bytes_per_token()
+    assert expected == sum(local_heads) * 128 * 2 * 2  # K and V in FP16
+    assert KVCacheManager.get_cache_size_per_token(model_config, mapping) == expected
+    cost, _ = KVCacheManagerV2.get_cache_size_per_token(model_config, mapping, tokens_per_block=32)
+    assert cost == expected
 
 
 def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):

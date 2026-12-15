@@ -47,6 +47,7 @@ from strenum import StrEnum
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
+from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
 from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
@@ -138,7 +139,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 
 from ..config_utils import (
     get_layer_attention_window,
-    kv_cache_head_width,
+    kv_cache_head_widths,
     kv_cache_tp_size,
     uses_vswa_kv_cache_layout,
 )
@@ -164,10 +165,10 @@ from ..resource_manager import (
     CacheTypeCpp,
     DataType,
     ModelConfigCpp,
-    ModelConfigPython,
     _clamp_max_attention_window_vec,
     _populate_dummy_mrope_config,
     _project_max_attention_window_vec,
+    get_cache_layer_ids,
     get_pp_layers,
     request_context,
     scan_kv_buffer_for_invalid_values,
@@ -1405,22 +1406,15 @@ def _get_static_cache_size_layer_components(
 ) -> tuple[List[int], List[Optional[int]]]:
     config = model_config.pretrained_config
     layer_specs = _get_kv_cache_layer_specs(model_config)
+    local_layer_ids = get_cache_layer_ids(model_config, mapping, num_layers)
 
     mla = hasattr(config, "kv_lora_rank") and config.kv_lora_rank is not None
     if mla:
         cache_sizes_per_token = [config.kv_lora_rank + config.qk_rope_head_dim]
-        layer_indices = None
     elif layer_specs:
-        if num_layers is None:
-            layer_indices = mapping.pp_layers(model_config.get_num_attention_layers())
-        else:
-            layer_indices = list(range(max(num_layers, 1)))
-        if not layer_indices:
-            layer_indices = [0]
-
         tp_size = kv_cache_tp_size(mapping)
         cache_sizes_per_token = []
-        for layer_idx in layer_indices:
+        for layer_idx in local_layer_ids:
             layer_spec = layer_specs[layer_idx % len(layer_specs)]
             num_kv_heads = layer_spec.num_kv_heads
             num_kv_heads = (num_kv_heads + tp_size - 1) // tp_size
@@ -1430,11 +1424,14 @@ def _get_static_cache_size_layer_components(
         head_dim = getattr(config, "head_dim", None)
         if not isinstance(head_dim, int):
             head_dim = config.hidden_size // config.num_attention_heads
-        head_dim = kv_cache_head_width(
-            mapping, head_dim, num_key_value_heads, round_up=is_external_draft and draft_pool_fixes
+        widths = kv_cache_head_widths(
+            mapping,
+            head_dim,
+            num_key_value_heads,
+            local_layer_ids,
+            round_up=is_external_draft and draft_pool_fixes,
         )
-        cache_sizes_per_token = [2 * head_dim]
-        layer_indices = None
+        cache_sizes_per_token = [2 * width for width in widths]
 
     quant_config = model_config.quant_config
 
@@ -1448,11 +1445,6 @@ def _get_static_cache_size_layer_components(
         )
         return cache_size_per_token * 2
 
-    if num_layers is None:
-        total_attention_layers = model_config.get_num_attention_layers()
-        local_layer_ids, _ = get_pp_layers(total_attention_layers, mapping)
-    else:
-        local_layer_ids = list(range(max(num_layers, 1)))
     num_attention_layers = len(local_layer_ids)
     if len(cache_sizes_per_token) == 1:
         layer_sizes = [get_layer_size(cache_sizes_per_token[0])] * num_attention_layers

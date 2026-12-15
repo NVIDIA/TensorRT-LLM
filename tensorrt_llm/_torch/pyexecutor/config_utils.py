@@ -594,30 +594,36 @@ def kv_cache_tp_size(mapping: "Mapping") -> int:
     return mapping.tp_size
 
 
-def kv_cache_head_width(mapping: "Mapping",
-                        head_dim: int,
-                        num_kv_heads: int | Sequence[int],
-                        *,
-                        round_up: bool = False) -> int:
-    """Estimate the average key or value width per layer on one rank.
+def kv_cache_head_widths(mapping: "Mapping",
+                         head_dim: int,
+                         num_kv_heads: int | Sequence[int],
+                         local_layer_ids: Sequence[int],
+                         *,
+                         round_up: bool = False) -> list[int]:
+    """Return the key or value width for each layer on this pipeline stage.
 
     Args:
         mapping: Parallel layout of the cache.
         head_dim: Number of elements per head.
-        num_kv_heads: Global head count or one count per layer. Ulysses
-            rounds up the local head count before averaging layers.
+        num_kv_heads: Global head count or one count per layer.
+        local_layer_ids: Global indices of the layers on this stage.
         round_up: Round up scalar head counts for separate draft pools.
             Otherwise, ordinary TP uses the average width divided by TP.
     """
     tp = kv_cache_tp_size(mapping)
     if isinstance(num_kv_heads, int):
         if round_up or mapping.has_cp_ulysses():
-            return head_dim * ((num_kv_heads + tp - 1) // tp)
-        return head_dim * num_kv_heads // tp
-    if mapping.has_cp_ulysses():
-        local_heads = sum((heads + tp - 1) // tp for heads in num_kv_heads)
-        return head_dim * local_heads // len(num_kv_heads)
-    return int(head_dim * (sum(num_kv_heads) / len(num_kv_heads)) // tp)
+            width = head_dim * ((num_kv_heads + tp - 1) // tp)
+        else:
+            width = head_dim * num_kv_heads // tp
+    elif mapping.has_cp_ulysses():
+        return [
+            head_dim * ((num_kv_heads[i] + tp - 1) // tp)
+            for i in local_layer_ids
+        ]
+    else:
+        width = int(head_dim * (sum(num_kv_heads) / len(num_kv_heads)) // tp)
+    return [width] * len(local_layer_ids)
 
 
 def mamba_effective_tp_size(mapping: "Mapping") -> int:

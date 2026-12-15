@@ -92,6 +92,7 @@ from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_densegemm import DenseGEMMFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_marlin import MarlinFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_vanilla import VanillaMoE
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
@@ -136,7 +137,11 @@ from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
     mxfp4_quant_algo,
     resolve_moe_impl,
 )
-from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod, RoutingMethodType
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    DeepSeekV4MoeRoutingMethod,
+    DefaultMoeRoutingMethod,
+    RoutingMethodType,
+)
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import (
     TrtllmTrtllmGenBf16Impl,
     TrtllmTrtllmGenNvfp4Impl,
@@ -3156,6 +3161,21 @@ def test_moe_requires_all_expert_shards_in_the_tp_group(backend: str, ep_size: i
         assert tp_report.winner == "VanillaMoE"
     else:
         assert impl_class_for(tp_report) is TrtllmCutlassUnquantizedImpl
+
+
+def test_direct_moe_factory_rejects_experts_outside_the_tp_group() -> None:
+    mapping = Mapping(world_size=2, tp_size=1, cp_size=2, moe_tp_size=2, moe_ep_size=1)
+    config = ModelConfig(mapping=mapping, moe_backend="VANILLA", skip_create_weights_in_init=True)
+    with pytest.raises(ValueError, match="MoE spans 2 ranks but the TP group covers only 1"):
+        create_moe_backend(
+            moe_cls=VanillaMoE,
+            routing_method=DefaultMoeRoutingMethod(top_k=1),
+            num_experts=2,
+            hidden_size=2,
+            intermediate_size=4,
+            model_config=config,
+            reduce_results=True,
+        )
 
 
 def test_a_class_without_an_identity_publishes_no_format():

@@ -26,7 +26,7 @@ def make_host_cache_manager(
     *,
     max_batch_size: int = 1,
     mapping: Mapping | None = None,
-    num_kv_heads: int = 1,
+    num_kv_heads: int | list[int | None] = 1,
     cache_type: CacheType = CacheType.SELFKONLY,
 ) -> KVCacheManagerV2:
     """Initialize the cache manager for tests without device or pinned host buffers."""
@@ -48,7 +48,7 @@ def make_host_cache_manager(
                 enable_block_reuse=False,
             ),
             cache_type,
-            num_layers=1,
+            num_layers=1 if isinstance(num_kv_heads, int) else len(num_kv_heads),
             num_kv_heads=num_kv_heads,
             head_dim=128,
             tokens_per_block=32,
