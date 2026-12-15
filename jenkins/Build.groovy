@@ -618,11 +618,12 @@ def pipInstallRequirements(pipeline, String srcDir, String requirementsFile, Str
         reqDir=\$(mktemp -d)
         trap 'rm -rf "\$reqDir"' EXIT
         for f in ${srcDir}/requirements*.txt ${srcDir}/constraints.txt; do
-            sed 's#^--extra-index-url ${PYTORCH_INDEX_URL}\$#--extra-index-url ${PYTORCH_INDEX_MIRROR_URL}#' "\$f" > "\$reqDir/\${f##*/}"
+            out="\$reqDir/\${f##*/}"
+            sed 's#^--extra-index-url ${PYTORCH_INDEX_URL}\$#--extra-index-url ${PYTORCH_INDEX_MIRROR_URL}#' "\$f" > "\$out"
+            { grep '^--extra-index-url https://download.pytorch.org/' "\$out" || true; } | while read -r _ reqUrl _; do
+                echo "INFRA-WARN: \${f##*/} uses public PyTorch pip index \$reqUrl, but CI is configured to mirror ${PYTORCH_INDEX_URL}. pip will use the public index instead of Artifactory. Update PYTORCH_INDEX_URL and PYTORCH_INDEX_MIRROR_URL in jenkins/Build.groovy and jenkins/L0_Test.groovy."
+            done
         done
-        if grep '^--extra-index-url https://download.pytorch.org/' "\$reqDir"/*.txt; then
-            echo "WARNING: PYTORCH_INDEX_URL does not match the PyTorch index above, so pip reads it from the public index."
-        fi
         cd ${srcDir} && pip3 install -r "\$reqDir/${requirementsFile}" ${pipArgs}
     """)
 }
