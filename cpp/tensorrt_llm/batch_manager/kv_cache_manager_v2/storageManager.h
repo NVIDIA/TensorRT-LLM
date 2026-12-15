@@ -643,11 +643,12 @@ private:
     TypedVec<LifeCycleId, size_t> slotsToBytes(TypedVec<LifeCycleId, SlotCount> const& numSlots,
         size_t deviceGranularity, TypedVec<PoolGroupIndex, std::vector<PoolIndex>> const& sparsePools) const;
 
-    //! Allocation granularity for a tier, decided once from its configured
-    //! quota. Fixed for the tier's lifetime, so every size derived from it stays
-    //! consistent with what the pools were built for.
+    //! Commit/sizing unit for a tier, decided once at construction (from `granularityQuota` when
+    //! set on the hot GPU tier, otherwise from `quota`). Fixed for the tier's lifetime so every
+    //! post-construction resize stays consistent with the backing chunks.
     //!
-    //! `gpuPhysMemSize` is the shared GPU allocator's unit, which every GPU level reports.
+    //! `gpuPhysMemSize` is the GPU unit passed for GPU levels (either the allocator's physical
+    //! chunk size or the unhinted sizing unit during hinted initial slot computation).
     [[nodiscard]] static size_t tierCommitUnit(CacheTierConfig const& tierConfig, size_t gpuPhysMemSize);
 
     //! Backing options for a tier: for a host tier, the page placement of the manager's

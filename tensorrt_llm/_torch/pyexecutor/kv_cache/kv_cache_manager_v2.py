@@ -3944,8 +3944,58 @@ class KVCacheManagerV2(BaseResourceManager):
 
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
+        granularity_quota: Optional[int] = None
+        if self.is_estimating_kv_cache:
+            eligible = (
+                kv_cache_config.max_gpu_total_bytes is not None
+                and kv_cache_config.max_gpu_total_bytes > quota
+                and self._is_granularity_hint_eligible(
+                    kv_cache_config,
+                    kv_connector_manager=kv_connector_manager,
+                    cold_page_codec_provider=cold_page_codec_provider,
+                    remote_donor=remote_donor,
+                )
+            )
+            if mapping.world_size > 1:
+                # Sync the hint in tokens across ranks so TP/CP/ADP peers choose identical GPU
+                # chunk sizes and capacities during profiling (0.0 from any ineligible rank turns
+                # the hint off on every rank).
+                candidate_tokens = (
+                    float(
+                        self._max_tokens_for_gpu_quota(
+                            int(kv_cache_config.max_gpu_total_bytes), max_util_for_resume
+                        )
+                    )
+                    if eligible
+                    else 0.0
+                )
+                synced_tokens = Distributed.get(mapping).allreduce(
+                    candidate_tokens, op=ReduceOp.MIN
+                )
+                if 0.0 < synced_tokens < math.inf:
+                    synced_hint = int(
+                        self._gpu_quota_for_max_tokens(synced_tokens, max_util_for_resume)
+                    )
+                    if synced_hint > quota:
+                        granularity_quota = synced_hint
+            elif eligible:
+                # Single rank: keep the exact byte hint so token round-trip rounding is avoided.
+                granularity_quota = int(kv_cache_config.max_gpu_total_bytes)
+
+            if granularity_quota is not None:
+                hint_chunk = _gpu_alloc_granularity(granularity_quota)
+                logger.info(
+                    "KV cache manager v2 estimation GPU granularity hint set to "
+                    f"{granularity_quota / (1 << 30):.2f}GiB "
+                    f"(chunk size {hint_chunk / (1 << 20):.0f}MiB)"
+                )
+
         cache_tiers: List[CacheTierConfig] = [
-            GpuCacheTierConfig(quota=int(quota), enable_locality_domains=enable_locality_domains)
+            GpuCacheTierConfig(
+                quota=int(quota),
+                enable_locality_domains=enable_locality_domains,
+                granularity_quota=granularity_quota,
+            )
         ]
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
@@ -6256,6 +6306,43 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return self._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
 
+    def _is_granularity_hint_eligible(
+        self,
+        kv_cache_config: KvCacheConfig,
+        *,
+        kv_connector_manager: Optional[KvCacheConnectorManager] = None,
+        cold_page_codec_provider: Optional[object] = None,
+        remote_donor: Optional["RemoteMemDonor"] = None,
+    ) -> bool:
+        """Return whether pre-build config checks permit hinting GPU chunk granularity.
+
+        Shared by construction-time granularity hinting and
+        :meth:`can_expand_from_estimation` (which applies additional post-build
+        pool-count, stats, event, and host-tier checks).
+        """
+        if type(self) is not KVCacheManagerV2:
+            return False
+        if not self.is_estimating_kv_cache or self.is_draft:
+            return False
+        if (
+            kv_connector_manager is not None
+            or cold_page_codec_provider is not None
+            or remote_donor is not None
+            or self._sparse_kv_offload is not None
+            or self.mixed_precision_low_dtype is not None
+            or self.layer_specs is not None
+            or bool(self._appended_draft_layer_specs)
+            or bool(self.region_layout.regions)
+        ):
+            return False
+        if (kv_cache_config.disk_cache_size or 0) > 0:
+            return False
+        if kv_cache_config.remote_cache_config is not None:
+            return False
+        if self.is_vswa or kv_cache_config.pool_ratio is not None:
+            return False
+        return True
+
     def can_expand_from_estimation(
         self,
         kv_cache_config: KvCacheConfig,
@@ -6288,21 +6375,16 @@ class KVCacheManagerV2(BaseResourceManager):
             :meth:`expand_from_estimation`, which can still decline expansion;
             ``False`` to fall back to rebuild.
         """
-        if type(self) is not KVCacheManagerV2:
-            return False
-        if not self.is_estimating_kv_cache or self.is_draft:
+        if not self._is_granularity_hint_eligible(
+            kv_cache_config,
+            kv_connector_manager=kv_connector_manager,
+            cold_page_codec_provider=cold_page_codec_provider,
+            remote_donor=remote_donor,
+        ):
             return False
         if (
-            kv_connector_manager is not None
-            or self.kv_connector_manager is not None
-            or cold_page_codec_provider is not None
-            or remote_donor is not None
+            self.kv_connector_manager is not None
             or self._remote_donor is not None
-            or self._sparse_kv_offload is not None
-            or self.mixed_precision_low_dtype is not None
-            or self.layer_specs is not None
-            or bool(self._appended_draft_layer_specs)
-            or bool(self.region_layout.regions)
             or self._get_external_cache_bytes(self.impl) != 0
         ):
             return False
@@ -6312,13 +6394,9 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         if self.event_manager is not None:
             return False
-        if (kv_cache_config.disk_cache_size or 0) > 0:
-            return False
-        if kv_cache_config.remote_cache_config is not None:
-            return False
-        # Multi-group / VSWA layouts may change pool_ratio or derived attention
+        # Multi-group layouts may change pool_ratio or derived attention
         # windows between estimation and serving; keep rebuild for those.
-        if self.num_pools != 1 or self.is_vswa or kv_cache_config.pool_ratio is not None:
+        if self.num_pools != 1:
             return False
         # Host tier membership and NUMA placement must match the tiers already
         # constructed on impl: resize() can adjust an existing tier's quota, not
@@ -6345,20 +6423,22 @@ class KVCacheManagerV2(BaseResourceManager):
         """Expand an estimation-phase V2 manager in place for serving.
 
         Collective across ``self.mapping`` when ``world_size > 1``. Flushes
-        deferred closes, releases any temporary guard page, verifies all
-        non-reserved profiling KV caches are closed across every rank. Accepted
-        attempts reset reuse state, scrub profiling caches, and resize the
-        existing GPU (and optional host) VMM pools to the final capacity without
-        rebuilding the native manager, preserving every pool's virtual base
-        address. Because ``StorageManager`` fixes the GPU allocator's physical
-        chunk granularity at construction from the estimation quota, returns
-        ``False`` on every rank before resetting reuse state or scrubbing
-        profiling caches whenever the final GPU quota requires a different
-        allocation granularity so the caller falls back to rebuilding. On GPU or
-        host resize rejection (for example when the requested quota is below the
-        tier's ``min_slots`` floor where construction clamps upward), rolls back
-        the resized tier(s), leaves ``is_estimating_kv_cache`` True, and returns
-        ``False`` on every rank so the caller can rebuild the manager.
+        deferred closes, releases any temporary guard page, and verifies all
+        non-reserved profiling KV caches are closed across every rank.
+
+        Accepted attempts reset reuse state, scrub profiling caches, and resize
+        the existing GPU (and optional host) VMM pools in place. Every pool
+        keeps its virtual base address.
+
+        ``StorageManager`` fixes the GPU allocator chunk size at construction,
+        from ``granularity_quota`` when set or from the estimation quota. If
+        the final GPU quota selects a different chunk size, this method returns
+        ``False`` on every rank before touching reuse state or cache contents.
+        The caller then falls back to rebuilding.
+
+        If a GPU or host resize is rejected (for example below ``min_slots``),
+        this method rolls back resized tiers and returns ``False`` on every
+        rank with ``is_estimating_kv_cache`` still True.
 
         Args:
             kv_cache_config: Final serving KV cache configuration.
@@ -6386,8 +6466,12 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
-        initial_gpu_quota = self.kv_cache_manager_py_config.cache_tiers[0].quota
-        initial_granularity = _gpu_alloc_granularity(initial_gpu_quota)
+        gpu_tier = self.kv_cache_manager_py_config.cache_tiers[0]
+        assert isinstance(gpu_tier, GpuCacheTierConfig)
+        initial_granularity_quota = (
+            gpu_tier.granularity_quota if gpu_tier.granularity_quota is not None else gpu_tier.quota
+        )
+        initial_granularity = _gpu_alloc_granularity(initial_granularity_quota)
         final_granularity = _gpu_alloc_granularity(gpu_quota)
         can_resize_gpu = initial_granularity == final_granularity
         if self.mapping.world_size > 1:
@@ -6396,7 +6480,9 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         if not can_resize_gpu:
             logger.info(
-                "KVCacheManagerV2: final GPU quota requires a different allocation granularity "
+                "KVCacheManagerV2: final GPU quota "
+                f"({gpu_quota / (1 << 30):.2f}GiB, chunk {final_granularity / (1 << 20):.0f}MiB) "
+                f"differs from estimation chunk ({initial_granularity / (1 << 20):.0f}MiB) "
                 "on at least one rank; rebuilding instead of expanding the estimation pools."
             )
             return False

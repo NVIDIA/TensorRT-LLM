@@ -75,6 +75,9 @@ public:
     //! Sizes of the cache and Batch observer registries, without inspecting the registered objects.
     static std::pair<size_t, size_t> livingCacheAndBatchCounts(KvCacheManager const& manager);
 
+    //! Physical chunk granularity (bytes) of the shared GPU allocator backing `manager`.
+    static size_t gpuAllocationGranularity(KvCacheManager const& manager);
+
     // Whether the sequence's page at (ordinal, lcId) still points at a tree block;
     // nullopt when the slot is empty or holds an uncommitted page. Test hook for the
     // back-pointer invariant Block::replacePage() maintains.
