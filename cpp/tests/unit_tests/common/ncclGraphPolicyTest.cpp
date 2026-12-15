@@ -45,24 +45,28 @@ int checkPolicy(char const* contents, char const* policy, char const* overrideVa
     setenv("NCCL_CONF_FILE", path, 1);
     setenv("TRTLLM_NCCL_GRAPH_POLICY", policy, 1);
     unsetenv("NCCL_GRAPH_MIXING_SUPPORT");
+    unsetenv("NCCL_COMM_SPLIT_SHARE_RESOURCES");
     if (overrideValue)
     {
-        setenv("NCCL_GRAPH_MIXING_SUPPORT", overrideValue, 1);
+        setenv(std::string(policy) == "split" ? "NCCL_COMM_SPLIT_SHARE_RESOURCES" : "NCCL_GRAPH_MIXING_SUPPORT",
+            overrideValue, 1);
     }
     bool resolved = false;
+    bool rejected = false;
     try
     {
         auto const selected = tensorrt_llm::common::getEnvNcclGraphPolicy();
-        resolved = selected
-            == (std::string(policy) == "auto" ? tensorrt_llm::common::NcclGraphPolicy::kAuto
-                                              : tensorrt_llm::common::NcclGraphPolicy::kSync);
+        auto const expected = std::string(policy) == "auto" ? tensorrt_llm::common::NcclGraphPolicy::kAuto
+            : std::string(policy) == "split"                ? tensorrt_llm::common::NcclGraphPolicy::kSplit
+                                                            : tensorrt_llm::common::NcclGraphPolicy::kSync;
+        resolved = selected == expected;
     }
     catch (tensorrt_llm::common::TllmException const&)
     {
-        resolved = false;
+        rejected = true;
     }
     unlink(path);
-    return resolved == accepted ? 0 : 1;
+    return (accepted ? resolved && !rejected : rejected) ? 0 : 1;
 }
 } // namespace
 
@@ -110,6 +114,40 @@ TEST(NcclGraphPolicyDeathTest, SyncRejectsMixingOverrideFromConfig)
     EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "sync", nullptr, false)),
         ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "sync", nullptr, false)),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, SplitRejectsResourceSharingFromConfig)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "split", nullptr, false)),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, SplitAcceptsUnsetOrIndependentResources)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        std::exit(checkPolicy("# No sharing override\n", "split", nullptr, true)), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=0\n", "split", nullptr, true)),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, SplitResourceSharingUsesEnvironmentPrecedence)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "split", "0", true)),
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=0\n", "split", "1", false)),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, SharedPoliciesAllowParentResourceSharing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "auto", nullptr, true)),
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "sync", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
 }
 #endif

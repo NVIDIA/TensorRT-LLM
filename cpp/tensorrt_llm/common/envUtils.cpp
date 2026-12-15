@@ -163,6 +163,13 @@ NcclGraphPolicy getEnvNcclGraphPolicy()
         TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kAuto && *mixing == "1"),
             "Remove NCCL_GRAPH_MIXING_SUPPORT from the environment and NCCL configuration files; "
             "only 'auto' with NCCL_GRAPH_MIXING_SUPPORT=1 is compatible");
+        if (result == NcclGraphPolicy::kSplit)
+        {
+            auto const splitShare = getNcclConfigValue("NCCL_COMM_SPLIT_SHARE_RESOURCES");
+            TLLM_CHECK_WITH_INFO(!splitShare || *splitShare == "0",
+                "Isolated graph communicators require NCCL_COMM_SPLIT_SHARE_RESOURCES to be unset or 0 "
+                "in the environment and NCCL configuration files");
+        }
         TLLM_LOG_INFO("TRTLLM_NCCL_GRAPH_POLICY=%s (startup-only)", value.c_str());
         return result;
     }();

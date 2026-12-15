@@ -28,7 +28,6 @@
 #endif
 
 #include <cstdlib>
-#include <cstring>
 #include <iterator>
 #include <mutex>
 #include <sstream>
@@ -388,9 +387,6 @@ int64_t createNcclGraphCommOwner()
 {
     TLLM_CHECK_WITH_INFO(common::getEnvNcclGraphPolicy() == common::NcclGraphPolicy::kSplit,
         "Isolated NCCL graph communicators require TRTLLM_NCCL_GRAPH_POLICY=split");
-    auto const* splitShare = std::getenv("NCCL_COMM_SPLIT_SHARE_RESOURCES");
-    TLLM_CHECK_WITH_INFO(splitShare == nullptr || std::strcmp(splitShare, "0") == 0,
-        "Runner-owned communicators require NCCL_COMM_SPLIT_SHARE_RESOURCES to be unset or 0");
     auto& registry = graphCommRegistry();
     std::lock_guard<std::mutex> lock(registry.mutex);
     auto const owner = ++registry.nextOwner;
