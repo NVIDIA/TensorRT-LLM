@@ -1365,7 +1365,7 @@ class DFlashForCausalLM(nn.Module):
                 )
         # The adapters sit on the draft's activation path, so they take the draft's
         # dtype whatever dtype the checkpoint stores them in.
-        dtype = self.model.norm.weight.dtype
+        dtype = self.model_config.torch_dtype
         for name, weight in adapter_weights.items():
             adapter = nn.Linear(
                 weight.shape[1], weight.shape[0], bias=False, device="cuda", dtype=dtype
