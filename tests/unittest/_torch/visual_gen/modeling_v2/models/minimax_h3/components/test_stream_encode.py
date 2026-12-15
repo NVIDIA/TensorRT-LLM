@@ -20,6 +20,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -358,55 +359,59 @@ def test_sink_failure_keeps_both_decode_participants_on_the_collective_path(monk
         assert torch.equal(rank0.result(timeout=15), rank1.result(timeout=15))
 
 
-def test_audio_failure_keeps_both_decode_participants_on_the_collective_path() -> None:
-    # A barrier stands in for each tile collective. Streaming decodes the audio first, so an
-    # audio failure raised at once would leave the peer waiting in the video decode.
-    tiles = threading.Barrier(2, timeout=10)
-    latents = torch.zeros(1, 3, 2, 2, 2)
-
-    def run(rank):
+def _run_audio_failure_rank(rank: int, rendezvous: str) -> None:
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15)
+    )
+    try:
+        group = dist.new_group([0, 1], backend="gloo", timeout=timedelta(seconds=15))
         pipeline = SimpleNamespace(
             rank=rank,
             _parallel_vae_enabled=True,
-            pipeline_config=SimpleNamespace(visual_gen_mapping=SimpleNamespace(vae_ranks=[0, 1])),
+            pipeline_config=SimpleNamespace(
+                visual_gen_mapping=SimpleNamespace(vae_ranks=[0, 1], vae_group=group)
+            ),
             offloader=SimpleNamespace(requested_components=set),
             _device=torch.device("cpu"),
         )
-        calls = []
+        latents = torch.ones(1)
+        video_calls = []
 
-        def decode_video(z):
-            calls.append("video")
-            for _ in range(2):
-                tiles.wait()
-            return z + 1
+        def video(rows):
+            video_calls.append(rank)
+            result = rows.clone()
+            dist.all_reduce(result, group=group)
+            return result
 
-        def request(fail):
-            def decode_audio(z):
-                calls.append("audio")
-                if fail:
-                    raise RuntimeError("injected audio decode failure")
-                return z + 2
+        def request(failing_rank):
+            def audio(rows):
+                if rank == failing_rank:
+                    raise MemoryError("audio allocation failed")
+                return rows + 1
 
             return H3PipelineBase.decode_latents(
                 pipeline,
                 latents,
-                decode_video,
-                extra_latents={"audio": (latents, decode_audio)},
+                video,
+                extra_latents={"audio": (latents, audio)},
                 audio_first=True,
             )
 
-        if rank == 0:
-            with pytest.raises(RuntimeError, match="injected audio decode failure"):
-                request(fail=True)
-        else:
-            request(fail=False)
-        assert calls == ["audio", "video"]
-        # The next request runs on both ranks.
-        return request(fail=False)
+        for failing_rank in (1, 0):
+            with pytest.raises(MemoryError, match="audio allocation failed"):
+                request(failing_rank)
+            assert not video_calls
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        rank0 = pool.submit(run, 0)
-        rank1 = pool.submit(run, 1)
-        for result in (rank0.result(timeout=30), rank1.result(timeout=30)):
-            video, audio = result
-            assert torch.equal(video, latents + 1) and torch.equal(audio, latents + 2)
+        video_result, audio_result = request(None)
+        assert video_calls == [rank]
+        assert video_result.item() == audio_result.item() == 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_parallel_audio_failure_reaches_both_ranks_before_video(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
+    torch.multiprocessing.spawn(
+        _run_audio_failure_rank, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )

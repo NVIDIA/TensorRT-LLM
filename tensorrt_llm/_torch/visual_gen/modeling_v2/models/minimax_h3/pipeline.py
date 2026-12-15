@@ -35,6 +35,7 @@ from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
+from tensorrt_llm._torch.visual_gen.utils import synchronize_media_prepare_status
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
@@ -889,8 +890,8 @@ class H3PipelineBase(BasePipeline):
         """Overlap Audio VAE decoding on a secondary CUDA stream behind Video VAE decoding.
 
         Where the decodes cannot overlap, ``audio_first`` decodes the audio before the video
-        rather than after it; the results are the same. An audio decode failure is raised
-        after the video decode, so that every VAE rank finishes its tile collectives.
+        rather than after it. Parallel VAE participants agree on audio preparation before
+        any participant enters a video tile collective.
         """
         if self._parallel_vae_enabled:
             vgm = self.pipeline_config.visual_gen_mapping
@@ -902,6 +903,24 @@ class H3PipelineBase(BasePipeline):
             n_results = 1 + (len(extra_latents) if extra_latents else 0)
             return (None,) * n_results if n_results > 1 else None
 
+        early_audio = audio_first and extra_latents is not None and list(extra_latents) == ["audio"]
+        if self._parallel_vae_enabled:
+            group = vgm.vae_group
+            if "cpu:gloo" in torch.distributed.get_backend_config(group):
+                # Include every participant, even when only rank zero starts audio early.
+                error = None
+                audio_result = None
+                if early_audio:
+                    audio_latents, audio_fn = extra_latents["audio"]
+                    try:
+                        audio_result = audio_fn(audio_latents)
+                    except Exception as exc:
+                        error = exc
+                synchronize_media_prepare_status(error, group=group)
+                if early_audio:
+                    return decode_fn(latents), audio_result
+            return super().decode_latents(latents, decode_fn, extra_latents)
+
         offloaded = self.offloader.requested_components() if hasattr(self, "offloader") else set()
         device = getattr(self, "_device", None)
         can_overlap = (
@@ -911,18 +930,13 @@ class H3PipelineBase(BasePipeline):
             and device is not None
             and device.type == "cuda"
             and torch.cuda.is_available()
-            and not self._parallel_vae_enabled
             and "vae" not in offloaded
             and "audio_vae" not in offloaded
         )
         if not can_overlap:
-            if audio_first and extra_latents is not None and list(extra_latents) == ["audio"]:
+            if early_audio:
                 audio_latents, audio_fn = extra_latents["audio"]
-                try:
-                    audio_result = audio_fn(audio_latents)
-                except Exception:
-                    decode_fn(latents)
-                    raise
+                audio_result = audio_fn(audio_latents)
                 return decode_fn(latents), audio_result
             return super().decode_latents(latents, decode_fn, extra_latents)
 
@@ -1262,23 +1276,17 @@ class H3PipelineBase(BasePipeline):
         )
         audio_latents = extra_latents["audio"][0]
         timer.mark_post_start()
+        if self._parallel_vae_enabled and self.rank == 0:
+            group = self.pipeline_config.visual_gen_mapping.vae_group
+            stream_encode = stream_encode and "cpu:gloo" in torch.distributed.get_backend_config(
+                group
+            )
         with self._stream_encoder(num_frames, stream_encode) as encoder:
-            audio_handoff_error: Exception | None = None
 
             def decode_audio_rows(rows: torch.Tensor) -> torch.Tensor:
-                nonlocal audio_handoff_error
-                try:
-                    audio = self._decode_audio(rows, num_audio_latents)
-                except Exception as error:
-                    # No frames are staged; decode_latents raises it after the video decode.
-                    audio_handoff_error = error
-                    raise
+                audio = self._decode_audio(rows, num_audio_latents)
                 if encoder is not None:
-                    try:
-                        encoder.set_audio(audio)
-                    except Exception as error:
-                        # Let every VAE rank finish its tile collectives before raising.
-                        audio_handoff_error = error
+                    encoder.set_audio(audio)
                 return audio
 
             video, audio = self.decode_latents(
@@ -1289,17 +1297,11 @@ class H3PipelineBase(BasePipeline):
                     num_latent_frames,
                     latent_height,
                     latent_width,
-                    frame_sink=(
-                        encoder.push
-                        if encoder is not None and audio_handoff_error is None
-                        else None
-                    ),
+                    frame_sink=encoder.push if encoder is not None else None,
                 ),
                 extra_latents={"audio": (audio_latents, decode_audio_rows)},
                 audio_first=stream_encode,
             )
-            if audio_handoff_error is not None:
-                raise audio_handoff_error
             timer.mark_end()
             encoded_video_path = encoder.finish() if encoder is not None else None
             logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")

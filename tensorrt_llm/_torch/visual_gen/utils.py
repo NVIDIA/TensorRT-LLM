@@ -98,8 +98,10 @@ def classify_worker_error(exc: BaseException) -> str | None:
     return None
 
 
-def synchronize_media_prepare_status(exc: Exception | None) -> None:
-    """All-rank convergence point between media prepare and model collectives.
+def synchronize_media_prepare_status(
+    exc: Exception | None, *, group: ProcessGroup | None = None
+) -> None:
+    """Converge the participating group between media preparation and model collectives.
 
     Every rank decodes/prepares its media independently; a rank that failed
     while others proceed into the transformer's collectives would hang the
@@ -111,15 +113,17 @@ def synchronize_media_prepare_status(exc: Exception | None) -> None:
     was CUDA/NVDEC initialization. Converges *caught* failures only — a fatal
     process or context death is beyond its reach.
     """
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size(group) == 1:
         if exc is not None:
             raise exc
         return
 
     healthy_sentinel = 2**31 - 1
     rank = dist.get_rank()
-    flag = torch.tensor([rank if exc is not None else healthy_sentinel], dtype=torch.int64)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    flag = torch.tensor(
+        [rank if exc is not None else healthy_sentinel], dtype=torch.int64, device="cpu"
+    )
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
     failing_rank = int(flag.item())
     if failing_rank == healthy_sentinel:
         return
@@ -127,7 +131,7 @@ def synchronize_media_prepare_status(exc: Exception | None) -> None:
     payload = [None]
     if rank == failing_rank:
         payload = [(classify_worker_error(exc), str(exc))]
-    dist.broadcast_object_list(payload, src=failing_rank)
+    dist.broadcast_object_list(payload, src=failing_rank, group=group, device=torch.device("cpu"))
 
     if exc is not None:
         raise exc
