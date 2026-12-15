@@ -1465,6 +1465,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
             skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
+            # The context indexer and compressor can still read the normalized BF16 rows.
+            if (
+                not mxfp8
+                and residual.shape[0] >= 8192
+                and attn_metadata.num_ctx_tokens == residual.shape[0]
+                and kwargs.get("row_split") is None
+                and kwargs.get("live_rows") is None
+                and not is_in_breakable_cuda_graph()
+            ):
+                mxfp8 = self.self_attn.takes_mxfp8_prefill_input(residual)
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,

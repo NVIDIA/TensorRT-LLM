@@ -1851,6 +1851,128 @@ def test_large_index_q_uses_unfused_native_path(monkeypatch, tokens):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_context_index_rope_pack(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The context indexer must see exactly the bytes from MLA RoPE and separate packing."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
+        pack_index_queries_split,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_aux_supported
+
+    if not sm103_aux_supported():
+        pytest.skip("Requires SM103 auxiliary kernels")
+    model, _ = _native_model()
+    rows = 8192
+    q = torch.randn(rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(rows, dtype=torch.int32, device="cuda") % 32
+    # Isolate the epilogue from the GEMM and exercise its production dispatch.
+    monkeypatch.setattr(projection, "mxfp8_linear_quantized", lambda *args: q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        data, scales = model._project_index_q((q, q), positions)
+    assert scales is not None
+    positions.add_(7).remainder_(32)
+    q[0, 0, :32] = 0
+    q[1, 0, 64] = torch.nan
+    q[2, 0, :32] = torch.finfo(torch.bfloat16).tiny
+    q[3, 0, :32] = torch.finfo(torch.bfloat16).max
+    graph.replay()
+    reference = pack_index_queries_split(model._rope(q.clone(), positions, 32))
+    assert torch.equal(data, reference[0])
+    assert torch.equal(scales.view(torch.uint8), reference[1].view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare the mHC producer and the fused projection with the separate prefill quantizer."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+    from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
+
+    if not is_sm103_device() or mhc_cuda._get_mega_mhc() is None:
+        pytest.skip("Requires SM103 and mega_mhc")
+    model, _ = _native_model(hidden_size=5120, q_lora_rank=1280)
+    rows, hidden = 8193, 5120
+    residual = torch.randn(rows, 4, hidden, device="cuda", dtype=torch.bfloat16)
+    assert model.takes_mxfp8_prefill_input(residual)
+    assert not model.takes_mxfp8_prefill_input(residual[:8191])
+    with monkeypatch.context() as mp:
+        mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+        assert not model.takes_mxfp8_prefill_input(residual)
+    x = residual[:, 0].contiguous()
+    mix = torch.full((rows, 4), 0.25, device="cuda")
+    result = mhc_cuda.mhc_fused_hc(
+        x,
+        residual,
+        mix,
+        torch.full((rows, 4, 4), 0.25, device="cuda"),
+        torch.randn(24, 4 * hidden, device="cuda") * 0.01,
+        torch.ones(3, device="cuda"),
+        torch.zeros(24, device="cuda"),
+        4,
+        hidden,
+        1e-6,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        norm_weight=torch.randn(hidden, device="cuda", dtype=torch.bfloat16),
+        norm_eps=1e-6,
+        pre_mix_ext=mix,
+        mxfp8=True,
+    )
+    normalized, pair = result[3], result[-1]
+    assert pair is not None
+    ref = module.mxfp8_quantize_activation(normalized)
+    assert torch.equal(pair[0].view(torch.uint8), ref[0].view(torch.uint8))
+    assert torch.equal(pair[1].flatten(), ref[1].flatten())
+    expected = model._project_query_and_swa(normalized, decode_only=False)
+    monkeypatch.setattr(module, "mxfp8_quantize_activation", lambda *_: pytest.fail("requantized"))
+    supplied = MxFp8QuantizedTensor(*pair, is_sf_swizzled=True)
+    actual = model._project_query_and_swa(normalized, decode_only=False, prequantized=supplied)
+    assert all(torch.equal(got, want) for got, want in zip(actual, expected))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_context_ob_bands() -> None:
+    """Each O-B schedule must reuse the caller output and preserve all BF16 bits under replay."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
+
+    if not is_sm103_device():
+        pytest.skip("Requires SM103")
+    weight = torch.randn(5120, 8192, dtype=torch.bfloat16, device="cuda")
+    w, sf = torch.ops.trtllm.mxfp8_quantize(weight, True)
+    linear = SimpleNamespace(
+        weight=w,
+        weight_scale=sf.flatten(),
+        dtype=weight.dtype,
+        _mxfp8_alpha=torch.ones(1, device="cuda"),
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for rows in (1536, 2304, 3840):
+            x = torch.randn(rows, 8192, dtype=weight.dtype, device="cuda")
+            q, s = torch.ops.trtllm.mxfp8_quantize(x, True)
+            out = x.new_empty(rows, 5120)
+            graph = torch.cuda.CUDAGraph()
+            projection.dense_or_native_mxfp8_gemm(linear, q, s, out=out)
+            with torch.cuda.graph(graph, stream=stream):
+                actual = projection.dense_or_native_mxfp8_gemm(linear, q, s, out=out)
+            assert actual.data_ptr() == out.data_ptr()
+            q.view(torch.uint8).bitwise_xor_(128)
+            out.fill_(torch.nan)
+            graph.replay()
+            ref = torch.ops.trtllm.mxfp8_mxfp8_gemm(q, s, w, sf, linear._mxfp8_alpha, weight.dtype)
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("ratio", [1, 2])

@@ -3775,3 +3775,44 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
     metadata = SimpleNamespace(num_ctx_tokens=num_ctx_tokens, all_rank_num_tokens=[4])
     layer(torch.arange(4), state, metadata, **extra_kw)
     assert seen_skip == [expected_skip]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("context_rows,has_pair", [(8192, True), (8192, False), (8191, False)])
+def test_decoder_prefill_mxfp8_boundary(
+    monkeypatch: pytest.MonkeyPatch, context_rows: int, has_pair: bool
+) -> None:
+    """Forward a swizzled pair only for pure context and always retain the BF16 input."""
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    rows = 8192
+    residual = torch.ones(rows, 4, 8, dtype=torch.bfloat16)
+    pre = torch.full((rows, 4, 1), 0.25)
+    post = torch.ones_like(pre)
+    comb = torch.eye(4).expand(rows, -1, -1)
+    x = torch.ones(rows, 8, dtype=torch.bfloat16)
+    pair = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.zeros(rows, dtype=torch.uint8))
+    layer.self_attn.takes_mxfp8_input_for = lambda _: False
+    layer.self_attn.takes_mxfp8_prefill_input = lambda _: True
+    monkeypatch.setattr(layer, "_mhc_split", lambda *args, **kwargs: False)
+
+    def boundary(*args, **kwargs):
+        assert kwargs["mxfp8"] == (context_rows == rows)
+        assert not kwargs["skip_bf16"]
+        return residual, pre, post, comb, x, pair if has_pair else None
+
+    monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", boundary, raising=False)
+    attention = Mock(wraps=layer.self_attn.forward)
+    monkeypatch.setattr(layer.self_attn, "forward", attention)
+    state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
+    layer(
+        torch.arange(rows),
+        state,
+        SimpleNamespace(num_ctx_tokens=context_rows, all_rank_num_tokens=[rows]),
+    )
+    assert attention.call_args.kwargs["hidden_states"] is x
+    supplied = attention.call_args.kwargs["hidden_states_mxfp8"]
+    if has_pair:
+        assert supplied.is_sf_swizzled and supplied.fp8_tensor is pair[0]
+        assert supplied.scaling_factor is pair[1]
+    else:
+        assert supplied is None

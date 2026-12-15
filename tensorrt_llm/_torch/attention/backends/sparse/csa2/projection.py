@@ -8,6 +8,7 @@ to MXFP8 instead of 1x128 FP8 blocks.
 """
 
 from functools import cache
+from threading import local
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import torch
@@ -36,6 +37,8 @@ from tensorrt_llm._torch.modules.mxfp8_swapab import (
 )
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from .sm103_support import is_sm103_device
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.linear import Linear
@@ -663,6 +666,25 @@ def mxfp8_linear_quantized(
     return native_mxfp8_gemm(linear, activation, scales)
 
 
+# cuBLASLt allocates workspace per stream. Keep only the last successful warmup on this thread.
+_OB_WARMUP = local()
+
+
+def _ob_cublas_ready(device: torch.device, rows: int) -> bool:
+    return getattr(_OB_WARMUP, "key", None) == (torch.cuda.current_stream(device), rows)
+
+
+def _dense_out_usable(out: torch.Tensor | None, activation: torch.Tensor, columns: int) -> bool:
+    return (
+        out is not None
+        and out.shape == (activation.shape[0], columns)
+        and out.dtype == torch.bfloat16
+        and out.device == activation.device
+        and out.is_contiguous()
+        and out.data_ptr() % 16 == 0
+    )
+
+
 def dense_or_native_mxfp8_gemm(
     linear: "Linear",
     activation: torch.Tensor,
@@ -671,22 +693,47 @@ def dense_or_native_mxfp8_gemm(
     min_rows: int = 1,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``native_mxfp8_gemm`` of ``linear`` on the byte-identical persistent CuTe DSL GEMM
-    (``dense_mxfp8_gemm``, which writes into ``out`` when given) from ``min_rows`` rows where its
-    weight shape allows; a graph capture takes that GEMM only once an eager call compiled it."""
+    """Run the dense CuTe DSL GEMM or the SM103 O-B cuBLASLt tactic from ``min_rows``.
+    A cold graph capture keeps the native GEMM. Both dense paths can write into ``out``.
+    """
     columns, depth = linear.weight.shape
+    rows = activation.shape[0]
     if (
-        activation.shape[0] >= max(min_rows, 1)
+        rows >= max(min_rows, 1)
         and linear.dtype == torch.bfloat16
         and columns % 256 == 0
         and depth % 128 == 0
         and linear.weight.is_contiguous()
         and linear.weight_scale.numel() == columns * depth // 32
-        and (
-            not torch.cuda.is_current_stream_capturing()
-            or dense_mxfp8_gemm_compiled(activation.device, columns, depth, activation.shape[0])
-        )
     ):
+        capturing = torch.cuda.is_current_stream_capturing()
+        if (
+            2048 < rows <= 2560
+            and (columns, depth) == (5120, 8192)
+            and is_sm103_device(activation.device)
+            and activation.shape == (rows, depth)
+            and activation.is_contiguous()
+            and activation.dtype == linear.weight.dtype == torch.float8_e4m3fn
+            and scales.dtype == linear.weight_scale.dtype == torch.uint8
+            and scales.is_contiguous()
+            and linear.weight_scale.is_contiguous()
+            and scales.numel() == triton.cdiv(rows, 128) * 128 * depth // 32
+            and (not capturing or _ob_cublas_ready(activation.device, rows))
+        ):
+            # The native linear has unit alpha. Its 128x4 scale tiles match the cuBLASLt MX layout.
+            result = torch._scaled_mm(
+                activation,
+                linear.weight.t(),
+                scales.view(torch.float8_e8m0fnu),
+                linear.weight_scale.view(torch.float8_e8m0fnu),
+                out_dtype=linear.dtype,
+                out=out if _dense_out_usable(out, activation, columns) else None,
+            )
+            if not capturing:
+                _OB_WARMUP.key = (torch.cuda.current_stream(activation.device), rows)
+            return result
+        if capturing and not dense_mxfp8_gemm_compiled(activation.device, columns, depth, rows):
+            return native_mxfp8_gemm(linear, activation, scales)
         return dense_mxfp8_gemm(
             activation,
             scales,
@@ -1922,21 +1969,33 @@ _DENSE_TILE, _DENSE_CLUSTER = (256, 256), (2, 2)
 _DENSE_N_MAJOR_MIN_BYTES = 128 << 20  # 128 MiB
 
 
-def _dense_schedule(rows: int, depth: int) -> tuple:
-    """Tile, cluster shape and M-major tile order of ``dense_mxfp8_gemm`` for ``[rows, depth]``."""
+def _dense_schedule(
+    device: torch.device, columns: int, depth: int, rows: int
+) -> _GroupedOutputTactic:
+    """Select the tile, cluster, raster order and weight eviction policy."""
+    if (columns, depth) == (5120, 8192) and 1280 < rows <= 3840 and is_sm103_device(device):
+        if rows <= 1792:
+            return _GroupedOutputTactic(_DENSE_TILE, _DENSE_CLUSTER, b_evict_first=True)
+        if rows > 3584:
+            return _GroupedOutputTactic(_DENSE_TILE, (2, 1))
     if rows * depth >= _DENSE_N_MAJOR_MIN_BYTES:
-        return _DENSE_TILE, (2, 1), False
-    return _DENSE_TILE, _DENSE_CLUSTER, True
+        return _GroupedOutputTactic(_DENSE_TILE, (2, 1), raster_along_m=False)
+    return _GroupedOutputTactic(_DENSE_TILE, _DENSE_CLUSTER)
 
 
-def _dense_key(device: torch.device, columns: int, depth: int, rows: int) -> tuple:
-    return ("dense", device.index, *_dense_schedule(rows, depth), columns, depth)
+def _dense_key(
+    device: torch.device, columns: int, depth: int, tactic: _GroupedOutputTactic
+) -> tuple:
+    return ("dense", device.index, tactic, columns, depth)
 
 
 def dense_mxfp8_gemm_compiled(device: torch.device, columns: int, depth: int, rows: int) -> bool:
     """Whether ``dense_mxfp8_gemm`` is compiled for ``rows`` rows and an ``[N, K]`` weight, so a
     graph capture can run it."""
-    return _dense_key(device, columns, depth, rows) in _COMPILED
+    return (
+        _dense_key(device, columns, depth, _dense_schedule(device, columns, depth, rows))
+        in _COMPILED
+    )
 
 
 def dense_mxfp8_gemm(
@@ -1981,16 +2040,9 @@ def dense_mxfp8_gemm(
         )
     ):
         raise ValueError("CSA2 dense MXFP8 GEMM got an unsupported input")
-    tile, cluster, raster_along_m = _dense_schedule(rows, depth)
-    key = _dense_key(activation.device, columns, depth, rows)
-    use_caller_out = (
-        out is not None
-        and out.shape == (rows, columns)
-        and out.dtype == torch.bfloat16
-        and out.device == activation.device
-        and out.is_contiguous()
-        and out.data_ptr() % 16 == 0
-    )
+    tactic = _dense_schedule(activation.device, columns, depth, rows)
+    key = _dense_key(activation.device, columns, depth, tactic)
+    use_caller_out = _dense_out_usable(out, activation, columns)
     target_rows = tma_padded_row_target(rows)
     rows_exec = (
         target_rows if (not use_caller_out and can_tma_pad_input(activation, target_rows)) else rows
@@ -2015,8 +2067,16 @@ def dense_mxfp8_gemm(
             for tensor, dtype in zip(tensors, dtypes)
         ]
         # One group of the grouped O-A kernel is a plain [M, N] GEMM.
-        kernel = _kernel_type()(32, tile, cluster, raster_along_m=raster_along_m)
-        active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
+        kernel = _kernel_type()(
+            32,
+            tactic.tile,
+            tactic.cluster,
+            raster_along_m=tactic.raster_along_m,
+            b_evict_first=tactic.b_evict_first,
+        )
+        active = cutlass.utils.HardwareInfo().get_max_active_clusters(
+            tactic.cluster[0] * tactic.cluster[1]
+        )
         _COMPILED[key] = cute.compile(
             kernel.wrapper_grouped,
             rows_exec,

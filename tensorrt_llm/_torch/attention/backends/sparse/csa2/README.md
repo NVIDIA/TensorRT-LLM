@@ -353,7 +353,22 @@ BF16 projection execution is the default. Optional
 operations on SM100/SM103, with checkpoint scale validation and support for
 the admitted 32/128-block weight layouts. Eligible small-query MXFP8 index-Q
 projection can fuse GEMM, interleaved RoPE and CSA2 nearest-even FP4 conversion
-with `fuse_index_q`; larger queries retain the unfused native projection path.
+with `fuse_index_q`. Large queries keep the native projection. On SM103,
+the 32-head context indexer can combine interleaved RoPE and FP4 packing
+after the GEMM at 8192 or more rows. It rounds the rotation to BF16 before
+computing each 32-channel scale, just like the separate operations.
+
+On SM103, a context-only V4.1 attention boundary with at least 8192 rows
+and four 5120-channel streams can pass the swizzled MXFP8 output of
+`mega_mhc` directly to QKV-A. The BF16 input remains available to the
+indexer and compressor. If the boundary cannot emit the pair, QKV-A
+quantizes its input as usual. The 1280-channel Q RMSNorm kernel uses
+256-bit loads when row starts and weights are 32-byte aligned.
+
+For O-B weights of shape `[5120, 8192]`, SM103 uses a CuTe weight eviction
+hint at 1281–1792 rows, cuBLASLt at 2049–2560 rows and 2×1 CuTe clusters at
+3585–3840 rows. Graph capture uses cuBLASLt only after eager warmup for
+the same row count on the current stream.
 An optional auxiliary stream overlaps compression/index preparation with Q
 work when the existing multi-stream policy is enabled.
 
@@ -434,8 +449,10 @@ dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
 the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
 projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),
-prefill prefix-key gather (`csa2_prefix_gather_sm103`, `total_keys <= 65536`,
-bitwise-exact), context worklist FP8 shared-bank staging
+prefill prefix-key gather (`csa2_prefix_gather_sm103`, 256-bit transfers
+from 4096 keys with 32-byte aligned pages and keys and 4-byte aligned
+validity flags, otherwise 128-bit transfers up to 65536 keys and CuTe
+above that), context worklist FP8 shared-bank staging
 (`csa2_shared_compact_worklist_sm103`, `csa2_shared_decode_worklist_sm103`,
 `plan.main_rows >= 32768`, 528-byte scaled SWA format, bitwise-exact with
 cross-group MAIN reuse), and

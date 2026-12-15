@@ -54,6 +54,7 @@ from .params import (
     RowTransform,
     q_fp8_scale_exponent,
 )
+from .sm103_support import is_sm103_device, sm103_aux_supported
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
 # 384 rows; below, a native config is faster.
@@ -549,7 +550,7 @@ class DeepseekV41Attention(nn.Module):
     def takes_mxfp8_input(self) -> bool:
         """Whether this decode-graph forward projects the query and SWA rows with one fused MXFP8
         GEMM, whose quantized input the caller may supply (``forward(hidden_states_mxfp8=...)``);
-        no other forward reads that input."""
+        prefill checks its own eligibility."""
         return (
             _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
             and self._fused_qkv_weight is not None
@@ -583,6 +584,15 @@ class DeepseekV41Attention(nn.Module):
 
     def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
         return self._can_fuse_prefill_weights() and self._can_fuse_prefill_step(hidden_states)
+
+    def takes_mxfp8_prefill_input(self, residual: torch.Tensor) -> bool:
+        """Whether the context QKV-A projection can use the MXFP8 output of the mHC boundary."""
+        return (
+            residual.shape[0] >= 8192
+            and residual.shape[1:] == (4, 5120)
+            and is_sm103_device(residual.device)
+            and self._can_fuse_prefill_projection(residual[:, 0])
+        )
 
     def _supports_fused_query_rope(self) -> bool:
         from .backend import CSA2TrtllmAttention
@@ -637,7 +647,7 @@ class DeepseekV41Attention(nn.Module):
         """``(qr, q, swa)``; ``swa_ready`` is recorded right after a small decode step's Q-A + KV
         projection (``_lowm_projects_qkv``); ``smem_carveout``: of the small-M GEMMs."""
         if not decode_only and self._can_fuse_prefill_projection(hidden_states):
-            return self._project_prefill_query_and_swa(hidden_states)
+            return self._project_prefill_query_and_swa(hidden_states, prequantized=prequantized)
         if (
             decode_only
             and hidden_states.dtype == torch.bfloat16
@@ -812,6 +822,7 @@ class DeepseekV41Attention(nn.Module):
         latent_mxfp8: bool = False,
         swa_publish_target: tuple[torch.Tensor, torch.Tensor] | None = None,
         swa_published_flag: list[bool] | None = None,
+        prequantized: MxFp8QuantizedTensor | None = None,
     ) -> tuple[
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None, torch.Tensor
     ]:
@@ -831,7 +842,10 @@ class DeepseekV41Attention(nn.Module):
             rms_norm_mxfp8,
         )
 
-        quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
+        if prequantized is not None and prequantized.is_sf_swizzled:
+            quantized, scales = prequantized.fp8_tensor, prequantized.scaling_factor
+        else:
+            quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
         combined = native_mxfp8_gemm(
             self.wq_a,
             quantized,
@@ -1477,6 +1491,27 @@ class DeepseekV41Attention(nn.Module):
 
             query = mxfp8_linear_quantized(self.index_wq_b, *qr)
             query = query.reshape(-1, self.index_heads, self.index_head_dim)
+            if (
+                query.shape[0] >= 8192
+                and query.shape[1:] == (32, 128)
+                and self.qk_rope_head_dim == 64
+                and not self.rotary_emb.is_neox
+                and query.dtype == torch.bfloat16
+                and query.is_contiguous()
+                and query.data_ptr() % 32 == 0
+                and positions.dtype == torch.int32
+                and sm103_aux_supported(query.device)
+            ):
+                data = query.new_empty((*query.shape[:2], 64), dtype=torch.int8)
+                scales = query.new_empty((*query.shape[:2], 4), dtype=torch.uint8)
+                torch.ops.trtllm.csa2_index_rope_pack_sm103(
+                    query,
+                    positions.reshape(-1).contiguous(),
+                    self.rotary_emb.rotary_cos_sin,
+                    data,
+                    scales,
+                )
+                return data, scales
             return self._rope(query, positions, self.index_heads), None
         if self._fuse_index_q and qr.shape[0] <= 16:
             if qr.shape[0] == 0:
@@ -2034,7 +2069,7 @@ class DeepseekV41Attention(nn.Module):
         decoder global KV is prepared from more rows than its SWA replay.
         ``hidden_states_mxfp8`` is ``hidden_states`` quantized as
         ``torch.ops.trtllm.mxfp8_quantize(hidden_states, True)`` would, for the fused MXFP8
-        projection (:attr:`takes_mxfp8_input`).
+        projection (:attr:`takes_mxfp8_input` or :meth:`takes_mxfp8_prefill_input`).
         """
         precomputed = self.layer.layer_idx in attn_metadata.csa2_precomputed_kv_layers
         compression = attn_metadata.get_compression_batch(self.layer.layer_idx)
@@ -2257,6 +2292,7 @@ class DeepseekV41Attention(nn.Module):
                 latent_mxfp8=latent_mxfp8,
                 swa_publish_target=swa_publish_target,
                 swa_published_flag=swa_pub_flag,
+                prequantized=hidden_states_mxfp8,
             )
             swa_fused_done = swa_pub_flag[0]
             if swa_fused_done:

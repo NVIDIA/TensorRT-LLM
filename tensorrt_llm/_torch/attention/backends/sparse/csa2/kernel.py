@@ -3193,7 +3193,7 @@ def map_selection_(
 
 # Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
 _SM103_SHARED_FORMAT = "sm103_worklist"
-# GB300 crossover where 4-lane/key SM103 prefix gather beats 1-lane/key CuTe DSL.
+# Keep large gathers on CuTe unless both 256-bit key transfers and packed validity stores fit.
 _SM103_PREFIX_GATHER_MAX_KEYS = 65536
 # GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
 _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
@@ -3302,7 +3302,15 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
-    ok_sm103 = int(descriptors.shape[0]) > 0 and total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS
+    wide = (
+        total_keys >= 4096
+        and pages.data_ptr() % 32 == 0
+        and keys.data_ptr() % 32 == 0
+        and valid.data_ptr() % 4 == 0
+    )
+    ok_sm103 = int(descriptors.shape[0]) > 0 and (
+        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide
+    )
     if ok_sm103 and page_size > 0 and sm103_aux_supported(pages.device.index):
         args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
         torch.ops.trtllm.csa2_prefix_gather_sm103(*args, int(page_size), int(max_positions))
