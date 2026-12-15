@@ -70,8 +70,8 @@ from .modeling_utils import (
     _load_weights_impl,
     register_auto_model,
     resolve_recurrent_kv_cache_manager_cls,
-    resolve_recurrent_state_dtype,
     resolve_recurrent_state_spec,
+    resolve_text_recurrent_state_dtype,
 )
 
 if TYPE_CHECKING:
@@ -918,15 +918,7 @@ class MiniCPMV4_6Model(PreTrainedModel):
         """The Mamba metadata class of the language model's recurrent layers."""
         return getattr(self.llm, "mamba_metadata_cls", None)
 
-    @staticmethod
-    def get_recurrent_state_dtype(
-        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
-    ) -> torch.dtype | None:
-        """Consult the selected text model before applying the composite checkpoint's defaults."""
-        text_config = getattr(pretrained_config, "text_config", None)
-        if text_config is None:
-            return requested_dtype
-        return resolve_recurrent_state_dtype(text_config, requested_dtype, stochastic_rounding)
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @staticmethod
     def get_recurrent_state_spec(

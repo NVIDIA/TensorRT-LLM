@@ -736,7 +736,11 @@ def build_mamba_kv_cache_params(config,
         mamba_ssm_cache_dtype = _coerce_torch_dtype(
             quant_config.mamba_ssm_cache_dtype)
     mamba_ssm_cache_dtype = resolve_mamba_ssm_cache_dtype(
-        config, mamba_ssm_cache_dtype) or torch.bfloat16
+        config,
+        mamba_ssm_cache_dtype,
+        stochastic_rounding=getattr(quant_config,
+                                    "mamba_ssm_stochastic_rounding",
+                                    False)) or torch.bfloat16
 
     return MambaKVCacheParams(
         state_size=state_size,

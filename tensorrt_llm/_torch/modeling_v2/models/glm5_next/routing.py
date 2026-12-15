@@ -52,6 +52,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, recurrent_state_dtypes, routes
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
@@ -331,7 +333,9 @@ def _split_refused(model_config: ModelConfig, spec_config: Any) -> list[str]:
 
 
 @recurrent_state_dtypes("glm5_next", "glm5_next_text")
-def recurrent_state_dtype(config, requested_dtype, stochastic_rounding):
+def recurrent_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
     from tensorrt_llm._torch.configs.glm5_next import get_glm5_next_state_dtype
 
     return get_glm5_next_state_dtype(config, requested_dtype, stochastic_rounding)

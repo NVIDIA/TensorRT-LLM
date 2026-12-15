@@ -17,7 +17,7 @@ from .deepseek_v3 import DeepseekV3Config
 
 
 def get_glm5_next_state_dtype(
-    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
 ) -> torch.dtype:
     """Accept legacy half-precision requests with an FP32 state pool."""
     if requested_dtype is None or requested_dtype == torch.float32:

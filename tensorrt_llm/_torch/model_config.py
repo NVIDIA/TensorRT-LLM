@@ -2818,8 +2818,9 @@ def _recurrent_spec_cache_fingerprint(
     modeling_v2_target: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
-    from tensorrt_llm._torch.models.modeling_utils import \
-        _resolve_recurrent_state_spec_provider
+    from tensorrt_llm._torch.models.modeling_utils import (
+        _resolve_recurrent_state_dtype_provider,
+        _resolve_recurrent_state_spec_provider)
 
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
@@ -2827,13 +2828,14 @@ def _recurrent_spec_cache_fingerprint(
     def _config_fields(cfg: Any) -> Optional[tuple]:
         if cfg is None:
             return None
-        return (_resolve_recurrent_state_spec_provider(cfg), ) + tuple(
-            _freeze_fingerprint_value(getattr(cfg, field_name, None))
-            for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
+        return (_resolve_recurrent_state_spec_provider(cfg),
+                _resolve_recurrent_state_dtype_provider(cfg)) + tuple(
+                    _freeze_fingerprint_value(getattr(cfg, field_name, None))
+                    for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
 
     return (
-        getattr(quant_config, "mamba_ssm_cache_dtype", None)
-        if quant_config is not None else None,
+        getattr(quant_config, "mamba_ssm_cache_dtype", None),
+        getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
         _config_fields(pretrained_config),
         _config_fields(text_cfg),
         _config_fields(llm_cfg),

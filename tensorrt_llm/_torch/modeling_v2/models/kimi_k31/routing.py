@@ -73,7 +73,7 @@ from __future__ import annotations
 import copy
 import json
 import os
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -95,6 +95,8 @@ from .ops.spec.dspark_config import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
@@ -1517,7 +1519,9 @@ def _modelopt_target(
 
 
 @recurrent_state_dtypes("kimi_k31", "kimi_k3", "kimi_linear")
-def recurrent_state_dtype(config, requested_dtype, stochastic_rounding):
+def recurrent_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import get_kimi_state_dtype
 
     return get_kimi_state_dtype(config, requested_dtype, stochastic_rounding)

@@ -21,6 +21,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
     MODEL_CLASS_MAPPING,
     declares_recurrent_state,
     get_model_config_recurrent_state_spec,
+    resolve_model_class,
     resolve_recurrent_kv_cache_manager_cls,
     resolve_recurrent_state_spec,
 )
@@ -1667,24 +1668,130 @@ def test_registered_model_keeps_checkpoint_policy_without_a_dtype_override(monke
 
 
 @pytest.mark.cpu_only
-def test_wrapper_uses_the_selected_text_models_cache_dtype(monkeypatch):
+@pytest.mark.parametrize("quant_cls", [QuantConfig, SimpleNamespace])
+def test_recurrent_cache_policy_receives_rounding_during_plane_validation(monkeypatch, quant_cls):
     from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
 
-    class CustomGdn(Qwen3NextForCausalLM):
+    class RoundedGdn(Qwen3NextForCausalLM):
         @staticmethod
-        def get_recurrent_state_dtype(pretrained_config, requested_dtype, stochastic_rounding):
-            return requested_dtype or torch.float32
+        def get_recurrent_state_dtype(
+            pretrained_config: object,
+            requested_dtype: torch.dtype | None,
+            stochastic_rounding: bool,
+        ) -> torch.dtype | None:
+            if requested_dtype == torch.float16 and not stochastic_rounding:
+                raise ValueError("FP16 state requires stochastic rounding")
+            return requested_dtype
 
-    monkeypatch.setitem(MODEL_CLASS_MAPPING, "CustomGdn", CustomGdn)
-    config = _wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
-    config.text_config.architectures = ["CustomGdn"]
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "RoundedGdn", RoundedGdn)
+    config = _text_config("gdn", architecture="RoundedGdn")
+    quant = quant_cls(mamba_ssm_cache_dtype=None, mamba_ssm_stochastic_rounding=False)
+    model = ModelConfig(pretrained_config=config, quant_config=quant)
+    validate_and_set_mamba_ssm_cache_dtype(model, "float16", mamba_ssm_stochastic_rounding=True)
+    spec = model.get_recurrent_state_spec()
+    assert spec is not None
+    assert _base_planes(spec.layers[0])[1].dtype == torch.float16
+    assert quant.mamba_ssm_stochastic_rounding is True
+    quant.mamba_ssm_stochastic_rounding = False
+    with pytest.raises(ValueError, match="FP16 state requires stochastic rounding"):
+        model.get_recurrent_state_spec()
+
+
+def _default_fp32(
+    pretrained_config: object, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    return requested_dtype or torch.float32
+
+
+def _register_fp32_decoder(monkeypatch: pytest.MonkeyPatch, text: SimpleNamespace) -> None:
+    decoder = resolve_model_class(text)
+    assert decoder is not None
+    custom = type(
+        "CustomDecoder", (decoder,), {"get_recurrent_state_dtype": staticmethod(_default_fp32)}
+    )
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, text.architectures[0], custom)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "MiniCPMV4_6ForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
+        "NemotronH_Nano_VL_V2",
+    ],
+)
+def test_wrapper_uses_the_selected_text_models_cache_dtype(monkeypatch, architecture):
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_auto_ssm_cache_dtype
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _wrapper_config(architecture, mirrored=False)
+    text = getattr(config, _WRAPPERS[architecture][2])
+    config.mamba_ssm_cache_dtype = "float16"
+    text.mamba_ssm_cache_dtype = "bfloat16"
+    assert resolve_auto_ssm_cache_dtype(config, torch.bfloat16) == torch.float16
+    del config.mamba_ssm_cache_dtype
+    _register_fp32_decoder(monkeypatch, text)
     model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
     validate_and_set_mamba_ssm_cache_dtype(model, "auto")
     assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
     spec = model.get_recurrent_state_spec()
     assert spec is not None
     assert resolve_mamba_base_geometry(spec, model.mapping).ssm_state_dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("registration", ["model", "text_config", "llm_config", "routing"])
+def test_recurrent_spec_refreshes_after_dtype_policy_registration(monkeypatch, registration):
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+
+    if registration == "text_config":
+        config = _wrapper_config("Qwen3_5ForConditionalGeneration", mirrored=False)
+    elif registration == "llm_config":
+        config = _wrapper_config("NemotronH_Nano_VL_V2", mirrored=False)
+    else:
+        config = _text_config("gdn", architecture="Qwen3NextForCausalLM")
+    text = getattr(config, registration, config)
+    if registration == "routing":
+        text.model_type = "late_registered_dtype"
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    before = model.get_recurrent_state_spec()
+    assert before is not None
+    assert _base_planes(before.layers[0])[1].dtype == torch.bfloat16
+
+    if registration == "routing":
+        monkeypatch.setattr(
+            _router_index, "_RECURRENT_STATE_DTYPES", _router_index._RECURRENT_STATE_DTYPES.copy()
+        )
+        _router_index.recurrent_state_dtypes(text.model_type)(_default_fp32)
+    else:
+        _register_fp32_decoder(monkeypatch, text)
+    fresh = ModelConfig(
+        pretrained_config=config, quant_config=QuantConfig()
+    ).get_recurrent_state_spec()
+    assert fresh is not None
+    assert _base_planes(fresh.layers[0])[1].dtype == torch.float32
+    assert model.get_recurrent_state_spec() == fresh
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("wrapper", [False, True])
+def test_glm_cache_policy_accepts_model_hook_keywords(wrapper):
+    config = (
+        _wrapper_config("Glm5NextForConditionalGeneration", mirrored=False)
+        if wrapper
+        else _text_config("glm")
+    )
+    model_cls = resolve_model_class(config)
+    assert model_cls is not None
+    assert (
+        model_cls.get_recurrent_state_dtype(
+            pretrained_config=config, requested_dtype=None, stochastic_rounding=False
+        )
+        == torch.float32
+    )
 
 
 @pytest.mark.cpu_only

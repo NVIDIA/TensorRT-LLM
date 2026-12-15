@@ -74,6 +74,8 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
+    RecurrentStateDtypePolicy = Callable[[Any, torch.dtype | None, bool], torch.dtype | None]
+
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
 _V2_ONLY_ARCHITECTURES: Set[str] = set()
@@ -176,15 +178,15 @@ def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
 
 
 # The cache dtype can be queried before the checkpoint has an architecture name.
-_RECURRENT_STATE_DTYPES: dict[
-    str, Callable[[Any, torch.dtype | None, bool], torch.dtype | None]
-] = {}
+_RECURRENT_STATE_DTYPES: dict[str, RecurrentStateDtypePolicy] = {}
 
 
-def recurrent_state_dtypes(*model_types: str):
+def recurrent_state_dtypes(
+    *model_types: str,
+) -> Callable[[RecurrentStateDtypePolicy], RecurrentStateDtypePolicy]:
     """Register a checkpoint family's policy for models without their own dtype override."""
 
-    def register(policy):
+    def register(policy: RecurrentStateDtypePolicy) -> RecurrentStateDtypePolicy:
         for model_type in model_types:
             assert model_type not in _RECURRENT_STATE_DTYPES, f"Duplicate policy for {model_type}"
             _RECURRENT_STATE_DTYPES[model_type] = policy
@@ -193,7 +195,7 @@ def recurrent_state_dtypes(*model_types: str):
     return register
 
 
-def get_recurrent_state_dtype_policy(config):
+def get_recurrent_state_dtype_policy(config: Any) -> RecurrentStateDtypePolicy | None:
     """Find a family's policy before selecting a deployment target."""
     model_type = getattr(config, "model_type", None)
     if not model_type:

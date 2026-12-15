@@ -227,11 +227,15 @@ def validate_and_set_mamba_ssm_cache_dtype(
     quant_config = config.quant_config
     if hasattr(quant_config, "model_copy"):
         candidate_quant = quant_config.model_copy(
-            update={"mamba_ssm_cache_dtype": mamba_ssm_cache_dtype})
+            update={
+                "mamba_ssm_cache_dtype": mamba_ssm_cache_dtype,
+                "mamba_ssm_stochastic_rounding": mamba_ssm_stochastic_rounding,
+            })
     else:
         import copy
         candidate_quant = copy.copy(quant_config)
         candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+        candidate_quant.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
 
     spec = get_model_config_recurrent_state_spec(config,
                                                  quant_config=candidate_quant)
