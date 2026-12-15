@@ -1428,12 +1428,9 @@ def _get_static_cache_size_layer_components(
         head_dim = getattr(config, "head_dim", None)
         if not isinstance(head_dim, int):
             head_dim = config.hidden_size // config.num_attention_heads
-        if is_external_draft and isinstance(num_key_value_heads, int) and draft_pool_fixes:
-            # A standalone drafter's pool is allocated with ceil(heads / tp) heads per rank (__init__'s
-            # num_kv_heads_per_layer): with fewer KV heads than ranks every rank keeps one whole head. Its
-            # windowed pool is funded in tokens and converted to bytes with this cost, so costing heads / tp
-            # under-funds it ("Draft KV cache context resize failed"). Per-layer head lists (averaged above)
-            # keep the floor formula below; no standalone drafter uses them.
+        if isinstance(num_key_value_heads, int) and (not is_external_draft or draft_pool_fixes):
+            # Replicated heads still occupy one whole head per rank. Keep the
+            # existing opt-in for external drafters and the per-layer average below.
             head_dim = head_dim * ((num_key_value_heads + tp_size - 1) // tp_size)
         else:
             head_dim = head_dim * num_key_value_heads // tp_size
@@ -1443,7 +1440,10 @@ def _get_static_cache_size_layer_components(
     quant_config = model_config.quant_config
 
     def get_layer_size(cache_size_per_token: int) -> int:
-        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
+        if quant_config is not None and (
+            quant_config.quant_mode.has_fp8_kv_cache()
+            or quant_config.quant_mode.has_int8_kv_cache()
+        ):
             return cache_size_per_token
         if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache():
             return math.ceil(cache_size_per_token / 2) + math.ceil(cache_size_per_token / 16)
@@ -11402,6 +11402,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             return self._mixed_precision_layer_bytes_per_token(local_layer_idx, data_role)
         if self.dtype not in (
+            DataType.INT8,
             DataType.FP8,
             DataType.HALF,
             DataType.BF16,
