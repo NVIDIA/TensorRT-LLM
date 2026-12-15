@@ -99,6 +99,11 @@ class Buffers:
                 logger.debug(
                     f"Shared memory pool OOM allocating {required_memory_size} bytes: {ex}; "
                     "falling back to default pool")
+                from .memory.monitor import triggers as monitor_triggers
+                with monitor_triggers.oom_retry_guard():
+                    return torch.empty((required_memory_size, ),
+                                       device='cuda',
+                                       dtype=torch.uint8)
         return torch.empty((required_memory_size, ),
                            device='cuda',
                            dtype=torch.uint8)
@@ -189,7 +194,9 @@ class Buffers:
                     f"Evicted {released_bytes} bytes of unreserved buffers after OOM; "
                     f"retrying allocation of {required_memory_size} bytes for {buffer_name!r}"
                 )
-                return self._allocate_raw(required_memory_size)
+                from .memory.monitor import triggers as monitor_triggers
+                with monitor_triggers.oom_retry_guard():
+                    return self._allocate_raw(required_memory_size)
 
         new_buffer_tensor = alloc_with_oom_kv_borrow(
             _alloc_with_unreserved_eviction,
