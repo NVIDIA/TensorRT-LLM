@@ -132,7 +132,7 @@ from ....autotuner import AutoTuner
 from ....cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ....model_config import _DEEPSEEK_V4_ARCHITECTURES as _V4_ARCHITECTURES
 from ....model_config import _DEEPSEEK_V41_ARCHITECTURES as _V41_ARCHITECTURES
-from ....model_config import ModelConfig
+from ....model_config import ModelConfig, resolve_megamoe_combine_format
 from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor, get_device_uuid
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
@@ -749,7 +749,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
 
         # The wire format must match on all EP ranks: it sizes the symmetric workspace.
-        combine_format = os.environ.get("MEGAMOE_COMBINE_FORMAT", "bf16")
+        combine_format = resolve_megamoe_combine_format(model_config)
         if combine_format not in SUPPORTED_COMBINE_FORMATS:
             raise ValueError(
                 f"MEGAMOE_COMBINE_FORMAT must be one of "

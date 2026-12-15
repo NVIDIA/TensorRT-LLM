@@ -369,6 +369,10 @@ Ranks vote before eager enqueue and replay. They skip a failed candidate togethe
 An eager or replay submission failure stops tuning. After serving capture, the comparison only reads the cache.
 Decoder warmup releases the scratch before it captures inference graphs.
 
+**MegaMoE CuTeDSL combine.** `resolve_megamoe_combine_format` selects BF16 by default and `16e2m1xbf16` when `moe_config.use_low_precision_moe_combine` is true. SM107 uGPU layouts require BF16 and reject explicit quantized overrides.
+`MEGAMOE_COMBINE_FORMAT` overrides the target flag. Speculative MegaMoE drafts always use BF16 regardless of either setting. Keep the engine flag for other draft backends.
+Only BF16 combine supports shared expert fusion. Use one format for sizing and launching on every EP rank. Inference and profiling caches key on format to isolate buffers.
+
 ### Forward must preserve row identity and storage lifetime
 
 `run_moe_requires_coresident_grid` restricts concurrent launches.
