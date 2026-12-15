@@ -3,7 +3,7 @@
 
 # WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM
 
-By NVIDIA TensorRT LLM team
+By NVIDIA TensorRT LLM Team
 
 ## Abstract
 
@@ -17,7 +17,7 @@ In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the 
 - [Benchmark and measurement notes](#benchmark-and-measurement-notes)
 - [Conclusions](#conclusions)
 - [Appendix](#appendix)
-- [References and acknowledgments](#references-and-acknowledgments)
+- [References](#references)
 
 ## Motivation and decoder architecture
 
@@ -580,9 +580,7 @@ $$
 
 In <a href="#eq-reconstruction-error">Eq. 14</a>, $\Delta Y_{\mathrm{out}}$ represents rounding in reconstruction itself. Errors introduced in V, U, or stored M pass through the output transform. Cancellation can make the exact output small without making the independently rounded errors small. Point optimization must account for the input, filter, and output transforms together. The size of the GEMM operands alone does not determine output error.
 
-## References and acknowledgments
-
-Igor Shovkun authored this article.
+## References
 
 vLLM-Omni's Wan VAE work shares several optimizations with WinoVAE, including channels-last layouts, normalization and activation fusion, encoder downsampling improvements, and first-frame 2D convolution. vLLM-Omni incorporated some of our Wan VAE optimizations with different fusion boundaries. [vLLM-Omni fast path](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/vae_fast_path/) · [Decoder fusions](https://github.com/vllm-project/vllm-omni/pull/7056) · [Encoder fusions](https://github.com/vllm-project/vllm-omni/pull/8067) · [First-frame convolution](https://github.com/vllm-project/vllm-omni/pull/8179)
 
