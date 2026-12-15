@@ -662,7 +662,7 @@ def test_free_blocks_count_the_model_layers(layout_policy):
     manager._ssm_page_index_scale = 1
     pages = [30] * 40 + [90, 90]  # 40 model layers, then the two draft layers
     manager.impl = _PageBounds(pages)
-    manager._is_local_mamba_layer = lambda layer: layer < 30
+    manager.is_local_recurrent_layer = lambda layer: layer < 30
     assert manager.get_num_free_blocks() == (30 if layout_policy is None else 7)
     assert manager.impl.queried_layers == (list(range(40)) if layout_policy is None else [])
 

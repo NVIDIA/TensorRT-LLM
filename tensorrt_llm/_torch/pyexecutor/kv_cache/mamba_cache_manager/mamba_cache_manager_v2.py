@@ -826,7 +826,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         layout_policy = self._attention_cache_layout_policy
         if layout_policy is not None:
             spec = layout_policy.extend_page_table_spec(
-                self, spec, recurrent=self._is_local_mamba_layer
+                self, spec, recurrent=self.is_local_recurrent_layer
             )
         return spec
 
@@ -867,7 +867,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         for internal_layer in layer_ids:
             if layout_policy is None:
                 global_layer_id = int(self.pp_layers[internal_layer])
-            elif self._is_local_mamba_layer(internal_layer):
+            elif self.is_local_recurrent_layer(internal_layer):
                 global_layer_id = 2 * int(self.pp_layers[internal_layer])
             else:
                 global_layer_id = layout_policy.disagg_global_layer_id(self, internal_layer)
@@ -942,7 +942,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             BufferConfig(role=MambaRole.CONV_STATE, size=self.conv_bytes),
         ]
 
-    def _is_local_mamba_layer(self, local_layer_idx: int) -> bool:
+    @override
+    def is_local_recurrent_layer(self, local_layer_idx: int) -> bool:
         if local_layer_idx >= len(self.pp_layers):
             # Virtual layers past the model's own (those of an attention layout
             # policy and the mixed-precision high layers) are attention layers.
@@ -962,7 +963,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             if layer_id in self.mixed_precision_high_layers.values():
                 return super()._get_pool_roles(pool_id)
             raise ValueError(f"Unknown hybrid V2 virtual layer {layer_id}.")
-        if not self._is_local_mamba_layer(layer_id):
+        if not self.is_local_recurrent_layer(layer_id):
             return super()._get_pool_roles(pool_id)
         roles = [buffer.role for buffer in buffers]
         # A recurrent layer can span several groups when its buffers use
@@ -973,9 +974,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     @override
     def _get_layer_execution_group(self, layer_id: int) -> int:
-        if self._is_local_mamba_layer(int(layer_id)):
+        if self.is_local_recurrent_layer(int(layer_id)):
             return int(self.impl.get_buffer_group_id(LayerId(layer_id), self._state_anchor_role))
         return super()._get_layer_execution_group(layer_id)
+
+    @property
+    @override
+    def recurrent_sequence_capacity(self) -> int:
+        return self._max_resident_sequences()
 
     def _max_resident_sequences(self) -> int:
         # Plus the requests paused in place by GEN slot preemption.
@@ -1474,7 +1480,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         state_slots = []
         for local_layer_idx in local_layer_ids:
             layer_id = LayerId(local_layer_idx)
-            if self._is_local_mamba_layer(local_layer_idx):
+            if self.is_local_recurrent_layer(local_layer_idx):
                 # Every recurrent layer has the page index scale read at construction.
                 num_pages = self.impl.get_page_index_upper_bound(layer_id, self._state_anchor_role)
                 state_slots.append(self._slots_of(num_pages, self._ssm_page_index_scale))
@@ -1493,7 +1499,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if layout_policy is not None:
             return layout_policy.blocks_in_primary_pool.fget(self)
         for local_layer_idx in range(self.num_local_layers):
-            if self._is_local_mamba_layer(local_layer_idx):
+            if self.is_local_recurrent_layer(local_layer_idx):
                 continue
             return self.impl.get_page_index_upper_bound(LayerId(local_layer_idx), Role.KEY)
         return 0
@@ -1503,7 +1509,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self, layer_idx: int, kv_layout: str = "NHD", **kwargs
     ) -> Optional[torch.Tensor]:
         local_layer_idx = self.layer_offsets[layer_idx]
-        if self._is_local_mamba_layer(local_layer_idx):
+        if self.is_local_recurrent_layer(local_layer_idx):
             return None
         return super().get_buffers(layer_idx, kv_layout, **kwargs)
 
@@ -1890,6 +1896,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 f"request {request.py_request_id} to {history_length} tokens"
             )
 
+    def _context_history_follows_chunk(self) -> bool:
+        """Whether attention storage requires the history watermark after every context chunk."""
+        return self._attention_cache_layout_policy is not None
+
     @override
     def update_context_resources(self, scheduled_batch: ScheduledRequests) -> None:
         if self.is_draft:
@@ -1921,7 +1931,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             # waiter's point arrived, see request_prefix_snapshot), the next
             # commit can only end at history, so history follows the context.
             should_resize = (
-                self._attention_cache_layout_policy is not None
+                self._context_history_follows_chunk()
                 or not should_block_reuse
                 or (
                     not is_all_reusable
@@ -1995,6 +2005,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Helix ledger-block granularity that snapshot points are moved down to, if any."""
         return self._ledger_tokens_per_block if self._has_cp_helix else None
 
+    def _align_snapshot_points_to_attention_layout(self, request: LlmRequest) -> None:
+        """Let the attention cache layout policy move the request's snapshot points."""
+        layout_policy = self._attention_cache_layout_policy
+        if layout_policy is not None:
+            layout_policy.align_snapshot_points(self, request)
+
     def _align_snapshot_points(self, request: LlmRequest) -> None:
         """Move recurrent-state snapshots down onto the blocks a reused prefix ends on.
 
@@ -2008,9 +2024,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         the points (``align_snapshot_points``).
         """
         if not self._has_cp_helix:
-            layout_policy = self._attention_cache_layout_policy
-            if layout_policy is not None:
-                layout_policy.align_snapshot_points(self, request)
+            self._align_snapshot_points_to_attention_layout(request)
             return
         block = self._ledger_tokens_per_block
         points = request.expect_snapshot_points
@@ -2233,7 +2247,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 yield -1, buffer
         else:
             for global_layer_id, local_layer_id in self.layer_offsets.items():
-                if self._is_local_mamba_layer(local_layer_id):
+                if self.is_local_recurrent_layer(local_layer_id):
                     continue
                 # A layer group is a lifecycle, not a physical memory pool.
                 # Differently sized attention buffers can share one
