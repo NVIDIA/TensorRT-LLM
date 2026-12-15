@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests and shared R1/R2 golden vectors for standalone gRPC disagg handoff codec."""
+"""Unit tests and golden vectors for standalone gRPC disaggregated handoff codec."""
 
 from __future__ import annotations
 
@@ -14,15 +14,18 @@ import struct
 import numpy as np
 import pytest
 
-from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
+from tensorrt_llm.contracts.engine.v1.bindings import (
+    common_pb2,
+    disagg_pb2,
+    output_pb2,
+    request_pb2,
+)
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.llmapi.engine_client.grpc import handoff as h
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineProtocolError, EngineValidationError
 
 pytestmark = pytest.mark.cpu_only
-_C, _D, _R, _O = pb.common_pb2, pb.disagg_pb2, pb.request_pb2, pb.output_pb2
-_DP, _SS = DisaggregatedParams, DisaggScheduleStyle
 _KEY = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 _DRAFT_12B = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
 _UNK_99 = b"\x9a\x06\x04fwd1"
@@ -34,8 +37,8 @@ _SIGNED_MAC = "8c5a66182ae6b6b7173cf9410263ffc1805f9e548b18b76862cdf7bd4f984b22"
 
 def _req(
     max_t: int | None = 128, min_t: int | None = None, toks: tuple[int, ...] = (1, 2, 3, 4)
-) -> _R.Request:
-    req = _R.Request(handle=1, prompt_tokens=list(toks))
+) -> request_pb2.Request:
+    req = request_pb2.Request(handle=1, prompt_tokens=list(toks))
     req.stop.end_id = 2
     if max_t is not None:
         req.stop.max_tokens = max_t
@@ -53,8 +56,8 @@ def _signed(
     key: bytes | None = _KEY,
     unk_kv: bool = True,
     unk_out: bool = False,
-) -> tuple[bytes, _D.KvHandoff]:
-    kv = _D.KvHandoff(
+) -> tuple[bytes, disagg_pb2.KvHandoff]:
+    kv = disagg_pb2.KvHandoff(
         disagg_request_id=did,
         ctx_instance_id="ctx-host-01",
         ctx_endpoint="10.0.0.1:9001",
@@ -76,62 +79,54 @@ def _signed(
     kv_b = kv.SerializeToString() + (_UNK_99 if unk_kv else b"")
     mac_in = b"trtllm.engine.v1.SignedHandoff\x00" + struct.pack("<I", 8) + b"k2026-01" + kv_b
     mac = hmac.new(key, mac_in, hashlib.sha256).digest() if key else b""
-    sh = _D.SignedHandoff(handoff_bytes=kv_b, mac=mac, key_id="k2026-01" if key else "")
+    sh = disagg_pb2.SignedHandoff(handoff_bytes=kv_b, mac=mac, key_id="k2026-01" if key else "")
     return sh.SerializeToString() + (_UNK_99 if unk_out else b""), kv
 
 
 def test_magic_envelope_and_raw_zmq_rejection() -> None:
+    assert all(hasattr(h, name) for name in h.__all__)
     assert h.SIGNED_HANDOFF_OPAQUE_MAGIC == b"\x00TRTLLM_SH1\x00"
     non_canon = b"\x1a\x02k1\x0a\x03abc" + _UNK_99
     wrapped = h.wrap_signed_handoff_as_opaque_state(non_canon)
     assert wrapped == h.SIGNED_HANDOFF_OPAQUE_MAGIC + non_canon
     b64 = base64.b64encode(wrapped).decode("utf-8")
     assert h.unwrap_signed_handoff_from_opaque_state(base64.b64decode(b64)) == non_canon
+    err_inv = common_pb2.ERROR_CODE_HANDOFF_INVALID
     for bad_w in (b"", wrapped):
         with pytest.raises(EngineValidationError) as exc:
             h.wrap_signed_handoff_as_opaque_state(bad_w)
-        assert exc.value.code == _C.ERROR_CODE_HANDOFF_INVALID and isinstance(exc.value, ValueError)
+        assert exc.value.code == err_inv and isinstance(exc.value, ValueError)
     for bad in (None, b"", b"raw-zmq-state", b"\x00TRTLLM_SH1", h.SIGNED_HANDOFF_OPAQUE_MAGIC):
         with pytest.raises(EngineValidationError) as exc:
             h.unwrap_signed_handoff_from_opaque_state(bad)
-        assert exc.value.code == _C.ERROR_CODE_HANDOFF_INVALID
-        assert exc.value.field == "disagg.handoff"
+        assert exc.value.code == err_inv and exc.value.field == "disagg.handoff"
 
 
 def test_schedule_style_lookup_and_rejection() -> None:
+    cf, gf = DisaggScheduleStyle.CONTEXT_FIRST, DisaggScheduleStyle.GENERATION_FIRST
+    to_p, from_p = h.schedule_style_to_proto, h.schedule_style_from_proto
     assert h.NATIVE_SCHEDULE_STYLE_TO_PROTO == {0: 1, 1: 2}
-    assert h.PROTO_SCHEDULE_STYLE_TO_NATIVE == {1: _SS.CONTEXT_FIRST, 2: _SS.GENERATION_FIRST}
-    assert (
-        h.schedule_style_to_proto(_SS.CONTEXT_FIRST)
-        == h.schedule_style_to_proto("context_first")
-        == 1
-    )
-    assert (
-        h.schedule_style_to_proto(_SS.GENERATION_FIRST)
-        == h.schedule_style_to_proto("GENERATION_FIRST")
-        == 2
-    )
-    assert h.schedule_style_to_proto(None, allow_none=True) == 0
-    assert h.schedule_style_from_proto(1) is _SS.CONTEXT_FIRST
-    assert h.schedule_style_from_proto(2) is _SS.GENERATION_FIRST
-    assert h.schedule_style_from_proto(0, allow_unspecified=True) is None
-    bad_n: tuple[_SS | int | str | None, ...] = (None, True, False, -1, 2, 99, "x")
+    assert h.PROTO_SCHEDULE_STYLE_TO_NATIVE == {1: cf, 2: gf}
+    assert to_p(cf) == to_p("context_first") == 1 and to_p(gf) == to_p("GENERATION_FIRST") == 2
+    assert to_p(None, allow_none=True) == 0 and from_p(0, allow_unspecified=True) is None
+    assert from_p(1) is cf and from_p(2) is gf
+    bad_n: tuple[DisaggScheduleStyle | int | str | None, ...] = (None, True, False, -1, 2, 99, "x")
     for bn in bad_n:
         with pytest.raises(EngineValidationError) as exc:
-            h.schedule_style_to_proto(bn)
+            to_p(bn)
         assert exc.value.field == "disagg.schedule_style"
     for bp in (0, -1, 3, True, False):
         with pytest.raises(EngineValidationError) as exc:
-            h.schedule_style_from_proto(bp)
+            from_p(bp)
         assert exc.value.field == "disagg.schedule_style"
 
 
 @pytest.mark.parametrize("max_t,min_t", [(None, None), (1, None), (128, 5), (None, 5)])
 def test_context_request_preserves_stop_budget(max_t: int | None, min_t: int | None) -> None:
-    req, did = _req(max_t=max_t, min_t=min_t), (1 << 40) + 9
-    dp = _DP(request_type="context_only", disagg_request_id=did, schedule_style=_SS.CONTEXT_FIRST)
+    req, did, cf = _req(max_t=max_t, min_t=min_t), (1 << 40) + 9, DisaggScheduleStyle.CONTEXT_FIRST
+    dp = DisaggregatedParams(request_type="context_only", disagg_request_id=did, schedule_style=cf)
     h.apply_context_request_disagg(req, dp)
-    assert req.phase == _C.PHASE_CONTEXT_ONLY and req.disagg.request_id == did
+    assert req.phase == common_pb2.PHASE_CONTEXT_ONLY and req.disagg.request_id == did
     assert req.disagg.schedule_style == 1 and not req.disagg.HasField("handoff")
     assert req.stop.HasField("max_tokens") is (max_t is not None)
     assert max_t is None or req.stop.max_tokens == max_t
@@ -139,13 +134,12 @@ def test_context_request_preserves_stop_budget(max_t: int | None, min_t: int | N
 
 
 def test_context_request_validation_edges() -> None:
-    req, c_only = _req(max_t=64), _DP(request_type="context_only")
+    req, c_only = _req(max_t=64), DisaggregatedParams(request_type="context_only")
     h.apply_context_request_disagg(req, c_only)
     assert not req.disagg.HasField("request_id") and req.disagg.schedule_style == 1
+    gf_dp = dataclasses.replace(c_only, schedule_style=DisaggScheduleStyle.GENERATION_FIRST)
     with pytest.raises(EngineValidationError) as exc:
-        h.apply_context_request_disagg(
-            _req(), dataclasses.replace(c_only, schedule_style=_SS.GENERATION_FIRST)
-        )
+        h.apply_context_request_disagg(_req(), gf_dp)
     assert exc.value.field == "disagg.request_id"
     req_n2 = _req()
     req_n2.sampling.num_sequences = 2
@@ -153,24 +147,23 @@ def test_context_request_validation_edges() -> None:
     for bad_r, bad_dp in ((req_n2, c_only), (_req(), mm_dp)):
         with pytest.raises(EngineValidationError) as exc:
             h.apply_context_request_disagg(bad_r, bad_dp)
-        assert exc.value.code == _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+        assert exc.value.code == common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
 
 
 def test_context_response_three_terminal_cases() -> None:
-    kv_g = _D.KvHandoff.FromString(bytes.fromhex("09010000000000000012066374782d3031"))
+    kv_g = disagg_pb2.KvHandoff.FromString(bytes.fromhex("09010000000000000012066374782d3031"))
     assert wire_codec.sign_handoff(kv_g, key=_KEY, key_id="k2026-01").mac.hex() == _SIGNED_MAC
     raw_hmac, kv_b = _signed(dp_rank=0, unk_out=True)
-    tk = [_D.TopLogprob(token_id=55, logprob=-0.25), _D.TopLogprob(token_id=9, logprob=-1.5)]
-    kv_b.first_gen_logprobs.append(
-        _D.FirstTokenLogprob(token_id=55, logprob=-0.25, rank=1, topk=tk)
-    )
+    tk = [disagg_pb2.TopLogprob(token_id=t, logprob=lp) for t, lp in ((55, -0.25), (9, -1.5))]
+    kv_b.first_gen_logprobs.add(token_id=55, logprob=-0.25, rank=1, topk=tk)
     t_in = wire_codec.tensor_to_inline_tensor(np.array([1.0, 2.0], np.float32))
     kv_b.first_gen_logits.append(t_in)
-    pu = _C.PrefillUsage(prompt_tokens=4, cached_tokens=1)
-    fi = _O.FinalInfo(usage=_O.Usage(prompt_tokens=4, completion_tokens=0), prefill_usage=pu)
+    pu = common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=1)
+    u0 = output_pb2.Usage(prompt_tokens=4, completion_tokens=0)
+    fi = output_pb2.FinalInfo(usage=u0, prefill_usage=pu)
     sh_rich = wire_codec.sign_handoff(kv_b, key=_KEY, key_id="k2026-01")
-    extra = _O.RowExtra(handoff=sh_rich, final_info=fi)
-    fin_cd, dec = _C.FINISH_REASON_CONTEXT_DONE, h.decode_context_response
+    extra = output_pb2.RowExtra(handoff=sh_rich, final_info=fi)
+    fin_cd, dec = common_pb2.FINISH_REASON_CONTEXT_DONE, h.decode_context_response
     c1 = dec(fin_cd, raw_signed_handoff=raw_hmac, row_extra=extra, prefer_torch=False)
     dp1 = c1.disaggregated_params
     assert c1.terminal_case is h.ContextTerminalCase.CONTEXT_DONE and c1.needs_generation
@@ -186,44 +179,40 @@ def test_context_response_three_terminal_cases() -> None:
     raw_none, _ = _signed(dp_rank=None, cid=None, key=None)
     dp_n = dec(fin_cd, raw_signed_handoff=raw_none).disaggregated_params
     assert dp_n.ctx_dp_rank is None and dp_n.ctx_request_id == dp_n.disagg_request_id
-    for fin in (_C.FINISH_REASON_END_ID, _C.FINISH_REASON_STOP_SEQUENCE):
+    for fin in (common_pb2.FINISH_REASON_END_ID, common_pb2.FINISH_REASON_STOP_SEQUENCE):
         c2 = dec(fin, row_tokens=[2])
+        dp2 = c2.disaggregated_params
         assert c2.terminal_case is h.ContextTerminalCase.EARLY_STOP_SKIP_GEN
         assert not c2.needs_generation and c2.finish_reason == "stop"
         assert c2.output_token_ids == [2] and c2.completion_tokens == 1
-        assert c2.disaggregated_params.opaque_state is None
-        assert c2.disaggregated_params.ctx_request_id is None
+        assert dp2.opaque_state is None and dp2.ctx_request_id is None
     raw_tail, _ = _signed(tail=64, key=None)
     c3 = dec(fin_cd, raw_signed_handoff=raw_tail)
     dp3 = c3.disaggregated_params
     assert c3.terminal_case is h.ContextTerminalCase.REMOTE_TAIL_NEEDS_GEN and c3.needs_generation
     assert c3.output_token_ids == [] and c3.completion_tokens == 0 and dp3.remote_tail_start == 64
     assert dp3.first_gen_tokens == [] and dp3.draft_tokens == [] and dp3.first_gen_log_probs is None
-
-    u1 = _O.Usage(completion_tokens=1)
-    with pytest.raises(EngineProtocolError):
-        dec(fin_cd, raw_signed_handoff=raw_none, row_tokens=[5])
-    with pytest.raises(EngineProtocolError):
-        dec(fin_cd, raw_signed_handoff=raw_none, usage=u1)
-    with pytest.raises(EngineProtocolError):
-        dec(_C.FINISH_REASON_END_ID, raw_signed_handoff=raw_none, row_tokens=[2])
+    for f_arg, toks_arg, u_arg in (
+        (fin_cd, [5], None),
+        (fin_cd, (), output_pb2.Usage(completion_tokens=1)),
+        (common_pb2.FINISH_REASON_END_ID, [2], None),
+    ):
+        with pytest.raises(EngineProtocolError):
+            dec(f_arg, raw_signed_handoff=raw_none, row_tokens=toks_arg, usage=u_arg)
 
 
 def test_generation_request_roundtrip_and_mirror_conflicts() -> None:
     raw_hmac, _ = _signed(dp_rank=0, key=_KEY, unk_kv=True, unk_out=True)
-    pu = _C.PrefillUsage(prompt_tokens=12, cached_tokens=4)
-    dec = h.decode_context_response
-    p_dp = dec(
-        _C.FINISH_REASON_CONTEXT_DONE, raw_signed_handoff=raw_hmac, prefill_usage=pu
+    pu = common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=4)
+    p_dp = h.decode_context_response(
+        common_pb2.FINISH_REASON_CONTEXT_DONE, raw_signed_handoff=raw_hmac, prefill_usage=pu
     ).disaggregated_params
-    b64 = base64.b64encode(p_dp.opaque_state or b"").decode("utf-8")
-    d_dp = dataclasses.replace(
-        p_dp, request_type="generation_only", opaque_state=base64.b64decode(b64)
-    )
+    raw_b64 = base64.b64decode(base64.b64encode(p_dp.opaque_state or b"").decode("utf-8"))
+    d_dp = dataclasses.replace(p_dp, request_type="generation_only", opaque_state=raw_b64)
     d_req = _req(128, 5)
     d_req.handle = 2
     meta = h.apply_generation_request_disagg(d_req, d_dp, prompt_tail_omitted_tokens=16)
-    assert d_req.phase == _C.PHASE_GENERATION_ONLY
+    assert d_req.phase == common_pb2.PHASE_GENERATION_ONLY
     assert d_req.disagg.request_id == meta.disagg_request_id == (1 << 40) + 77
     assert d_req.disagg.prompt_tail_omitted_tokens == 16 and d_req.stop.max_tokens == 128
     assert d_req.stop.min_tokens == 5 and meta.raw_signed_handoff == raw_hmac
@@ -233,26 +222,23 @@ def test_generation_request_roundtrip_and_mirror_conflicts() -> None:
     )
     assert kv_v.engine_state == _DRAFT_12B and _UNK_99 in d_req.disagg.handoff.handoff_bytes
     assert _UNK_99 in d_req.disagg.handoff.SerializeToString()
-
-    bad_cases: tuple[tuple[str, _DP], ...] = (
+    gf = DisaggScheduleStyle.GENERATION_FIRST
+    bad_cases: tuple[tuple[str, DisaggregatedParams], ...] = (
         ("disagg.request_id", dataclasses.replace(d_dp, disagg_request_id=999)),
         ("disagg.handoff", dataclasses.replace(d_dp, ctx_request_id=999)),
-        ("disagg.schedule_style", dataclasses.replace(d_dp, schedule_style=_SS.GENERATION_FIRST)),
+        ("disagg.schedule_style", dataclasses.replace(d_dp, schedule_style=gf)),
         ("disagg.handoff", dataclasses.replace(d_dp, remote_tail_start=10)),
         ("disagg.handoff", dataclasses.replace(d_dp, opaque_state=b"raw-zmq-state")),
     )
     for exp_f, mut in bad_cases:
         with pytest.raises(EngineValidationError) as exc:
             h.apply_generation_request_disagg(_req(), mut)
-        assert exc.value.code == _C.ERROR_CODE_HANDOFF_INVALID and exc.value.field == exp_f
+        assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID and exc.value.field == exp_f
 
 
 def test_ho15_v12_golden_vectors_and_r1_isolation() -> None:
-    nos, dig, tlv = (
-        h.REQUEST_DIGEST_ALLOWLIST_FIELD_NOS,
-        h.compute_request_digest,
-        h.encode_request_digest_tlv,
-    )
+    nos = h.REQUEST_DIGEST_ALLOWLIST_FIELD_NOS
+    dig, tlv = h.compute_request_digest, h.encode_request_digest_tlv
     assert h.REQUEST_DIGEST_DOMAIN == b"trtllm.engine.v1.RequestDigest\x00"
     assert len(nos) == 40 and 520 not in nos and list(nos) == sorted(nos)
     tv1, tv1_ex = _req(None, toks=(101, 202, 303)), _req(None, toks=(101, 202, 303))
@@ -263,9 +249,8 @@ def test_ho15_v12_golden_vectors_and_r1_isolation() -> None:
     assert dig(tv1_ex) == dig(tv1)
     tv2 = _req(128)
     tv2.sampling.temperature, tv2.sampling.top_p = 0.7, 0.95
-    tv2.sampling.logit_bias.extend(
-        [_R.LogitBias(token_id=42, bias=-1.5), _R.LogitBias(token_id=7, bias=2.0)]
-    )
+    tv2.sampling.logit_bias.add(token_id=42, bias=-1.5)
+    tv2.sampling.logit_bias.add(token_id=7, bias=2.0)
     tv2.output.logprobs, tv2.output.logprob_rank = 5, False
     tv2.guided.choice.choices.extend(["yes", "no"])
     tv2.lora.adapter_id, tv2.lora.path, tv2.kv.cache_salt = 9, "/lora/a", "s1"
@@ -279,22 +264,19 @@ def test_ho15_v12_golden_vectors_and_r1_isolation() -> None:
     assert len({dig(_req(m, 5 if m != 1 else 1)) for m in (None, 1, 128)}) == 3
     p_req, d_req = _req(128, 5), _req(128, 5)
     p_req.handle, d_req.handle = 10, 20
-    h.apply_context_request_disagg(
-        p_req, _DP(request_type="context_only", disagg_request_id=(1 << 40) + 77)
-    )
+    p_params = DisaggregatedParams(request_type="context_only", disagg_request_id=(1 << 40) + 77)
+    h.apply_context_request_disagg(p_req, p_params)
     d_req.streaming, d_req.queue_age_us = True, 5000
-    raw_h, _ = _signed()
-    wrapped = h.wrap_signed_handoff_as_opaque_state(raw_h)
-    h.apply_generation_request_disagg(
-        d_req, _DP(request_type="generation_only", opaque_state=wrapped)
-    )
+    wrapped = h.wrap_signed_handoff_as_opaque_state(_signed()[0])
+    d_params = DisaggregatedParams(request_type="generation_only", opaque_state=wrapped)
+    h.apply_generation_request_disagg(d_req, d_params)
     p_dig = dig(p_req)
     h.verify_request_digest(d_req, p_dig)
     d_req.stop.max_tokens = 1
     with pytest.raises(EngineValidationError) as exc:
         h.verify_request_digest(d_req, p_dig)
-    assert exc.value.code == _C.ERROR_CODE_HANDOFF_INVALID
-    d_exp = _R.Request(handle=99, prompt_tokens=[9, 8, 7, 6])
+    assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+    d_exp = request_pb2.Request(handle=99, prompt_tokens=[9, 8, 7, 6])
     d_exp.stop.end_id, d_exp.stop.max_tokens = 2, 16
     h.verify_request_digest(d_exp, dig(_req(16), expanded_prompt_tokens=[9, 8, 7, 6]))
     with pytest.raises(EngineValidationError):
