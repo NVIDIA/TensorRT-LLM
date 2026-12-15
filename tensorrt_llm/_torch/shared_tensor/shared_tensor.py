@@ -302,8 +302,10 @@ class SharedTensorContainer:
             raise ValueError(f"Failed to deserialize tensor information: {e}")
 
     @staticmethod
-    def dict_to_cpu_handle(tensor_info: Dict[str, Any], *,
-                           on_storage_acquired: Optional[Callable[[], None]] = None) -> Tuple:
+    def dict_to_cpu_handle(
+            tensor_info: Dict[str, Any],
+            *,
+            on_storage_acquired: Optional[Callable[[], None]] = None) -> Tuple:
         """Reconstruct CPU tensor handle from serialized dictionary
 
         This method reconstructs a CPU tensor handle from a previously serialized dictionary
@@ -436,7 +438,8 @@ class SharedTensorContainer:
         return rebuild_method(*self.tensor_handle)
 
     @classmethod
-    def consume_view(cls, info: Dict[str, Any], acquired: Callable[[], None]) -> torch.Tensor:
+    def consume_view(cls, info: Dict[str, Any],
+                     acquired: Callable[[], None]) -> torch.Tensor:
         """Notify the caller when opening this view consumes its exported reference."""
         if info['method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_CPU:
             args = cls.dict_to_cpu_handle(info, on_storage_acquired=acquired)
@@ -458,8 +461,10 @@ class SharedTensorContainer:
                 # Torch owns cache lookup and tensor reconstruction. Track the two
                 # native calls that consume the export on a cache miss or hit.
                 class TrackedStorage(storage_cls):
-                    _new_shared_cuda = staticmethod(partial(consume, storage_cls._new_shared_cuda))
-                    _release_ipc_counter = staticmethod(partial(consume, storage_cls._release_ipc_counter))
+                    _new_shared_cuda = staticmethod(
+                        partial(consume, storage_cls._new_shared_cuda))
+                    _release_ipc_counter = staticmethod(
+                        partial(consume, storage_cls._release_ipc_counter))
 
                 args[4] = TrackedStorage
             return reductions.rebuild_cuda_tensor(*args)
@@ -476,7 +481,8 @@ class SharedTensorContainer:
                 base64.b64decode(tensor_info['ref_counter_handle']),
                 tensor_info['ref_counter_offset'],
                 device=tensor_info['storage_device'])
-        elif tensor_info['method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
+        elif tensor_info[
+                'method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
             cls(tensor_info['method_key'], tensor_info).get_local_view()
         else:
             cls.from_dict(tensor_info).get_local_view()

@@ -14,8 +14,10 @@ import torch
 from torch.multiprocessing import get_sharing_strategy, reductions
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-
-from tensorrt_llm._torch.shared_tensor.shared_tensor import (_LocalTensorStore, _SharedTensorRebuildMethodRegistry)
+from tensorrt_llm._torch.shared_tensor.shared_tensor import (
+    _LocalTensorStore,
+    _SharedTensorRebuildMethodRegistry,
+)
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 
 pytestmark = pytest.mark.cpu_only
@@ -104,6 +106,7 @@ def test_release_cuda_export_does_not_reopen_producer_ipc(monkeypatch):
     )
     assert calls == [((b"counter", 2), {"device": 0})]
 
+
 def test_failed_local_decode_returns_token(monkeypatch):
     output = PipelineOutput(video=torch.ones(1))
     output.to_handle(local=True)
@@ -154,11 +157,22 @@ def test_failed_cpu_view_consumes_filename_once(monkeypatch, before_open):
 
 @pytest.mark.parametrize("stage", ["open_failure", "cache_hit", "cache_miss"])
 def test_cuda_view_failure_consumes_export_once(monkeypatch, stage):
-    info = dict(method_key=_SharedTensorRebuildMethodRegistry.REBUILD_CUDA, tensor_size=[1], tensor_stride=[1],
-                tensor_offset=0, dtype="torch.float32", storage_device=0,
-                storage_handle="YQ==", storage_size_bytes=4, storage_offset_bytes=0,
-                requires_grad=False, ref_counter_handle="Yg==", ref_counter_offset=0,
-                event_handle="", event_sync_required=False)
+    info = dict(
+        method_key=_SharedTensorRebuildMethodRegistry.REBUILD_CUDA,
+        tensor_size=[1],
+        tensor_stride=[1],
+        tensor_offset=0,
+        dtype="torch.float32",
+        storage_device=0,
+        storage_handle="YQ==",
+        storage_size_bytes=4,
+        storage_offset_bytes=0,
+        requires_grad=False,
+        ref_counter_handle="Yg==",
+        ref_counter_offset=0,
+        event_handle="",
+        event_sync_required=False,
+    )
     output = PipelineOutput(video=info)
     storage = torch.UntypedStorage(4)
     ownership = []
@@ -174,19 +188,27 @@ def test_cuda_view_failure_consumes_export_once(monkeypatch, stage):
 
     monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: None)
     monkeypatch.setattr(reductions, "shared_cache", {})
-    monkeypatch.setattr(reductions, "storage_from_cache",
-                        lambda *args: storage if stage == "cache_hit" else None)
+    monkeypatch.setattr(
+        reductions, "storage_from_cache", lambda *args: storage if stage == "cache_hit" else None
+    )
     monkeypatch.setattr(torch.storage.TypedStorage, "_new_shared_cuda", open_storage)
-    monkeypatch.setattr(torch.storage.TypedStorage, "_release_ipc_counter",
-                        lambda *args, **kwargs: ownership.append("cache_hit"))
-    monkeypatch.setattr(torch.UntypedStorage, "_release_ipc_counter",
-                        lambda *args, **kwargs: ownership.append("rollback"))
+    monkeypatch.setattr(
+        torch.storage.TypedStorage,
+        "_release_ipc_counter",
+        lambda *args, **kwargs: ownership.append("cache_hit"),
+    )
+    monkeypatch.setattr(
+        torch.UntypedStorage,
+        "_release_ipc_counter",
+        lambda *args, **kwargs: ownership.append("rollback"),
+    )
     monkeypatch.setattr(torch._utils, "_rebuild_tensor", fail_view)
     with pytest.raises(RuntimeError, match="open|view"):
         output.to_tensor()
     output.release_handles()
-    assert ownership == [{"open_failure": "rollback", "cache_hit": "cache_hit",
-                          "cache_miss": "acquired"}[stage]]
+    assert ownership == [
+        {"open_failure": "rollback", "cache_hit": "cache_hit", "cache_miss": "acquired"}[stage]
+    ]
 
 
 def test_unreachable_cpu_storage_preserves_open_error(monkeypatch, caplog):
