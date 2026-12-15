@@ -32,8 +32,10 @@ _TV3_SHA = "285a3e3a1d50ad8f2ceb31c1322e8453369e9d10267ff2e744077011b069e94b"
 _SIGNED_MAC = "8c5a66182ae6b6b7173cf9410263ffc1805f9e548b18b76862cdf7bd4f984b22"
 
 
-def _req(*, max_t: int | None = 128, min_t: int | None = None, handle: int = 1) -> _R.Request:
-    req = _R.Request(handle=handle, prompt_tokens=[1, 2, 3, 4])
+def _req(
+    max_t: int | None = 128, min_t: int | None = None, toks: tuple[int, ...] = (1, 2, 3, 4)
+) -> _R.Request:
+    req = _R.Request(handle=1, prompt_tokens=list(toks))
     req.stop.end_id = 2
     if max_t is not None:
         req.stop.max_tokens = max_t
@@ -157,7 +159,6 @@ def test_context_request_validation_edges() -> None:
 def test_context_response_three_terminal_cases() -> None:
     kv_g = _D.KvHandoff.FromString(bytes.fromhex("09010000000000000012066374782d3031"))
     assert wire_codec.sign_handoff(kv_g, key=_KEY, key_id="k2026-01").mac.hex() == _SIGNED_MAC
-
     raw_hmac, kv_b = _signed(dp_rank=0, unk_out=True)
     tk = [_D.TopLogprob(token_id=55, logprob=-0.25), _D.TopLogprob(token_id=9, logprob=-1.5)]
     kv_b.first_gen_logprobs.append(
@@ -168,11 +169,8 @@ def test_context_response_three_terminal_cases() -> None:
     pu = _C.PrefillUsage(prompt_tokens=4, cached_tokens=1)
     fi = _O.FinalInfo(usage=_O.Usage(prompt_tokens=4, completion_tokens=0), prefill_usage=pu)
     sh_rich = wire_codec.sign_handoff(kv_b, key=_KEY, key_id="k2026-01")
-    extra, fin_cd, dec = (
-        _O.RowExtra(handoff=sh_rich, final_info=fi),
-        _C.FINISH_REASON_CONTEXT_DONE,
-        h.decode_context_response,
-    )
+    extra = _O.RowExtra(handoff=sh_rich, final_info=fi)
+    fin_cd, dec = _C.FINISH_REASON_CONTEXT_DONE, h.decode_context_response
     c1 = dec(fin_cd, raw_signed_handoff=raw_hmac, row_extra=extra, prefer_torch=False)
     dp1 = c1.disaggregated_params
     assert c1.terminal_case is h.ContextTerminalCase.CONTEXT_DONE and c1.needs_generation
@@ -182,14 +180,12 @@ def test_context_response_three_terminal_cases() -> None:
     assert dp1.first_gen_tokens == [55] and dp1.draft_tokens == [56, 57]
     assert dp1.ctx_usage == h.decode_prefill_usage(pu)
     assert h.unwrap_signed_handoff_from_opaque_state(dp1.opaque_state) == raw_hmac
-
     dp_r = dec(fin_cd, row_extra=extra, prefer_torch=False).disaggregated_params
     assert dp_r.first_gen_log_probs is not None and 55 in dp_r.first_gen_log_probs[0]
     assert dp_r.first_gen_logits is not None
     raw_none, _ = _signed(dp_rank=None, cid=None, key=None)
     dp_n = dec(fin_cd, raw_signed_handoff=raw_none).disaggregated_params
     assert dp_n.ctx_dp_rank is None and dp_n.ctx_request_id == dp_n.disagg_request_id
-
     for fin in (_C.FINISH_REASON_END_ID, _C.FINISH_REASON_STOP_SEQUENCE):
         c2 = dec(fin, row_tokens=[2])
         assert c2.terminal_case is h.ContextTerminalCase.EARLY_STOP_SKIP_GEN
@@ -197,7 +193,6 @@ def test_context_response_three_terminal_cases() -> None:
         assert c2.output_token_ids == [2] and c2.completion_tokens == 1
         assert c2.disaggregated_params.opaque_state is None
         assert c2.disaggregated_params.ctx_request_id is None
-
     raw_tail, _ = _signed(tail=64, key=None)
     c3 = dec(fin_cd, raw_signed_handoff=raw_tail)
     dp3 = c3.disaggregated_params
@@ -225,7 +220,8 @@ def test_generation_request_roundtrip_and_mirror_conflicts() -> None:
     d_dp = dataclasses.replace(
         p_dp, request_type="generation_only", opaque_state=base64.b64decode(b64)
     )
-    d_req = _req(max_t=128, min_t=5, handle=2)
+    d_req = _req(128, 5)
+    d_req.handle = 2
     meta = h.apply_generation_request_disagg(d_req, d_dp, prompt_tail_omitted_tokens=16)
     assert d_req.phase == _C.PHASE_GENERATION_ONLY
     assert d_req.disagg.request_id == meta.disagg_request_id == (1 << 40) + 77
@@ -259,50 +255,48 @@ def test_ho15_v12_golden_vectors_and_r1_isolation() -> None:
     )
     assert h.REQUEST_DIGEST_DOMAIN == b"trtllm.engine.v1.RequestDigest\x00"
     assert len(nos) == 40 and 520 not in nos and list(nos) == sorted(nos)
-
-    tv1, tv1_ex = _req(max_t=None), _req(max_t=None)
+    tv1, tv1_ex = _req(None, toks=(101, 202, 303)), _req(None, toks=(101, 202, 303))
     assert len(tlv(tv1)) == 185 and dig(tv1).hex() == _TV1_SHA
     tv1_ex.sampling.num_sequences, tv1_ex.sampling.beam_width = 1, 1
     tv1_ex.stop.ignore_eos, tv1_ex.output.logprob_rank = False, True
     tv1_ex.output.tensors.generation_logits, tv1_ex.output.tensors.routed_experts = False, False
     assert dig(tv1_ex) == dig(tv1)
-
-    tv2 = _req(max_t=128)
+    tv2 = _req(128)
     tv2.sampling.temperature, tv2.sampling.top_p = 0.7, 0.95
-    lb = [_R.LogitBias(token_id=42, bias=-1.5), _R.LogitBias(token_id=7, bias=2.0)]
-    tv2.sampling.logit_bias.extend(lb)
+    tv2.sampling.logit_bias.extend(
+        [_R.LogitBias(token_id=42, bias=-1.5), _R.LogitBias(token_id=7, bias=2.0)]
+    )
     tv2.output.logprobs, tv2.output.logprob_rank = 5, False
     tv2.guided.choice.choices.extend(["yes", "no"])
     tv2.lora.adapter_id, tv2.lora.path, tv2.kv.cache_salt = 9, "/lora/a", "s1"
     assert len(tlv(tv2)) == 272 and dig(tv2).hex() == _TV2_SHA
-
-    tv3 = _req(max_t=None)
+    tv3 = _req(None)
     tv3.guided.json_object = True
     assert len(tlv(tv3)) == 194 and dig(tv3).hex() == _TV3_SHA
-    r0, rn0 = _req(max_t=None), _req(max_t=None)
+    r0, rn0 = _req(None), _req(None)
     r0.sampling.temperature, rn0.sampling.temperature = 0.0, math.copysign(0.0, -1.0)
     assert dig(r0) == dig(rn0)
-
-    assert len({dig(_req(max_t=m, min_t=5 if m != 1 else 1)) for m in (None, 1, 128)}) == 3
-    p_req, d_req = _req(max_t=128, min_t=5, handle=10), _req(max_t=128, min_t=5, handle=20)
-    p_dp = _DP(request_type="context_only", disagg_request_id=(1 << 40) + 77)
-    h.apply_context_request_disagg(p_req, p_dp)
+    assert len({dig(_req(m, 5 if m != 1 else 1)) for m in (None, 1, 128)}) == 3
+    p_req, d_req = _req(128, 5), _req(128, 5)
+    p_req.handle, d_req.handle = 10, 20
+    h.apply_context_request_disagg(
+        p_req, _DP(request_type="context_only", disagg_request_id=(1 << 40) + 77)
+    )
     d_req.streaming, d_req.queue_age_us = True, 5000
     raw_h, _ = _signed()
-    d_dp = _DP(
-        request_type="generation_only", opaque_state=h.wrap_signed_handoff_as_opaque_state(raw_h)
+    wrapped = h.wrap_signed_handoff_as_opaque_state(raw_h)
+    h.apply_generation_request_disagg(
+        d_req, _DP(request_type="generation_only", opaque_state=wrapped)
     )
-    h.apply_generation_request_disagg(d_req, d_dp)
     p_dig = dig(p_req)
     h.verify_request_digest(d_req, p_dig)
     d_req.stop.max_tokens = 1
     with pytest.raises(EngineValidationError) as exc:
         h.verify_request_digest(d_req, p_dig)
     assert exc.value.code == _C.ERROR_CODE_HANDOFF_INVALID
-
     d_exp = _R.Request(handle=99, prompt_tokens=[9, 8, 7, 6])
     d_exp.stop.end_id, d_exp.stop.max_tokens = 2, 16
-    h.verify_request_digest(d_exp, dig(_req(max_t=16), expanded_prompt_tokens=[9, 8, 7, 6]))
+    h.verify_request_digest(d_exp, dig(_req(16), expanded_prompt_tokens=[9, 8, 7, 6]))
     with pytest.raises(EngineValidationError):
         h.verify_request_digest(d_exp, b"short")
     with pytest.raises(EngineValidationError):

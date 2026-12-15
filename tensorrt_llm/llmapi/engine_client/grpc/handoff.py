@@ -32,16 +32,20 @@ _ALLOW_STR = (
 )
 REQUEST_DIGEST_ALLOWLIST_FIELD_NOS: tuple[int, ...] = tuple(int(n) for n in _ALLOW_STR.split())
 _REQ_TYPE_TO_PHASE: dict[str, int] = {
-    "context_and_generation": 1,
-    "context_only": 2,
-    "generation_only": 3,
+    "context_and_generation": int(_C.PHASE_AGGREGATED),
+    "context_only": int(_C.PHASE_CONTEXT_ONLY),
+    "generation_only": int(_C.PHASE_GENERATION_ONLY),
 }
-NATIVE_SCHEDULE_STYLE_TO_PROTO: dict[int, int] = {0: 1, 1: 2}
+NATIVE_SCHEDULE_STYLE_TO_PROTO: dict[int, int] = {
+    int(DisaggScheduleStyle.CONTEXT_FIRST): int(_C.SCHEDULE_STYLE_CONTEXT_FIRST),
+    int(DisaggScheduleStyle.GENERATION_FIRST): int(_C.SCHEDULE_STYLE_GENERATION_FIRST),
+}
 PROTO_SCHEDULE_STYLE_TO_NATIVE: dict[int, DisaggScheduleStyle] = {
-    1: DisaggScheduleStyle.CONTEXT_FIRST,
-    2: DisaggScheduleStyle.GENERATION_FIRST,
+    v: DisaggScheduleStyle(k) for k, v in NATIVE_SCHEDULE_STYLE_TO_PROTO.items()
 }
-_STYLE_NAMES: dict[str, int] = {"context_first": 1, "generation_first": 2}
+_STYLE_NAMES: dict[str, int] = {
+    s.name.lower(): p for p, s in PROTO_SCHEDULE_STYLE_TO_NATIVE.items()
+}
 _UNSUPPORTED_FIELDS: tuple[str, ...] = tuple(
     "multimodal_embedding_handles multimodal_hashes mrope_position_ids_handle "
     "mrope_position_deltas_handle multimodal_input_layout prompt_embeds".split()
@@ -266,12 +270,13 @@ def decode_context_response(
         raise EngineProtocolError(f"Unsupported row_extra type: {type(row_extra).__name__}")
     if extra is not None and extra.HasField("final_info"):
         fi = extra.final_info
-        prefill_usage = prefill_usage or (
-            fi.prefill_usage if fi.HasField("prefill_usage") else None
-        )
+        if prefill_usage is None and fi.HasField("prefill_usage"):
+            prefill_usage = fi.prefill_usage
         usage = usage or (fi.usage if fi.HasField("usage") else None)
-    ctx_usage = decode_prefill_usage(prefill_usage) if prefill_usage is not None else None
-    tc_enum = ContextTerminalCase
+    ctx_usage, tc_enum = (
+        decode_prefill_usage(prefill_usage) if prefill_usage is not None else None,
+        ContextTerminalCase,
+    )
     if fin in (_C.FINISH_REASON_END_ID, _C.FINISH_REASON_STOP_SEQUENCE):
         if raw_signed_handoff is not None or (extra is not None and extra.HasField("handoff")):
             raise EngineProtocolError("Early-stop context row must not carry a SignedHandoff.")
