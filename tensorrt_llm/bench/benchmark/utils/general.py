@@ -10,8 +10,11 @@ from typing import Dict, List, Union
 import yaml
 
 from tensorrt_llm._errors import ConfigInputError
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_hybrid_linear,
-                                                         load_pretrained_config)
+from tensorrt_llm._torch.models.modeling_utils import \
+    resolve_recurrent_kv_cache_manager_cls
+from tensorrt_llm._torch.pyexecutor.config_utils import (
+    allow_long_max_model_len, infer_max_seq_len_from_config, is_hybrid_linear,
+    load_pretrained_config)
 from tensorrt_llm._torch.pyexecutor.model_loader import \
     validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
@@ -70,17 +73,33 @@ def _tuning_model_configs(model: str, model_path: Union[Path, None],
     return model_config, load_runtime_model_config(checkpoint)
 
 
+def _is_hybrid_recurrent_model(pretrained_config) -> bool:
+    """Whether the runtime builds a hybrid recurrent cache manager for a config.
+
+    Mirrors ``get_kv_cache_manager_cls``: the model class declares the
+    manager, which also covers VLM wrappers such as the composite Qwen3.5
+    config, and ``is_hybrid_linear`` covers families with no built-in class
+    to declare one.
+    """
+    return (resolve_recurrent_kv_cache_manager_cls(pretrained_config)
+            is not None or is_hybrid_linear(pretrained_config))
+
+
 def _default_avg_seq_len(
         kv_cache_config: dict, llm_args_dict: dict, params: dict,
         dataset_metadata: DatasetMetadata, checkpoint: str,
         checkpoint_format: Union[str, None]) -> Union[int, None]:
-    """Return the dataset's average ISL plus OSL for a hybrid linear model.
+    """Return the dataset's average sequence length for a hybrid model.
 
     Hybrid Mamba and linear-attention models size their KV cache manager v2
-    pools from ``kv_cache_config.avg_seq_len``. The value is taken from the
-    dataset only when the user configures neither ``avg_seq_len`` nor
-    ``pool_ratio``, and it is capped at any user-provided ``max_seq_len``.
-    Mistral-native checkpoints hold no hybrid linear model and get no default.
+    pools from ``kv_cache_config.avg_seq_len``. The value is the dataset's
+    average sequence length, the ISL plus every turn's OSL, and it is taken
+    only when the user configures neither ``avg_seq_len`` nor
+    ``pool_ratio``. It is capped at the ``max_seq_len`` in effect (the CLI
+    value, else the YAML value) and at the model's context length, to which
+    the runtime clamps ``max_seq_len``. Mistral-native checkpoints hold no
+    hybrid model, and multimodal datasets have no known input lengths, so
+    neither gets a default.
 
     Returns:
         The default ``avg_seq_len``, or None when no default applies.
@@ -91,17 +110,32 @@ def _default_avg_seq_len(
     if checkpoint_format in (CheckpointFormat.MISTRAL,
                              CheckpointFormat.MISTRAL_LARGE_3):
         return None
-    avg_seq_len = dataset_metadata.avg_isl + dataset_metadata.avg_osl
+    avg_seq_len = dataset_metadata.avg_sequence_length
     if avg_seq_len < 1:
         return None
     pretrained_config = load_pretrained_config(checkpoint,
                                                trust_remote_code=True)
-    if not is_hybrid_linear(pretrained_config):
+    if not _is_hybrid_recurrent_model(pretrained_config):
         return None
-    for max_seq_len in (params.get("max_seq_len"),
-                        llm_args_dict.get("max_seq_len")):
-        if max_seq_len is not None:
-            avg_seq_len = min(avg_seq_len, int(max_seq_len))
+    if params.get("modality") is not None:
+        logger.info(
+            "Leaving kv_cache_config.avg_seq_len to the runtime: the input "
+            "lengths of a multimodal dataset are not known before the run.")
+        return None
+    caps = []
+    max_seq_len = params.get("max_seq_len")
+    if max_seq_len is None:
+        max_seq_len = llm_args_dict.get("max_seq_len")
+    if max_seq_len is not None:
+        caps.append(("max_seq_len", int(max_seq_len)))
+    if not allow_long_max_model_len():
+        caps.append(("the model's context length",
+                     infer_max_seq_len_from_config(pretrained_config)))
+    for name, cap in caps:
+        if avg_seq_len > cap:
+            logger.info(f"Capping the default kv_cache_config.avg_seq_len "
+                        f"from {avg_seq_len} to {name}, {cap}.")
+            avg_seq_len = cap
     return avg_seq_len
 
 
@@ -229,8 +263,8 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
     if avg_seq_len is not None:
         kv_cache_config["avg_seq_len"] = avg_seq_len
         logger.info(
-            f"Setting kv_cache_config.avg_seq_len to {avg_seq_len}, the "
-            "dataset's average ISL plus average OSL.")
+            f"Setting kv_cache_config.avg_seq_len to {avg_seq_len}, from the "
+            "dataset's average sequence length (ISL plus every turn's OSL).")
 
     pyt_options = {
         "cuda_graph_config": cuda_graph_config,
