@@ -107,12 +107,13 @@ def test_facade_names_visual_gen_only_as_strings() -> None:
     tree = ast.parse(Path(facade.__file__).read_text())
     problems = []
     for node in ast.walk(tree):
-        modules = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             resolved = _resolve(node, _FACADE_MODULE)
             modules = [resolved] + [f"{resolved}.{alias.name}" for alias in node.names]
+        else:
+            continue
         for module in modules:
             if _under_visual_gen(module):
                 problems.append(

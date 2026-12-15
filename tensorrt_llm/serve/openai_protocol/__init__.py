@@ -346,7 +346,14 @@ def __getattr__(name):
     module_name = _NAME_TO_MODULE.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(importlib.import_module(module_name), name)
+    try:
+        module = importlib.import_module(module_name)
+    except AttributeError as e:
+        raise ImportError(
+            f"cannot import {name!r} from {__name__!r}: importing {module_name} raised {e!r}",
+            name=__name__,
+        ) from e
+    value = getattr(module, name)
     globals()[name] = value  # cache: later access skips __getattr__
     return value
 
