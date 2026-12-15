@@ -211,6 +211,8 @@ from .symm_mem_pool import (
     DEFAULT_TIMEOUT_MS,
     SymmMemAllocationError,
     SymmMemPool,
+    _symm_backend_reasons,
+    _symm_mem,
     probe_symmetric_memory,
 )
 
@@ -260,9 +262,43 @@ def _fabric_domain(device: torch.device, uuid: str) -> tuple[str, str]:
             return "", f"the GPU's fabric registration failed (status {info.status})"
         if not any(info.clusterUuid):
             return "", "the GPU is in no fabric cluster"
+        reason = _fabric_export_reason(device)
+        if reason:
+            return "", reason
         return f"{bytes(info.clusterUuid).hex()}/{info.cliqueId}", ""
     except Exception as exc:  # noqa: BLE001 - includes pynvml.NVMLError; all ranks agree on it
         return "", f"cannot query the GPU fabric: {type(exc).__name__}: {exc}"
+
+
+def _fabric_export_reason(device: torch.device) -> str:
+    """Why this process cannot export symmetric memory as a CUDA fabric handle; empty if it can.
+
+    A process without an IMEX channel gets POSIX file-descriptor memory from torch's allocator
+    even on a fabric-registered GPU, and its rendezvous passes those descriptors over host-local
+    sockets: across hosts it would block instead of failing. Allocates one small local block;
+    no rendezvous.
+    """
+    reasons = _symm_backend_reasons(device)
+    if reasons:
+        return reasons[0]
+    block = _symm_mem().empty(1, dtype=torch.uint8, device=device)
+    err, handle = cu.cuMemRetainAllocationHandle(block.data_ptr())
+    if int(err) != 0:
+        return f"cannot retain the symmetric-memory allocation ({err})"
+    try:
+        err, _ = cu.cuMemExportToShareableHandle(
+            handle, cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
+        )
+    finally:
+        (released,) = cu.cuMemRelease(handle)
+    if int(err) != 0:
+        return (
+            f"symmetric memory cannot be exported as a CUDA fabric handle ({err}); "
+            "the process may lack an IMEX channel"
+        )
+    if int(released) != 0:
+        return f"cannot release the retained symmetric-memory handle ({released})"
+    return ""
 
 
 # The slot is carved in quarters: three for Q, K and V, one for the output.

@@ -45,6 +45,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.ulysses_qk
     ulysses_qkv_all_to_all,
 )
 from tensorrt_llm._torch.visual_gen.parallel import _ulysses_peer_write_kernels as kernels
+from tensorrt_llm._torch.visual_gen.parallel import symm_mem_pool
 from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_write_module
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
 from tensorrt_llm.logger import logger
@@ -853,8 +854,15 @@ def _fake_fabric(
     status=0,
     cluster=_CLUSTER,
     error: Exception | None = None,
+    backend="CUDA",
+    retain=0,
+    export=0,
+    release=0,
 ) -> list[object]:
-    """Stand in the CUDA driver and NVML that ``_fabric_domain`` queries; returns the NVML calls."""
+    """Stand in the CUDA driver, NVML and symmetric memory that ``_fabric_domain`` queries.
+
+    Returns the NVML and allocation-handle calls, in order.
+    """
     calls: list[object] = []
 
     def fabric_info(handle, ref) -> None:
@@ -869,6 +877,18 @@ def _fake_fabric(
         cuDeviceGet=lambda index: (0, index),
         cuDeviceGetAttribute=lambda attribute, device: (0, supported),
         CUdevice_attribute=SimpleNamespace(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED=0),
+        CUmemAllocationHandleType=SimpleNamespace(CU_MEM_HANDLE_TYPE_FABRIC="fabric"),
+        cuMemRetainAllocationHandle=lambda pointer: (
+            calls.append("retain") or (retain, "allocation")
+        ),
+        cuMemExportToShareableHandle=lambda handle, kind, flags: (
+            calls.append(("export", handle, kind)) or (export, b"")
+        ),
+        cuMemRelease=lambda handle: calls.append(("release", handle)) or (release,),
+    )
+    symm = SimpleNamespace(
+        get_backend=lambda device: backend,
+        empty=lambda size, dtype, device: torch.empty(size, dtype=dtype),
     )
     nvml = SimpleNamespace(
         nvmlInit=lambda: calls.append("init"),
@@ -881,13 +901,19 @@ def _fake_fabric(
     )
     monkeypatch.setattr(peer_write_module, "cu", driver)
     monkeypatch.setattr(peer_write_module, "pynvml", nvml)
+    monkeypatch.setattr(peer_write_module, "_symm_mem", lambda: symm)
+    monkeypatch.setattr(symm_mem_pool, "_symm_mem", lambda: symm)
     return calls
 
 
+_NVML_CALLS = ["init", b"GPU-abc", "shutdown"]
+_EXPORT_CALLS = [("export", "allocation", "fabric"), ("release", "allocation")]
+
+
 @pytest.mark.parametrize(
-    ("fabric", "domain", "reason", "nvml_calls"),
+    ("fabric", "domain", "reason", "calls"),
     [
-        ({}, f"{_CLUSTER.hex()}/7", "", ["init", b"GPU-abc", "shutdown"]),
+        ({}, f"{_CLUSTER.hex()}/7", "", [*_NVML_CALLS, "retain", *_EXPORT_CALLS]),
         ({"init": 100}, "", "cuInit failed (100)", []),
         ({"supported": 0}, "", "the GPU does not support CUDA fabric handles", []),
         (
@@ -914,6 +940,33 @@ def _fake_fabric(
             "cannot query the GPU fabric: RuntimeError: no fabric manager",
             ["init", b"GPU-abc", "shutdown"],
         ),
+        (
+            {"backend": "NVSHMEM"},
+            "",
+            "torch's symmetric-memory backend for cuda devices is 'NVSHMEM'; the pool's signal "
+            "channels need the default 'CUDA' backend (one flag per channel and rank on each "
+            "block's own pad)",
+            _NVML_CALLS,
+        ),
+        (
+            {"retain": 1},
+            "",
+            "cannot retain the symmetric-memory allocation (1)",
+            [*_NVML_CALLS, "retain"],
+        ),
+        (
+            {"export": 1},
+            "",
+            "symmetric memory cannot be exported as a CUDA fabric handle (1); the process may "
+            "lack an IMEX channel",
+            [*_NVML_CALLS, "retain", *_EXPORT_CALLS],
+        ),
+        (
+            {"release": 1},
+            "",
+            "cannot release the retained symmetric-memory handle (1)",
+            [*_NVML_CALLS, "retain", *_EXPORT_CALLS],
+        ),
     ],
     ids=[
         "domain",
@@ -923,15 +976,23 @@ def _fake_fabric(
         "failed",
         "no-cluster",
         "raises",
+        "not-cuda-backend",
+        "no-retain",
+        "no-fabric-export",
+        "no-release",
     ],
 )
 def test_fabric_domain_reads_the_driver_and_nvml(
-    monkeypatch, fabric: dict, domain: str, reason: str, nvml_calls: list
+    monkeypatch, fabric: dict, domain: str, reason: str, calls: list
 ) -> None:
-    """Every outcome of the fabric query, and NVML shut down again whenever it was started."""
-    calls = _fake_fabric(monkeypatch, **fabric)
+    """Every outcome of the fabric query, with NVML shut down and a retained handle released.
+
+    A process that cannot export its symmetric memory as a fabric handle (no IMEX channel) has
+    no domain: its rendezvous would pass file descriptors only within a host and hang.
+    """
+    made = _fake_fabric(monkeypatch, **fabric)
     assert peer_write_module._fabric_domain(torch.device("cuda", 0), "abc") == (domain, reason)
-    assert calls == nvml_calls
+    assert made == calls
 
 
 def test_prepare_declines_by_rule() -> None:
