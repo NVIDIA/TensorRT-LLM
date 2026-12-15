@@ -25,9 +25,57 @@ from cbts import blocks as block_utils
 from cbts.command import main as main_module
 from cbts.coverage import tier
 from cbts.coverage.selection import selector
-from cbts.rules.base import PRInputs
+from cbts.rules.base import PRInputs, RuleResult
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize("tier1_mode", ["filtered", "whole_stage"])
+def test_dedup_only_removes_tier2_only_hits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tier1_mode: str
+) -> None:
+    name = "H100-PyTorch-1"
+    family = "H100-PyTorch"
+    tier1, a, b = [f"test_x.py::test_{suffix}" for suffix in ["aaa_tier1", "a", "b"]]
+    entries = {tier1, a, b}
+    cov = selector.CoverageResult(
+        ok=True,
+        reason="",
+        impacted={family: entries},
+        skippable={family: set()},
+        changed_function_tests={
+            ("tensorrt_llm/example.py", "load"): {f"{name}/{entry}" for entry in entries}
+        },
+    )
+    monkeypatch.setattr(
+        tier,
+        "CoverageSelector",
+        lambda *args, **kwargs: SimpleNamespace(
+            decide=lambda *args, **kwargs: cov,
+            untrusted_families=lambda: set(),
+        ),
+    )
+    rule = RuleResult(
+        handled_files={"tests/unittest/test_x.py"},
+        affected_stages={name},
+        scope="testsonly",
+        reason="explicit Tier-1 selection",
+        block_filters={("gpu", 0): {tier1: {tier1}}} if tier1_mode == "filtered" else {},
+    )
+    result, _ = tier.apply_coverage_tier(
+        PRInputs(["tensorrt_llm/example.py", "tests/unittest/test_x.py"], {}),
+        [(None, rule)],
+        rule.handled_files,
+        {name: block_utils.Stage(name, "gpu", "x86", 1, 1)},
+        SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [tier1, b, a])]),
+        tmp_path,
+        SimpleNamespace(known_by_family=lambda: {family: entries}),
+    )
+    assert result is not None
+    assert result.removed == ({("gpu", 0): {b}} if tier1_mode == "filtered" else {})
+    assert result.detail["dedup"]["removed_cases"] == (1 if tier1_mode == "filtered" else 0)
+    if tier1_mode == "filtered":
+        assert result.detail["dedup"]["groups"][0]["representatives"] == [a]
 
 
 def test_single_node_multi_gpu_selection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

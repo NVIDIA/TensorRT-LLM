@@ -36,6 +36,7 @@ from cbts.blocks import (
     find_context_files,
     write_context_file,
 )
+from cbts.coverage.selection.dedup import deduplicate_gpu_entries
 from cbts.coverage.selection.selector import (  # noqa: F401
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
@@ -112,6 +113,7 @@ def _build_narrowing(
     rule_block_filters: dict[tuple[str, int], dict[str, set[str]]],
     known: dict[str, set[str]],
     untrusted: set[str],
+    tier2_entries: dict[tuple[str, int], set[str]] | None = None,
 ) -> tuple[dict[tuple[str, int], set[str]], set[str], Counter]:
     """Classify every candidate entry; return (removed per block, emptied stages, must-run tally)."""
     # Dropping always-run families here keeps every block they serve out of pruning.
@@ -147,6 +149,8 @@ def _build_narrowing(
                 rm.add(entry)
             else:
                 must_run[reason] += 1
+                if reason == _R_IMPACTED and tier2_entries is not None:
+                    tier2_entries.setdefault(key, set()).add(entry)
         if rm:
             removed[key] = rm
 
@@ -232,9 +236,36 @@ def apply_coverage_tier(
 
     known = db.known_by_family()
     untrusted = selector.untrusted_families()
+    tier2_entries: dict[tuple[str, int], set[str]] = {}
     removed, dropped, must_run_reasons = _build_narrowing(
-        cov, stages, yaml_index, rule_block_filters, known, untrusted
+        cov, stages, yaml_index, rule_block_filters, known, untrusted, tier2_entries
     )
+    # A Tier-1 stage selection without block filters keeps its entire test list.
+    # Do not count any overlapping coverage hits as Tier-2-only candidates.
+    for block in yaml_index.blocks:
+        key = (block.yaml_stem, block.block_index)
+        for _, rule in pairs:
+            if key in rule.block_filters:
+                selected = _rule_kept_entries(block, rule.block_filters[key]) or set(block.tests)
+                tier2_entries.get(key, set()).difference_update(selected)
+            elif not rule.block_filters and any(
+                stage.name in rule.affected_stages
+                and stage.yaml_stem == block.yaml_stem
+                and block_matches_stage(block, stage)
+                for stage in stages.values()
+            ):
+                tier2_entries.pop(key, None)
+    dedup = deduplicate_gpu_entries(
+        cov.changed_function_tests,
+        stages,
+        yaml_index,
+        removed,
+        tier2_entries,
+        untrusted,
+    )
+    n_deduplicated = int(dedup["removed_cases"])
+    if n_deduplicated:
+        must_run_reasons[_R_IMPACTED] -= n_deduplicated
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -242,7 +273,8 @@ def apply_coverage_tier(
         reason = (
             f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted forced-run; "
-            f"removed {n_removed} case(s), dropped {len(dropped)} single-node stage(s){nd}"
+            f"removed {n_removed} case(s) ({n_deduplicated} GPU duplicates), "
+            f"dropped {len(dropped)} single-node stage(s){nd}"
         )
     else:
         reason = (
@@ -262,6 +294,7 @@ def apply_coverage_tier(
             "impacted": n_impacted,
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
+            "dedup": dedup,
             "dropped_stages": len(dropped),
             "outcome": "narrowed" if narrowed else "nothing_removable",
             "no_data_policy": no_data_policy,
