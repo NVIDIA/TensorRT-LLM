@@ -177,10 +177,10 @@ def _accept_pending(manager, active, pending):
         _accept(manager, requests, [pending.pop(r.py_request_id) for r in requests])
 
 
-def _prepare(metadata, batch, starts):
+def _prepare(metadata, batch, starts, width=DRAFT_LEN + 1):
     metadata.request_ids = [request.py_request_id for request in batch]
     metadata.num_contexts = 0
-    metadata.seq_lens = torch.full((len(batch),), DRAFT_LEN + 1, dtype=torch.int32)
+    metadata.seq_lens = torch.full((len(batch),), width, dtype=torch.int32)
     metadata.prompt_lens = [request.py_prompt_len for request in batch]
     metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=starts)
     metadata.prepare()
@@ -716,6 +716,187 @@ def test_steady_spec_steps_match_full_prepare(monkeypatch, scratch, seed, block)
     finally:
         for request in active:
             manager.free_resources(request)
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_shared_block_offsets_exclude_draft_and_invalidate_direct_writes() -> None:
+    manager = _manager(False, True, False, draft_stages=3)
+    try:
+        _admit(manager, 1, 7 * BLOCK)
+        _admit(manager, 2, BLOCK)
+        eager = _metadata(manager)
+        offsets = eager.kv_cache_block_offsets
+        assert offsets is not None
+        assert offsets is eager.create_cuda_graph_metadata(1).kv_cache_block_offsets
+        assert offsets.shape == (4, MAX_BATCH, 1, manager.max_blocks_per_seq)
+        assert offsets.data_ptr() == manager._device_batch_page_tables.data_ptr()
+        assert offsets.stride(0) == manager._device_batch_page_tables.stride(0)
+        draft = manager.draft_page_table()
+        assert draft is not None
+        manager.copy_batch_block_offsets(offsets, [1], 1, 0, 1)
+        original = offsets.clone()
+        draft_before = draft.clone()
+        offsets.fill_(BAD_PAGE_INDEX)
+        assert torch.equal(draft, draft_before)
+        offsets.copy_(original)
+        assert manager._swa_table_live[0] == manager._block_offsets_live.get(offsets)[0]
+        manager.compute_batch_page_tables([2], 0)
+        assert manager._block_offsets_live.get(offsets) is None
+        assert torch.all(offsets[:, 0, :, 2:] == BAD_PAGE_INDEX)
+        manager.copy_batch_block_offsets(offsets, [1], 1, 0, 1)
+        assert torch.equal(offsets, original)
+        # Writing the long request into physical row 1 must update that row's bound.
+        manager.copy_batch_block_offsets(offsets[:, 1:2], [1], 1, 0, 1)
+        manager.compute_batch_page_tables([2, 2], 0)
+        assert torch.equal(offsets[:, 0], offsets[:, 1])
+        manager.copy_batch_block_offsets(offsets, [2], 1, 0, 1)
+        manager.compute_batch_page_tables([2], 0, swa_out=offsets[:, :1, 0, 4:6])
+        assert manager._block_offsets_live.get(offsets) is None
+        manager.compute_batch_page_tables([2], 0)
+        assert torch.all(offsets[:, 0, :, 4:] == BAD_PAGE_INDEX)
+        manager.copy_batch_block_offsets(offsets, [1], 1, 0, 1)
+        with manager._write_swa_page_tables((offsets[0, :1, 0],)):
+            offsets[0, 0, 0, -1] = 42
+        assert manager._block_offsets_live.get(offsets) is None
+        manager.compute_batch_page_tables([2], 0)
+        assert offsets[0, 0, 0, -1].item() == BAD_PAGE_INDEX
+    finally:
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_decode_buckets_share_arenas_and_replay_exactly() -> None:
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+
+    manager = _manager(False, False, False)
+    try:
+        short = _admit(manager, 1, BLOCK + 8)
+        long = _admit(manager, 2, 7 * BLOCK + 8)
+        _generation_batch(manager, [short, long])
+        base = _metadata(manager)
+        graphs = {n: _Graph(base, n) for n in (1, 2)}
+        reference = CSA2TrtllmMetadata(
+            max_num_requests=MAX_BATCH, max_num_tokens=4097, kv_cache_manager=manager
+        )
+        assert reference.kv_cache_block_offsets.shape[2] == 2
+        addresses = {}
+        pointers = None
+        q = torch.zeros(12, 8, 512, device="cuda", dtype=torch.bfloat16)
+        for step, batch in enumerate(([short], [long, short], [short], [short, long])):
+            n = len(batch)
+            starts = [r.max_beam_num_tokens + DRAFT_LEN for r in batch]
+            graph = graphs[n]
+            meta = graph.metadata
+            _prepare(meta, batch, starts)
+            observed = graph.run()
+            assert meta.workspace is None and meta.locality_domain_workspaces is None
+            if n not in addresses:
+                addresses[n] = CUDAGraphRunner._snapshot_graph_tensor_ptrs(meta)
+            CUDAGraphRunner._assert_graph_tensor_ptrs_stable(meta, addresses[n])
+            tile = meta.get_query_tile_metadata(q[: n * (DRAFT_LEN + 1)], 128)
+            scratch, compact = tile._stage_scratch(meta, (1, 1, 0), tile.num_tokens)
+            assert compact
+            capacity = MAX_BATCH * (DRAFT_LEN + 1)
+            assert tile.swa_pool.untyped_storage().nbytes() <= capacity * 128 * 512 * 2
+            assert scratch["tags"].untyped_storage().nbytes() <= capacity * tile.num_sparse_topk * 4
+            other, _ = tile._stage_scratch(meta, (3, 3, 0), tile.num_tokens)
+            assert other["tags"].data_ptr() != scratch["tags"].data_ptr()
+            current = (
+                tile.swa_pool,
+                tile.extra_pool,
+                scratch["tags"],
+                scratch["main_slots"],
+                meta.csa2_positions,
+                meta.csa2_global_page_tables[1],
+                meta.csa2_swa_indices[0],
+            )
+            if pointers is None:
+                pointers = [t.data_ptr() for t in current]
+            assert [t.data_ptr() for t in current] == pointers
+            _prepare(reference, batch, starts)
+            expected = _forward_inputs(reference, n)
+            expected["block_offsets"] = expected["block_offsets"][:, :, :1]
+            _assert_identical(observed, expected, step)
+            if step == 0:
+                # Same page-table shape, different verification width. The return to A
+                # now uploads row bounds that did not exist on its first prepare.
+                sibling = _Graph(base, n)
+                _prepare(sibling.metadata, batch, starts, width=1)
+                sibling.run()
+                _prepare(meta, batch, starts)
+                CUDAGraphRunner._assert_graph_tensor_ptrs_stable(meta, addresses[n])
+                _assert_identical(graph.run(), expected, "same batch")
+            if step == 3:
+                # A narrow publication cannot restore the rows an eager step replaced.
+                _prepare(base, [short], starts[:1])
+                offsets = meta.kv_cache_block_offsets
+                with patch.object(meta, "kv_cache_block_offsets", offsets[..., :2]):
+                    _prepare(meta, batch, starts)
+                _assert_identical(graph.run(), expected, "narrow")
+                _prepare(meta, batch, starts)
+                # A direct prepare has no publication to restore the SWA rows.
+                manager.compute_batch_page_tables([2, 1], 0)
+                meta.prepare_csa2()
+                _assert_identical(_forward_inputs(meta, 2), expected, "direct")
+        with patch.object(manager, "enable_block_reuse", True):
+            fallback = _metadata(manager)
+            assert fallback.kv_cache_block_offsets.shape[2] == 2
+            assert (
+                fallback.create_cuda_graph_metadata(1).kv_cache_block_offsets
+                is not fallback.kv_cache_block_offsets
+            )
+    finally:
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_split_decode_replays_staged_main_rows() -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        CSA2BackendForwardArgs,
+        CSA2ForwardState,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
+
+    manager = _manager(False, False, False)
+    try:
+        source = _metadata(manager).create_cuda_graph_metadata(4)
+        source.seq_lens = torch.tensor([6, 6, 6, 1], dtype=torch.int32)
+        q = torch.zeros(19, 8, 512, device="cuda", dtype=torch.bfloat16)
+        rows = torch.full((2, 512), 6.0, device="cuda", dtype=q.dtype)
+        rows[1].neg_()
+        state = CSA2ForwardState(metadata=source, swa_kv=q[:, 0])
+        parts = []
+        for i, (start, end) in enumerate(((0, 16), (16, 19))):
+            tile = source.get_query_tile_metadata(q[start:end], 128)
+            ids = torch.full((end - start, 1), i, device="cuda", dtype=torch.int64)
+            args = CSA2BackendForwardArgs(
+                state=state,
+                query_start=start,
+                stage_group=(1, 1, start),
+                swa_pool=pack_rows(rows, "swa"),
+                swa_indices=torch.full_like(ids, -1),
+                main_pool=pack_rows(rows, "main"),
+                topk_indices=ids,
+            )
+            parts.append((tile, args))
+
+        def stage():
+            # FULL stages both tiles. REUSE can skip MAIN writes for the first tile.
+            for tile, args in (*parts, parts[0]):
+                tile.stage_selected(args)
+            return tile.swa_pool[:, 0].clone()
+
+        stage()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = stage()
+        graph.replay()
+        assert torch.equal(output, rows[:1].expand(16, -1))
+    finally:
         manager.shutdown()
 
 
