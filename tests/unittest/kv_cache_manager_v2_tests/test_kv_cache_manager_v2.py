@@ -7539,7 +7539,14 @@ class TestNoBatching(TestKVCacheManagerV2):
                     self.assertEqual(probe.get_page_info(0)["slot"][2], hot_slot)
                     self.assertEqual(probe.get_page_info(0)["level"].tolist()[:3], [1, 1, 0])
                 self.assertEqual(first.get_page_info(0)["level"][2], 2)
-                self.assertEqual(self.manager.conversion_pages()["DECODE"], 0)
+                self.assertTrue(
+                    all(
+                        dst != 0
+                        for (_src, dst, _lg, _cause, _n) in _introspection.get_level_counters(
+                            self.manager
+                        )["moved"]
+                    )
+                )
 
     def test_cold_codec_merges_lifecycles_from_different_hot_pool_groups(self) -> None:
         """Padding merges full attention with one of two differently-sized SWA LCs."""
