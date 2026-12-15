@@ -526,7 +526,7 @@ def _stop_session_children(session_ids: set[int]) -> None:
             except (psutil.NoSuchProcess, ProcessLookupError):
                 continue
             except (psutil.AccessDenied, PermissionError) as exc:
-                logger.warning(f"Cannot stop worker descendant {pid}: {exc}")
+                print(f"Cannot stop worker descendant {pid} in session {sid}: {exc}")
     # Share a single deadline before the per-worker cleanup checks for stragglers.
     psutil.wait_procs(children, timeout=2)
 
@@ -548,11 +548,11 @@ def terminate(*args: ProcessWrapper | None, show_log_lines: int = 30) -> None:
             worker.process.kill()
             session_ids.add(worker.process.pid)
         except OSError as exc:
-            logger.warning(f"Cannot stop worker {worker.process.pid}: {exc}")
+            print(f"Cannot stop worker {worker.process.pid} on port {worker.port}: {exc}")
     try:
         _stop_session_children(session_ids)
     except (OSError, psutil.Error) as exc:
-        logger.warning(f"Falling back to per-worker cleanup: {exc}")
+        print(f"Falling back to per-worker cleanup for sessions {session_ids}: {exc}")
 
     for worker in workers:
         if worker.log_path and os.path.exists(worker.log_path):
@@ -563,16 +563,16 @@ def terminate(*args: ProcessWrapper | None, show_log_lines: int = 30) -> None:
             proc = worker.process
             try:
                 proc.wait(timeout=10)
-                worker.process = None
                 cleanup_process_tree(proc, has_session=True)
+                worker.process = None
             except (OSError, subprocess.TimeoutExpired, psutil.Error) as exc:
-                logger.warning(f"Failed to terminate process {proc.pid}: {exc}")
+                print(f"Failed to terminate process {proc.pid} on port {worker.port}: {exc}")
         if worker.log_file is not None:
             try:
                 worker.log_file.close()
                 worker.log_file = None
             except OSError as exc:
-                logger.warning(f"Failed to close worker log: {exc}")
+                print(f"Failed to close worker log {worker.log_path}: {exc}")
 
 
 def request_completion(model_name, prompt, port):

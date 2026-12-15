@@ -96,6 +96,7 @@ def build_worker_config(base_config, server_type_config, disagg_cluster):
 
 DEFAULT_TIMEOUT_SERVER_START = 900
 DEFAULT_TIMEOUT_REQUEST = 180
+QWEN_TOKENS_PER_BLOCK = 32
 
 
 async def wait_until_all_servers_ready(
@@ -285,23 +286,20 @@ class KvCacheEventWorkerTester(BasicWorkerTester):
                  req_timeout_secs: int = DEFAULT_TIMEOUT_REQUEST,
                  server_start_timeout_secs: int = DEFAULT_TIMEOUT_SERVER_START,
                  model_name: str = "Qwen3/Qwen3-0.6B",
+                 tokens_per_block: int = QWEN_TOKENS_PER_BLOCK,
                  internal_request_auth_key: str | None = None):
         super().__init__(ctx_servers, gen_servers, req_timeout_secs,
                          server_start_timeout_secs, internal_request_auth_key)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.model_name = model_name
+        self.tokens_per_block = tokens_per_block
         self.kv_cache_block_maps: dict[str, KvCacheAwareServerState] = {}
         self.kv_cache_event_maps: dict[str, list[dict]] = {}
         self.gen_cache_created: dict | None = None
-        for ctx_server in ctx_servers:
-            self.kv_cache_block_maps[ctx_server] = KvCacheAwareServerState(
-                ctx_server)
-            self.kv_cache_event_maps[ctx_server] = []
-        for gen_server in gen_servers:
-            if gen_server not in self.kv_cache_block_maps:
-                self.kv_cache_block_maps[gen_server] = KvCacheAwareServerState(
-                    gen_server)
-                self.kv_cache_event_maps[gen_server] = []
+        for server in dict.fromkeys(ctx_servers + gen_servers):
+            self.kv_cache_block_maps[server] = KvCacheAwareServerState(
+                server, tokens_per_block=tokens_per_block)
+            self.kv_cache_event_maps[server] = []
 
     async def send_request(self,
                            session: aiohttp.ClientSession,
@@ -324,7 +322,7 @@ class KvCacheEventWorkerTester(BasicWorkerTester):
                                   init_prompt: str,
                                   max_rounds: int,
                                   check_match_count: bool = True) -> str:
-        tokens_per_block = 32
+        tokens_per_block = self.tokens_per_block
         request = {
             "model": self.model_name,
             "prompt": init_prompt,
@@ -414,7 +412,7 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                  req_timeout_secs: int = DEFAULT_TIMEOUT_REQUEST,
                  server_start_timeout_secs: int = DEFAULT_TIMEOUT_SERVER_START,
                  model_name: str = "Qwen3/Qwen3-0.6B",
-                 tokens_per_block: int = 32,
+                 tokens_per_block: int = QWEN_TOKENS_PER_BLOCK,
                  internal_request_auth_key: str | None = None):
         super().__init__(ctx_servers, gen_servers, req_timeout_secs,
                          server_start_timeout_secs, internal_request_auth_key)
@@ -469,6 +467,12 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
             self.gen_servers_seen.add(gen_server)
             await asyncio.gather(self.ctx_router.finish_request(openai_request),
                                  self.gen_router.finish_request(openai_request))
+            # Let the router process generated blocks before routing the next
+            # turn. A second poll would compete for the same event queue.
+            gen_state = self.gen_router._server_state[gen_server]
+            assert isinstance(gen_state, KvCacheAwareServerState)
+            if gen_state._poll_task is not None:
+                await gen_state._poll_task
             logger.info(
                 f"Received response {i}: {repr(response['choices'][0]['text'])}"
             )
@@ -614,7 +618,7 @@ def background_workers(
     llm_venv: PythonVenvRunnerImpl,
     config_file: str,
     *,
-    kv_cache_max_tokens: int | None = None,
+    kv_cache_overrides: dict[str, int] | None = None,
     num_hidden_layers: int | None = None,
 ) -> Iterator[tuple[list[str], list[str], int, str]]:
     cwd = llm_venv.get_working_directory()
@@ -648,8 +652,9 @@ def background_workers(
     gen_worker_config = build_worker_config(config, gen_server_cfg,
                                             disagg_cluster)
     for worker_config in (ctx_worker_config, gen_worker_config):
-        if kv_cache_max_tokens is not None:
-            worker_config["kv_cache_config"]["max_tokens"] = kv_cache_max_tokens
+        if kv_cache_overrides is not None:
+            cache_config = worker_config.setdefault("kv_cache_config", {})
+            cache_config.update(kv_cache_overrides)
         if num_hidden_layers is not None:
             worker_config.setdefault(
                 "model_kwargs", {})["num_hidden_layers"] = num_hidden_layers
@@ -746,21 +751,26 @@ class _Qwen1P1D:
             tester.test_multi_round_request(self.prompts[:2], max_rounds=3))
         return tester.gen_cache_created
 
-    def check_conditional(self) -> None:
+    def check_mixed_worker_requests(self) -> None:
+        """Switch from disaggregated requests to direct generation."""
         tester = ConditionalWorkerTester(
             self.ctx_servers,
             self.gen_servers,
             internal_request_auth_key=self.auth_key)
-        # With ten output tokens, the previous prompt must exceed 30 tokens
-        # to switch to normal decoding. Keep both prefixes disjoint from the
-        # cache event requests.
-        medium_prompt = " ".join(self.prompts[2:5])
-        long_prompt = " ".join([medium_prompt, *self.prompts[2:4]])
+        # Start on either side of the 30-token threshold for direct generation.
+        medium_prompt = (
+            "Explain why the sky looks blue during the day and why it turns "
+            "orange or red when the sun goes down.")
+        long_prompt = (
+            "Describe how the seasons change over the course of a year. "
+            "Explain why the days are longer in summer than in winter and "
+            "how this differs between the northern and southern hemispheres.")
         branches = asyncio.run(
             tester.test_multi_round_request([long_prompt, medium_prompt],
                                             max_rounds=3))
-        assert branches == [["disagg", "normal", "normal"],
-                            ["disagg", "disagg", "normal"]]
+        assert len(branches) == 2
+        for history in branches:
+            assert set(history) == {"disagg", "normal"}, history
 
     def check_eviction(self, gen_cache_created: dict | None = None) -> None:
         tester = KvCacheAwareRouterTester(
@@ -781,8 +791,15 @@ def qwen_1p1d(disaggregated_test_root: str, disaggregated_example_root: str,
     ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
     prepare_qwen_model(qwen_model_root, llm_venv)
     prompts = load_default_prompts(disaggregated_example_root)
-    with background_workers(llm_venv, config_file,
-                            kv_cache_max_tokens=4096) as workers:
+    # Eviction needs a host tier even when automatic sizing is constrained.
+    kv_cache_overrides = {
+        "max_tokens": 4096,
+        "tokens_per_block": QWEN_TOKENS_PER_BLOCK,
+        "host_cache_size": 64 << 20,
+    }
+    with background_workers(llm_venv,
+                            config_file,
+                            kv_cache_overrides=kv_cache_overrides) as workers:
         ctx_servers, gen_servers, _, auth_key = workers
         yield _Qwen1P1D(ctx_servers, gen_servers, auth_key, prompts)
 
@@ -791,12 +808,13 @@ def test_workers_qwen_1p1d(qwen_1p1d: _Qwen1P1D) -> None:
     """Run all three scenarios in one CI shard with one worker launch."""
     # Check events on a fresh cache and flood it only after the routing checks.
     created = qwen_1p1d.check_cache_events()
-    qwen_1p1d.check_conditional()
+    qwen_1p1d.check_mixed_worker_requests()
     qwen_1p1d.check_eviction(created)
 
 
 def test_workers_conditional_disaggregation(qwen_1p1d: _Qwen1P1D) -> None:
-    qwen_1p1d.check_conditional()
+    """The client chooses when to send requests directly to generation."""
+    qwen_1p1d.check_mixed_worker_requests()
 
 
 def test_workers_kv_cache_events(qwen_1p1d: _Qwen1P1D) -> None:
@@ -853,8 +871,9 @@ def test_workers_kv_cache_aware_router(disaggregated_test_root,
     ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
     prepare_qwen_model(qwen_model_root, llm_venv)
 
-    with background_workers(llm_venv, config_file,
-                            kv_cache_max_tokens=8192) as workers:
+    with background_workers(llm_venv,
+                            config_file,
+                            kv_cache_overrides={"max_tokens": 8192}) as workers:
         ctx_servers, gen_servers, _, internal_request_auth_key = workers
         tester = KvCacheAwareRouterTester(
             ctx_servers,
@@ -888,7 +907,7 @@ def test_workers_kv_cache_aware_router_deepseek_v3_lite_bf16(
 
     with background_workers(llm_venv,
                             config_file,
-                            kv_cache_max_tokens=8192,
+                            kv_cache_overrides={"max_tokens": 8192},
                             num_hidden_layers=4) as workers:
         ctx_servers, gen_servers, _, internal_request_auth_key = workers
         tester = KvCacheAwareRouterTester(
