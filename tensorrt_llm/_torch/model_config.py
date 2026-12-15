@@ -480,6 +480,25 @@ class MoESelection:
                                                quant_config=quant_config)
 
 
+MEGAMOE_COMBINE_FORMATS = ("bf16", "32e4m3xe8m0", "16e2m1xbf16")
+
+
+def resolve_megamoe_combine_format(model_config: "ModelConfig",
+                                   *,
+                                   low_precision: Optional[bool] = None) -> str:
+    """Select the MegaMoE wire format before sizing symmetric buffers."""
+    if getattr(model_config, "is_speculative_draft", False):
+        return "bf16"
+    # Routing can supply the engine flag before ModelConfig has it. The environment wins.
+    if low_precision is None:
+        low_precision = getattr(model_config, "use_low_precision_moe_combine",
+                                False)
+    # Localized SM107 weights require BF16. Explicit overrides still undergo layout validation.
+    localized = os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none"
+    default = "16e2m1xbf16" if low_precision and not localized else "bf16"
+    return os.environ.get("MEGAMOE_COMBINE_FORMAT", default)
+
+
 @dataclass(kw_only=True)
 class ModelConfig(Generic[TConfig]):
     pretrained_config: Optional[TConfig] = None
@@ -545,6 +564,8 @@ class ModelConfig(Generic[TConfig]):
     megamoe_fuse_shared_expert: bool = False
     # If true, use low precision combine in MoE operations (only for NVFP4 quantization)
     use_low_precision_moe_combine: bool = False
+    # True on a speculative draft. MegaMoE always combines its outputs in BF16.
+    is_speculative_draft: bool = False
 
     # NVFP4 GEMM backend configuration - list of backends to consider for auto-selection
     nvfp4_gemm_allowed_backends: List[str] = field(

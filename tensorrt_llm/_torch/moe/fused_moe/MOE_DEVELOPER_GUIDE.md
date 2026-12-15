@@ -336,6 +336,10 @@ lockstep only when a tuning cache miss requires profiling.
 Decoder warmup profiles MegaMoE eagerly and releases the scratch before
 capturing inference graphs.
 
+**MegaMoE CuTeDSL combine.** `resolve_megamoe_combine_format` selects BF16 by default and `16e2m1xbf16` when `moe_config.use_low_precision_moe_combine` is true. SM107 uGPU layouts require BF16 and reject explicit quantized overrides.
+`MEGAMOE_COMBINE_FORMAT` overrides the target flag. BF16-only subclasses and speculative drafts ignore both settings. Keep the engine flag for other draft backends.
+Only BF16 combine supports shared expert fusion. Use one format for sizing and launching on every EP rank. Inference and profiling caches key on format to isolate buffers.
+
 ### Forward must preserve row identity and storage lifetime
 
 `run_moe_requires_coresident_grid` restricts concurrent launches.
