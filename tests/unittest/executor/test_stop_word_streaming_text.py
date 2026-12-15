@@ -195,6 +195,32 @@ def test_stop_word_inside_final_response_keeps_streamed_text(tokenizer):
     assert output.text == joined == "ข้อ ๑ ข้อ "
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "stop, include_stop_str_in_output, expected, expected_reason",
+    [
+        pytest.param(["answer", "42"], False, "ข้อ ", "42", id="later_stop_listed_first"),
+        pytest.param(["answer", "42"], True, "ข้อ 42", "42", id="include_stop_str"),
+        pytest.param(["</", "42</"], False, "ข้อ 42", "</", id="same_end_uses_list_order"),
+    ],
+)
+def test_earliest_stop_string_in_text_wins(
+    tokenizer, stop, include_stop_str_in_output, expected, expected_reason, streaming
+):
+    """The stop string that completes first ends the text; list order only breaks ties."""
+    sampling_params = _sampling_params(
+        stop, [], include_stop_str_in_output=include_stop_str_in_output
+    )
+    sampling_params._stop_word_ids = [[] for _ in stop]
+    # "ข้อ ", then "42</answer>" in one response.
+    chunks = [[5, 6], [8, *ANSWER_CLOSE]]
+    output, _ = _run(tokenizer, sampling_params, chunks, tllm.FinishReason.LENGTH, streaming)
+
+    assert output.text == expected
+    assert output.finish_reason == "stop"
+    assert output.stop_reason == expected_reason
+
+
 def test_include_stop_str_in_output_keeps_stop_word(tokenizer):
     output, joined = _run(
         tokenizer,
