@@ -7873,12 +7873,14 @@ def test_a_refused_leader_path_keeps_the_existing_wait_not_zeromq_queue(monkeypa
 
     assert _run_ranks(3, run) == [(None, None)] * 3
     inactive = [call.args[0] for call in info.call_args_list if "inactive" in call.args[0]]
+    # The screen by the port follower 2's listener took refuses it; the one without a port is
+    # only logged.
     assert (
         inactive
         == [
             "MPI idle notification inactive (auto): remote follower 2 has neither RDMA nor a socket "
             "(rdma: not-fabric: no fabric evidence found; tcp: the leader's path to it is a never "
-            "path (default-route on front0)); keeping existing wait"
+            "path by the port it listens on (default-route on front0)); keeping existing wait"
         ]
         * 3
     )
@@ -9424,19 +9426,29 @@ def test_a_refused_plain_route_still_refuses_a_pair_the_pin_does_not_clear(
     monkeypatch, choice, pinned_route
 ) -> None:
     """Where the verdict does not pin the pair, or the pinned route is refused too, the main table's
-    refusal stands, as before: no channel opens and the group keeps the existing wait."""
+    refusal stands once the follower's listeners have their ports: the route by each port the
+    leader would dial is refused too, so the leader opens no channel and the group keeps the
+    existing wait."""
 
     def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
         return pinned_route if oif else "default-route on front0"
 
     run = _run_pin_pair(monkeypatch, choice, egress=Mock(side_effect=screen))
     assert run.results == [(None, None), (None, None)]
-    assert run.binds == []
-    assert run.routes == []
+    # The follower opened its listening channel; the leader opened no channel and dialed nothing.
+    assert [bind[0] for bind in run.binds] == [1]
+    assert run.plain_dials == []
+    assert run.routes == [
+        (
+            "info",
+            "MPI idle notification TCP route for rank 1: the route without a port is a never path "
+            "(default-route on front0); the leader screens its listeners by their ports",
+        )
+    ]
     line = (
         "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a socket "
-        "(tcp: the leader's path to it is a never path (default-route on front0)); keeping "
-        "existing wait"
+        "(tcp: the leader's path to it is a never path by the port it listens on "
+        "(default-route on front0)); keeping existing wait"
     )
     assert run.inactive == [("info", line)] * 2
 
@@ -9547,6 +9559,58 @@ def test_a_plain_listener_refused_by_its_port_is_dialed_pinned_only(
             "pinned",
         )
     ]
+
+
+@pytest.mark.parametrize("case", ["unpinned", "pinned", "pinned_only", "vrf"])
+def test_a_route_refused_without_a_port_is_judged_by_its_listeners_ports(monkeypatch, case) -> None:
+    """A policy rule by destination port refuses every route looked up without a port, and passes
+    the routes by the ports the follower's listeners took. The early screen runs before those
+    ports exist, so its refusal is only logged: the follower opens its listeners, the leader screens
+    each one it would dial by its port, and the group installs TCP. An unpinned pair dials its plain
+    listener alone. A pinned pair, whose pinned route without a port is refused too, dials both
+    listeners, or for "pinned_only", where the rule also refuses the plain listener's port, its
+    pinned listener alone, strict. Where the leader's VRF pins its end, the route is the VRF's, and
+    the leader takes NIQL's verdict for the pair as for any other. Fail-before: the refusal without
+    a port refused every case before its follower opened a listener (for "vrf", without the
+    verdict), and the group kept the existing wait."""
+    leader_vrf = "vrf_r1" if case == "vrf" else None
+    verdict = {"unpinned": _UNPINNED, "vrf": _LEADER_VRF_PINNED}.get(case, _PINNED)
+    refused_ports = (0, 40001) if case == "pinned_only" else (0,)
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        return "default-route on front0" if port in refused_ports else None
+
+    egress = Mock(side_effect=screen)
+    run = _run_pin_pair(monkeypatch, _pin_choice(**verdict), leader_vrf=leader_vrf, egress=egress)
+    assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+    assert run.results[0][1] == (["request"], 1)
+    # The early lookups, then each listener the leader dials by its port: the plain one, and the
+    # pinned one where the pair pins. A pin by a device has an early lookup of its own, from the
+    # card's address through the device.
+    screens = _port_screens(leader_vrf)
+    if case == "unpinned":
+        screens = screens[:2]
+    elif case != "vrf":
+        screens.insert(1, (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1"}))
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == screens
+    if case == "unpinned":
+        assert run.binds == [(1, None, "127.0.0.1"), (0, None, None)]
+    else:
+        pin = "" if leader_vrf else "ib_p1r1"
+        assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, pin, "127.0.0.1")]
+    assert run.strict == [(1, False), (0, case == "pinned_only")]
+    assert run.plain_dials == []
+    routes = [
+        "MPI idle notification TCP route for rank 1: the route without a port is a never path "
+        "(default-route on front0); the leader screens its listeners by their ports"
+    ]
+    if case == "pinned_only":
+        routes.append(
+            "MPI idle notification TCP route for rank 1: the plain listener's route is a never "
+            "path by the port it listens on (default-route on front0), the pinned listener's "
+            "route through ib_p1r1 is not; the pair is served only while it stays pinned"
+        )
+    assert run.routes == [("info", route) for route in routes]
 
 
 @pytest.mark.parametrize(

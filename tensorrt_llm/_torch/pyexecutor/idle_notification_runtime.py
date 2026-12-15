@@ -932,9 +932,10 @@ def _port_refusal(
 
     The early screen runs before the follower's sockets have ports, and policy
     routing can pick a route by destination port, so the listeners the leader
-    dials are screened again with their ports: the plain one (from ``source``,
-    bound inside ``vrf`` where it has one, as the early screen) unless the pair
-    is strict, and the pinned one where the pair pins. ``device`` is the pin's
+    dials are screened again with their ports, and only this screen refuses a
+    pair by its route: the plain one (from ``source``, bound inside ``vrf``
+    where it has one, as the early screen) unless the pair is strict, and the
+    pinned one where the pair pins. ``device`` is the pin's
     device: ``""`` where the leader's VRF pins its end, ``None`` where the
     pair does not pin. The pinned listener is screened as NIQL dials it: from
     ``pin_source``, the card's address that the pinned socket binds, through
@@ -1680,8 +1681,13 @@ class IdleNotificationRuntime:
         pin's device from the card's address is judged instead, and the pair
         is served only while it stays pinned (:meth:`_link`): the leader dials
         it strict, so a pinned connection that fails at setup fails the pair
-        rather than take the refused route. The port screen does the same where only the plain
-        listener's port is refused (:func:`_port_refusal`). It takes NIQL's verdict
+        rather than take the refused route. These routes are looked up before
+        the follower's listeners have ports, and policy routing can pick a
+        route by destination port, so a refused route that the pin does not
+        clear is only logged: the port screen, which judges each listener the
+        leader would dial by the port it took (:func:`_port_refusal`), decides,
+        and it too dials a pair strict where only the plain listener's port is
+        refused. It takes NIQL's verdict
         for the pair (:func:`_leader_choice`) and broadcasts whom it connects to, with its
         descriptor for each, so the follower takes the same verdict from the
         same bytes, and the verdict's measure gap, which every rank needs to
@@ -1764,27 +1770,23 @@ class IdleNotificationRuntime:
                     refused = remote_wake.refused_egress(address, None, self._allow_frontend)
                 source = choice = None
                 note = f"the follower: {why or 'no descriptor'}"
-                if data is not None and (refused is None or not vrf):
+                if data is not None:
                     source, choice, note = _leader_choice(
                         topology, self._gpu_pci, card, data, local, described
                     )
                 strict = None
                 # The device the leader's socket binds when NIQL's verdict pins the pair.
                 device = choice.src_bind if choice is not None and choice.pin == 1 else ""
-                if refused is not None:
+                if (
+                    refused is not None
+                    and device
+                    and remote_wake.refused_egress(address, local, self._allow_frontend, oif=device)
+                    is None
+                ):
                     # The main table's route leaves from a never device. A pair that NIQL pins
-                    # leaves through its card's device instead, from its card's address: the
-                    # kernel's TCP route through that device from that address is judged, and the
-                    # pair may then use only its pinned path.
-                    if (
-                        not device
-                        or remote_wake.refused_egress(
-                            address, local, self._allow_frontend, oif=device
-                        )
-                        is not None
-                    ):
-                        led[follower] = f"{_LEADER_PATH} ({refused})"
-                        continue
+                    # leaves through its card's device instead, from its card's address: where
+                    # the kernel's TCP route through that device from that address is not
+                    # refused, the pair may use only its pinned path.
                     strict = refused
                 if follower not in followers and (choice is None or not choice.measure):
                     # It keeps RDMA alone, unmeasured: TCP is not as safe for the pair.
@@ -1795,6 +1797,16 @@ class IdleNotificationRuntime:
                         f"MPI idle notification TCP route for rank {follower}: the main table's "
                         f"route is a never path ({strict}), the pinned route through {device} is "
                         "not; the pair is served only while it stays pinned",
+                        True,
+                    )
+                elif refused is not None:
+                    # These lookups carry no port, since the follower's listeners have none yet,
+                    # and policy routing can pick a route by destination port: the port screen
+                    # (_port_refusal) decides once they have theirs.
+                    _log_at(
+                        f"MPI idle notification TCP route for rank {follower}: the route without a "
+                        f"port is a never path ({refused}); the leader screens its listeners by "
+                        "their ports",
                         True,
                     )
                 if choice is not None and choice.pin == 1:
@@ -2302,8 +2314,12 @@ class IdleNotificationRuntime:
                         )
                     else:
                         # The leader's ZeroMqQueue dials each remote follower's socket
-                        # address by the main table: screen that route as the TCP path
-                        # does, and agree before any queue opens.
+                        # address by the main table: screen that route by the TCP path's
+                        # rules, and agree before any queue opens. Unlike the TCP path's,
+                        # this screen refuses without a port: a follower's queue takes a
+                        # peer before its HMAC check can run (_zmq_queue_limits), so it
+                        # binds one only for a group that can use it. Each queue's port
+                        # is screened too before the leader dials it (_queue_port_refusal).
                         addresses = self._comm.gather(
                             self._address if rank in followers else None, root=0
                         )
