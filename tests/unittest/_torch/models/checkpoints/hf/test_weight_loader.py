@@ -399,12 +399,15 @@ def test_weight_cache_detects_inplace_mutation_and_reloads(tmp_path, monkeypatch
     assert torch.equal(second["a.weight"], torch.ones(64))  # clean weights
 
 
-def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
+@pytest.mark.parametrize("allow_prefetch", [True, False])
+def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch, allow_prefetch):
     # Rank-local caches can diverge, so a hit on one rank and a miss on
     # another must enqueue the SAME collectives in the same order (Allreduce
     # from _get_local_available_host_memory, then Barrier) or the job
     # deadlocks. Record the sequence each path produces and compare.
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
+    monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES", "1")
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
 
     checkpoint_dir = tmp_path / "foo"
     checkpoint_dir.mkdir()
@@ -428,7 +431,7 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
             loader,
             "_load_weights_in_parallel",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
-        ),
+        ) as read,
         mock.patch.object(loader, "prefetch_files"),
         mock.patch.object(
             HfWeightLoader,
@@ -437,11 +440,12 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
         ),
     ):
         current = sequences["miss"]
-        loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+        loader.load_weights(str(checkpoint_dir), mapping=Mapping(), _allow_prefetch=allow_prefetch)
         current = sequences["hit"]
-        loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+        loader.load_weights(str(checkpoint_dir), mapping=Mapping(), _allow_prefetch=allow_prefetch)
 
-    assert sequences["miss"] == ["allreduce", "barrier"]
+    read.assert_called_once()
+    assert sequences["miss"] == (["allreduce", "barrier"] if allow_prefetch else [])
     assert sequences["hit"] == sequences["miss"]  # divergence-safe ordering
 
 

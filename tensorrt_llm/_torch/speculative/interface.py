@@ -525,12 +525,16 @@ def draft_layer_picks_rows(layer: nn.Module | None,
     without the attribute. A subclass of a supporting layer that overrides
     ``forward`` without ``pick_rows``, or keeps its own row selection, sets
     ``supports_pick_rows = False``. ``TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1``
-    turns picking off.
+    turns picking off. A layer with ``row_pick_resolved_at_load = True``
+    includes this switch in its rank agreement and freezes the result in
+    ``supports_pick_rows``. The worker must not apply a later local override.
     """
     if layer is None or not getattr(layer, "supports_pick_rows", False):
         return False
     if mapping is not None and mapping.cp_size > 1:
         return False
+    if getattr(type(layer), "row_pick_resolved_at_load", False):
+        return True
     return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
 
 

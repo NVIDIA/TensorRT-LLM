@@ -71,6 +71,7 @@ def without_feature_checks() -> Iterator[None]:
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.mapping import Mapping
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
@@ -366,12 +367,17 @@ def _refuse_unhonored_moe_tactics(config: "ModelConfig", target: type, architect
     """
     from tensorrt_llm._torch.model_config import ModelConfig
 
+    # A router that validates each expert format can declare it on the target.
+    # Do not mix the embedded draft's formats into the trunk's tactic query.
     moe_tactic = config.moe_tactic
     if moe_tactic is not None:
+        trunk_quant = getattr(target, "moe_expert_quant", None)
         _refuse_unhonored_moe_tactic(
             "moe_config.tactic",
             moe_tactic,
-            ModelConfig._declared_moe_quants(
+            {trunk_quant}
+            if trunk_quant is not None
+            else ModelConfig._declared_moe_quants(
                 config.quant_config, config.quant_config_dict, architecture=architecture
             ),
             target,
@@ -380,10 +386,11 @@ def _refuse_unhonored_moe_tactics(config: "ModelConfig", target: type, architect
         )
     draft_moe_tactic = getattr(getattr(config, "spec_config", None), "moe_tactic", None)
     if draft_moe_tactic is not None:
+        draft_quant = getattr(target, "draft_moe_expert_quant", None)
         _refuse_unhonored_moe_tactic(
             "speculative_config.moe_tactic",
             draft_moe_tactic,
-            None,
+            {draft_quant} if draft_quant is not None else None,
             target,
             getattr(target, "draft_moe_impls_honored", frozenset()),
             "its draft's experts",
@@ -596,13 +603,36 @@ def modeling_v2_resolve_on_all_ranks(
         return None
 
     target = error = None
+    decision = None
     try:
         target = modeling_v2_resolve(config, llm_args)
+        decision = _qualified(target)
+        # Model-specific collective choices must agree before any rank can
+        # enter a conditional weight exchange. A local failure is reported in
+        # the same unconditional gather as a route failure.
+        policy = getattr(target, "collective_policy", None)
+        if policy is not None:
+            decision = f"{decision} {policy(config)!r}"
     except Exception as caught:  # noqa: BLE001 -- re-raised below, after every rank has reported
         error = caught
-    outcome = (_qualified(target), None if error is None else f"{type(error).__name__}: {error}")
-
     mapping = config.mapping
+    _agree_on_target(mapping, decision, error)
+    if target is not None and mapping.rank == 0:
+        logger.warning(
+            f"modeling_v2: building {_qualified(target)} on all {mapping.world_size} rank(s)"
+        )
+    return target
+
+
+def report_config_error(mapping: Mapping, llm_args: TorchLlmArgs, error: Exception) -> None:
+    """Join the pending resolution even if reading this rank's config failed first."""
+    if ModelingV2Mode.of(llm_args) is not ModelingV2Mode.OFF:
+        _agree_on_target(mapping, None, error)
+
+
+def _agree_on_target(mapping: Mapping, decision: str | None, error: Exception | None) -> None:
+    outcome = (decision, None if error is None else f"{type(error).__name__}: {error}")
+
     outcomes = [outcome]
     if mapping.world_size > 1:
         from tensorrt_llm._torch.distributed.communicator import Distributed
@@ -623,6 +653,3 @@ def modeling_v2_resolve_on_all_ranks(
             f"modeling_v2: ranks disagree on the implementation to build ({detail}); "
             "every rank has to run the same code"
         )
-    if target is not None and mapping.rank == 0:
-        logger.warning(f"modeling_v2: building {_qualified(target)} on all {len(outcomes)} rank(s)")
-    return target

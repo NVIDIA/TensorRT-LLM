@@ -40,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
     ResourceManager,
     ResourceManagerType,
+    is_context_only_kv_cache,
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
@@ -1115,9 +1116,9 @@ class DecoderCudaGraphs:
                 kv_cache_manager = resource_manager.get_resource_manager(
                     ResourceManagerType.KV_CACHE_MANAGER
                 )
-                context_only = (
-                    getattr(kv_cache_manager, "context_swa_layer_limit", None) is not None
-                )
+                context_only = getattr(
+                    kv_cache_manager, "context_swa_layer_limit", None
+                ) is not None or is_context_only_kv_cache(kv_cache_manager)
                 # Context-only workers only use the separate prefill capture.
                 if not context_only:
                     from tensorrt_llm._torch.modules.linear import (

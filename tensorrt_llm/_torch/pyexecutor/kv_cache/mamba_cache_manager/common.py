@@ -32,7 +32,10 @@ else:
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
+from tensorrt_llm._torch.pyexecutor.config_utils import (
+    is_speculation_gate_enabled,
+    mamba_effective_tp_size,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -311,6 +314,65 @@ def _is_disagg_context_server(is_disagg: bool) -> bool:
     return is_disagg and os.getenv("TRTLLM_DISAGG_ROLE") == "context"
 
 
+def _reachable_draft_lengths(
+    spec_config: Optional["DecodingBaseConfig"],
+    max_batch_size: int,
+    *,
+    include_acceptance_gate: bool = True,
+) -> set[int]:
+    """All serving, warmup and graph widths up to the inclusive batch cap."""
+    if spec_config is None:
+        return {0}
+
+    draft_len_schedule = getattr(spec_config, "draft_len_schedule", None)
+    spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
+    supports_dynamic_draft_len = (
+        spec_dec_mode is not None
+        and hasattr(spec_dec_mode, "support_dynamic_draft_len")
+        and spec_dec_mode.support_dynamic_draft_len()
+    )
+    max_concurrency = getattr(spec_config, "max_concurrency", None)
+    max_draft_len = getattr(spec_config, "max_draft_len", None)
+    # Sizing may inspect a partially resolved config. Interpret the cutoff
+    # locally so queries never change the scheduler's config.
+    if draft_len_schedule is None and max_concurrency is not None and max_draft_len is not None:
+        draft_len_schedule = {max_concurrency: max_draft_len}
+
+    max_draft_len = max_draft_len or 0
+    max_total_draft_tokens = getattr(spec_config, "max_total_draft_tokens", 0) or 0
+    is_linear_tree = getattr(spec_config, "is_linear_tree", max_draft_len == max_total_draft_tokens)
+    # Warmup always runs the static width, even if no scheduled batch reaches it.
+    runtime_draft_lengths = {max_draft_len if is_linear_tree else max_total_draft_tokens}
+    if draft_len_schedule is not None and supports_dynamic_draft_len:
+        first_uncovered_batch_size = 1
+        for batch_size_threshold, draft_len in draft_len_schedule.items():
+            if first_uncovered_batch_size > max_batch_size:
+                break
+            if batch_size_threshold >= first_uncovered_batch_size:
+                runtime_draft_lengths.add(draft_len)
+                first_uncovered_batch_size = batch_size_threshold + 1
+        if first_uncovered_batch_size <= max_batch_size:
+            runtime_draft_lengths.add(0)
+    elif draft_len_schedule:
+        # Host drafters pad positive widths to the static length. They also
+        # keep a no-draft graph for a cutoff, or when a schedule can disable
+        # drafting (its keys are lower bounds for these drafters).
+        if (
+            max_concurrency is not None
+            or min(draft_len_schedule) > 1
+            or any(
+                draft_len == 0
+                for threshold, draft_len in draft_len_schedule.items()
+                if threshold <= max_batch_size
+            )
+        ):
+            runtime_draft_lengths.add(0)
+
+    if include_acceptance_gate and is_speculation_gate_enabled(spec_config):
+        runtime_draft_lengths.add(0)
+    return runtime_draft_lengths
+
+
 def _get_num_cuda_graph_padding_dummy_slots(
     spec_config: Optional["DecodingBaseConfig"],
     max_batch_size: int,
@@ -324,42 +386,7 @@ def _get_num_cuda_graph_padding_dummy_slots(
     this persistent ID set. DSpark confidence scheduling doubles the count: a
     ragged graph is padded with a second dummy per draft length.
     """
-    if spec_config is None:
-        return 1
-
-    draft_len_schedule = getattr(spec_config, "draft_len_schedule", None)
-    spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
-    supports_dynamic_draft_len = (
-        spec_dec_mode is not None
-        and hasattr(spec_dec_mode, "support_dynamic_draft_len")
-        and spec_dec_mode.support_dynamic_draft_len()
-    )
-    if draft_len_schedule and supports_dynamic_draft_len:
-        runtime_draft_lengths = set()
-        first_uncovered_batch_size = 1
-        for batch_size_threshold, draft_len in draft_len_schedule.items():
-            if first_uncovered_batch_size > max_batch_size:
-                break
-            if batch_size_threshold >= first_uncovered_batch_size:
-                runtime_draft_lengths.add(draft_len)
-                first_uncovered_batch_size = batch_size_threshold + 1
-        if first_uncovered_batch_size <= max_batch_size:
-            runtime_draft_lengths.add(0)
-    else:
-        max_draft_len = getattr(spec_config, "max_draft_len", 0) or 0
-        max_total_draft_tokens = getattr(spec_config, "max_total_draft_tokens", 0) or 0
-        is_linear_tree = getattr(
-            spec_config,
-            "is_linear_tree",
-            max_draft_len == max_total_draft_tokens,
-        )
-        static_draft_len = max_draft_len if is_linear_tree else max_total_draft_tokens
-        runtime_draft_lengths = {static_draft_len or 0}
-
-    if (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0 and (
-        getattr(spec_config, "acceptance_rate_threshold", 0) or 0
-    ) > 0:
-        runtime_draft_lengths.add(0)
+    runtime_draft_lengths = _reachable_draft_lengths(spec_config, max_batch_size)
     # The second dummy of a ragged graph verifies a window one token longer.
     variants = 2 if getattr(spec_config, "enable_confidence_scheduling", False) else 1
     return variants * len(runtime_draft_lengths)

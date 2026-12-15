@@ -105,9 +105,66 @@ EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/nemotron-3-ultra-throu
 EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/nemotron-3-super-throughput.yaml
 ```
 
+The **experimental cached-prefill profile** targets long prompts on four GB200 GPUs. The measurements in the [DEP4 tuning notes](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/README.md) apply to an earlier revision. Validate output quality and latency with your checkpoint and traffic before deployment.
+
+```shell
+EXTRA_LLM_API_FILE="${TRTLLM_DIR}/examples/configs/curated/nemotron-3-ultra-gb200-cached-prefill.yaml"
+```
+
+This profile uses attention DP4, expert parallelism across four GPUs, five MTP draft tokens, and breakable prefill CUDA graphs with a 4,096-token budget per rank. The cache settings target 88,400-token inputs with an 80,384-token shared prefix and 795 output tokens. The Mamba snapshot is at 80,352 tokens. This leaves one 32-token block of the shared prefix to recompute when the snapshot is reused, including when the final shared block cannot be reused in full. Choose a block-aligned offset within the common prefix for your traffic. For workloads with a wide range of uncached prompt lengths, compare P95 TTFT for both short and long prefills with the optional scheduler override below.
+
+Cake SSD can retain FP32 workspaces for different prompt shapes, streams and carried-state modes. If device memory is tight, set `TRTLLM_ULTRA_CAKE_SSD: "0"` in `env_overrides` to try the Triton path. Keep the KV quota and token budget fixed. Compare peak and retained memory, first-use TTFT and warmed TTFT across the same prompt shapes.
+
+#### Ultra with tensor-parallel attention (TEP4)
+
+Start with this short-context configuration on four GB200 GPUs. The trunk uses TRTLLM-Gen and the BF16 MTP draft uses CUTLASS. The built-in implementation honors `allreduce_strategy=NCCL`. Modeling V2 selects its own reduction.
+
+```yaml
+modeling_v2: require
+trust_remote_code: true
+tensor_parallel_size: 4
+moe_expert_parallel_size: 4
+enable_attention_dp: false
+max_batch_size: 40
+max_seq_len: 8192
+max_num_tokens: 4096
+enable_chunked_prefill: true
+prefill_cuda_graph_backend: disabled
+moe_config:
+  backend: TRTLLM
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: false
+  dtype: fp8
+  free_gpu_memory_fraction: 0.6
+  mamba_ssm_cache_dtype: float16
+  mamba_ssm_stochastic_rounding: true
+  mamba_ssm_philox_rounds: 5
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 5
+  moe_backend: CUTLASS
+  use_rejection_sampling: true
+```
+
 Note: if you don't have access to the source code locally, you can manually create the YAML config file using the code in the dropdowns below.
 
-````{admonition} Show Nemotron v3 Ultra config
+````{admonition} Show Nemotron v3 Ultra cached prefill config for four GB200 GPUs
+:class: dropdown
+
+```{literalinclude} ../../../examples/configs/curated/nemotron-3-ultra-gb200-cached-prefill.yaml
+---
+language: shell
+prepend: |
+  EXTRA_LLM_API_FILE=/tmp/config.yml
+
+  cat << EOF > ${EXTRA_LLM_API_FILE}
+append: EOF
+---
+```
+````
+
+````{admonition} Show Nemotron v3 Ultra throughput config
 :class: dropdown
 
 ```{literalinclude} ../../../examples/configs/curated/nemotron-3-ultra-throughput.yaml
@@ -137,7 +194,7 @@ append: EOF
 ```
 ````
 
-The Ultra config is a starting point tuned for max throughput on 4x B200; adjust the parallelism, batch sizes, and KV cache fraction to match your hardware and traffic pattern.
+For Ultra, set `EXTRA_LLM_API_FILE` to the YAML file for your chosen profile. The long-prefix comparison below uses only the four-GB200 cached-prefill profile.
 
 ### Launch the TensorRT LLM Server
 
@@ -148,6 +205,80 @@ Below are example commands to launch the TensorRT LLM server from within the con
 ```shell
 trtllm-serve nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 --host 0.0.0.0 --port 8000 --reasoning_parser nemotron-v3 --tool_parser qwen3_coder --config ${EXTRA_LLM_API_FILE}
 ```
+
+For an optional scheduler comparison, launch the cached-prefill profile again with the following override. Compare both latency and throughput at the same request rate.
+
+```shell
+trtllm-serve nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
+  --host 0.0.0.0 --port 8000 --reasoning_parser nemotron-v3 --tool_parser qwen3_coder \
+  --config "${EXTRA_LLM_API_FILE}" \
+  --set scheduler_config.context_scheduling_policy=shortest_uncached_first
+```
+
+
+````{admonition} Compare cached-prefill schedulers with a streaming client
+:class: dropdown
+
+Start a fresh server for each policy. Pin both runs to the same model implementation. Expert statistics and synthetic routing can change which implementation is selected. Run the following Python client once per server with the same request rate. It primes the common prefix, then alternates short and long suffixes. Each request has a unique first suffix token. The mean prompt length is 88,400 tokens. This synthetic split tests scheduling under mixed loads. Check server cache counters to confirm actual reuse on each rank.
+
+The client requires `aiohttp`. It measures TTFT from request submission to the first nonempty text event. Throughput includes the drain time and excludes the priming request. The client stops on an HTTP error, an incomplete stream or an unexpected output length.
+
+```python
+import asyncio
+import json
+import math
+import time
+
+import aiohttp
+
+URL = "http://127.0.0.1:8000/v1/completions"
+MODEL = "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
+PREFIX = [1234] * 80384
+RATE = 1.5  # requests per second
+COUNT = 200
+
+
+async def run():
+    async with aiohttp.ClientSession(raise_for_status=True) as client:
+        async def request(i, suffix, outputs):
+            body = dict(model=MODEL, prompt=PREFIX + [2000 + i] * suffix,
+                        max_tokens=outputs, temperature=0, ignore_eos=True,
+                        stream=True, stream_options={"include_usage": True})
+            start = time.monotonic()
+            ttft = generated = None
+            async with client.post(URL, json=body) as response:
+                async for line in response.content:
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        if ttft is None or generated != outputs:
+                            raise RuntimeError((i, ttft, generated))
+                        return suffix, ttft, generated
+                    event = json.loads(data)
+                    if event.get("choices") and event["choices"][0].get("text") and ttft is None:
+                        ttft = time.monotonic() - start
+                    if event.get("usage"):
+                        generated = event["usage"]["completion_tokens"]
+            raise RuntimeError(f"Incomplete stream for request {i}")
+
+        await request(COUNT, 32, 1)
+        start = time.monotonic()
+        tasks = []
+        for i in range(COUNT):
+            await asyncio.sleep(max(0, start + i / RATE - time.monotonic()))
+            tasks.append(asyncio.create_task(request(i, (1024, 15008)[i % 2], 795)))
+        results = await asyncio.gather(*tasks)
+        elapsed = time.monotonic() - start
+        for suffix in (1024, 15008):
+            times = sorted(t for n, t, _ in results if n == suffix)
+            print(suffix, "suffix tokens, P95 TTFT (s)", times[math.ceil(.95 * len(times)) - 1])
+        print("Output tokens/s", sum(n for _, _, n in results) / elapsed)
+
+
+asyncio.run(run())
+```
+````
 
 **Nemotron v3 Super — NVFP4 model (recommended, lowest memory footprint):**
 
@@ -178,14 +309,7 @@ These options provide control over TensorRT LLM's behavior and are set within th
 #### `kv_cache_config.free_gpu_memory_fraction`
 
 * **Description:** A value between `0.0` and `1.0` that specifies the fraction of free GPU memory to reserve for the KV cache after the model is loaded. **Default:** `0.9`.
-* **Recommendation:** Start with the curated configuration's value. If you experience out-of-memory (OOM) errors, try reducing this value to `0.7` or lower.
-
-Update `free_gpu_memory_fraction` in the existing `kv_cache_config` mapping, preserving all other settings. Add the mapping only if it is absent. The following example shows an OOM mitigation setting of `0.7`:
-
-```yaml
-kv_cache_config:
-  free_gpu_memory_fraction: 0.7
-```
+* **Recommendation:** The Ultra cached-prefill profile starts at `0.6`. Lower this fraction if other allocations need more space. If the live KV cache itself does not fit, reduce concurrency or sequence lengths, or free GPU memory for the cache. Preserve the other entries in `kv_cache_config` when tuning this setting.
 
 `trtllm-serve --kv_cache_free_gpu_memory_fraction` (alias `--free_gpu_memory_fraction`) sets the same field. When explicitly provided, the CLI flag overrides the YAML value without a warning. If also specified, `--set kv_cache_config.free_gpu_memory_fraction=...` takes precedence over the flag.
 
@@ -199,7 +323,7 @@ kv_cache_config:
 
 #### `max_seq_len`
 
-* **Description:** The maximum possible sequence length for a single request, including both input and generated output tokens. We won't specifically set it. It will be inferred from model config.
+* **Description:** The maximum possible sequence length for a single request, including both input and generated output tokens. The Ultra cached-prefill profile caps the combined prompt and generated output at 98,304 tokens. Profiles that omit this field use the model configuration.
 
 #### `trust_remote_code`
 * **Description:** Allows loading and executing custom Python code provided by the model repository, such as custom configuration or tokenizer implementations. This option is passed to the Hugging Face loading APIs.

@@ -160,18 +160,16 @@ class MoERunner(TunableRunner):
         self.activation_type = activation_type
         self.unpadded_hidden_size = unpadded_hidden_size if unpadded_hidden_size is not None else 0
 
+        # The native runner fixes the allowed GEMM2 epilogues at construction.
         instance_key = (x_dtype, weight_dtype, output_dtype,
                         use_deepseek_fp8_block_scale, use_w4_group_scaling,
                         use_int8_woq_per_channel, use_mxfp8_act_scaling,
-                        use_mxfp8_weight_scaling)
+                        use_mxfp8_weight_scaling, use_fused_finalize)
 
         if instance_key not in MoERunner.runner_dict:
             MoERunner.runner_dict[
                 instance_key] = torch.classes.trtllm.FusedMoeRunner(
-                    x_dtype, weight_dtype, output_dtype,
-                    use_deepseek_fp8_block_scale, use_w4_group_scaling,
-                    use_int8_woq_per_channel, use_mxfp8_act_scaling,
-                    use_mxfp8_weight_scaling, use_fused_finalize)
+                    *instance_key)
         self.fused_moe_runner = MoERunner.runner_dict[instance_key]
 
     def get_valid_tactics(self, inputs: List[torch.Tensor],

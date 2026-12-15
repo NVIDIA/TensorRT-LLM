@@ -15,6 +15,15 @@ l0_cpu:
       orchestrator: mpi
   tests:
   - unittest/_torch/sampler
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_ultra_sm100_adp4.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_ultra_breakable_step.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_mtp_input_fusion.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_sm100_mtp_row_pick.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_exchange.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_breakable_prefill.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_compact_launcher.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__tep4/test_mtp.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__tep4/test_prefill.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx

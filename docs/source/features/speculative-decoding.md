@@ -376,6 +376,18 @@ Dynamic draft lengths are supported for the following linear drafting modes:
 
 Here, one-model execution runs the target and drafter in one engine; it can still load a separate draft checkpoint. These controls do not provide support for legacy two-model execution paths. For EAGLE 3 and MTP, leave `use_dynamic_tree=False`.
 
+Check these restrictions before you configure an MTP schedule.
+
+* **Attention data parallelism (ADP).** Use a fixed width if the draft head runs collectives across ranks that schedule requests independently. A sharded LM head or an expert exchange can require these collectives. A local cutoff can leave other ranks waiting.
+* **Built-in Nemotron 3 Ultra with TP4 and EP4 (TEP4).** The draft attention layer cannot reconstruct missing KV history. Avoid schedules that skip a head and later resume it. With exact matching, linear MTP-Eagle can change between positive widths. Use a fixed width for rejection sampling.
+* **Nemotron 3 Ultra NVFP4 on Modeling V2.** Use one fixed MTP-Eagle width of 1–5 tokens for both ADP4 and TEP4. The cached-prefill profile uses five draft tokens.
+
+For scheduled MTP, Mamba2 replay requires linear, one-engine MTP-Eagle with the full draft width at every reachable batch size.
+Vanilla MTP uses intermediate verification states even for a constant schedule.
+This includes a single vanilla head with `max_batch_size=16` and `draft_len_schedule={16: 1}`.
+
+The built-in one-model `DraftTarget` path has a separate limitation on recurrent models. Avoid a transition from one draft token to zero because that path can enter ordinary decode before committing the accepted recurrent state.
+
 Schedule keys are **inclusive upper bounds** on the scheduled batch size, including context and generation requests. The runtime uses the first key greater than or equal to the batch size. Above the largest key, the draft length is zero and speculation is disabled. For example:
 
 ```yaml
@@ -390,14 +402,12 @@ speculative_config:
 
 This uses three draft tokens at batch sizes 1–4, two at batch sizes 5–8, and disables speculation at batch size 9 and above. Speculation can resume when the batch size decreases.
 
-Specify an explicit `max_draft_len` and a nonempty schedule. Keys must be positive integers, values must be nonnegative integers no greater than `max_draft_len`, and the smallest key must map exactly to `max_draft_len`. For example, `max_draft_len: 4` with `{8: 2, 32: 1}` is rejected. With CUDA graphs enabled (`cuda_graph_config` is not `None`), setting a schedule automatically enables `cuda_graph_config.enable_padding` and merges its keys into `cuda_graph_config.batch_sizes` for graph coverage.
+For an explicit schedule, set `max_draft_len`. Supply at least one entry. Use positive integer keys and integer values from zero through `max_draft_len`. Set the value of the smallest key to `max_draft_len`. For example, the runtime rejects `max_draft_len: 4` with `{8: 2, 32: 1}`.
 
-`max_concurrency=N` is a shortcut for a cutoff: for the supported modes above, it is translated to `draft_len_schedule: {N: max_draft_len}`. There are current limitations to this shortcut:
+For a single cutoff, set only `max_concurrency=N`. Omit `draft_len_schedule`. The runtime uses `{N: max_draft_len}`. Linear MTP honors the cutoff even when the loader infers or limits the width from the checkpoint. For EAGLE 3, specify `decoding_type: Eagle3` directly to avoid a validation error during conversion from `Eagle`.
 
-* Set `max_draft_len` explicitly for MTP. If it is inferred later from the checkpoint, the translation is not repeated and the cutoff is ignored.
-* Rebuilding a translated configuration from serialized arguments loses the private translation marker and raises the mutual-exclusion error. This happens when applying model defaults (including Qwen3-Next, Qwen3.5, DeepSeek-V4, Nemotron-H, and Gemma 4) and when converting `decoding_type: Eagle` to `Eagle3`. Use an explicit `draft_len_schedule` with `max_draft_len`, and use `Eagle3` directly.
-
-For a cutoff at batch size four with three draft tokens, replace the example's schedule with `{4: 3}` and keep `max_concurrency` unset. This avoids the shortcut's translation limitations. For MTP, choose a `max_draft_len` supported by the checkpoint.
+With CUDA graphs enabled, the runtime enables padding and adds schedule keys up to the largest configured graph batch size.
+For example, a cutoff of 3 adds batch size 3 to `[1, 4]`. This lets three requests use a graph with drafting when batch size 4 disables drafting.
 
 Other drafting configurations differ:
 
@@ -417,7 +427,7 @@ Dynamic trees have the same limitation: the recorded denominator can be the tota
 Leave the acceptance-rate cutoff disabled when using dynamic trees, `draft_len_schedule`, or `max_concurrency` in the current implementation.
 ```
 
-The feature is disabled when the window is unset or zero, or the threshold is unset. Model-specific restrictions still apply; for example, Kimi K3 helix rejects these acceptance-rate options.
+The runtime disables the cutoff if either the window or the threshold is zero or unset. Kimi K3 helix rejects these acceptance-rate options.
 
 ## Usage with `trtllm-bench` and `trtllm-serve`
 

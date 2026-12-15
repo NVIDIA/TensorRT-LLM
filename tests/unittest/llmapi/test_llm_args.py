@@ -1903,6 +1903,19 @@ def test_post_processor_hook_rejected_with_skip_tokenizer_init():
 class TestModelDefaults:
     """Test suite for model-specific default overrides functionality."""
 
+    def test_defaults_rebuild_inferred_mtp_schedule(self):
+        args = TorchLlmArgs(model="/tmp/dummy_model",
+                            speculative_config=MTPDecodingConfig(
+                                max_draft_len=5, max_concurrency=16))
+        for _ in range(2):
+            apply_model_defaults_to_llm_args(args,
+                                             {"enable_chunked_prefill": False})
+            assert args.speculative_config.draft_len_schedule == {16: 5}
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            MTPDecodingConfig(max_draft_len=5,
+                              max_concurrency=16,
+                              draft_len_schedule={16: 5})
+
     @pytest.mark.parametrize("key", [None, b"deployment-key"])
     def test_model_defaults_preserve_private_transceiver_key(self, key):
         config = CacheTransceiverConfig(backend="NIXL",

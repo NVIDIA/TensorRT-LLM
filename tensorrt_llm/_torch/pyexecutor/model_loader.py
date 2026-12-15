@@ -50,7 +50,7 @@ from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
 from ..model_config import (ModelConfig,
                             _validate_encoder_attention_backend_support)
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
-from ..modeling_v2._router_index import (registered_routes,
+from ..modeling_v2._router_index import (registered_routes, report_config_error,
                                          without_feature_checks)
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
@@ -67,7 +67,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
+from .config_utils import (is_glm5_next, is_hybrid_linear, is_minimax_m3,
+                           is_mla, is_qwen3_hybrid,
                            normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
@@ -434,6 +435,130 @@ def validate_confidence_scheduling_support(
             "DSpark confidence scheduling is not validated for "
             f"{type(model).__name__} with this speculative configuration; set "
             "speculative_config.enable_confidence_scheduling=False")
+
+
+def _apply_inferred_mtp_graph_sizes(llm_args: TorchLlmArgs) -> None:
+    """Mirror the explicit schedule's padding policy after checkpoint inference."""
+    spec = llm_args.speculative_config
+    graph = llm_args.cuda_graph_config
+    if (graph is None or not graph.batch_sizes
+            or not getattr(spec, "_translated_from_max_concurrency", False)
+            or not spec.draft_len_schedule):
+        return
+    graph.enable_padding = True
+    graph.batch_sizes = graph._merge_schedule_keys(graph.batch_sizes,
+                                                   spec.draft_len_schedule)
+
+
+def _draft_uses_adp_collectives(config: ModelConfig) -> bool:
+    """Check the resolved draft, whose layer types can differ from the trunk."""
+    mapping = config.mapping
+    if mapping.tp_group_shares_requests or mapping.tp_size <= 1:
+        return False
+
+    cfg = config.pretrained_config
+    architectures = getattr(cfg, "architectures", None) or ()
+    model_type = getattr(cfg, "model_type", None)
+    if (model_type in ("nemotron_h", "nemotron_h_puzzle")
+            or "NemotronHForCausalLM" in architectures):
+        blocks = getattr(cfg, "mtp_layers_block_type", None) or ()
+        pattern = getattr(cfg, "mtp_hybrid_override_pattern", None) or ""
+        # Nemotron's dense MTP down projection reduces its row-parallel output.
+        if "-" in pattern or "mlp" in blocks:
+            return True
+        has_moe = "E" in pattern or "moe" in blocks
+    elif architectures and (is_qwen3_hybrid(cfg) or architectures[0]
+                            in ("Qwen3_5ForConditionalGeneration",
+                                "Qwen3_5MoeForConditionalGeneration")):
+        # Qwen3NextMTPHead gathers rows for a TP draft head even on dense
+        # Qwen3.5. The draft layer uses the same MLP choice as the trunk.
+        text_config = getattr(cfg, "text_config", None) or cfg
+        has_moe = (getattr(text_config, "num_experts", 0) or 0) > 0
+    elif is_glm5_next(cfg):
+        # Every Glm5NextMTP block dispatches routed experts across ADP ranks.
+        has_moe = True
+    elif (model_type
+          in ("deepseek_v3", "deepseek_v32", "glm_moe_dsa", "glm4_moe")
+          or any(arch in ("DeepseekV3ForCausalLM", "DeepseekV32ForCausalLM",
+                          "GlmMoeDsaForCausalLM", "Glm4MoeForCausalLM")
+                 for arch in architectures)):
+        # DeepseekV3MTP inherits the decoder's layer-index rule. Its dense
+        # projections are replicated under ADP. Glm4MTP has no frequency stride.
+        spec = config.spec_config
+        count = 1 if spec.spec_dec_mode.is_mtp_eagle_one_model(
+        ) else spec.max_draft_len
+        start = getattr(cfg, "num_hidden_layers", 0)
+        stride = (1 if model_type == "glm4_moe" else getattr(
+            cfg, "moe_layer_freq", 1))
+        has_moe = (getattr(cfg, "n_routed_experts", None) is not None and any(
+            i >= getattr(cfg, "first_k_dense_replace", 0) and i % stride == 0
+            for i in range(start, start + count)))
+    else:
+        return False
+    return mapping.enable_lm_head_tp_in_adp or (
+        has_moe and (mapping.moe_ep_size > 1 or mapping.moe_tp_size > 1))
+
+
+def _validate_mtp_schedule(config: ModelConfig, llm_args: TorchLlmArgs,
+                           max_num_tokens: int) -> None:
+    """Check the actual MTP head after checkpoint and replacement resolution."""
+    spec = config.spec_config
+    if spec is None or not spec.spec_dec_mode.is_mtp_one_model():
+        return
+    cfg = config.pretrained_config
+    architectures = getattr(cfg, "architectures", None) or ()
+    ultra = ("NemotronHForCausalLM" in architectures
+             and getattr(cfg, "hidden_size", None) == 8192
+             and getattr(cfg, "n_routed_experts", None) == 512
+             and getattr(cfg, "num_experts_per_tok", None) == 22)
+    collective = _draft_uses_adp_collectives(config)
+    if not ultra and not collective:
+        return
+
+    from .kv_cache.mamba_cache_manager.common import _reachable_draft_lengths
+
+    # Sampling fan-out can put all generated rows on the same ADP rank.
+    # Use the whole scheduling cap, not a per-rank parent-request quota.
+    rows = min(llm_args.max_batch_size or max_num_tokens, max_num_tokens)
+    widths = _reachable_draft_lengths(spec, rows)
+    if len(widths) > 1 and collective:
+        raise ValueError(
+            "MTP draft collectives require a fixed width across attention DP ranks"
+        )
+    if not ultra:
+        return
+
+    scheduled = _reachable_draft_lengths(spec,
+                                         rows,
+                                         include_acceptance_gate=False)
+    if any(width > spec.tokens_per_gen_step - 1 for width in scheduled):
+        raise ValueError(
+            "Ultra MTP draft length exceeds the allocated verify window")
+    # The dynamic MTP worker is selected by the flag even when the node
+    # budget equals the depth.
+    tree = (spec.spec_dec_mode.is_mtp_eagle_one_model()
+            and spec.use_dynamic_tree) or not spec.is_linear_tree
+    if tree and 0 in widths:
+        raise ValueError("Ultra MTP tree drafting cannot skip a draft step")
+    if len(widths) <= 1:
+        return
+
+    blocks = getattr(cfg, "mtp_layers_block_type", None) or ()
+    pattern = getattr(cfg, "mtp_hybrid_override_pattern", None) or ""
+    uses_kv = "attention" in blocks or "*" in pattern
+    if tree:
+        raise ValueError("Ultra MTP tree drafting requires a fixed width")
+    if len(scheduled) <= 1:
+        # A permanent acceptance-gate cutoff cannot resume a skipped head.
+        return
+    if uses_kv and (0 in scheduled or spec.spec_dec_mode.is_mtp_vanilla()):
+        raise ValueError(
+            "Ultra MTP cannot backfill the KV history of skipped draft heads")
+    if spec.use_rejection_sampling and (len(scheduled - {0}) > 1 or
+                                        not llm_args.disable_overlap_scheduler):
+        raise ValueError(
+            "Ultra MTP rejection sampling requires fixed draft probability rows"
+        )
 
 
 def release_localized_moe_weights(model: torch.nn.Module) -> None:
@@ -916,6 +1041,24 @@ def _check_post_init_model_compat(
             "and MX loaders cannot materialize them")
 
 
+class _PeerLoadError(RuntimeError):
+    """All ranks have already exchanged this failure. Do not report it twice."""
+
+
+def _agree_on_load(mapping: Mapping,
+                   error: BaseException | None = None) -> None:
+    """Stop every rank before the next collective if a local load failed."""
+    from ..distributed.communicator import Distributed
+
+    message = None if error is None else f"{type(error).__name__}: {error}"
+    reports = Distributed.get(mapping).allgather(message)
+    if error is None:
+        for rank, failure in enumerate(reports):
+            if failure is not None:
+                raise _PeerLoadError(
+                    f"Rank {rank} failed to load the model: {failure}")
+
+
 def _load_checkpoint_into_model(
     checkpoint_loader: BaseCheckpointLoader,
     checkpoint_dir: str,
@@ -966,6 +1109,18 @@ def _load_checkpoint_into_model(
         load_weights_kwargs["model"] = model
     load_weights_kwargs.update(extra_load_weights_kwargs or {})
     key_prefixes = load_weights_kwargs.get("key_prefixes")
+
+    if (isinstance(checkpoint_loader, HfCheckpointLoader) and getattr(
+            type(model), "finalize_collective_load", None) is not None):
+        # Agree after each mapper is ready. A peer may have failed during
+        # construction and be waiting in ModelLoader.load.
+        _agree_on_load(mapping)
+        if mapping.world_size > 1 and isinstance(
+                checkpoint_loader.weight_loader, HfWeightLoader):
+            # Native prefetch uses node collectives even on cache hits. A
+            # local file error on a miss can occur before the first one.
+            # Apply the same cap to striped and MX fallback reads.
+            load_weights_kwargs["_allow_prefetch"] = False
 
     # If possible, use rank-striped read-ahead IO policy to faster reading:
     # - Must be HfCheckpointLoader, not its derived class
@@ -1427,6 +1582,7 @@ class ModelLoader:
             update_spec_config_from_model_config(llm_args.speculative_config,
                                                  config.pretrained_config,
                                                  preference_cls)
+            _apply_inferred_mtp_graph_sizes(llm_args)
 
         # Resolve "auto" sentinel values after model defaults are applied.
         _resolve_transceiver_runtime_auto(llm_args, preference_cls,
@@ -1546,8 +1702,22 @@ class ModelLoader:
             with timing_metric(
                     ModelLoaderMetricNames.TOTAL_MODEL_LOADING_SECONDS.value,
                     self._metrics):
-                model, moe_load_balancer = self._timed_load(
-                    checkpoint_dir, checkpoint_loader)
+                # Only targets with a collective finalizer need these barriers.
+                # Keep the error path independent of a model instance: a rank
+                # may fail while constructing the module or its children.
+                self._needs_load_agreement = False
+                try:
+                    model, moe_load_balancer = self._timed_load(
+                        checkpoint_dir, checkpoint_loader)
+                except _PeerLoadError:
+                    raise
+                except BaseException as error:
+                    if self._needs_load_agreement:
+                        _agree_on_load(self.mapping, error)
+                    raise
+                if self._needs_load_agreement:
+                    _agree_on_load(self.mapping)
+                    model.finalize_collective_load()
 
             release_seconds = _release_checkpoint_page_cache(
                 self._checkpoint_dirs_read)
@@ -1692,6 +1862,10 @@ class ModelLoader:
                     self.spec_config.speculative_model)
 
         elif load_format == LoadFormat.GMS:
+            # Report construction and identity failures before any peer opens
+            # a GMS session or commits weights to its shared pool.
+            if self._needs_load_agreement:
+                _agree_on_load(self.mapping)
             gms_result = gms_loading.load_gms_weights(
                 model,
                 gms_config=self.llm_args.gms_config,
@@ -1914,13 +2088,12 @@ class ModelLoader:
         if loads_draft_weights:
             model.draft_model.load_weights_from_target_model(model)
 
-    def _load_and_validate_config(
+    def _read_engine_config(
             self, checkpoint_dir: str,
             checkpoint_loader: BaseCheckpointLoader) -> ModelConfig:
-        """Loads and validates the model configuration."""
-        from tensorrt_llm._torch.speculative.utils import (
-            resolve_mtp_checkpoint_source, update_spec_config_from_model_config,
-            uses_mtp_head_checkpoint)
+        """Build the rank-local config before deciding which target to use."""
+        from tensorrt_llm._torch.speculative.utils import \
+            resolve_mtp_checkpoint_source
 
         resolve_mtp_checkpoint_source(self.spec_config, checkpoint_dir)
 
@@ -1988,7 +2161,21 @@ class ModelLoader:
         if self.llm_args.model_kwargs is not None:
             load_config_kwargs['model_kwargs'] = self.llm_args.model_kwargs
 
-        config = checkpoint_loader.load_config(**load_config_kwargs)
+        return checkpoint_loader.load_config(**load_config_kwargs)
+
+    def _load_and_validate_config(
+            self, checkpoint_dir: str,
+            checkpoint_loader: BaseCheckpointLoader) -> ModelConfig:
+        """Loads and validates the model configuration."""
+        from tensorrt_llm._torch.speculative.utils import (
+            update_spec_config_from_model_config, uses_mtp_head_checkpoint)
+
+        try:
+            config = self._read_engine_config(checkpoint_dir, checkpoint_loader)
+        except Exception as error:
+            report_config_error(self.mapping, self.llm_args, error)
+            raise
+
         # Decided here, after `load_config_and_apply_defaults` resolved the
         # built-in class and applied its model defaults to `llm_args`: a
         # modeling_v2 target reads the arguments as the engine will run with
@@ -1996,6 +2183,9 @@ class ModelLoader:
         loaded = copy.copy(config)
         modeling_v2_target = modeling_v2_resolve_on_all_ranks(
             config, self.llm_args)
+        self._needs_load_agreement = getattr(modeling_v2_target,
+                                             "finalize_collective_load",
+                                             None) is not None
         resolved_config = replace(config if modeling_v2_target
                                   and not loaded.mm_encoder_only else loaded,
                                   modeling_v2_target=modeling_v2_target)
@@ -2015,6 +2205,8 @@ class ModelLoader:
             # have to reach the config the model is actually built from.
             update_spec_config_from_model_config(self.spec_config,
                                                  config.pretrained_config)
+
+        _validate_mtp_schedule(config, self.llm_args, self.max_num_tokens)
 
         # Store nvfp4 config in extra_attrs for Linear layer access
         config.extra_attrs[

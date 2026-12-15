@@ -19,6 +19,7 @@ if sys.version_info[:2] >= (3, 12):
 else:
     from typing_extensions import override
 
+from tensorrt_llm._torch.pyexecutor.config_utils import is_speculation_gate_enabled
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     MambaLayerCache,
@@ -26,6 +27,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
     _promote_intermediate_states,
+    _reachable_draft_lengths,
     _resolve_base_geometry_from_source,
     _stack_state_views,
 )
@@ -546,19 +548,52 @@ class ReplayHistory:
         self._pool_layers = None
 
 
+def mamba2_has_variable_draft_width(
+    spec_config: object | None, max_batch_size: int | None = None
+) -> bool:
+    """Replay needs a full verify window on every subsequent generation step."""
+    schedule = getattr(spec_config, "draft_len_schedule", None)
+    if schedule is None and getattr(spec_config, "max_concurrency", None) is None:
+        return is_speculation_gate_enabled(spec_config)
+
+    # A schedule is only proven safe for linear one-engine MTP-Eagle. Do not
+    # infer a cap from CUDA graph sizes: eager batches can exceed those sizes.
+    mode = getattr(spec_config, "spec_dec_mode", None)
+    if mode is None or not mode.is_mtp_eagle_one_model():
+        return True
+    width = spec_config.max_draft_len
+    if width is None or not spec_config.is_linear_tree:
+        return True
+    allocated = spec_config.tokens_per_gen_step - 1
+    widths = _reachable_draft_lengths(spec_config, max_batch_size or 1)
+    if schedule and max(schedule.values()) > min(width, allocated):
+        raise ValueError("Mamba2 draft length exceeds the allocated verify window")
+    return not max_batch_size or allocated != width or widths != {allocated}
+
+
 def create_mamba2_state(
-    *, spec_config: object | None, use_replay: bool, stochastic_rounding: bool = False
+    *,
+    spec_config: object | None,
+    use_replay: bool,
+    stochastic_rounding: bool = False,
+    max_batch_size: int | None = None,
 ) -> Mamba2State | ReplayHistory:
     """Build Mamba2 intermediate state or compact replay history."""
+    variable_width = mamba2_has_variable_draft_width(spec_config, max_batch_size)
     if use_replay:
         if spec_config is None:
             raise ValueError("Mamba replay requires speculative decoding")
+        if variable_width:
+            raise ValueError("Mamba2 replay requires a fixed draft width")
         return ReplayHistory(spec_config.tokens_per_gen_step)
     return Mamba2State(stochastic_rounding=stochastic_rounding)
 
 
 def _mamba2_replay_gate(
-    spec_config: object | None, ssm_cache_dtype: torch.dtype, stochastic_rounding: bool
+    spec_config: object | None,
+    ssm_cache_dtype: torch.dtype,
+    stochastic_rounding: bool,
+    max_batch_size: int | None = None,
 ) -> tuple[bool, list[str]]:
     """Return whether Mamba2 replay is selected, with the reasons it is not."""
     sm = get_sm_version()
@@ -568,6 +603,11 @@ def _mamba2_replay_gate(
         reasons.append("Replay kernel requires speculative decoding; using non-replay path")
     if spec_config is not None and (getattr(spec_config, "use_dynamic_tree", False)):
         reasons.append("Replay kernel incompatible with tree attention; using legacy MTP path")
+        use_replay = False
+    if mamba2_has_variable_draft_width(spec_config, max_batch_size):
+        # Replay commits an accepted prefix on the next fixed-width verify launch.
+        # A draft-free step needs that state already materialized in the pool.
+        reasons.append("Dynamic draft length requires intermediate Mamba states")
         use_replay = False
     if stochastic_rounding and ssm_cache_dtype == torch.float16 and not (100 <= sm < 120):
         reasons.append(
@@ -586,15 +626,21 @@ def select_mamba2_state(
     spec_config: object | None,
     ssm_cache_dtype: torch.dtype,
     stochastic_rounding: bool,
+    max_batch_size: int | None = None,
 ) -> Mamba2State | ReplayHistory:
     """Apply Mamba2 replay gates and return its selected update policy."""
-    use_replay, reasons = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
+    use_replay, reasons = _mamba2_replay_gate(
+        spec_config, ssm_cache_dtype, stochastic_rounding, max_batch_size
+    )
     for reason in reasons:
         logger.info(reason)
     if os.environ.get("TRTLLM_USE_MAMBA_REPLAY", "1") != "0":
         logger.info("Replay kernel is not changed since TRTLLM_USE_MAMBA_REPLAY=1")
     return create_mamba2_state(
-        spec_config=spec_config, use_replay=use_replay, stochastic_rounding=stochastic_rounding
+        spec_config=spec_config,
+        use_replay=use_replay,
+        stochastic_rounding=stochastic_rounding,
+        max_batch_size=max_batch_size,
     )
 
 
@@ -651,6 +697,12 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         pool_args.setdefault("conv_state_layout", "x_b_c")
         super().__init__(**pool_args)
 
+    @property
+    @override
+    def is_context_only_cache(self) -> bool:
+        """Every rank of a context worker omits generation-only Mamba buffers."""
+        return self._context_only
+
     @override
     def _initialize_spec_state(self) -> Mamba2State | ReplayHistory:
         if self._requested_replay is not None:
@@ -658,13 +710,21 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
                 spec_config=self.spec_config,
                 use_replay=self._requested_replay,
                 stochastic_rounding=self._mamba_ssm_stochastic_rounding,
+                max_batch_size=self._state_layout.max_batch_size,
             )
         else:
             state = select_mamba2_state(
                 spec_config=self.spec_config,
                 ssm_cache_dtype=self.ssm_state_dtype,
                 stochastic_rounding=self._mamba_ssm_stochastic_rounding,
+                max_batch_size=self._state_layout.max_batch_size,
             )
+
+        if self._context_only:
+            # No verify step can follow a disaggregated prefill. Keep ordinary
+            # state and seeds, without histories indexed by physical pool slot.
+            self._state_layout = replace(self._state_layout, spec_config=None)
+            return Mamba2State(stochastic_rounding=self._mamba_ssm_stochastic_rounding)
 
         if isinstance(state, ReplayHistory):
             from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -800,6 +860,19 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
             self._replay_region.shutdown()
         super().shutdown()
 
+    @override
+    def _largest_max_batch_size_for_gpu_quota(self, gpu_quota: int) -> int | None:
+        # The base search keeps the original replay region. Below a schedule
+        # cutoff it may need a different layout, invalidating the fit estimate.
+        if (
+            self._requested_replay is None
+            and not self._context_only
+            and mamba2_has_variable_draft_width(self.spec_config, self.max_batch_size)
+            and not mamba2_has_variable_draft_width(self.spec_config, 1)
+        ):
+            return None
+        return super()._largest_max_batch_size_for_gpu_quota(gpu_quota)
+
     @classmethod
     @override
     def _estimate_fixed_region_bytes(
@@ -814,7 +887,9 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         if _is_disagg_context_server(kwargs.get("is_disagg", False)):
             return 0
         return Mamba2ReplayRegion.estimate_fixed_bytes(
-            cls._estimate_replay_bytes_per_slot(model_config, mapping, **kwargs),
+            cls._estimate_replay_bytes_per_slot(
+                model_config, mapping, max_batch_size=max_batch_size, **kwargs
+            ),
             mapping,
             max_batch_size,
             kv_cache_config.max_util_for_resume,
@@ -848,7 +923,14 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
             getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
             and ssm_cache_dtype == torch.float16,
         )
-        use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
+        use_replay = kwargs.get("use_replay_state_update")
+        cap = kwargs.get("max_batch_size")
+        if use_replay is None:
+            use_replay, _ = _mamba2_replay_gate(
+                spec_config, ssm_cache_dtype, stochastic_rounding, cap
+            )
+        elif mamba2_has_variable_draft_width(spec_config, cap) and use_replay:
+            raise ValueError("Mamba2 replay requires a fixed draft width")
         if not use_replay:
             return 0
         context = geometry.to_estimation_layout(

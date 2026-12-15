@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from collections import deque
 from typing import Deque, Optional, Tuple
 
@@ -67,8 +70,11 @@ class SpeculationGate:
         self.num_recorded_samples += 1
 
         if self.num_recorded_samples >= self.window:
-            avg_acceptance_rate = (self.acceptance_rate_sum /
-                                   len(self.acceptance_rate_history))
+            # Subtracting expired samples can leave a tiny negative residue.
+            # A threshold of zero must never disable speculative decoding.
+            avg_acceptance_rate = max(
+                0.0,
+                self.acceptance_rate_sum / len(self.acceptance_rate_history))
             if avg_acceptance_rate < self.threshold:
                 self.disabled = True
                 logger.info(

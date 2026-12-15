@@ -116,7 +116,7 @@ from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
 from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
-from .config_utils import is_decode_only
+from .config_utils import is_decode_only, is_speculation_gate_enabled
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
                                             is_one_token_request)
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
@@ -1522,11 +1522,10 @@ class PyExecutor:
         self.speculation_permanently_disabled = False
         self.speculation_gate = None
         spec_config = self.model_engine.spec_config
-        if spec_config is not None:
-            window = getattr(spec_config, 'acceptance_rate_window_size', None)
-            threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
-            if window and threshold is not None:
-                self.speculation_gate = SpeculationGate(window, threshold)
+        if is_speculation_gate_enabled(spec_config):
+            self.speculation_gate = SpeculationGate(
+                spec_config.acceptance_rate_window_size,
+                spec_config.acceptance_rate_threshold)
 
         self._dspark_cost_profiler = None
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
@@ -10711,14 +10710,18 @@ class PyExecutor:
         # so validation also works on executors that do not define it.
         PyExecutor._validate_context_only_connector(self, request)
 
-        if getattr(self.model_engine, "_dspark_context_worker", False) is True:
+        dspark_context = getattr(self.model_engine, "_dspark_context_worker",
+                                 False) is True
+        if dspark_context or is_context_only_kv_cache(
+                getattr(self, "kv_cache_manager", None)):
             # Overlap can schedule another step before the context KV is sent.
             if (request.is_generation_only_request
                     or (request.max_new_tokens > 1 and
                         (not request.is_context_only_request
                          or not self.disable_overlap_scheduler))):
+                worker = "DeepSeek-V4.1 DSpark" if dspark_context else "KV cache"
                 raise ValueError(
-                    "A DeepSeek-V4.1 DSpark context worker cannot run decode. "
+                    f"A {worker} context worker cannot run decode. "
                     "Send generation requests through the disaggregated server."
                 )
 

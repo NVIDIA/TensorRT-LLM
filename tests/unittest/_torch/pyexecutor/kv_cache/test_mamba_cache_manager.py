@@ -98,6 +98,8 @@ from tensorrt_llm._torch.modules.mamba.cache_manager import (
     ReplayHistory,
     ReplayStateUpdateMetadata,
     _advance_replay_state,
+    create_mamba2_state,
+    select_mamba2_state,
 )
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
@@ -192,6 +194,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MambaStateConfig,
     MTPDecodingConfig,
+    NGramDecodingConfig,
     SADecodingConfig,
     SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
@@ -278,6 +281,21 @@ def test_cuda_graph_padding_dummy_slot_count_tracks_reachable_draft_lengths():
         max_draft_len=4, max_total_draft_tokens=4, enable_confidence_scheduling=True
     )
     assert _get_num_cuda_graph_padding_dummy_slots(confidence, 64) == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "options,slots",
+    [
+        ({"max_concurrency": 2}, 2),
+        ({"draft_len_schedule": {1: 3, 4: 1}}, 1),
+        ({"draft_len_schedule": {1: 3, 4: 0}}, 2),
+        ({"draft_len_schedule": {2: 3}}, 2),
+    ],
+)
+def test_host_drafter_padding_slots_cover_warmup_widths(options, slots):
+    config = NGramDecodingConfig(max_draft_len=3, **options)
+    assert _get_num_cuda_graph_padding_dummy_slots(config, 8) == slots
 
 
 def _hybrid_model_config():
@@ -7654,7 +7672,16 @@ def test_v2_mamba2_replay_without_speculative_replay_declares_no_private_buffers
     plain = _build_v2_hybrid_with_mamba_layer(num_mamba_layers=2)
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     context_server = _build_v2_mamba2_replay_manager(is_disagg=True)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    generation_server = _build_v2_mamba2_replay_manager(is_disagg=True)
     try:
+        # The same MTP width has different allocations on the two peers.
+        assert context_server.is_context_only_cache
+        assert not generation_server.is_context_only_cache
+        assert isinstance(generation_server, NemotronHybridCacheManager)
+        assert generation_server.get_replay_state_update_metadata() is not None
+        cache = _layer_cache_as(generation_server, 0, Mamba2LayerCache)
+        assert cache.intermediate_conv_window is not None
         for mgr in (plain, context_server):
             assert isinstance(mgr, NemotronHybridCacheManager)
             assert mgr.replay_layer_group_id is None
@@ -7663,14 +7690,14 @@ def test_v2_mamba2_replay_without_speculative_replay_declares_no_private_buffers
             assert mgr.cuda_replay_state_indices is mgr.cuda_state_indices
             mgr.add_dummy_requests([3], token_nums=[8], is_gen=False)
             assert mgr.get_replay_state_indices([3]) == mgr.get_state_indices([3], [False])
-        # The context server's replay history is standalone and indexed by state slot.
-        replay = context_server._speculative_state
-        assert isinstance(replay, ReplayHistory)
-        assert isinstance(replay.old_x, torch.Tensor)
-        assert replay.old_x.shape[1] == context_server.all_ssm_states[0].shape[0]
+        # Context-only workers own neither standalone histories nor verify buffers.
+        assert context_server.get_replay_state_update_metadata() is None
+        assert context_server.intermediate_ssm_states is None
+        assert context_server.intermediate_conv_states is None
     finally:
         plain.shutdown()
         context_server.shutdown()
+        generation_server.shutdown()
 
 
 class _ReplaySlotOverride:
@@ -8827,6 +8854,245 @@ def test_v2_hybrid_replay_update_skips_dummy_and_padding_rows(monkeypatch):
 
     assert policy.prev_num_accepted_tokens.tolist() == [13, 3, 13, 13]
     assert policy.cache_buf_idx.tolist() == [1, 0, 1, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("schedule", [{"draft_len_schedule": {2: 3}}, {"max_concurrency": 2}])
+def test_mamba2_effective_cap_selects_one_replay_policy(monkeypatch, schedule):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        _resolve_legacy_replay_options,
+    )
+
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "1")
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modules.mamba.cache_manager.get_sm_version", lambda: 100
+    )
+    config = MTPDecodingConfig(max_draft_len=3, **schedule)
+    params = SimpleNamespace(
+        num_heads=4,
+        head_dim=8,
+        state_size=8,
+        n_groups=1,
+        dtype=torch.float16,
+        mamba_ssm_cache_dtype=torch.float16,
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modules.mamba.cache_manager._get_local_mamba_cache_layout",
+        lambda *args, **kwargs: (params, 2, 1),
+    )
+
+    def policy(cap):
+        return select_mamba2_state(
+            spec_config=config,
+            ssm_cache_dtype=torch.float16,
+            stochastic_rounding=False,
+            max_batch_size=cap,
+        ).uses_replay
+
+    def legacy(cap, force):
+        return _resolve_legacy_replay_options(
+            CppMambaHybridCacheManager,
+            "nemotron_hybrid",
+            config,
+            torch.float16,
+            False,
+            force,
+            max_batch_size=cap,
+        )[1]
+
+    def estimated(cap, force=None):
+        return NemotronHybridCacheManager._estimate_replay_bytes_per_slot(
+            None, Mapping(), spec_config=config, max_batch_size=cap, use_replay_state_update=force
+        )
+
+    assert policy(2) and legacy(2, None) and estimated(2) > 0
+    assert not policy(3) and not legacy(3, None) and estimated(3) == 0
+    assert not policy(None)
+    assert not legacy(2, False) and estimated(2, False) == 0
+    assert _get_num_cuda_graph_padding_dummy_slots(config, 2) == 1
+    assert _get_num_cuda_graph_padding_dummy_slots(config, 3) == 2
+    with pytest.raises(ValueError, match="fixed draft width"):
+        legacy(3, True)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        create_mamba2_state(spec_config=config, use_replay=True, max_batch_size=3)
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "0")
+    assert not policy(2) and not legacy(2, None) and estimated(2) == 0
+    assert legacy(2, True) and estimated(2, True) > 0
+
+
+@pytest.mark.cpu_only
+def test_mamba2_schedule_after_checkpoint_width_resolution():
+    from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+
+    config = MTPDecodingConfig(max_concurrency=16)
+    update_spec_config_from_model_config(config, SimpleNamespace(num_nextn_predict_layers=1))
+    assert config.draft_len_schedule == {16: 1}
+    clipped = MTPDecodingConfig(max_concurrency=16, max_draft_len=5)
+    update_spec_config_from_model_config(clipped, SimpleNamespace(num_nextn_predict_layers=2))
+    assert clipped.draft_len_schedule == {16: 2}
+
+    # A read-only sizing query must also handle a cutoff before translation.
+    pending = MTPDecodingConfig(max_concurrency=16)
+    pending.max_draft_len = pending.max_total_draft_tokens = 5
+    assert not mamba2_has_variable_draft_width(pending, 16)
+    assert mamba2_has_variable_draft_width(pending, 17)
+    assert _get_num_cuda_graph_padding_dummy_slots(pending, 17) == 2
+    assert pending.draft_len_schedule is None
+
+    # An empty internal schedule yields zero at runtime and full width during warmup.
+    empty = MTPDecodingConfig(max_draft_len=5)
+    empty.draft_len_schedule = {}
+    assert mamba2_has_variable_draft_width(empty, 16)
+    assert _get_num_cuda_graph_padding_dummy_slots(empty, 16) == 2
+
+    # The width was unknown when this config was validated.
+    oversize = MTPDecodingConfig(draft_len_schedule={1: 5, 2: 6})
+    oversize.max_draft_len = oversize.max_total_draft_tokens = 5
+    with pytest.raises(ValueError, match="allocated verify window"):
+        mamba2_has_variable_draft_width(oversize, 2)
+
+
+@skip_no_cuda
+def test_mamba2_equal_cap_allocates_only_replay(monkeypatch):
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "1")
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("Replay needs SM80 or later")
+    spec = MTPDecodingConfig(
+        max_draft_len=5,
+        draft_len_schedule={16: 5},
+        acceptance_rate_window_size=2,
+        acceptance_rate_threshold=0.0,
+    )
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        spec_config=spec, max_batch_size=16, use_replay_state_update=None, max_tokens=4096
+    )
+    try:
+        assert isinstance(mgr, NemotronHybridCacheManager)
+        assert mgr.get_replay_state_update_metadata() is not None
+        assert mgr.intermediate_ssm_states is None
+        assert mgr._fixed_region_quota() > 0
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize(
+    "dynamic",
+    [
+        {"draft_len_schedule": {1: 3, 2: 2, 3: 0}},
+        {"acceptance_rate_window_size": 2, "acceptance_rate_threshold": 0.5},
+    ],
+)
+def test_dynamic_mamba_commits_accepted_prefix_before_plain_decode(monkeypatch, dynamic):
+    from tensorrt_llm._torch.modules.mamba.selective_state_update import selective_state_update
+
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "1")
+    fixed = MTPDecodingConfig(max_draft_len=3)
+    assert select_mamba2_state(
+        spec_config=fixed, ssm_cache_dtype=torch.float32, stochastic_rounding=False
+    ).uses_replay
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        _resolve_legacy_replay_options,
+    )
+
+    config = MTPDecodingConfig(max_draft_len=3, **dynamic)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        create_mamba2_state(spec_config=config, use_replay=True)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        _resolve_legacy_replay_options(
+            CppMambaHybridCacheManager, "nemotron_hybrid", config, torch.float32, False, True
+        )
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        spec_config=config,
+        use_replay_state_update=None,
+        mamba_ssm_cache_dtype=torch.float32,
+        max_batch_size=3,
+    )
+    try:
+        cache = _layer_cache_as(mgr, mgr.mamba_pp_layers[0], Mamba2LayerCache)
+        assert cache.intermediate_ssm is not None
+        assert cache.intermediate_conv_window is not None
+        cache.temporal.zero_()
+        cache.conv.zero_()
+        batch, width = 2, 3 if "draft_len_schedule" in dynamic else 4
+        _, heads, dim, dstate = cache.temporal.shape
+        slots = torch.arange(batch - 1, -1, -1, dtype=torch.int32, device="cuda")
+        # A and dt make this an exact running sum. A stale pool or a rejected
+        # third token would produce a different next output on both live slots.
+        x = torch.zeros(3, width + 1, heads, dim, device="cuda")
+        x[:, :3, 0, :2] = torch.tensor([[1, 0], [3, -2], [-100, 100]], device="cuda")
+        x[:, width, 0, 1] = 1
+        x[1] *= 2
+        dt = torch.ones_like(x)
+        a = torch.zeros(heads, dim, dstate, device="cuda")
+        zeros = torch.zeros(heads, dim, device="cuda")
+        bc = torch.ones(3, width + 1, 1, dstate, device="cuda")
+        cache.intermediate_conv_window.copy_(
+            torch.arange(cache.intermediate_conv_window.numel(), device="cuda").reshape_as(
+                cache.intermediate_conv_window
+            )
+        )
+        reference = torch.zeros_like(cache.temporal)
+        # The scheduled batch uses three steps in a four-step intermediate buffer.
+        verify_out = torch.empty_like(x[:batch, :width])
+        selective_state_update(
+            cache.temporal,
+            x[:batch, :width],
+            dt[:batch, :width],
+            a,
+            bc[:batch, :width],
+            bc[:batch, :width],
+            D=zeros,
+            dt_bias=zeros,
+            state_batch_indices=slots,
+            out=verify_out,
+            disable_state_update=True,
+            intermediate_states_buffer=cache.intermediate_ssm,
+            intermediate_state_indices=mgr.intermediate_state_indices[:batch],
+            cache_steps=cache.intermediate_ssm.shape[1],
+        )
+        mgr.update_mamba_states(
+            SimpleNamespace(num_contexts=0, num_seqs=batch),
+            torch.full_like(slots, 2),
+            state_indices=slots,
+        )
+        torch.testing.assert_close(
+            cache.conv[slots.long()], cache.intermediate_conv_window[:batch, 1]
+        )
+
+        # A new row takes the batch past the cutoff. The first two slots
+        # must include exactly the accepted prefix on this plain decode.
+        slots = torch.tensor([1, 0, 2], device="cuda", dtype=torch.int32)
+
+        def decode(pool, step):
+            count = batch if step < width else 3
+            out = torch.empty_like(x[:count, step])
+            selective_state_update(
+                pool,
+                x[:count, step],
+                dt[:count, step],
+                a,
+                bc[:count, step],
+                bc[:count, step],
+                D=zeros,
+                dt_bias=zeros,
+                state_batch_indices=slots[:count],
+                out=out,
+            )
+            return out
+
+        for step in (0, 1):
+            decode(reference, step)
+        torch.testing.assert_close(cache.temporal, reference, rtol=0, atol=0)
+        expected = decode(reference, width)
+        actual = decode(cache.temporal, width)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(cache.temporal, reference, rtol=0, atol=0)
+        assert torch.argmax(actual.flatten(1), dim=1).tolist() == [0, 0, 1]
+    finally:
+        mgr.shutdown()
 
 
 def test_v2_hybrid_dynamic_tree_promotes_accepted_leaf_state(monkeypatch):

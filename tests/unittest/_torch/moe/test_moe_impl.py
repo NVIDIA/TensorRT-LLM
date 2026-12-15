@@ -308,8 +308,8 @@ def test_cutlass_moe_public_activation_ids(
 
         # Isolate the native runner from earlier parameterized cases. Construct
         # it before capture, with no eager forward or cached neutral defaults.
-        key = (dtype, dtype, dtype, False, False, False, False, False)
-        runner = torch.classes.trtllm.FusedMoeRunner(*key, True)
+        key = (dtype, dtype, dtype, False, False, False, False, False, True)
+        runner = torch.classes.trtllm.FusedMoeRunner(*key)
         monkeypatch.setattr(MoERunner, "runner_dict", {key: runner})
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
@@ -357,6 +357,46 @@ def test_cutlass_moe_public_activation_ids(
                 captured = run_moe()
         graph.replay()
         torch.testing.assert_close(captured, torch.stack(expected), atol=0.01, rtol=0.05)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("first", [True, False])
+def test_cutlass_moe_runner_keeps_finalize_modes_separate(monkeypatch, first):
+    """An earlier model must not leave fused tactics eligible for deterministic MoE."""
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import MoERunner
+
+    def native(*args):
+        return SimpleNamespace(use_fused_finalize=args[-1])
+
+    monkeypatch.setattr(torch.classes, "trtllm", SimpleNamespace(FusedMoeRunner=native))
+    monkeypatch.setattr(MoERunner, "runner_dict", {})
+
+    def build(fused):
+        return MoERunner(
+            x_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            top_k=22,
+            tp_size=1,
+            tp_rank=0,
+            ep_size=4,
+            ep_rank=0,
+            cluster_size=1,
+            cluster_rank=0,
+            use_deepseek_fp8_block_scale=False,
+            use_w4_group_scaling=False,
+            use_int8_woq_per_channel=False,
+            use_mxfp8_act_scaling=False,
+            min_latency_mode=False,
+            use_fused_finalize=fused,
+            activation_type=ActivationType.Relu,
+        ).fused_moe_runner
+
+    one, two = build(first), build(not first)
+    assert one.use_fused_finalize is first
+    assert two.use_fused_finalize is not first
+    assert build(first) is one
+    assert build(not first) is two
 
 
 _MEGAMOE_TEST_FAMILIES = {
