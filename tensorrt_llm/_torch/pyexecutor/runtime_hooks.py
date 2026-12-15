@@ -534,6 +534,17 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - bounce_scatter_on_order_stream: NIXL bounce scatter on the
     # execution stream / copy engine / default priority; applied before the transfer agent is created.
     bounce_scatter_on_order_stream: bool = False
+    # Context late scheduling on a disaggregated context worker with the overlap scheduler off (late_schedule.py): the
+    # next iteration's front (fetch, schedule, resource preparation) runs while the forward is on the GPU, started
+    # this many milliseconds (plus a share of the predicted step and its prediction error) before the predicted end of
+    # the step, and the finished batch's responses go out before the next launch. Only iterations whose batches hold
+    # context-only requests that finish with their first token on every rank run in that order. None: off. Refused
+    # (logged) with pipeline or context parallelism, speculative decoding, a guided decoder, encoder work, conditional
+    # attention DP, the packed loop-head exchange, DWDP or pipelined KV transfer. Read by this model's executor at
+    # construction.
+    # MV2-EXCEPTION(modelcore): engine executor loop - ctx_late_schedule_margin_ms: the next front moves into the
+    # forward; the loop is the executor's.
+    ctx_late_schedule_margin_ms: Optional[float] = None
     # Prefill CUDA graph token buckets the model adds to the configured capture list (breakable backend only; each
     # one at most the engine's capturable ceiling). They extend a configured list and never start prefill graphs on
     # their own: an empty configured list stays empty. Applied once by the engine (apply_prefill_capture_hooks).

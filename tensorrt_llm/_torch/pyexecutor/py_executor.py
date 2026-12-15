@@ -112,6 +112,7 @@ from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import get_static_draft_len, update_draft_len
+from . import late_schedule
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -1028,6 +1029,16 @@ class PyExecutor:
     _postlaunch_min_tokens = 0
     _postlaunch_items: Optional[List[RequestQueueItem]] = None
     _postlaunch_gen_init: Optional[List[LlmRequest]] = None
+    # Context late scheduling (RuntimeHooks.ctx_late_schedule_margin_ms; see
+    # late_schedule.py): the margin, read once at construction (None: off).
+    # While its loop runs, _can_queue adds this rank's [scheduled tokens,
+    # late-eligible] to the attention-DP vote and keeps every rank's in
+    # _late_schedule_votes, and a front run ahead of the previous batch's
+    # responses never blocks on the request queue.
+    _ctx_late_schedule_margin_ms: Optional[float] = None
+    _late_schedule_armed = False
+    _late_schedule_votes: Optional[Tuple[List[int], List[int]]] = None
+    _late_schedule_no_block = False
     # Set in __init__; None on an executor built without it, which then has no
     # scheduler to report held-back context batches to.
     scheduler: Optional[RequestScheduler] = None
@@ -1454,6 +1465,9 @@ class PyExecutor:
                 model_hooks)
         if model_hooks.postlaunch_admission:
             self._postlaunch_admission_opted_in = True
+        if model_hooks.ctx_late_schedule_margin_ms is not None:
+            self._ctx_late_schedule_margin_ms = float(
+                model_hooks.ctx_late_schedule_margin_ms)
         if model_hooks.gpu_timestamps:
             arm_gpu_timestamps()
         timing_side_stream = False
@@ -2150,6 +2164,11 @@ class PyExecutor:
             self.event_loop = self._executor_loop_pp
         else:
             self.event_loop = self._executor_loop if self.disable_overlap_scheduler else self._executor_loop_overlap
+            if (self.disable_overlap_scheduler
+                    and self._ctx_late_schedule_margin_ms is not None):
+                # Re-checks its conditions when it starts and runs
+                # _executor_loop where they do not hold.
+                self.event_loop = self._executor_loop_late_schedule
         if is_trace_enabled("TLLM_TRACE_EXECUTOR_LOOP"):
             self.event_loop = trace_func(self.event_loop)
 
@@ -7110,8 +7129,14 @@ class PyExecutor:
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
             # cp_size == 1 this is the TP gather.
+            late_columns = (late_schedule.local_vote(scheduled_batch,
+                                                     self.canceled_req_ids)
+                            if self._late_schedule_armed else [])
             rows = self.dist.tp_cp_allgather_int64(
-                [scheduled_batch.batch_size] + mm_column)
+                [scheduled_batch.batch_size] + late_columns + mm_column)
+            if late_columns:
+                tokens, oks = rows[:, 1].tolist(), rows[:, 2].tolist()
+                self._late_schedule_votes = (tokens, oks)
             if mm_column:
                 self._mm_encoder_work_possible = bool(rows[:, -1].any())
             batch_sizes = rows[:, 0]
@@ -9034,6 +9059,25 @@ class PyExecutor:
                     self.disagg.pace_idle()
 
                 self.iter_counter += 1
+
+    def _executor_loop_late_schedule(self) -> None:
+        """_executor_loop with the next iteration's front during the forward.
+
+        The model opts in (RuntimeHooks.ctx_late_schedule_margin_ms); see
+        late_schedule.py. Runs _executor_loop where late scheduling cannot run.
+        """
+        reason = late_schedule.decline_reason(self)
+        if reason is not None:
+            logger.warning(
+                f"Context late scheduling not armed on rank {self.dist.rank}: "
+                f"{reason}; running the non-overlap loop")
+            return self._executor_loop()
+        torch.cuda.set_device(self.device_id)
+        # ensure the context is created, otherwise, some MPI calls will fail.
+        CUASSERT(cudart.cudaSetDevice(self.device_id))
+        with self._profiler() as profile_step, self.hang_detector:
+            late_schedule.LateScheduler(
+                self, self._ctx_late_schedule_margin_ms).run(profile_step)
 
     def _prepare_draft_requests(self):
         try:
@@ -11066,9 +11110,11 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        # A late-scheduling front (late_schedule.py) runs ahead of the
+        # previous batch's responses and never blocks for new requests.
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
-                and not self.is_shutdown
+                and not self.is_shutdown and not self._late_schedule_no_block
                 and not self._has_pending_connector_transfers()
                 and not pending_retirement)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
