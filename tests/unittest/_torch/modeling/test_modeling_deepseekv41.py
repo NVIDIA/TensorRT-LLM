@@ -3779,13 +3779,16 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("context_rows,has_pair", [(8192, True), (8192, False), (8191, False)])
-def test_decoder_prefill_mxfp8_boundary(
-    monkeypatch: pytest.MonkeyPatch, context_rows: int, has_pair: bool
-) -> None:
+@pytest.mark.parametrize(
+    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable"]
+)
+def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Forward a swizzled pair only for pure context and always retain the BF16 input."""
     layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
-    rows = 8192
+    rows = 4
+    context_rows = rows - 1 if case == "mixed" else rows
+    extra = {case: object()} if case in ("row_split", "live_rows") else {}
+    has_pair = case == "pair"
     residual = torch.ones(rows, 4, 8, dtype=torch.bfloat16)
     pre = torch.full((rows, 4, 1), 0.25)
     post = torch.ones_like(pre)
@@ -3795,11 +3798,11 @@ def test_decoder_prefill_mxfp8_boundary(
     calls = []
     layer.self_attn.takes_mxfp8_input_for = lambda _: False
     layer.self_attn.takes_mxfp8_prefill_input = lambda _: True
-    monkeypatch.setattr(v41, "finalize_mhc_prefill_mxfp8_", lambda *pair: calls.append("finalize"))
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: case == "breakable")
     monkeypatch.setattr(layer, "_mhc_split", lambda *args, **kwargs: False)
 
     def boundary(*args, **kwargs):
-        assert kwargs["mxfp8"] == (context_rows == rows)
+        assert kwargs["mxfp8"] == (case in ("pair", "fallback"))
         assert not kwargs["skip_bf16"]
         pair = None
         if has_pair:
@@ -3816,8 +3819,8 @@ def test_decoder_prefill_mxfp8_boundary(
         assert kwargs["hidden_states"] is x
         supplied = kwargs["hidden_states_mxfp8"]
         if has_pair:
-            assert supplied.is_sf_swizzled and supplied.fp8_tensor is refs[0]()
-            assert supplied.scaling_factor is refs[1]()
+            assert isinstance(supplied, v41.MhcPrefillInput) and supplied.pair is not None
+            assert supplied.pair[0] is refs[0]() and supplied.pair[1] is refs[1]()
         else:
             assert supplied is None
         calls.append("attention")
@@ -3835,5 +3838,6 @@ def test_decoder_prefill_mxfp8_boundary(
         state,
         SimpleNamespace(num_ctx_tokens=context_rows, all_rank_num_tokens=[rows]),
         after_attention_callback=after_attention,
+        **extra,
     )
-    assert calls == (["finalize"] if has_pair else []) + ["attention", "released"]
+    assert calls == ["attention", "released"]

@@ -358,19 +358,19 @@ the 32-head context indexer can combine interleaved RoPE and FP4 packing
 after the GEMM at 8192 or more rows. It rounds the rotation to BF16 before
 computing each 32-channel scale, just like the separate operations.
 
-On SM103, a context-only V4.1 attention boundary with at least 8192 rows
-and four 5120-channel streams can pass the swizzled MXFP8 output of
-`mega_mhc` to QKV-A when FlashInfer's CuTe DSL quantizer would run.
-Groups with a zero scale byte retain only their sign bits to match that
-quantizer. The BF16 input remains available to the indexer and compressor.
-QKV-A still quantizes separately when the native quantizer is selected or
-the boundary cannot emit the pair. The 1280-channel Q RMSNorm kernel uses
-256-bit loads when row starts and weights are 32-byte aligned.
+SM103 can reuse the swizzled MXFP8 pair from `mega_mhc` for pure V4.1 context batches with four 5120-channel streams.
+This requires the FlashInfer CuTe DSL activation quantizer and at least 8192 rows.
+Groups with a zero scale byte retain only their sign bits to match that quantizer.
+QKV-A releases the pair immediately after the GEMM. The indexer and compressor can still read BF16.
+QKV-A quantizes separately if the native quantizer applies or the boundary cannot emit the pair.
 
-For O-B weights of shape `[5120, 8192]`, SM103 uses a CuTe weight eviction
-hint at 1281–1792 rows, cuBLASLt at 2049–2560 rows and 2×1 CuTe clusters at
-3585–3840 rows. Graph capture uses cuBLASLt only after eager warmup for
-the same row count on the current stream.
+The 1280-channel Q RMSNorm kernel can use 256-bit loads from 8192 rows.
+The BF16 input stride must be a multiple of 16 elements.
+The input, weights and optional normalized output must have 32-byte alignment.
+
+For O-B weights of shape `[5120, 8192]`, SM103 uses 2×1 CuTe clusters at 3585–3840 rows.
+The first eager O-B compilation prepares this schedule. Cold graph capture keeps the native fallback.
+
 An optional auxiliary stream overlaps compression/index preparation with Q
 work when the existing multi-stream policy is enabled.
 
@@ -461,14 +461,13 @@ cross-group MAIN reuse), and
 ratio-1 bounded-replay BF16 D=512 gather-RMSNorm
 (`csa2_gather_rmsnorm_bf16_d512_sm103`, selected rows `> 64` and `>= 65%` of
 packed rows, single FP32 rounding matching `flashinfer_rmsnorm` within 1 BF16
-ULP). Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup
-disables these SM103 CSA2 fast paths at runtime and restores the upstream
-implementations (CuTe DSL / DeepGEMM indexer, CuTe DSL direct decode `<= 16`
-rows and FP8 staging + native FMHA for `17..64` rows, Triton RMSNorm/InvRoPE
-MXFP8, and the upstream prefix/staging/RMSNorm paths; changing the flag after
-startup neither replaces already-captured CUDA graph nodes nor recomputes the
-startup workspace reserve; switching kernels changes summation order / up to 1
-BF16 ULP; restart the worker when toggling it).
+ULP).
+
+Set `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup to disable these SM103 CSA2 paths.
+It also disables index RoPE packing, mHC input reuse, O-B scheduling and the SM103 mHC RMSNorm, row quantization and QNorm+SWA kernels.
+Fallbacks include CuTe DSL, DeepGEMM, native FMHA with FP8 staging for 17–64 rows, and Triton RMSNorm and InvRoPE MXFP8.
+Some fallback reductions can differ by up to one BF16 ULP.
+Restart workers after changing the setting to refresh graph nodes and workspace reservations.
 
 ## Cache lifecycle and speculation
 

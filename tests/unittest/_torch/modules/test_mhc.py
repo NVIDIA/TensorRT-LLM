@@ -4556,6 +4556,12 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     assert torch.equal(rn8k_q8.view(torch.uint8), triton_8k_q8.view(torch.uint8))
     assert torch.equal(rn8k_sf8.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
 
+    for source in (x_q_8k, _offset_16b_contiguous(x_q_8k)):
+        omitted, values, scales = csa2_proj.rms_norm_mxfp8(source, w_q, 1e-6, normalized=False)
+        assert omitted is None and values is not None and scales is not None
+        assert torch.equal(values.view(torch.uint8), triton_8k_q8.view(torch.uint8))
+        assert torch.equal(scales.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
+
     # 4. Misaligned / undersized direct-op checks and fallback routing.
     x_mis = torch.randn(128, 256 + 8, device="cuda", dtype=torch.bfloat16)[:, 8:]
     with pytest.raises(RuntimeError, match="32-byte aligned"):

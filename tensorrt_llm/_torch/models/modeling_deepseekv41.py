@@ -44,8 +44,8 @@ from ..attention.backends.sparse.csa2.decoder_replay import (
 )
 from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from ..attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
+from ..attention.backends.sparse.csa2.module import MhcPrefillInput
 from ..attention.backends.sparse.csa2.params import CSA2Mode
-from ..attention.backends.sparse.csa2.projection import finalize_mhc_prefill_mxfp8_
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
     assert_weight_layout,
@@ -1470,7 +1470,6 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             # The context indexer and compressor can still read the normalized BF16 rows.
             prefill_mxfp8 = (
                 not mxfp8
-                and residual.shape[0] >= 8192
                 and attn_metadata.num_ctx_tokens == residual.shape[0]
                 and kwargs.get("row_split") is None
                 and kwargs.get("live_rows") is None
@@ -1492,8 +1491,9 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
                 if prefill_mxfp8:
-                    finalize_mhc_prefill_mxfp8_(*boundary[5])
-                layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
+                    layer_input_mxfp8 = MhcPrefillInput(boundary[5])
+                else:
+                    layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
             del boundary
         else:
             attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(

@@ -3193,8 +3193,9 @@ def map_selection_(
 
 # Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
 _SM103_SHARED_FORMAT = "sm103_worklist"
-# Keep large gathers on CuTe unless both 256-bit key transfers and packed validity stores fit.
+# Above this GB300 crossover, CuTe beats the narrow gather. Aligned buffers can still use 256-bit transfers.
 _SM103_PREFIX_GATHER_MAX_KEYS = 65536
+_SM103_PREFIX_GATHER_WIDE_MIN_KEYS = 4096
 # GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
 _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
 # Worklist capacity bounds: keeps per-owner allocation <= 16 MB while covering active MAIN rows.
@@ -3303,7 +3304,7 @@ def gather_prefix_keys_(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
     wide = (
-        total_keys >= 4096
+        total_keys >= _SM103_PREFIX_GATHER_WIDE_MIN_KEYS
         and pages.data_ptr() % 32 == 0
         and keys.data_ptr() % 32 == 0
         and valid.data_ptr() % 4 == 0

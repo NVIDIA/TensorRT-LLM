@@ -3722,13 +3722,29 @@ def test_sm103_prefix_gather_wide(monkeypatch: pytest.MonkeyPatch) -> None:
         mp.setattr(kernel, "sm103_aux_supported", lambda _: False)
         kernel.gather_prefix_keys_(*args, *reference)
     assert all(torch.equal(a, b) for a, b in zip(outputs, reference))
-    # The direct op also accepts narrower allocations. Neither store may touch its guard.
+    # One key in the page at position 4096 is visible. The other 63 must be cleared.
+    limited = (*args[:5], 4097)
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel, "_glue_kernels", lambda: pytest.fail("expected wide gather"))
+        kernel.gather_prefix_keys_(*limited, *outputs)
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel, "sm103_aux_supported", lambda _: False)
+        kernel.gather_prefix_keys_(*limited, *reference)
+    assert outputs[2][4096] and not outputs[2][4097:4160].any()
+    assert all(torch.equal(a, b) for a, b in zip(outputs, reference))
+
+    # Misalign keys and flags independently. Guard bytes detect both zero and one stores.
     storage = keys.new_full((count * 64 + 32,), 17)
-    flags = keys.new_ones(count + 2, dtype=torch.bool)
-    narrow = (storage[16:-16].view_as(keys), outputs[1], flags[1:-1], outputs[3])
-    torch.ops.trtllm.csa2_prefix_gather_sm103(*args[:4], *narrow, 64, count)
-    assert all(torch.equal(a, b) for a, b in zip(narrow, reference))
-    assert storage[:16].eq(17).all() and storage[-16:].eq(17).all() and flags[0] and flags[-1]
+    flags = keys.new_full((count + 2,), 0xA5, dtype=torch.uint8)
+    for dst, valid in (
+        (storage[16:-16].view_as(keys), outputs[2]),
+        (keys, flags[1:-1].view(torch.bool)),
+    ):
+        narrow = (dst, outputs[1], valid, outputs[3])
+        torch.ops.trtllm.csa2_prefix_gather_sm103(*args[:4], *narrow, 64, 4097)
+        assert all(torch.equal(a, b) for a, b in zip(narrow, reference))
+    assert storage[:16].eq(17).all() and storage[-16:].eq(17).all()
+    assert flags[0] == 0xA5 and flags[-1] == 0xA5
 
 
 def _qs_values(rows, width, gen):

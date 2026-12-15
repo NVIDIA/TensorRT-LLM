@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections import Counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -1891,8 +1892,9 @@ def test_sm103_context_index_rope_pack(monkeypatch: pytest.MonkeyPatch) -> None:
 @torch.inference_mode()
 def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the mHC producer and the fused projection with the separate prefill quantizer."""
-    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module, projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
     from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
+    from tensorrt_llm._torch.modules import linear
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
     from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 
@@ -1902,9 +1904,9 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
     rows, hidden = 8193, 5120
     residual = torch.randn(rows, 4, hidden, device="cuda", dtype=torch.bfloat16)
     with monkeypatch.context() as mp:
-        mp.setattr(module, "IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE", False)
+        mp.setattr(linear, "IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE", False)
         assert not model.takes_mxfp8_prefill_input(residual)
-    if not module.IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+    if not linear.IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
         pytest.skip("Requires FlashInfer CuTe DSL quantization")
     assert model.takes_mxfp8_prefill_input(residual)
     assert not model.takes_mxfp8_prefill_input(residual[:8191])
@@ -1941,16 +1943,31 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     normalized, pair = result[3], result[-1]
     assert pair is not None
-    projection.finalize_mhc_prefill_mxfp8_(*pair)
+    pair = module.MhcPrefillInput(pair).take()
     ref = module.mxfp8_quantize_activation(baseline[3])
     assert torch.equal(pair[0].view(torch.uint8), ref[0].view(torch.uint8))
     assert torch.equal(pair[1].flatten(), ref[1].flatten())
     expected = model._project_query_and_swa(baseline[3], decode_only=False)
-    monkeypatch.setattr(module, "mxfp8_quantize_activation", lambda *_: pytest.fail("requantized"))
-    supplied = MxFp8QuantizedTensor(*pair, is_sf_swizzled=True)
-    actual = model._project_query_and_swa(normalized, decode_only=False, prequantized=supplied)
-    for got, want in zip(actual, expected, strict=True):
-        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    quantize = module.mxfp8_quantize_activation
+    calls = []
+
+    def record_quantize(x):
+        calls.append(x.data_ptr())
+        return quantize(x)
+
+    monkeypatch.setattr(module, "mxfp8_quantize_activation", record_quantize)
+    for swizzled in (True, False):
+        scales = (
+            pair[1]
+            if swizzled
+            else torch.zeros(rows, hidden // 32, device="cuda", dtype=torch.uint8)
+        )
+        supplied = MxFp8QuantizedTensor(pair[0], scales, is_sf_swizzled=swizzled)
+        actual = model._project_query_and_swa(normalized, decode_only=False, prequantized=supplied)
+        assert calls == ([] if swizzled else [normalized.data_ptr()])
+        assert supplied.fp8_tensor is pair[0] and supplied.scaling_factor is scales
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1971,34 +1988,20 @@ def test_sm103_context_ob_bands(monkeypatch: pytest.MonkeyPatch) -> None:
         quant_method=SimpleNamespace(needs_native_autotune=False),
         _mxfp8_alpha=torch.ones(1, device="cuda"),
     )
-    calls = []
-    scaled_mm = torch._scaled_mm
-
-    def record_scaled_mm(a, *args, **kwargs):
-        calls.append((a.shape[0], torch.cuda.is_current_stream_capturing()))
-        return scaled_mm(a, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "_scaled_mm", record_scaled_mm)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        for rows in (1536, 2049, 2304, 2559, 2560, 3840):
-            x = torch.randn(rows, 8192, dtype=weight.dtype, device="cuda")
-            q, s = torch.ops.trtllm.mxfp8_quantize(x, True)
+        # An ordinary O-B warmup must also prepare the short schedule for capture.
+        x = torch.randn(3841, 8192, dtype=weight.dtype, device="cuda")
+        q, s = torch.ops.trtllm.mxfp8_quantize(x, True)
+        projection.dense_or_native_mxfp8_gemm(linear, q, s)
+        assert projection.dense_mxfp8_gemm_compiled(x.device, 5120, 8192, 3585)
+        for rows in (3584, 3585, 3840, 3841):
+            schedule = projection._dense_schedule(x.device, 5120, 8192, rows)
+            assert schedule[1] == ((2, 1) if rows in (3585, 3840) else (2, 2))
+            q, s = torch.ops.trtllm.mxfp8_quantize(x[:rows], True)
             out = x.new_empty(rows, 5120)
             graph = torch.cuda.CUDAGraph()
-            projection.dense_or_native_mxfp8_gemm(linear, q, s, out=out)
-            if rows == 2304:
-                # Warmup on one stream must not authorize cuBLASLt capture on another.
-                other = torch.cuda.Stream()
-                other.wait_stream(stream)
-                cold_graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(cold_graph, stream=other):
-                    cold = projection.dense_or_native_mxfp8_gemm(linear, q, s)
-                with torch.cuda.stream(other):
-                    cold_graph.replay()
-                stream.wait_stream(other)
-                assert torch.equal(cold.view(torch.int16), out.view(torch.int16))
             with torch.cuda.graph(graph, stream=stream):
                 actual = projection.dense_or_native_mxfp8_gemm(linear, q, s, out=out)
             assert actual.data_ptr() == out.data_ptr()
@@ -2009,9 +2012,6 @@ def test_sm103_context_ob_bands(monkeypatch: pytest.MonkeyPatch) -> None:
                 mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
                 ref = projection.dense_or_native_mxfp8_gemm(linear, q, s)
             assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
-    assert calls == [
-        (rows, capture) for rows in (2049, 2304, 2559, 2560) for capture in (False, True)
-    ]
 
 
 @skip_pre_blackwell
@@ -4792,7 +4792,31 @@ def test_sm103_context_prefill_fused_swa_publication(
     # mask missing writes and stray writes to unwritten slots fail exact equality.
     for idx in (0, 2):
         manager.get_swa_buffer(idx).fill_(0xA5)
-    fused_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    # Pass an owned pair through the real forward. The decoder retains the holder during attention.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
+
+    original = layers[0].forward
+    refs = []
+    holder = module.MhcPrefillInput(module.mxfp8_quantize_activation(hidden))
+    assert holder.pair is not None
+    refs.extend(weakref.ref(x) for x in holder.pair)
+
+    def with_pair(*args, **kwargs):
+        return original(*args, **kwargs, hidden_states_mxfp8=holder)
+
+    def check_release(*args, **kwargs):
+        assert holder.pair is None and all(ref() is None for ref in refs)
+        return norm(*args, **kwargs)
+
+    norm_name = (
+        "fused_qnorm_mxfp8_swa_scatter" if kv_cache_dtype == "fp8_ds_mla" else "rms_norm_mxfp8"
+    )
+    norm = getattr(projection, norm_name)
+    with monkeypatch.context() as mp:
+        mp.setattr(layers[0], "forward", with_pair)
+        mp.setattr(projection, norm_name, check_release)
+        fused_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    assert holder.pair is None
     fused_swa_caches = {idx: manager.get_swa_buffer(idx).clone() for idx in range(len(layers))}
     for idx in (0, 2):
         assert (fused_swa_caches[idx] != 0xA5).any()
