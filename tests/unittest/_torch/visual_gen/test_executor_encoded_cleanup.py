@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tensorrt_llm._torch.shared_tensor import shared_tensor
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
@@ -108,6 +109,46 @@ def test_a_response_that_cannot_be_queued_removes_the_mp4(tmp_path) -> None:
     response = executor.response_queue.get_nowait()
     assert (response.request_id, response.error_msg) == (7, "queue closed")
     assert not directory.exists()
+
+
+def _local_store() -> dict:
+    return shared_tensor._LocalTensorStore._store
+
+
+def test_a_handoff_that_fails_on_a_later_field_releases_the_exported_ones(tmp_path) -> None:
+    output = PipelineOutput(video=torch.zeros(2, 4, 4, 3), audio=torch.zeros(1, 8))
+    executor = _executor(output, queue.Queue())
+    export = shared_tensor.SharedTensorContainer.from_tensor
+    exported = []
+
+    def fail_after_video(tensor, local=False):
+        if exported:
+            raise RuntimeError("audio export failed")
+        exported.append(tensor)
+        return export(tensor, local=local)
+
+    before = set(_local_store())
+    with patch.object(shared_tensor.SharedTensorContainer, "from_tensor", fail_after_video):
+        executor.process_request(_request(7))
+
+    response = executor.response_queue.get_nowait()
+    assert (response.request_id, response.error_msg) == (7, "audio export failed")
+    assert len(exported) == 1
+    assert set(_local_store()) == before
+    assert output.video is None
+
+
+def test_an_exported_output_that_cannot_be_queued_releases_its_handles() -> None:
+    output = PipelineOutput(video=torch.zeros(2, 4, 4, 3))
+    executor = _executor(output, _FirstPutFails())
+
+    before = set(_local_store())
+    executor.process_request(_request(7))
+
+    response = executor.response_queue.get_nowait()
+    assert (response.request_id, response.error_msg) == (7, "queue closed")
+    assert set(_local_store()) == before
+    assert output.video is None
 
 
 class _FakeResponseSocket:

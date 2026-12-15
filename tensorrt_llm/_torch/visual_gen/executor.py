@@ -758,6 +758,7 @@ class DiffusionExecutor:
         request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
         pending_request_ids = deque(request_ids)
         output = None
+        exported: Optional[PipelineOutput] = None
         log_cuda_memory = _cuda_memory_logging_enabled()
         if log_cuda_memory:
             self._reset_cuda_peak_memory_stats()
@@ -807,6 +808,8 @@ class DiffusionExecutor:
                         request_output.to_handle(local=self.in_client_process)
                     except Exception as e:
                         request_output.discard_encoded_video()
+                        # The fields exported before the failing one are handles already.
+                        _release_output_handles(request_output)
                         logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
                         response = DiffusionResponse(
                             request_id=request_id,
@@ -814,16 +817,21 @@ class DiffusionExecutor:
                             error_type=self.pipeline.classify_request_failure(e),
                         )
                     else:
+                        exported = request_output
                         response = DiffusionResponse(
                             request_id=request_id,
                             output=request_output,
                             generation=generation,
                         )
                     self.response_queue.put(response)
+                    exported = None
                     pending_request_ids.popleft()
         except Exception as e:
             if self.rank == 0 and pending_request_ids and output is not None:
                 output.discard_encoded_video()
+            if exported is not None:
+                # Exported but never queued: nobody will rebuild or release its handles.
+                _release_output_handles(exported)
             if log_cuda_memory:
                 self._log_cuda_peak_memory(req.request_id)
             logger.error(f"Worker {self.device_id}: Error: {e}")
