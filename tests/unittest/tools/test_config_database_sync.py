@@ -265,7 +265,7 @@ class TestConfigDatabaseSync(unittest.TestCase):
         curated = REPO_ROOT / "examples/configs/curated/lookup.yaml"
         recipes = _module.CuratedRecipeList.from_yaml(curated)
         beam = [entry for entry in recipes if entry.arch == "BeamForCausalLM"]
-        self.assertEqual(len(beam), 2)
+        self.assertEqual(len(beam), 3)
         index = (REPO_ROOT / "docs/source/deployment-guide/index.rst").read_text()
         commands = {row.config_path for row in _module.build_curated_rows(curated)}
         for entry in beam:

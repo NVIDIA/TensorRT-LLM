@@ -212,7 +212,7 @@ weights or a server installation replaced in place.
 ## Optimized aggregated recipe test
 
 The `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py` test uses
-`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml` with DFlash2 and FP8 KV cache
+`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml` with DFlash2 and FP8 KV cache
 on four GB300 GPUs. QA selects it in
 `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 

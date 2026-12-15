@@ -27,7 +27,7 @@ _ENV = weights.KV_CACHE_SCALES_ENV
 _REPO = Path(__file__).resolve().parents[7]
 _RECIPES = {
     mode: _REPO / f"examples/configs/curated/beam-nvfp4-dflash2-fp8kv-{mode}.yaml"
-    for mode in ("aggregated",)
+    for mode in ("aggregated", "aggregated-go")
 }
 _TARGET_SCALES = {"layers": 52, "scales": {str(i): 1.0 for i in range(52)}}
 _DRAFT_SCALES = {"layers": 5, "scales": {"0": 2.0, "1": 2.0, "2": 2.0, "3": 8.0, "4": 4.0}}
@@ -280,7 +280,7 @@ def cuda_shape(monkeypatch):
     monkeypatch.setattr("torch.cuda.get_device_capability", lambda *a, **k: (10, 3))
 
 
-def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
+def _check_settings(args: TorchLlmArgs, drafter: str, *, graphs: bool = False) -> None:
     assert args.modeling_v2 == "require" and args.checkpoint_format == "HF"
     assert args.checkpoint_loader is None and args.cache_transceiver_config is None
     assert args.reasoning_parser == "beam_harmony_text" and args.attn_backend == "TRTLLM"
@@ -298,7 +298,13 @@ def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
     spec = args.speculative_config
     assert type(spec).__name__ == "DFlashDecodingConfig" and str(spec.speculative_model) == drafter
     assert (spec.max_draft_len, spec.attention_backend) == (7, "TRTLLM")
-    assert args.disable_overlap_scheduler and args.cuda_graph_config is None
+    assert args.disable_overlap_scheduler is (not graphs)
+    if graphs:
+        assert args.cuda_graph_config is not None
+        assert args.cuda_graph_config.batch_sizes == [1, 2, 4, 8, 16, 32, 64]
+        assert args.cuda_graph_config.enable_padding
+    else:
+        assert args.cuda_graph_config is None
 
 
 def _engine_tokenizer(args):
@@ -316,12 +322,14 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     drafter = _drafter_dir(tmp_path / "drafter")
     config = _materialize(_RECIPES[mode], tmp_path, drafter)
     kwargs = _serve_llm_kwargs(model, config)
-    assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is True
+    graphs = mode.endswith("-go")
+    assert (kwargs["cuda_graph_config"] is not None) == graphs
+    assert kwargs["enable_chunked_prefill"] is True
     args = TorchLlmArgs(**kwargs)
     assert str(args.model) == model
     assert Path(args.beam_kv_cache_scale_file) == tmp_path / "beam-1.0-nvfp4-dflash2-kv-scales.json"
     assert isinstance(_engine_tokenizer(args), TransformersTokenizer)
-    _check_settings(args, drafter)
+    _check_settings(args, drafter, graphs=graphs)
 
 
 def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch):

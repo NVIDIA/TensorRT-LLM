@@ -75,8 +75,7 @@ Beam uses the experimental ModelingV2/StairCase path on **four GB300 GPUs per
 worker**, with NVFP4 weights and TP4. The [Beam deployment guide](../deployment-guide/deployment-guide-for-beam-on-trtllm.md)
 covers aggregated serving on one node,
 DFlash2 speculative decoding and FP8 KV cache with explicit per-layer scales.
-Execution remains eager with overlap scheduling disabled; Dynamo and CUDA graphs
-are outside these recipes. Follow the guide's configuration and build requirements;
+Use the eager recipe or enable decode CUDA graphs and overlap with the `-go.yaml` recipe. Follow the guide's configuration and build requirements;
 an older release image may not include this support.
 
 ## Models Supported outside main branch

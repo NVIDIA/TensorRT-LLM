@@ -108,6 +108,10 @@ _PINNED_DEFAULT_LEAVES = {
         "max_num_tokens",
     ),
     "examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml": _BEAM_PINNED_DEFAULTS,
+    "examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml": (
+        *_BEAM_PINNED_DEFAULTS,
+        "disable_overlap_scheduler",
+    ),
 }
 
 
