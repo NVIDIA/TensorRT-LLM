@@ -288,6 +288,241 @@ def test_staged_prepare_defers_schedules_on_helix_spec_gen_only(monkeypatch):
         assert md.gen_indexer_kv_lens_cuda_runtime.tolist() == [r[0] for r in expected], label
 
 
+@pytest.mark.parametrize("use_expanded", [False, True], ids=["compact", "expanded"])
+def test_staged_prepare_helix_spec_replay_rebuilds_deepgemm_schedules(monkeypatch, use_expanded):
+    """Two consecutive Helix speculative graph replays with different accepted-token counts
+    must rebuild DeepGEMM scheduler metadata (including the expanded schedule when enabled)
+    to match eager execution bitwise, even though ``Indexer.prepare_scheduler_metadata``
+    deferred schedule construction while the ``CopyPlan`` pack was open."""
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("DeepGEMM paged MQA logits schedule requires SM90+")
+    deep_gemm = None
+    try:
+        from tensorrt_llm import deep_gemm
+    except Exception:
+        pass
+    if deep_gemm is None or getattr(deep_gemm, "get_paged_mqa_logits_metadata", None) is None:
+        pytest.skip("DeepGEMM not available")
+
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as indexer_mod
+    from tensorrt_llm._torch.pyexecutor import device_copy
+    from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+
+    num_gen = 2
+    max_draft_tokens = 2
+    tokens_per_seq = 1 + max_draft_tokens
+    num_tokens = num_gen * tokens_per_seq
+    tokens_per_block = 64
+    cp_size = 2
+    cp_rank = 0
+    num_sms = deep_gemm.get_num_sms()
+
+    # Provisional positions land on rank-1 odd blocks 3 and 7 (rank-0 local kv_lens = [128, 256]).
+    # Step 1 accepts 0 extra tokens -> local kv_lens [128, 256] (2 + 4 DeepGEMM 64-token blocks).
+    # Step 2 accepts [1, 2] extra tokens -> crosses into rank-0 even blocks 4 and 8, giving
+    # local kv_lens [129, 258] (3 + 5 DeepGEMM 64-token blocks) and a distinct schedule.
+    provisional_pos = torch.tensor([253, 254, 255, 509, 510, 511], dtype=torch.int32)
+    provisional_kv_lens = torch.tensor([128, 256], dtype=torch.int32)
+    provisional_kv_lens_expanded = provisional_kv_lens.repeat_interleave(tokens_per_seq)
+    step_accepted_deltas = (
+        torch.tensor([0, 0, 0, 0, 0, 0], dtype=torch.int32),
+        torch.tensor([1, 1, 1, 2, 2, 2], dtype=torch.int32),
+    )
+
+    def _build_md():
+        md = _meta()
+        md._num_contexts = 0
+        md._num_generations = num_gen
+        md._num_ctx_tokens = 0
+        md._num_tokens = num_tokens
+        md._seq_lens = torch.full((num_gen,), tokens_per_seq, dtype=torch.int32)
+        md._seq_lens_kv = None
+        md._seq_lens_kv_cuda = None
+        md._indexer_compress_ratio = 1
+        md.enable_helix = True
+        md._helix_spec_tokens_valid = True
+        md.enable_ragged_verification = False
+        md.ragged_verify_lens = None
+        md.use_expanded_buffers_for_mtp = use_expanded
+        md.sparse_metadata_params = SimpleNamespace(use_cute_dsl_paged_mqa_logits=False)
+        md.max_draft_tokens = max_draft_tokens
+        md.runtime_tokens_per_gen_step = tokens_per_seq
+        md.num_sms = num_sms
+        md.expand_for_dsl = False
+        md.dsl_kernel_atoms = 1
+        md.dsl_expand_factor = 1
+        md.needs_gvr_prior = False
+        md.skip_indexer_for_ctx_reqs = False
+        md.skip_indexer_for_gen_reqs = False
+        md.enable_flash_mla = False
+        md.locality_domain_cute_dsl_mla_split_plans = None
+        md.locality_domain_enabled = False
+        md.mixed_precision_staging = None
+        md._group_remap_batched = {}
+        md.kv_cache_manager = SimpleNamespace(
+            tokens_per_block=tokens_per_block, index_head_dim=128, use_fp4=False
+        )
+        md._tokens_per_block = tokens_per_block
+        md.indexer_quant_block_size = 128
+        md.use_fp8_ds_mla = False
+        md.mapping = SimpleNamespace(cp_size=cp_size, cp_rank=cp_rank)
+        kv_lens_buf = torch.full((num_gen,), 999, dtype=torch.int32, device=DEV)
+        md.kv_lens_cuda = kv_lens_buf
+        md.kv_lens_cuda_runtime = kv_lens_buf
+        md.kv_lens_cuda_2d = torch.full(
+            (num_gen, tokens_per_seq), -1, dtype=torch.int32, device=DEV
+        )
+        md.kv_lens_expanded_cuda = torch.full((num_tokens,), -1, dtype=torch.int32, device=DEV)
+        md.scheduler_metadata_buffer = torch.full(
+            (num_sms + 1, 2), -1, dtype=torch.int32, device=DEV
+        )
+        md.scheduler_metadata_buffer_full_next_n = torch.full(
+            (num_sms + 1, 2), -1, dtype=torch.int32, device=DEV
+        )
+        md.scheduler_metadata_buffer_expanded = torch.full(
+            (num_sms + 1, 2), -1, dtype=torch.int32, device=DEV
+        )
+        md._seq_lens_cuda = torch.full((num_gen,), tokens_per_seq, dtype=torch.int32, device=DEV)
+        md.indexer_k_cache_block_offsets = torch.arange(
+            num_gen * 16, dtype=torch.int32, device=DEV
+        ).view(num_gen, 16)
+        md.req_idx_per_token = torch.zeros(num_tokens, dtype=torch.int32, device=DEV)
+        md.slot_mapping_fp8 = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+        md.slot_mapping_scale = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+        md.gen_kv_indptr = torch.zeros(num_gen + 1, dtype=torch.int64, device=DEV)
+        md.gen_cached_token_indptr = torch.zeros(num_gen + 1, dtype=torch.int64, device=DEV)
+        md.helix_position_offsets = torch.zeros(num_tokens, dtype=torch.int32, device=DEV)
+        md.helix_local_slots = torch.zeros(num_tokens, dtype=torch.int32, device=DEV)
+        md.helix_kv_bounds = torch.zeros(num_tokens, dtype=torch.int32, device=DEV)
+        md.helix_global_kv_lens = torch.zeros(num_gen, dtype=torch.int32, device=DEV)
+        return md
+
+    def _snapshot(md):
+        snap = {
+            "kv_lens": md.kv_lens_cuda[:num_gen].clone(),
+            "sched": md.scheduler_metadata_buffer.clone(),
+        }
+        if use_expanded:
+            snap["kv_lens_expanded"] = md.kv_lens_expanded_cuda[:num_tokens].clone()
+            snap["sched_expanded"] = md.scheduler_metadata_buffer_expanded.clone()
+        else:
+            snap["kv_lens_2d"] = md.kv_lens_cuda_2d[:num_gen, :tokens_per_seq].clone()
+            snap["sched_full_next_n"] = md.scheduler_metadata_buffer_full_next_n.clone()
+        return snap
+
+    orig_dg_meta = indexer_mod.get_paged_mqa_logits_metadata
+    prepare_calls = [0]
+
+    def _counting_dg_meta(*args, **kwargs):
+        prepare_calls[0] += 1
+        return orig_dg_meta(*args, **kwargs)
+
+    monkeypatch.setattr(indexer_mod, "get_paged_mqa_logits_metadata", _counting_dg_meta)
+
+    plan = _plan(extra_merge=(CopySite.ATTN_KV_LENS,))
+    results = {}
+
+    for staged in (False, True):
+        md = _build_md()
+        prev_pos_offsets = torch.zeros(num_tokens, dtype=torch.int32, device=DEV)
+
+        def _replay_body():
+            md.helix_position_offsets[:num_tokens] += prev_pos_offsets[:num_tokens]
+            md.recompute_helix_spec_buffers(num_tokens, tokens_per_seq)
+            md.on_update_kv_lens()
+
+        graph = None
+        if staged:
+            monkeypatch.setattr(device_copy, "CHECK_MODE", True)
+            copier = device_copy.DeviceCopier(plan, torch.device(DEV))
+            # Warm up Triton and DeepGEMM kernels before graph capture.
+            md.helix_position_offsets[:num_tokens].copy_(provisional_pos)
+            capture_stream = torch.cuda.Stream()
+            with torch.cuda.stream(capture_stream):
+                _replay_body()
+            capture_stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                _replay_body()
+            torch.cuda.synchronize()
+            # Reset schedules before step 1 so capture warmup cannot mask a missing rebuild.
+            md.scheduler_metadata_buffer.fill_(-1)
+            md.scheduler_metadata_buffer_full_next_n.fill_(-1)
+            md.scheduler_metadata_buffer_expanded.fill_(-1)
+            md.kv_lens_cuda_2d.fill_(-1)
+            md.kv_lens_expanded_cuda.fill_(-1)
+        else:
+            copier = None
+
+        step_snaps = []
+        for delta in step_accepted_deltas:
+            prepare_calls[0] = 0
+            if staged:
+                assert copier is not None and graph is not None
+                with device_copy.active(copier):
+                    copier.begin()
+                    try:
+                        md.helix_position_offsets[:num_tokens].copy_(
+                            provisional_pos, non_blocking=True
+                        )
+                        device_copy.copy(
+                            CopySite.ATTN_KV_LENS,
+                            md.kv_lens_cuda_runtime[:num_gen],
+                            provisional_kv_lens,
+                        )
+                        if use_expanded:
+                            device_copy.copy(
+                                CopySite.DSA_KV_LENS_EXPANDED,
+                                md.kv_lens_expanded_cuda[:num_tokens],
+                                provisional_kv_lens_expanded,
+                            )
+                        indexer_mod.Indexer.prepare_scheduler_metadata(md)
+                        assert prepare_calls[0] == 0
+                        assert CopySite.ATTN_KV_LENS in copier.pending_sites(
+                            md.kv_lens_cuda_runtime[:num_gen]
+                        )
+                        copier.flush()
+                    except Exception:
+                        copier.discard()
+                        raise
+                prev_pos_offsets[:num_tokens].copy_(delta, non_blocking=True)
+                graph.replay()
+            else:
+                md.helix_position_offsets[:num_tokens].copy_(provisional_pos, non_blocking=True)
+                md.kv_lens_cuda_runtime[:num_gen].copy_(provisional_kv_lens, non_blocking=True)
+                if use_expanded:
+                    md.kv_lens_expanded_cuda[:num_tokens].copy_(
+                        provisional_kv_lens_expanded, non_blocking=True
+                    )
+                indexer_mod.Indexer.prepare_scheduler_metadata(md)
+                assert prepare_calls[0] > 0
+                prev_pos_offsets[:num_tokens].copy_(delta, non_blocking=True)
+                _replay_body()
+            torch.cuda.synchronize()
+            step_snaps.append(_snapshot(md))
+        results[staged] = step_snaps
+
+    expected_kv_lens = ([128, 256], [129, 258])
+    for step_idx, exp_lens in enumerate(expected_kv_lens):
+        eager_snap = results[False][step_idx]
+        staged_snap = results[True][step_idx]
+        assert staged_snap["kv_lens"].tolist() == exp_lens
+        for key in eager_snap:
+            assert torch.equal(eager_snap[key], staged_snap[key]), (step_idx, key)
+
+    # Confirm the two steps actually produce distinct DeepGEMM schedules so a leftover
+    # schedule from step 1 cannot silently pass step 2.
+    assert not torch.equal(results[True][0]["sched"], results[True][1]["sched"])
+    if use_expanded:
+        assert not torch.equal(
+            results[True][0]["sched_expanded"], results[True][1]["sched_expanded"]
+        )
+    else:
+        assert not torch.equal(
+            results[True][0]["sched_full_next_n"], results[True][1]["sched_full_next_n"]
+        )
+
+
 @pytest.mark.parametrize(
     "seq_lens, spec",
     [((8,), True), ((8, 8, 8, 8), True), ((1, 1, 1), False)],
