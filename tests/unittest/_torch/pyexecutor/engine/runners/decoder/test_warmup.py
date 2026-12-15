@@ -3046,6 +3046,8 @@ def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
             )
         )
 
+    # Finalize cyclic objects from earlier tests before patching empty_cache().
+    gc.collect()
     for attr in (
         "_prewarm_fmha_libraries",
         "_prewarm_cute_dsl_indexer_q",
