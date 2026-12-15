@@ -25,6 +25,7 @@ def sparse_mla_attention_gb300(
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
     pdl: bool = False,
+    work_counter: torch.Tensor | None = None,
 ) -> None:
     """Attention of ``q`` ``[T, 64, 512]`` E4M3 over each token's bank rows ``indices[t, :lengths[t]]``.
 
@@ -39,6 +40,10 @@ def sparse_mla_attention_gb300(
     (padding rows zero), from ``positions`` int32 ``[T]`` and the layer's inverse-RoPE ``rope_table`` FP32
     ``[max_pos, 2, 32]`` (cos, sin).
 
+    V4 uses ``work_counter`` for at least 512 queries. Supply a private 32-bit integer
+    on the query device for each concurrent launch. The kernel returns it to zero.
+    Static schedules ignore this argument.
+
     ``pdl``: launch with a programmatic edge to the preceding kernel; the kernel's setup runs before it waits for
     that kernel, and it releases its dependents after its last store.
     """
@@ -52,18 +57,37 @@ def sparse_mla_attention_gb300(
     tokens = q.shape[0]
     if q.dtype != torch.float8_e4m3fn or q.shape[1:] != (_k.HEADS, _k.DIM) or not q.is_contiguous():
         raise ValueError("Q must be a contiguous [T, 64, 512] E4M3 tensor")
+    if epi not in ("stm", "rope_mxfp8"):
+        raise ValueError("epi must be 'stm' or 'rope_mxfp8'")
     if bank_ptr % 16:
         raise ValueError("bank_ptr must be 16-byte aligned")
     if indices.dtype != torch.int32 or indices.dim() != 2 or indices.shape[0] < tokens:
         raise ValueError("indices must be an int32 [T, W] tensor")
     width = indices.stride(0)
     # The kernel copies each list in whole tiles of KEYS entries.
-    if indices.stride(1) != 1 or width % _k.KEYS or indices.shape[1] > _k.LIST_COLS:
+    if (
+        indices.stride(1) != 1
+        or width % _k.KEYS
+        or not 0 < indices.shape[1] <= min(width, _k.LIST_COLS)
+    ):
         raise ValueError(
             f"indices rows must be contiguous with a row stride that is a multiple of {_k.KEYS}, "
             f"and at most {_k.LIST_COLS} wide"
         )
-    if lengths.dtype != torch.int32 or lengths.shape[0] < tokens:
+    if indices.shape[1] % _k.KEYS:
+        # A view can end before the last bulk copy even if its row stride is large enough.
+        padded = (indices.shape[1] + _k.KEYS - 1) // _k.KEYS * _k.KEYS
+        end = indices.storage_offset() + (tokens - 1) * width + padded
+        if end * indices.element_size() > indices.untyped_storage().nbytes():
+            raise ValueError("indices storage must include the last padded tile")
+    if q.data_ptr() % 16 or indices.data_ptr() % 16:
+        raise ValueError("Q and indices must be 16-byte aligned")
+    if (
+        lengths.dtype != torch.int32
+        or lengths.ndim != 1
+        or lengths.shape[0] < tokens
+        or lengths.stride(0) != 1
+    ):
         raise ValueError("lengths must be an int32 [T] tensor")
     rope = epi == "rope_mxfp8"
     scale_m = (tokens + 127) // 128 * 128
@@ -101,7 +125,15 @@ def sparse_mla_attention_gb300(
                 raise ValueError("rope_mxfp8 outputs must be 16-byte aligned")
     gmem = cute.AddressSpace.gmem
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    args = (
+    major, minor = torch.cuda.get_device_capability(q.device)
+    arch = f"sm_{major}{minor}"
+    # Both direct epilogues store 32 bytes per instruction. A sliced output can
+    # meet the TMA contract without meeting this stronger alignment.
+    direct = rope and (major, minor) == (10, 3) and out_fp8.data_ptr() % 32 == 0
+    use_swa128_mx8 = direct and indices.shape[1] <= 128
+    use_v4 = direct and not use_swa128_mx8
+    dyn_steal = use_v4 and tokens >= 512 and work_counter is not None
+    inputs = (
         make_ptr(cutlass.Float8E4M3FN, q.data_ptr(), gmem, assumed_align=16),
         make_ptr(cutlass.Float8E4M3FN, bank_ptr, gmem, assumed_align=16),
         make_ptr(cutlass.Int32, indices.data_ptr(), gmem, assumed_align=16),
@@ -109,27 +141,63 @@ def sparse_mla_attention_gb300(
         make_ptr(cutlass.Float32, sinks.data_ptr(), gmem, assumed_align=4),
         make_ptr(cutlass.Float32, scale.data_ptr(), gmem, assumed_align=4),
         make_ptr(cutlass.Float32, vscale.data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.BFloat16, (out_fp8 if rope else out).data_ptr(), gmem, assumed_align=16),
+    )
+    outputs = (
         make_ptr(cutlass.Int32, (positions if rope else lengths).data_ptr(), gmem, assumed_align=4),
         make_ptr(
             cutlass.Float32, (rope_table if rope else scale).data_ptr(), gmem, assumed_align=4
         ),
-        make_ptr(cutlass.Uint8, (out_fp8 if rope else q).data_ptr(), gmem, assumed_align=16),
+        make_ptr(
+            cutlass.Uint8,
+            (out_fp8 if rope else q).data_ptr(),
+            gmem,
+            assumed_align=32 if direct else 16,
+        ),
         make_ptr(cutlass.Float32, (out_scale if rope else scale).data_ptr(), gmem, assumed_align=4),
+    )
+    launch = (
         cutlass.Int32(tokens),
         cutlass.Int32(width),
         cutlass.Int32(scale_m),
         cutlass.Int32(min(tokens, sms)),
         cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream),
     )
-    major, minor = torch.cuda.get_device_capability(q.device)
-    arch = f"sm_{major}{minor}"
-    key = (arch, epi, bool(pdl))
+    if direct:
+        counter = lengths
+        if dyn_steal:
+            if (
+                work_counter.dtype not in (torch.uint32, torch.int32)
+                or work_counter.device != q.device
+                or work_counter.numel() != 1
+            ):
+                raise ValueError("work_counter must be one 32-bit integer on the Q device")
+            counter = work_counter
+        args = (
+            *inputs,
+            *outputs,
+            make_ptr(cutlass.Int32, counter.data_ptr(), gmem, assumed_align=4),
+            *launch,
+        )
+        kernel = _k.SparseMlaSwa128SM103 if use_swa128_mx8 else _k.SparseMlaAttentionSM103V4
+    else:
+        out_ptr = make_ptr(
+            cutlass.BFloat16, (out_fp8 if rope else out).data_ptr(), gmem, assumed_align=16
+        )
+        args = (*inputs, out_ptr, *outputs, *launch)
+        kernel = _k.SparseMlaAttentionGB300
+    key = (arch, kernel, epi, bool(pdl), dyn_steal)
     fn = _COMPILED.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Compile the sm_103 sparse MLA kernel before CUDA graph capture")
-        fn = _COMPILED[key] = cute.compile(
-            _k.SparseMlaAttentionGB300(arch, epi=epi, pdl=bool(pdl)), *args
-        )
+        if use_swa128_mx8:
+            op = _k.SparseMlaSwa128SM103(arch, pdl=pdl)
+        elif use_v4:
+            op = _k.SparseMlaAttentionSM103V4(arch, pdl=pdl, dyn_steal=dyn_steal)
+        else:
+            op = _k.SparseMlaAttentionGB300(arch, epi=epi, pdl=pdl)
+        fn = _COMPILED[key] = cute.compile(op, *args)
+    if dyn_steal:
+        # Capture the reset on the launch stream, including calls without a staging kernel.
+        work_counter.zero_()
     fn(*args)

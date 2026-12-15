@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sparse MLA attention for 64 query heads on sm_103 (its row maxima use ``tcgen05.ld.red``), CuTe DSL.
 
-One query token (64 heads) at a time per CTA; persistent CTAs walk tokens ``b, b + grid, ...``. A token's
+Each persistent CTA starts with its own query row (64 heads). It advances by the grid size or claims
+the next row from a shared counter. A token's
 selected bank rows (``indices[t, :lengths[t]]``) are visited in tiles of 64 keys; every 512-byte E4M3 row is
 gathered once into a ``[128-byte column chunk][key][128 bytes]`` stage with the 128-byte swizzle, which is the
 K-major layout of K (keys x 512) and the MN-major layout of V^T (512 x keys) over the same bytes.
@@ -1344,3 +1345,1243 @@ class SparseMlaAttentionGB300:
             fsc_ptr.toint() + mx_scale_offset(h // 8, t, (h % 8) * 16 + c * 4 + half * 2, scale_m),
             exponents[0] | (exponents[1] << 8),
         )
+
+
+SparseMlaAttentionGB300.kernel.set_name_prefix(
+    SparseMlaAttentionGB300.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+# The list and Q barriers limit how far the producer can advance beyond the consumers.
+_TOKEN_RING = 16
+
+
+@dsl_user_op
+def _cp_async_16_l2(dst, src, *, loc=None, ip=None):
+    """16-byte cp.async (L2 only) from a global byte address to a shared byte address."""
+    _asm(
+        [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
+        "cp.async.cg.shared.global.L2::256B [$0], [$1], 16;",
+        "r, l",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def fmax3(a, b, c, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            [Float32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c)],
+            "max.f32 $0, $1, $2, $3;",
+            "=f, f, f, f",
+            result=T.f32(),
+            loc=loc,
+            ip=ip,
+            pure=True,
+        )
+    )
+
+
+def absmax_tree3(vals):
+    parts = [f32_op("abs.f32 $0, $1;", v) for v in vals]
+    while len(parts) > 2:
+        nxt = []
+        i = 0
+        while i + 2 < len(parts):
+            nxt.append(fmax3(parts[i], parts[i + 1], parts[i + 2]))
+            i += 3
+        while i < len(parts):
+            nxt.append(parts[i])
+            i += 1
+        parts = nxt
+    if len(parts) == 2:
+        return f32_op("max.f32 $0, $1, $2;", parts[0], parts[1])
+    return parts[0]
+
+
+@dsl_user_op
+def mul_f32x2_to_e4m3x4(a0, a1, a2, a3, inv, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            [Float32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, inv)],
+            "{\n.reg .b64 p0, p1, s2, r0, r1;\n.reg .f32 x0, x1, x2, x3;\n.reg .b16 lo, hi;\n"
+            "mov.b64 s2, {$5, $5};\n"
+            "mov.b64 p0, {$1, $2};\nmov.b64 p1, {$3, $4};\n"
+            "mul.rn.f32x2 r0, p0, s2;\nmul.rn.f32x2 r1, p1, s2;\n"
+            "mov.b64 {x0, x1}, r0;\nmov.b64 {x2, x3}, r1;\n"
+            "cvt.rn.satfinite.e4m3x2.f32 lo, x1, x0;\n"
+            "cvt.rn.satfinite.e4m3x2.f32 hi, x3, x2;\n"
+            "mov.b32 $0, {lo, hi};\n}",
+            "=r, f, f, f, f, f",
+            result=T.i32(),
+            loc=loc,
+            ip=ip,
+            pure=True,
+        )
+    )
+
+
+@dsl_user_op
+def st_global_noalloc_b32(addr, w, *, loc=None, ip=None):
+    _asm(
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(w).ir_value(loc=loc, ip=ip)],
+        "st.global.L1::no_allocate.b32 [$0], $1;",
+        "l, r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_global_nc_f32(addr, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.f32 $0, [$1];",
+            "=f, l",
+            result=T.f32(),
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_global_noalloc_v8_b32(addr, w0, w1, w2, w3, w4, w5, w6, w7, *, loc=None, ip=None):
+    _asm(
+        [Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [Int32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
+        "st.global.L1::no_allocate.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def e4m3_sum16_fused(w0, w1, w2, w3, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            [Int32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3)],
+            "{\n.reg .b16 l0,h0,l1,h1,l2,h2,l3,h3;\n"
+            ".reg .b32 a0,b0,a1,b1,a2,b2,a3,b3,s0,s1,s2,s3,t0,t1,u0;\n"
+            ".reg .f16 r0,r1;\n.reg .f32 f0,f1;\n"
+            "mov.b32 {l0,h0}, $1; cvt.rn.f16x2.e4m3x2 a0, l0; cvt.rn.f16x2.e4m3x2 b0, h0; add.rn.f16x2 s0, a0, b0;\n"
+            "mov.b32 {l1,h1}, $2; cvt.rn.f16x2.e4m3x2 a1, l1; cvt.rn.f16x2.e4m3x2 b1, h1; add.rn.f16x2 s1, a1, b1;\n"
+            "mov.b32 {l2,h2}, $3; cvt.rn.f16x2.e4m3x2 a2, l2; cvt.rn.f16x2.e4m3x2 b2, h2; add.rn.f16x2 s2, a2, b2;\n"
+            "mov.b32 {l3,h3}, $4; cvt.rn.f16x2.e4m3x2 a3, l3; cvt.rn.f16x2.e4m3x2 b3, h3; add.rn.f16x2 s3, a3, b3;\n"
+            "add.rn.f16x2 t0, s0, s1;\n"
+            "add.rn.f16x2 t1, s2, s3;\n"
+            "add.rn.f16x2 u0, t0, t1;\n"
+            "mov.b32 {r0, r1}, u0;\n"
+            "cvt.f32.f16 f0, r0; cvt.f32.f16 f1, r1;\n"
+            "add.rn.f32 $0, f0, f1;\n}",
+            "=f,r,r,r,r",
+            result=T.f32(),
+            loc=loc,
+            ip=ip,
+            pure=True,
+        )
+    )
+
+
+@dsl_user_op
+def tma_load_tile_evict_first(atom, dst, mbar, col, row, *, loc=None, ip=None):
+    _asm(
+        [
+            Int32(dst).ir_value(loc=loc, ip=ip),
+            _tma_desc(atom, loc, ip),
+            Int32(mbar).ir_value(loc=loc, ip=ip),
+            Int32(col).ir_value(loc=loc, ip=ip),
+            Int32(row).ir_value(loc=loc, ip=ip),
+            Int64(0x12F0000000000000).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[$0], [$1, {$3, $4}], [$2], $5;",
+        "r, l, r, r, r, l",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _claim_token(addr, limit, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            [Int64(addr).ir_value(loc=loc, ip=ip), Int32(limit).ir_value(loc=loc, ip=ip)],
+            "atom.global.relaxed.gpu.inc.u32 $0, [$1], $2;",
+            "=r, l, r",
+            result=T.i32(),
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def tmem_st_32x32b_x8_x4_scaled(a0, a1, a2, a3, vals, fs, *, loc=None, ip=None):
+    """Packed mul.rn.f32x2 (16 insns vs 32 scalar muls) + 4x tcgen05.st.32x32b.x8 to TMEM."""
+    lines = ["{"]
+    lines.append(".reg .b64 f01, f23, f45, f67, p, r;")
+    lines.append(".reg .f32 o0, o1, o2, o3, o4, o5, o6, o7;")
+    lines.append(
+        "mov.b64 f01, {$36, $37}; mov.b64 f23, {$38, $39}; mov.b64 f45, {$40, $41}; mov.b64 f67, {$42, $43};"
+    )
+    for c in range(4):
+        b = 4 + 8 * c
+        lines.append(
+            f"mov.b64 p, {{${b}, ${b + 1}}}; mul.rn.f32x2 r, p, f01; mov.b64 {{o0, o1}}, r;"
+        )
+        lines.append(
+            f"mov.b64 p, {{${b + 2}, ${b + 3}}}; mul.rn.f32x2 r, p, f23; mov.b64 {{o2, o3}}, r;"
+        )
+        lines.append(
+            f"mov.b64 p, {{${b + 4}, ${b + 5}}}; mul.rn.f32x2 r, p, f45; mov.b64 {{o4, o5}}, r;"
+        )
+        lines.append(
+            f"mov.b64 p, {{${b + 6}, ${b + 7}}}; mul.rn.f32x2 r, p, f67; mov.b64 {{o6, o7}}, r;"
+        )
+        lines.append(
+            f"tcgen05.st.sync.aligned.32x32b.x8.b32 [${c}], {{o0, o1, o2, o3, o4, o5, o6, o7}};"
+        )
+    lines.append("}")
+    _asm(
+        [Int32(a).ir_value(loc=loc, ip=ip) for a in (a0, a1, a2, a3)]
+        + [Float32(v).ir_value(loc=loc, ip=ip) for v in vals]
+        + [Float32(f).ir_value(loc=loc, ip=ip) for f in fs],
+        "\n".join(lines),
+        ",".join(["r"] * 4 + ["f"] * 40),
+        loc=loc,
+        ip=ip,
+    )
+
+
+class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
+    """Compute staged generation attention and store grouped MXFP8 output directly.
+
+    The first two score tiles share a maximum. Keep the second tile in registers
+    and release both TMEM slots before the first PV operation. Only later tiles
+    can require a rescale of the partial output.
+    """
+
+    swa = False
+
+    def __init__(self, arch: str = "sm_103", pdl: bool = False, dyn_steal: bool = False) -> None:
+        super().__init__(arch, epi="rope_mxfp8", pdl=pdl)
+        self.dyn_steal = dyn_steal
+        self.list_cols = 128 if self.swa else LIST_COLS
+        self.kv_stages = 3 if self.swa else 5
+        self.q_bufs = 2 if self.swa else 1
+        # Give the correction warps more registers when they also consume the token queue.
+        self.producer_regs = 40 if self.swa else 24
+        self.softmax_regs = 208 if self.swa else (216 if dyn_steal else 224)
+        self.correction_regs = 208 if self.swa else (240 if dyn_steal else 224)
+
+        self.B_Q_FULL = 0
+        self.B_Q_EMPTY = self.B_Q_FULL + self.q_bufs
+        self.B_LIST_FULL = self.B_Q_EMPTY + self.q_bufs
+        self.B_LIST_EMPTY = self.B_LIST_FULL + 2
+        self.B_KV_FULL = self.B_LIST_EMPTY + 2
+        self.B_KV_EMPTY = self.B_KV_FULL + self.kv_stages
+        self.B_S_FULL = self.B_KV_EMPTY + self.kv_stages
+        self.B_S_EMPTY = self.B_S_FULL + S_BUFS
+        self.B_P_FULL = self.B_S_EMPTY + S_BUFS
+        self.B_P_EMPTY = self.B_P_FULL + P_BUFS
+        self.B_STATS_FULL = self.B_P_EMPTY + P_BUFS
+        self.B_STATS_EMPTY = self.B_STATS_FULL + STAT_SLOTS
+        self.B_O_DONE = self.B_STATS_EMPTY + STAT_SLOTS
+        self.B_O_READY = self.B_O_DONE + 1
+        # Each token publishes four output blocks. Use separate barriers for even and odd tokens.
+        self.B_O_FULL = self.B_O_READY + 1
+        self.B_O_FREE = self.B_O_FULL + 8
+        self.B_EPI_FULL = self.B_O_FREE + O_SLOTS
+        self.B_EPI_EMPTY = self.B_EPI_FULL + 2
+        self.B_TOK_FULL = self.B_EPI_EMPTY + 2
+        self.num_bars = self.B_TOK_FULL + (_TOKEN_RING if self.dyn_steal else 0)
+
+    @cute.jit
+    def __call__(
+        self,
+        q_ptr: cute.Pointer,
+        bank_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        len_ptr: cute.Pointer,
+        sinks_ptr: cute.Pointer,
+        scale_ptr: cute.Pointer,
+        vscale_ptr: cute.Pointer,
+        pos_ptr: cute.Pointer,
+        rtab_ptr: cute.Pointer,
+        f8_ptr: cute.Pointer,
+        fsc_ptr: cute.Pointer,
+        ctr_ptr: cute.Pointer,
+        tokens: Int32,
+        width: Int32,
+        scale_m: Int32,
+        grid: Int32,
+        stream: cuda.CUstream,
+    ):
+        q = cute.make_tensor(q_ptr, cute.make_layout((tokens * HEADS, DIM), stride=(DIM, 1)))
+        q_box = cute.make_composed_layout(
+            cute.make_swizzle(3, 4, 3), 0, cute.make_layout((HEADS, 128), stride=(128, 1))
+        )
+        q_atom, _ = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(), q, q_box, (HEADS, 128)
+        )
+        K = OperandMajorMode.K
+        qk_mma = utils.sm100.make_trivial_tiled_mma(
+            Float8E4M3FN, Float8E4M3FN, K, K, Float32, tcgen05.CtaGroup.ONE, (HEADS, KEYS)
+        )
+        pv_mma = utils.sm100.make_trivial_tiled_mma(
+            Float8E4M3FN,
+            Float8E4M3FN,
+            OperandMajorMode.MN,
+            K,
+            Float32,
+            tcgen05.CtaGroup.ONE,
+            (128, HEADS),
+        )
+        self.kernel(
+            q_atom,
+            qk_mma,
+            pv_mma,
+            bank_ptr,
+            idx_ptr,
+            len_ptr,
+            sinks_ptr,
+            scale_ptr,
+            vscale_ptr,
+            pos_ptr,
+            rtab_ptr,
+            f8_ptr,
+            fsc_ptr,
+            ctr_ptr,
+            tokens,
+            width,
+            scale_m,
+        ).launch(grid=[grid, 1, 1], block=[THREADS, 1, 1], stream=stream, use_pdl=self.pdl)
+
+    @cute.kernel
+    def kernel(
+        self,
+        q_atom: cute.CopyAtom,
+        qk_mma: cute.TiledMma,
+        pv_mma: cute.TiledMma,
+        bank_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        len_ptr: cute.Pointer,
+        sinks_ptr: cute.Pointer,
+        scale_ptr: cute.Pointer,
+        vscale_ptr: cute.Pointer,
+        pos_ptr: cute.Pointer,
+        rtab_ptr: cute.Pointer,
+        f8_ptr: cute.Pointer,
+        fsc_ptr: cute.Pointer,
+        ctr_ptr: cute.Pointer,
+        tokens: Int32,
+        width: Int32,
+        scale_m: Int32,
+    ):
+        self._run(
+            q_atom,
+            qk_mma,
+            pv_mma,
+            bank_ptr,
+            idx_ptr,
+            len_ptr,
+            sinks_ptr,
+            scale_ptr,
+            vscale_ptr,
+            pos_ptr,
+            rtab_ptr,
+            f8_ptr,
+            fsc_ptr,
+            ctr_ptr,
+            tokens,
+            width,
+            scale_m,
+        )
+
+    @cute.jit
+    def _run(
+        self,
+        q_atom,
+        qk_mma,
+        pv_mma,
+        bank_ptr,
+        idx_ptr,
+        len_ptr,
+        sinks_ptr,
+        scale_ptr,
+        vscale_ptr,
+        pos_ptr,
+        rtab_ptr,
+        f8_ptr,
+        fsc_ptr,
+        ctr_ptr,
+        tokens,
+        width,
+        scale_m,
+    ):
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+
+        smem = SmemAllocator()
+        bars = smem.allocate_array(Int64, self.num_bars, byte_alignment=8)
+        tmem_holder = smem.allocate_array(Int32, 1, byte_alignment=4)
+        lists = smem.allocate_array(Int32, 2 * self.list_cols, byte_alignment=128)
+        cfac = smem.allocate_array(Float32, STAT_SLOTS * HEADS, byte_alignment=16)
+        cflag = smem.allocate_array(Int32, STAT_SLOTS * 4, byte_alignment=16)
+        estat = smem.allocate_array(Float32, 2 * 2 * HEADS, byte_alignment=16)
+        einv = smem.allocate_array(Float32, 2 * HEADS, byte_alignment=16)
+        ecs = smem.allocate_array(Float32, 2 * 64, byte_alignment=16)
+        tok_ring = smem.allocate_array(
+            Int32, _TOKEN_RING if self.dyn_steal else 1, byte_alignment=16
+        )
+
+        k128 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, Float8E4M3FN)
+        mn128 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.MN_SW128, Float8E4M3FN)
+        kint = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_INTER, Float8E4M3FN)
+        q_layout = cute.tile_to_shape(k128, (HEADS, DIM, self.q_bufs), (0, 1, 2))
+        k_layout = cute.tile_to_shape(k128, (KEYS, DIM, self.kv_stages), (0, 1, 2))
+        vt_layout = cute.tile_to_shape(mn128, (128, KEYS, self.kv_stages * 4), (1, 0, 2))
+        p_layout = cute.tile_to_shape(kint, (HEADS, KEYS, P_BUFS), (0, 1, 2))
+        sQ = smem.allocate_tensor(Float8E4M3FN, q_layout.outer, 1024, q_layout.inner)
+        sK = smem.allocate_tensor(Float8E4M3FN, k_layout.outer, 1024, k_layout.inner)
+        sVt = cute.make_tensor(sK.iterator, vt_layout.outer)
+        sP = smem.allocate_tensor(Float8E4M3FN, p_layout.outer, 1024, p_layout.inner)
+        sO = smem.allocate_array(cutlass.Uint8, OBUF_BYTES, byte_alignment=1024)
+
+        if warp == 0:
+            if lane == 0:
+                for b in cutlass.range_constexpr(self.q_bufs):
+                    cute.arch.mbarrier_init(bars + self.B_Q_FULL + b, 1)
+                    cute.arch.mbarrier_init(bars + self.B_Q_EMPTY + b, 1)
+                for b in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(bars + self.B_LIST_FULL + b, 1)
+                    cute.arch.mbarrier_init(bars + self.B_LIST_EMPTY + b, GATHER_WARPS)
+                    cute.arch.mbarrier_init(bars + self.B_EPI_FULL + b, 4)
+                    cute.arch.mbarrier_init(bars + self.B_EPI_EMPTY + b, 4)
+                for s in cutlass.range_constexpr(self.kv_stages):
+                    cute.arch.mbarrier_init(bars + self.B_KV_FULL + s, 128)
+                    cute.arch.mbarrier_init(bars + self.B_KV_EMPTY + s, 1)
+                for b in cutlass.range_constexpr(S_BUFS):
+                    cute.arch.mbarrier_init(bars + self.B_S_FULL + b, 1)
+                    cute.arch.mbarrier_init(bars + self.B_S_EMPTY + b, 4)
+                for b in cutlass.range_constexpr(P_BUFS):
+                    cute.arch.mbarrier_init(bars + self.B_P_FULL + b, 4)
+                    cute.arch.mbarrier_init(bars + self.B_P_EMPTY + b, 1)
+                if cutlass.const_expr(not self.swa):
+                    for b in cutlass.range_constexpr(STAT_SLOTS):
+                        cute.arch.mbarrier_init(bars + self.B_STATS_FULL + b, 4)
+                        cute.arch.mbarrier_init(bars + self.B_STATS_EMPTY + b, 4)
+                    cute.arch.mbarrier_init(bars + self.B_O_DONE, 1)
+                    cute.arch.mbarrier_init(bars + self.B_O_READY, 1)
+                for c in cutlass.range_constexpr(8):
+                    cute.arch.mbarrier_init(bars + self.B_O_FULL + c, 1)
+                for b in cutlass.range_constexpr(O_SLOTS):
+                    cute.arch.mbarrier_init(bars + self.B_O_FREE + b, 4)
+                if cutlass.const_expr(self.dyn_steal):
+                    for b in cutlass.range_constexpr(_TOKEN_RING):
+                        cute.arch.mbarrier_init(bars + self.B_TOK_FULL + b, 1)
+                cute.arch.mbarrier_init_fence()
+        if warp == QK_WARP:
+            cute.arch.alloc_tmem(512, tmem_holder, arch=self.arch)
+            cute.arch.relinquish_tmem_alloc_permit()
+            tcgen05_before_thread_sync()
+        if cutlass.const_expr(self.pdl):
+            if (warp == Q_WARP) & (lane == 0):
+                cpasync.prefetch_descriptor(q_atom)
+        cute.arch.sync_threads()
+        tcgen05_after_thread_sync()
+        if cutlass.const_expr(self.pdl):
+            griddep_wait()
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, tmem_holder)
+        tmem_base = cute.make_tensor(tmem_holder, cute.make_layout(1))[0]
+
+        thr_qk = qk_mma.get_slice(0)
+        thr_pv = pv_mma.get_slice(0)
+        tCrQ = qk_mma.make_fragment_A(thr_qk.partition_A(sQ))
+        tCrK = qk_mma.make_fragment_B(thr_qk.partition_B(sK))
+        tCrVt = pv_mma.make_fragment_A(thr_pv.partition_A(sVt))
+        tCrPt = pv_mma.make_fragment_B(thr_pv.partition_B(sP))
+        tS_layout = qk_mma.make_fragment_C(qk_mma.partition_shape_C((HEADS, KEYS))).layout
+        tO_layout = pv_mma.make_fragment_C(pv_mma.partition_shape_C((128, HEADS))).layout
+
+        lens = cute.make_tensor(len_ptr, cute.make_layout(tokens))
+        if warp < GATHER_WARPS:
+            cute.arch.setmaxregister_decrease(self.producer_regs)
+            self._gather(sK, lists, bars, bank_ptr, lens, tok_ring, tokens)
+        elif warp < SM_WARP0:
+            cute.arch.setmaxregister_decrease(self.producer_regs)
+            if warp == QK_WARP:
+                self._mma_qk(qk_mma, tCrQ, tCrK, tmem_ptr, tS_layout, bars, lens, tok_ring, tokens)
+            if warp == PV_WARP:
+                self._mma_pv(
+                    pv_mma, tCrVt, tCrPt, tmem_ptr, tO_layout, cflag, bars, lens, tok_ring, tokens
+                )
+            if warp == Q_WARP:
+                self._load_q(
+                    q_atom, sQ, lists, bars, idx_ptr, lens, ctr_ptr, tok_ring, tokens, width
+                )
+        elif warp < CO_WARP0:
+            cute.arch.setmaxregister_increase(self.softmax_regs)
+            self._softmax(
+                tmem_base, sP, cfac, cflag, estat, bars, scale_ptr, lens, tok_ring, tokens
+            )
+        else:
+            cute.arch.setmaxregister_increase(self.correction_regs)
+            self._correction(
+                tmem_base,
+                cfac,
+                cflag,
+                estat,
+                einv,
+                ecs,
+                sO,
+                pos_ptr,
+                rtab_ptr,
+                f8_ptr,
+                fsc_ptr,
+                scale_m,
+                bars,
+                sinks_ptr,
+                vscale_ptr,
+                lens,
+                tok_ring,
+                tokens,
+            )
+
+        # Wait for all output warps before V4 overlaps the dependent setup with TMEM release.
+        cute.arch.sync_threads()
+        if cutlass.const_expr(self.pdl and not self.swa):
+            griddep_launch_dependents()
+        if warp == QK_WARP:
+            cute.arch.dealloc_tmem(tmem_ptr, 512, arch=self.arch)
+        if cutlass.const_expr(self.pdl and self.swa):
+            griddep_launch_dependents()
+
+    @cute.jit
+    def _load_q(self, q_atom, sQ, lists, bars, idx_ptr, lens, ctr_ptr, tok_ring, tokens, width):
+        lane = cute.arch.lane_idx()
+        bid, _, _ = cute.arch.block_idx()
+        nblk, _, _ = cute.arch.grid_dim()
+        if lane == 0:
+            cpasync.prefetch_descriptor(q_atom)
+            q_base = sQ.iterator.toint()
+            it = Int32(0)
+            t = bid
+            while t < tokens:
+                b = it % 2
+                cols = self.num_tiles(lens[t]) * KEYS
+                if it >= 2:
+                    self.wait(bars + self.B_LIST_EMPTY + b, ((it - 2) // 2) & 1)
+                cute.arch.mbarrier_arrive_and_expect_tx(bars + self.B_LIST_FULL + b, cols * 4)
+                bulk_load(
+                    lists.toint() + b * (self.list_cols * 4),
+                    idx_ptr.toint() + Int64(t) * width * 4,
+                    cols * 4,
+                    (bars + self.B_LIST_FULL + b).toint(),
+                )
+                qb = it % self.q_bufs
+                if it >= self.q_bufs:
+                    self.wait(bars + self.B_Q_EMPTY + qb, ((it - self.q_bufs) // self.q_bufs) & 1)
+                cute.arch.mbarrier_arrive_and_expect_tx(bars + self.B_Q_FULL + qb, Q_BYTES)
+                for c in cutlass.range_constexpr(DIM // 128):
+                    tma_load_tile_evict_first(
+                        q_atom,
+                        q_base + qb * Q_BYTES + c * (HEADS * 128),
+                        (bars + self.B_Q_FULL + qb).toint(),
+                        c * 128,
+                        t * HEADS,
+                    )
+                if cutlass.const_expr(self.dyn_steal):
+                    # Each CTA starts with its own row. Each processed row generates one claim,
+                    # including the final claim that stops the CTA. Claim T wraps the counter to zero.
+                    t = nblk + _claim_token(ctr_ptr.toint(), tokens - 1)
+                    tr = cute.make_tensor(tok_ring, cute.make_layout(_TOKEN_RING))
+                    tr[it % _TOKEN_RING] = t
+                    cute.arch.mbarrier_arrive(bars + self.B_TOK_FULL + it % _TOKEN_RING)
+                else:
+                    t = t + nblk
+                it = it + 1
+
+    @cute.jit
+    def _next_token(self, t, nblk, it, bars, tok_ring):
+        if cutlass.const_expr(self.dyn_steal):
+            self.wait(bars + self.B_TOK_FULL + it % _TOKEN_RING, (it // _TOKEN_RING) & 1)
+            tr = cute.make_tensor(tok_ring, cute.make_layout(_TOKEN_RING))
+            t = tr[it % _TOKEN_RING]
+        else:
+            t = t + nblk
+        return t
+
+    @cute.jit
+    def _gather(self, sK, lists, bars, bank_ptr, lens, tok_ring, tokens):
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        bid, _, _ = cute.arch.block_idx()
+        nblk, _, _ = cute.arch.grid_dim()
+        rpw = KEYS // GATHER_WARPS
+        lk = cute.make_tensor(lists, cute.make_layout(2 * self.list_cols))
+        bank = bank_ptr.toint()
+        bank_lane = bank + Int64(lane * 16)
+        chunk = lane // 8
+        unit = lane % 8
+        w_base = sK.iterator.toint() + chunk * (KEYS * 128) + warp * (rpw * 128)
+        sw = [(unit ^ (i % 8)) * 16 + i * 128 for i in range(rpw)]
+        g = Int32(0)
+        it = Int32(0)
+        t = bid
+        while t < tokens:
+            lb = it % 2
+            n = lens[t]
+            ntiles = self.num_tiles(n)
+            self.wait(bars + self.B_LIST_FULL + lb, (it // 2) & 1)
+            for j in cutlass.range(ntiles, unroll=1):
+                s = g % self.kv_stages
+                if g >= self.kv_stages:
+                    self.wait(bars + self.B_KV_EMPTY + s, (g // self.kv_stages - 1) & 1)
+                k0 = self.tile_of(j, ntiles) * KEYS + warp * rpw
+                stage_w = w_base + s * STAGE_BYTES
+                # A negative bank index denotes a zero row, even inside a full tile.
+                mine = Int32(-1)
+                if (lane < rpw) & (k0 + lane < n):
+                    mine = lk[lb * self.list_cols + k0 + lane]
+                if cute.arch.vote_any_sync((lane < rpw) & (mine < 0)):
+                    for i in cutlass.range_constexpr(rpw):
+                        row = cute.arch.shuffle_sync(mine, i)
+                        if row >= 0:
+                            _cp_async_16_l2(stage_w + sw[i], bank_lane + Int64(row) * DIM)
+                        else:
+                            cp_async_16_zero(stage_w + sw[i], bank)
+                else:
+                    for i in cutlass.range_constexpr(rpw):
+                        row = cute.arch.shuffle_sync(mine, i)
+                        _cp_async_16_l2(stage_w + sw[i], bank_lane + Int64(row) * DIM)
+                cp_async_arrive_noinc((bars + self.B_KV_FULL + s).toint())
+                g = g + 1
+            self.warp_arrive(bars + self.B_LIST_EMPTY + lb)
+            t = self._next_token(t, nblk, it, bars, tok_ring)
+            it = it + 1
+
+    @cute.jit
+    def _mma_qk(self, qk_mma, tCrQ, tCrK, tmem_ptr, tS_layout, bars, lens, tok_ring, tokens):
+        bid, _, _ = cute.arch.block_idx()
+        nblk, _, _ = cute.arch.grid_dim()
+        g = Int32(0)
+        it = Int32(0)
+        t = bid
+        while t < tokens:
+            ntiles = self.num_tiles(lens[t])
+            qb = it % self.q_bufs
+            self.wait(bars + self.B_Q_FULL + qb, (it // self.q_bufs) & 1)
+            for j in cutlass.range(ntiles, unroll=1):
+                s = g % self.kv_stages
+                b = g % S_BUFS
+                self.wait(bars + self.B_KV_FULL + s, (g // self.kv_stages) & 1)
+                if g >= S_BUFS:
+                    self.wait(bars + self.B_S_EMPTY + b, (g // S_BUFS - 1) & 1)
+                tcgen05_after_thread_sync()
+                tS = cute.make_tensor(tmem_ptr + b * (16 * 65536), tS_layout)
+                qk_mma = self.qk(qk_mma, tCrQ, tCrK, tS, qb, s)
+                with cute.arch.elect_one():
+                    tcgen05.commit(bars + self.B_S_FULL + b)
+                    if j == ntiles - 1:
+                        tcgen05.commit(bars + self.B_Q_EMPTY + qb)
+                g = g + 1
+            t = self._next_token(t, nblk, it, bars, tok_ring)
+            it = it + 1
+
+    @cute.jit
+    def _mma_pv(
+        self, pv_mma, tCrVt, tCrPt, tmem_ptr, tO_layout, cflag, bars, lens, tok_ring, tokens
+    ):
+        bid, _, _ = cute.arch.block_idx()
+        nblk, _, _ = cute.arch.grid_dim()
+        flags = cute.make_tensor(cflag, cute.make_layout(STAT_SLOTS * 4))
+        g = Int32(0)
+        it = Int32(0)
+        nf = Int32(0)
+        nr = Int32(0)
+        t = bid
+        while t < tokens:
+            ntiles = self.num_tiles(lens[t])
+            for j in cutlass.range(ntiles, unroll=1):
+                pv_mma, nf, nr = self._pv_tile(
+                    pv_mma, tCrVt, tCrPt, tmem_ptr, tO_layout, flags, bars, g, j, ntiles, it, nf, nr
+                )
+                g = g + 1
+            t = self._next_token(t, nblk, it, bars, tok_ring)
+            it = it + 1
+
+    @cute.jit
+    def _pv_tile(
+        self, pv_mma, tCrVt, tCrPt, tmem_ptr, tO_layout, flags, bars, g, j, ntiles, it, nf, nr
+    ):
+        b = g % P_BUFS
+        s = g % self.kv_stages
+        self.wait(bars + self.B_P_FULL + b, (g // P_BUFS) & 1)
+        if cutlass.const_expr(self.swa):
+            tcgen05_after_thread_sync()
+        else:
+            if j > 1:
+                fs = nf % STAT_SLOTS
+                need = flags[fs * 4] | flags[fs * 4 + 1] | flags[fs * 4 + 2] | flags[fs * 4 + 3]
+                if need != 0:
+                    self.wait(bars + self.B_O_READY, nr & 1)
+                    nr = nr + 1
+                nf = nf + 1
+                tcgen05_after_thread_sync()
+        for c in cutlass.range_constexpr(4):
+            u = it * 4 + c
+            slot = u % O_SLOTS
+            if j == 0:
+                if u >= O_SLOTS:
+                    self.wait(bars + self.B_O_FREE + slot, (u // O_SLOTS - 1) & 1)
+                tcgen05_after_thread_sync()
+            tO = cute.make_tensor(tmem_ptr + O_COL0 + 64 * slot, tO_layout)
+            pv_mma.set(tcgen05.Field.ACCUMULATE, j > 0)
+            for kk in cutlass.range_constexpr(KEYS // 32):
+                cute.gemm(
+                    pv_mma, tO, tCrVt[None, None, kk, s * 4 + c], tCrPt[None, None, kk, b], tO
+                )
+                pv_mma.set(tcgen05.Field.ACCUMULATE, True)
+            if j == ntiles - 1:
+                with cute.arch.elect_one():
+                    tcgen05.commit(bars + self.B_O_FULL + (it % 2) * 4 + c)
+        with cute.arch.elect_one():
+            tcgen05.commit(bars + self.B_KV_EMPTY + s)
+            tcgen05.commit(bars + self.B_P_EMPTY + b)
+            if cutlass.const_expr(not self.swa):
+                tcgen05.commit(bars + self.B_O_DONE)
+        return pv_mma, nf, nr
+
+    @cute.jit
+    def _softmax(self, tmem_base, sP, cfac, cflag, estat, bars, scale_ptr, lens, tok_ring, tokens):
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        bid, _, _ = cute.arch.block_idx()
+        nblk, _, _ = cute.arch.grid_dim()
+        q = warp - SM_WARP0
+        kh = lane // 16
+        row = q * 16 + lane % 16
+        scale_log2 = cute.make_tensor(scale_ptr, cute.make_layout(1))[0]
+        scale2 = pack_f32x2(scale_log2, scale_log2)
+        fac = cute.make_tensor(cfac, cute.make_layout(STAT_SLOTS * HEADS))
+        flags = cute.make_tensor(cflag, cute.make_layout(STAT_SLOTS * 4))
+        es = cute.make_tensor(estat, cute.make_layout(4 * HEADS))
+        p_row = sP.iterator.toint() + (row // 8) * 128 + (row % 8) * 16 + (2 * kh) * (HEADS * 16)
+        rS = cute.make_rmem_tensor((32,), Float32)
+        rT = cute.make_rmem_tensor((32,), Float32)
+        g = Int32(0)
+        it = Int32(0)
+        nf = Int32(0)
+        t = bid
+        while t < tokens:
+            g, nf = self._softmax_one(
+                t,
+                it,
+                g,
+                nf,
+                tmem_base,
+                fac,
+                flags,
+                es,
+                bars,
+                scale_log2,
+                scale2,
+                p_row,
+                rS,
+                rT,
+                lens,
+                q,
+                kh,
+                row,
+                lane,
+            )
+            t = self._next_token(t, nblk, it, bars, tok_ring)
+            it = it + 1
+
+    @cute.jit
+    def _softmax_one(
+        self,
+        t,
+        it,
+        g,
+        nf,
+        tmem_base,
+        fac,
+        flags,
+        es,
+        bars,
+        scale_log2,
+        scale2,
+        p_row,
+        rS,
+        rT,
+        lens,
+        q,
+        kh,
+        row,
+        lane,
+    ):
+        neg_inf = Float32(-math.inf)
+        n = lens[t]
+        ntiles = self.num_tiles(n)
+        m_ref = neg_inf
+        l_sum = Float32(0.0)
+        for j in cutlass.range(ntiles, unroll=1):
+            b = g % S_BUFS
+            pb = g % P_BUFS
+            factor = Float32(1.0)
+            if j == 1:
+                # The first tile already consumed the second tile's maximum and released its slot.
+                for k in cutlass.range_constexpr(32):
+                    rS[k] = rT[k]
+                if g >= P_BUFS:
+                    self.wait(bars + self.B_P_EMPTY + pb, (g // P_BUFS - 1) & 1)
+            else:
+                self.wait(bars + self.B_S_FULL + b, (g // S_BUFS) & 1)
+                tcgen05_after_thread_sync()
+                vals, raw_max = tmem_ld_red_16x32bx2_x32(tmem_base + ((q * 32 + b * 16) << 16))
+                for k in cutlass.range_constexpr(32):
+                    rS[k] = vals[k]
+                tcgen05_before_thread_sync()
+                self.warp_arrive(bars + self.B_S_EMPTY + b)
+                kbase = self.tile_of(j, ntiles) * KEYS + kh * 32
+                if kbase + 32 > n:
+                    keep_branch()
+                    for k in cutlass.range_constexpr(32):
+                        v = rS[k]
+                        if kbase + k >= n:
+                            v = neg_inf
+                        rS[k] = v
+                    raw_max = tree_max([rS[k] for k in range(32)])
+                if (j == 0) & (ntiles > 1):
+                    b1 = (g + 1) % S_BUFS
+                    self.wait(bars + self.B_S_FULL + b1, ((g + 1) // S_BUFS) & 1)
+                    tcgen05_after_thread_sync()
+                    v1, red1 = tmem_ld_red_16x32bx2_x32(tmem_base + ((q * 32 + b1 * 16) << 16))
+                    for k in cutlass.range_constexpr(32):
+                        rT[k] = v1[k]
+                    tcgen05_before_thread_sync()
+                    self.warp_arrive(bars + self.B_S_EMPTY + b1)
+                    kb1 = self.tile_of(1, ntiles) * KEYS + kh * 32
+                    if kb1 + 32 > n:
+                        keep_branch()
+                        for k in cutlass.range_constexpr(32):
+                            v = rT[k]
+                            if kb1 + k >= n:
+                                v = neg_inf
+                            rT[k] = v
+                        red1 = tree_max([rT[k] for k in range(32)])
+                    raw_max = cute.arch.fmax(raw_max, red1)
+                raw_max = cute.arch.fmax(raw_max, cute.arch.shuffle_sync_bfly(raw_max, offset=16))
+                tile_max = raw_max * scale_log2
+                if cutlass.const_expr(self.swa):
+                    m_ref = tile_max
+                else:
+                    m_new = m_ref
+                    if tile_max > m_ref + RESCALE_LOG2:
+                        m_new = tile_max
+                        if m_ref != neg_inf:
+                            factor = cute.arch.exp2(m_ref - m_new)
+                    m_ref = m_new
+                if g >= P_BUFS:
+                    self.wait(bars + self.B_P_EMPTY + pb, (g // P_BUFS - 1) & 1)
+                if cutlass.const_expr(not self.swa):
+                    if j > 1:
+                        fs = nf % STAT_SLOTS
+                        if nf >= STAT_SLOTS:
+                            self.wait(bars + self.B_STATS_EMPTY + fs, (nf // STAT_SLOTS - 1) & 1)
+                        if kh == 0:
+                            fac[fs * HEADS + row] = factor
+                        moved = cute.arch.vote_any_sync(factor != Float32(1.0))
+                        mv = Int32(0)
+                        if moved:
+                            mv = Int32(1)
+                        if lane == 0:
+                            flags[fs * 4 + q] = mv
+                        self.warp_arrive(bars + self.B_STATS_FULL + fs)
+                        nf = nf + 1
+            m_use = m_ref - P_OFFSET_LOG2
+            if m_ref == neg_inf:
+                m_use = Float32(0.0)
+            neg_m = Float32(0.0) - m_use
+            neg2 = pack_f32x2(neg_m, neg_m)
+            hp0 = [exp2_f16x2_fma2(rS[2 * i], rS[2 * i + 1], scale2, neg2) for i in range(8)]
+            w0 = [pack_e4m3x4_f16x2(hp0[2 * i], hp0[2 * i + 1]) for i in range(4)]
+            st_shared_v4(p_row + pb * P_BYTES, w0[0], w0[1], w0[2], w0[3])
+            hp1 = [
+                exp2_f16x2_fma2(rS[16 + 2 * i], rS[16 + 2 * i + 1], scale2, neg2) for i in range(8)
+            ]
+            s0 = e4m3_sum16_fused(w0[0], w0[1], w0[2], w0[3])
+            w1 = [pack_e4m3x4_f16x2(hp1[2 * i], hp1[2 * i + 1]) for i in range(4)]
+            st_shared_v4(p_row + pb * P_BYTES + (HEADS * 16), w1[0], w1[1], w1[2], w1[3])
+            cute.arch.fence_view_async_shared()
+            tcgen05_before_thread_sync()
+            self.warp_arrive(bars + self.B_P_FULL + pb)
+            s1 = e4m3_sum16_fused(w1[0], w1[1], w1[2], w1[3])
+            # Match the single rounding of the TMA kernel even across the tile-one branch.
+            l_sum = f32_op("fma.rn.f32 $0, $1, $2, $3;", l_sum, factor, s0 + s1)
+            g = g + 1
+        l_tot = l_sum + cute.arch.shuffle_sync_bfly(l_sum, offset=16)
+        eb = it % 2
+        if it >= 2:
+            self.wait(bars + self.B_EPI_EMPTY + eb, ((it - 2) // 2) & 1)
+        if kh == 0:
+            es[eb * 2 * HEADS + row] = m_ref
+            es[eb * 2 * HEADS + HEADS + row] = l_tot
+        self.warp_arrive(bars + self.B_EPI_FULL + eb)
+        return g, nf
+
+    @cute.jit
+    def _correction(
+        self,
+        tmem_base,
+        cfac,
+        cflag,
+        estat,
+        einv,
+        ecs,
+        sO,
+        pos_ptr,
+        rtab_ptr,
+        f8_ptr,
+        fsc_ptr,
+        scale_m,
+        bars,
+        sinks_ptr,
+        vscale_ptr,
+        lens,
+        tok_ring,
+        tokens,
+    ):
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        bid, _, _ = cute.arch.block_idx()
+        nblk, _, _ = cute.arch.grid_dim()
+        q = warp - CO_WARP0
+        tid = q * 32 + lane
+        fac = cute.make_tensor(cfac, cute.make_layout(STAT_SLOTS * HEADS))
+        flags = cute.make_tensor(cflag, cute.make_layout(STAT_SLOTS * 4))
+        es = cute.make_tensor(estat, cute.make_layout(4 * HEADS))
+        inv_t = cute.make_tensor(einv, cute.make_layout(2 * HEADS))
+        sinks = cute.make_tensor(sinks_ptr, cute.make_layout(HEADS))
+        vscale = cute.make_tensor(vscale_ptr, cute.make_layout(1))[0]
+        lane_addr = (q * 32) << 16
+        bx = q // 2
+        inv_base = einv.toint()
+        o_base = sO.toint()
+        st_r = lane % 8
+        st_m = lane // 8
+        st_off = [
+            bx * (OBUF_BYTES // 2)
+            + (2 * kp + st_m // 2) * 1024
+            + st_r * 128
+            + ((((q % 2) * 4 + 2 * u + st_m % 2) ^ st_r ^ (bx * 4)) * 16)
+            for u in range(2)
+            for kp in range(4)
+        ]
+        row = scale_m - 128 + (tid % 4) * 32 + tid // 4
+        if row >= tokens:
+            for chunk in cutlass.range(bid, 256, nblk, unroll=1):
+                _paddr = fsc_ptr.toint() + mx_scale_offset(
+                    chunk // 32, row, (chunk % 32) * 4, scale_m
+                )
+                st_global_noalloc_b32(_paddr, Int32(0))
+        g = Int32(0)
+        it = Int32(0)
+        nf = Int32(0)
+        posv = cute.make_tensor(pos_ptr, cute.make_layout(tokens))
+        t = bid
+        while t < tokens:
+            g, nf = self._correct_one(
+                t,
+                it,
+                g,
+                nf,
+                tmem_base,
+                fac,
+                flags,
+                es,
+                inv_t,
+                ecs,
+                posv,
+                rtab_ptr,
+                f8_ptr,
+                fsc_ptr,
+                scale_m,
+                bars,
+                sinks,
+                vscale,
+                lens,
+                tid,
+                lane,
+                lane_addr,
+                inv_base,
+                o_base,
+                st_off,
+                tokens,
+            )
+            t = self._next_token(t, nblk, it, bars, tok_ring)
+            it = it + 1
+
+    @cute.jit
+    def _correct_one(
+        self,
+        t,
+        it,
+        g,
+        nf,
+        tmem_base,
+        fac,
+        flags,
+        es,
+        inv_t,
+        ecs,
+        posv,
+        rtab_ptr,
+        f8_ptr,
+        fsc_ptr,
+        scale_m,
+        bars,
+        sinks,
+        vscale,
+        lens,
+        tid,
+        lane,
+        lane_addr,
+        inv_base,
+        o_base,
+        st_off,
+        tokens,
+    ):
+        neg_inf = Float32(-math.inf)
+        if cutlass.const_expr(not self.swa):
+            n = lens[t]
+            ntiles = self.num_tiles(n)
+            g = g + (Int32(2) if ntiles >= 2 else Int32(1))
+            for _j in cutlass.range(2, ntiles, unroll=1):
+                fs = nf % STAT_SLOTS
+                self.wait(bars + self.B_STATS_FULL + fs, (nf // STAT_SLOTS) & 1)
+                need = flags[fs * 4] | flags[fs * 4 + 1] | flags[fs * 4 + 2] | flags[fs * 4 + 3]
+                if need != 0:
+                    self.wait(bars + self.B_O_DONE, (g - 1) & 1)
+                    tcgen05_after_thread_sync()
+                    cb = [
+                        tmem_base + O_COL0 + 64 * ((it * 4 + c) % O_SLOTS) + lane_addr
+                        for c in range(4)
+                    ]
+                    for ch in cutlass.range_constexpr(HEADS // 8):
+                        f = [fac[fs * HEADS + ch * 8 + i] for i in range(8)]
+                        moved = (
+                            (f[0] != Float32(1.0))
+                            | (f[1] != Float32(1.0))
+                            | (f[2] != Float32(1.0))
+                            | (f[3] != Float32(1.0))
+                            | (f[4] != Float32(1.0))
+                            | (f[5] != Float32(1.0))
+                            | (f[6] != Float32(1.0))
+                            | (f[7] != Float32(1.0))
+                        )
+                        if moved:
+                            v = tmem_ld_32x32b_x8_x4(
+                                cb[0] + ch * 8, cb[1] + ch * 8, cb[2] + ch * 8, cb[3] + ch * 8
+                            )
+                            tmem_st_32x32b_x8_x4_scaled(
+                                cb[0] + ch * 8, cb[1] + ch * 8, cb[2] + ch * 8, cb[3] + ch * 8, v, f
+                            )
+                    tmem_wait_st()
+                    tcgen05_before_thread_sync()
+                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                    if tid == 0:
+                        cute.arch.mbarrier_arrive(bars + self.B_O_READY)
+                self.warp_arrive(bars + self.B_STATS_EMPTY + fs)
+                g = g + 1
+                nf = nf + 1
+
+        eb = it % 2
+        self.wait(bars + self.B_EPI_FULL + eb, (it // 2) & 1)
+        if tid < HEADS:
+            m_ref = es[eb * 2 * HEADS + tid]
+            l_sum = es[eb * 2 * HEADS + HEADS + tid]
+            m_use = m_ref - P_OFFSET_LOG2
+            if m_ref == neg_inf:
+                m_use = Float32(0.0)
+            inv_t[eb * HEADS + tid] = vscale / (l_sum + cute.arch.exp2(sinks[tid] * LOG2E - m_use))
+        cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+        inv2 = [
+            ld_shared_v2_f32x2(inv_base + (eb * HEADS + 8 * k + 2 * (lane % 4)) * 4)
+            for k in range(8)
+        ]
+        self.warp_arrive(bars + self.B_EPI_EMPTY + eb)
+        for c in cutlass.range_constexpr(4):
+            self.wait(bars + self.B_O_FULL + (it % 2) * 4 + c, (it // 2) & 1)
+            tcgen05_after_thread_sync()
+            slot = (it * 4 + c) % O_SLOTS
+            col = O_COL0 + 64 * slot
+            v = tmem_ld_16x256b_x8_pair(
+                tmem_base + col + lane_addr, tmem_base + col + lane_addr + (16 << 16)
+            )
+            tcgen05_before_thread_sync()
+            self.warp_arrive(bars + self.B_O_FREE + slot)
+            w_all = []
+            for u in cutlass.range_constexpr(2):
+                for kp in cutlass.range_constexpr(4):
+                    for kk in (2 * kp, 2 * kp + 1):
+                        r0 = 32 * u + 4 * kk
+                        w_all.append(scale_bf16x2(v[r0], v[r0 + 1], inv2[kk]))
+                        w_all.append(scale_bf16x2(v[r0 + 2], v[r0 + 3], inv2[kk]))
+            if cutlass.const_expr(c == 2):
+                if tid < HEADS:
+                    cs_t = cute.make_tensor(ecs, cute.make_layout(2 * 64))
+                    pos = posv[t]
+                    cs_t[eb * 64 + tid] = ld_global_nc_f32(
+                        rtab_ptr.toint() + (Int64(pos) * 64 + tid) * 4
+                    )
+            if cutlass.const_expr(c > 0):
+                cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+            else:
+                if it > 0:
+                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+            for m in cutlass.range_constexpr(8):
+                stmatrix_x4_trans(
+                    o_base + st_off[m],
+                    w_all[4 * m],
+                    w_all[4 * m + 1],
+                    w_all[4 * m + 2],
+                    w_all[4 * m + 3],
+                )
+            cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+            self._rope_mxfp8_direct(o_base, ecs, eb, f8_ptr, fsc_ptr, scale_m, tokens, t, c, tid)
+        return g, nf
+
+    @cute.jit
+    def _rope_mxfp8_direct(
+        self, blk, ecs, eb, f8_ptr, fsc_ptr, scale_m, tokens, t, c: cutlass.Constexpr, tid
+    ):
+        h = tid // 2
+        half = tid % 2
+        hr = h % 8
+        rowb = blk + half * (OBUF_BYTES // 2) + (h // 8) * 1024 + hr * 128
+        hs = hr ^ (half * 4)
+        x = []
+        for k in cutlass.range_constexpr(8):
+            x += ld_shared_bf16x8(rowb + ((hs ^ k) * 16))
+        if cutlass.const_expr(c == 3):
+            cs = cute.make_tensor(ecs, cute.make_layout(2 * 64))
+            for i in cutlass.range_constexpr(32):
+                r0, r1 = rope_inv_pair(
+                    x[2 * i], x[2 * i + 1], cs[eb * 64 + i], cs[eb * 64 + 32 + i]
+                )
+                x[2 * i] = select_f32(half, bf16_round(r0), x[2 * i])
+                x[2 * i + 1] = select_f32(half, bf16_round(r1), x[2 * i + 1])
+        exponents = []
+        words = []
+        for b in cutlass.range_constexpr(2):
+            amax = absmax_tree3(x[32 * b : 32 * b + 32])
+            e = mx_exponent(amax)
+            inv = mx_reciprocal(e, amax)
+            exponents.append(e)
+            words += [
+                mul_f32x2_to_e4m3x4(
+                    x[32 * b + 4 * i],
+                    x[32 * b + 4 * i + 1],
+                    x[32 * b + 4 * i + 2],
+                    x[32 * b + 4 * i + 3],
+                    inv,
+                )
+                for i in range(8)
+            ]
+        g_idx = h // 8
+        hg = h % 8
+        dst_addr = (
+            f8_ptr.toint()
+            + (Int64(g_idx) * Int64(tokens) + Int64(t)) * 4096
+            + Int64(hg * 512 + c * 128 + half * 64)
+        )
+        st_global_noalloc_v8_b32(
+            dst_addr, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
+        )
+        st_global_noalloc_v8_b32(
+            dst_addr + 32,
+            words[8],
+            words[9],
+            words[10],
+            words[11],
+            words[12],
+            words[13],
+            words[14],
+            words[15],
+        )
+        # Adjacent lanes own the four consecutive scale bytes for one head.
+        e_pair = exponents[0] | (exponents[1] << 8)
+        e_hi = cute.arch.shuffle_sync_bfly(e_pair, offset=1)
+        if half == 0:
+            _saddr = fsc_ptr.toint() + mx_scale_offset(h // 8, t, (h % 8) * 16 + c * 4, scale_m)
+            st_global_noalloc_b32(_saddr, e_pair | (e_hi << 16))
+
+
+SparseMlaAttentionSM103V4.kernel.set_name_prefix(
+    SparseMlaAttentionSM103V4.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+class SparseMlaSwa128SM103(SparseMlaAttentionSM103V4):
+    """Use two Q buffers and three KV stages for lists of at most two tiles.
+
+    Both tiles use the same maximum. The PV and correction warps need no rescale barriers.
+    """
+
+    swa = True
+
+    def __init__(self, arch: str = "sm_103", pdl: bool = False) -> None:
+        super().__init__(arch, pdl)
+
+    @cute.kernel
+    def kernel(
+        self,
+        q_atom: cute.CopyAtom,
+        qk_mma: cute.TiledMma,
+        pv_mma: cute.TiledMma,
+        bank_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        len_ptr: cute.Pointer,
+        sinks_ptr: cute.Pointer,
+        scale_ptr: cute.Pointer,
+        vscale_ptr: cute.Pointer,
+        pos_ptr: cute.Pointer,
+        rtab_ptr: cute.Pointer,
+        f8_ptr: cute.Pointer,
+        fsc_ptr: cute.Pointer,
+        ctr_ptr: cute.Pointer,
+        tokens: Int32,
+        width: Int32,
+        scale_m: Int32,
+    ):
+        self._run(
+            q_atom,
+            qk_mma,
+            pv_mma,
+            bank_ptr,
+            idx_ptr,
+            len_ptr,
+            sinks_ptr,
+            scale_ptr,
+            vscale_ptr,
+            pos_ptr,
+            rtab_ptr,
+            f8_ptr,
+            fsc_ptr,
+            ctr_ptr,
+            tokens,
+            width,
+            scale_m,
+        )
+
+
+SparseMlaSwa128SM103.kernel.set_name_prefix(
+    SparseMlaSwa128SM103.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
