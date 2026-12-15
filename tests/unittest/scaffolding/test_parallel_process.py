@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import threading
 import time
 from enum import Enum
 from typing import List
@@ -153,3 +154,46 @@ def test_parallel_process_helper_with_two_level():
         controllers_level_2.append(controller)
 
     parallel_process_helper_run_and_verify(controllers_level_2)
+
+
+class UncloneableController(DummyController):
+
+    def clone(self):
+        raise RuntimeError("clone failed")
+
+
+class GatedWorker(Worker):
+    """Holds each task until the test opens the gate."""
+
+    def __init__(self):
+        self.gate = threading.Event()
+
+    async def gated_handler(self, task: DummyTask):
+        while not self.gate.is_set():
+            await asyncio.sleep(0.01)
+        task.numbers.append(len(task.numbers))
+        return TaskStatus.SUCCESS
+
+    task_handlers = {DummyTask: gated_handler}
+
+
+def test_clone_failure_ends_the_request():
+    with ScaffoldingLlm(UncloneableController(), {}) as llm:
+        # Without a terminal output this call raises TimeoutError.
+        result = llm.generate_async("").result(timeout=10)
+
+    assert result.outputs[0].text == ""
+
+
+def test_result_timeout_keeps_the_request_usable():
+    worker = GatedWorker()
+    with ScaffoldingLlm(DummyController(),
+                        {DummyController.WorkerTag.DUMMY: worker}) as llm:
+        result = llm.generate_async("")
+        try:
+            with pytest.raises(TimeoutError):
+                result.result(timeout=0.05)
+        finally:
+            worker.gate.set()
+
+        assert result.result(timeout=10) is result
