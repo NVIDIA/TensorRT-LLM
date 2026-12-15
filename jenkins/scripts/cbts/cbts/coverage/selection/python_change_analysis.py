@@ -190,13 +190,18 @@ def _collect_scopes(tree: ast.Module) -> list[_Scope]:
                 qual = prefix + node.name
                 sig_start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
                 body_start = node.body[0].lineno
-                # Every def/class owns its own body, closures included: the collector
-                # records a named closure under its own full qualname.
+                # A local class is built when the enclosing function runs. Keep
+                # that function's callers, but give methods their own qualnames.
+                body_attr = (
+                    enclosing_attr
+                    if isinstance(node, ast.ClassDef) and ".<locals>." in qual
+                    else qual
+                )
                 scopes.append(
-                    _Scope(qual, sig_start, body_start, node.end_lineno, qual, enclosing_attr)
+                    _Scope(qual, sig_start, body_start, node.end_lineno, body_attr, enclosing_attr)
                 )
                 if isinstance(node, ast.ClassDef):
-                    walk(node.body, qual + ".", qual)
+                    walk(node.body, qual + ".", body_attr)
                 else:
                     walk(node.body, qual + ".<locals>.", qual)
             else:
@@ -234,19 +239,16 @@ def qualnames_for_lines(source: str, lines: set[int]) -> tuple[set[str], bool]:
 
 
 def import_executed_qualnames(source: str) -> set[str]:
-    """Qualnames whose code runs once at import: `<module>` and every class body."""
+    """Module and class bodies reachable without entering a function."""
     out = {"<module>"}
 
     def walk(stmts, prefix: str) -> None:
         for node in stmts:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, ast.ClassDef):
                 qual = prefix + node.name
-                if isinstance(node, ast.ClassDef):
-                    out.add(qual)
-                    walk(node.body, qual + ".")
-                else:
-                    walk(node.body, qual + ".<locals>.")
-            else:
+                out.add(qual)
+                walk(node.body, qual + ".")
+            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 walk(list(_substatements(node)), prefix)
 
     try:

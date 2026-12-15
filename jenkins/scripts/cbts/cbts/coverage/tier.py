@@ -274,7 +274,18 @@ def apply_coverage_tier(
     if sanity_files or cov.shared_state_sanity:
         sanity_required = True
     elif has_import_rule:
-        sanity_required = cov.has_runtime_changes or any(rule.sanity_relevant for _, rule in pairs)
+        # Jenkins generates PackageSanityCheck jobs outside the static stage map.
+        # Keep the gate open for recorded hits and incomplete captures there too.
+        sanity_families = {
+            stage_family(s.name) for s in stages.values() if s.yaml_stem == "l0_sanity_check"
+        }
+        sanity_families.update(f for f in known if "PackageSanityCheck" in f)
+        sanity_required = (
+            cov.has_runtime_changes
+            or any(rule.sanity_relevant for _, rule in pairs)
+            or any(cov.impacted.get(family) for family in sanity_families)
+            or any(test.partition("/")[0] in sanity_families for test in untrusted)
+        )
     result = CoverageTierResult(
         affected_stages=(set(stages) - dropped)
         | {stage for _, rule in pairs for stage in rule.affected_stages},
