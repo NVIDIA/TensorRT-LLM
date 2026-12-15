@@ -40,6 +40,17 @@ _Direction = Literal["send", "recv"]
 _OBSERVATION_ERRORS = (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError)
 
 
+def _cancelled_receive_failed(req: LlmRequest) -> bool:
+    """A receive can retire before the coordinator updates the request state."""
+    return (
+        req.state == LlmRequestState.DISAGG_TRANS_ERROR
+        or getattr(req, "py_kv_transfer_timed_out", False) is True
+        or getattr(req, "py_kv_transfer_committed_cause", None) in ("error", "timeout")
+        or getattr(req, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+        or getattr(req, "py_kv_receive_cancel_disposition", None) is ReceiveCancellation.FAILED
+    )
+
+
 @dataclass
 class _KvTransferRecord:
     request: LlmRequest | weakref.ReferenceType[LlmRequest]
@@ -452,9 +463,8 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         for req in result.cancelled_requests:
             record = self._records.get((id(req), "recv"))
             if record is not None:
-                failed = (
-                    req.state == LlmRequestState.DISAGG_TRANS_ERROR
-                    or record.status_id in getattr(result, "backend_failed_request_ids", ())
+                failed = _cancelled_receive_failed(req) or record.status_id in getattr(
+                    result, "backend_failed_request_ids", ()
                 )
                 self._finish(record, "failed" if failed else "cancelled")
         for status_ids, outcome in (
@@ -534,13 +544,7 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                             _profiler.warn_profiler_failure(
                                 "trtllm::kv_transfer", "kv", "send cancellation outcome", error
                             )
-                    elif (
-                        req.state == LlmRequestState.DISAGG_TRANS_ERROR
-                        or getattr(req, "py_kv_transfer_committed_cause", None)
-                        in ("error", "timeout")
-                        or getattr(req, "py_kv_receive_cancel_outcome", None)
-                        is ReceiveCancellation.FAILED
-                    ):
+                    elif _cancelled_receive_failed(req):
                         outcome = "failed"
                     self._finish(record, outcome)
         return cancelled

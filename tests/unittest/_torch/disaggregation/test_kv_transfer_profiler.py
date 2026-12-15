@@ -287,6 +287,49 @@ def test_python_receive_named_outcomes(
     assert not wrapper._records
 
 
+def test_executor_receive_timeout_traces_failure_only_after_successful_retry(
+    monkeypatch: pytest.MonkeyPatch, events: list
+) -> None:
+    """The coordinator knows the receive timed out before cancellation sets the error state."""
+    from coordinator_harness import CoordinatorHarness, TransferRequest
+
+    monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    harness = CoordinatorHarness(kv_transfer_timeout_ms=1000)
+    wrapper = _wrap(harness.transceiver, monkeypatch)
+    harness.coordinator._transceiver = wrapper
+    req = TransferRequest(
+        1,
+        prompt_len=8,
+        is_context_only_request=False,
+        is_disagg_generation_transmission_in_progress=True,
+    )
+    harness.active.append(req)
+    wrapper.request_and_receive_async(req)
+    req.py_kv_transfer_start_time = 0.0
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.monotonic", lambda: 2.0
+    )
+    with monkeypatch.context() as patch:
+        refuse = Mock(return_value=False)
+        patch.setattr(harness.transceiver, "cancel_request", refuse)
+        harness.coordinator.poll_gen_transfers()
+        refuse.assert_called_once_with(req)
+    assert req.py_kv_transfer_timed_out
+    assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
+
+    harness.coordinator.poll_gen_transfers()  # Retry pacing skips one poll.
+    harness.coordinator.poll_gen_transfers()
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert [name for name, _ in events] == [
+        "trtllm::kv_transfer_submit",
+        "trtllm::kv_transfer_failed",
+    ]
+    assert wrapper.cancel_request(req) is True
+    assert len(events) == 2
+
+
 @pytest.mark.parametrize(
     "state,event",
     [
