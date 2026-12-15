@@ -710,6 +710,8 @@ torch.library.register_fake(f"{_NS}::minimax_m31_dspark_prev_embeddings")(
 )
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_widen_add")(_dspark_widen_add_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_fc_shard_gemm")(_fc_shard_gemm_fake)
+_host_query("minimax_m31_fc_heuristic_cfgs")
+_host_query("minimax_m31_fc_cfg_check")
 torch.library.register_fake(f"{_NS}::minimax_m31_fill_padding_rows")(_fill_padding_rows_fake)
 torch.library.register_fake(f"{_NS}::minimax_m3_sm107tp4_fsel_topk")(_fsel_topk_fake)
 _in_place("m31idxk_nvfp4_idxk_write")

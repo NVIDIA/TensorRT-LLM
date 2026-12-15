@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
     make_donor,
     scan_donors,
 )
+from tensorrt_llm.llmapi.llm_args import RemoteNixlTransportConfig
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ADDED_TEST_DIR = _TEST_DIR not in sys.path
@@ -424,6 +425,7 @@ class TestBindingDefaults(unittest.TestCase):
 
         defaults = RemoteCacheConfig(directory="d", level={"size": 1})
         transfer = RemoteTransferConfig()
+        assert isinstance(defaults.transport, RemoteNixlTransportConfig)
         self.assertEqual(transfer.timeout_ms, defaults.transport.transfer_timeout_s * 1000)
         self.assertEqual(transfer.transport, RemoteTransport[defaults.transport.kind.upper()])
         tier = RemoteCacheTierConfig(quota=0, path="")
@@ -508,6 +510,7 @@ class TestFailedStartReleaseCudaState(unittest.TestCase):
         from cuda.bindings import driver as drv
 
         self.assertEqual(modes, [drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED])
+        assert isinstance(donor.transport, FabricDonorTransport)
         self.assertEqual(donor.transport._fabric, [])
 
 
@@ -947,9 +950,12 @@ class TestFabricPlacement(unittest.TestCase):
             device=0,
         )
 
+        transport = donor.transport
+        assert isinstance(transport, FabricDonorTransport)
+
         # Node 0 is full, node 1 has room for two chunks.
         def fake(n):
-            return self._full(n) if n == 0 or len(donor.transport._fabric) >= 2 else self.real(n)
+            return self._full(n) if n == 0 or len(transport._fabric) >= 2 else self.real(n)
 
         with mock.patch.object(host_memory, "node_meminfo", fake):
             donor.start()

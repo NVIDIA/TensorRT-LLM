@@ -626,19 +626,11 @@ exclude = [
     "tests/unittest/_torch/misc/test_autotuner.py",
     "tests/unittest/_torch/misc/test_share_tensor.py",
     "tests/unittest/_torch/misc/test_virtual_memory.py",
-    "tests/unittest/_torch/modeling/test_modeling_bert.py",
-    "tests/unittest/_torch/modeling/test_modeling_clip.py",
-    "tests/unittest/_torch/modeling/test_modeling_gemma3.py",
-    "tests/unittest/_torch/modeling/test_modeling_gpt_oss.py",
     "tests/unittest/_torch/modeling/test_modeling_llama.py",
-    "tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py",
-    "tests/unittest/_torch/modeling/test_modeling_mixtral.py",
-    "tests/unittest/_torch/modeling/test_modeling_mllama.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron_h.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py",
     "tests/unittest/_torch/modeling/test_modeling_out_of_tree.py",
-    "tests/unittest/_torch/modeling/test_modeling_phi3.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen_moe.py",
@@ -646,11 +638,10 @@ exclude = [
     "tests/unittest/_torch/modeling/test_modeling_vila.py",
     "tests/unittest/_torch/modules/test_group_rmn_norm.py",
     "tests/unittest/_torch/modules/test_triton_linear.py",
+    "tests/unittest/_torch/moe/features/test_moe_load_balancer.py",
     "tests/unittest/_torch/moe/kernels/serial/test_moe.py",
     "tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py",
     "tests/unittest/_torch/moe/test_fused_moe.py",
-    "tests/unittest/_torch/moe/test_moe_host_sharer.py",
-    "tests/unittest/_torch/moe/test_moe_load_balancer.py",
     "tests/unittest/_torch/moe/test_moe_routing.py",
     "tests/unittest/_torch/multi_gpu/test_allreduce.py",
     "tests/unittest/_torch/multi_gpu/test_alltoall.py",
@@ -868,8 +859,9 @@ project-excludes = [
     "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/**",
     "tensorrt_llm/_torch/moe/kernels/**",
     "tensorrt_llm/_torch/attention/kernels/**",
-    "tensorrt_llm/_torch/attention/backends/prims_ts/kernels/**",
+    "tensorrt_llm/_torch/attention/backends/prims_ts/**",
     "tensorrt_llm/_torch/modeling_v2/**",
+    "tests/integration/defs/thirdparty/**",
     "tests/unittest/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
@@ -880,16 +872,10 @@ check-unannotated-defs = true
 infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
-    "torch.*",
     "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",
-    "triton.language",
-    "triton.language.*",
-    "opentelemetry",
-    "opentelemetry.*",
-    "line_profiler",
     "fmha_sm100",
     "cutlass",
     "cutlass.*",
@@ -924,8 +910,6 @@ ignore-missing-imports = [
     "torchaudio.*",
     "av",
     "av.*",
-    "cv2",
-    "cv2.*",
     "smg_grpc_proto",
     "smg_grpc_proto.*",
     "transformers_modules",
@@ -952,14 +936,11 @@ missing-argument = "error"
 unexpected-keyword = "error"
 unexpected-positional-argument = "error"
 
-[[tool.pyrefly.sub-config]]
-matches = "tests/**"
-[tool.pyrefly.sub-config.errors]
-missing-attribute = "ignore"
-
 # Test settings are read by scripts/run_pyrefly.sh, not by Pyrefly directly.
 [tool.pyrefly-tests]
 project-includes = ["tests"]
+# Match the minimum Python version declared in setup.py.
+python-version = "3.12"
 # Paths are relative to the repository root and apply only to the test pass.
 # The wrapper appends literal __extra_import_path__ directories found under tests/.
 # Ancestor directories use fallback resolution instead of becoming global roots.

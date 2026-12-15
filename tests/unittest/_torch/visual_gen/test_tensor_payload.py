@@ -10,6 +10,7 @@ across both supported tokens (``"safetensors"`` and ``"pt"``).
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import pytest
 import torch
@@ -171,6 +172,7 @@ class TestSingleSavePath:
         output = VisualGenOutput(request_id=1, image=img)
         target = tmp_path / "img"
         saved = output.save(target, format=fmt)
+        assert isinstance(saved, Path)
         loaded = (_safetensors_load if fmt == "safetensors" else _pt_load)(saved.read_bytes())
         assert loaded["image"].shape == (8, 8, 3)
         assert torch.equal(loaded["image"], img)
@@ -190,6 +192,7 @@ class TestSingleSavePath:
     def test_path_suffix_is_normalized(self, fmt, tmp_path):
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "no_ext", format=fmt)
+        assert isinstance(saved, Path)
         assert saved.suffix == f".{fmt}"
 
 
@@ -295,6 +298,7 @@ class TestSaveMetadataOverrides:
         output = VisualGenOutput(request_id=1, video=video, audio=audio)
         target = tmp_path / "out"
         saved = output.save(target, format=fmt, frame_rate=24.0, audio_sample_rate=16000)
+        assert isinstance(saved, Path)
         loaded = self._load(fmt, saved.read_bytes())
         # Both serializers expose scalar metadata through the
         # canonical ``load`` path: pt as native Python values, safetensors
@@ -327,6 +331,7 @@ class TestSaveMetadataOverrides:
         )
         target = tmp_path / "out"
         saved = output.save(target, format=fmt, frame_rate=60.0, audio_sample_rate=48000)
+        assert isinstance(saved, Path)
         loaded = self._load(fmt, saved.read_bytes())
         assert loaded["frame_rate"] == 60.0
         assert loaded["audio_sample_rate"] == 48000
@@ -350,6 +355,7 @@ class TestSaveFormatInference:
     def test_safetensors_suffix_dispatches_to_tensor_path(self, tmp_path):
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "out.safetensors")
+        assert isinstance(saved, Path)
         assert saved.suffix == ".safetensors"
         loaded = _safetensors_load(saved.read_bytes())
         # Reaching the tensor path means the image lives under the
@@ -360,6 +366,7 @@ class TestSaveFormatInference:
     def test_pt_suffix_dispatches_to_tensor_path(self, tmp_path):
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "out.pt")
+        assert isinstance(saved, Path)
         assert saved.suffix == ".pt"
         loaded = _pt_load(saved.read_bytes())
         assert loaded["image"].shape == (8, 8, 3)
@@ -388,6 +395,7 @@ class TestSaveFormatInference:
         encoder path (regression guard for the inference logic)."""
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "out.png")
+        assert isinstance(saved, Path)
         assert saved.suffix == ".png"
         # PNG magic bytes confirm the encoder path ran.
         assert saved.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")

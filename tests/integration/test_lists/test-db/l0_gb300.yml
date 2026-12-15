@@ -47,6 +47,8 @@ l0_gb300:
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
   - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_vision.py::test_qwen4_exp_grouped_tower_matches_independent_items
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_multimodal_model.py::test_qwen4_exp_grouped_tower_matches_independent_items
   # EPLB host-accessible memory takes the GPU NUMA path on Grace Blackwell; checks its memory-monitor records.
   - unittest/_torch/memory/test_memory_monitor_native.py::test_eplb_host_accessible_memory_is_recorded
   # MLA context head slices, including FP8 scale-block boundaries.
@@ -66,6 +68,12 @@ l0_gb300:
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_native_chunked_compression
   - unittest/_torch/attention/sparse/csa2/test_cache_manager.py::test_prefix_reuse_preserves_combined_records
   - unittest/_torch/attention/sparse/csa2/test_cache_manager.py::test_partial_page_copy_on_write_and_state
+  # PrimTS generation: NVFP4 MAIN read in the kernel, staging-group reuse of MAIN compaction and bank.
+  - unittest/_torch/attention/sparse/csa2/test_backend.py::test_prims_ts_generation_decodes_nvfp4_main_in_kernel
+  - unittest/_torch/attention/sparse/csa2/test_backend.py::test_prims_ts_group_layers_share_main_compaction
+  # PrimTS small generation steps: raw selections.
+  - unittest/_torch/attention/sparse/csa2/test_backend.py::test_prims_ts_raw_selections_match_compacted
+  - unittest/_torch/attention/sparse/csa2/test_module.py::test_prims_ts_context_runs_fused_kernel
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_fp8_adp4_mtp3_trtllm_ple_offload
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_mtp3_trtllm
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_megamoe_cutedsl_ple_offload
@@ -87,6 +95,8 @@ l0_gb300:
   - unittest/_torch/modules/mamba/test_gdn_kernel_optimizations.py
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
+  # Adaptive EPLB route and statistics kernels against their host versions, incl. a CUDA graph.
+  - unittest/_torch/moe/test_adaptive_eplb_kernels.py
   - unittest/_torch/modules/test_embedding_lookup.py
   # One-model speculative decoding: step copies, MXFP8 draft head, MTP fc input, steady prepare.
   - unittest/_torch/kernels/test_spec_step_copies.py

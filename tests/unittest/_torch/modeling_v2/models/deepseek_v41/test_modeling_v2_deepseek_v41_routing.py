@@ -2,17 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1-Flash target routing, driven by synthetic configs on CPU, as one table of cases.
 
-Each case is a deployment (one of the four shipped layouts: dep2 context role; tep8 moe tp4 x ep2 and dep at 8 or 32
-ranks, generation roles) with a few settings changed, and what routing must do with it: claim the expected target
+Each case is a deployment (one of the five shipped layouts: on GB300 the dep2 context role, and tep8 moe tp4 x ep2 and
+dep at 8 or 32 ranks, generation roles; on RTX PRO 6000 tp4 moe tp2 x ep2) with a few settings changed, and what
+routing must do with it: claim the expected target
 (under ``auto`` and ``require``, also with ``modeling_v2`` unset: the targets are on by default), or refuse it
 (``auto`` keeps the built-in model, ``require`` raises naming the criterion). The refusals kept are the settings a
 target would otherwise accept and then compute something other than what the engine computes with them: a layout or
-shape it was not written for, a GPU other than GB300, routed experts that are not NVFP4, a KV cache that is not FP8, a
+shape it was not written for, a GPU other than GB300 or RTX PRO 6000, routed experts in another format than the GPU's
+target loads (NVFP4 on GB300, MXFP4 on RTX PRO 6000), a KV cache that is not FP8, a
 MoE backend / load balancer / combine format it does not run, CSA2 options that change the picks, a draft longer than
 the Engram ring, LoRA, and image input with the encoder on.
 """
 
+import ast
 import tempfile
+from pathlib import Path
 
 import pytest
 import torch
@@ -45,6 +49,11 @@ _TEP8_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2"
 )
+_SM120_TARGET = (
+    "models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.modeling."
+    "ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2"
+)
+_SM120 = (12, 0)
 _TEP8_IMAGES = _TEP8_TARGET + "Images"
 # One attention-DP generation target serves both worlds.
 _DEP_TARGET = (
@@ -74,6 +83,11 @@ _LAYOUTS = {
         _DEP_TARGET,
     ),
 }
+_LAYOUTS["sm120"] = (
+    dict(world_size=4, tp_size=4, moe_ep_size=2, moe_tp_size=2, gpus_per_node=4),
+    None,
+    _SM120_TARGET,
+)
 _KEEP = object()  # the layout's own speculative config
 
 
@@ -173,6 +187,31 @@ def _csa2(**fields):
     return dict(sparse_attention_config=CSA2SparseAttentionConfig(**fields))
 
 
+# The released checkpoint's expert fields the sm120 target's MoE kernels assume.
+_SM120_FIELDS = dict(
+    num_experts_per_tok=6, swiglu_limit=10.0, moe_intermediate_size=2304, n_shared_experts=1
+)
+
+
+def _sm120_config(overrides=None, composite=False):
+    return _config({**_SM120_FIELDS, **(overrides or {})}, composite=composite)
+
+
+def _sm120(id, refuse=None, *, model=None, pretrained=_sm120_config, **kw):
+    """A case on the sm120 target's deployment: RTX PRO 6000, the native release's MXFP4 experts."""
+    return _case(id, "sm120", refuse, sm=_SM120, mnnvl=False, pretrained=pretrained,
+                 model={"quant_config_dict": _experts(QuantAlgo.W4A8_MXFP4_MXFP8, group_size=32), **(model or {})},
+                 **kw)  # fmt: skip
+
+
+def _sm120_vision_config():
+    """The native release with its vision tower (composite config), as the loader builds it."""
+    cfg = _sm120_config(composite=True)
+    cfg.vision_config = PretrainedConfig(num_hidden_layers=32, hidden_size=1024)
+    cfg.image_token_id = 129264
+    return cfg
+
+
 _GEN_B_BALANCER = {
     "num_slots": 416,
     "layer_updates_per_iter": 0,
@@ -198,6 +237,8 @@ CASES = [
           model=dict(quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo=QuantAlgo.FP8),
                      quant_config_dict=None)),
     _case("kv-dtype-argument-overrides-checkpoint", "dep2", model=dict(quant_config=QuantConfig())),
+    _case("auto-kv-dtype-fp8-checkpoint", "dep2",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="auto", tokens_per_block=128))),
     _case("dep2-cutedsl-backend", "dep2", args=dict(moe_config={"backend": "CUTEDSL"})),
     _case("tep8-trtllm-backend", "tep8", args=dict(moe_config={"backend": "TRTLLM"})),
     _case("dep8-megamoe", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True), args=_megamoe(max_num_tokens=1280)),
@@ -210,6 +251,18 @@ CASES = [
     _case("vision-without-encoder", "tep8", pretrained=lambda: _vision_config(True),
           args=dict(disable_mm_encoder=True)),
     _case("vision-tower-of-zero-layers", "dep2", pretrained=lambda: _vision_config(False, layers=0)),
+    _sm120("sm120", modes=("unset", "auto", "require")),
+    _sm120("sm120-cutlass-backend", args=dict(moe_config={"backend": "CUTLASS"})),
+    _sm120("sm120-cutlass-moe-tactic", model=dict(moe_tactic="cutlass", moe_backend="CUTLASS")),
+    _sm120("sm120-breakable-prefill-graph-runs-eager", args=dict(prefill_cuda_graph_backend="breakable")),
+    _sm120("sm120-bf16-staging", model=_csa2(use_fp8_staging=False)),
+    _sm120("sm120-fp8-staging", "use_fp8_staging true .*in bf16", model=_csa2(use_fp8_staging=True)),
+    _sm120("sm120-own-top-k", model=_csa2(use_cute_dsl_topk=False)),
+    _sm120("sm120-vision-composite-config", pretrained=lambda: _sm120_config(composite=True)),
+    _sm120("sm120-top-8", "num_experts_per_tok 8", pretrained=lambda: _sm120_config(dict(num_experts_per_tok=8))),
+    _sm120("sm120-hash-layers", "n_hash_layers 3", pretrained=lambda: _sm120_config(dict(n_hash_layers=3))),
+    _sm120("sm120-two-shared-experts", "n_shared_experts 2",
+           pretrained=lambda: _sm120_config(dict(n_shared_experts=2))),
     # ---- layouts and shapes no target was written for ----------------------------------------------------------
     _case("other-width", "tep8", r"shape \(40, 7168, 384, 1280\)", spec=None,
           pretrained=lambda: _config(dict(hidden_size=7168))),
@@ -236,6 +289,16 @@ CASES = [
                                     confidence_cost_table_path="/tmp/costs.json")),
     _case("other-sm", "dep2", r"compute capability \(10, 0\)", sm=(10, 0)),
     _case("dep2-lm-head-tp", "dep2", "enable_lm_head_tp_in_adp", mapping=dict(enable_lm_head_tp_in_adp=True)),
+    _sm120("sm120-tp8", "the deepseek_v41 sm120 target is tp4",
+           mapping=dict(world_size=8, tp_size=8, moe_tp_size=4, gpus_per_node=8)),
+    _sm120("sm120-attention-dp", "the deepseek_v41 sm120 target is tp4", mapping=dict(enable_attention_dp=True)),
+    _sm120("sm120-moe-ep4", "the deepseek_v41 sm120 target is tp4", mapping=dict(moe_ep_size=4, moe_tp_size=1)),
+    _sm120("sm120-two-nodes", "4 ranks over nodes of 2 GPUs", mapping=dict(gpus_per_node=2)),
+    _sm120("sm120-dspark", "speculative decoding DSPARK", spec=_DSPARK),
+    _sm120("sm120-vision-with-encoder", "no image class", pretrained=_sm120_vision_config),
+    _sm120("sm120-vision-without-encoder", pretrained=_sm120_vision_config, args=dict(disable_mm_encoder=True)),
+    _sm120("sm120-bounded-replay", "no remote-tail replay", args=dict(bounded_replay_on_generation=True),
+           env={"TRTLLM_DISAGG_ROLE": "generation"}),
     # ---- weights and caches the targets do not read ------------------------------------------------------------
     _case("bf16-experts", "dep32", "routed experts unquantized in 40 layers",
           model=dict(quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8), quant_config_dict=None)),
@@ -250,11 +313,15 @@ CASES = [
           args=dict(kv_cache_config=KvCacheConfig(dtype="auto", tokens_per_block=128))),
     _case("nvfp4-kv-cache", "dep8", "KV cache",
           args=dict(kv_cache_config=KvCacheConfig(dtype="nvfp4", tokens_per_block=128))),
+    _case("fp8-e4m3-swa-rows", "dep8", r"dtype='fp8', whose SWA cache holds 512-byte.*'fp8_ds_mla'",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=128))),
     _case("pages-of-64-rows", "dep2", "tokens_per_block 64",
-          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=64))),
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=64))),
     _case("pages-of-256-rows", "dep32", "tokens_per_block 256",
-          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=256))),
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=256))),
     _case("no-csa2", "dep2", "CSA2CacheManager", model=dict(sparse_attention_config=None)),
+    _sm120("sm120-nvfp4-experts", r"routed experts NVFP4 in 40 layers.*MXFP4 routed experts",
+           model=dict(quant_config_dict=_experts())),
     # ---- MoE settings the targets do not run -------------------------------------------------------------------
     _case("dep2-trtllm-backend", "dep2", "moe_config.backend TRTLLM", args=dict(moe_config={"backend": "TRTLLM"})),
     _case("dep2-megamoe", "dep2", "moe_config.backend MEGAMOE_CUTEDSL", args=_megamoe()),
@@ -282,6 +349,9 @@ CASES = [
     _case("dep2-32-heads", "dep2", "num_attention_heads 32", pretrained=lambda: _config(dict(num_attention_heads=32))),
     _case("low-precision-combine", "dep8", "use_low_precision_moe_combine",
           args=dict(moe_config={"backend": "TRTLLM", "use_low_precision_moe_combine": True})),
+    _sm120("sm120-trtllm-backend", "moe_config.backend TRTLLM", args=dict(moe_config={"backend": "TRTLLM"})),
+    _sm120("sm120-load-balancer", "moe_config.load_balancer",
+           args=dict(moe_config={"backend": "CUTLASS", "load_balancer": {"num_slots": 384}})),
     # ---- attention and engine settings the targets do not run --------------------------------------------------
     _case("bf16-staging", "tep8", "use_fp8_staging false", model=_csa2(use_fp8_staging=False)),
     _case("temporal-hint-gvr", "dep8", "use_self_sampling_topk false",
@@ -329,7 +399,7 @@ def _llm_args(mode, case) -> TorchLlmArgs:
     """``mode`` is the ``modeling_v2`` option (``"unset"``: left at its default, as a deployment that never names
     it); ``fields`` are set past the argument validators (routing reads only the values)."""
     kwargs = dict(case["args"])
-    kwargs.setdefault("kv_cache_config", KvCacheConfig(dtype="fp8", tokens_per_block=128))
+    kwargs.setdefault("kv_cache_config", KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=128))
     if mode != "unset":
         kwargs["modeling_v2"] = mode
     args = TorchLlmArgs(model=_DUMMY_MODEL, **kwargs)
@@ -448,3 +518,112 @@ def test_direct_constructor_limits_fallbacks(monkeypatch):
         ),
     )
     assert any("no image class" in r for r in default_refused(dft_vis))
+
+
+def test_accuracy_gates_declare_supported_kv_cache_dtype(monkeypatch):
+    """Every DeepSeek-V4.1 Modeling V2 accuracy gate runs with ``modeling_v2='require'`` and must
+    declare a KV-cache dtype that the SM103 router admits (528-byte ``fp8_ds_mla``, not 512-byte ``fp8``)."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    accuracy_dir = (
+        Path(__file__).resolve().parents[5]
+        / "integration"
+        / "defs"
+        / "accuracy"
+        / "modeling_v2"
+        / "deepseek_v41"
+    )
+    declared_dtypes: list[tuple[str, str]] = []
+    for path in sorted(accuracy_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "KvCacheConfig"
+            ):
+                dtype_kw = next((kw for kw in node.keywords if kw.arg == "dtype"), None)
+                assert dtype_kw is not None and isinstance(dtype_kw.value, ast.Constant), (
+                    f"{path.relative_to(accuracy_dir)}:{node.lineno} KvCacheConfig must pass a literal dtype"
+                )
+                declared_dtypes.append(
+                    (f"{path.relative_to(accuracy_dir)}:{node.lineno}", str(dtype_kw.value.value))
+                )
+
+    assert declared_dtypes, f"No KvCacheConfig declarations found under {accuracy_dir}"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    for site, kv_dtype in declared_dtypes:
+        args = TorchLlmArgs(
+            model=_DUMMY_MODEL,
+            modeling_v2="require",
+            kv_cache_config=KvCacheConfig(dtype=kv_dtype, tokens_per_block=128),
+        )
+        cfg = ModelConfig(
+            pretrained_config=_config(),
+            mapping=Mapping(
+                world_size=4, tp_size=4, enable_attention_dp=True, moe_ep_size=4, moe_tp_size=1
+            ),
+            sparse_attention_config=CSA2SparseAttentionConfig(),
+            quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+            quant_config_dict=_experts(),
+        )
+        resolved = modeling_v2_resolve(cfg, args)
+        assert resolved is not None and _qualified(resolved) == _DEFAULT_TARGET, (site, kv_dtype)
+
+
+def test_perf_sanity_recipes_declare_compatible_kv_cache_dtypes(monkeypatch):
+    """DeepSeek-V4.1 perf-sanity YAMLs requesting ``modeling_v2: require`` must declare a KV-cache
+    dtype admitted by the SM103 router, and disaggregated CTX/GEN peers must agree on SWA row format."""
+    import yaml
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.formats import resolve_swa_cache_format
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    perf_dir = Path(__file__).resolve().parents[5] / "scripts" / "perf-sanity"
+    checked = 0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    cfg = ModelConfig(
+        pretrained_config=_config(),
+        mapping=Mapping(
+            world_size=4, tp_size=4, enable_attention_dp=True, moe_ep_size=4, moe_tp_size=1
+        ),
+        sparse_attention_config=CSA2SparseAttentionConfig(),
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+        quant_config_dict=_experts(),
+    )
+    for path in sorted(perf_dir.rglob("*deepseek*v41*.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        workers = doc.get("worker_config") if isinstance(doc, dict) else None
+        if not isinstance(workers, dict):
+            continue
+        if not any(
+            isinstance(w, dict) and w.get("modeling_v2") == "require" for w in workers.values()
+        ):
+            continue
+        checked += 1
+        swa_formats: dict[str, str] = {}
+        for role, worker in workers.items():
+            if not isinstance(worker, dict):
+                continue
+            kv_cfg = worker.get("kv_cache_config") or {}
+            kv_dtype = str(kv_cfg.get("dtype", "auto"))
+            swa_formats[role] = resolve_swa_cache_format(kv_dtype)
+            if worker.get("modeling_v2") == "require":
+                args = TorchLlmArgs(
+                    model=_DUMMY_MODEL,
+                    modeling_v2="require",
+                    kv_cache_config=KvCacheConfig(dtype=kv_dtype, tokens_per_block=128),
+                )
+                resolved = modeling_v2_resolve(cfg, args)
+                assert resolved is not None and _qualified(resolved) == _DEFAULT_TARGET, (
+                    path.name,
+                    role,
+                    kv_dtype,
+                )
+        assert len(set(swa_formats.values())) == 1, (path.name, swa_formats)
+
+    assert checked >= 3, f"Expected at least 3 DeepSeek-V4.1 Modeling V2 perf recipes in {perf_dir}"
