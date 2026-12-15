@@ -49,7 +49,10 @@ from tensorrt_llm.llmapi.engine_client._error_policy import (
     PUBLIC_INTERNAL_ERROR_MESSAGE,
 )
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
-from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
+    CapabilityCache,
+    LocalTokenizerFingerprint,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
     iteration_stats_proto_to_native,
@@ -699,6 +702,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         want_iteration_stats: bool = False,
         check_tokenizer_fingerprint: bool = True,
         verify_tokenizer_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
         grpc_options: Sequence[tuple[str, object]] = (),
         wait_ready: bool = True,
         start_health_watcher: bool = True,
@@ -733,6 +737,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 CAP-02 fingerprint at startup and after each reconnect.
             verify_tokenizer_files: Include tokenizer file hashes in that comparison; when
                 False only vocab size and the EOS and BOS ids are compared.
+            generation_eos_token_ids: EOS IDs from the loaded generation config for fingerprint
+                checks when local tokenizer files are unavailable.
             grpc_options: Extra ``grpc.aio`` channel options.
             wait_ready: Block until the engine is ready before returning.
             start_health_watcher: Start the background health watch.
@@ -835,6 +841,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._want_iteration_stats = bool(want_iteration_stats)
         self._check_fingerprint = bool(check_tokenizer_fingerprint)
         self._verify_tokenizer_files = bool(verify_tokenizer_files)
+        self._generation_eos_token_ids = generation_eos_token_ids
         self._grpc_options: list[tuple[str, object]] = list(grpc_options)
         self._on_engine_lost = on_engine_lost
 
@@ -1011,7 +1018,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 timeout=min(self._ready_timeout, max(self._control_timeout, 10.0))
             )
             self._session_gen += 1
-            self._verify_tokenizer_fingerprint()
+            await self._verify_session_tokenizer()
+            if self._closing or self._engine_is_lost() or not self._session.connected:
+                raise EngineStartupError("Engine session closed during tokenizer verification")
         except BaseException:
             if self._session is not None:
                 try:
@@ -1039,35 +1048,46 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._watch_health(), name="grpc-proxy-health-watcher"
             )
 
-    def _verify_tokenizer_fingerprint(self) -> None:
-        """Check the local tokenizer against the engine's CAP-02 fingerprint.
-
-        Without local tokenizer files (``verify_tokenizer_files=False``) only the
-        in-memory fields (vocab size, EOS and BOS ids) are compared.
-        """
+    async def _verify_session_tokenizer(self) -> None:
+        """Compute local tokenizer fingerprint off the event loop and compare with live caps."""
         if not self._check_fingerprint or self._tokenizer is None:
             return
-        if self._verify_tokenizer_files:
-            self._capabilities.check_tokenizer_fingerprint(
-                self._tokenizer,
-                self._hf_model_dir or None,
-                tokenizer_dir=self._tokenizer_dir or None,
-                strict=True,
-            )
+        if not self._capabilities.has_tokenizer_fingerprint(
+            verify_files=self._verify_tokenizer_files
+        ):
             return
-        mismatches = [
-            mismatch
-            for mismatch in self._capabilities.check_tokenizer_fingerprint(
-                self._tokenizer, self._hf_model_dir or None, strict=False
-            )
-            if mismatch.item != "files_sha256"
-        ]
-        if mismatches:
-            detail = "; ".join(str(m) for m in mismatches)
-            raise EngineStartupError(
-                f"Tokenizer fingerprint mismatch with engine "
-                f"{self._capabilities.engine_name!r}: {detail}"
-            )
+        local_fp = await asyncio.to_thread(self._compute_local_tokenizer_fingerprint)
+        if local_fp is None:
+            return
+        # A live refresh that drops the advertised fingerprint mid-check must not bypass CAP-02.
+        if not self._capabilities.has_tokenizer_fingerprint(
+            verify_files=self._verify_tokenizer_files
+        ):
+            raise EngineStartupError("Engine tokenizer fingerprint disappeared during verification")
+        # Compare against the latest capability snapshot so equivalent refreshes (e.g. reordered
+        # EOS IDs or updated file hashes in memory-only mode) pass while real mismatches fail.
+        self._capabilities.verify_local_tokenizer_fingerprint(
+            local_fp,
+            strict=True,
+            verify_files=self._verify_tokenizer_files,
+        )
+
+    def _compute_local_tokenizer_fingerprint(self) -> LocalTokenizerFingerprint | None:
+        """Compute the local CAP-02 tokenizer fingerprint without touching event-loop state.
+
+        Without local tokenizer files (``verify_tokenizer_files=False``) only the
+        in-memory fields (vocab size, EOS and BOS ids) are collected.
+        """
+        if self._tokenizer is None:
+            return None
+        return CapabilityCache.fingerprint_local_tokenizer(
+            self._tokenizer,
+            self._hf_model_dir or None,
+            tokenizer_dir=self._tokenizer_dir or None,
+            strict=True,
+            verify_files=self._verify_tokenizer_files,
+            generation_eos_token_ids=self._generation_eos_token_ids,
+        )
 
     def _build_request_mapper(self) -> None:
         return_perf_metrics_default = self._return_perf_metrics_default()
@@ -1120,6 +1140,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             await asyncio.sleep(min(0.1, remaining))
 
     async def _on_session_reconnected(self) -> None:
+        # Reset per-session stats state immediately because the reader can already push new rows
+        # while GetInfo or verification yields. Without a protocol-level engine/stats epoch ID,
+        # reconnect conservatively isolates sessions (same-engine reconnects may re-read retained
+        # ring records or drop an in-flight timed-out batch from the prior session).
+        self._last_iter_seen_by_rank.clear()
+        self._last_load_stat_key = None
+        self._pending_stats_deque = deque()
         if self._control is not None:
             cap_gen_before = self._cap_notice_gen
             try:
@@ -1135,11 +1162,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._server_info_cache = None
         if self._closing:
             return
-        self._verify_tokenizer_fingerprint()
+        await self._verify_session_tokenizer()
+        if self._closing:
+            return
         self._build_request_mapper()
-        self._last_iter_seen_by_rank.clear()
-        self._last_load_stat_key = None
-        self._pending_stats_buf().clear()
 
     def _on_session_notice(self, notice: ProtoMessage) -> None:
         typed_notice = cast("_SessionNoticeProto", notice)
@@ -1201,7 +1227,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
             for client_id, result in pending:
                 item: EngineDeadError | ErrorResponse = (
-                    payload
+                    EngineDeadError(payload.root_cause)
                     if isinstance(payload, EngineDeadError)
                     else ErrorResponse(client_id, copy.copy(payload), client_id)
                 )
@@ -2456,9 +2482,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             last_seen = self._last_iter_seen_by_rank.get(dp_rank)
             if last_seen is not None and iter_val <= last_seen:
                 continue
-            self._last_iter_seen_by_rank[dp_rank] = iter_val
             raw_dict = iteration_stats_proto_to_native(st)
             sanitized = _sanitize_non_finite(raw_dict)
+            self._last_iter_seen_by_rank[dp_rank] = iter_val
             if isinstance(sanitized, dict):
                 out.append(sanitized)
         return out
@@ -2470,8 +2496,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._pending_stats_deque = buf
         return buf
 
-    def _enqueue_pending_stats(self, entries: Sequence[dict[str, object]]) -> None:
+    def _enqueue_pending_stats(
+        self, entries: Sequence[dict[str, object]], *, session_gen: int
+    ) -> None:
         buf = self._pending_stats_buf()
+        if self._session_gen != session_gen:
+            return
         buf.extend(entries)
         # Keep salvage memory bounded across consecutive timed-out reads without evicting a
         # single in-flight batch larger than _PENDING_STATS_MAXLEN.
@@ -2514,10 +2544,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         gen_before = self._session_gen
         if caps.HasField("metrics") and caps.metrics.iteration_stats:
             since_iter: int | None = None
-            if len(self._last_iter_seen_by_rank) == 1 and None in self._last_iter_seen_by_rank:
-                since_iter = self._last_iter_seen_by_rank[None]
-            elif len(self._last_iter_seen_by_rank) > 1:
-                since_iter = min(self._last_iter_seen_by_rank.values())
+            seen = self._last_iter_seen_by_rank
+            dp_size = self._capabilities.parallelism.attention_dp_size
+            # A single cursor must not skip early records from ranks we have yet to see, while a
+            # rank-unset stream (no attention DP or aggregated over ranks) advances as one stream.
+            if len(seen) == 1 and None in seen:
+                since_iter = seen[None]
+            elif dp_size and len(seen) >= dp_size and all(rank in seen for rank in range(dp_size)):
+                since_iter = min(seen.values())
             try:
                 resp = cast(
                     "_GetIterationStatsRespProto",
@@ -2555,17 +2589,20 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     ) -> tuple[concurrent.futures.Future[list[dict[str, object]]], Callable[[], None]] | None:
         """Schedule ``_fetch_stats`` so any completed batch is salvaged into the pending buffer on timeout/cancel."""
         handoff_lock = threading.Lock()
+        gen_before = self._session_gen
         abandoned = False
         delivered: list[dict[str, object]] | None = None
 
         async def _run() -> list[dict[str, object]]:
             nonlocal delivered
+            if self._session_gen != gen_before:
+                return []
             entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
             if not entries:
                 return []
             with handoff_lock:
                 if abandoned:
-                    self._enqueue_pending_stats(entries)
+                    self._enqueue_pending_stats(entries, session_gen=gen_before)
                     return []
                 delivered = entries
                 return entries
@@ -2586,10 +2623,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 salvaged = delivered
                 delivered = None
             if salvaged:
-                self._enqueue_pending_stats(salvaged)
+                self._enqueue_pending_stats(salvaged, session_gen=gen_before)
             cfut.cancel()
 
         return cfut, _abandon
+
+    def _stats_wait_timeout(self, eff_timeout: float) -> float:
+        # Zero-timeout polls still need a cross-thread wakeup to read pushed session stats.
+        # Positive timeouts include a margin for delivering replies received by the RPC deadline.
+        return (
+            eff_timeout + min(self._control_timeout, 1.0)
+            if eff_timeout > 0.0
+            else min(self._control_timeout, 0.25)
+        )
 
     def get_stats(self, timeout: float | None = 2.0) -> list[dict[str, object]]:
         loop = self._loop
@@ -2598,17 +2644,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if self._thread is not None and threading.current_thread() is self._thread:
             return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
-        # When called with timeout=0 (e.g., periodic non-blocking timer ticks), drain any
-        # already-pushed session stats without issuing a network RPC, and give the cross-thread
-        # wakeup a small bounded grace window so fut.result(timeout=0.0) does not always time out.
-        # For positive timeouts, wait past the RPC deadline (matching GenerationExecutorProxy's
-        # timeout + 1.0 margin) so a reply that arrived within the RPC deadline is not abandoned
-        # when the proxy loop is briefly busy.
-        wait_timeout = (
-            eff_timeout + min(self._control_timeout, 1.0)
-            if eff_timeout > 0.0
-            else min(self._control_timeout, 0.25)
-        )
+        wait_timeout = self._stats_wait_timeout(eff_timeout)
         submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
         if submitted is None:
             return self._drain_pending_stats()
@@ -2633,7 +2669,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if loop is None or self._closing or loop.is_closed():
             return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
-        wait_timeout = eff_timeout + min(self._control_timeout, 1.0) if eff_timeout > 0.0 else 0.0
+        wait_timeout = self._stats_wait_timeout(eff_timeout)
         submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
         if submitted is None:
             return self._drain_pending_stats()

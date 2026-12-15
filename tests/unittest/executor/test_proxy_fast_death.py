@@ -16,6 +16,7 @@
 
 import asyncio
 import queue as _queue
+import threading as _threading
 import time as _time
 from concurrent.futures import Future as _Future
 from unittest.mock import Mock
@@ -536,6 +537,7 @@ def _bare_remote_client(messages):
     client = object.__new__(RemoteMpiCommSessionClient)  # bypass singleton
     client._is_shutdown = False
     client._pending_responses = []
+    client._io_lock = _threading.Lock()
     client.queue = _FakeZmqQueue(messages)
     return client
 
@@ -736,7 +738,7 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
             assert wedged not in fake_mod.THREADS_QUEUES
             shutdown_locks = getattr(_threading, "_shutdown_locks", None)
             if shutdown_locks is not None:  # CPython 3.9-3.12
-                assert wedged._tstate_lock not in shutdown_locks
+                assert vars(wedged)["_tstate_lock"] not in shutdown_locks
         finally:
             if prev is None:
                 del _sys.modules["mpi4py.futures._lib"]

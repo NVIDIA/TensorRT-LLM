@@ -378,6 +378,7 @@ def _serve(
     server = make_stub_openai_server(
         tmp_path, "test-model", model_config, generate_async, tokenizer=tokenizer
     )
+    assert isinstance(server.generator, SimpleNamespace)
     server.generator.args.cache_transceiver_config = cache_transceiver_config
     server.chat_template = chat_template
     server.allow_request_chat_template = allow_request_chat_template
