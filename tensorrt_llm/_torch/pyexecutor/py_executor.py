@@ -2422,8 +2422,19 @@ class PyExecutor:
                 window = (layout.groups[0].window_size
                           if len(layout.groups) == 1 else None)
                 self.kv_connector_manager.warn_flat_scheduler_under_swa(window)
-                self.kv_connector_manager.worker.register_kv_cache_layout(
-                    layout)
+                try:
+                    self.kv_connector_manager.worker.register_kv_cache_layout(
+                        layout)
+                except KvCacheConnectorShutdownIncomplete:
+                    # The connector still holds memory the KV cache manager
+                    # owns, and this executor will never be shut down.
+                    self._kv_connector_failed = True
+                    _failed_kv_connector_executors[id(self)] = self
+                    logger.error(
+                        "KV connector start-up failed and left memory "
+                        "registered; retaining DMA resources until process "
+                        "exit. Process restart is required.")
+                    raise
             else:
                 kv_tensor = self.kv_cache_manager.get_unique_primary_pool()
                 self.kv_connector_manager.worker.register_kv_caches(kv_tensor)

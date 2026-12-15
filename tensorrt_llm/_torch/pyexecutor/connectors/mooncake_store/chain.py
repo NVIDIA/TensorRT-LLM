@@ -55,6 +55,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from tensorrt_llm.logger import logger
 
+from ..kv_cache_connector import KvCacheConnectorShutdownIncomplete
 from ..kv_cache_layout import KvCacheLayout
 
 __all__ = ["HostChain"]
@@ -241,9 +242,14 @@ class HostChain:
                 t for t in (self._poller, self._deleter) if t is not None
             ]:
                 thread.start()
-        except BaseException:
+        except BaseException as error:
             # Stop the threads that did start and hand the ring back: the worker gets no chain to shut down.
-            self.shutdown()
+            if not self.shutdown():
+                # The store still holds the ring, so the executor has to keep the KV cache manager that owns it.
+                raise KvCacheConnectorShutdownIncomplete(
+                    f"mooncake-store chain rank {self._rank}: start-up failed and the host-drop ring "
+                    "is still registered"
+                ) from error
             raise
         logger.info(
             f"mooncake-store chain rank {self._rank}: pool written on host-tier eviction, not on compute; "

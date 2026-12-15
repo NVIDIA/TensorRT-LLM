@@ -18,8 +18,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorSchedulerOutputRequest,
+    KvCacheConnectorShutdownIncomplete,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -382,3 +384,24 @@ def test_a_chunk_that_ends_inside_a_block_reports_only_the_blocks_it_completed()
     req.context_current_position, req.context_remaining_length = 127, 4 * 64 - 127
     manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6, 7]]
     assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
+
+
+def test_a_connector_start_up_that_leaves_memory_registered_retains_the_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _connector_executor(_v2_cache(AttentionLayerConfig))
+    executor._kv_connector_failed = False
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: SimpleNamespace(groups=[SimpleNamespace(window_size=None)]),
+    )
+    monkeypatch.setattr(py_executor_module, "_failed_kv_connector_executors", {})
+    executor.kv_connector_manager.worker.register_kv_cache_layout.side_effect = (
+        KvCacheConnectorShutdownIncomplete("ring still registered")
+    )
+
+    with pytest.raises(KvCacheConnectorShutdownIncomplete):
+        executor._maybe_init_kv_connector_manager()
+
+    assert executor._kv_connector_failed
+    assert py_executor_module._failed_kv_connector_executors == {id(executor): executor}

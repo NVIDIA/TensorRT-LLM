@@ -28,6 +28,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    KvCacheConnectorShutdownIncomplete,
+)
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheBufferRef,
     KvCacheLayerGroupLayout,
@@ -474,6 +477,22 @@ def test_a_thread_that_fails_to_start_stops_the_others_and_unregisters_the_ring(
         ]
     )
     assert store.unregistered == [store.registered[0][0]]
+
+
+def test_a_failed_start_up_that_keeps_the_ring_registered_says_so(monkeypatch, make_chain):
+    store = FakeStore()
+    store.unregister_buffer = lambda address: -1
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name.startswith("mooncake-store-excl-delete"):
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(KvCacheConnectorShutdownIncomplete, match="still registered") as raised:
+        make_chain(store=store, exclusive=True)
+    assert isinstance(raised.value.__cause__, RuntimeError)
 
 
 # ---- exclusive pool ----
