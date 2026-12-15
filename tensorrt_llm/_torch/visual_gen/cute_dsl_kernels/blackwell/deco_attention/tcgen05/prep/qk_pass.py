@@ -87,7 +87,7 @@ from ...common.dsl import (
     tcgen05_wait,
 )
 from ...common.expmath import f2u, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
 from ...common.state import State
 from ...constants import (
     HEAD_DIM,
@@ -101,6 +101,7 @@ from ...constants import (
 from ..ptx import idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
 from ..tmem import (
     ld_tmem_16x32bx2_f32_x32_absmax_wait,
+    ld_tmem_f32,
     ld_tmem_f32_x32_wait,
     st_tmem_16x32bx2_f32_x32_wait,
     tc_commit,
@@ -120,6 +121,10 @@ from .encode import sfv_tile_bytes
 from .quant import absmax, quant16, quant16_dq_knownmax, quant32_mxf8, quant32_mxf8_dq_knownmax
 
 QK_THREADS = 22 * 32  # 16 math warps, load warp 16, MMA warp 17, compensation warps 18-21
+# Basis rows of a block that the load warp stages through registers (_stage_basis), the rest by cp.async: all 16
+# rows, and 8 with lengths for NVFP4 codes or fused smoothing, where the load warp holds more state.
+U_REG_ROWS = 16
+U_REG_ROWS_LENS = 8
 X_STAGES = 3  # input tile ring depth
 # Rows of the U operand up to which two stages of it fit the shared memory of a CTA beside the X ring and the rotation
 U_TWO_STAGE_ROWS = 96
@@ -344,6 +349,15 @@ def _live_blocks(st, b):
     return _blocks(st.lens, cutlass.min(b, st.B - 1), st.SQ)
 
 
+def _key_live(st, kind, tok, b):
+    """With st.kv_lens: whether token tok of a q (kind 0) or k tile of batch element b is below its valid length."""
+    if cutlass.const_expr(st.kv_lens.q is not None):
+        n_q = valid_len(st.kv_lens.q, b, st.SQ)
+        n_k = valid_len(st.kv_lens.kv, b, st.SK)
+        return tok < Int32(cutlass.select_(kind == 0, n_q, n_k))
+    return (kind == 0) | (tok < valid_len(st.kv_lens.kv, b, st.SK))
+
+
 def _first_tile(st):
     """Return the CTA's first tile as the iterator (kind, sblk, bh, h, b), fastest first: kind 0 for the q tile of a
     block and 1 for its k tile, 128-token block sblk, (batch, head) index bh = b H + h, head h, batch b."""
@@ -451,6 +465,18 @@ def _x_views(st, tma, tiles):
     )
 
 
+def _u_chunk(st, us, nrow):
+    """Return the shared address of the lane's 16-byte chunk of row nrow of U stage us (K-major SW128)."""
+    cc = st.lane
+    return (
+        st.u_base
+        + us * st.ustage
+        + (cc >> 3) * (st.urows * 128)
+        + nrow * 128
+        + (((cc & 7) ^ (nrow & 7)) << 4)
+    )
+
+
 @cute.jit
 def _stage_basis(st, ut_addrs, bh, ucount):
     """Load warp: stage the rows of the basis of (batch, head) bh that the projections read (st.u_source; a basis is
@@ -458,28 +484,30 @@ def _stage_basis(st, ut_addrs, bh, ucount):
     as the K-major SW128 TF32 B operand: 4 K-boxes of st.urows rows x 128 B. Waits UEMPTY of the stage and arrives on
     its UFULL."""
     us = _u_stage(ucount, st.u_stages)
+    reg_rows = U_REG_ROWS
+    if cutlass.const_expr(st.lens is not None and (st.QK_DTYPE == "nvfp4" or st.qk_smoothing)):
+        reg_rows = U_REG_ROWS_LENS
     mbar_wait_bounded(st.bars + 8 * (B_UEMPTY + us), (_u_rounds(ucount, st.u_stages) + 1) & 1)
     for blk in cutlass.range_constexpr(st.urows // QK_BLOCK):
         basis, from_end = st.u_source[blk]
         src = ut_addrs[basis] + (
             Int64(bh) * Int64(st.directions) + Int64(st.directions - from_end)
         ) * Int64(512)
+        # lane: 16-byte chunk of row it of the block. The first reg_rows rows go through registers, the others by
+        # cp.async; the copies of all rows are in flight together.
         uws = []
-        for it in cutlass.range_constexpr(16):
-            # lane: 16-byte chunk of row it of the block
+        for it in cutlass.range_constexpr(reg_rows):
             uws.append(load_invariant(Uint32, src + Int64(it * 512 + st.lane * 16), 4))
-        for it in cutlass.range_constexpr(16):
-            nrow = blk * 16 + it
-            cc = st.lane
+        for it in cutlass.range_constexpr(reg_rows, 16):
+            cp_async16(_u_chunk(st, us, blk * 16 + it), src + Int64(it * 512 + st.lane * 16))
+        for it in cutlass.range_constexpr(reg_rows):
             w = uws[it]
-            dst = (
-                st.u_base
-                + us * st.ustage
-                + (cc >> 3) * (st.urows * 128)
-                + nrow * 128
-                + (((cc & 7) ^ (nrow & 7)) << 4)
+            store_vector(
+                sptr(Uint32, _u_chunk(st, us, blk * 16 + it), 16), (w[0], w[1], w[2], w[3])
             )
-            store_vector(sptr(Uint32, dst, 16), (w[0], w[1], w[2], w[3]))
+    if cutlass.const_expr(reg_rows < 16):
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
     cute.arch.fence_proxy("async.shared", space="cta")
     _warp_arrive(st, B_UFULL + us)
 
@@ -554,14 +582,18 @@ def _load_warp(st, ut_addrs, scales):
 @cute.jit
 def _zero_scales(st, scales):
     """Load warp, with lengths: store zero block scales for the tiles without a valid token among the CTA's range of
-    all tiles (t0_all, n_all), which no role visits. scales: the global addresses of (q_sfv, k_sfv)."""
+    all tiles, which no role visits. scales: the global addresses of (q_sfv, k_sfv)."""
     z = Uint32(0)
-    end = st.t0_all + st.n_all
+    bidx, _, _ = cute.arch.block_idx()
+    gdim, _, _ = cute.arch.grid_dim()
+    # the CTA's range of all tiles, from the kernel parameters
+    t0_all = (bidx * st.ntiles) // gdim
+    end = ((bidx + 1) * st.ntiles) // gdim
     # per (batch, head) of the range: its tiles from the first block without a valid token on
-    for bh in cutlass.range(st.t0_all // st.nb2, (end + st.nb2 - 1) // st.nb2):
+    for bh in cutlass.range(t0_all // st.nb2, (end + st.nb2 - 1) // st.nb2):
         t0 = bh * st.nb2
         for t in cutlass.range(
-            cutlass.max(st.t0_all, t0 + 2 * _live_blocks(st, bh // st.H)),
+            cutlass.max(t0_all, t0 + 2 * _live_blocks(st, bh // st.H)),
             cutlass.min(end, t0 + st.nb2),
         ):
             rem = t - t0
@@ -875,6 +907,8 @@ def _compensation_warps_mxf8(st, codes: tuple, scales: tuple) -> None:
         tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
         tok = sblk * 128 + row
         live = tok < _kind_len(st, kind)[0]
+        if cutlass.const_expr(st.kv_lens is not None):
+            live = live & _key_live(st, kind, tok, b)
         if cutlass.const_expr(st.lens is not None):
             live = live & (tok < valid_len(st.lens, b, st.SQ))
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
@@ -951,6 +985,8 @@ def _compensation_warps(st, codes, scales, gmax):
         tok = sblk * 128 + row
         if cutlass.const_expr(st.lens is not None):
             n_tok = valid_len(st.lens, b, st.SQ)
+        if cutlass.const_expr(st.kv_lens is not None):
+            live_tok = _key_live(st, kind, tok, b)
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
         soff = _scale_tile(st, kind, bh, sblk) + Int64(1024 + lq * 32 + st.lane)
         if cutlass.const_expr(len(loads) == 0):
@@ -963,22 +999,25 @@ def _compensation_warps(st, codes, scales, gmax):
                 mbar_wait_bounded(st.bars + 8 * (full + dp), _d_rounds(st, i, 1) & 1)
                 tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
             d_addr = st.tm + tl + TM_D + _d_column(st, i, term) + column
-            if cutlass.const_expr(target.has_tmem_ld_red()):
-                dv, dv_max = _ld_blocks_absmax_wait(d_addr, len(held))
-            else:
-                loaded = ld_tmem_f32_x32_wait(d_addr)
-                dv, dv_max = [loaded[0:16], loaded[16:32]], [None, None]
-            if cutlass.const_expr(last):
-                # the last channels are in registers: release the buffer or slot to the MMA warp
-                tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
-                _warp_arrive(st, empty + dp)
             ws = []
+            # a block at a time: the load of a block, then its quantization
             for grp in cutlass.range_constexpr(2):
                 if cutlass.const_expr(grp < len(held)):
                     j = held[grp]
-                    sg, w0, w1 = quant16(dv[grp], dv_max[grp])
+                    if cutlass.const_expr(target.has_tmem_ld_red()):
+                        dv, dv_max = _ld_blocks_absmax_wait(d_addr + 16 * grp, 1)
+                    else:
+                        dv, dv_max = [ld_tmem_f32(d_addr + 16 * grp, 16)], [None]
+                        tcgen05_wait(Tcgen05Wait.LOAD)
+                    if cutlass.const_expr(last and grp == len(held) - 1):
+                        # the last channels are in registers: release the buffer or slot to the MMA warp
+                        tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
+                        _warp_arrive(st, empty + dp)
+                    sg, w0, w1 = quant16(dv[0], dv_max[0])
                     if cutlass.const_expr(st.lens is not None):
                         sg = Float32(cutlass.select_(tok < n_tok, sg, Float32(0.0)))
+                    if cutlass.const_expr(st.kv_lens is not None):
+                        sg = Float32(cutlass.select_(live_tok, sg, Float32(0.0)))
                     ws.append(w0)
                     ws.append(w1)
                     sg_dst = scale_base + Int64((soff + Int64(j * 128)) * 2)
@@ -1071,6 +1110,8 @@ def _math_warps_mxf8(st, codes, scales):
             st_tmem_16x32bx2_f32_x32_wait(xr, x)
         tok = sblk * 128 + row
         live = tok < _kind_len(st, kind)[0]
+        if cutlass.const_expr(st.kv_lens is not None):
+            live = live & _key_live(st, kind, tok, b)
         if cutlass.const_expr(st.lens is not None):
             live = live & (tok < valid_len(st.lens, b, st.SQ))
         if cutlass.const_expr(st.qk_smoothing):
@@ -1131,9 +1172,14 @@ def _math_warps(st, codes, scales, gmax):
             x, am0, am1 = _prescaled(x, am0, am1)
             st_tmem_16x32bx2_f32_x32_wait(xr, x)
         tok = sblk * 128 + row
+        if cutlass.const_expr(st.kv_lens is not None):
+            key_live = _key_live(st, kind, tok, b)
         if cutlass.const_expr(st.qk_smoothing):
             if kind == 1:
-                live_row = tok < st.SK
+                if cutlass.const_expr(st.kv_lens is not None):
+                    live_row = key_live
+                else:
+                    live_row = tok < st.SK
                 if cutlass.const_expr(st.lens is not None):
                     live_row = live_row & (tok < valid_len(st.lens, b, st.SQ))
                 slot = cute.arch.load(sptr(Int32, st.slot_base + (i & 7) * 4), Int32)
@@ -1146,9 +1192,12 @@ def _math_warps(st, codes, scales, gmax):
         st_tmem_16x32bx2_f32_x32_wait(st.tm + tl + TM_DQ + n_pair * 64, dq0 + dq1)
         tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
         _warp_arrive(st, B_AFULL)
-        if cutlass.const_expr(st.lens is not None):
+        if cutlass.const_expr(st.lens is not None or st.kv_lens is not None):
             # a token past the valid prefix of its batch element: zero block scales, outside the maxima
-            live = tok < valid_len(st.lens, b, st.SQ)
+            if cutlass.const_expr(st.lens is not None):
+                live = tok < valid_len(st.lens, b, st.SQ)
+            else:
+                live = key_live
             sc0 = Float32(cutlass.select_(live, sc0, Float32(0.0)))
             sc1 = Float32(cutlass.select_(live, sc1, Float32(0.0)))
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
@@ -1202,8 +1251,9 @@ def _qk_body(
     * RANK: (r_q, r_k), the channels of the two compensation terms. ut_addrs: the global address of the basis U^T
       [B, H, directions, 128] of both terms, directions = eig_directions(RANK), or of two of them: the basis of the
       Q-residual term and that of the K-residual term.
-    * lens: None, or the global address of the valid prefix lengths: the block scales of the tokens past the length of
-      their batch element are then zero and stay out of the maxima, and the CTAs share the live tiles (_live_tiles).
+    * lens: None, or the addresses of the valid lengths (constants.Lens). The block scales of the tokens past the
+      length of their batch element are zero and stay out of the maxima. With seq lengths the CTAs share the live
+      tiles (_live_tiles); other lengths (kv_lens) bound each token (_key_live), and the pass visits all the tiles.
     * HEAD_GROUPS: the Q heads per head of k (_load_warp).
     * smoothing: None, or (records, rotation_t) for fused Q/K smoothing.
     """
@@ -1212,6 +1262,11 @@ def _qk_body(
     gdim, _, _ = cute.arch.grid_dim()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = tidx % 32
+    kv_lens = None
+    if cutlass.const_expr(lens is not None and lens.seq is None):
+        lens, kv_lens = None, lens
+    elif cutlass.const_expr(lens is not None):
+        lens = lens.seq
 
     smem = utils.SmemAllocator()
     # The layout sets the projection footprint. CuTe emits an exclusive allocation on SM107 above 512 columns.
@@ -1279,7 +1334,7 @@ def _qk_body(
     tm = Int32(cute.arch.load(sptr(Uint32, hold), Uint32))
 
     thr_mma = tiled_mma.get_slice(0)
-    t0_all, n_all, first, batch = t0, n, None, None
+    first, batch = None, None
     if cutlass.const_expr(lens is not None):
         batch = ntiles // (nb2 * H)
         n, first = _live_tiles(lens, SQ, H, batch, bidx, gdim)
@@ -1304,12 +1359,12 @@ def _qk_body(
         H=H,
         NB=NB,
         NBK=NBK,
-        # with lengths: n counts the live tiles of the CTA from the tile `first`, (t0_all, n_all) is its range of
-        # all tiles and B the batch size
+        # with lengths: n counts the live tiles of the CTA from the tile `first`, ntiles counts all tiles of the
+        # problem and B is the batch size
         lens=lens,
+        kv_lens=kv_lens,
         first=first,
-        t0_all=t0_all,
-        n_all=n_all,
+        ntiles=ntiles,
         B=batch,
         # fused Q/K smoothing state
         qk_smoothing=qk_smoothing,
@@ -1433,7 +1488,7 @@ def qk_kernel(
     NB: Int32,
     NBK: Int32,
     ntiles: Int32,
-    lens: Int64,
+    lens,
     RANK: cutlass.Constexpr,
     LENS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
@@ -1441,7 +1496,7 @@ def qk_kernel(
     QK_DTYPE: cutlass.Constexpr = "nvfp4",
 ):
     """Run the Q'/K' pass (_qk_body) of RANK = (r_q, r_k) and QK_DTYPE ("nvfp4" or "mxfp8"). HEAD_GROUPS: the Q heads
-    per head of k (_load_warp)."""
+    per head of k (_load_warp). With LENS, lens holds the addresses of the valid lengths (constants.Lens)."""
     _qk_body(
         tiled_mma,
         tma_q,
@@ -1485,7 +1540,7 @@ def qk_smooth_kernel(
     NB: Int32,
     NBK: Int32,
     ntiles: Int32,
-    lens: Int64,
+    lens,
     records: Int64,
     rotation_t: Int64,
     RANK: cutlass.Constexpr,

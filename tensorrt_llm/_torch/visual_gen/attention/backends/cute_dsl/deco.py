@@ -15,8 +15,9 @@
 """DeCo-Attention for VisualGen diffusion attention.
 
 The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, Hkv, 128]
-layout. Keys of another length (SK != SQ) run on them without a key padding mask or token tags.
-Self-attention interprets a key padding mask as one valid prefix per sample. A layer with
+layout. Keys of another length (SK != SQ) take their token tags as kv_token_tags [SK], and
+token_tags [SQ] then tags the queries. A key padding mask is one valid prefix per sample. In
+self-attention it marks the queries and keys, and with SK != SQ only the keys. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
 Q head in place.
 
@@ -166,11 +167,12 @@ class DeCoAttention(AttentionBackend):
 
         if self._has_kernel_geometry:
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
+            token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
             reason = self._fallback_reason(
-                q, k, v, attention_mask, key_padding_mask, kwargs.get("token_tags")
+                q, k, v, attention_mask, key_padding_mask, token_tags, kv_token_tags
             )
             if reason is None:
-                return self._launch(q, k, v, key_padding_mask, kwargs.get("token_tags"))
+                return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags)
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
         if q.is_cuda and not torch.compiler.is_compiling():
@@ -188,11 +190,12 @@ class DeCoAttention(AttentionBackend):
         attention_mask: Any,
         key_padding_mask: torch.Tensor | None,
         token_tags: torch.Tensor | None,
+        kv_token_tags: torch.Tensor | None,
     ) -> str | None:
         if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[2] % k.shape[2]:
             return "q, k and v of mismatched shapes"
-        if q.shape[1] != k.shape[1] and not (key_padding_mask is None and token_tags is None):
-            return "keys of another length (SK != SQ) with a key padding mask or token tags"
+        if q.shape[1] != k.shape[1] and token_tags is not None and kv_token_tags is None:
+            return "keys of another length (SK != SQ) with token tags of the queries only"
         if not q.is_cuda:
             return "inputs that are not on a CUDA device"
         if q.numel() == 0 or k.numel() == 0:
@@ -235,6 +238,7 @@ class DeCoAttention(AttentionBackend):
         v: torch.Tensor,
         key_padding_mask: torch.Tensor | None,
         token_tags: torch.Tensor | None,
+        kv_token_tags: torch.Tensor | None,
     ) -> torch.Tensor:
         """Prepare operands and launch attention outside the compiled caller."""
         kernels = deco_attention
@@ -246,6 +250,12 @@ class DeCoAttention(AttentionBackend):
                 f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
                 f"{seq_len} tokens."
             )
+        if kv_token_tags is not None and kv_token_tags.numel() != k.shape[1]:
+            raise ValueError(
+                f"DeCo-Attention got {kv_token_tags.numel()} key token tags for {k.shape[1]} keys."
+            )
+        # a mask marks the keys alone when they have another length or tags of their own
+        keys_only = kv_token_tags is not None or k.shape[1] != seq_len
         valid_lengths = None
         if key_padding_mask is not None:
             valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
@@ -268,6 +278,7 @@ class DeCoAttention(AttentionBackend):
             min_rows=config.min_sample_rows,
             qk=config.qk_dtype,
             qk_smoothing=config.qk_smoothing,
+            kv_token_tags=kv_token_tags,
         )
         with torch.cuda.device(q.device):
             num_bytes = kernels.workspace_size(
@@ -292,11 +303,12 @@ class DeCoAttention(AttentionBackend):
                 self._rank,
                 rows=rows,
                 grams=grams,
-                valid_seq_lens=valid_lengths,
+                valid_seq_lens=None if keys_only else valid_lengths,
                 bases=config.basis,
                 qk=config.qk_dtype,
                 qk_smoothing=config.qk_smoothing,
                 k_mean=k_mean,
+                valid_kv_lens=valid_lengths if keys_only else None,
             )
             return kernels.attention(operands, torch.empty_like(q))
 
@@ -306,7 +318,7 @@ class DeCoAttention(AttentionBackend):
         logger.warning_once(
             f"DeCo-Attention runs attention unquantized on VANILLA because of {reason} (first "
             f"seen in layer {self.layer_idx}); its kernels take bfloat16 CUDA inputs of at least "
-            f"{MIN_SEQ_LEN} query and key rows, padding in self-attention only and no other mask.",
+            f"{MIN_SEQ_LEN} query and key rows, padding as one valid prefix per sample and no other mask.",
             key=f"deco_attention_unquantized_{reason}",
         )
 

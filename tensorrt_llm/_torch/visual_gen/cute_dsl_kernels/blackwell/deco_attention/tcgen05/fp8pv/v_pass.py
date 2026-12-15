@@ -315,6 +315,8 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, 
             mu = []
             for e in cutlass.range_constexpr(4):
                 mu += [u2f(mw[e] << Uint32(16)), u2f(mw[e] & Uint32(0xFFFF0000))]
+            means = tuple(bf16x2(mu[2 * e] * inv8, mu[2 * e + 1] * inv8) for e in range(4))
+            store_vector(gptr(Uint32, maddr, 16), means)
             base = (
                 (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
                 + Int64(hh // HEAD_GROUPS) * Int64(256)
@@ -355,8 +357,6 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, 
                 for r in cutlass.range(nvalid, nrows, unroll=1):
                     dst = ob + obase + Int64(r) * Int64(H) * Int64(128)
                     store_vector(gptr(Uint32, dst, 8), (Uint32(0), Uint32(0)))
-            means = tuple(bf16x2(mu[2 * e] * inv8, mu[2 * e + 1] * inv8) for e in range(4))
-            store_vector(gptr(Uint32, maddr, 16), means)
             q = q + Int32(V_THREADS) * pieces
         piece = piece + gdim
 
@@ -372,7 +372,7 @@ def v_scan_kernel(
     NBK: Int32,
     nunits: Int32,
     counted: Int32,
-    lens: Int64,
+    lens,
     perm: Int64,
     moved: Int64,
     LENS: cutlass.Constexpr,
@@ -380,7 +380,7 @@ def v_scan_kernel(
     HEAD_GROUPS: cutlass.Constexpr,
 ):
     """The scan (_v_scan_body); counted: nonzero when its CTAs take their work from the counter of the call; with
-    LENS the call has valid prefix lengths, int32 [B] at the address lens; with HOT a hot tile (perm, moved);
+    LENS the call has valid lengths at the addresses lens (constants.Lens); with HOT a hot tile (perm, moved);
     HEAD_GROUPS: as for _v_scan_body."""
     _v_scan_body(
         v,
@@ -392,7 +392,7 @@ def v_scan_kernel(
         NBK,
         nunits,
         counted,
-        lens if LENS else None,
+        lens.keys if LENS else None,
         _HotTile(perm, moved, SK, H, NBK, HEAD_GROUPS) if HOT else None,
         HEAD_GROUPS,
     )
@@ -409,7 +409,7 @@ def v_encode_kernel(
     VP: Int32,
     NBK: Int32,
     nunits: Int32,
-    lens: Int64,
+    lens,
     perm: Int64,
     moved: Int64,
     LENS: cutlass.Constexpr,
@@ -427,7 +427,7 @@ def v_encode_kernel(
         VP,
         NBK,
         nunits,
-        lens if LENS else None,
+        lens.keys if LENS else None,
         _HotTile(perm, moved, SK, H, NBK, HEAD_GROUPS) if HOT else None,
         HEAD_GROUPS,
     )

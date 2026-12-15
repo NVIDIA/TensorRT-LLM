@@ -112,7 +112,8 @@ class AttentionBackend(ABC):
         * ``key_padding_mask``: a bool tensor ``[B, S_kv]``, True where a key row holds a
           token; the other keys get no attention weight. Honoured by backends whose
           ``support_key_padding_mask()`` is true; one whose ``requires_trailing_padding()``
-          is true reads it as one valid prefix per sample.
+          is true reads it as one valid prefix per sample. The rows of a sample without valid
+          keys are zero on CUTEDSL DeCo-Attention and NaN on VANILLA.
         * ``valid_seq_len``: a host integer, the number of leading rows that hold tokens.
           Backends whose ``support_valid_seq_len()`` is true attend the keys of that prefix
           only and return zeros in the rows after it; TRTLLM does so on calls that also
@@ -122,6 +123,11 @@ class AttentionBackend(ABC):
           positive text or audio, negative a row that holds a token in no sample. A row
           that ``key_padding_mask`` or ``valid_seq_len`` excludes is padding whatever its
           tag. Advisory: a backend that samples tokens by modality reads it.
+        * ``kv_token_tags``: an integer tensor ``[S_kv]``, the tags of the key rows in the
+          layout of ``token_tags``, for keys that are not the query rows (``S_kv`` may differ
+          from ``S``). ``token_tags`` then tags the query rows, and without it every query row
+          counts as video or image. With ``kv_token_tags``, ``key_padding_mask`` marks the keys
+          alone, and every query row is valid. Advisory, as ``token_tags``.
         * ``kv``: a ``ForwardPlan`` from a ``RolloutKVCacheInterface``; only backends
           whose ``support_kv_cache()`` is true accept it. ``k``/``v`` are then this
           call's new tokens, staged into the cache and attended together with what the
