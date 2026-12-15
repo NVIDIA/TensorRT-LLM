@@ -39,22 +39,19 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     validate_kda_replay_sleep,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
-from tensorrt_llm._torch.pyexecutor.config_utils import (
-    extract_mamba_kv_cache_params,
-    unwrap_glm5_next_text_config,
-)
+from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
+    _get_local_mamba_cache_layout,
     _host_slots_to_device,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
-from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, get_pp_layers
+from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
@@ -633,20 +630,13 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             **kwargs,
         )
         spec_config = kwargs.get("spec_config")
-        params = extract_mamba_kv_cache_params(
-            model_config.pretrained_config,
+        _, _, local_attention_layers = _get_local_mamba_cache_layout(
+            model_config,
+            mapping,
             spec_config=spec_config,
-            quant_config=model_config.quant_config,
-        )
-        kda_mask, attention_mask = params.get_layer_masks(
             is_draft=kwargs.get("is_draft", False),
             use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
         )
-        layer_mask = [kda or attention for kda, attention in zip(kda_mask, attention_mask)]
-        local_layers, _ = get_pp_layers(
-            sum(layer_mask), mapping, spec_config=spec_config, layer_mask=layer_mask
-        )
-        local_attention_layers = sum(attention_mask[layer] for layer in local_layers)
         # All GLM full-attention layers, including MTP layers, use the sparse indexer.
         # Indexer pages remain BF16 even when latent KV is quantized.
         index_bytes_per_token = (
@@ -772,7 +762,7 @@ def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
 
     linear = unwrap_glm5_next_text_config(config).linear_attn_config
     attention, recurrent = get_glm5_next_layer_masks(config)
-    params = build_mamba_kv_cache_params(
+    return build_mamba_kv_cache_params(
         config,
         state_size=linear["head_dim"],
         conv_kernel=linear["short_conv_kernel_size"],
@@ -784,11 +774,3 @@ def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
         spec_config=spec_config,
         quant_config=quant_config,
     )
-    if params.mamba_ssm_cache_dtype != torch.float32:
-        logger.info_once(
-            f"glm5_next KDA: overriding mamba_ssm_cache_dtype "
-            f"{params.mamba_ssm_cache_dtype} -> torch.float32",
-            key=f"glm5_next_kda_ssm_cache_dtype_{params.mamba_ssm_cache_dtype}",
-        )
-        params.mamba_ssm_cache_dtype = torch.float32
-    return params

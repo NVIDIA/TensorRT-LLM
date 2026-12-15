@@ -23,6 +23,7 @@ This module tests the waiting queue functionality including:
 - create_waiting_queue factory function
 """
 
+import operator
 from collections import deque
 from unittest.mock import Mock, patch
 
@@ -761,7 +762,7 @@ def test_fcfs_queue_can_only_be_changed_through_the_waiting_queue_methods():
     for name in dir(deque):
         if not name.startswith("_"):
             assert not hasattr(queue, name), name
-    for subscript in (lambda: queue[0], lambda: queue.__setitem__(0, None)):
+    for subscript in (lambda: queue[0], lambda: operator.setitem(queue, 0, None)):
         with pytest.raises((TypeError, AttributeError)):
             subscript()
     assert queue.queued_load.totals() == (1, 100, 0, 0) and len(queue) == 1

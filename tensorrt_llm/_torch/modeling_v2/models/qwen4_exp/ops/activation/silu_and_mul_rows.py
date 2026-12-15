@@ -10,18 +10,25 @@ row (the same GEMM also forms the per-token gate logit) and are read in place.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS, fast_path
 
 #: This checkpoint's shared expert: intermediate 640, the fused GEMM output row 2 * 640 + 8.
 _INTER = 640
 _WIDTH = 2 * _INTER + 8
 _BLOCK = 1024
+#: On the GPUs of the `silu_and_mul_multirow` fast path, from this many rows the multi-row
+#: kernel runs `_ROWS` x `_COLS` tiles.
+_MULTIROW_MIN_ROWS = 4096  # capacity: fixed: a dispatch threshold, not a buffer size
+_ROWS = 8
+_COLS = 128
 
 
 @triton.jit
@@ -33,6 +40,26 @@ def _silu_and_mul_rows_kernel(x_ptr, out_ptr, stride_x, INTER: tl.constexpr, BLO
     u = tl.load(x_ptr + row * stride_x + INTER + cols, mask=mask, other=0.0).to(tl.float32)
     y = g / (1.0 + tl.exp(-g)) * u
     tl.store(out_ptr + row * INTER + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _silu_and_mul_multirow_kernel(
+    x_ptr, out_ptr, rows, stride_x, INTER: tl.constexpr, ROWS: tl.constexpr, BLOCK: tl.constexpr
+):
+    """`_silu_and_mul_rows_kernel`'s arithmetic over a `ROWS` x `BLOCK` tile."""
+    r = (tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS))[:, None]
+    cols = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK))[None, :]
+    mask = (r < rows) & (cols < INTER)
+    g = tl.load(x_ptr + r * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(x_ptr + r * stride_x + INTER + cols, mask=mask, other=0.0).to(tl.float32)
+    y = g / (1.0 + tl.exp(-g)) * u
+    tl.store(out_ptr + r * INTER + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@functools.cache
+def _multirow_gpu() -> bool:
+    """Whether this process's GPU runs the multi-row kernel."""
+    return fast_path("silu_and_mul_multirow", torch.cuda.get_device_capability())
 
 
 class SiluAndMulRows(OpWrapper):
@@ -57,6 +84,7 @@ class SiluAndMulRows(OpWrapper):
         ),
         Cell(why="MTP-7 verify: 128 requests x 8 rows", spec=dict(rows=1024)),
         Cell(why="prefill chunk at max_num_tokens 8192", spec=dict(rows=8192)),
+        Cell(why="4097 rows: the multi-row kernel's last tile masked", spec=dict(rows=4097)),
     )
 
     note = """
@@ -70,24 +98,31 @@ class SiluAndMulRows(OpWrapper):
     Preconditions: 2-D `x` with unit column stride, `x.shape[1] >= 2 * inter`; bf16 or fp16.
 
     Source: Triton, JIT-compiled at first call for the running device; the cells ran that
-    path on sm_103 and sm_107. Launch: `(rows, cdiv(inter, 1024))` programs of 4 warps, the
-    same kernel at every row count (no path switch). Row offsets are int64, so no index
-    product overflows inside the envelope (2^31 elements of the 1288-wide input is 1.67M
-    rows).
+    path on sm_103 and sm_107. Launch: `(rows, cdiv(inter, 1024))` programs of 4 warps; on
+    sm_103 and sm_107 from 4096 rows a multi-row kernel instead, `(cdiv(rows, 8),
+    cdiv(inter, 128))` programs of 2 warps over 8 x 128 tiles (the row count is not a
+    compile key). Both compute each element with the same fp32 expression, so the switch
+    moves no output bit (the test pins it). Row offsets are int64, so no index product
+    overflows inside the envelope (2^31 elements of the 1288-wide input is 1.67M rows).
 
     Numerics: `g / (1 + exp(-g)) * u` in fp32 (Triton's `exp` and division), rounded once;
     bitwise `flashinfer_silu_and_mul` on the same values at every non-empty cell, including
     0, -0, 88 and -100.
 
-    Certified: bf16 at inter 640 on the 1288-wide fused output, 0, 1, 32, 128, 1024, 8192
-    and 16384 rows; CUDA-graph replay at 1, 32 and 128 rows. Not certified: fp16, other
-    widths; row counts between the cells run the same kernel but were not driven.
+    Certified: bf16 at inter 640 on the 1288-wide fused output, 0, 1, 32, 128, 1024, 4097,
+    8192 and 16384 rows (on sm_103 and sm_107 the multi-row kernel from 4097); CUDA-graph
+    replay at 1, 32 and 128 rows. Not certified: fp16, other widths; row counts between the
+    cells run the same kernels but were not driven.
     """
 
     def __call__(self, x: torch.Tensor, inter: int) -> torch.Tensor:
         rows = x.shape[0]
         out = torch.empty((rows, inter), dtype=x.dtype, device=x.device)
-        if rows > 0:
+        if rows >= _MULTIROW_MIN_ROWS and _multirow_gpu():
+            _silu_and_mul_multirow_kernel[(triton.cdiv(rows, _ROWS), triton.cdiv(inter, _COLS))](
+                x, out, rows, x.stride(0), INTER=inter, ROWS=_ROWS, BLOCK=_COLS, num_warps=2
+            )
+        elif rows > 0:
             _silu_and_mul_rows_kernel[(rows, triton.cdiv(inter, _BLOCK))](
                 x, out, x.stride(0), INTER=inter, BLOCK=_BLOCK, num_warps=4
             )

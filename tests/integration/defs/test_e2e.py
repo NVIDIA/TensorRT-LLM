@@ -437,6 +437,14 @@ def test_trtllm_serve_top_logprobs(llm_root, llm_venv, backend: str):
     ])
 
 
+def test_openai_spec_dec_logprobs(llm_root, llm_venv):
+    test_root = unittest_path() / "llmapi" / "apps"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+        str(test_root / "_test_openai_spec_dec_logprobs.py")
+    ])
+
+
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_misc_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"

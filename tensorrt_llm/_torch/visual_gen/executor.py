@@ -1167,6 +1167,10 @@ class DiffusionRemoteClient:
                     },
                     daemon=True,
                 )
+                # The in-process worker and an MP4 encode share this process's GPU work: select
+                # the serial feed unless the operator exported a value (see
+                # tensorrt_llm/media/encoding.py).
+                os.environ.setdefault("TRTLLM_VIDEO_ENCODING_PIPE", "serial")
                 self._ext_worker_thread.start()
                 self._monitor_worker_liveness = True
 

@@ -9,9 +9,11 @@ vision BF16; a DSA indexer on every MLA layer) has a general target and two SM 1
 and sm_107 (Rubin). It derives its layout from the engine's ``Mapping`` and serves attention TP
 (1, 2, 4, 8, 16 or 32 ranks, experts split by any MoE TP x EP that divides the 96 heads and 896
 experts) and attention DP (2, 4, 8, 16 or 32 ranks, EP-only), as context, generation or
-aggregated servers, and Helix context parallelism (TP 1 without attention DP, CP over 2, 4, 8, 16 or
-32 ranks, the experts split over the TP x CP group, block reuse disabled; functional only, as the
-engine's Helix support runs it), with the TRTLLM attention backend, an FP8 latent KV cache
+aggregated servers, and Helix context parallelism (no attention DP; TP x CP over 2, 4, 8, 16 or 32
+ranks, such as TP 1 x CP 8, TP 2 x CP 4 or TP 4 x CP 2, the heads and the experts split over the
+TP x CP group, block reuse disabled; TP above 1 without speculative decoding or with DSpark, TP 1
+with DFlash2; functional only, as the engine's Helix support runs it), with the TRTLLM attention
+backend, an FP8 latent KV cache
 (``kv_cache_config.dtype='fp8'``) or the checkpoint's BF16 latents (``auto``: the checkpoint declares no
 KV-cache scheme), FP8 index keys, a position-free DSA indexer (``dsa_config``
 ``index_rope_dim`` 0) on the GVR / CUDA radix Top-K (no ``use_cute_dsl_topk``), an FP32 KDA recurrent
@@ -47,8 +49,11 @@ take the layouts, server roles, MoE backends and draft lengths of ``_SPECIALIZED
 else; a context server keeps just the drafter history (``context_kv_only``). Their drafter
 history lives in the unified draft cache of KV cache manager V2. The server role is the
 one the runtime publishes for the server's ranks (:func:`server_role`); the targets read the same
-role at construction. ``dep16`` also takes a static expert placement (``moe_config.load_balancer``);
-``tep8`` and ``helix8`` take none.
+role at construction. ``dep16`` also takes a static expert placement (``moe_config.load_balancer``)
+on either role, and on a generation server adaptive EPLB (mode ``adaptive``; a context server
+refuses it: adaptive EPLB applies to generation servers only); ``tep8`` and ``helix8`` take none.
+Adaptive EPLB, and for the export the MEGAMOE_CUTEDSL routed experts, are the sm_107 dep16 target's alone: a
+deployment on another GPU that asks for either is refused saying so (:func:`_rubin_dep16_only_mismatch`).
 
 ``kimi_k31_pro_nvfp4__sm_10x__default`` takes the export on sm_103, and on sm_107 the deployments
 the specialized targets refuse, on its validated cells only (``_NVFP4_DEFAULT_CELLS``): TP8 with MoE
@@ -534,11 +539,18 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
     backbone = dspark_backbone_config(raw)
     heads, kv_heads = backbone["num_attention_heads"], backbone["num_key_value_heads"]
     if mapping.has_cp_helix():
+        # The query heads split over the TP ranks and each TP rank's share again over its CP group, whose ranks
+        # each hold some pages of the context; a TP rank reads its own KV heads out of the context rows.
         ranks = mapping.tp_size * mapping.cp_size
         if heads % ranks:
             return (
                 f"{_layout_facts(mapping)}: the DSpark drafter shards its {heads} query heads over the {ranks} "
                 "Helix ranks (tp x cp), which must divide them"
+            )
+        if kv_heads % mapping.tp_size:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter splits its {kv_heads} KV heads over the "
+                f"{mapping.tp_size} TP ranks of the Helix layout, which must divide them"
             )
     elif not mapping.enable_attention_dp and (
         heads % mapping.tp_size or kv_heads % mapping.tp_size
@@ -607,10 +619,21 @@ def _dspark_ring_mismatch(llm_args: TorchLlmArgs, spec_config, mapping) -> Optio
 
 
 def _draft_heads_mismatch(spec_config, mapping) -> Optional[str]:
-    """Why the DFlash2 drafter's attention heads do not split over the Helix ranks, or None: no
-    Helix, or a drafter config.json that is not a local file yet (a hub drafter before download)."""
+    """Why the DFlash2 drafter does not run on the Helix layout, or None: no Helix, or attention heads
+    that split over the Helix ranks (a drafter config.json that is not a local file yet, a hub
+    drafter before download, is checked once it is).
+
+    The drafter keeps one context latent per token, which it shards by page over every rank of the
+    layout, and the unified draft cache holds a drafter's pages on the target's CP groups: the two
+    agree at TP 1 only. DSpark takes Helix with TP above 1 (:func:`_dspark_mismatch`)."""
     if not mapping.has_cp_helix():
         return None
+    if mapping.tp_size != 1:
+        return (
+            f"{_layout_facts(mapping)}: the DFlash2 drafter shards its context latents by page over "
+            "every rank of the layout, which the target's Helix CP groups hold at TP 1 only; run "
+            "Helix with DFlash2 at tp_size 1, or draft with DSpark"
+        )
     heads = (_draft_checkpoint_config(spec_config) or {}).get("num_attention_heads")
     ranks = mapping.tp_size * mapping.cp_size
     if isinstance(heads, int) and heads % ranks:
@@ -717,10 +740,8 @@ def _mapping_mismatch(mapping) -> Optional[str]:
             f"the Kimi K3.1 target has no pipeline parallelism "
             f"(pp={mapping.pp_size}, cp={mapping.cp_size})"
         )
-    if mapping.cp_size > 1 and (
-        not mapping.has_cp_helix() or mapping.tp_size != 1 or mapping.enable_attention_dp
-    ):
-        return "Kimi K3.1 Helix requires TP1 without attention DP"
+    if mapping.cp_size > 1 and (not mapping.has_cp_helix() or mapping.enable_attention_dp):
+        return "Kimi K3.1 context parallelism is Helix (cp_type HELIX) without attention DP"
     tp = mapping.tp_size * mapping.cp_size
     moe_tp, moe_ep = _moe_split(mapping)
     if mapping.enable_attention_dp:
@@ -729,6 +750,12 @@ def _mapping_mismatch(mapping) -> Optional[str]:
         if moe_tp != 1:
             return f"attention DP runs the experts EP-only, got moe_tp={moe_tp}"
     elif tp not in _ATTENTION_TP_SIZES:
+        if mapping.cp_size > 1:
+            return (
+                f"Helix TP {mapping.tp_size} x CP {mapping.cp_size}: the target splits the heads over the "
+                f"tp x cp ranks, and runs {_ATTENTION_TP_SIZES} of them (divisors of the {_NUM_HEADS} heads "
+                "with an even drafter MLP)"
+            )
         return (
             f"attention TP {tp} without attention DP: the target runs {_ATTENTION_TP_SIZES} "
             f"(divisors of the {_NUM_HEADS} heads with an even drafter MLP)"
@@ -1076,9 +1103,13 @@ def _engine_settings_mismatch(
     llm_args: TorchLlmArgs,
     targets: str = "the specialized targets",
     placement_checked: bool = False,
+    *,
+    admit_adaptive_eplb: bool = False,
 ) -> Optional[str]:
     """Why the engine settings rule the sm_107 targets out, or None. ``targets`` names the targets
-    the reason is about; ``placement_checked``: the caller has ruled on ``moe_config.load_balancer``."""
+    the reason is about; ``placement_checked``: the caller has ruled on ``moe_config.load_balancer``.
+    With ``admit_adaptive_eplb`` (routed experts on MegaMoE that register with the engine's balancer) a load
+    balancer of mode ``adaptive`` is admitted: :func:`_adaptive_eplb_mismatch`."""
     if str(llm_args.prefill_cuda_graph_backend.value) != "disabled":
         return (
             f"prefill_cuda_graph_backend {str(llm_args.prefill_cuda_graph_backend.value)!r}: "
@@ -1087,8 +1118,12 @@ def _engine_settings_mismatch(
         )
     if llm_args.torch_compile_config is not None:
         return f"{targets}' kernels are not torch ops: no torch_compile_config"
-    if llm_args.moe_config.load_balancer is not None and not placement_checked:
-        return f"{targets} have a static expert partition: no MoE load balancer"
+    balancer = llm_args.moe_config.load_balancer
+    if balancer is not None and not placement_checked:
+        if not admit_adaptive_eplb:
+            return f"{targets} have a static expert partition: no MoE load balancer"
+        if (mismatch := _adaptive_eplb_mismatch(llm_args, targets)) is not None:
+            return mismatch
     kv = llm_args.kv_cache_config
     if kv.use_kv_cache_manager_v2 is False:
         return f"{targets} keep the index keys and the drafter history in KV-V2"
@@ -1118,13 +1153,86 @@ def _engine_settings_mismatch(
     return None
 
 
-def _specialized_engine_mismatch(
-    llm_args: TorchLlmArgs, spec_config, text, layout: str
+def _adaptive_eplb_mismatch(llm_args: TorchLlmArgs, targets: str) -> Optional[str]:
+    """Why ``moe_config.load_balancer`` is not an adaptive EPLB the MegaMoE routed experts take, or None: mode
+    ``adaptive`` (the balancer the MegaMoE dispatch router maps and counts for), with the MoE EP split set by the
+    arguments (the engine creates the balancer over ``moe_expert_parallel_size``; the auto split has no MoE EP)."""
+    balancer = llm_args.moe_config.load_balancer
+    mode = getattr(balancer, "mode", "standard")
+    if mode != "adaptive":
+        return (
+            f"moe_config.load_balancer mode {mode!r}: {targets} take adaptive EPLB only (mode 'adaptive'), "
+            "no static, online or per-layer dynamic EPLB"
+        )
+    if llm_args.moe_expert_parallel_size is None:
+        return (
+            f"adaptive EPLB on {targets}: set moe_expert_parallel_size to the world size (the engine creates "
+            "the balancer over the MoE EP group)"
+        )
+    return None
+
+
+# Adaptive EPLB and the MegaMoE routed experts of Kimi K3.1: the sm_107 dep16 target launches MegaMoE itself and
+# registers its MoE layers with the engine's balancer; no other target does either (_rubin_dep16_only_mismatch).
+_ADAPTIVE_EPLB_ON_RUBIN_DEP16 = (
+    "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only: the ModelOpt NVFP4 export on the "
+    "sm_107 dep16 generation (or aggregated) server, whose routed experts run MEGAMOE_CUTEDSL"
+)
+
+
+def _rubin_dep16_only_mismatch(
+    llm_args: TorchLlmArgs, compute_capability: Tuple[int, int], *, nvfp4: bool
 ) -> Optional[str]:
-    """Why the engine settings rule the specialized target of ``layout`` out, or None."""
-    if layout == "dep16":
+    """Why a deployment off sm_107 asks for what only the sm_107 dep16 target runs, or None: adaptive EPLB
+    (``moe_config.load_balancer`` mode ``adaptive``) on any checkpoint, and for the NVFP4 export (``nvfp4``) the
+    MEGAMOE_CUTEDSL routed experts. The Blackwell targets run their routed experts on their own backends (CUTEDSL
+    for the NVFP4 export, TRTLLM for the MXFP4 checkpoint) without an adaptive balancer."""
+    if compute_capability == _RUBIN:
+        return None
+    gpu = f"sm_{compute_capability[0]}{compute_capability[1]}"
+    moe = llm_args.moe_config
+    if getattr(moe.load_balancer, "mode", None) == "adaptive":
+        return (
+            f"moe_config.load_balancer mode 'adaptive' on {gpu}: {_ADAPTIVE_EPLB_ON_RUBIN_DEP16}; on {gpu} "
+            "drop the adaptive load balancer"
+        )
+    if nvfp4 and str(moe.backend).upper() == "MEGAMOE_CUTEDSL":
+        return (
+            f"moe_config.backend MEGAMOE_CUTEDSL on {gpu}: the Kimi K3.1 MegaMoE routed experts run on the "
+            f"sm_107 dep16 target only ({_ADAPTIVE_EPLB_ON_RUBIN_DEP16}); on {gpu} leave moe_config.backend unset "
+            "(the NVFP4 default target runs CUTEDSL)"
+        )
+    return None
+
+
+_ADAPTIVE_GENERATION_ONLY = (
+    "adaptive EPLB applies to generation servers only (moe_config.load_balancer mode 'adaptive' replicates hot "
+    "experts for the decode steps): a dep16 context server takes a static expert placement (mode 'standard') or "
+    "no load balancer"
+)
+
+
+def _specialized_engine_mismatch(
+    llm_args: TorchLlmArgs, spec_config, text, layout: str, *, admit_adaptive_eplb: bool = False
+) -> Optional[str]:
+    """Why the engine settings rule the specialized target of ``layout`` out, or None.
+
+    ``dep16`` rules on ``moe_config.load_balancer`` by its mode. ``adaptive``: a generation server
+    (``admit_adaptive_eplb``) goes to the settings check, which admits it (:func:`_adaptive_eplb_mismatch`);
+    any other server refuses it (``_ADAPTIVE_GENERATION_ONLY``; ``_specialized_decision`` already refuses a dep16
+    context server so, before its backend check). Every other mode goes to the static placement
+    check, whatever the role. Without a balancer nothing changes."""
+    balancer = llm_args.moe_config.load_balancer
+    adaptive = getattr(balancer, "mode", "standard") == "adaptive"
+    if layout == "dep16" and adaptive:
+        if admit_adaptive_eplb:
+            return _draft_schedule_mismatch(spec_config) or _engine_settings_mismatch(
+                llm_args, admit_adaptive_eplb=True
+            )
+        placement = _ADAPTIVE_GENERATION_ONLY
+    elif layout == "dep16":
         placement = _dep16_placement_mismatch(llm_args, text)
-    elif llm_args.moe_config.load_balancer is not None:
+    elif balancer is not None:
         placement = (
             f"{layout} has a static expert partition: no MoE load balancer (dep16 takes a static "
             "expert placement)"
@@ -1207,6 +1315,12 @@ def _specialized_decision(
         return None, (
             f"max_draft_len {draft_len}: a {layout} {role} server runs one of {draft_lens}{why}"
         )
+    # Adaptive EPLB balances generation servers only. A dep16 context server refuses it by name
+    # before the MoE backend check: the backend adaptive EPLB runs on is not the one this server
+    # runs, so the backend refusal would not say why.
+    adaptive = getattr(llm_args.moe_config.load_balancer, "mode", None) == "adaptive"
+    if layout == "dep16" and role != "generation" and adaptive:
+        return None, _ADAPTIVE_GENERATION_ONLY
     if str(llm_args.moe_config.backend).upper() != backend:
         return None, (
             f"moe_config.backend {llm_args.moe_config.backend}: a {layout} {role} server runs "
@@ -1217,7 +1331,14 @@ def _specialized_decision(
             None,
             f"{layout} requires MNNVL MoE collectives, got allreduce_strategy={llm_args.allreduce_strategy}",
         )
-    if (mismatch := _specialized_engine_mismatch(llm_args, spec_config, text, layout)) is not None:
+    # A dep16 generation (or aggregated) server runs its decode steps on MegaMoE, whose dispatch router maps and
+    # counts an adaptive balancer's routes (``kimi_k31_pro_nvfp4__sm_107__dep16/adaptive_eplb.py``).
+    admit_adaptive = layout == "dep16" and role == "generation"
+    if (
+        mismatch := _specialized_engine_mismatch(
+            llm_args, spec_config, text, layout, admit_adaptive_eplb=admit_adaptive
+        )
+    ) is not None:
         return None, mismatch
     if mapping.enable_attention_dp and llm_args.enable_lm_head_tp_in_adp:
         return None, _LM_HEAD_TP_IN_ADP
@@ -1358,6 +1479,10 @@ def _modelopt_target(
     """The target of a deployment of the ModelOpt NVFP4 export by layout: on sm_107 a specialized
     target first (``dep16``, ``helix8`` or ``tep8``), else ``default``, or ``NoTarget``;
     :func:`route` returns its class."""
+    if (
+        mismatch := _rubin_dep16_only_mismatch(llm_args, compute_capability, nvfp4=True)
+    ) is not None:
+        raise NoTarget(mismatch)
     if compute_capability in _NOT_VALIDATED:
         raise NoTarget(_NOT_VALIDATED[compute_capability])
     if compute_capability not in _COMPUTE_CAPABILITIES:
@@ -1418,6 +1543,10 @@ def route(
         method = "DSpark" if spec.spec_dec_mode.is_dspark() else "DFlash2"
         raise NoTarget(f"Kimi K3.1 {method} verification does not support watermark_config")
 
+    if (
+        mismatch := _rubin_dep16_only_mismatch(llm_args, compute_capability, nvfp4=False)
+    ) is not None:
+        raise NoTarget(mismatch)
     mxfp4 = mxfp4_experts(pretrained_config)
     nvfp4 = None
     if routes_to_nvfp4_targets(

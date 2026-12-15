@@ -591,6 +591,7 @@ class CrashingValidationPipeline(CountingPipeline):
 
     def validate_input(self, state, name, value):
         if value == 13:
+            # pyrefly: ignore [missing-attribute]
             value.strip()  # AttributeError: an int has none
 
 

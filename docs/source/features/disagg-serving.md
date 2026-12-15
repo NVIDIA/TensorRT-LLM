@@ -204,7 +204,15 @@ The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) r
 
 By default, only writes with at least 1024 descriptors averaging at most 16 KiB use the bounce buffer, so head-matched layouts (MLA, symmetric TP) stay on standard NIXL. To change this, set `agent_bounce_params`: lower `min_descriptor_count` (`0` means no minimum) or raise `max_average_descriptor_size` (for example `4MB`). Setting `max_average_descriptor_size: 0` stops this worker from sending through the bounce buffer; it still allocates the buffer and still receives bounced writes from peers. To turn the feature off entirely, set `kv_cache_bounce_size_mb: 0`.
 
-The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, or the two sides run releases with different bounce protocols, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+
+A worker scatters bounced data only into the GPU memory it registered for KV cache transfer. A bounce message that asks a worker to receive data must carry the worker's receive token. The token is a random value the worker publishes in its transfer-agent metadata, next to the NIXL metadata that already lets a peer write that memory. Every reply must carry the random token of the request it answers. The tokens need no configuration.
+
+Security notes:
+
+- Set `internal_request_auth_key` when untrusted parties can connect to the workers. The rank-0 worker of each instance serves its transfer-agent metadata, receive token included, to every peer that passes the rank-info exchange, which without the key is anyone who can connect to it.
+- Nothing is encrypted, so neither the key nor the tokens protect against a party that can observe the traffic.
+- A holder of a worker's receive token can claim a request id at that worker before another sender uses it, so that sender's request is dropped as a duplicate and fails. While the worker has not registered a sender's current metadata (generation workers usually never load it), the holder can also intercept or forge the replies addressed to that sender.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
 
@@ -509,6 +517,45 @@ safely replay or cancel the paired transfer. Context-first context requests and
 requests that bypass the handoff retain the configured retry policy. With
 remote-tail replay disabled, ordinary disaggregated requests retain their
 configured retry policy, including the transient TCP retry budget.
+
+### Video fast seek
+
+`trtllm-serve` decodes a video in order unless the server sets
+`--media_io_kwargs '{"video": {"enable_fast_seek": true}}'`. For some streams a
+seek returns other pixels than an in-order decode, so a server keys the KV
+cache and the encoder outputs it computes from frames decoded through fast seek
+apart from those of an in-order decode.
+
+Enable fast seek only for trusted inputs: a crafted file can make each seek
+decode most of the file again.
+
+With `schedule_style: generation_first`, the generation server decodes the
+video itself and stores the KV it receives from the context server under its
+own key. The context and generation servers of such a deployment must decode
+videos alike:
+
+- the same `enable_fast_seek`,
+- the same `OPENCV_FFMPEG_CAPTURE_OPTIONS` (a server where it is not empty
+  never seeks),
+- one OpenCV build (a seek needs the FFmpeg backend and `CAP_PROP_PTS`).
+
+Otherwise a repeated request for a video can reuse KV that a context server
+computed from other frames. To change the setting, restart the context servers
+first and the generation servers last: a generation server that ran while the
+two roles differed can keep that KV until it restarts. Until then, a request
+for a video can be answered from either decode.
+
+Matching settings do not cover an error on one server. A server that cannot
+read a video's index, or whose seek fails, decodes that video in order while
+the other server can still seek, and a repeated request for that video can
+then reuse KV from the other decode. The handoff does not compare how the two
+servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
+deployment that cannot accept this.
+
+Servers started with `--grpc` and the servers that
+`trtllm-serve disaggregated_mpi_worker` launches do not apply
+`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
+every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
 
