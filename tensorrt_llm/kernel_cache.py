@@ -65,6 +65,7 @@ import threading
 import time
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 #: Names the directory of the kernel cache.
 KERNEL_CACHE_DIR_ENV = "TRTLLM_KERNEL_CACHE_DIR"
@@ -855,35 +856,58 @@ def _file_usage(path: Path, loaded_at: int | None) -> tuple[os.stat_result, bool
     return info, loaded, loaded and info.st_atime_ns > info.st_mtime_ns
 
 
+def _read_file(src: Path, deadline: float, out: BinaryIO | None = None) -> tuple[str, int]:
+    """Read ``src``, writing it to ``out`` if given.
+
+    Returns:
+        The sha256 and the size of what was read.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    with open(src, "rb") as fin:
+        while chunk := fin.read(_CHUNK):
+            digest.update(chunk)
+            if out is not None:
+                out.write(chunk)
+            size += len(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError("ran out of time")
+    return digest.hexdigest(), size
+
+
 def _store_object(src: Path, objects: Path, deadline: float) -> list:
     """Copy ``src`` into ``objects`` under its sha256, unless an object has its contents.
+
+    ``src`` is hashed before anything is written, so a file that the pool has costs no write. The
+    copy is written next to the object, which spreads the files that the jobs storing at the same
+    time create over the subdirectories of ``objects``.
 
     Returns:
         The file's entry in a record, ``[size, sha256, mtime_ns, mode]``.
     """
     info = os.stat(src)
-    incoming = objects / f".incoming-{socket.gethostname()}-{os.getpid()}-{threading.get_ident()}"
-    digest = hashlib.sha256()
-    size = 0
+    sha256, size = _read_file(src, deadline)
+    final = objects / sha256[:2] / sha256
+    if final.exists():
+        # A newer mtime keeps prune_pool from removing the object before the record names it.
+        os.utime(final)
+        return [size, sha256, info.st_mtime_ns, stat.S_IMODE(info.st_mode)]
+    final.parent.mkdir(mode=0o755, exist_ok=True)
+    incoming = final.with_name(
+        f".incoming-{socket.gethostname()}-{os.getpid()}-{threading.get_ident()}"
+    )
+    renamed = False
     try:
-        with open(src, "rb") as fin, open(incoming, "wb") as fout:
-            while chunk := fin.read(_CHUNK):
-                digest.update(chunk)
-                fout.write(chunk)
-                size += len(chunk)
-                if time.monotonic() > deadline:
-                    raise TimeoutError("ran out of time")
-        sha256 = digest.hexdigest()
-        final = objects / sha256[:2] / sha256
-        if final.exists():
-            # A newer mtime keeps prune_pool from removing the object before the record names it.
-            os.utime(final)
-        else:
-            final.parent.mkdir(mode=0o755, exist_ok=True)
-            os.chmod(incoming, 0o444)
-            os.rename(incoming, final)
+        with open(incoming, "wb") as fout:
+            copied = _read_file(src, deadline, fout)
+        if copied != (sha256, size):
+            raise StoreError(f"{src} changed while it was stored")
+        os.chmod(incoming, 0o444)
+        os.rename(incoming, final)
+        renamed = True
     finally:
-        incoming.unlink(missing_ok=True)
+        if not renamed:
+            incoming.unlink(missing_ok=True)
     return [size, sha256, info.st_mtime_ns, stat.S_IMODE(info.st_mode)]
 
 
