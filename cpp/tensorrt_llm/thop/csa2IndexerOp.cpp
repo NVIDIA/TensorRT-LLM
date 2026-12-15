@@ -88,13 +88,28 @@ void csa2BlockSelectSm103(at::Tensor const& logits, at::Tensor const& maxima, at
 
     c10::cuda::CUDAGuard const guard(device);
     TORCH_CHECK(csa2::isSupported(), "CSA2 BlockSelect requires SM103 and an sm_103a build");
-    auto const* validPages = reinterpret_cast<uint8_t const*>(valid.data_ptr<bool>());
-    csa2::BlockSelectParams const params{logits.data_ptr<float>(), maxima.data_ptr<float>(), validPages,
-        visible.data_ptr<int32_t>(), output.data_ptr<int32_t>(), published ? published->data_ptr<int32_t>() : nullptr,
-        sparseIds ? sparseIds->data_ptr<int32_t>() : nullptr,
-        sparseCounts ? sparseCounts->data_ptr<int32_t>() : nullptr, logits.stride(0), maxima.stride(0), valid.stride(0),
-        output.stride(0), published ? published->stride(0) : 0, sparseIds ? sparseIds->stride(0) : 0,
-        static_cast<int32_t>(rows), static_cast<int32_t>(width), static_cast<int32_t>(pubWidth), enablePdl};
+    csa2::BlockSelectParams params{};
+    params.logits = logits.data_ptr<float>();
+    params.maxima = maxima.data_ptr<float>();
+    params.valid = static_cast<uint8_t const*>(valid.data_ptr());
+    params.visible = visible.data_ptr<int32_t>();
+    params.output = output.data_ptr<int32_t>();
+    params.logitsStride = logits.stride(0);
+    params.maximaStride = maxima.stride(0);
+    params.validStride = valid.stride(0);
+    params.outputStride = output.stride(0);
+    params.rows = static_cast<int32_t>(rows);
+    params.width = static_cast<int32_t>(width);
+    params.publishedWidth = static_cast<int32_t>(pubWidth);
+    params.enablePdl = enablePdl;
+    if (published)
+    {
+        params.published = published->data_ptr<int32_t>();
+        params.sparseIds = sparseIds->data_ptr<int32_t>();
+        params.sparseCounts = sparseCounts->data_ptr<int32_t>();
+        params.publishedStride = published->stride(0);
+        params.sparseStride = sparseIds->stride(0);
+    }
     csa2::runBlockSelect(params, at::cuda::getCurrentCUDAStream(device.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

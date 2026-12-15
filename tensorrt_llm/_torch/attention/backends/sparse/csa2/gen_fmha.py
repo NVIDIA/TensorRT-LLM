@@ -65,7 +65,7 @@ def gen_sparse_attention(
     base, _ = staging_bank(metadata)
     # BMM1's second entry is Q dequant x KV dequant x softmax scale x log2(e); BMM2 is the KV dequant.
     # With PDL the core waits for staging before reading its outputs. Large native StageCD grids
-    # release this dependent after the staging work of each CTA.
+    # release this dependent when the staging CTAs exit.
     sparse_mla_attention_gb300(
         q8,
         base,

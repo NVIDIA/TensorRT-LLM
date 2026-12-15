@@ -10,7 +10,7 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
-from .sm103_support import sm103_indexer_supported
+from .sm103_support import _resolve_device_index, sm103_indexer_supported
 
 #: First-level keys a CTA holds: a row's 32-position blocks, or its 128-position blocks above that.
 MAX_KEYS = 8192
@@ -22,6 +22,28 @@ _PACKED = 4
 _BINS = 256
 _COARSE = 128
 _PAGE = 64
+
+# SM103 launch bands. The mid-batch publication uses the short 512-thread tile.
+_SM103_MID_ROWS = range(64, 257)
+_SM103_HIGH_MIN_ROWS = 512
+_SM103_SHORT_PUBLISH_WIDTH = 8 * 512 * 32
+_SM103_SHORT_FULL_WIDTH = 8 * 256 * 32
+_SM103_AT_LOAD: dict[int, bool] = {}
+
+
+def sm103_block_select_available(device: torch.device | None, *, at_load: bool = False) -> bool:
+    """Look up SM103 BlockSelect availability, or fix it during model loading."""
+    index = _resolve_device_index(device)
+    if index is None:
+        return False
+    if index in _SM103_AT_LOAD:
+        return _SM103_AT_LOAD[index]
+    enabled = hasattr(torch.ops.trtllm, "csa2_block_select_sm103") and sm103_indexer_supported(
+        index
+    )
+    if at_load:
+        _SM103_AT_LOAD[index] = enabled
+    return enabled
 
 
 def block_select_threads(publish: bool) -> int:
@@ -44,7 +66,7 @@ def _first_tiers(width: int, threads: int) -> tuple[int, ...]:
 
 
 def block_select_supported(width: int, top_k: int, publish_k: int = 0) -> bool:
-    """Whether ``block_select_`` serves rows of ``width`` logits columns."""
+    """Whether the CuTe BlockSelect serves rows of ``width`` logits columns."""
     return (
         0 < width <= MAX_KEYS * _COARSE
         and (top_k == 512 or (top_k == 256 and publish_k == 0))
@@ -58,19 +80,24 @@ def block_select_supported(width: int, top_k: int, publish_k: int = 0) -> bool:
 def sm103_block_select_supported(
     rows: int, width: int, top_k: int, publish_k: int, device: torch.device | None = None
 ) -> bool:
-    # Use the short first-level tile for mid-batch publications. Wider rows benchmark faster in CuTe.
+    """Whether SM103 BlockSelect serves this shape on the logit tensor's CUDA ``device``."""
+    mid_width = _SM103_SHORT_PUBLISH_WIDTH if publish_k else _SM103_SHORT_FULL_WIDTH
+    large_batch = rows >= _SM103_HIGH_MIN_ROWS
+    if publish_k == 0 and width > mid_width:
+        large_batch = (large_batch or rows == _SM103_MID_ROWS[-1]) and not block_select_supported(
+            width, top_k
+        )
     return (
         0 < width <= MAX_KEYS * _COARSE
         and top_k == 512
         and publish_k in (0, 2048)
-        and (rows >= 512 or (64 <= rows <= 256 and (publish_k == 0 or width <= 131072)))
-        and hasattr(torch.ops.trtllm, "csa2_block_select_sm103")
-        and sm103_indexer_supported(device)
+        and (large_batch or (rows in _SM103_MID_ROWS and width <= mid_width))
+        and sm103_block_select_available(device)
     )
 
 
 def block_select_backend(
-    rows: int, width: int, top_k: int, publish_k: int, device: torch.device
+    rows: int, width: int, top_k: int, publish_k: int, device: torch.device | None
 ) -> Literal["sm103", "cute"] | None:
     """Select the implementation used by both dispatch and shape validation."""
     if sm103_block_select_supported(rows, width, top_k, publish_k, device):

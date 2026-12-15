@@ -815,15 +815,29 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
         )
         assert drift <= max(1.25 * cubin_drift, 2e-2), (layer_idx, drift, cubin_drift)
 
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
+
     # A captured step replays what an eager step of the same inputs computes.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     metadata = _large_decode_step(manager, requests, cached, cuda_graph=True)
     for _ in range(2):
         _forward(layers, metadata, hidden)
     cores.clear()
+    stage = torch.ops.trtllm.csa2_stage_dequant_sm103
+    launches = []
+
+    def record_stage(*args, **kwargs):
+        launches.append((kwargs["early_trigger"], kwargs["pdl_wait"]))
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_stage_dequant_sm103", record_stage)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = _forward(layers, metadata, hidden)
     assert len(cores) == sum(GEN_FMHA_LAYERS)
+    if torch.ops.trtllm.csa2_indexer_sm103_supported():
+        assert launches and all(flags == (False, True) for flags in launches)
     for _ in range(2):
         hidden.normal_()
         graph.replay()

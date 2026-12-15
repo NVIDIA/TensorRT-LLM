@@ -31,7 +31,7 @@ namespace
 
 constexpr int kBins = 256;
 constexpr int kFirstKeys = 8192;
-constexpr uint32_t kPin = 0xFFFFFFFFu;
+constexpr uint32_t kPin = 0xFFFFFFFFU;
 
 struct Selection
 {
@@ -68,11 +68,11 @@ __device__ __forceinline__ uint32_t orderedKey(float value)
 {
     // Reserve zero for absent entries. Normalize both signs of zero for index-order ties.
     uint32_t bits = __float_as_uint(value);
-    if (bits == 0x80000000u)
+    if (bits == 0x80000000U)
     {
         bits = 0;
     }
-    return bits ^ ((bits >> 31) != 0 ? 0xFFFFFFFFu : 0x80000000u);
+    return bits ^ ((bits >> 31) != 0 ? 0xFFFFFFFFU : 0x80000000U);
 }
 
 __device__ __forceinline__ float maxScore(float a, float b)
@@ -89,7 +89,7 @@ __device__ __forceinline__ int warpInclusive(int value)
 #pragma unroll
     for (int delta = 1; delta < 32; delta *= 2)
     {
-        int const prev = __shfl_up_sync(0xFFFFFFFFu, value, delta);
+        int const prev = __shfl_up_sync(0xFFFFFFFFU, value, delta);
         if (lane >= delta)
         {
             value += prev;
@@ -120,6 +120,7 @@ __device__ __forceinline__ int blockExclusive(int value, int* warpSums, int* tot
     }
     if (total != nullptr)
     {
+        // The fallback selection can reuse warpSums once every warp has read it.
         __syncthreads();
         *total = sum;
     }
@@ -148,9 +149,9 @@ __device__ __forceinline__ Selection select(uint32_t const (&keys)[kPer], int k,
             ++localCount;
         }
     }
-    low = __reduce_min_sync(0xFFFFFFFFu, low);
-    high = __reduce_max_sync(0xFFFFFFFFu, high);
-    localCount = __reduce_add_sync(0xFFFFFFFFu, localCount);
+    low = __reduce_min_sync(0xFFFFFFFFU, low);
+    high = __reduce_max_sync(0xFFFFFFFFU, high);
+    localCount = __reduce_add_sync(0xFFFFFFFFU, localCount);
     if (lane == 0)
     {
         sm.warpSums[warp] = localCount;
@@ -169,9 +170,9 @@ __device__ __forceinline__ Selection select(uint32_t const (&keys)[kPer], int k,
         uint32_t const warpLow = lane < kWarps ? sm.warpMin[lane] : kPin;
         uint32_t const warpHigh = lane < kWarps ? sm.warpMax[lane] : 0;
         int const warpCount = lane < kWarps ? sm.warpSums[lane] : 0;
-        low = __reduce_min_sync(0xFFFFFFFFu, warpLow);
-        high = __reduce_max_sync(0xFFFFFFFFu, warpHigh);
-        int const count = __reduce_add_sync(0xFFFFFFFFu, warpCount);
+        low = __reduce_min_sync(0xFFFFFFFFU, warpLow);
+        high = __reduce_max_sync(0xFFFFFFFFU, warpHigh);
+        int const count = __reduce_add_sync(0xFFFFFFFFU, warpCount);
         if (lane == 0)
         {
             sm.minKey = low;
@@ -195,7 +196,7 @@ __device__ __forceinline__ Selection select(uint32_t const (&keys)[kPer], int k,
     // Skip bytes common to every live key. The last differing byte is
     // refined through the least significant byte for exact cutoff ties.
     int shift = (31 - __clz(low ^ high)) & ~7;
-    uint32_t mask = 0xFFFFFF00u << shift;
+    uint32_t mask = 0xFFFFFF00U << shift;
     uint32_t prefix = low & mask;
     int need = k;
     for (int pass = 0; shift >= 0; shift -= 8, ++pass)
@@ -209,7 +210,7 @@ __device__ __forceinline__ Selection select(uint32_t const (&keys)[kPer], int k,
             {
                 uint32_t const key = keys[i];
                 bool const live = key != 0;
-                uint32_t const active = __ballot_sync(0xFFFFFFFFu, live);
+                uint32_t const active = __ballot_sync(0xFFFFFFFFU, live);
                 if (live)
                 {
                     int const digit = (key >> shift) & 255;
@@ -278,7 +279,7 @@ __device__ __forceinline__ Selection select(uint32_t const (&keys)[kPer], int k,
         }
         __syncthreads();
         prefix |= static_cast<uint32_t>(sm.digit) << shift;
-        mask |= 255u << shift;
+        mask |= 255U << shift;
         need = sm.need;
         if (shift != 0 && sm.takeBin && prefix != 0)
         {
@@ -344,7 +345,7 @@ __device__ __forceinline__ void loadMaxima(Row const& row, int first, uint32_t (
         int const b = first + i;
         if (b < row.blocks32)
         {
-            uint32_t key = b == row.pin32 ? kPin : (__ldg(row.valid + b / 2) ? orderedKey(maxima[i]) : 0);
+            uint32_t const key = b == row.pin32 ? kPin : (__ldg(row.valid + b / 2) ? orderedKey(maxima[i]) : 0);
             keys[i] = key >= floor ? key : 0;
         }
     }
@@ -461,7 +462,7 @@ __device__ __forceinline__ Selection selectBlocks8(Row const& row, Selection fir
             for (int j = 0; j < 4; ++j)
             {
                 int const b = 4 * b32 + j;
-                uint32_t key = b == row.pin8 ? kPin : (8 * b < row.visible && backed ? blockKey(row, b) : 0);
+                uint32_t const key = b == row.pin8 ? kPin : (8 * b < row.visible && backed ? blockKey(row, b) : 0);
                 keys[4 * i + j] = key >= first.floor ? key : 0;
             }
         }
@@ -670,7 +671,7 @@ __global__ __launch_bounds__(kThreads, kNarrow && !kPublish ? 4 : 2) void blockS
 #endif
 }
 
-// The short first-level register tile has its own launch bounds and code image.
+// Use the short first-level tile where it covers the width. It admits four CTAs per SM without publication.
 template <int kThreads, bool kPublish>
 void launchBlockSelect(BlockSelectParams const& params, cudaStream_t stream)
 {

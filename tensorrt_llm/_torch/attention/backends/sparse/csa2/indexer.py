@@ -1821,7 +1821,7 @@ class CSA2Indexer(Indexer):
         return True
 
     def _block_select_applies(
-        self, metadata, decode_count, prior, publish, publication, device
+        self, metadata, decode_count, prior, publish, publication, device: torch.device
     ) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
@@ -1869,6 +1869,7 @@ class CSA2Indexer(Indexer):
             metadata, decode_count, prior, publish, publication, q_data.device
         ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
+            # Buffers isolates arenas by the worker's active CUDA device.
             block_max = get_memory_buffers().get_buffer(
                 [decode_count, aligned // 32],
                 torch.float32,
