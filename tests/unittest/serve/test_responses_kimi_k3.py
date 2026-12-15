@@ -770,9 +770,13 @@ class TestExtensionHooksDirectly:
         prepared = self.extension.prepare_responses_history(messages)
 
         # Segments are joined within a run only: the late one stays after the
-        # user turn, a run of its own, and still binds to its call by id (the
-        # renderer binds a run to the most recent assistant message's calls).
-        assert prepared == messages
+        # user turn (not merged into the first run) and becomes a user note
+        # because call `a`'s positional slot was already consumed in run 1.
+        assert prepared[:4] == messages[:4]
+        assert len(prepared) == 5
+        assert prepared[4]["role"] == "user"
+        assert "'a'" in prepared[4]["content"][0]["text"]
+        assert prepared[4]["content"][1] == {"type": "text", "text": "A2"}
 
     @pytest.mark.parametrize(
         "messages",
@@ -870,7 +874,21 @@ class TestExtensionHooksDirectly:
 
         assert prepared == [*messages[:3], _tool("b", ""), _tool("c", "C")]
 
-    def test_delayed_earlier_result_in_same_turn_does_not_insert_empty_placeholder(self) -> None:
+    def test_cross_run_out_of_order_preserves_call_indices_without_swapping(self) -> None:
+        # Calls A, B, C with C arriving first, then a user message, then B:
+        # C must stay at index 3 (after empty A and empty B), and late B is
+        # replayed as a user note instead of swapping with C or overflowing.
+        messages = [_assistant_calls("a", "b", "c"), _tool("c", "C"), USER, _tool("b", "B")]
+
+        prepared = self.extension.prepare_responses_history(messages)
+
+        assert prepared[:5] == [messages[0], _tool("a", ""), _tool("b", ""), _tool("c", "C"), USER]
+        assert len(prepared) == 6
+        assert prepared[5]["role"] == "user"
+        assert "'b'" in prepared[5]["content"][0]["text"]
+        assert prepared[5]["content"][1] == {"type": "text", "text": "B"}
+
+    def test_delayed_earlier_result_alongside_later_call_keeps_exact_indices(self) -> None:
         messages = [
             _assistant_calls("a", "b", "c"),
             _tool("b", "B"),
@@ -881,29 +899,13 @@ class TestExtensionHooksDirectly:
 
         prepared = self.extension.prepare_responses_history(messages)
 
-        assert prepared == messages
+        assert prepared[:5] == [messages[0], _tool("a", ""), _tool("b", "B"), USER, _tool("c", "C")]
+        assert len(prepared) == 6
+        assert prepared[5]["role"] == "user"
+        assert "'a'" in prepared[5]["content"][0]["text"]
+        assert prepared[5]["content"][1] == {"type": "text", "text": "A"}
 
-    def test_delayed_earlier_result_still_fills_genuinely_missing_call(self) -> None:
-        messages = [
-            _assistant_calls("a", "b", "c", "d"),
-            _tool("c", "C"),
-            USER,
-            _tool("a", "A"),
-            _tool("d", "D"),
-        ]
-
-        prepared = self.extension.prepare_responses_history(messages)
-
-        assert prepared == [
-            messages[0],
-            _tool("b", ""),
-            _tool("c", "C"),
-            USER,
-            _tool("a", "A"),
-            _tool("d", "D"),
-        ]
-
-    def test_cross_run_duplicate_result_does_not_overflow_call_indices(self) -> None:
+    def test_cross_run_duplicate_result_preserves_later_call_index(self) -> None:
         messages = [
             _assistant_calls("a", "b", "c"),
             _tool("a", "A1"),
@@ -914,7 +916,34 @@ class TestExtensionHooksDirectly:
 
         prepared = self.extension.prepare_responses_history(messages)
 
-        assert prepared == messages
+        assert prepared[:5] == [
+            messages[0],
+            _tool("a", "A1"),
+            USER,
+            _tool("b", ""),
+            _tool("c", "C"),
+        ]
+        assert len(prepared) == 6
+        assert prepared[5]["role"] == "user"
+        assert "'a'" in prepared[5]["content"][0]["text"]
+        assert prepared[5]["content"][1] == {"type": "text", "text": "A2"}
+
+    def test_duplicate_call_id_placeholder_omits_id_to_preserve_positions(self) -> None:
+        # With calls [a, b, a, c] and results B, C, the placeholder for the
+        # duplicated `a` at index 2 omits tool_call_id so the native encoder
+        # keeps the already-sorted positional order instead of re-sorting both
+        # `a` placeholders before B.
+        messages = [_assistant_calls("a", "b", "a", "c"), _tool("b", "B"), _tool("c", "C")]
+
+        prepared = self.extension.prepare_responses_history(messages)
+
+        assert prepared == [
+            messages[0],
+            _tool("a", ""),
+            _tool("b", "B"),
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
 
     def test_the_note_follows_its_run_so_the_run_still_binds_by_id(self) -> None:
         messages = [
