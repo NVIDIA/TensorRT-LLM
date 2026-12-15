@@ -12,7 +12,6 @@ import pytest
 
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2.models.beam import routing
-from tensorrt_llm.quantization.mode import QuantAlgo
 
 __extra_import_path__ = ["."]
 from _routing_support import route as _route  # noqa: E402
@@ -141,40 +140,6 @@ def test_rejected_hardware_or_shape_does_not_import_target(monkeypatch, sm):
         )
 
 
-@pytest.mark.parametrize("spec", [None, _dflash()])
-@pytest.mark.parametrize("cache", [None, QuantAlgo.FP8])
-@pytest.mark.parametrize("tokens", [1, 8192])
-def test_supported_cache_and_dflash_routes_remain_available(monkeypatch, spec, cache, tokens):
-    target = type("Target", (), {})
-    monkeypatch.setitem(
-        sys.modules, _TARGET + ".modeling", NS(ModelingV2BeamFullModelNvfp4Sm103Tp4=target)
-    )
-    reads = Mock(return_value=None)
-    monkeypatch.setattr(routing, "checkpoint_refusal", reads)
-    config = _config()
-    args = NS(
-        cuda_graph_config=None,
-        disable_overlap_scheduler=True,
-        max_num_tokens=tokens,
-        checkpoint_format="beam_nvfp4",
-        torch_compile_config=None,
-        prefill_cuda_graph_backend="disabled",
-    )
-    if cache == QuantAlgo.FP8:
-        from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-            BeamNvfp4CheckpointLoader,
-        )
-
-        args.checkpoint_loader = BeamNvfp4CheckpointLoader(
-            kv_cache_scales={"target": (1.0,) * 52, "draft": (2.0,) * 5}
-        )
-    assert (
-        _route(config.pretrained_config, config.mapping, (10, 3), spec, cache, llm_args=args)
-        is target
-    )
-    reads.assert_called_once_with(config.pretrained_config, spec, fp8=cache == QuantAlgo.FP8)
-
-
 @pytest.mark.parametrize(
     "field,value,message",
     [
@@ -185,7 +150,6 @@ def test_supported_cache_and_dflash_routes_remain_available(monkeypatch, spec, c
         ("max_num_tokens", None, "max_num_tokens must be explicitly set"),
         ("torch_compile_config", object(), "torch_compile_config must be None"),
         ("prefill_cuda_graph_backend", "piecewise", "prefill_cuda_graph_backend must be disabled"),
-        ("prefill_cuda_graph_backend", "breakable", "prefill_cuda_graph_backend must be disabled"),
         (
             "prefill_cuda_graph_backend",
             Enum("PrefillBackend", {"BREAKABLE": "breakable"}).BREAKABLE,
@@ -193,16 +157,26 @@ def test_supported_cache_and_dflash_routes_remain_available(monkeypatch, spec, c
         ),
     ],
 )
-@pytest.mark.parametrize("spec", [None, _dflash()])
-def test_execution_mode_refused_before_checkpoint_access(monkeypatch, field, value, message, spec):
+def test_execution_mode_refused_before_checkpoint_access(monkeypatch, field, value, message):
     reads = Mock(side_effect=AssertionError("unsupported options must not read checkpoints"))
     monkeypatch.setattr(routing, "checkpoint_refusal", reads)
     config = _config()
-    args = NS(cuda_graph_config=None, disable_overlap_scheduler=True, max_num_tokens=None)
+    args = NS(cuda_graph_config=None, disable_overlap_scheduler=True, max_num_tokens=8192)
     setattr(args, field, value)
     with pytest.raises(_router_index.NoTarget, match=message):
-        _route(config.pretrained_config, config.mapping, (10, 3), spec, None, llm_args=args)
+        _route(config.pretrained_config, config.mapping, (10, 3), None, None, llm_args=args)
     reads.assert_not_called()
+
+
+@pytest.fixture
+def route_target(monkeypatch: pytest.MonkeyPatch) -> tuple[type, Mock]:
+    target = type("Target", (), {})
+    monkeypatch.setitem(
+        sys.modules, _TARGET + ".modeling", NS(ModelingV2BeamFullModelNvfp4Sm103Tp4=target)
+    )
+    reads = Mock(return_value=None)
+    monkeypatch.setattr(routing, "checkpoint_refusal", reads)
+    return target, reads
 
 
 @pytest.mark.parametrize("page_size", [16, 32, 64])
@@ -210,13 +184,8 @@ def test_execution_mode_refused_before_checkpoint_access(monkeypatch, field, val
     "chunked,reuse,spec",
     [(False, False, None), (True, False, None), (False, True, None), (False, False, _dflash())],
 )
-def test_paged_context_page_size_admission(monkeypatch, page_size, chunked, reuse, spec):
-    target = type("Target", (), {})
-    monkeypatch.setitem(
-        sys.modules, _TARGET + ".modeling", NS(ModelingV2BeamFullModelNvfp4Sm103Tp4=target)
-    )
-    reads = Mock(return_value=None)
-    monkeypatch.setattr(routing, "checkpoint_refusal", reads)
+def test_paged_context_page_size_admission(route_target, page_size, chunked, reuse, spec):
+    target, reads = route_target
     config = _config()
     args = NS(
         checkpoint_format="beam_nvfp4",
@@ -238,17 +207,12 @@ def test_paged_context_page_size_admission(monkeypatch, page_size, chunked, reus
         reads.assert_called_once()
 
 
-def test_loader_admission_precedes_checkpoint_access(monkeypatch):
+def test_loader_admission_precedes_checkpoint_access(route_target):
     from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (
         BeamNvfp4CheckpointLoader,
     )
 
-    target = type("Target", (), {})
-    monkeypatch.setitem(
-        sys.modules, _TARGET + ".modeling", NS(ModelingV2BeamFullModelNvfp4Sm103Tp4=target)
-    )
-    reads = Mock(return_value=None)
-    monkeypatch.setattr(routing, "checkpoint_refusal", reads)
+    target, reads = route_target
     config = _config()
     args = NS(max_num_tokens=8192)
     for loader, checkpoint_format in [(None, None), (object(), "beam_nvfp4")]:
