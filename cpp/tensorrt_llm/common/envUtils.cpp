@@ -21,11 +21,19 @@
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/stringUtils.h"
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
+#include <fstream>
+
+#ifndef _WIN32
+#include <pwd.h>
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -80,6 +88,92 @@ bool getBoolEnv(char const* name)
 {
     char const* env = std::getenv(name);
     return env && env[0] == '1' && env[1] == '\0';
+}
+
+namespace
+{
+std::optional<std::string> readNcclConfigValue(std::string const& path, std::string const& name)
+{
+    std::ifstream config{path};
+    std::string line;
+    while (std::getline(config, line))
+    {
+        if (line.empty() || line.front() == '#')
+        {
+            continue;
+        }
+        auto const separator = line.find('=');
+        if (separator != std::string::npos && line.substr(0, separator) == name)
+        {
+            // NCCL uses the first definition, without trimming names or values.
+            return line.substr(separator + 1, 1023);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> getNcclConfigValue(char const* name)
+{
+    if (auto const value = getStrEnv(name))
+    {
+        return value;
+    }
+    auto userConfig = getStrEnv("NCCL_CONF_FILE");
+#ifndef _WIN32
+    if (!userConfig || userConfig->empty())
+    {
+        constexpr size_t kInitialBufferSize = 16384;
+        std::vector<char> buffer(kInitialBufferSize);
+        passwd entry{};
+        passwd* user = nullptr;
+        int error;
+        while ((error = getpwuid_r(getuid(), &entry, buffer.data(), buffer.size(), &user)) == ERANGE)
+        {
+            buffer.resize(buffer.size() * 2);
+        }
+        TLLM_CHECK_WITH_INFO(error == 0, "Cannot resolve NCCL user configuration: getpwuid_r failed (%d)", error);
+        if (user)
+        {
+            userConfig = std::string(user->pw_dir) + "/.nccl.conf";
+        }
+    }
+#endif
+    if (userConfig && !userConfig->empty())
+    {
+        if (auto const value = readNcclConfigValue(*userConfig, name))
+        {
+            return value;
+        }
+    }
+    return readNcclConfigValue("/etc/nccl.conf", name);
+}
+} // namespace
+
+NcclGraphPolicy getEnvNcclGraphPolicy()
+{
+    static auto const policy = []()
+    {
+        auto const value = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or("split");
+        TLLM_CHECK_WITH_INFO(value == "sync" || value == "auto" || value == "split",
+            "TRTLLM_NCCL_GRAPH_POLICY must be 'sync', 'auto' or 'split', got '%s'", value.c_str());
+        auto const result = value == "auto" ? NcclGraphPolicy::kAuto
+            : value == "split"              ? NcclGraphPolicy::kSplit
+                                            : NcclGraphPolicy::kSync;
+        auto const mixing = getNcclConfigValue("NCCL_GRAPH_MIXING_SUPPORT");
+        TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kAuto && *mixing == "1"),
+            "Remove NCCL_GRAPH_MIXING_SUPPORT from the environment and NCCL configuration files; "
+            "only 'auto' with NCCL_GRAPH_MIXING_SUPPORT=1 is compatible");
+        if (result == NcclGraphPolicy::kSplit)
+        {
+            auto const splitShare = getNcclConfigValue("NCCL_COMM_SPLIT_SHARE_RESOURCES");
+            TLLM_CHECK_WITH_INFO(!splitShare || *splitShare == "0",
+                "Isolated graph communicators require NCCL_COMM_SPLIT_SHARE_RESOURCES to be unset or 0 "
+                "in the environment and NCCL configuration files");
+        }
+        TLLM_LOG_INFO("TRTLLM_NCCL_GRAPH_POLICY=%s (startup-only)", value.c_str());
+        return result;
+    }();
+    return policy;
 }
 
 static std::string trim(std::string const& str)

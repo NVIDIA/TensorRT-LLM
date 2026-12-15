@@ -219,3 +219,14 @@ if(BUILD_PYT)
       TRTLLM_PROFILER_SELECTOR_CASES="${TOP_LEVEL_DIR}/tests/unittest/profiler_selector_cases.json"
   )
 endif()
+
+add_tllm_gtest(
+  ncclGraphPolicyTest
+  OWNER
+  common
+  SOURCES
+  ncclGraphPolicyTest.cpp
+  LINK_LIBRARIES
+  tllm::common_environment
+  LABELS
+  "unit;common;host")

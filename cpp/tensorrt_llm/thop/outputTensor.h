@@ -64,7 +64,8 @@ inline std::pair<at::Tensor, BufferKind> allocate_output(std::vector<int64_t> co
             std::shared_ptr<ncclComm_t> commPtr;
             try
             {
-                commPtr = getComm(groupSet);
+                commPtr = common::nccl_util::getExecutionComm(
+                    getComm(groupSet), groupSet, at::cuda::getCurrentCUDAStream());
             }
             catch (std::exception const& e)
             {

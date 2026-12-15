@@ -39,6 +39,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -73,6 +74,22 @@ TRTLLM_NAMESPACE_BEGIN
 
 namespace common::nccl_util
 {
+
+//! Borrow the eager handle, or the isolated handle selected by a graph preparation scope.
+std::shared_ptr<ncclComm_t> const& getExecutionComm(
+    std::shared_ptr<ncclComm_t> const& eagerComm, std::set<int> const& group, cudaStream_t stream);
+//! Create an owner; groups are cloned in rank-consistent warmup order.
+int64_t createNcclGraphCommOwner();
+//! Select graph handles during eager preparation, allowing lazy creation.
+void pushNcclGraphWarmup(int64_t owner);
+//! Select graph handles only inside active CUDA captures; eager breaks use the parent.
+void pushNcclGraphCapture(int64_t owner);
+//! Restore the enclosing communication scope.
+void popNcclGraphCommOwner();
+//! Retain every handle used by this owner's graphs through their last replay and reset.
+std::vector<std::shared_ptr<ncclComm_t>> leaseNcclGraphCommunicators(int64_t owner);
+//! Retire in canonical group order, retaining handles while graph or tensor leases exist.
+bool releaseNcclGraphCommOwner(int64_t owner);
 
 // Associate comm with ranks in an existing host communicator without taking ownership.
 // The caller must keep hostComm valid until comm is destroyed.

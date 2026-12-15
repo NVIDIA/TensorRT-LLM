@@ -30,6 +30,7 @@ import tensorrt_llm
 from tensorrt_llm import logger
 from tensorrt_llm.mapping import Mapping
 
+from ..nccl_utils import NcclGraphCommunicators
 from ..nccl_window_graph import release_nccl_window_graph_owner
 from .multi_stream.auto_multi_stream import multi_stream_schedule
 from .nccl_window import (insert_nccl_window_tensor_scopes,
@@ -74,6 +75,10 @@ class Backend:
         self.capture_num_tokens = sorted(capture_num_tokens or [])
         self.piecewise_cuda_graph = enable_piecewise_cuda_graph
         self._piecewise_runners: WeakSet[PiecewiseRunner] = WeakSet()
+        world_size = mapping.world_size if mapping is not None else tensorrt_llm.mpi_world_size(
+        )
+        self._piecewise_nccl_comms = NcclGraphCommunicators(
+            enabled=enable_piecewise_cuda_graph and world_size > 1)
         self.no_optimization = False
         self.num_streams = max_num_streams
         self.events = Backend.Events()
@@ -132,11 +137,13 @@ class Backend:
                                     ) -> None:
         runners = list(self._piecewise_runners)
         old_pools = {runner.graph_pool_handle for runner in runners}
+        self._piecewise_nccl_comms.synchronize()
         for runner in runners:
-            runner.clear_cuda_graphs()
+            runner.clear_cuda_graphs(synchronize=False)
         if release_nccl_window_owners:
             for graph_pool in old_pools:
                 release_nccl_window_graph_owner(graph_pool)
+            self._piecewise_nccl_comms.release()
 
         # CUDACachingAllocator does not allow a private pool handle to be
         # reused after its last graph is reset. Preserve the sharing between
@@ -193,6 +200,7 @@ class Backend:
                 self.input_num_tokens,
                 self.capture_num_tokens,
                 self.num_streams,
+                nccl_graph_comms=self._piecewise_nccl_comms,
             )
             self._piecewise_runners.update(runners)
             self.generate_events(num_events)

@@ -139,6 +139,7 @@ add_subdirectory(moe)
 add_th_common_family(
   th_common_distributed
   allgatherOp.cpp
+  ncclUtilsOp.cpp
   allreduceOp.cpp
   alltoallOp.cpp
   asyncUlyssesOp.cpp
