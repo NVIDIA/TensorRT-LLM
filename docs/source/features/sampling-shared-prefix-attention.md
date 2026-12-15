@@ -24,7 +24,8 @@ This feature is a prototype: its settings and metrics may change.
 - H100 (SM90) and GB200/B200 (SM100) GPUs run FlashAttention-4 kernels. Other NVIDIA GPUs with bf16
   tensor cores (SM80 and newer, such as RTX PRO 6000 Blackwell, SM120) run a Triton paged-attention
   kernel, with split-KV for the shared prefix and none for each sample's own tokens. The kernel
-  is chosen automatically from the GPU.
+  is chosen automatically from the GPU, the head size and the data type: FlashAttention-4 where
+  it supports them, the Triton kernel otherwise.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`), KV cache block
   reuse, bf16 KV cache.
 - Dense MHA/GQA models with head size 64 or 128 and no sliding window, such as Qwen2 and Qwen3.
@@ -40,11 +41,16 @@ This feature is a prototype: its settings and metrics may change.
 Set the environment variable before starting `trtllm-serve` or creating the `LLM`:
 
 ```bash
-export TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation
+export TLLM_FMHA_LIBS=+sampling_shared_prefix
 ```
 
-`+sampling_shared_prefix` enables shared-prefix attention. `+flash_attn4_generation` runs
-the remaining decode batches through FlashAttention-4.
+`+sampling_shared_prefix` enables shared-prefix attention on every supported GPU. On H100 (SM90) and
+GB200/B200 (SM100), add `+flash_attn4_generation` to run the remaining decode batches through
+FlashAttention-4 as well:
+
+```bash
+export TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation
+```
 
 No per-request setting is needed: the samples of each `n > 1` request are grouped
 automatically. Samples without a group to share with, including `n = 1` requests, are

@@ -19,10 +19,13 @@ capture the bound is therefore the longest length the KV cache holds; outside on
 maximum of the batch.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.phased import _generation_kv_bound
+from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha, _generation_kv_bound
+from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 
 pytestmark = pytest.mark.cpu_only
 
@@ -53,3 +56,49 @@ def test_capture_keeps_a_longer_host_maximum(capturing):
 def test_capture_without_a_known_maximum_keeps_the_host_maximum(capturing):
     capturing(True)
     assert _generation_kv_bound(16383, None) == 16383
+
+
+def _generation_params(host_len, max_seq_len):
+    """``PhasedFmha.generation_params`` of two generation sequences, the longer one ``host_len``."""
+    kv_lens = torch.tensor([host_len, host_len - 5], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_contexts=0,
+        num_ctx_tokens=0,
+        num_generations=2,
+        beam_width=1,
+        max_seq_len=max_seq_len,
+        kv_lens_runtime=kv_lens,
+        kv_lens_cuda_runtime=kv_lens,
+        prompt_lens_cuda_runtime=kv_lens,
+        is_spec_decoding_enabled=False,
+        use_spec_decoding=False,
+    )
+    forward_args = SimpleNamespace(
+        attention_input_type=AttentionInputType.generation_only,
+        enable_dsv4_epilogue_fusion=False,
+        is_fused_qkv=False,
+        output=torch.zeros(2, 8),
+    )
+    owner = SimpleNamespace(_out_tensor=lambda output, *_: output)
+    return PhasedFmha.generation_params(
+        owner,
+        torch.zeros(2, 8),
+        None,
+        None,
+        metadata,
+        forward_args,
+        torch.zeros(1),
+        0,
+        2,
+        SimpleNamespace(),
+    )
+
+
+def test_generation_params_pass_the_host_maximum_outside_a_capture(capturing):
+    capturing(False)
+    assert _generation_params(16383, 16407).max_past_kv_length == 16383
+
+
+def test_generation_params_pass_the_longest_cache_length_during_a_capture(capturing):
+    capturing(True)
+    assert _generation_params(16383, 16407).max_past_kv_length == 16407

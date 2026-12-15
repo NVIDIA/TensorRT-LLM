@@ -206,6 +206,20 @@ def has_active_plan(metadata: "TrtllmAttentionMetadata") -> bool:
     return state is not None and state.plan is not None
 
 
+def has_draft_plan(metadata: "TrtllmAttentionMetadata") -> bool:
+    """Whether ``prepare`` planned the draft layer's single-token steps of the current batch.
+
+    Part of the FMHA selection cache key as well: a draft step on the same batch shape is served
+    by this library when its groups are planned and by the regular kernel when they are not.
+    """
+    state = metadata.fmha_plan_caches.get(SAMPLING_KEY)
+    return (
+        state is not None
+        and state.draft_buffers is not None
+        and state.draft_manager_ref is not None
+    )
+
+
 @dataclass
 class StepStats:
     """Cumulative counts of generation requests per decode step ("request-steps").
@@ -952,6 +966,7 @@ def _plan_draft_buffers(
     rows: int,
     tokens_per_block: int,
     device: torch.device,
+    eager: bool,
 ) -> None:
     """Groups for the draft layer's single-token steps, from the DRAFT KV manager's own block table.
 
@@ -960,8 +975,9 @@ def _plan_draft_buffers(
     therefore built again from that manager's host block table (the rows whose leading draft pages
     are identical share), capped at the same page as the target step's groups (``q_len`` of the
     target step, which is at or before every position a chained draft step attends from), and the
-    request tables are made for one query token per row. A step whose draft pages do not share is
-    left to the regular kernel."""
+    request tables are made for one query token per row. An eager step whose draft pages do not
+    share is left to the regular kernel; a CUDA graph step is always planned, as its graph is
+    captured with this path."""
     state.draft_manager_ref = None
     draft_manager = getattr(metadata, "draft_kv_cache_manager", None)
     if (
@@ -1014,6 +1030,8 @@ def _plan_draft_buffers(
         )
         state.draft_pages = host_pages
         state.draft_table_rows = table_rows
+    if eager and state.draft_grouping.num_sharing == 0:
+        return
     draft = state.draft_buffers
     if draft is None or draft.rows != rows or draft.backend != backend:
         draft = state.draft_buffers = _StepBuffers.create(
@@ -1153,7 +1171,16 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
         buffers.upload(grouping)
     if q_len > 1 and backend == "triton":
         _plan_draft_buffers(
-            state, metadata, grouping, kv_lens, q_len, backend, rows, tokens_per_block, device
+            state,
+            metadata,
+            grouping,
+            kv_lens,
+            q_len,
+            backend,
+            rows,
+            tokens_per_block,
+            device,
+            eager,
         )
     if not state.logged:
         state.logged = True
@@ -1178,8 +1205,8 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         plan_step(metadata)
 
     @classmethod
-    def selection_cache_key(cls, metadata: "TrtllmAttentionMetadata") -> bool:
-        return has_active_plan(metadata)
+    def selection_cache_key(cls, metadata: "TrtllmAttentionMetadata") -> tuple[bool, bool]:
+        return has_active_plan(metadata), has_draft_plan(metadata)
 
     @classmethod
     def step_stats(cls, kv_cache_manager: object) -> dict[str, int]:

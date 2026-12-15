@@ -560,6 +560,95 @@ def test_a_layer_of_another_shape_than_the_plan_takes_the_regular_kernel():
 
 
 @needs_kernel
+def test_draft_step_dispatch_cache_key_and_eager_decline():
+    """A draft step is served only on the planned draft manager and layout; the plan cache key tells
+    a batch with a draft plan from one without; an eager draft step whose pages share nothing is
+    left to the regular kernel, while a CUDA graph step is always planned."""
+    from tensorrt_llm._torch.attention.backends.interface import (
+        AttentionForwardArgs,
+        AttentionInputType,
+    )
+    from tensorrt_llm.functional import PositionEmbeddingType
+
+    tpb, q_len, rows = 4, 4, 2
+    host = torch.zeros(1, 2, 2, 4, dtype=torch.int32)
+    host[0, :, 0, :] = torch.tensor([[5, 6, 10, 11], [5, 6, 7, 12]])
+    alone = torch.zeros(1, 2, 2, 4, dtype=torch.int32)
+    alone[0, :, 0, :] = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+
+    def draft_manager(draft_host):
+        return _Manager(
+            layer_offsets={1: 0},
+            kv_factor=2,
+            max_beam_width=1,
+            index_mapper=SimpleNamespace(get_index=lambda rid: rid - 1),
+            layer_to_pool_mapping_dict={0: 0},
+            get_layer_page_index_scale=lambda layer_idx: 2,
+            get_buffers=lambda layer, kv_layout: torch.empty(
+                (512, 2, 20, tpb, 128), dtype=torch.bfloat16, device="meta"
+            ),
+            tokens_per_block=tpb,
+            host_kv_cache_block_offsets=draft_host,
+        )
+
+    def planned(draft_host, *, is_cuda_graph):
+        caches = {}
+        meta = _planner_meta(host, [1, 2], {1: 0, 2: 1}, [12, 14], tpb, q_len=q_len,
+                             caches=caches, is_cuda_graph=is_cuda_graph)  # fmt: skip
+        manager = draft_manager(draft_host) if draft_host is not None else None
+        meta.draft_kv_cache_manager = manager
+        lib._plan_sampling_step(meta)
+        return meta, caches[lib.SAMPLING_KEY], manager
+
+    # The cache key tells a batch with a draft plan from one without.
+    meta, state, _ = planned(None, is_cuda_graph=False)
+    key_without = lib.SamplingSharedPrefixFmha.selection_cache_key(meta)
+    assert state.draft_buffers is None
+    meta, state, manager = planned(host, is_cuda_graph=False)
+    assert state.draft_buffers is not None and state.draft_manager_ref is not None
+    assert lib.SamplingSharedPrefixFmha.selection_cache_key(meta) != key_without
+
+    # An eager step whose draft pages share nothing is declined; a CUDA graph step is planned.
+    _, state, _ = planned(alone, is_cuda_graph=False)
+    assert state.draft_buffers is None and state.draft_manager_ref is None
+    _, state, _ = planned(alone, is_cuda_graph=True)
+    assert state.draft_buffers is not None and state.draft_manager_ref is not None
+
+    # Dispatch of a draft step (the draft manager swapped into the metadata).
+    meta, state, manager = planned(host, is_cuda_graph=False)
+    manager.host_kv_cache_block_offsets = host
+    eligible = dict(beam_width=1, is_cross=False, enable_helix=False, is_spec_dec_tree=False,
+                    is_spec_dec_dynamic_tree=False, kv_cache_params=SimpleNamespace(use_cache=True),
+                    max_seq_len=64)  # fmt: skip
+    for key, value in eligible.items():
+        setattr(meta, key, value)
+    forward_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        is_fused_qkv=True,
+        update_kv_cache=True,
+    )
+    draft_meta = SimpleNamespace(**vars(meta))
+    draft_meta.kv_cache_manager = manager
+    q = torch.empty((rows, 1), dtype=torch.bfloat16)
+    attn = _Attn(num_heads=20, num_kv_heads=20, head_dim=128, layer_idx=1, is_mla_enable=False,
+                 position_embedding_type=int(PositionEmbeddingType.learned_absolute))  # fmt: skip
+    library = lib.SamplingSharedPrefixFmha(attn)
+    assert library._is_supported(q, None, None, draft_meta, forward_args)
+    # The target manager in place of the draft one: the plan describes the target step.
+    assert not library._is_supported(q, None, None, meta, forward_args)
+    # A draft layout other than the planned one.
+    manager.get_layer_page_index_scale = lambda layer_idx: 4
+    assert not library._is_supported(q, None, None, draft_meta, forward_args)
+    # No draft plan: the draft layer takes the regular kernel.
+    meta, state, manager = planned(None, is_cuda_graph=False)
+    for key, value in eligible.items():
+        setattr(meta, key, value)
+    draft_meta = SimpleNamespace(**vars(meta))
+    draft_meta.kv_cache_manager = draft_manager(host)
+    assert not library._is_supported(q, None, None, draft_meta, forward_args)
+
+
+@needs_kernel
 def test_planner_reads_kv_manager_v2_block_table():
     """V2 keeps base page indices by request slot; the planner rescales them to the pages of the
     layer's ``get_buffers`` view and uploads the grouping to the step buffers."""
@@ -1025,6 +1114,7 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
         (28, 4, 128, 9, True, 2, True, True),
         (20, 20, 128, 4, False, 0, False, False),
         (20, 20, 128, 9, True, 2, False, False),
+        (20, 20, 64, 9, True, 2, False, False),
     ],
 )
 @pytest.mark.parametrize(
@@ -1264,16 +1354,16 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
         q = qkv[:, : heads * head_dim].view(rows, heads, head_dim)
         result = out.view(rows, heads, head_dim)
         worst = 0.0
-        for r in range(0, rows, 7):  # a spread of rows from both groups
+        for r in sorted({*range(0, rows, 7), 1}):  # a spread of rows from both groups, and row 1
             pages = torch.tensor(page_tables[r], device=dev)
             kv = draft_pool[pages].permute(0, 3, 1, 2, 4).reshape(-1, 2, kv_heads, head_dim)
             kv = kv[: kv_lens[r]].float()
             qr = q[r].float().view(kv_heads, -1, head_dim)
             scores = torch.einsum("kgd,tkd->kgt", qr, kv[:, 0]) * sm_scale
             expected = torch.einsum("kgt,tkd->kgd", torch.softmax(scores, -1), kv[:, 1])
-            worst = max(
-                worst, (result[r].float() - expected.reshape(heads, head_dim)).abs().max().item()
-            )
+            row_error = (result[r].float() - expected.reshape(heads, head_dim)).abs().max().item()
+            assert math.isfinite(row_error), f"row {r} is not finite"
+            worst = max(worst, row_error)
         return worst
 
     tolerance = 2e-2
@@ -1317,6 +1407,22 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
     torch.cuda.synchronize()
     assert max_error(kv_draft, draft_tables2) < tolerance, "replay after the groups changed"
 
+    # One row of the sharing group gets another leading draft page (distinct KV values; the target
+    # tables are unchanged), so the draft step must read that row's own page and not the group's.
+    spare = int(shuffle[total_pages - 1])
+    draft_tables3 = [list(t) for t in draft_tables2]
+    draft_tables3[1][0] = spare
+    draft_host.copy_(block_offsets(draft_tables3))
+    draft_offsets.copy_(draft_host * 2)
+    lib._plan_sampling_step(meta)
+    assert state.draft_grouping.num_sharing >= 1
+    kv_draft = [k - 3 + 6 for k in kv_target]
+    kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+    fresh_inputs()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert max_error(kv_draft, draft_tables3) < tolerance, "replay after a draft page changed"
+
 
 def test_fa4_prefix_splits_follow_the_grid():
     from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import fa4_prefix_splits
@@ -1325,6 +1431,34 @@ def test_fa4_prefix_splits_follow_the_grid():
     assert fa4_prefix_splits(60, 4, 28, 4, 132) == 3  # 14 tiles x 4 KV heads
     assert fa4_prefix_splits(4, 9, 28, 4, 132) == 8  # 2 tiles x 4 KV heads, capped
     assert fa4_prefix_splits(4, 9, 20, 20, 132) == 7  # MHA: 1 tile x 20 heads
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        (None, 8),  # 4 requests x 28 heads leave the SMs idle: as many runs as allowed
+        ("0", 8),  # 0 means automatic
+        ("1", 1),
+        ("4", 4),
+        ("100", 8),  # capped at MAX_PREFIX_SPLITS
+    ],
+)
+def test_triton_prefix_splits_env_override(env, expected, monkeypatch):
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
+
+    if env is None:
+        monkeypatch.delenv(triton_lib.PREFIX_SPLITS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, env)
+    assert triton_lib.triton_prefix_splits(4, 28, 132) == expected
+
+
+def test_triton_prefix_splits_automatic_follows_the_grid(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
+
+    monkeypatch.delenv(triton_lib.PREFIX_SPLITS_ENV, raising=False)
+    assert triton_lib.triton_prefix_splits(120, 28, 132) == 1  # enough programs already
+    assert triton_lib.triton_prefix_splits(30, 28, 132) == 2
 
 
 # --------------------------------------------------------------------------- #

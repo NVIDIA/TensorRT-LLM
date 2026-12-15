@@ -131,7 +131,7 @@ class DraftTargetOneModelWorker(SpecWorkerBase):
                 runtime_draft_len - num_accepted_tokens[num_contexts:batch_size]
             )
             attn_metadata.kv_lens_cuda[:num_contexts] += 1
-            advance_draft_runtime_kv_lens(attn_metadata, num_contexts)
+            advance_draft_runtime_kv_lens(attn_metadata, batch_size)
 
         # Some attention backends keep extra indexing state derived from
         # seq_lens / kv_lens that must be refreshed for chained drafting.

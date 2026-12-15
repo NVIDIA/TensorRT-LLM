@@ -461,6 +461,10 @@ def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
     step. The single-token decode kernels size their shared memory from the
     largest host length (``kv_lens_runtime``) and index it with the device
     lengths, so the host lengths have to move with them and stay an upper bound.
+
+    After the verification step a generation row's device length can also grow
+    by one, when all its draft tokens and the bonus token were accepted, so the
+    first draft step advances every row, not only the context rows.
     """
     runtime = getattr(attn_metadata, "kv_lens_runtime", None)
     if runtime is not None:
