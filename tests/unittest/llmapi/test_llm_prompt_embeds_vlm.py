@@ -178,6 +178,10 @@ def _check_image_swap(llm: LLM, model_dir: str, reuse: bool) -> None:
     out = llm.generate([request], _greedy(), cache_salt=salt)[0]
     assert [list(out.outputs[0].token_ids)] == expected
     assert out.cached_tokens == 0
+    # preprocess() places the rows past the expanded image the same way.
+    prepared = llm.preprocess(request)
+    out = llm.generate_async(prepared, _greedy(), cache_salt=uuid.uuid4().hex).result()
+    assert [list(out.outputs[0].token_ids)] == expected
     if reuse:
         # The repeat reuses as far as a plain repeat does, past the image and both rows.
         out = llm.generate([request], _greedy(), cache_salt=salt)[0]
