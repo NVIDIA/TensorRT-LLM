@@ -636,7 +636,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
+        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && ((env.JOB_NAME ==~ /.*PostMerge.*/) || true)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
@@ -2251,7 +2251,7 @@ def fetchNativeBuildGraphs(List<String> archs, String destDir)
 
 // Upload sqlite-only post-merge coverage after single-GPU finishes, before multi-GPU starts; non-fatal.
 def uploadArchCoverage(String arch, pipeline, testFilter) {
-    if (!testFilter[(CBTS_COVERAGE)] || !testFilter[(IS_POST_MERGE)]) {
+    if (!testFilter[(CBTS_COVERAGE)]) {
         return
     }
     // The results archives of SBSA stages; every other one is x86_64.

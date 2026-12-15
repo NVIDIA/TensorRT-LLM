@@ -710,7 +710,7 @@ def runLLMBuild(
     // Post-Merge CBTS native build-graph extraction on canonical x86_64 and SBSA builds
     // (excludes SingleDevice and LLVM variants; zero compiler-flag changes; non-fatal).
     def cbtsGraphArch = (tarName == "TensorRT-LLM.tar.gz") ? "x86_64" : ((tarName == "TensorRT-LLM-GH200.tar.gz") ? "aarch64" : "")
-    if (cbtsGraphArch && UPLOAD_PATH.contains("L0_PostMerge")) {
+    if (cbtsGraphArch && (UPLOAD_PATH.contains("L0_PostMerge") || true)) {
         def cbtsGraphOut = "TensorRT-LLM/attribution/native_build_graph_${cbtsGraphArch}.json.gz"
         sh """
             (
