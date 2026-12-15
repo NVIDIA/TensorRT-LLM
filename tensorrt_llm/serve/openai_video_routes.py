@@ -146,17 +146,16 @@ def _release_references(params: VisualGenParams) -> None:
 
 
 def _take_stream_encoded_video(
-    output, media_storage_path: Path, video_id: str, request_format: Optional[str]
-) -> Optional[list[Path]]:
-    """Move an MP4 the pipeline already encoded to this request's media path.
+    encoded: str, media_storage_path: Path, video_id: str, request_format: Optional[str]
+) -> list[Path]:
+    """Copy an MP4 the pipeline already encoded to this request's media path.
 
-    Returns ``None`` when the output carries frames to encode here instead. The pipeline
-    encodes only MP4, so any other requested format is an error.
+    The pipeline encodes only MP4, so any other requested format is an error. The copy is a new
+    file created exclusively in the media directory: its owner group and permissions follow that
+    directory as they do for a video encoded here, and an existing file of the same name is
+    neither replaced nor removed. A media directory that is gone is created again private to the
+    server. The encoder's directory is removed either way.
     """
-    encoded = getattr(output, "_encoded_video_path", None)
-    if encoded is None:
-        return None
-    encoded_dir = os.path.dirname(encoded)
     try:
         if is_tensor_format(request_format) or resolve_video_format(request_format)[0] != "mp4":
             raise RuntimeError(
@@ -164,15 +163,19 @@ def _take_stream_encoded_video(
                 f"but the request asked for {request_format!r}."
             )
         target = media_storage_path / f"{video_id}_0.mp4"
-        try:
-            shutil.move(encoded, target)
-        except BaseException:
-            # A move across filesystems copies first and can fail with the target half written.
-            target.unlink(missing_ok=True)
-            raise
+        os.makedirs(media_storage_path, mode=0o700, exist_ok=True)
+        with open(encoded, "rb") as source:
+            copy = open(target, "xb")
+            try:
+                with copy:
+                    shutil.copyfileobj(source, copy)
+            except BaseException:
+                # The copy created the target, so it removes it when writing or closing it fails.
+                target.unlink(missing_ok=True)
+                raise
         return [target]
     finally:
-        shutil.rmtree(encoded_dir, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(encoded), ignore_errors=True)
 
 
 async def _move_stream_encoded_video(
@@ -180,15 +183,22 @@ async def _move_stream_encoded_video(
 ) -> Optional[list[Path]]:
     """:func:`_take_stream_encoded_video` on a worker thread, owned to its end.
 
-    A cancelled caller still waits for the move, queued or running, and then removes the moved
+    Returns ``None`` when the output carries frames to encode here instead. The copy owns the
+    encoder's directory before this yields, so a release that follows finds nothing to remove.
+    A cancelled caller still waits for the copy, queued or running, and then removes the copied
     file, so a cancellation (``delete_video``) leaves neither the MP4 nor the encoder's directory.
     """
-    if getattr(output, "_encoded_video_path", None) is None:
+    encoded = getattr(output, "_encoded_video_path", None)
+    if encoded is None:
         return None
-    move = asyncio.get_running_loop().run_in_executor(
-        None,
-        lambda: _take_stream_encoded_video(output, media_storage_path, video_id, request_format),
-    )
+    output._encoded_video_path = None
+    try:
+        move = asyncio.get_running_loop().run_in_executor(
+            None, _take_stream_encoded_video, encoded, media_storage_path, video_id, request_format
+        )
+    except BaseException:
+        output._encoded_video_path = encoded
+        raise
     return await _await_written_paths(move)
 
 
@@ -200,11 +210,16 @@ def _unlink_written_paths(written: "asyncio.Future") -> None:
 
 
 def _remove_encoder_dir(result: "asyncio.Future") -> None:
+    """Remove the directory of an MP4 nobody took, on a worker thread rather than the loop."""
     if result.cancelled() or result.exception() is not None:
         return
     encoded = getattr(result.result(), "_encoded_video_path", None)
     if encoded is not None:
-        shutil.rmtree(os.path.dirname(encoded), ignore_errors=True)
+        removal = asyncio.get_running_loop().run_in_executor(
+            None, shutil.rmtree, os.path.dirname(encoded), True
+        )
+        _OWNED_RESULTS.add(removal)
+        removal.add_done_callback(_OWNED_RESULTS.discard)
 
 
 _OWNED_RESULTS: set[asyncio.Future] = set()
@@ -239,7 +254,7 @@ class _VideoResult:
     For a request whose MP4 the pipeline encodes, one task awaits the handle for the request's
     whole life, shielded from the route's cancellation. A consumer that leaves calls
     :meth:`release`, which removes the encoder's directory once that same task has the result;
-    after the MP4 was moved into place the directory is already gone.
+    after the MP4 was copied into place the directory is already gone.
     """
 
     def __init__(self, handle: "VisualGenResult", owns_file: bool) -> None:
