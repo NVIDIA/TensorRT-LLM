@@ -388,6 +388,7 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
                              telemetry: bool):
     """Launching disaggregated MPI worker"""
 
+    # Deferred to break the serve.py <-> serve_cli/disaggregated.py import cycle.
     from tensorrt_llm.commands.serve import (
         _build_llm_args_from_disagg_server_cfg,
         _refuse_dense_dwdp_on_generation_servers)
@@ -510,6 +511,7 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
 
 
 def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
+    # Deferred to break the serve.py <-> serve_cli/disaggregated.py import cycle.
     from tensorrt_llm.commands.serve import _DISAGG_SERVER_ROLES, launch_server
 
     # Launching the server

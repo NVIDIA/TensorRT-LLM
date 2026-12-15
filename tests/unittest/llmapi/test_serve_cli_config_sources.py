@@ -15,7 +15,7 @@
 """``ConfigSources.resolve()`` applies the precedence of --config, CLI flags and --set.
 
 Each test states its rule in words and gives literal inputs and the literal
-result the three subcommands' hand-written code produced before the precedence
+result the LLM subcommands' hand-written code produced before the precedence
 was declared once; nothing is computed from the code under test.
 """
 
@@ -277,17 +277,23 @@ def test_top_level_set_on_an_untyped_key_logs_no_override_warning(warning_record
 
 def test_nested_set_beats_an_explicit_nested_flag() -> None:
     resolved = _resolve(
-        cli_llm_args={"kv_cache_config": KvCacheConfig(free_gpu_memory_fraction=0.5)},
-        cli_explicit=frozenset({"free_gpu_memory_fraction"}),
+        cli_llm_args={"kv_cache_config": KvCacheConfig(free_gpu_memory_fraction=0.5, dtype="fp8")},
+        cli_explicit=frozenset({"free_gpu_memory_fraction", "kv_cache_dtype"}),
+        yaml={"kv_cache_config": {"enable_block_reuse": False}},
         overrides=(ConfigOverride(("kv_cache_config", "free_gpu_memory_fraction"), 0.7),),
     )
     _check_llm_arg(
         resolved,
         "serve",
         "kv_cache_config",
-        {"free_gpu_memory_fraction": 0.7},
-        "--set on a nested field beats the explicit convenience flag that targets it; "
-        "the second application leaves the mapping form",
+        {
+            "free_gpu_memory_fraction": 0.7,
+            "dtype": "fp8",
+            "enable_block_reuse": False,
+        },
+        "--set on a nested field beats the explicit convenience flag that targets it while "
+        "preserving unrelated YAML and explicit CLI siblings; the second application leaves "
+        "the mapping form",
     )
 
 

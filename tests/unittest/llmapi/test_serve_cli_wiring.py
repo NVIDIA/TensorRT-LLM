@@ -64,11 +64,13 @@ class _Recorder:
     def __init__(self, launcher) -> None:
         self._signature = inspect.signature(launcher)
         self.calls = []
+        self.roles: list[Optional[str]] = []
 
     def __call__(self, *args, **kwargs) -> None:
         bound = self._signature.bind(*args, **kwargs)
         bound.apply_defaults()
         self.calls.append(dict(bound.arguments))
+        self.roles.append(os.environ.get(_ROLE_ENV))
 
 
 class _Wiring:
@@ -119,8 +121,18 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     metadata_file.write_text("{}\n")
 
     def parse_metadata_server_config_file(path):
-        return _METADATA_SERVER_CFG if path is not None else None
+        if path is None:
+            return None
+        if path == str(metadata_file):
+            return _METADATA_SERVER_CFG
+        raise AssertionError(f"unexpected metadata config path: {path!r}")
 
+    for env_name in (
+        "TLLM_ENGINE_ENDPOINT",
+        "TLLM_ENGINE_READY_TIMEOUT",
+        "TLLM_ENGINE_CONTROL_TIMEOUT",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     for subcommand in ("serve", "mm_embedding_serve", "embeddings", "disaggregated"):
         monkeypatch.setattr(
             _lookup_module(subcommand),
@@ -200,6 +212,77 @@ def test_serve_wires_every_server_option_into_launch_server(
     wiring.expect_item("llm_args", "model", "org/model-x")
     wiring.expect_item("llm_args", "tensor_parallel_size", 2)
     wiring.expect_item("llm_args", "max_batch_size", 7)
+
+
+@pytest.mark.parametrize("protocol", ["smg", "openengine"])
+def test_serve_grpc_passes_internal_auth_key_to_rank_info(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli: SimpleNamespace, protocol: str
+) -> None:
+    module = _lookup_module("serve")
+    config = tmp_path / "serve.yaml"
+    config.write_text("internal_request_auth_key: key-x\n")
+    rank_info_calls: list[tuple[dict, bytes]] = []
+
+    def record_auth_key(llm_args: dict, key: bytes) -> None:
+        rank_info_calls.append((llm_args, key))
+
+    monkeypatch.setattr(module, "_set_rank_info_auth_key", record_auth_key)
+    monkeypatch.setattr(module, "_check_context_only_settings", lambda *args, **kwargs: None)
+
+    launcher_calls: list[dict] = []
+
+    def fake_launcher(**kwargs) -> None:
+        launcher_calls.append(dict(kwargs))
+
+    if protocol == "smg":
+        monkeypatch.setattr(
+            module, "find_spec", lambda name: object() if name == "smg_grpc_proto" else None
+        )
+        fake_pkg = ModuleType("tensorrt_llm.grpc.smg")
+        fake_pkg.__path__ = []
+        fake_mod = ModuleType("tensorrt_llm.grpc.smg.server")
+        fake_mod.launch_smg_server = fake_launcher  # type: ignore[attr-defined]
+        fake_pkg.server = fake_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.grpc.smg", fake_pkg)
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.grpc.smg.server", fake_mod)
+    else:
+        fake_pkg = ModuleType("tensorrt_llm.grpc.openengine")
+        fake_pkg.__path__ = []
+        fake_mod = ModuleType("tensorrt_llm.grpc.openengine.server")
+        fake_mod.launch_server = fake_launcher  # type: ignore[attr-defined]
+        fake_pkg.server = fake_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.grpc.openengine", fake_pkg)
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.grpc.openengine.server", fake_mod)
+        monkeypatch.setattr(
+            module,
+            "_init_multi_frontend_mode",
+            lambda llm_args, enabled=True: SimpleNamespace(is_attached_frontend=False),
+        )
+        monkeypatch.setattr(
+            module,
+            "_provision_kv_cache_pool",
+            lambda llm_args, owns_engine=True: contextlib.nullcontext(llm_args),
+        )
+
+    main(
+        args=[
+            "serve",
+            "org/model-x",
+            "--grpc",
+            "--grpc-protocol",
+            protocol,
+            "--config",
+            str(config),
+        ],
+        standalone_mode=False,
+    )
+
+    assert len(launcher_calls) == 1
+    assert len(rank_info_calls) == 1
+    assert rank_info_calls[0][1] == b"key-x"
+    assert rank_info_calls[0][0] is launcher_calls[0]["llm_args"]
+    if protocol == "openengine":
+        assert launcher_calls[0]["subagent_affinity_auth_key"] == "key-x"
 
 
 def test_serve_sleep_mode_reaches_launch_server(
@@ -349,16 +432,24 @@ _DISAGG_CONFIG_FILE = "disagg.yaml"
 _ROLE_ENV = fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_ROLE
 
 
+_SERVE_CORO = object()
+
+
 class _ServerRecorder(_Recorder):
     """Stands in for a server class; the instance it hands back records the serve call."""
 
     def __init__(self, server_class) -> None:
         super().__init__(server_class)
-        self.served = []
+        self.served: list[tuple[str, int, object]] = []
 
     def __call__(self, *args, **kwargs):
         super().__call__(*args, **kwargs)
-        return lambda host, port, sockets=None: self.served.append((host, port))
+
+        def _serve(host, port, sockets=None):
+            self.served.append((host, port, sockets))
+            return _SERVE_CORO
+
+        return _serve
 
 
 def _disagg_config(num_workers: int, coordinator_url: Optional[str]) -> SimpleNamespace:
@@ -368,19 +459,18 @@ def _disagg_config(num_workers: int, coordinator_url: Optional[str]) -> SimpleNa
         port=12350,
         num_workers=num_workers,
         disagg_coordinator_url=coordinator_url,
-        schedule_style=None,
+        schedule_style="context_first",
     )
 
 
 @pytest.fixture
-def disagg_cli(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli: SimpleNamespace
-) -> SimpleNamespace:
+def disagg_cli(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace) -> SimpleNamespace:
     """Patch what the disaggregated subcommands touch on their way to a launcher.
 
-    The telemetry configuration and the lifecycle phase are no-ops, the
-    single-server path keeps the garbage collector on, and the variables the
-    launchers publish into the environment are restored afterwards.
+    The telemetry configuration, log-level mutation, Prometheus setup, and
+    lifecycle phase are no-ops, the single-server path keeps the garbage
+    collector on, and the variables the launchers publish into the environment
+    are restored afterwards (including keys that started unset).
     """
     module = _lookup_module("disaggregated")
     monkeypatch.setattr(
@@ -389,17 +479,16 @@ def disagg_cli(
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(module, "set_lifecycle_phase", lambda phase: None)
-    # set_prometheus_multiproc_dir() deletes the directory its own variable
-    # points at on its second call in a process; a directory that outlives the
-    # call keeps these tests independent of each other.
-    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    monkeypatch.setattr(module, "set_prometheus_multiproc_dir", lambda: None)
+    monkeypatch.setattr(module.logger, "set_level", lambda level: None)
     monkeypatch.setenv("TRTLLM_DISAGG_SERVER_DISABLE_GC", "0")
     for name in (
         _ROLE_ENV,
         fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID,
         "TRTLLM_DISAGG_SHARED_DRAFT_KV",
     ):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     return SimpleNamespace(module=module, metadata_file=cli.metadata_file)
 
 
@@ -422,10 +511,11 @@ def test_disaggregated_dispatches_by_topology(
     config = _disagg_config(num_workers, coordinator_url)
     monkeypatch.setattr(module, "parse_disagg_config_file", lambda path: config)
     launcher = getattr(module, launcher_name)
-    recorder = (
-        _ServerRecorder(launcher) if launcher_name == "OpenAIDisaggServer" else _Recorder(launcher)
-    )
+    server_recorder = _ServerRecorder(launcher) if launcher_name == "OpenAIDisaggServer" else None
+    recorder: _Recorder = server_recorder if server_recorder is not None else _Recorder(launcher)
     monkeypatch.setattr(module, launcher_name, recorder)
+    if launcher_name == "_serve_disagg_fleet":
+        monkeypatch.setenv(_ROLE_ENV, "coordinator")
     # The single server binds its socket before it serves; neither reaches the network here.
     bound = SimpleNamespace(getsockname=lambda: (config.hostname, config.port))
     monkeypatch.setattr(
@@ -451,16 +541,18 @@ def test_disaggregated_dispatches_by_topology(
         "trtllm-serve disaggregated --schedule_style must reach disagg_cfg.schedule_style; "
         f"found {config.schedule_style!r}"
     )
-    if launcher_name == "OpenAIDisaggServer":
+    if server_recorder is not None:
         wiring.expect("config", config, same_object=True)
         wiring.expect("req_timeout_secs", 17)
         wiring.expect("server_start_timeout_secs", 23)
         wiring.expect("metadata_server_cfg", _METADATA_SERVER_CFG, same_object=True)
         wiring.expect("metrics_interval_secs", 0)
-        assert os.environ[_ROLE_ENV] == "server_coordinator"
-        assert recorder.served == [(config.hostname, config.port)] and len(served) == 1, (
-            "the single disaggregated server must be served once on its configured address; "
-            f"recorded {recorder.served} and {len(served)} event loop runs"
+        assert recorder.roles == ["server_coordinator"]
+        assert server_recorder.served == [(config.hostname, config.port, [bound])] and served == [
+            _SERVE_CORO
+        ], (
+            "the single disaggregated server must be served once on its configured address with "
+            f"the pre-bound socket; recorded {server_recorder.served} and {served!r}"
         )
     else:
         wiring.expect("disagg_cfg", config, same_object=True)
@@ -471,19 +563,25 @@ def test_disaggregated_dispatches_by_topology(
         wiring.expect("num_workers", num_workers)
         if launcher_name == "_serve_disagg_fleet":
             wiring.expect("coordinator_url", coordinator_url)
-            assert _ROLE_ENV not in os.environ, (
+            assert recorder.roles == [None] and _ROLE_ENV not in os.environ, (
                 "a fleet that delegates to an external coordinator publishes no role of its own; "
-                f"found {_ROLE_ENV}={os.environ.get(_ROLE_ENV)!r}"
+                f"found call roles={recorder.roles!r}, {_ROLE_ENV}={os.environ.get(_ROLE_ENV)!r}"
             )
         else:
             wiring.expect("metadata_server_cfg", _METADATA_SERVER_CFG, same_object=True)
-            assert os.environ[_ROLE_ENV] == "coordinator"
+            assert recorder.roles == ["coordinator"]
 
 
 def test_disaggregated_mpi_worker_remote_client_wiring(
     monkeypatch: pytest.MonkeyPatch, disagg_cli: SimpleNamespace
 ) -> None:
     module = disagg_cli.module
+    decoy = SimpleNamespace(
+        type="gen",
+        hostname="decoy.test",
+        port=9999,
+        other_args={"model": "org/decoy", "tensor_parallel_size": 8},
+    )
     server = SimpleNamespace(
         type="ctx",
         hostname="h.test",
@@ -494,12 +592,12 @@ def test_disaggregated_mpi_worker_remote_client_wiring(
             "router": {"type": "round_robin"},
         },
     )
-    config = SimpleNamespace(server_configs=[server], ctx_frontend_affinity=None)
+    config = SimpleNamespace(server_configs=[decoy, server], ctx_frontend_affinity=None)
     monkeypatch.setattr(module, "parse_disagg_config_file", lambda path: config)
     monkeypatch.setenv(
         fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, "1"
     )
-    monkeypatch.setenv(fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
+    monkeypatch.setenv(fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "1")
     recorder = _record(
         monkeypatch,
         "disaggregated_mpi_worker",
@@ -530,13 +628,18 @@ def test_launch_disaggregated_server_wiring(
     auth_key: Optional[str],
 ) -> None:
     module = disagg_cli.module
+    decoy = SimpleNamespace(
+        type="gen" if server_type == "ctx" else "ctx",
+        hostname="decoy.test",
+        port=9998,
+    )
     server = SimpleNamespace(type=server_type, hostname="h.test", port=12352)
-    config = SimpleNamespace(server_configs=[server], allow_request_chat_template=True)
+    config = SimpleNamespace(server_configs=[decoy, server], allow_request_chat_template=True)
     if auth_key is not None:
         config.internal_request_auth_key = auth_key
     monkeypatch.setattr(module, "parse_disagg_config_file", lambda path: config)
     monkeypatch.setattr(module, "mpi_rank", lambda: 0)
-    monkeypatch.setenv(fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
+    monkeypatch.setenv(fleet_module.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "1")
     recorder = _Recorder(launch_server)
     # The launcher is looked up in tensorrt_llm.commands.serve while it lives there, and in
     # the module of _launch_disaggregated_server once it moves there: patch both.
@@ -553,9 +656,9 @@ def test_launch_disaggregated_server_wiring(
     wiring.expect("allow_request_chat_template", True, same_object=True)
     wiring.expect("multi_frontend_enabled", False, same_object=True)
     wiring.expect("internal_disagg_auth_key", auth_key)
-    assert os.environ[_ROLE_ENV] == expected_role, (
+    assert recorder.roles == [expected_role], (
         f"a {server_type} server must publish the {expected_role} role in {_ROLE_ENV} before "
-        f"it launches; found {os.environ.get(_ROLE_ENV)!r}"
+        f"it launches; found call roles={recorder.roles!r}"
     )
 
 

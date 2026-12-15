@@ -14,12 +14,13 @@
 # limitations under the License.
 """Every option of the trtllm-serve LLM subcommands is declared once.
 
-Completeness: each Click option of ``serve``, ``mm_embedding_serve`` and
-``embeddings`` is an ``LlmArgs`` field or a ``SERVE_OPTIONS`` declaration, and
-each declaration names a real option. Goldens: the lists derived from the
-declarations (the server-only keys taken out of the YAML, the reserved ``--set``
-paths, the options the gRPC server rejects or ignores, the schema's server keys)
-are the lists the subcommands used before they were derived.
+Completeness: each Click option of ``serve``, ``mm_embedding_serve``,
+``embeddings`` and ``rerank`` is an ``LlmArgs`` field or a ``SERVE_OPTIONS``
+declaration, and each declaration names a real option. Goldens: the lists
+derived from the declarations (the server-only keys taken out of the YAML,
+the reserved ``--set`` paths, the options the gRPC server rejects or ignores,
+the schema's server keys) are the lists the subcommands used before they were
+derived.
 """
 
 import inspect
@@ -225,6 +226,7 @@ def test_config_overrides_use_the_derived_reserved_paths() -> None:
         ("serve", ("allow_request_chat_template", "internal_request_auth_key", "disagg_cluster")),
         ("mm_embedding_serve", ("allow_request_chat_template",)),
         ("embeddings", ()),
+        ("rerank", ()),
     ],
 )
 def test_yaml_options_are_the_server_keys_taken_out_of_the_yaml(command: str, expected) -> None:
@@ -306,7 +308,7 @@ def test_first_unsupported_grpc_option_treats_unset_values_as_absent() -> None:
     )
 
 
-def test_both_grpc_protocols_accept_the_auth_key() -> None:
+def test_both_grpc_protocols_declare_the_auth_key_as_accepted() -> None:
     auth_option = next(
         option for option in SERVE_OPTIONS if option.name == "internal_request_auth_key"
     )
@@ -337,6 +339,12 @@ def test_grpc_check_receives_every_declared_value(monkeypatch: pytest.MonkeyPatc
         captured["values"] = dict(values)
         raise _Stop()
 
+    for env_name in (
+        "TLLM_ENGINE_ENDPOINT",
+        "TLLM_ENGINE_READY_TIMEOUT",
+        "TLLM_ENGINE_CONTROL_TIMEOUT",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     monkeypatch.setattr(module, "first_unsupported_grpc_option", record)
     monkeypatch.setattr(module, "get_is_diffusion_only_model", lambda model: False)
     monkeypatch.setattr(inspect.getmodule(get_llm_args), "device_count", lambda: 1)

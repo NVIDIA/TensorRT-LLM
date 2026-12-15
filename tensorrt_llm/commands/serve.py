@@ -1994,18 +1994,7 @@ def serve(
             except Exception:
                 pass
         nonlocal server_role, allow_request_chat_template
-        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
-        extra_allow_request_chat_template = _pop_bool_config_option(
-            llm_args_extra_dict, "allow_request_chat_template")
-        allow_request_chat_template = (allow_request_chat_template
-                                       or extra_allow_request_chat_template)
-        internal_disagg_auth_key = validate_internal_request_auth_key(
-            llm_args_extra_dict.pop("internal_request_auth_key", None))
-        # Apply to the raw mapping first so a higher-precedence override can
-        # replace an invalid YAML value before nested config construction.
-        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
-                                                      parsed_config_overrides)
-        env_overrides = llm_args_extra_dict.get("env_overrides")
+        env_overrides = raw_llm_args_extra_dict.get("env_overrides")
         if isinstance(env_overrides, dict):
             if ("TLLM_ENGINE_ENDPOINT" in env_overrides
                     and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()

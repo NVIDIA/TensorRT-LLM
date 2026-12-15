@@ -329,9 +329,9 @@ def test_serve_llm_disagg_cluster_key_leaves_launcher_llm_args(monkeypatch, tmp_
 
 def test_disaggregated_mpi_worker_does_not_mutate_built_llm_args(monkeypatch):
     monkeypatch.setenv(
-        serve_module.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, "1"
+        disagg_module.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, "1"
     )
-    monkeypatch.setenv(serve_module.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
+    monkeypatch.setenv(disagg_module.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
     # The worker resolves the shared draft KV mode into the environment; the
     # test restores it afterwards.
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "auto")
@@ -346,7 +346,7 @@ def test_disaggregated_mpi_worker_does_not_mutate_built_llm_args(monkeypatch):
         server_configs=[SimpleNamespace(type="ctx", other_args={})], ctx_frontend_affinity=None
     )
     with (
-        mock.patch.object(serve_module._command_telemetry, "apply_disaggregated_telemetry_config"),
+        mock.patch.object(disagg_module._command_telemetry, "apply_disaggregated_telemetry_config"),
         mock.patch.object(disagg_module, "parse_disagg_config_file", return_value=stub_cfg),
         mock.patch.object(
             serve_module, "_build_llm_args_from_disagg_server_cfg", return_value=built
