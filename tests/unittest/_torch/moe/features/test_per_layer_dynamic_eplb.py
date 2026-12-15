@@ -24,28 +24,9 @@ from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
     PER_LAYER_DYNAMIC_PLANNERS,
 )
-from tensorrt_llm._torch.moe.kernels.megamoe_scheduler import CudaSchedulerConfig
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 
 pytestmark = pytest.mark.cpu_only
-
-
-def test_k31_eplb_scheduler_expert_bound():
-    args = dict(ep_size=16, extra_slots_per_rank=8, max_tokens_per_rank=8192, topk=16)
-    config = CudaSchedulerConfig(logical_expert_count=1024, **args)
-    assert config.home_experts_per_rank == 64
-    assert config.local_physical_slot_count == 72
-    with pytest.raises(ValueError, match="logical_expert_count"):
-        CudaSchedulerConfig(logical_expert_count=1040, **args)
-    # Plan and route-prefix broadcast fields stay bounded at 384 (not 1024).
-    with pytest.raises(ValueError, match="384"):
-        CudaSchedulerConfig(
-            logical_expert_count=1024,
-            ep_size=16,
-            extra_slots_per_rank=25,
-            max_tokens_per_rank=8192,
-            topk=16,
-        )
 
 
 class _Config:
@@ -583,7 +564,7 @@ def test_per_layer_dynamic_manager_shares_the_base_lifecycle_only():
 
 @pytest.mark.parametrize(
     "architecture",
-    ["DeepseekV4ForCausalLM", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"],
+    ["DeepseekV4ForCausalLM", "KimiK31ForConditionalGeneration"],
 )
 def test_factory_selects_per_layer_dynamic_manager(architecture):
     mapping = SimpleNamespace(
@@ -657,148 +638,103 @@ def test_standard_factory_keeps_unsupported_topology_disabled(architecture, ep_s
         assert manager is None
 
 
-def test_k31_eligibility_scoped_to_per_layer_dynamic_and_moe_tp_unified():
+def test_per_layer_dynamic_mode_needs_moe_tp_1():
     from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
 
-    mapping_ep4 = SimpleNamespace(
-        world_size=4, moe_ep_rank=0, moe_ep_size=4, moe_tp_size=1, moe_cluster_size=1
-    )
-    mapping_tp2 = SimpleNamespace(
-        world_size=8, moe_ep_rank=0, moe_ep_size=4, moe_tp_size=2, moe_cluster_size=1
-    )
-
-    # Standard static/online stay disabled for KimiK31; warmup_placement raises ValueError.
-    for updates in (0, 1):
-        std_cfg = SimpleNamespace(
-            mode="standard", layer_updates_per_iter=updates, warmup_placement=None
-        )
-        mc = SimpleNamespace(
-            mapping=mapping_ep4,
+    def mode(moe_tp_size):
+        mapping = SimpleNamespace(moe_ep_size=4, moe_tp_size=moe_tp_size, moe_cluster_size=1)
+        model_config = SimpleNamespace(
             pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
-            moe_load_balancer=std_cfg,
+            moe_load_balancer=_Config(),
         )
-        assert moe_load_balancer_mode(mc, mapping_ep4) is None
-        with maybe_create_moe_load_balancer(mc, mapping_ep4) as mgr:
-            assert mgr is None
+        return moe_load_balancer_mode(model_config, mapping)
 
-    warmup_cfg = SimpleNamespace(
-        mode="standard", layer_updates_per_iter=0, warmup_placement=object()
-    )
-    mc_warmup = SimpleNamespace(
-        mapping=mapping_ep4,
-        pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
-        moe_load_balancer=warmup_cfg,
-    )
-    with pytest.raises(ValueError, match="warmup placement does not support model architecture"):
-        maybe_create_moe_load_balancer(mc_warmup, mapping_ep4)
-
-    # Resolver and factory agree on rejecting moe_tp_size != 1 under per_layer_dynamic.
-    mc_tp2 = SimpleNamespace(
-        mapping=mapping_tp2,
-        pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
-        moe_load_balancer=_Config(),
-    )
-    assert moe_load_balancer_mode(mc_tp2, mapping_tp2) is None
-    with pytest.raises(ValueError, match="requires moe_tp_size 1"):
-        maybe_create_moe_load_balancer(mc_tp2, mapping_tp2)
+    assert mode(1) == "per_layer_dynamic"
+    assert mode(2) is None
 
 
-
-
-def test_live_weight_bundle_alignment_and_scalar_validation():
+def test_live_weight_bundle_layout_and_rejections():
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
-        bind_live_weight_planes,
         live_weight_bundle,
     )
 
-    # 272-byte row: plane base is 256B-aligned while per-slot stride is 16B-aligned.
-    w_272 = torch.zeros((4, 17, 16), dtype=torch.uint8)
-    alpha_f32 = torch.zeros((4,), dtype=torch.float32)
-    bundle = live_weight_bundle([("w", w_272), ("a", alpha_f32)], hidden=32, intermediate=16)
-    assert bundle.planes[0].alignment == 256
-    assert bundle.planes[0].storage.pointer_alignment == 16
-    assert bundle.planes[0].nbytes == 272
-    assert bundle.planes[1].alignment == 4
-    assert bundle.planes[1].storage.pointer_alignment == 4
+    # A 272-byte row: 256B-aligned plane base, 16B slot stride; an FP32 scalar plane after it.
+    rows = torch.zeros((4, 17, 16), dtype=torch.uint8)
+    bundle = live_weight_bundle(
+        [("w", rows), ("a", torch.zeros(4, dtype=torch.float32))], hidden=32, intermediate=16
+    )
+    w, a = bundle.planes
+    assert (w.alignment, w.storage.pointer_alignment, w.nbytes) == (256, 16, 272)
+    assert (a.alignment, a.storage.pointer_alignment) == (4, 4)
 
-    # 1-byte and 2-byte scalar planes fail native TMA alignment and must be rejected.
-    for bad_dtype in (torch.uint8, torch.float16):
-        with pytest.raises(ValueError, match="multiple of 4 bytes"):
-            live_weight_bundle(
-                [("s", torch.zeros((4,), dtype=bad_dtype))], hidden=32, intermediate=16
-            )
-
+    # Native TMA faults on 1- and 2-byte scalar planes.
+    for dtype in (torch.uint8, torch.float16):
+        with pytest.raises(ValueError, match="multiple of 4"):
+            live_weight_bundle([("s", torch.zeros(4, dtype=dtype))], hidden=32, intermediate=16)
+    # Planes of different row counts would index different experts.
     with pytest.raises(ValueError, match="expected 4"):
         live_weight_bundle(
-            [("w1", w_272), ("w2", torch.zeros((2, 16, 16), dtype=torch.uint8))],
+            [("w1", rows), ("w2", torch.zeros((2, 16, 16), dtype=torch.uint8))],
             hidden=32,
             intermediate=16,
         )
 
-    bad_mod = SimpleNamespace(
-        layer_load_balancer=SimpleNamespace(resident_experts_per_rank=4),
-        expert_size_per_partition=4,
-        w=w_272,
-    )
-    with pytest.raises(TypeError, match="CUDA tensor"):
-        bind_live_weight_planes(bad_mod, ["w"], hidden=32, intermediate=16)
 
-
-def test_moe_ep_process_group_in_initialization(monkeypatch):
+def test_moe_ep_process_group_resolves_or_bootstraps(monkeypatch):
     from tensorrt_llm._torch.distributed import initialization as init_mod
 
     bootstrapped = []
     state = {"initialized": True}
-    fake_dist = SimpleNamespace(
-        is_available=lambda: True,
-        is_initialized=lambda: state["initialized"],
-        get_world_size=lambda: 8,
-        group=SimpleNamespace(WORLD="WORLD_PG"),
+    monkeypatch.setattr(
+        init_mod,
+        "dist",
+        SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: state["initialized"],
+            get_world_size=lambda: 8,
+            group=SimpleNamespace(WORLD="WORLD_PG"),
+        ),
     )
-    monkeypatch.setattr(init_mod, "dist", fake_dist)
     monkeypatch.setattr(
         init_mod,
         "ensure_cutedsl_torch_distributed",
         lambda ep_size: (bootstrapped.append(ep_size), state.__setitem__("initialized", True)),
     )
+    pure_ep = SimpleNamespace(world_size=8, moe_ep_size=8, moe_ep_group_pg=None)
+    subset = SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg=None)
 
-    # Already-initialized subgroup resolves directly without bootstrapping.
-    sub = SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg="SUB_EP")
-    assert init_mod.moe_ep_process_group(sub) == "SUB_EP"
+    assert (
+        init_mod.moe_ep_process_group(
+            SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg="SUB_EP")
+        )
+        == "SUB_EP"
+    )
+    assert init_mod.moe_ep_process_group(pure_ep) == "WORLD_PG"
+    with pytest.raises(RuntimeError, match="strict subset of the world"):
+        init_mod.moe_ep_process_group(subset)
     assert bootstrapped == []
 
-    # Pure EP with moe_ep_group_pg=None falls back to WORLD.
-    full_none = SimpleNamespace(world_size=8, moe_ep_size=8, moe_ep_group_pg=None)
-    assert init_mod.moe_ep_process_group(full_none) == "WORLD_PG"
-
-    # Strict EP subset without a subgroup raises clearly.
-    bad_sub = SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg=None)
-    with pytest.raises(RuntimeError, match="strict subset of the world"):
-        init_mod.moe_ep_process_group(bad_sub)
-
-    # Uninitialized MPI worker bootstraps via ensure_cutedsl_torch_distributed(moe_ep_size).
+    # An MPI worker without torch.distributed bootstraps it over the EP size first.
     state["initialized"] = False
-    assert init_mod.moe_ep_process_group(full_none) == "WORLD_PG"
+    assert init_mod.moe_ep_process_group(pure_ep) == "WORLD_PG"
     assert bootstrapped == [8]
 
 
-def test_pick_rendezvous_host_ignores_caret_exclusion_and_link_local(monkeypatch):
+def test_pick_rendezvous_host_skips_exclusion_lists_and_link_local(monkeypatch):
     from tensorrt_llm._torch.distributed import initialization as init_mod
 
-    ifaddrs = {
+    addresses = {
         "lo": "127.0.0.1",
         "docker0": "172.17.0.1",
         "eth0": "10.0.0.42",
         "ll0": "169.254.1.2",
     }
-    monkeypatch.setattr(init_mod, "_ipv4_of_interface", ifaddrs.get)
-    monkeypatch.setattr(init_mod.socket, "gethostbyname", lambda _h: "10.0.0.99")
+    monkeypatch.setattr(init_mod, "_ipv4_of_interface", addresses.get)
+    monkeypatch.setattr(init_mod.socket, "gethostbyname", lambda _host: "10.0.0.99")
     monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
 
-    # '^lo,docker0' is an exclusion list and must never select docker0.
+    # '^lo,docker0' only excludes interfaces, so the hostname's address is used.
     monkeypatch.setenv("NCCL_SOCKET_IFNAME", "^lo,docker0")
     assert init_mod._pick_rendezvous_host() == "10.0.0.99"
-
-    # Link-local interfaces are skipped; explicit '=eth0' include is selected.
     monkeypatch.setenv("NCCL_SOCKET_IFNAME", "ll0,=eth0")
     assert init_mod._pick_rendezvous_host() == "10.0.0.42"

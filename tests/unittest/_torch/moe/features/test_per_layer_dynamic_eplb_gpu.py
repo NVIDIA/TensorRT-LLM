@@ -420,126 +420,92 @@ def _run_live_planes_rank(
     num_tokens: int,
     helper_slot_mode: str,
 ) -> tuple[int, list[str], bool]:
-    """Run HALO-Q over planes bound with bind_live_weight_planes on one rank."""
+    """Bind two shaped planes and an FP32 scalar plane with ``bind_live_weight_planes``, run two
+    HALO-Q steps whose tokens all go to one rank's experts, and check that every slot this rank
+    is routed to holds its expert's rows in every plane."""
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
         bind_live_weight_planes,
     )
 
     rank = mpi_rank()
     torch.cuda.set_device(rank)
-    experts_per_rank = num_experts // world_size
-    errors: list[str] = []
-
-    config = MoePerLayerDynamicLoadBalancerConfig(
-        num_slots=num_experts + world_size * helper_slots,
-        auxiliary_sms=4,
-        helper_slot_mode=helper_slot_mode,
-    )
+    home = num_experts // world_size
+    slot_stride = home + helper_slots
     mapping = Mapping(
-        world_size=world_size,
-        rank=rank,
-        tp_size=world_size,
-        moe_ep_size=world_size,
-        moe_tp_size=1,
+        world_size=world_size, rank=rank, tp_size=world_size, moe_ep_size=world_size, moe_tp_size=1
     )
     model_config = ModelConfig(
         pretrained_config=PretrainedConfig(architectures=["KimiK31ForConditionalGeneration"]),
         mapping=mapping,
-        moe_load_balancer=config,
+        moe_load_balancer=MoePerLayerDynamicLoadBalancerConfig(
+            num_slots=num_experts + world_size * helper_slots,
+            auxiliary_sms=4,
+            helper_slot_mode=helper_slot_mode,
+        ),
     )
+    # Each expert's rows hold a value of its id, per plane.
+    experts = torch.arange(num_experts)
+    full = {
+        "w_plane": (experts % 251).to(torch.uint8).view(-1, 1, 1).expand(-1, 16, 32).contiguous(),
+        "s_plane": ((experts * 7 + 3) % 251)
+        .to(torch.uint8)
+        .view(-1, 1, 1)
+        .expand(-1, 4, 16)
+        .contiguous(),
+        "a_plane": (experts + 1).float() * 0.25,
+    }
+    mine = slice(rank * home, (rank + 1) * home)
 
-    full_w = torch.empty((num_experts, 16, 32), dtype=torch.uint8)
-    full_s = torch.empty((num_experts, 4, 16), dtype=torch.uint8)
-    full_a = torch.arange(1, num_experts + 1, dtype=torch.float32) * 0.25
-    for e in range(num_experts):
-        full_w[e].fill_(e % 251)
-        full_s[e].fill_((e * 7 + 3) % 251)
-
-    lo = rank * experts_per_rank
-    hi = lo + experts_per_rank
-
-    class _StandInMoE(torch.nn.Module):
+    class _Backend(torch.nn.Module):
         def __init__(self, layer_load_balancer):
             super().__init__()
             self.layer_load_balancer = layer_load_balancer
-            self.expert_size_per_partition = experts_per_rank
+            self.expert_size_per_partition = home
             self.max_tokens_per_rank_capacity = num_tokens
             self.ep_process_group = None
             self.mapping = mapping
             self.layer_idx = 0
-            self.w_plane = torch.nn.Parameter(
-                full_w[lo:hi].cuda().contiguous(), requires_grad=False
-            )
-            self.s_plane = torch.nn.Parameter(
-                full_s[lo:hi].cuda().contiguous(), requires_grad=False
-            )
-            self.register_buffer("a_plane", full_a[lo:hi].cuda().contiguous())
+            # A Parameter and buffers: bind_live_weight_planes re-points both kinds.
+            self.w_plane = torch.nn.Parameter(full["w_plane"][mine].cuda(), requires_grad=False)
+            self.register_buffer("s_plane", full["s_plane"][mine].cuda())
+            self.register_buffer("a_plane", full["a_plane"][mine].cuda())
 
+    errors: list[str] = []
     main = torch.cuda.Stream()
     with maybe_create_moe_load_balancer(model_config, mapping) as balancer:
-        assert balancer is not None
         layer = balancer.add_layer(
-            expert_count=num_experts,
-            top_k=top_k,
-            slot_count_per_rank=experts_per_rank + helper_slots,
+            expert_count=num_experts, top_k=top_k, slot_count_per_rank=slot_stride
         )
-        module = _StandInMoE(layer)
-        bind_live_weight_planes(
-            module,
-            ("w_plane", "s_plane", "a_plane"),
-            hidden=512,
-            intermediate=256,
-        )
-        layer.bind_backend(module)
+        backend = _Backend(layer)
+        bind_live_weight_planes(backend, tuple(full), hidden=512, intermediate=256)
+        layer.bind_backend(backend)
         for step, hot_rank in enumerate((0, 1)):
-            n_tok = 0 if (step == 1 and rank == world_size - 1) else num_tokens
-            hot_lo = hot_rank * experts_per_rank
-            sel = torch.empty((n_tok, top_k), dtype=torch.int32, device="cuda")
-            if n_tok > 0:
-                base = torch.arange(n_tok, dtype=torch.int32, device="cuda").unsqueeze(1)
-                cols = torch.arange(top_k, dtype=torch.int32, device="cuda").unsqueeze(0)
-                sel = hot_lo + ((base + cols) % min(experts_per_rank, max(top_k, 4)))
+            # The last rank routes no tokens in the second step.
+            tokens = 0 if (step == 1 and rank == world_size - 1) else num_tokens
+            offsets = (torch.arange(tokens).unsqueeze(1) + torch.arange(top_k)) % min(
+                home, max(top_k, 4)
+            )
+            ids = (hot_rank * home + offsets).to(torch.int32).cuda()
             main.wait_stream(torch.cuda.default_stream())
             with MoeLoadBalancerIterContext(balancer), torch.cuda.stream(main):
-                remapped = layer.route(sel)
+                slots = layer.route(ids)
                 plan = layer.require_replica_plan()
                 plan.wait_for_routes()
-                remapped = remapped.clone()
+                slots = slots.clone()
                 layer.finish_replica_plan(plan)
             # Every rank's helper copies have landed once all devices are idle.
             torch.cuda.synchronize()
             dist.barrier()
-            w_snap = module.w_plane.clone()
-            s_snap = module.s_plane.clone()
-            a_snap = module.a_plane.clone()
-            slot_stride = experts_per_rank + helper_slots
-            if n_tok > 0:
-                flat_orig = sel.cpu().reshape(-1).tolist()
-                flat_slot = remapped.cpu().reshape(-1).tolist()
-                helper_used = False
-                for orig_e, phys in zip(flat_orig, flat_slot, strict=True):
-                    dst_rank = phys // slot_stride
-                    local_slot = phys % slot_stride
-                    if local_slot >= experts_per_rank:
-                        helper_used = True
-                    if dst_rank == rank:
-                        if not torch.equal(w_snap[local_slot].cpu(), full_w[orig_e]):
-                            errors.append(
-                                f"step {step}: w_plane mismatch for expert {orig_e} at slot {local_slot}"
-                            )
-                            break
-                        if not torch.equal(s_snap[local_slot].cpu(), full_s[orig_e]):
-                            errors.append(
-                                f"step {step}: s_plane mismatch for expert {orig_e} at slot {local_slot}"
-                            )
-                            break
-                        if float(a_snap[local_slot].cpu()) != float(full_a[orig_e]):
-                            errors.append(
-                                f"step {step}: a_plane mismatch for expert {orig_e} at slot {local_slot}"
-                            )
-                            break
-                if not helper_used:
-                    errors.append(f"step {step}: expected at least one helper-routed assignment")
+            if tokens == 0:
+                continue
+            ids, slots = ids.flatten().long().cpu(), slots.flatten().long().cpu()
+            if not bool((slots % slot_stride >= home).any()):
+                errors.append(f"step {step}: no route reached a helper slot")
+            here = slots // slot_stride == rank
+            local = (slots[here] % slot_stride).cuda()
+            for name, rows in full.items():
+                if not torch.equal(getattr(backend, name)[local].cpu(), rows[ids[here]]):
+                    errors.append(f"step {step}: {name} rows differ from their experts' rows")
         shut_down = balancer.shutdown()
     return rank, errors, shut_down
 

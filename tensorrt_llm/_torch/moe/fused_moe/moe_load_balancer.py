@@ -1287,10 +1287,8 @@ adaptive_only_moe_model_arch_list = [
     'KimiK31ForConditionalGeneration',
 ]
 
-# Architectures the engine balances under per-layer dynamic EPLB only, as for
-# adaptive_only_moe_model_arch_list: their MoE layers bind their expert weights
-# to the balancer's live weight planes (per_layer_dynamic_eplb/live_planes.py),
-# and standard EPLB stays off for them.
+# Architectures the engine balances under per-layer dynamic EPLB only: their MoE
+# layers bind their own weights to its arena (per_layer_dynamic_eplb/live_planes.py).
 per_layer_dynamic_only_moe_model_arch_list = [
     'KimiK31ForConditionalGeneration',
 ]
