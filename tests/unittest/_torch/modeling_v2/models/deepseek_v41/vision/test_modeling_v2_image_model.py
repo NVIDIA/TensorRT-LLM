@@ -3,6 +3,7 @@
 """Check image masks, tower inputs, decoder arguments and request admission on CPU."""
 
 import re
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -11,7 +12,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from _torch.modeling_v2.test_modeling_v2_multimodal import _TinyLlm
+from _torch.modeling_v2.test_modeling_v2_multimodal import IMAGE_TOKEN, _TinyLlm
+from PIL import Image
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -22,9 +24,18 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model impo
     refuse_image_request,
     refuse_image_step,
 )
-from tensorrt_llm._torch.models.deepseek_v41_processor import image_item_record
+from tensorrt_llm._torch.models.deepseek_v41_processor import (
+    DeepseekV41InputProcessor,
+    image_item_record,
+)
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
-from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalParams
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm.inputs import create_input_processor_with_hash
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalParams,
+    MultimodalRuntimeData,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -286,3 +297,117 @@ def test_text_targets_refuse_image_input_without_the_encoder():
     refuse_image_step(step, serves_images=True)
     refuse_image_step([], serves_images=False)
     refuse_image_step([MultimodalParams()], serves_images=False)
+
+
+# (gray level, pixel size) of three images: 4, 8 and 8 patches
+_X, _Y, _Z = (0, (4, 4)), (255, (8, 4)), (127, (8, 4))
+
+
+def _image_model_and_processor() -> tuple[DeepseekV41ImageModel, DeepseekV41InputProcessor]:
+    class Images(DeepseekV41ImageModel):
+        llm_class = _TextTarget
+
+    config = _image_config(
+        IMAGE_TOKEN, text_hidden=1, patch_size=2, downsample_ratio=2, min_pixels=0
+    )
+    tokenizer = Mock(unk_token_id=None, all_special_tokens=[], all_special_ids=[])
+    tokenizer.convert_tokens_to_ids.return_value = IMAGE_TOKEN
+    processor = DeepseekV41InputProcessor("unused", config, tokenizer)
+    model = Images(ModelConfig(pretrained_config=config, modeling_v2_target=Images))
+    return model, processor
+
+
+def test_composite_validates_processor_images_and_dummy() -> None:
+    model, processor = _image_model_and_processor()
+    ids, extra = processor(
+        {
+            "prompt_token_ids": [IMAGE_TOKEN],
+            "multi_modal_data": {"image": [Image.new("RGB", (4, 4))]},
+        },
+        None,
+    )
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=ids,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        py_multimodal_data=extra["multimodal_data"],
+    )
+    model.validate_request(request)
+    dummy = processor.get_dummy_mm_data(max_num_encoder_tokens=16, mm_counts={"image": 1})
+    request.py_multimodal_data = dummy
+    model.validate_request(request)
+    dummy["image"]["num_tokens"][0] += 1
+    with pytest.raises(ValueError, match="image 0: num_tokens"):
+        model.validate_request(request)
+
+
+_Request = tuple[torch.Tensor, MultimodalParams]
+
+
+def _recording_image_model(
+    budget: int | None = None,
+) -> tuple[
+    DeepseekV41ImageModel, list[list[int]], Callable[..., _Request], Callable[..., list[float]]
+]:
+    """Record the gray levels in each tower call and return the fused values at image positions."""
+    model, raw_processor = _image_model_and_processor()
+    processor = create_input_processor_with_hash(raw_processor)
+    if budget is not None:
+        model.model_config.extra_attrs["encoder_max_num_tokens"] = budget
+    tower, calls = model.mm_encoders["vision"], []
+
+    def encode_one(
+        pixels: torch.Tensor, n_h: int, n_w: int, rows: int, columns: int, length: int
+    ) -> torch.Tensor:
+        calls[-1].append(round(float(pixels.flatten()[0])))
+        return torch.full((length, 1), float(calls[-1][-1]))
+
+    encode_one.dtype, encode_one.w = torch.float32, {"image_start": torch.zeros(1)}
+    del tower.encoder
+    tower.encoder = encode_one
+    tower.register_forward_pre_hook(lambda *_: calls.append([]))
+
+    def request(*images: tuple[int, tuple[int, int]]) -> _Request:
+        ids, extra = processor(
+            {
+                "prompt_token_ids": [1] + [IMAGE_TOKEN, 2] * len(images),
+                "multi_modal_data": {
+                    "image": [Image.new("L", size, gray) for gray, size in images]
+                },
+            },
+            None,
+        )
+        data = extra["multimodal_data"]
+        return torch.tensor(ids), MultimodalParams(
+            multimodal_data=data,
+            multimodal_input=extra["multimodal_input"],
+            multimodal_runtime=MultimodalRuntimeData(
+                0, len(ids), data["multimodal_embed_mask_cumsum"]
+            ),
+        )
+
+    def step(*requests: _Request) -> list[float]:
+        ids = torch.cat([ids for ids, _ in requests])
+        mask = ids == IMAGE_TOKEN
+        fused = model(
+            SimpleNamespace(num_contexts=len(requests), num_generations=0),
+            ids,
+            multimodal_params=[params for _, params in requests],
+            mm_token_indices=mask.nonzero().flatten(),
+            text_token_indices=(~mask).nonzero().flatten(),
+        )["inputs_embeds"]
+        return fused[mask, 0].tolist()
+
+    return model, calls, request, step
+
+
+def test_tower_calls_are_bounded_by_the_encoder_budget() -> None:
+    """Requests can share a call. Split oversized requests by image and preserve prompt order."""
+    _, calls, request, step = _recording_image_model(budget=12)
+    assert step(request(_X), request(_Y)) == [-1.0] * 4 + [1.0] * 5
+    assert calls == [[-1, 1]]
+    calls.clear()
+    assert step(request(_Y, _X, _Z), request(_X)) == [1.0] * 5 + [-1.0] * 4 + [0.0] * 5 + [-1.0] * 4
+    assert calls == [[1, -1], [0, -1]]
