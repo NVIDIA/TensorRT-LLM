@@ -456,6 +456,7 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
     torch.manual_seed(8642 + rank)
     # Uneven row-parallel shards retain aligned but rank-local K (256/128).
     local_k = linear.weight.shape[1]
+    assert local_k == (256 if rank == 0 else 128)
     input = torch.randn(2, 5, local_k, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(256, local_k, device="cuda", dtype=torch.bfloat16)
     weight_fp8, weight_scale = _quantize_weight_128x128(weight)
@@ -533,6 +534,34 @@ def _workspace_limit_worker(rank: int, port: int) -> None:
                 else:
                     runner.run_gemm(input, weight, -1)
         torch.cuda.synchronize()
+        mapping = VisualGenMapping(world_size=2, rank=rank, tp_size=2)
+        linear = Linear(
+            256,
+            64,
+            bias=True,
+            dtype=torch.float16,
+            mapping=mapping,
+            tensor_parallel_mode=TensorParallelMode.ROW,
+            allreduce_strategy=AllReduceStrategy.NCCL,
+        ).cuda()
+        linear.weight.data.fill_(1)
+        linear.bias.data.fill_(0.5)
+        assert linear.use_fused_gemm_allreduce
+        torch.testing.assert_close(linear(input), torch.full_like(captured, 256.5), rtol=0, atol=0)
+        assert not linear.use_fused_gemm_allreduce
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+            CUDAGraphRunner,
+            CUDAGraphRunnerConfig,
+        )
+
+        graph_runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        key = graph_runner.get_graph_key(input)
+        graph_runner.capture(key, linear, (input,), {})
+        torch.testing.assert_close(
+            graph_runner.replay(key, (input,), {}), torch.full_like(captured, 256.5), rtol=0, atol=0
+        )
+        # Quantized dispatch must fall back too; existing raw graph bindings survive.
+        _run_visual_gen_fp8_blockscale_linear(rank, 2)
         graph.replay()
         torch.testing.assert_close(captured, torch.full_like(captured, 256), rtol=0, atol=0)
     finally:

@@ -5285,9 +5285,19 @@ class Linear(nn.Module):
                 output = fused_norm
             elif self.reduce_output:
                 if use_fused_gemm_allreduce:
-                    output = self.apply_linear_allreduce(
-                        input, self.bias, layer_idx)
-                else:
+                    try:
+                        output = self.apply_linear_allreduce(
+                            input, self.bias, layer_idx)
+                    except RuntimeError as exc:
+                        if "GEMM+allreduce workspace slot limit (" not in str(
+                                exc):
+                            raise
+                        # All ranks agree on capacity, and slots are never
+                        # reclaimed. Keep this layer on the fallback during
+                        # subsequent CUDA graph capture as well as eager calls.
+                        self.use_fused_gemm_allreduce = False
+                        use_fused_gemm_allreduce = False
+                if not use_fused_gemm_allreduce:
                     fuse_bias = self._maybe_fuse_bias_into_allreduce(
                         bias, all_reduce_params)
                     bias = None if fuse_bias else bias

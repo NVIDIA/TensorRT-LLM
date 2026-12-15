@@ -217,6 +217,12 @@ public:
 
         std::shared_ptr<IpcCommunicator> communicator;
         auto const handleType = detail::getIpcNvlsMemHandleType();
+        auto const handleTypes = allGather({static_cast<int64_t>(handleType)});
+        for (auto const peerHandleType : handleTypes)
+        {
+            TLLM_CHECK_WITH_INFO(peerHandleType == static_cast<int64_t>(handleType),
+                "TorchDist NVLS ranks selected different IPC handle types; check FABRIC permissions on every rank");
+        }
         if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
         {
             communicator = std::make_shared<IpcFabricProcessGroupCommunicator>(mProcessGroup);
