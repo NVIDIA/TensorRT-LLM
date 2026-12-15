@@ -131,7 +131,7 @@ target_link_libraries(
   tllm_common_nccl_comm
   PUBLIC tllm::common_nccl
   PRIVATE tllm::runtime_distributed tllm::runtime_ipc_nvls
-          tllm::common_native_memory)
+          tllm::common_native_memory tllm::common_environment)
 if(ENABLE_MULTI_DEVICE)
   target_link_libraries(tllm_common_nccl_comm PRIVATE pg_utils)
 endif()
