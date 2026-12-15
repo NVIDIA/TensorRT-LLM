@@ -168,9 +168,9 @@ class GrpcRequestManager:
             if self.llm is None:
                 return False, "LLM not initialized"
 
-            # An encode-only LLM has no generation executor; SMG serves
-            # generate requests only.
-            if self.llm.args.encode_only is True:
+            # An encode-only LLM (or one whose generation executor was never
+            # built or was released by shutdown()) has no generation executor.
+            if self.llm.args.encode_only is True or not self.llm.executor_available:
                 return False, "Executor is not available"
             # check_health() drains queued errors and checks MPI worker
             # liveness and the fatal error state, not just shutdown.
@@ -182,10 +182,6 @@ class GrpcRequestManager:
                     short = (lines[0] if lines else type(exc).__name__)[:200]
                     error_msg = f"{type(exc).__name__}: {short}"
                     logger.error(f"Health check fatal error: {repr(exc)}")
-                elif self.llm.shutdown_started and not self.llm.engine_dead:
-                    # No fatal error and no dead engine: shutdown() released
-                    # (or is releasing) the generation executor.
-                    error_msg = "Executor is not available"
                 return False, error_msg
 
             return True, "OK"

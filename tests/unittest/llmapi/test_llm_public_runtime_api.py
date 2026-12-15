@@ -150,6 +150,21 @@ def test_engine_dead_follows_the_executor():
 
 
 # ---------------------------------------------------------------------------
+# BaseLLM.executor_available
+# ---------------------------------------------------------------------------
+def test_executor_available_reflects_attached_generation_executor():
+    executor = _NoOpExecutor()
+    llm = _llm(executor)
+    assert llm.executor_available is True
+    executor.doing_shutdown = True
+    assert llm.executor_available is True
+    assert _llm(None).executor_available is False
+    assert (
+        _llm(None, encode_only=True, encoder_executor=_NoOpExecutor()).executor_available is False
+    )
+
+
+# ---------------------------------------------------------------------------
 # GenerationExecutor.fatal_error and engine_dead
 # ---------------------------------------------------------------------------
 def test_executor_fatal_error_property():

@@ -103,7 +103,7 @@ if TYPE_CHECKING:
 class _FakeLlm:
     _executor: SimpleNamespace
     llm_id: str
-    _check_health: Callable[[], bool]
+    check_health: Callable[[], bool]
     get_stats: "_GetStats"
 
     def __init__(self, results: list[Any]) -> None:

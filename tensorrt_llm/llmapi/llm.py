@@ -402,6 +402,7 @@ TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
         fatal_error (BaseException, optional): The unrecoverable engine error the executor recorded, or None.
         shutdown_started (bool): Whether shutdown of the generation executor has begun.
         engine_dead (bool): Whether the engine is known dead (a worker died or a fatal error was recorded).
+        executor_available (bool): Whether a generation executor is currently attached to this LLM.
 """
 
 
@@ -2388,6 +2389,17 @@ class BaseLLM:
         """
         executor = getattr(self, "_executor", None)
         return False if executor is None else executor.engine_dead
+
+    @property
+    @set_api_status("prototype")
+    def executor_available(self) -> bool:
+        """Whether a generation executor is currently attached to this LLM.
+
+        False for ``encode_only=True``, before executor creation, or after
+        ``shutdown()`` has released the executor. Remains True while the
+        executor is still attached during graceful shutdown.
+        """
+        return getattr(self, "_executor", None) is not None
 
     @staticmethod
     def _shutdown_wrapper(self_ref):

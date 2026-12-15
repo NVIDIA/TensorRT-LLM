@@ -645,3 +645,6 @@ properties:
   engine_dead:
     annotation: bool
     default: inspect._empty
+  executor_available:
+    annotation: bool
+    default: inspect._empty
