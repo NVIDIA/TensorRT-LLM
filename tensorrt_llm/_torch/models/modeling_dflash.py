@@ -1969,13 +1969,14 @@ class DFlashForCausalLM(nn.Module):
         num_layers = getattr(self.config, "num_hidden_layers", None)
         if num_layers is None:
             num_layers = len(self.model.layers)
+        if self._kv_cache_scales is not None:
+            reason = self.fp8_kv_cache_unsupported_reason()
+            if reason is not None:
+                raise ValueError(f"FP8 draft KV cache is unsupported: {reason}")
         lowerings = []
         for layer_idx in range(num_layers):
             causal, window_size = self._resolve_block_attention(layer_idx)
             if self._kv_cache_scales is not None:
-                reason = self.fp8_kv_cache_unsupported_reason()
-                if reason is not None:
-                    raise ValueError(f"FP8 draft KV cache is unsupported: {reason}")
                 lowering = "scaled FP8 causal decode + future-block merge"
             elif causal:
                 lowering = "causal decode"
