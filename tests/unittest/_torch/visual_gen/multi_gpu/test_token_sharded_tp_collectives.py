@@ -95,7 +95,13 @@ def _worker(rank, world_size, backend, test_fn, port):
         device = torch.device("cuda", torch.cuda.current_device())
     else:
         device = torch.device("cpu")
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+    init_torch_distributed(
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
+    )
     try:
         test_fn(rank, world_size, device)
         dist.barrier()

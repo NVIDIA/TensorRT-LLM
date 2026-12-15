@@ -8,12 +8,15 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
+from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm.logger import logger
+
+from .pg_utils import nccl_process_group_options
 
 __all__ = [
     "init_torch_distributed",
@@ -30,6 +33,7 @@ def init_torch_distributed(
     store: dist.Store | None = None,
     init_method: str | None = None,
     device_id: torch.device | None = None,
+    timeout: timedelta | None = None,
 ) -> None:
     """Initialize a worker's default PyTorch process group with its launch settings.
 
@@ -44,6 +48,7 @@ def init_torch_distributed(
         store: Launcher-provided rendezvous store, mutually exclusive with init_method.
         init_method: Rendezvous URL; PyTorch defaults to ``env://`` without a store.
         device_id: CUDA device already assigned by the worker, when eager NCCL setup is needed.
+        timeout: Process-group operation timeout; PyTorch's backend default when unset.
     """
     # Pass only the rendezvous arguments that the caller set, so that each
     # caller makes the same init_process_group() call as it would directly.
@@ -52,6 +57,14 @@ def init_torch_distributed(
         rendezvous["store"] = store
     if init_method is not None:
         rendezvous["init_method"] = init_method
+    if timeout is not None:
+        rendezvous["timeout"] = timeout
+    options = nccl_process_group_options(backend) if device_id is None else None
+    if options is not None and torch.cuda.is_available():
+        rendezvous["pg_options"] = options
+        if timeout is not None:
+            options._timeout = timeout
+        device_id = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group(
         backend=backend,
         rank=rank,
@@ -187,8 +200,8 @@ def ensure_deepgemm_torch_distributed() -> None:
     ``__init__`` synchronously during model build. Rank 0 picks a
     free port and bcasts (host, port) so single- and multi-node both
     work; the retry on RuntimeError absorbs the close()→bind() race
-    on busy hosts. ``device_id`` uses intra-node local rank because
-    ``global_rank % device_count`` is wrong on multi-node launches.
+    on busy hosts. ``device_id`` uses the CUDA device already selected
+    by the worker rather than deriving another device from MPI ranks.
     """
     try:
         from mpi4py import MPI
@@ -199,19 +212,6 @@ def ensure_deepgemm_torch_distributed() -> None:
     world_size = comm.Get_size()
     if world_size <= 1:
         return
-
-    try:
-        local_comm = comm.Split_type(MPI.COMM_TYPE_SHARED)
-        local_rank = local_comm.Get_rank()
-    except Exception:
-        local_rank = int(
-            os.environ.get(
-                "OMPI_COMM_WORLD_LOCAL_RANK",
-                os.environ.get(
-                    "MV2_COMM_WORLD_LOCAL_RANK", rank % max(1, torch.cuda.device_count())
-                ),
-            )
-        )
 
     def _pick_rendezvous() -> tuple[str, int] | None:
         """Let rank 0 select the endpoint that will be broadcast to MPI peers."""
@@ -253,7 +253,7 @@ def ensure_deepgemm_torch_distributed() -> None:
 
     device_id = None
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-        device_id = torch.device("cuda", local_rank % torch.cuda.device_count())
+        device_id = torch.device("cuda", torch.cuda.current_device())
     try:
         init_torch_distributed(
             backend="nccl",
@@ -275,6 +275,6 @@ def ensure_deepgemm_torch_distributed() -> None:
         )
     logger.info(
         f"[MegaMoE] Initialized torch.distributed from mpi4py "
-        f"(rank={rank}, local_rank={local_rank}, "
+        f"(rank={rank}, device={device_id}, "
         f"world_size={world_size}, master={host}:{port}, backend=nccl)"
     )

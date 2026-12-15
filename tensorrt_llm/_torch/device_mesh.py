@@ -195,15 +195,20 @@ class DeviceMeshTopologyImpl(_MappingBaseForTypeCheck):
         dims += ["cp"]
         shape += [self.cp_size]
 
+        from tensorrt_llm._torch.distributed.pg_utils import (
+            device_mesh_backend_options, flatten_device_mesh)
+
         cls.device_mesh = init_device_mesh(
             "cuda",
             mesh_shape=tuple(shape),
             mesh_dim_names=tuple(dims),
+            **device_mesh_backend_options(tuple(shape)),
         )
 
         if self.moe_ep_size > 1:
-            cls.tp_mesh = cls.device_mesh["moe_tp",
-                                          "moe_ep"]._flatten(mesh_dim_name="tp")
+            cls.tp_mesh = flatten_device_mesh(cls.device_mesh["moe_tp",
+                                                              "moe_ep"],
+                                              mesh_dim_name="tp")
         logger.debug(f"DeviceMeshTopology.device_mesh: {cls.device_mesh}")
         logger.debug(f"DeviceMeshTopology.tp_mesh: {cls.tp_mesh}")
 

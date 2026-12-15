@@ -113,7 +113,10 @@ class TestMapping(unittest.TestCase):
             )
 
         os.environ["TLLM_DISABLE_MPI"] = "1"
-        dist.init_process_group("nccl", rank=rank, world_size=world_size)
+        from tensorrt_llm._torch.distributed.initialization import \
+            init_torch_distributed
+
+        init_torch_distributed(backend="nccl", rank=rank, world_size=world_size)
 
         mapping_device_mesh = Mapping(
             world_size=world_size,

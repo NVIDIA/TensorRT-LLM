@@ -110,6 +110,8 @@ def _skip_reason() -> str | None:
 
 def _init_process_group(rank: int, world: int) -> None:
     """Join the NCCL WORLD group, which MegaMoE resolves as its EP group."""
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     host = "127.0.0.1"
     store = None
     if rank == 0:
@@ -124,7 +126,7 @@ def _init_process_group(rank: int, world: int) -> None:
         WORLD_SIZE=str(world),
         LOCAL_RANK=str(rank),
     )
-    dist.init_process_group(backend="nccl", store=store, rank=rank, world_size=world)
+    init_torch_distributed(backend="nccl", store=store, rank=rank, world_size=world)
 
 
 def _skewed_logits(logits: torch.Tensor, hot_rank: int | None) -> torch.Tensor:

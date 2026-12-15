@@ -72,7 +72,13 @@ def _worker(rank, world_size, test_fn, port):
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
     torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+    init_torch_distributed(
+        backend="nccl",
+        rank=rank,
+        world_size=world_size,
+    )
     try:
         test_fn(rank, world_size)
     finally:

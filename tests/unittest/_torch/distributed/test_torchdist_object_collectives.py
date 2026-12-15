@@ -59,9 +59,16 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def world():
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
-    dist.init_process_group("nccl", timeout=datetime.timedelta(seconds=180))
+    init_torch_distributed(
+        backend="nccl",
+        rank=int(os.environ["RANK"]),
+        world_size=WORLD_SIZE,
+        timeout=datetime.timedelta(seconds=180),
+    )
     yield dist.get_rank(), dist.get_world_size(), local_rank
     dist.barrier()
     dist.destroy_process_group()

@@ -154,6 +154,25 @@ def gloo_world():
         dist.destroy_process_group()
 
 
+def test_debug_wrapped_gloo_remains_unsupported(gloo_world):
+    previous_level = dist.get_debug_level()
+    group = None
+    try:
+        dist.set_debug_level(dist.DebugLevel.DETAIL)
+        created = dist.new_group(backend="gloo")
+        assert isinstance(created, dist.ProcessGroup)
+        group = created
+        device = torch.device("cpu")
+        backend = group._get_backend(device)
+        assert isinstance(backend, dist.distributed_c10d._ProcessGroupWrapper)
+        assert backend.name() == "gloo"
+        assert symm_mem_pool._nccl_backend_reasons(group, device)
+    finally:
+        if group is not None:
+            dist.destroy_process_group(group)
+        dist.set_debug_level(previous_level)
+
+
 def test_probe_declines_gloo_without_cuda(gloo_world):
     ok, reason = probe_symmetric_memory(gloo_world, torch.device("cpu"))
     assert ok is False

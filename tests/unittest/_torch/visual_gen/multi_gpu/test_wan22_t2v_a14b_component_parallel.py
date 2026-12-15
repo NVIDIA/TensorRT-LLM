@@ -83,7 +83,13 @@ def _spawn(worker, *args) -> dict:
 def _init_rank(rank: int, port: int) -> None:
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=WORLD_SIZE)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+    init_torch_distributed(
+        backend="nccl",
+        rank=rank,
+        world_size=WORLD_SIZE,
+    )
 
 
 def _run_cases(model, cases) -> dict[str, torch.Tensor]:

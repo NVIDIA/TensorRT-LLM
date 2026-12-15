@@ -12,13 +12,18 @@ import torch.multiprocessing as mp
 
 def _check_exchange(rank: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.ulysses_qkv import (
         ulysses_qkv_all_to_all,
         ulysses_unscatter_qkv,
     )
 
-    dist.init_process_group(
-        "nccl", rank=rank, world_size=2, init_method=init_method, timeout=timedelta(seconds=90)
+    init_torch_distributed(
+        backend="nccl",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=90),
     )
     try:
         for cell in ulysses_qkv_all_to_all.CELLS:

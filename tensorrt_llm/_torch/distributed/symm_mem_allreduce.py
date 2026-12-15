@@ -14,6 +14,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as torch_symm_mem
 from torch import nn
 
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -103,7 +104,7 @@ class SymmetricMemoryAllReduce(nn.Module):
                 return
             # Get actual TP group ranks from mapping (tp_group is a property, not a method)
             tp_group_ranks = mapping.tp_group
-            self.group = dist.new_group(tp_group_ranks) if len(tp_group_ranks) > 1 else None
+            self.group = new_process_group(tp_group_ranks) if len(tp_group_ranks) > 1 else None
 
         # Enable symmetric memory for this group
         try:

@@ -165,7 +165,9 @@ def _ensure_dist_for_megamoe(moe_backend: str, rank: int, world_size: int) -> No
         return
     if world_size == 1:
         torch.cuda.set_device(rank)
-        dist.init_process_group(
+        from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+        init_torch_distributed(
             backend="nccl",
             store=dist.HashStore(),
             rank=rank,
@@ -200,7 +202,9 @@ def _ensure_dist_for_megamoe(moe_backend: str, rank: int, world_size: int) -> No
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ["LOCAL_RANK"] = str(rank)
     torch.cuda.set_device(rank)
-    dist.init_process_group(
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+    init_torch_distributed(
         backend="nccl",
         store=store,
         rank=rank,
