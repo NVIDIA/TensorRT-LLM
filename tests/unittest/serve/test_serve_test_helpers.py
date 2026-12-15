@@ -446,7 +446,8 @@ def test_hold_after_steps_release_and_cancellation():
         consumer = asyncio.create_task(consume_rest())
         await asyncio.sleep(0)  # the consumer reaches the hold
         promise.release()
-        await consumer  # release ends the wait with a finished result
+        # release ends the wait with a finished result
+        await asyncio.wait_for(consumer, timeout=1.0)
         assert rest == [(True, "stop", "")]
         assert promise.finished
 
@@ -479,14 +480,14 @@ def test_hold_after_steps_release_and_cancellation():
         t_preserved = asyncio.create_task(consume_preserved())
         await asyncio.sleep(0)
         preserved.release()
-        await t_preserved
+        await asyncio.wait_for(t_preserved, timeout=1.0)
         assert preserved_rest == [(True, "length", "max_tokens")]
 
         awaited = llm.generate_async({"prompt_token_ids": [1]}, SamplingParams())
         t_awaited = asyncio.create_task(awaited.aresult())
         await asyncio.sleep(0)
         awaited.release()
-        awaited_result = await t_awaited
+        awaited_result = await asyncio.wait_for(t_awaited, timeout=1.0)
         assert awaited_result.finished and awaited_result.outputs[0].finish_reason == "stop"
 
         aborted = llm.generate_async({"prompt_token_ids": [1]}, SamplingParams())
@@ -500,7 +501,7 @@ def test_hold_after_steps_release_and_cancellation():
         t_aborted = asyncio.create_task(consume_aborted())
         await asyncio.sleep(0)
         aborted.abort()
-        await t_aborted
+        await asyncio.wait_for(t_aborted, timeout=1.0)
         assert aborted_rest == []
         assert aborted.finished and aborted.outputs[0].finish_reason == "cancelled"
 
