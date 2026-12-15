@@ -5036,10 +5036,18 @@ SlotCount StorageManager::expandPoolGroupBestEfforts(
         }
         catch (OutOfMemoryError const&)
         {
+            if (pg.cacheTier() == CacheTier::GPU_MEM && mGpuPhysMemAllocator != nullptr)
+            {
+                mGpuPhysMemAllocator->clear();
+            }
             return false;
         }
         catch (OutOfPagesError const&)
         {
+            if (pg.cacheTier() == CacheTier::GPU_MEM && mGpuPhysMemAllocator != nullptr)
+            {
+                mGpuPhysMemAllocator->clear();
+            }
             return false;
         }
         catch (RemoteMemError const&)
@@ -6021,6 +6029,11 @@ bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t target
     auto const& slotSizes = lvlStorage.slotSizeLists();
     auto const secondBudget = _secondaryBudget(lvlStorage);
     auto const paidPools = CacheLevelStorage::poolsPaidByQuota(slotSizes, secondBudget);
+    auto const secondaryMedium = lvlStorage.secondaryMedium();
+    bool const hasSecondaryBudget = secondaryMedium.has_value() && secondBudget.has_value()
+        && secondBudget->quota.has_value() && secondBudget->granularity > 0;
+    size_t const secondaryLevelBudget = hasSecondaryBudget ? *secondBudget->quota : 0;
+    size_t currentSecondaryTotal = hasSecondaryBudget ? lvlStorage.roundedNumBytes(*secondaryMedium) : 0;
     bool grewAnySlots = false;
     bool restoreProbeFailed = false;
     std::exception_ptr expandFailure;
@@ -6047,6 +6060,23 @@ bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t target
                 maxDomainBytes / granularity, slotSizes[pgIdx], paidPools[pgIdx], granularity);
             targetSlots = std::min(targetSlots, cappedSlots);
         }
+        size_t const curSecondaryBytes = hasSecondaryBudget ? pg.roundedBytesWith(currentSlots, *secondaryMedium) : 0;
+        if (hasSecondaryBudget && !secondBudget->pools[pgIdx].empty())
+        {
+            if (currentSecondaryTotal > secondaryLevelBudget)
+            {
+                return;
+            }
+            size_t const remainingSecondary = secondaryLevelBudget - currentSecondaryTotal;
+            size_t const maxSecondaryBytes = curSecondaryBytes + remainingSecondary;
+            if (pg.roundedBytesWith(targetSlots, *secondaryMedium) > maxSecondaryBytes)
+            {
+                auto const [cappedSecondarySlots, _]
+                    = CacheLevelStorage::grainsToSlots(maxSecondaryBytes / secondBudget->granularity, slotSizes[pgIdx],
+                        secondBudget->pools[pgIdx], secondBudget->granularity);
+                targetSlots = std::min(targetSlots, cappedSecondarySlots);
+            }
+        }
         if (targetSlots > currentSlots)
         {
             try
@@ -6061,6 +6091,10 @@ bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t target
                     grewAnySlots = true;
                 }
                 currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
+                if (hasSecondaryBudget)
+                {
+                    currentSecondaryTotal += pg.roundedBytesWith(achieved, *secondaryMedium) - curSecondaryBytes;
+                }
             }
             catch (...)
             {

@@ -507,8 +507,11 @@ void HostMem::tryGrowSync(size_t newSize)
     }
     TLLM_CHECK_WITH_INFO(newSize % mBacking.commitGranularity() == 0,
         "HostMem size %zu is not a multiple of the commit granularity %zu", newSize, mBacking.commitGranularity());
-    TLLM_CHECK_WITH_INFO(newSize <= mVmSize,
-        "HostMem resize to %zu exceeds the reserved maximum of %zu; raise the tier's maxQuota", newSize, mVmSize);
+    if (newSize > mVmSize)
+    {
+        throw OutOfPagesError("HostMem::tryGrowSync: resize to " + std::to_string(newSize)
+            + " exceeds the reserved maximum of " + std::to_string(mVmSize) + "; raise the tier's maxQuota");
+    }
 
     size_t const oldSize = mSize;
     try
