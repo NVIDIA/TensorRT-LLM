@@ -249,7 +249,8 @@ def _launch_rules() -> list[dict]:
             "if": _is_set_to("beam_kv_cache_scale_file", {"type": "string"}),
             "then": {
                 "properties": {
-                    "checkpoint_format": {"const": "beam_nvfp4"},
+                    "checkpoint_format": {"enum": ["HF", "beam_nvfp4"]},
+                    "modeling_v2": {"const": "require"},
                     "kv_cache_config": {"properties": {"dtype": {"const": "fp8"}}},
                 },
                 # The legacy flat spelling supplies the dtype only when the

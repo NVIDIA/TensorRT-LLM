@@ -10033,7 +10033,7 @@ class TorchLlmArgs(BaseLlmArgs):
         min_length=1,
         telemetry=False,
         description=
-        "Path to the calibrated FP8 KV-cache scale JSON for checkpoint_format='beam_nvfp4'. "
+        "Path to the calibrated FP8 KV-cache scale JSON for Beam NVFP4. "
         "Relative paths in a serving YAML are resolved beside that YAML. "
         "TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
         status="prototype")
@@ -11385,36 +11385,22 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
-        beam_loader = self.checkpoint_format == "beam_nvfp4"
-        if self.checkpoint_loader is not None:
-            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
-                BeamNvfp4CheckpointLoader
-            beam_loader = isinstance(self.checkpoint_loader,
-                                     BeamNvfp4CheckpointLoader)
-        if beam_loader and self.modeling_v2 != "require":
-            raise ValueError(
-                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
-        if self.beam_kv_cache_scale_file is not None and (
-                self.checkpoint_format != "beam_nvfp4"
-                or self.kv_cache_config.dtype != "fp8"):
-            raise ValueError(
-                "beam_kv_cache_scale_file requires checkpoint_format='beam_nvfp4' "
-                "and kv_cache_config.dtype='fp8'")
+        # Older Beam recipes named the former checkpoint loader explicitly.
+        if self.checkpoint_format == "beam_nvfp4":
+            if self.modeling_v2 != "require":
+                raise ValueError(
+                    "Beam NVFP4 checkpoint loading requires modeling_v2='require'"
+                )
+            self.checkpoint_format = CheckpointFormat.HF
         if self.beam_kv_cache_scale_file is not None:
+            if (self.checkpoint_format != CheckpointFormat.HF
+                    or self.modeling_v2 != "require"
+                    or self.kv_cache_config.dtype != "fp8"):
+                raise ValueError(
+                    "beam_kv_cache_scale_file requires the default HF format, "
+                    "modeling_v2='require' and kv_cache_config.dtype='fp8'")
             self.beam_kv_cache_scale_file = os.path.abspath(
                 self.beam_kv_cache_scale_file)
-        if self.checkpoint_format == "beam_nvfp4" and self.kv_cache_config.dtype == "fp8":
-            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-                KV_CACHE_SCALES_ENV, resolve_kv_cache_scales)
-            table = resolve_kv_cache_scales(self.beam_kv_cache_scale_file)
-            if table is None:
-                raise ValueError(
-                    "Beam FP8 KV cache requires beam_kv_cache_scale_file or "
-                    f"{KV_CACHE_SCALES_ENV}")
-            if isinstance(self.speculative_config,
-                          DFlashDecodingConfig) and table["draft"] is None:
-                raise ValueError(
-                    f"{table['source']}: missing 'draft' scales for DFlash")
         return self
 
     @model_validator(mode="after")

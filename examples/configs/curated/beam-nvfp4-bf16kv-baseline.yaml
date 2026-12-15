@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 modeling_v2: require
-checkpoint_format: beam_nvfp4
 reasoning_parser: beam_harmony_text
 tensor_parallel_size: 4
 max_batch_size: 1

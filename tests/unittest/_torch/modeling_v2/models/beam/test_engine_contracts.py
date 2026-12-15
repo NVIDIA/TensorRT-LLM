@@ -17,7 +17,6 @@ from tensorrt_llm._torch.modeling_v2.models.beam import routing
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (
     layout as nvfp4_layout,
 )
-from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import weights
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.model import (
     MAX_NUM_TOKENS,
 )
@@ -58,6 +57,7 @@ def test_engine_reports_all_refusals_and_accepts_auto_enum():
 @pytest.fixture
 def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
     model_config = NS(
+        extra_attrs={},
         pretrained_config=NS(
             num_hidden_layers=52,
             hidden_size=5120,
@@ -76,7 +76,7 @@ def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
         spec_config=None,
     )
     llm_args = NS(
-        checkpoint_format="beam_nvfp4",
+        checkpoint_format="HF",
         kv_cache_config=NS(dtype="auto"),
         cuda_graph_config=None,
         disable_overlap_scheduler=True,
@@ -85,27 +85,6 @@ def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
     reads = []
     monkeypatch.setattr(nvfp4_layout, "check_checkpoint", lambda path: reads.append(path))
     return model_config, llm_args, reads
-
-
-def test_route_requires_loader_before_reading_checkpoint(route_setup) -> None:
-    model_config, llm_args, reads = route_setup
-    llm_args.checkpoint_format = None
-    for bad_loader in (None, object()):
-        llm_args.checkpoint_loader = bad_loader
-        with pytest.raises(NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"):
-            routing.route(model_config, llm_args, (10, 3))
-    assert reads == []
-    llm_args.checkpoint_loader = weights.BeamNvfp4CheckpointLoader()
-    assert routing.route(model_config, llm_args, (10, 3)) is Target
-    llm_args.checkpoint_loader = None
-    llm_args.checkpoint_format = "beam_nvfp4"
-    assert routing.route(model_config, llm_args, (10, 3)) is Target
-    assert reads == [None, None]
-    # A per-instance loader overrides the named format in ModelLoader.
-    llm_args.checkpoint_loader = object()
-    with pytest.raises(NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"):
-        routing.route(model_config, llm_args, (10, 3))
-    assert reads == [None, None]
 
 
 @pytest.mark.parametrize("pretrained_quant", [None, {}, NS()], ids=["none", "dict", "object"])
