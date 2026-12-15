@@ -76,6 +76,7 @@ def _assert_equal(actual, expected):
     [
         (768, True, True, True),
         (768, False, True, True),
+        (1024, True, True, True),
         (1280, True, False, False),
         (1536, False, True, True),
     ],
@@ -144,7 +145,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
         routed_weights = staged[1].flatten()[:NUM_EXPERTS].view(1, NUM_EXPERTS)
         downstream = rq.dsv4_route(routed_weights, bias, TOP_K, SCALING, torch.float32, HIDDEN)
         packed_mx = (mx[0].view(torch.uint8), mx[1]) if mx is not None else ()
-        return (*result[:4], *downstream[:2], staged[0], staged[1], hist, *packed_mx)
+        return (*result[:4], *downstream[:2], staged[0], staged[1], *packed_mx, hist)
 
     native_calls: list[bool] = []
     op = torch.ops.trtllm.sm103_lowm_route_quant
@@ -165,6 +166,10 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
 
     _assert_equal(actual, expected)
     assert torch.equal(actual[1].view(torch.int32), expected[1].view(torch.int32))
+    assert actual[-1].sum().item() > 0
+    present.zero_()
+    graph.replay()
+    assert torch.count_nonzero(actual[-1]).item() == 0
 
 
 @pytest.mark.parametrize("num_tokens", [1280, 32768])
