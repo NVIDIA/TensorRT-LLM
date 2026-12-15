@@ -228,6 +228,103 @@ def test_enqueue_request_with_child_ids(executor_queue, n_children):
             range(1 + req_id, 1 + req_id + n_children))
 
 
+def test_a_queue_with_a_doorbell_rings_it_after_each_put(mock_dist):
+    """Each item rings the doorbell the executor's idle pacing waits on, once
+    the item is in the queue."""
+    sizes_at_ring = []
+    executor_queue = ExecutorRequestQueue(
+        dist=mock_dist,
+        max_batch_size=8,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0.0,
+        ring_on_put=lambda: sizes_at_ring.append(executor_queue.request_queue.
+                                                 qsize()))
+
+    executor_queue.enqueue_cancel_request(42)
+    executor_queue.enqueue_shutdown_request()
+
+    assert sizes_at_ring == [1, 2]
+
+
+def test_a_queue_without_a_doorbell_is_a_plain_queue(executor_queue):
+    assert type(executor_queue.request_queue) is queue.Queue
+    executor_queue.set_ring(None)  # clearing a ring is a no-op here
+    with pytest.raises(ValueError):
+        executor_queue.set_ring(lambda: None)
+
+
+class _ErrorWithoutRepr(RuntimeError):
+
+    def __repr__(self):
+        raise RuntimeError("this error cannot be formatted")
+
+
+@pytest.mark.parametrize("logged", [True, False],
+                         ids=["warning_logged", "warning_raises"])
+@pytest.mark.parametrize("error", [RuntimeError, _ErrorWithoutRepr],
+                         ids=["error", "error_whose_repr_raises"])
+def test_a_ring_that_fails_leaves_the_put_done(mock_dist, monkeypatch, error,
+                                               logged):
+    """The item is queued before its ring, so a ring that raises must not fail
+    the submission: both items stay queued, in order, and the shutdown request
+    still marks the queue inactive. The warning, once, is a fixed text, so an
+    error that cannot be formatted fails nothing, and a warning that raises
+    fails nothing either. Fail-before: a warning that raised failed the
+    submission of an item already queued."""
+    from tensorrt_llm._torch.pyexecutor import executor_request_queue
+
+    warnings = []
+
+    def warning(message):
+        warnings.append(message)
+        if not logged:
+            raise RuntimeError("the logger failed")
+
+    monkeypatch.setattr(executor_request_queue, "logger",
+                        types.SimpleNamespace(warning=warning))
+
+    def ring():
+        raise error("the doorbell failed")
+
+    executor_queue = ExecutorRequestQueue(dist=mock_dist,
+                                          max_batch_size=8,
+                                          enable_iter_perf_stats=False,
+                                          batch_wait_timeout_ms=0.0,
+                                          ring_on_put=ring)
+
+    executor_queue.enqueue_cancel_request(42)
+    executor_queue.enqueue_shutdown_request()
+
+    cancel = executor_queue.request_queue.get_nowait()
+    shutdown = executor_queue.request_queue.get_nowait()
+    assert (cancel.id, cancel.is_canceled_request) == (42, True)
+    assert shutdown.is_shutdown_request
+    assert executor_queue.request_queue.empty()
+    assert not executor_queue.active
+    assert len(warnings) == 1 and "the item stays queued" in warnings[0]
+
+
+def test_a_ringable_queue_rings_only_while_its_ring_is_set(mock_dist):
+    """The group pace sets the ring once its group is up and clears it when the
+    group ends; before and after, a put only queues."""
+    sizes_at_ring = []
+    executor_queue = ExecutorRequestQueue(dist=mock_dist,
+                                          max_batch_size=8,
+                                          enable_iter_perf_stats=False,
+                                          batch_wait_timeout_ms=0.0,
+                                          ringable=True)
+
+    executor_queue.enqueue_cancel_request(1)
+    executor_queue.set_ring(
+        lambda: sizes_at_ring.append(executor_queue.request_queue.qsize()))
+    executor_queue.enqueue_cancel_request(2)
+    executor_queue.set_ring(None)
+    executor_queue.enqueue_cancel_request(3)
+
+    assert sizes_at_ring == [2]
+    assert executor_queue.request_queue.qsize() == 3
+
+
 def test_enqueue_cancel_request(executor_queue):
     """Test enqueuing a cancel request."""
     req_id = 42
@@ -613,10 +710,12 @@ def test_queue_size_methods(executor_queue):
     """Test queue size getter methods."""
     # Test initial values
     assert executor_queue.get_request_queue_size() == 0
+    assert executor_queue.request_queue_size_snapshot() == 0
 
     # Add some data and test
     executor_queue.request_queue.put(RequestQueueItem(1, Mock()))
     assert executor_queue.get_request_queue_size() == 1
+    assert executor_queue.request_queue_size_snapshot() == 1
 
 
 @pytest.mark.parametrize("arrives", [False, True])

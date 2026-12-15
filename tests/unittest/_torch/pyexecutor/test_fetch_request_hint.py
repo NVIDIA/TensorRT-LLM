@@ -68,6 +68,8 @@ def _make_stub_executor(rank=0, queued_items=None):
         PyExecutor._has_pending_context_retirement, stub
     )
     stub._fetch_drain_cancellations = MethodType(PyExecutor._fetch_drain_cancellations, stub)
+    stub._drain_cancellation_targets = MethodType(PyExecutor._drain_cancellation_targets, stub)
+    stub._cancels_drain_target = MethodType(PyExecutor._cancels_drain_target, stub)
     # No generation-side receive is retiring.
     stub.disagg = SimpleNamespace(
         has_retiring_gen_receives=False, supports_logical_context_cancellation=lambda req: False

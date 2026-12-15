@@ -859,3 +859,51 @@ def test_request_finishing_on_its_first_token_is_sampled():
     assert executor.active_requests == []
     assert executor._first_token_timer.n_samples == 1
     assert executor._first_token_timer.value == pytest.approx(0.3)
+
+
+class TestSecondsUntilReorder:
+    """When the admission order next changes by the clock alone, so that a pacing loop wakes then."""
+
+    def test_oldest_first_never_reorders_by_the_clock(self):
+        q = GenAdmissionWaitingQueue(OLDEST)
+        q.add_request(make_item(1, gen_arrival=0.0, orig_arrival=-5.0))
+        q.set_now(1.0)
+        assert q.seconds_until_reorder() is None
+
+    def test_the_next_turn_to_the_guard_or_late_tier(self):
+        q = fixed_slack(14.0, 20.0)
+        now = 1000.0
+        q.add_requests(
+            [
+                # slack: late once its original wait passes X - s2f = 13.5, at now + 3.5; guard at now + 15
+                make_item(1, gen_arrival=now - 5, orig_arrival=now - 10),
+                # in the guard tier for good
+                make_item(2, gen_arrival=now - 21, orig_arrival=now - 21.5),
+                # unkeyed: only its guard turn, at now + 17
+                make_item(3, gen_arrival=now - 3),
+            ]
+        )
+        assert q.seconds_until_reorder() is None  # no clock yet
+        q.set_now(now, 0.5)
+        assert q.seconds_until_reorder() == pytest.approx(3.5)
+        q.set_now(now + 3.6, 0.5)  # request 1 is late now: only the guard turns are left
+        assert q.seconds_until_reorder() == pytest.approx(15.0 - 3.6)
+        # The guard tier, then the unkeyed request in the slack tier.
+        assert [admit(q).id for _ in range(2)] == [2, 3]
+        assert q.seconds_until_reorder() == pytest.approx(15.0 - 3.6)  # request 1's guard turn
+        assert admit(q).id == 1
+        assert q.seconds_until_reorder() is None  # nothing waits
+
+    def test_a_pending_update_of_x_counts_while_requests_wait(self):
+        q = fixed_slack(14.0, 20.0, auto_cfg())  # updates once a second after warm-up
+        q.add_request(make_item(1, gen_arrival=99.0, orig_arrival=95.0))  # late after 109
+        q.set_now(100.0, 0.0)
+        assert q.seconds_until_reorder() == pytest.approx(9.0)
+        ada = q.adaptive
+        ada.n_q, ada.upd_n = ada.cfg.n, 1  # warmed up, and admitted since the last update
+        assert q.seconds_until_reorder() == pytest.approx(1.0)  # the update at 101
+        ada.upd_n = 0
+        assert q.seconds_until_reorder() == pytest.approx(9.0)  # no admission: the update holds X
+        q.remove_by_ids({1})
+        ada.upd_n = 1
+        assert q.seconds_until_reorder() is None  # nothing waits

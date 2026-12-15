@@ -11,8 +11,9 @@ reached through the ``interfaces`` Protocols.
 import os
 import time
 import traceback
+from contextlib import nullcontext
 from itertools import chain
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, ContextManager, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
@@ -20,6 +21,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     is_disagg_inflight_cancel_enabled,
     is_gen_only_no_context_benchmark,
 )
+from tensorrt_llm._torch.disaggregation.progress import TRANSFER_PROGRESS, TransferProgress
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
@@ -46,6 +48,23 @@ _LEGACY_RETIRE_RETRY_INTERVAL = 2
 # batch for a while, but a peer that never asks must stay reclaimable.
 _CTX_PEER_WAIT_TIMEOUT_MULTIPLIER = 3
 
+# The fixed idle pacing's sleep.
+_PACE_IDLE_SECONDS = 0.001
+
+# Pacing on progress parks only while rings are rare. A wake by a ring costs about
+# four fixed-pacing wakes (the ringing thread hands the GIL over, and the eventfd
+# is read), and a park always follows one fixed sleep, so a park saves CPU only if
+# the next ring is about 5 ms away or more. It parks while recent rings came at
+# least _PARK_GAP_S apart on average (over about eight rings, each gap counted up
+# to _GAP_CAP_S), or when none came in the last _QUIET_PARK_PACES paces.
+_PARK_GAP_S = 0.006
+_GAP_CAP_S = 0.024
+_QUIET_PARK_PACES = 12
+
+# pace_idle wakes this long after a transfer deadline: the timeout check flags
+# a transfer only once its elapsed time exceeds the timeout.
+_DEADLINE_SLACK_S = 0.001
+
 # A started receive stays tracked until its request leaves these states.
 _RECEIVE_STATES = (
     LlmRequestState.DISAGG_GENERATION_INIT,
@@ -65,6 +84,46 @@ def uses_async_gen_transfer() -> bool:
         not is_gen_only_no_context_benchmark()
         and os.getenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP") != "1"
     )
+
+
+def paces_on_transfer_progress(
+    transceiver, dist, has_kv_connector: bool, group: bool = False, attention_dp: bool = False
+) -> bool:
+    """Whether pace_idle can wait for transfer progress instead of sleeping 1 ms.
+
+    Every change the idle iteration polls for must then ring ``TRANSFER_PROGRESS``
+    or have a deadline. The Python transceiver's threads ring it
+    (``rings_transfer_progress``); the C++ transceiver's completions are found
+    only by polling. A KV connector's loads and saves ring nothing. The world
+    must have one rank: a ring wakes only its own rank, and every pass of a
+    multi-rank world starts with collectives, so a woken rank would wait in them
+    for ranks still pacing. With ``group``, the multi-rank form instead: the
+    group pace (``pyexecutor/pace_group.py``) ends every rank's pace together.
+    Its vote must reach every rank. With ``attention_dp`` every rank votes: on
+    the loop head's TP allgather when the TP group is the whole world, else, with
+    CP, on ``PyExecutor._can_queue``'s batch-size allgather over TP and CP. So TP
+    and CP together must make the whole world (pipeline parallelism keeps the
+    sleep).
+    """
+    return (
+        transceiver is not None
+        and transceiver.rings_transfer_progress is True
+        and (dist.world_size > 1 if group else dist.world_size == 1)
+        and not (group and attention_dp and dist.tp_size * dist.cp_size != dist.world_size)
+        and uses_async_gen_transfer()
+        and not has_kv_connector
+        and TransferProgress.supported()
+    )
+
+
+def _seconds_until_first(deadlines: List[float], now: float) -> Optional[float]:
+    """Seconds from ``now`` until just after the earliest deadline; None without one.
+
+    The timeout checks flag strictly after a deadline, so the wait ends just after it.
+    """
+    if not deadlines:
+        return None
+    return max(min(deadlines) - now, 0.0) + _DEADLINE_SLACK_S
 
 
 def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -> bool:
@@ -95,9 +154,34 @@ class DisaggTransferCoordinator:
     disaggregation is off.
     """
 
-    # Class-level default, so a coordinator assembled without ``__init__``
-    # keeps the blocking receive fence.
+    # Class-level defaults, so a coordinator assembled without ``__init__``
+    # keeps the blocking receive fence and the fixed idle pacing.
     _defer_unready_gen_receives = False
+    _paces_on_progress = False
+    _pause_hang_detector = nullcontext
+    # Pacing on progress: the ring count this iteration's polls have seen, the
+    # count the last pace saw, how many paces in a row saw no ring (a new
+    # coordinator may park at once), and the average gap between rings.
+    _progress_seen = 0
+    _progress_counted = 0
+    _progress_quiet_paces = _QUIET_PARK_PACES
+    _progress_gap = 0.0
+    _progress_decays = 0
+    # The executor's token for the deadlines it registers with the doorbell, which is one per
+    # process: its waits see only those (TRANSFER_PROGRESS.wake_by).
+    _pacing_owner: object = None
+    # Pacing as a group on a multi-rank world (set_pace_group): the group and
+    # whether this rank leads it, this pass's verdict (take_pace_votes), the
+    # paces so far, and, with attention DP, the ring count of the whole world
+    # from the last vote.
+    _pace_group = None
+    _pace_leader = False
+    _pace_verdict = False
+    _pace_epoch = 0
+    _pace_world_rings: Optional[int] = None
+    # Whether this pass freed KV: a transfer's last claim (_end_transfer), a request's resources
+    # (forget_request) or a deferred close (note_kv_released).
+    _released_kv = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
@@ -118,6 +202,9 @@ class DisaggTransferCoordinator:
         is_kv_manager_v2: bool = False,
         defer_unready_gen_receives: bool = False,
         enable_transfer_metrics: bool = False,
+        paces_on_progress: bool = False,
+        pause_hang_detector: Optional[Callable[[], ContextManager]] = None,
+        pacing_owner: object = None,
     ) -> None:
         self._transfer_outcomes = [0, 0, 0] if enable_transfer_metrics else None
         self._settled_transfer_ids: set[int] = set()
@@ -163,6 +250,10 @@ class DisaggTransferCoordinator:
         self._unpublished_gen_receives: Dict[
             int, Tuple[LlmRequest, Optional["torch.cuda.Event"]]
         ] = {}
+        # The unpublished receives whose readiness event could not ring the doorbell (ring_after
+        # failed): only polling, under the fixed pacing, publishes them.
+        self._unrung_gen_receives: Set[int] = set()
+        self._unrung_fence_logged = False
         # Intent contains no resources. Existing receive tables remain the sole
         # owners while an unpublished cancellation handoff must be retried.
         self._pending_gen_cancellation_intents: Dict[int, bool] = {}
@@ -181,6 +272,14 @@ class DisaggTransferCoordinator:
         )
         # Gen-init requests whose receive was started and not yet finished, by request id.
         self._started_gen_receives: dict[int, LlmRequest] = {}
+        # Whether pace_idle waits for TRANSFER_PROGRESS (paces_on_transfer_progress),
+        # which the executor turned on; otherwise it sleeps 1 ms.
+        self._paces_on_progress = paces_on_progress and TRANSFER_PROGRESS.started
+        # A wait for progress may outlast the executor's hang timeout, as a
+        # blocking request fetch may; it pauses the hang detector the same way.
+        if pause_hang_detector is not None:
+            self._pause_hang_detector = pause_hang_detector
+        self._pacing_owner = pacing_owner
 
     @property
     def transfer_outcomes(self) -> Optional[tuple[int, int, int]]:
@@ -244,7 +343,48 @@ class DisaggTransferCoordinator:
         self._settled_transfer_ids.add(transfer_id)
         counts[("success", "error", "timeout").index(outcome)] += 1
 
+    def set_pace_group(self, group) -> None:
+        """Pace together with the other ranks through ``group``, or alone again with None.
+
+        The executor installs the group once every rank has set it up. From
+        then on each pass votes (pace_vote, take_pace_votes) and pace_idle
+        parks every rank or none.
+        """
+        self._pace_group = group if TRANSFER_PROGRESS.started else None
+        self._pace_leader = self._pace_group is not None and self._pace_group.leader
+        if self._pace_group is not None:
+            self._paces_on_progress = True
+
+    @property
+    def has_pace_group(self) -> bool:
+        """Whether a pace group is installed (set_pace_group): idle passes pace as a group."""
+        return self._pace_group is not None
+
+    @property
+    def _pace_rides_batch_gather(self) -> bool:
+        """Whether every rank's pace vote rides ``PyExecutor._can_queue``'s batch-size allgather.
+
+        With attention DP and CP, the loop head's TP allgather reaches only this
+        rank's CP slice, while the batch-size allgather spans TP and CP. Every
+        rank has the same layout, so every rank votes on the same allgather.
+        """
+        return self._enable_attention_dp and self._dist.cp_size > 1
+
     # -- loop head -----------------------------------------------------------
+
+    def _start_loop_head(self) -> None:
+        """The top of an executor pass, before its loop-head vote.
+
+        Both loop heads start here: ``handle_errors_synced``, and the packed
+        attention-DP exchange through ``local_error_vote``.
+        """
+        if self._paces_on_progress:
+            # What rings from here on, this pass's polls may not have seen, so
+            # pace_idle does not wait through it.
+            self._progress_seen = TRANSFER_PROGRESS.rings()
+        # Only this pass's vote may let the group park.
+        self._pace_verdict = False
+        self._released_kv = False
 
     @nvtx_range("handle_errors_synced")
     def handle_errors_synced(self) -> bool:
@@ -262,6 +402,7 @@ class DisaggTransferCoordinator:
             request fetch. The decision is uniform across the TP group,
             including ranks without a local failed request.
         """
+        self._start_loop_head()
         pending_ids = self.take_pending_context_failures()
         pending_requests = (
             [req for req in self._registry.active_requests() if get_unique_rid(req) in pending_ids]
@@ -303,10 +444,14 @@ class DisaggTransferCoordinator:
         }
         if self._retiring_gen_receives:
             local_vote["retiring_gen_receives"] = True
+        pace = self.loop_head_pace_vote()
+        if pace is not None:
+            local_vote["pace"] = pace
         all_votes = self._dist.tp_allgather(local_vote)
         self._fleet_has_retiring_gen_receives = any(
             vote.get("retiring_gen_receives", False) for vote in all_votes
         )
+        self.take_loop_head_pace_votes([vote.get("pace") for vote in all_votes])
         voted_error_ids = {rid for vote in all_votes for rid in vote["error_ids"]}
         blocked_error_ids = {rid for vote in all_votes for rid in vote["blocked_ids"]}
         ready_error_ids = voted_error_ids - blocked_error_ids
@@ -824,6 +969,23 @@ class DisaggTransferCoordinator:
         # Take the admission readiness events first, so preparing resources
         # does not block this thread on them; publication polls them instead.
         fences = self._take_receive_fences(admitted) if defer_unready else {}
+        if self._paces_on_progress:
+            # The poll that publishes a receive, or retires a cancelled one,
+            # follows its fence; wake pace_idle when the fence completes.
+            for request_id, fence in fences.items():
+                try:
+                    TRANSFER_PROGRESS.ring_after(fence, self._pacing_owner)
+                except Exception as error:
+                    # Whatever kept the fence from ringing (no thread left to start its helper),
+                    # its receive is published by a poll, which the fixed pacing keeps running.
+                    self._unrung_gen_receives.add(request_id)
+                    if not self._unrung_fence_logged:
+                        self._unrung_fence_logged = True
+                        logger.warning(
+                            f"KV receive admission: a readiness fence cannot ring the idle "
+                            f"pacing ({type(error).__name__}: {error}); its receive is polled "
+                            f"on the fixed 1 ms sleep until it is published"
+                        )
         if not defer_unready:
             self._wait_gen_receive_ready(admitted)
         self._effects.prepare_gen_resources(admitted)
@@ -1179,7 +1341,7 @@ class DisaggTransferCoordinator:
                     req.state = LlmRequestState.DISAGG_TRANS_ERROR
                     if req.py_request_id in self._transfers.requests_in_transfer():
                         # Undo start_transfer(): untrack and unpin.
-                        self._transfers.end_transfer(req)
+                        self._end_transfer(req)
                     continue
                 # Bridge validation can reject before a transfer session exists.
                 # Release the claim right away: there is no physical accessor
@@ -1406,6 +1568,26 @@ class DisaggTransferCoordinator:
                 continue
             self.request_cancellation(request, failed=failed)
 
+    def note_kv_released(self) -> None:
+        """Note KV this pass freed outside a request's own release (a deferred close).
+
+        ``pace_idle`` then runs the next pass at once, as after ``forget_request``:
+        the KV may fit a request the scheduler, which ran first, could not fit.
+        """
+        self._released_kv = True
+
+    def _end_transfer(self, request: LlmRequest) -> bool:
+        """End one transfer claim on ``request``; True when it was the last.
+
+        The last claim's end unpins the request's KV blocks, which a request
+        the scheduler could not fit may need: ``pace_idle`` then runs the next
+        pass at once.
+        """
+        if not self._transfers.end_transfer(request):
+            return False
+        self._released_kv = True
+        return True
+
     def release_transfer(self, request: LlmRequest) -> None:
         """Release one transfer claim and terminate once the last owner releases.
 
@@ -1422,7 +1604,7 @@ class DisaggTransferCoordinator:
             # The logical response is owned by the executor, or was already
             # delivered before this cancellation. Retirement must not emit it
             # again or replace it with a late transfer error.
-            if self._transfers.end_transfer(request):
+            if self._end_transfer(request):
                 self._context_cancellation_drains.discard(request.py_request_id)
                 if not self._registry.contains(request):
                     self._effects.terminate_request(request)
@@ -1430,12 +1612,12 @@ class DisaggTransferCoordinator:
         transfer_failed = request.state == LlmRequestState.DISAGG_TRANS_ERROR
         if self._registry.contains(request):
             if transfer_failed:
-                self._transfers.end_transfer(request)
+                self._end_transfer(request)
                 return
             # Create the response while the state is still TRANS_IN_PROGRESS
             # (required by C++ createResult).
             response = prepare_response(request, publish_metadata=True)
-            released = self._transfers.end_transfer(request)
+            released = self._end_transfer(request)
             if response or released:
                 self._registry.remove(request)
             if response:
@@ -1445,7 +1627,7 @@ class DisaggTransferCoordinator:
             elif released:
                 self._effects.terminate_request(request)
             return
-        if self._transfers.end_transfer(request):
+        if self._end_transfer(request):
             # The response pass removed this request, but termination was
             # deferred while a transfer owned its KV blocks. No active-request
             # error pass can reclaim it now, so the last owner must do so.
@@ -1826,13 +2008,14 @@ class DisaggTransferCoordinator:
         """This rank's contribution to the ``handle_errors_synced`` vote.
 
         For the packed attention-DP exchange (enable_packed_sync): runs the
-        head of ``handle_errors_synced`` (context sends that failed after
-        leaving the transfer manager are marked ``DISAGG_TRANS_ERROR``) and
-        returns the vote ids of the local error requests and of those whose
-        cleanup is still blocked. The executor ships the two counts on its
-        loop-head all-gather and, on a positive vote, runs
-        ``handle_errors_synced`` itself on every rank.
+        head of ``handle_errors_synced`` (the pass's start, then context sends
+        that failed after leaving the transfer manager are marked
+        ``DISAGG_TRANS_ERROR``) and returns the vote ids of the local error
+        requests and of those whose cleanup is still blocked. The executor
+        ships the two counts on its loop-head all-gather and, on a positive
+        vote, runs ``handle_errors_synced`` itself on every rank.
         """
+        self._start_loop_head()
         pending_ids = self.take_pending_context_failures()
         if pending_ids:
             for req in self._registry.active_requests():
@@ -1859,7 +2042,13 @@ class DisaggTransferCoordinator:
         return pending
 
     def forget_request(self, request: LlmRequest) -> None:
-        """Drop request bookkeeping; retain shared outcome latches until the last alias is freed."""
+        """Drop request bookkeeping; retain shared outcome latches until the last alias is freed.
+
+        The executor calls it as it frees the request's resources, its KV among
+        them, so ``pace_idle`` runs the next pass at once: that KV may fit a
+        request the scheduler, which ran earlier in the pass, could not fit.
+        """
+        self._released_kv = True
         request_id = request.py_request_id
         if self._transfer_outcomes is not None:
             transfer_id = get_unique_rid(request)
@@ -1880,6 +2069,7 @@ class DisaggTransferCoordinator:
         self._legacy_retire_retry.pop(request_id, None)
         self._context_cancellation_drains.discard(request_id)
         self._unpublished_gen_receives.pop(request_id, None)
+        self._unrung_gen_receives.discard(request_id)
         self._pending_gen_cancellation_intents.pop(request_id, None)
         self._peer_failed_gen_cancellations.discard(request_id)
         self._started_gen_receives.pop(request_id, None)
@@ -2019,17 +2209,122 @@ class DisaggTransferCoordinator:
     # -- loop tail -----------------------------------------------------------
 
     def pace_idle(self) -> None:
-        """Sleep briefly when only a KV transfer completing can make progress.
+        """Wait while only a KV transfer's progress can let the loop make progress.
 
         Call this at the end of an iteration that queued nothing, after the
         pass has drained its ready work, so the pending-transfer check sees the
-        state that work left behind. The check is rank-local; the sleep only
-        paces and never gates a collective. Logically cancelled receives remain
-        pending while their published accesses or unpublished CUDA fences drain.
+        state that work left behind. A queued request that the next pass
+        fetches is work the loop can do now, so on a single-rank world there is
+        no sleep then; the queue is checked last, only while a transfer is
+        pending. So is KV this pass freed (a transfer's last claim, a finished
+        request's resources or a deferred close): it may fit a request that
+        the scheduler, which ran first, could not fit. So is a context send's
+        failure that this pass's reap found after the send left the transfer
+        manager: the next pass's loop head fails its request, and nothing
+        rings for that. On more ranks the next pass starts with a collective,
+        which would wait for the ranks still sleeping, so the sleep stays. The
+        checks are rank-local; the sleep only paces and never gates a
+        collective.
+        Logically cancelled receives remain pending while their published
+        accesses or unpublished CUDA fences drain.
+
+        With ``paces_on_progress`` the sleep becomes a wait that ends when
+        ``TRANSFER_PROGRESS`` rings or at the next deadline, where that costs
+        less than the sleep (``_pace_on_progress``). While some pending work
+        advances only when polled, it stays the sleep. With a pace group
+        (``set_pace_group``) every rank parks or none (``_pace_as_group``).
         """
+        group = self._pace_group
+        if group is not None:
+            self._pace_as_group(group)
+            return
+        if not self._waiting_on_transfer():
+            return
+        single_rank = self._dist is None or self._dist.world_size == 1
+        if single_rank and (
+            self._released_kv
+            or self._pending_ctx_transfer_failures
+            or self._registry.has_queued_requests()
+        ):
+            return
+        if self._paces_on_progress:
+            self._pace_on_progress()
+            return
+        time.sleep(_PACE_IDLE_SECONDS)
+
+    def _pace_on_progress(self) -> None:
+        """Pace until transfer progress, spending no more CPU than the fixed sleep.
+
+        It parks (arms the doorbell, re-checks the count since this iteration's
+        snapshot, and waits for a ring or the next deadline) only if the last pace
+        saw no ring and rings are rare: ``_PARK_GAP_S`` apart on average, or none
+        in ``_QUIET_PARK_PACES`` paces. Otherwise it sleeps 1 ms as the fixed
+        pacing does, and rings meanwhile only count. So the loop wakes no more
+        often than the fixed pacing, a ring never waits longer than the sleep
+        would make it, and the loop parks only where a park costs less than the
+        sleeps it replaces. At high ring rates the bookkeeping runs on every
+        wake, so a pace that follows a busy one and sees rings only counts them:
+        the decay of the average gap waits for the next quiet pace.
+        """
+        quiet = self._progress_quiet_paces
+        paced = _PACE_IDLE_SECONDS
+        if quiet and self._gate_open(quiet) and TRANSFER_PROGRESS.rings() == self._progress_seen:
+            polled_only, timeout = self._idle_wait_timeout()
+            if polled_only:
+                time.sleep(_PACE_IDLE_SECONDS)
+            else:
+                parked_at = time.monotonic()
+                with self._pause_hang_detector():
+                    TRANSFER_PROGRESS.wait(self._progress_seen, timeout, owner=self._pacing_owner)
+                paced = time.monotonic() - parked_at
+        else:
+            time.sleep(_PACE_IDLE_SECONDS)
+        rings = TRANSFER_PROGRESS.rings()
+        # The next iteration's head snapshots again; until then, count from here,
+        # so a pass that does not take a snapshot cannot skip every later wait.
+        self._progress_seen = rings
+        self._count_rings(rings, quiet, paced)
+
+    def _gate_open(self, quiet: int) -> bool:
+        """Whether rings are rare enough for a park: none in the last pace, and on average
+        ``_PARK_GAP_S`` apart or none in ``_QUIET_PARK_PACES`` paces."""
+        return bool(quiet) and (self._progress_gap >= _PARK_GAP_S or quiet >= _QUIET_PARK_PACES)
+
+    def _count_rings(self, rings: int, quiet: int, paced: float) -> None:
+        """Fold the rings a pace of ``paced`` seconds saw into the gate's state."""
+        if not quiet and rings != self._progress_counted:
+            # Busy after busy: the gate was closed, so this pace slept, a spell under
+            # _PARK_GAP_S / 2 that only decays the average (below). The decays wait
+            # for the next quiet pace, the first whose gate reads the average.
+            self._progress_counted = rings
+            self._progress_decays += 1
+            return
+        if self._progress_decays:
+            self._progress_gap *= 0.875**self._progress_decays
+            self._progress_decays = 0
+        if rings == self._progress_counted:
+            self._progress_quiet_paces = quiet + 1
+            return
+        # The time since the last pace that saw rings: the quiet paces (each
+        # counted as one sleep) and this one.
+        spell = quiet * _PACE_IDLE_SECONDS + paced
+        if spell < _PARK_GAP_S / 2:
+            # Each gap is well under _PARK_GAP_S, and the average only needs to
+            # fall below it, so fold them as zero.
+            self._progress_gap *= 0.875
+        else:
+            gap = spell / (rings - self._progress_counted)
+            if gap > _GAP_CAP_S:
+                gap = _GAP_CAP_S
+            self._progress_gap += (gap - self._progress_gap) * 0.125
+        self._progress_counted = rings
+        self._progress_quiet_paces = 0
+
+    def _waiting_on_transfer(self) -> bool:
+        """Whether a KV transfer is pending, which only its progress can let the loop advance."""
         # Context sends are tracked by the transfer manager. Generation receives
         # remain visible through active requests or the retirement registry.
-        waiting_on_transfer = (
+        return (
             bool(self._retiring_gen_receives)
             or self._transfers.has_any_inflight_requests()
             or any(
@@ -2043,8 +2338,229 @@ class DisaggTransferCoordinator:
                 for req in self._registry.active_requests()
             )
         )
-        if waiting_on_transfer:
-            time.sleep(0.001)
+
+    def pace_vote(self) -> Tuple[int, int]:
+        """This rank's vote on the group's pace for this pass, and its ring count.
+
+        Bits: 1, a transfer is pending here; 2, the leader's gate is open; 4,
+        pending work here advances only when polled, which rules a park out.
+        A closed gate on the leader alone means no rank parks, so the leader
+        then votes 0 and checks nothing else: at high ring rates this runs on
+        every pass. So does a failed link of the leader's group
+        (``PaceGroup.link_failed``): a follower's relay end that failed, or a
+        go that did not go out whole, so the group keeps the fixed sleep. The
+        executor carries the leader's vote on the request count broadcast.
+        With attention DP every rank votes, on the loop head's TP allgather or
+        the packed loop-head exchange (``loop_head_pace_vote``) or, with CP,
+        on the batch-size allgather over TP and CP (``pace_vote_columns``).
+        """
+        rings = TRANSFER_PROGRESS.rings()
+        bits = 0
+        if self._pace_leader:
+            quiet = self._progress_quiet_paces
+            if not quiet or not self._gate_open(quiet) or self._pace_group.link_failed:
+                return 0, rings
+            bits = 2
+        if self._waiting_on_transfer():
+            bits |= 1
+        if self._polled_only():
+            bits |= 4
+        return bits, rings
+
+    def take_pace_votes(self, votes: List[Tuple[int, int]]) -> None:
+        """Decide this pass's pace from the leader's vote, or every rank's: the same everywhere.
+
+        The group parks when the leader's gate is open, some rank waits on a
+        transfer, and no rank has work that only polling advances. Only the
+        leader sets the gate bit, so its vote counts wherever the allgather puts
+        it. With every rank's vote, the leader's gate counts the whole world's
+        rings.
+        """
+        self._pace_verdict = (
+            any(vote[0] & 2 for vote in votes)
+            and any(vote[0] & 1 for vote in votes)
+            and not any(vote[0] & 4 for vote in votes)
+        )
+        if len(votes) > 1 and self._pace_leader:
+            self._pace_world_rings = sum(vote[1] for vote in votes)
+
+    def loop_head_pace_vote(self) -> Optional[Tuple[int, int]]:
+        """This rank's pace vote for the loop head's TP allgather or packed exchange, or None.
+
+        None when the loop head does not carry the vote, and then on every rank: the group is
+        installed on every rank or on none, and whether the vote rides the batch-size allgather
+        instead depends only on the layout.
+        """
+        if self._pace_group is None or self._pace_rides_batch_gather:
+            return None
+        return self.pace_vote()
+
+    def take_loop_head_pace_votes(self, votes: List[Optional[Tuple[int, int]]]) -> None:
+        """Decide this pass's pace from the loop head's TP allgather or packed exchange, if it votes."""
+        if self._pace_group is None or self._pace_rides_batch_gather:
+            return
+        self.take_pace_votes([(0, 0) if vote is None else vote for vote in votes])
+
+    def pace_vote_columns(self) -> List[int]:
+        """This rank's pace vote as columns of the batch-size allgather, or none.
+
+        ``PyExecutor._can_queue`` appends them to its row with attention DP and
+        CP (``_pace_rides_batch_gather``); every rank appends the same number.
+        """
+        if self._pace_group is None or not self._pace_rides_batch_gather:
+            return []
+        return list(self.pace_vote())
+
+    def take_pace_vote_columns(self, rows) -> None:
+        """Decide this pass's pace from every rank's ``pace_vote_columns``, one row per rank."""
+        if self._pace_group is None or not self._pace_rides_batch_gather:
+            return
+        self.take_pace_votes([(int(row[0]), int(row[1])) for row in rows])
+
+    def _pace_as_group(self, group) -> None:
+        """Pace together: every rank parks until the leader's go, or none does.
+
+        A park ends on every rank at once: the leader's wait ends on its own
+        rings, on a ring that a follower relays, at its next deadline, or after
+        ``PaceGroup`` bounds; then it sends go. A rank whose pending work
+        became one that only polling advances since the vote, that holds
+        requests the next fetch takes (those behind a control request that
+        fired after the vote ring nothing), that freed KV in this pass (it
+        may fit a request the scheduler could not), or that holds a context
+        send's failure for its next loop head (nothing rings for it), ends the
+        park at once.
+        Otherwise each rank keeps the fixed pacing: a 1 ms sleep while a
+        transfer is pending here. Only the leader's gate decides, so only the
+        leader counts rings.
+        """
+        quiet = self._progress_quiet_paces
+        paced = _PACE_IDLE_SECONDS
+        if self._pace_verdict:
+            self._pace_verdict = False
+            self._pace_epoch += 1
+            polled_only, timeout = self._idle_wait_timeout()
+            if (
+                polled_only
+                or self._released_kv
+                or self._pending_ctx_transfer_failures
+                or self._registry.has_queued_requests()
+            ):
+                timeout = 0.0
+            parked_at = time.monotonic()
+            with self._pause_hang_detector():
+                group.pace(self._pace_epoch, self._progress_seen, timeout)
+            paced = time.monotonic() - parked_at
+        elif self._waiting_on_transfer():
+            time.sleep(_PACE_IDLE_SECONDS)
+        else:
+            return
+        own = TRANSFER_PROGRESS.rings()
+        self._progress_seen = own
+        if self._pace_leader:
+            self._count_rings(
+                own if self._pace_world_rings is None else self._pace_world_rings, quiet, paced
+            )
+
+    def _holds_drain_cancellations(self) -> bool:
+        """Whether the registry holds a cancellation that a pending drain's next fetch may take.
+
+        A registry without the check holds none, as a transceiver without agent recovery
+        recovers none.
+        """
+        holds = getattr(self._registry, "holds_drain_cancellations", None)
+        return holds is not None and holds() is True
+
+    def _holds_encoder_steps(self) -> bool:
+        """Whether the registry holds an encoder step that waits to be published.
+
+        A registry without the check holds none.
+        """
+        holds = getattr(self._registry, "holds_encoder_steps", None)
+        return holds is not None and holds() is True
+
+    def _polled_only(self) -> bool:
+        """Whether some pending work advances only when polled (see _idle_wait_timeout)."""
+        return bool(
+            self._legacy_retire_retry
+            or self._deferred_gen_receives
+            or any(rid in self._unpublished_gen_receives for rid in self._unrung_gen_receives)
+            or self._pending_gen_cancellation_intents
+            or self._peer_failed_gen_cancellations
+            or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
+            or self._holds_drain_cancellations()
+            or self._holds_encoder_steps()
+            or any(
+                req.py_kv_transfer_timed_out
+                for req in self._transfers.requests_in_transfer().values()
+            )
+            or any(
+                req.is_disagg_generation_transmission_in_progress and req.py_kv_transfer_timed_out
+                for req in self._registry.active_requests()
+            )
+        )
+
+    def _idle_wait_timeout(self) -> Tuple[bool, Optional[float]]:
+        """Whether only polling advances the pending work, and how long pace_idle may wait.
+
+        Only polling advances a legacy transceiver's refused cancel (retried by
+        poll count), a deferred receive (its admission work rings nothing), an
+        unpublished receive whose readiness fence could not ring (its helper
+        thread could not start), a GEN cancellation that is handed off or
+        follows a peer's failure (each poll retries it until its fence and the
+        transceiver take it), a
+        timed-out transfer (its cancellation is retried each poll), a NIXL
+        agent recovery (admission reopens at a poll that finds the rebuilt
+        agent, which rings nothing), a cancellation held behind a drain
+        control (the drain's next fetch takes it, and nothing rings for it) and
+        an encoder step that waits to be published (a later pass's poll
+        publishes it once its ready event has completed, and nothing rings for
+        that). Otherwise the
+        wait lasts until the transceiver's next deadline or the first transfer
+        timeout, or for a ring alone without either. Mirrors
+        ``check_transfer_timeouts``: a context send that still waits for its peer
+        is exempt until the peer-wait cap, and its clock otherwise starts when
+        the peer is ready. The wait counts from a clock read after the scan, so
+        time the scan took (a descheduled thread's, say) is not waited again.
+        """
+        if (
+            self._legacy_retire_retry
+            or self._deferred_gen_receives
+            or any(rid in self._unpublished_gen_receives for rid in self._unrung_gen_receives)
+            or self._pending_gen_cancellation_intents
+            or self._peer_failed_gen_cancellations
+            or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
+            or self._holds_drain_cancellations()
+            or self._holds_encoder_steps()
+        ):
+            return True, None
+        timeout_ms = self._transceiver.kv_transfer_timeout_ms
+        timeout_s = None if timeout_ms is None else timeout_ms / 1000
+        now = time.monotonic()
+        deadlines = []
+        transceiver_deadline = self._transceiver.next_progress_deadline()
+        if transceiver_deadline is not None:
+            deadlines.append(transceiver_deadline)
+        for req in self._transfers.requests_in_transfer().values():
+            if req.py_kv_transfer_timed_out:
+                return True, None
+            start = req.py_kv_transfer_start_time
+            if timeout_s is None or start is None:
+                continue
+            if self._context_send_awaits_peer(req, now, timeout_ms):
+                deadlines.append(start + timeout_s * _CTX_PEER_WAIT_TIMEOUT_MULTIPLIER)
+                continue
+            peer_ready_time = self._transceiver.context_transfer_peer_ready_time(req)
+            if peer_ready_time is not None and peer_ready_time > start:
+                start = peer_ready_time
+            deadlines.append(start + timeout_s)
+        for req in self._registry.active_requests():
+            if not req.is_disagg_generation_transmission_in_progress:
+                continue
+            if req.py_kv_transfer_timed_out:
+                return True, None
+            if timeout_s is not None and req.py_kv_transfer_start_time is not None:
+                deadlines.append(req.py_kv_transfer_start_time + timeout_s)
+        return False, _seconds_until_first(deadlines, time.monotonic())
 
 
 class NoopDisaggCoordinator(DisaggTransferCoordinator):
@@ -2191,5 +2707,29 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def forget_request(self, request: LlmRequest) -> None:
         return None
 
+    def note_kv_released(self) -> None:
+        return None
+
     def pace_idle(self) -> None:
+        return None
+
+    def set_pace_group(self, group) -> None:
+        return None
+
+    def pace_vote(self) -> Tuple[int, int]:
+        return 0, 0
+
+    def take_pace_votes(self, votes: List[Tuple[int, int]]) -> None:
+        return None
+
+    def loop_head_pace_vote(self) -> Optional[Tuple[int, int]]:
+        return None
+
+    def take_loop_head_pace_votes(self, votes: List[Optional[Tuple[int, int]]]) -> None:
+        return None
+
+    def pace_vote_columns(self) -> List[int]:
+        return []
+
+    def take_pace_vote_columns(self, rows) -> None:
         return None

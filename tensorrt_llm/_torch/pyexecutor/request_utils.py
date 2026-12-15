@@ -6,10 +6,11 @@
 import dataclasses
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
+    from ..disaggregation.orchestration.coordinator import DisaggTransferCoordinator
     from .executor_request_queue import ExecutorRequestQueue, RequestQueueItem
     from .scheduler import WaitingQueue
     from .scheduler.adp_router import ADPRouter
@@ -22,6 +23,7 @@ from tensorrt_llm.mapping import CpType
 
 from ..distributed import Distributed
 from .hang_detector import HangDetector
+from .idle_notification import IdleRequestNotification
 from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_request
 
 
@@ -484,6 +486,11 @@ class RequestBroadcaster:
     ``deliver_prompts`` sends each prompt only to the rank the request is admitted on.
     """
 
+    # The group pace (pace_group.group_pace), without attention DP: rank 0's
+    # vote rides at the end of each request count, and every rank takes it.
+    # The same on every rank, since it lengthens the count.
+    pace: Optional["DisaggTransferCoordinator"] = None
+
     def __init__(
         self,
         dist: Distributed,
@@ -500,12 +507,17 @@ class RequestBroadcaster:
         # all ranks: it changes the length.
         self.sync_clock = sync_clock
         self.rank0_now: Optional[float] = None
+        # This rank's time.monotonic() when it took ``rank0_now``: rank 0's own
+        # read, and the broadcast's receipt on the other ranks. A delay measured
+        # from ``rank0_now`` ends at ``rank0_local`` plus that delay here.
+        self.rank0_local: Optional[float] = None
         self.aux: Optional[float] = None
         self.rank0_aux: Optional[float] = None
         if prompts_to_owners:
             # Every rank fails here at startup, rather than rank 0 alone mid-broadcast.
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
+        self.idle_notification: IdleRequestNotification | None = None
 
     def broadcast(
         self,
@@ -513,6 +525,10 @@ class RequestBroadcaster:
         *,
         known_nonempty: bool = False,
         prefer_cpu: bool = False,
+        idle_fetch: Callable[[], list["RequestQueueItem"]] | None = None,
+        idle_ready: Callable[[], bool] | None = None,
+        idle_vote: Callable[[], bool] | None = None,
+        idle_take: Callable[[], list["RequestQueueItem"]] | None = None,
     ) -> list["RequestQueueItem"]:
         """Broadcast self-contained request envelopes across ranks.
 
@@ -530,7 +546,25 @@ class RequestBroadcaster:
                 probe broadcast is skipped and every rank enters the payload
                 broadcast directly. Must be passed with the same value on all
                 ranks.
+            idle_fetch: Leader-only blocking queue fetch, deferred until the
+                shared idle notification protocol has parked the followers.
+            idle_ready: Leader-only check, with ``idle_fetch``, that the request
+                queue already holds an item; read without taking it (see
+                IdleRequestNotification.count).
+            idle_vote: The group's idle vote, which rank 0's proposal to wait
+                opens on every rank (IdleRequestNotification.count). Every
+                rank passes it, or none does.
+            idle_take: Leader-only fetch that does not wait, with
+                ``idle_vote``, for a vote that finds a rank busy.
         """
+        if idle_fetch is not None and (
+            self.idle_notification is None or not prefer_cpu or known_nonempty
+        ):
+            raise ValueError("Deferred queue fetch requires the idle notification path")
+        if idle_vote is not None and (
+            self.idle_notification is None or not prefer_cpu or known_nonempty
+        ):
+            raise ValueError("The idle vote requires the idle notification path")
         if not known_nonempty:
             if self._single_round(prefer_cpu):
                 return self._broadcast_single_round(new_requests)
@@ -538,7 +572,22 @@ class RequestBroadcaster:
             # Idle non-root ranks can wait here while rank 0 blocks in the
             # pause-wrapped request queue fetch, so keep the probe pause-wrapped too.
             with self.hang_detector.pause():
-                request_count = self._broadcast_request_count(request_count, prefer_cpu=prefer_cpu)
+                if prefer_cpu and self.idle_notification is not None:
+                    new_requests, request_count = self.idle_notification.count(
+                        self.dist.rank,
+                        new_requests,
+                        lambda count: self._broadcast_request_count(count, prefer_cpu=True),
+                        idle_fetch,
+                        # With sync_clock, the count collective also carries rank 0's clock.
+                        inline=not self.sync_clock,
+                        ready=idle_ready,
+                        vote=idle_vote,
+                        take=idle_take,
+                    )
+                else:
+                    request_count = self._broadcast_request_count(
+                        request_count, prefer_cpu=prefer_cpu
+                    )
 
             if request_count == 0:
                 return []
@@ -601,6 +650,7 @@ class RequestBroadcaster:
                     payloads, header, root=0
                 )
             self.rank0_now = now_us / 1e6
+            self.rank0_local = self.rank0_now if is_root else time.monotonic()
             self.rank0_aux = None if aux_us < 0 else aux_us / 1e6
         else:
             with self.hang_detector.pause():
@@ -613,16 +663,25 @@ class RequestBroadcaster:
         return received
 
     def _broadcast_request_count(self, request_count: int, prefer_cpu: bool = False) -> int:
-        """Broadcast rank 0's request count and, with ``sync_clock``, its clock and aux in us."""
+        """Broadcast rank 0's request count and, with ``sync_clock``, its clock and aux in us.
+
+        With ``pace``, rank 0's pace vote rides at the end and every rank takes it.
+        """
         header = [request_count]
+        is_root = self.dist.rank == 0
         if self.sync_clock:
-            is_root = self.dist.rank == 0
             header.append(int(time.monotonic() * 1e6) if is_root else 0)
             header.append(int(self.aux * 1e6) if is_root and self.aux is not None else -1)
+        pace = self.pace
+        if pace is not None:
+            header.extend(pace.pace_vote() if is_root else (0, 0))
         header = self._broadcast_header(header, prefer_cpu=prefer_cpu)
         if self.sync_clock:
             self.rank0_now = header[1] / 1e6
+            self.rank0_local = self.rank0_now if is_root else time.monotonic()
             self.rank0_aux = None if header[2] < 0 else header[2] / 1e6
+        if pace is not None:
+            pace.take_pace_votes([(int(header[-2]), int(header[-1]))])
         return header[0]
 
     def _broadcast_header(self, header: list[int], prefer_cpu: bool = False) -> list[int]:
