@@ -443,6 +443,7 @@ def gen_sparse_attention(
             if mxfp8 is None
             else dict(
                 epi="rope_mxfp8",
+                work_counter=metadata.prepared_counter,
                 out_fp8=mxfp8[0],
                 out_scale=mxfp8[1],
                 positions=mxfp8[2],
