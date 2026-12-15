@@ -30,7 +30,14 @@ if [[ ! -f "${TEMPLATE_FILE}" ]]; then
     exit 1
 fi
 
-mkdir -p "${JOB_WORKSPACE}"
+mkdir -p "${JOB_WORKSPACE}" /tmp/cbts_native
+CBTS_OUTER_DIR="$(cd "${TEMPLATE_DIR}/../../.." && pwd)"
+PYTHONPATH="${CBTS_OUTER_DIR}" python3 -c \
+    'from cbts.coverage.collection.native_runtime import build_cuda_preload_hook; build_cuda_preload_hook("/tmp/cbts_native/libcbts_cuda_hook.so")' \
+    >/dev/null 2>&1 || true
+PYTHONPATH="${CBTS_OUTER_DIR}" python3 -c \
+    'from cbts.coverage.collection.native_runtime import build_torch_dispatch_hook; build_torch_dispatch_hook("/tmp/cbts_native/_cbts_torch_dispatch.so")' \
+    >/dev/null 2>&1 || true
 
 sed \
     -e "s|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHEEL_PATH}|g" \

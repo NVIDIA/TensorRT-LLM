@@ -707,6 +707,27 @@ def runLLMBuild(
     sh "cp ${LLM_ROOT}/cpp/build/attribution/import_payload.json TensorRT-LLM/attribution/ || true"
     sh "cp ${LLM_ROOT}/cpp/build/attribution/file_mappings.json TensorRT-LLM/attribution/ || true"
 
+    // Post-Merge CBTS native build-graph extraction on canonical x86_64 and SBSA builds
+    // (excludes SingleDevice and LLVM variants; zero compiler-flag changes; non-fatal).
+    def cbtsGraphArch = (tarName == "TensorRT-LLM.tar.gz") ? "x86_64" : ((tarName == "TensorRT-LLM-GH200.tar.gz") ? "aarch64" : "")
+    if (cbtsGraphArch && UPLOAD_PATH.contains("L0_PostMerge")) {
+        def cbtsGraphOut = "TensorRT-LLM/attribution/native_build_graph_${cbtsGraphArch}.json.gz"
+        sh """
+            (
+                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection native-build-graph --build-dir ${LLM_ROOT}/cpp/build --repo-root ${LLM_ROOT} --prepare-query &&
+                cmake ${LLM_ROOT}/cpp/build &&
+                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection native-build-graph --build-dir ${LLM_ROOT}/cpp/build --repo-root ${LLM_ROOT} --host-arch ${cbtsGraphArch} --out ${cbtsGraphOut}
+            ) || echo "CBTS native-build-graph (${cbtsGraphArch}) extraction skipped (non-fatal)"
+        """
+        if (fileExists(cbtsGraphOut)) {
+            // Register through the caller's artifacts map so buildOrCache's outer Upload
+            // stage pushes it after rtServer('ArtifactoryAws') is initialized.
+            if (artifacts != null) {
+                artifacts["cbts-coverage/native_build_graph_${cbtsGraphArch}.json.gz"] = cbtsGraphOut
+            }
+        }
+    }
+
     sh "mkdir -p TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
     sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda_ptx TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
     sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cutlass TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"

@@ -700,3 +700,52 @@ def test_closed_world_cpp_grammar_and_shard_health_and_shallow_drift(tmp_path: P
             (repo / cu_rel).write_text(bad_cu, encoding="utf-8")
             dec = sel.decide([cu_rel], {cu_rel: _unified_diff(cu_rel, pre_cu, bad_cu)})
             assert not dec.ok, f"Expected decline for: {bad_snippet!r}"
+
+
+def test_groovy_pipeline_native_wiring() -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[4]
+    mr_groovy = (repo_root / "jenkins" / "L0_MergeRequest.groovy").read_text(encoding="utf-8")
+    assert re.search(r'@Field\s*\n\s*def\s+CBTS_NATIVE_MODE\s*=\s*"off"', mr_groovy)
+    assert "--list-needed-diffs${nativeArgs}" in mr_groovy
+    assert "python3 -m cbts.command main cbts_input.json${nativeArgs}" in mr_groovy
+    assert "def fetchNativeBuildGraphs(List<String> archs, String destDir)" in mr_groovy
+    assert 'fetchNativeBuildGraphs([earlyGraphArch], "cov")' in mr_groovy
+    assert 'fetchNativeBuildGraphs(["x86_64", "aarch64"], "cov")' in mr_groovy
+    assert not any(
+        "fetch_build_artifact.sh" in ln for ln in mr_groovy.splitlines() if "|| true" in ln
+    )
+
+    build_groovy = (repo_root / "jenkins" / "Build.groovy").read_text(encoding="utf-8")
+    assert "native_build_graph_${cbtsGraphArch}.json.gz" in build_groovy
+    assert "TensorRT-LLM-GH200.tar.gz" in build_groovy
+    assert 'UPLOAD_PATH.contains("L0_PostMerge")' in build_groovy
+    assert (
+        'artifacts["cbts-coverage/native_build_graph_${cbtsGraphArch}.json.gz"] = cbtsGraphOut'
+        in build_groovy
+    )
+    assert "uploadArtifacts(\n                cbtsGraphOut" not in build_groovy
+
+    test_groovy = (repo_root / "jenkins" / "L0_Test.groovy").read_text(encoding="utf-8")
+    assert "libcbts_cuda_hook.so" in test_groovy
+    assert "CBTS_TORCH_DISPATCH_SO=" in test_groovy
+    assert "build_torch_dispatch_hook" in test_groovy
+    assert "if (fileExists(cbtsCudaHookSo))" in test_groovy
+
+    slurm_run = (repo_root / "jenkins" / "scripts" / "slurm_run.sh").read_text(encoding="utf-8")
+    assert "build_cuda_preload_hook" in slurm_run
+    assert "build_torch_dispatch_hook" in slurm_run
+    assert "[ -f /tmp/cbts_native/libcbts_cuda_hook.so ]" in slurm_run
+
+    make_cov = (
+        repo_root
+        / "jenkins"
+        / "scripts"
+        / "cbts"
+        / "cbts"
+        / "coverage"
+        / "collection"
+        / "make_coveragerc.sh"
+    ).read_text(encoding="utf-8")
+    assert "build_torch_dispatch_hook" in make_cov

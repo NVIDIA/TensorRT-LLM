@@ -228,6 +228,10 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
+// Version-controlled rollout switch for CBTS Native C/C++/CUDA selection, passed to
+// `cbts.command main --native-mode` ("off" | "enabled"; see SELECTION.md §9).
+@Field
+def CBTS_NATIVE_MODE = "off"
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
 // for every eligible PR, but only these authors receive coverage-based narrowing.
 // Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
@@ -1447,10 +1451,11 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             return null
         }
         def coveragePilotEligible = false
+        def nativeArgs = CBTS_NATIVE_MODE == "off" ? "" : " --native-mode ${CBTS_NATIVE_MODE}"
         // Ask Python which file patterns need diffs, fetch them.
         def patternsOut = sh(
             script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                    "python3 -m cbts.command main --list-needed-diffs",
+                    "python3 -m cbts.command main --list-needed-diffs${nativeArgs}",
             returnStdout: true,
         ).trim()
         def needsDiffFor = patternsOut ? patternsOut.readLines().collect { it.trim() }.findAll { it } : []
@@ -1475,7 +1480,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         writeFile file: inputPath, text: inputJson
 
         def mainCmd = "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                      "python3 -m cbts.command main cbts_input.json"
+                      "python3 -m cbts.command main cbts_input.json${nativeArgs}"
         def output = sh(script: mainCmd, returnStdout: true)
         def result = _cbtsParseSelectionResult(output)
 
@@ -2207,6 +2212,43 @@ def readRunTestResults(String reader, String helper, String nameEre, String excl
     }
 }
 
+// Downloads available native_build_graph_<arch>.json.gz artifacts produced by Build.groovy into
+// destDir, authenticating fetch_build_artifact.sh with a short-lived netrc removed before Python
+// report merging runs. Exit status 2 (FETCH_ABSENT) means that architecture did not publish one;
+// any other non-zero status logs an explicit warning instead of failing silently.
+def fetchNativeBuildGraphs(List<String> archs, String destDir)
+{
+    def netrcPath = "${pwd(tmp: true)}/cbts-graph-netrc-${UUID.randomUUID().toString()}"
+    def fetched = []
+    try {
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        withEnv([
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+        ]) {
+            for (garch in archs) {
+                def artifactPath = "${UPLOAD_PATH}/cbts-coverage/native_build_graph_${garch}.json.gz"
+                def destPath = "${destDir}/native_build_graph_${garch}.json.gz"
+                def rc = sh(
+                    label: "Fetch CBTS native build graph (${garch})",
+                    returnStatus: true,
+                    script: "bash '${LLM_ROOT}/jenkins/scripts/fetch_build_artifact.sh' '${artifactPath}' '${destPath}'"
+                )
+                if (rc == 0 && fileExists(destPath)) {
+                    fetched.add(destPath)
+                } else if (rc == 2) {
+                    echo "CBTS native build graph (${garch}): absent at ${artifactPath}, skipping."
+                } else {
+                    echo "WARNING: fetch_build_artifact.sh exited ${rc} while reading ${artifactPath}; see its message above."
+                }
+            }
+        }
+    } finally {
+        sh(label: "Remove CBTS Artifactory netrc", script: "rm -f '${netrcPath}'")
+    }
+    return fetched
+}
+
 // Upload sqlite-only post-merge coverage after single-GPU finishes, before multi-GPU starts; non-fatal.
 def uploadArchCoverage(String arch, pipeline, testFilter) {
     if (!testFilter[(CBTS_COVERAGE)] || !testFilter[(IS_POST_MERGE)]) {
@@ -2232,17 +2274,17 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                             }
                         }
                         sh "find . -name 'results-*.tar.gz' -type f -exec tar -zxvf {} \\; || true"
-                        sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
+                        sh "find . -type f \\( -name '.cbtscov.*.sqlite' -o -name '.cbtsnative.*.spool' \\) -exec mv -t cov/ {} + || true"
                         def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
                         if (fileCount > 0) {
                             checkoutSourceWithoutLfs(env.gitlabCommit)
                             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
+                            def earlyGraphArch = (arch == "SBSA") ? "aarch64" : "x86_64"
+                            def earlyGraphFiles = fetchNativeBuildGraphs([earlyGraphArch], "cov")
+                            def earlyGraphArgs = earlyGraphFiles.collect { "--native-build-graph '${it}'" }.join(" ")
                             sh """
-                                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts \
-                                python3 -m cbts.command coverage collection pystart-report \
-                                    --glob 'cov/.cbtscov.*.sqlite' \
-                                    --out-sqlite cov/cbts_touchmap.sqlite
+                                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report --glob 'cov/.cbtscov.*.sqlite' --out-sqlite cov/cbts_touchmap.sqlite --source-root ${LLM_ROOT} ${earlyGraphArgs}
                             """
                             sh "cd cov && tar czf cbts_pystart_report_${arch}.tar.gz cbts_touchmap.sqlite"
                             trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
@@ -2356,21 +2398,18 @@ def collectTestResults(pipeline, testFilter, globalVars)
                     sh "ls"
                     sh "rm -rf cov && mkdir -p cov"
                     // Collect the per-process PY_START data files from every stage's results tarball.
-                    sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
+                    sh "find . -type f \\( -name '.cbtscov.*.sqlite' -o -name '.cbtsnative.*.spool' \\) -exec mv -t cov/ {} + || true"
                     sh "cd cov && ls -la"
                     def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
                     if (fileCount == 0) {
                         echo "CBTS coverage skipped: no PY_START data files."
                         return
                     }
-                    // Merge into the indexed touch DB and the summary consumed by web/history readers.
+                    // Merge into the indexed touch DB and summary, fusing x86_64 and aarch64 native build graphs when available.
+                    def graphFiles = fetchNativeBuildGraphs(["x86_64", "aarch64"], "cov")
+                    def nativeGraphArgs = graphFiles.collect { "--native-build-graph '${it}'" }.join(" ")
                     sh """
-                        PYTHONPATH=llm/jenkins/scripts/cbts \
-                        python3 -m cbts.command coverage collection pystart-report \
-                            --glob 'cov/.cbtscov.*.sqlite' \
-                            --out-sqlite cov/cbts_touchmap.sqlite \
-                            --out-dir cov/cbts_report \
-                            --source-root llm
+                        PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report --glob 'cov/.cbtscov.*.sqlite' --out-sqlite cov/cbts_touchmap.sqlite --out-dir cov/cbts_report --source-root ${LLM_ROOT} ${nativeGraphArgs}
                     """
                     // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
                     sh "cd cov && tar czf cbts_pystart_report.tar.gz cbts_touchmap.sqlite cbts_report"

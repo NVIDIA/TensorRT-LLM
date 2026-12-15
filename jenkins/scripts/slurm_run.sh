@@ -93,6 +93,26 @@ else
     sleep 30
 fi
 
+# Build and attach CBTS native CUDA/Torch runtime hooks inside the worker container
+# when this stage rendered a non-empty .coveragerc (non-CBTS stages leave an empty file).
+if [ -s "${coverageConfigFile:-}" ]; then
+    mkdir -p /tmp/cbts_native 2>/dev/null || true
+    if [ ! -f /tmp/cbts_native/libcbts_cuda_hook.so ]; then
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+            'from cbts.coverage.collection.native_runtime import build_cuda_preload_hook; build_cuda_preload_hook("/tmp/cbts_native/libcbts_cuda_hook.so")' || true
+    fi
+    if [ ! -f /tmp/cbts_native/_cbts_torch_dispatch.so ]; then
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+            'from cbts.coverage.collection.native_runtime import build_torch_dispatch_hook; build_torch_dispatch_hook("/tmp/cbts_native/_cbts_torch_dispatch.so")' || true
+    fi
+    if [ -f /tmp/cbts_native/libcbts_cuda_hook.so ]; then
+        export LD_PRELOAD="/tmp/cbts_native/libcbts_cuda_hook.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
+    if [ -f /tmp/cbts_native/_cbts_torch_dispatch.so ]; then
+        export CBTS_TORCH_DISPATCH_SO="/tmp/cbts_native/_cbts_torch_dispatch.so"
+    fi
+fi
+
 # Library path + UCX/PMIx fixups shared with the disagg cache-transceiver
 # precheck (slurm_precheck_run.sh) -- keeping them in one place guarantees the
 # precheck observes the same network environment as the real test steps.
