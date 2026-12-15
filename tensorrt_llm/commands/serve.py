@@ -73,7 +73,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     validate_config_bool, validate_internal_request_auth_key)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
-                                          CacheTransceiverConfig,
+                                          CacheTransceiverConfig, KvCacheConfig,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
@@ -566,6 +566,17 @@ def _bool_setting(value: object) -> bool:
         return pydantic.TypeAdapter(bool).validate_python(value)
     except pydantic.ValidationError:
         return False
+
+
+def _kv_events_enabled(cache: KvCacheConfig | dict | None) -> bool:
+    """Nested --set overrides can turn a validated config back into a dict."""
+    if cache is None:
+        return False
+    events = (cache.get("kv_events_config")
+              if isinstance(cache, dict) else cache.kv_events_config)
+    if isinstance(events, dict):
+        return _bool_setting(events.get("enable_kv_cache_events"))
+    return events is not None and events.enable_kv_cache_events
 
 
 def _dense_dwdp_setting(dwdp_config: object) -> bool:
@@ -2190,6 +2201,13 @@ def serve(
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support cache_transceiver_config"
                 )
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support kv_connector_config")
+            if _kv_events_enabled(llm_args.get("kv_cache_config")):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support "
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events")
             if (internal_disagg_auth_key is not None
                     or llm_args.get("internal_request_auth_key") is not None):
                 raise click.UsageError(
@@ -2363,7 +2381,7 @@ def serve(
                 with _provision_kv_cache_pool(
                         llm_args,
                         owns_engine=not grpc_multi_frontend.is_attached_frontend
-                ) as llm_args:
+                        and engine_endpoint is None) as llm_args:
                     launch_grpc_server(
                         host=host,
                         port=port,
