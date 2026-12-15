@@ -902,8 +902,10 @@ def test_two_cta_forward_runs_a_2cta_kernel_and_matches(monkeypatch, padded):
     cache = _KeysLooked(fa4._flash_attn_fwd.compile_cache)
     monkeypatch.setattr(fa4._flash_attn_fwd, "compile_cache", cache)
     generator = torch.Generator(device=device).manual_seed(53)
+    # 48 heads give 384 query blocks of 256 rows, more than half the SMs, so FA4 keeps one KV
+    # split: a split-KV call never takes the 2-CTA forward.
     q, k, v = (
-        torch.randn(1, 2048, 8, 128, dtype=torch.bfloat16, device=device, generator=generator)
+        torch.randn(1, 2048, 48, 128, dtype=torch.bfloat16, device=device, generator=generator)
         for _ in range(3)
     )
     lengths = torch.tensor([2000], dtype=torch.int32, device=device) if padded else None
