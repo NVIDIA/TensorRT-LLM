@@ -35,6 +35,54 @@ from cbts.coverage.selection.touch_db import TouchDB
 pytestmark = pytest.mark.cpu_only
 
 
+def test_model_classes_require_runtime_evidence_and_union_shards(tmp_path: Path) -> None:
+    qwen = "tensorrt_llm/_torch/models/modeling_qwen3.py"
+    deepseek = "tensorrt_llm/_torch/models/modeling_deepseekv3.py"
+    v2 = "tensorrt_llm/_torch/modeling_v2/models/qwen3/model.py"
+    leaves = []
+    for shard, touches in [
+        (
+            1,
+            {
+                "test_composite": {
+                    (qwen, "Qwen3ForCausalLM.__init__"),
+                    (qwen, "Qwen3ForCausalLM.load_weights"),
+                },
+                "test_imports": {(deepseek, "<module>"), (deepseek, "DeepseekV3ForCausalLM")},
+                "test_wrapper": {
+                    (
+                        "tensorrt_llm/_torch/models/modeling_speculative.py",
+                        "SpecDecOneEngineForCausalLM.forward",
+                    )
+                },
+                "test_v2": {(v2, "QwenCore.forward")},
+            },
+        ),
+        (2, {"test_composite": {(deepseek, "DeepseekV3ForCausalLM.forward")}}),
+    ]:
+        leaf = tmp_path / f"{shard}.sqlite"
+        write_leaf_database(
+            leaf,
+            stage=f"H100-PyTorch-{shard}",
+            process_uid=f"worker-{shard}",
+            touches=touches,
+            outcomes={test: "passed" for test in touches},
+        )
+        leaves.append(leaf)
+    merged = tmp_path / "merged.sqlite"
+    merge_databases(leaves, merged).close()
+    with TouchDB.open(merged) as database:
+        assert database.model_classes_by_family() == {
+            ("H100-PyTorch", "test_composite"): frozenset(
+                {
+                    (qwen, "Qwen3ForCausalLM"),
+                    (deepseek, "DeepseekV3ForCausalLM"),
+                }
+            ),
+            ("H100-PyTorch", "test_v2"): frozenset({(v2, "QwenCore")}),
+        }
+
+
 @pytest.mark.parametrize(
     "nodeid",
     [

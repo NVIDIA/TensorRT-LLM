@@ -21,19 +21,25 @@ def deduplicate_gpu_entries(
     tier2_entries: dict[tuple[str, int], set[str]],
     untrusted: set[str],
     *,
+    models: dict[tuple[str, str], frozenset[tuple[str, str]]],
     keep_ratio: float = DEFAULT_DEDUP_KEEP_RATIO,
 ) -> dict[str, object]:
-    """Keep ceil(20% * group size) trusted Tier-2 entries per family/signature.
+    """Keep ceil(20% * group size) entries per family/model-set/function-set.
 
     Shared blocks are removable only when redundant in every served family.
     Representatives are pinned globally before removing anything, so two shared
     blocks cannot remove each other's only representative. CPU, multi-node,
-    always-run, explicit rule selections, unknown and empty captures stay intact.
+    always-run, explicit rule selections, unknown models and empty captures stay intact.
     """
     if not 0 < keep_ratio <= 1:
         raise ValueError("dedup keep ratio must be in (0, 1]")
     if not projection:
-        return {"keep_ratio": keep_ratio, "removed_cases": 0, "groups": []}
+        return {
+            "keep_ratio": keep_ratio,
+            "removed_cases": 0,
+            "unknown_model_entries": 0,
+            "groups": [],
+        }
     signatures: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
     for function, tests in projection.items():
         for test in tests:
@@ -43,6 +49,7 @@ def deduplicate_gpu_entries(
     # Occurrences match the writer's per-block, raw-entry removal identity.
     groups: dict[tuple, set[tuple[str, int, str]]] = defaultdict(set)
     candidates: set[tuple[str, int, str]] = set()
+    unknown_models: set[tuple[str, int, str]] = set()
     for block in yaml_index.blocks:
         key = (block.yaml_stem, block.block_index)
         served = [
@@ -68,10 +75,13 @@ def deduplicate_gpu_entries(
             ):
                 continue
             occurrence = (*key, entry)
+            if any(not models.get((family, nodeid)) for family in families):
+                unknown_models.add(occurrence)
+                continue
             candidates.add(occurrence)
             for family in families:
                 signature = frozenset(signatures[(family, nodeid)])
-                groups[(family, signature)].add(occurrence)
+                groups[(family, models[(family, nodeid)], signature)].add(occurrence)
 
     def rank(occurrence: tuple[str, int, str]) -> tuple[str, str, int]:
         stem, block, entry = occurrence
@@ -86,20 +96,26 @@ def deduplicate_gpu_entries(
         removed.setdefault((stem, block), set()).add(entry)
 
     details = []
-    for (family, signature), members in sorted(
-        groups.items(), key=lambda item: (item[0][0], sorted(item[0][1]))
+    for (family, model_set, signature), members in sorted(
+        groups.items(), key=lambda item: (item[0][0], sorted(item[0][1]), sorted(item[0][2]))
     ):
         duplicates = members & redundant
         if duplicates:
             details.append(
                 {
                     "family": family,
+                    "models": [f"{path}::{owner}" for path, owner in sorted(model_set)],
                     "functions": [f"{path}::{qualname}" for path, qualname in sorted(signature)],
                     "group_size": len(members),
                     "representatives": [
-                        entry for _, _, entry in representatives[(family, signature)]
+                        entry for _, _, entry in representatives[(family, model_set, signature)]
                     ],
                     "removed": [entry for _, _, entry in sorted(duplicates, key=rank)],
                 }
             )
-    return {"keep_ratio": keep_ratio, "removed_cases": len(redundant), "groups": details}
+    return {
+        "keep_ratio": keep_ratio,
+        "removed_cases": len(redundant),
+        "unknown_model_entries": len(unknown_models),
+        "groups": details,
+    }

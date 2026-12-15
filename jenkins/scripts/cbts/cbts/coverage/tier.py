@@ -262,6 +262,7 @@ def apply_coverage_tier(
         removed,
         tier2_entries,
         untrusted,
+        models=db.model_classes_by_family() if cov.changed_function_tests else {},
     )
     n_deduplicated = int(dedup["removed_cases"])
     if n_deduplicated:
