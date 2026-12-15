@@ -5000,8 +5000,8 @@ class KvCacheCreator:
         When True, profiling can keep the existing VMM-backed KVCacheManagerV2
         alive for an in-place expansion attempt instead of immediately tearing
         down and constructing a second manager. Expansion can still be declined
-        based on allocation chunks or rejected by a tier resize; the caller then
-        tears down and rebuilds the final managers.
+        when the GPU allocation granularity changes or rejected by a tier
+        resize; the caller then tears down and rebuilds the final managers.
 
         Args:
             resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.

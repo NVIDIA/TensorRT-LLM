@@ -5620,27 +5620,16 @@ class KVCacheManagerV2(BaseResourceManager):
         deferred closes, releases any temporary guard page, verifies all
         non-reserved profiling KV caches are closed across every rank. Accepted
         attempts reset reuse state, scrub profiling caches, and resize the
-        existing GPU (and optional host) VMM pools
-        to the final capacity without rebuilding the native manager, preserving
-        every pool's virtual base address. If growth needs more small GPU
-        chunks than rebuilding with final-quota-sized chunks, returns ``False``
-        before resetting reuse state or scrubbing profiling caches so the caller
-        rebuilds. Already mapped capacity counts
-        toward in-place growth. This intentionally gives up reuse for substantial
-        growth from smaller-unit profiling pools, including multi-GiB pools;
-        eligibility does not promise that the manager will be preserved. A
-        construction quota of at least 16 GiB already selects the maximum 32 MiB
-        unit. Below that regime, the exact decision compares additional chunks
-        at the construction unit with a fresh serving allocation, not a fixed
-        quota-growth ratio, and keeps in-place expansion on ties. For example,
-        5 GiB already mapped at an 8 MiB unit growing to 50 GiB needs 5760
-        additional chunks versus 1600 fresh 32 MiB chunks, so it rebuilds.
-        Accepted expansion retains the construction unit, so the serving pools
-        may contain more chunks than a fresh build at the final quota.
-        On GPU or host resize
-        rejection (for example when the requested quota is below the tier's
-        ``min_slots`` floor where construction clamps upward), rolls back the
-        resized tier(s), leaves ``is_estimating_kv_cache`` True, and returns
+        existing GPU (and optional host) VMM pools to the final capacity without
+        rebuilding the native manager, preserving every pool's virtual base
+        address. Because ``StorageManager`` fixes the GPU allocator's physical
+        chunk granularity at construction from the estimation quota, returns
+        ``False`` on every rank before resetting reuse state or scrubbing
+        profiling caches whenever the final GPU quota requires a different
+        allocation granularity so the caller falls back to rebuilding. On GPU or
+        host resize rejection (for example when the requested quota is below the
+        tier's ``min_slots`` floor where construction clamps upward), rolls back
+        the resized tier(s), leaves ``is_estimating_kv_cache`` True, and returns
         ``False`` on every rank so the caller can rebuild the manager.
 
         Args:
@@ -5669,22 +5658,18 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
-        previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         initial_gpu_quota = self.kv_cache_manager_py_config.cache_tiers[0].quota
-        growth_chunks = ceil_div(
-            max(0, gpu_quota - previous_gpu_quota), _gpu_alloc_granularity(initial_gpu_quota)
-        )
-        rebuild_chunks = ceil_div(gpu_quota, _gpu_alloc_granularity(gpu_quota))
-        can_resize_gpu = growth_chunks <= rebuild_chunks
+        initial_granularity = _gpu_alloc_granularity(initial_gpu_quota)
+        final_granularity = _gpu_alloc_granularity(gpu_quota)
+        can_resize_gpu = initial_granularity == final_granularity
         if self.mapping.world_size > 1:
             can_resize_gpu = bool(
                 Distributed.get(self.mapping).allreduce(int(can_resize_gpu), op=ReduceOp.MIN)
             )
         if not can_resize_gpu:
             logger.info(
-                "KVCacheManagerV2: in-place growth on at least one rank needs more GPU allocation "
-                "chunks than rebuild; "
-                "rebuilding instead of expanding the estimation pools."
+                "KVCacheManagerV2: final GPU quota requires a different allocation granularity "
+                "on at least one rank; rebuilding instead of expanding the estimation pools."
             )
             return False
 
@@ -5700,6 +5685,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Resize GPU tier (collective status sync when world_size > 1 so ranks
         # decide together whether to continue in place or fall back to rebuild).
+        previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         local_gpu_resized = bool(self.impl.resize(GPU_LEVEL, gpu_quota))
         gpu_resized = local_gpu_resized
         if self.mapping.world_size > 1:
