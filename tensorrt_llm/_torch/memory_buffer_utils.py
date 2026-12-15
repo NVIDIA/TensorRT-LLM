@@ -169,9 +169,17 @@ class _DeferCyclicGC:
 _DEFER_CYCLIC_GC = _DeferCyclicGC()
 
 
-def defer_cyclic_gc() -> _DeferCyclicGC:
-    """Disable automatic cyclic GC process-wide until every overlapping scope exits."""
-    return _DEFER_CYCLIC_GC
+def defer_cyclic_gc(
+    _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+    _noop: contextlib.AbstractContextManager = contextlib.nullcontext(),
+) -> contextlib.AbstractContextManager:
+    """Disable automatic cyclic GC process-wide until every overlapping scope exits.
+
+    Returns a no-op once the interpreter is finalizing, matching
+    :func:`release_guard`, so late ``__del__`` finalizers never block on a
+    global lock held by a frozen daemon thread or read cleared module globals.
+    """
+    return _noop if _is_finalizing() else _DEFER_CYCLIC_GC
 
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
@@ -305,6 +313,8 @@ class Buffers:
         Returns:
             Total bytes of blocks released from the pool.
         """
+        if not self.buffers:
+            return 0
         released_bytes = 0
         self._in_use_depth += 1
         try:
@@ -342,8 +352,10 @@ class Buffers:
         allocated_pool_id = active_capture_pool
         shared_pool = get_shared_pool()
         if isinstance(shared_pool, torch.cuda.MemPool):
-            pool_id = (allocated_pool_id if allocated_pool_id is not None else
-                       _normalize_pool_id(shared_pool))
+            # Inside use_mem_pool(shared_pool), PyTorch routes the allocation to
+            # shared_pool.id regardless of any ambient capture pool, so tag the
+            # block with shared_pool's id to keep clear_for_pool() accurate.
+            pool_id = _normalize_pool_id(shared_pool)
             with torch.cuda.memory.use_mem_pool(shared_pool):
                 try:
                     return (torch.empty((required_memory_size, ),
@@ -402,12 +414,17 @@ class Buffers:
         blocks held for other buffer names on the current device before
         retrying once.
         """
-        with _DEFER_CYCLIC_GC:
+        with defer_cyclic_gc():
             with self._lock:
+                is_capturing = torch.cuda.is_current_stream_capturing()
                 # Drain pools retired earlier (e.g. from GC finalizers) before
                 # entering the lookup/allocation path so retired blocks are
-                # neither reused nor left occupying memory.
-                self._flush_pending_pool_clears()
+                # neither reused nor left occupying memory. Skip freeing during
+                # CUDA stream capture because releasing CUDA allocations while
+                # capturing can invalidate the capture; retired blocks are still
+                # skipped in the lookup loop below.
+                if not is_capturing:
+                    self._flush_pending_pool_clears()
                 self._in_use_depth += 1
                 try:
                     # all buffers are allocated with 1 byte element size
@@ -416,7 +433,6 @@ class Buffers:
                     target_device = _current_cuda_device_index()
 
                     candidate_blocks = self.buffers.get(buffer_name, [])
-                    is_capturing = torch.cuda.is_current_stream_capturing()
                     active_capture_pool = (get_capture_pool()
                                            if is_capturing else None)
 
@@ -424,6 +440,9 @@ class Buffers:
                     best_fit_block: Optional[BufferBlock] = None
                     smallest_sufficient_size = float('inf')
                     for block in candidate_blocks:
+                        if (block.pool_id is not None
+                                and block.pool_id in self._pending_clear_pools):
+                            continue
                         if (target_device is not None
                                 and block.buffer.get_device() != target_device):
                             continue
@@ -508,18 +527,26 @@ class Buffers:
                     return self._view_as(new_block.buffer, tensor_shape, dtype)
                 finally:
                     self._in_use_depth -= 1
-                    self._flush_pending_pool_clears()
+                    if not is_capturing:
+                        self._flush_pending_pool_clears()
 
     def clear_unreserved(self) -> None:
         """Release all non-reserved buffers in this pool."""
-        with _DEFER_CYCLIC_GC:
+        with defer_cyclic_gc():
             with self._lock:
                 self._release_blocks(lambda block: not block.is_reserved)
                 self._flush_pending_pool_clears()
 
-    def clear_all(self) -> None:
+    def clear_all(
+        self,
+        _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+    ) -> None:
         """Release all buffers (including reserved ones) in this pool."""
-        with _DEFER_CYCLIC_GC:
+        if _is_finalizing():
+            self.buffers.clear()
+            self._pending_clear_pools.clear()
+            return
+        with defer_cyclic_gc():
             with self._lock:
                 self._release_blocks(lambda _block: True)
                 self._flush_pending_pool_clears()
@@ -540,7 +567,7 @@ class Buffers:
         if pool_id is None:
             return
         self._pending_clear_pools.add(pool_id)
-        with _DEFER_CYCLIC_GC:
+        with defer_cyclic_gc():
             with self._lock:
                 self._flush_pending_pool_clears()
 

@@ -1344,6 +1344,9 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
         # 6. Re-entrant clear_for_pool triggered during another clear (via __del__ on a
         #    released buffer) must defer and flush cleanly without restoring buffer=None blocks.
         class _ClearOnDel:
+            def numel(self) -> int:
+                return 8
+
             def __del__(self) -> None:
                 local_bufs.clear_for_pool((3, 2))
 
@@ -1355,6 +1358,67 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
                 buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(3, 2)
             )
         ]
+        local_bufs.clear_for_pool((3, 1))
+        assert "clear_outer" not in local_bufs.buffers
+        assert "clear_inner" not in local_bufs.buffers
+
+        # 6b. Pending retired pools are NOT flushed (no CUDA tensor drop) during stream capture,
+        #     retired blocks are skipped on capture lookup, and flush happens on the next eager call.
+        local_bufs.buffers["retired_during_capture"] = [
+            BufferBlock(
+                buffer=orig_empty((16,), dtype=torch.uint8), is_reserved=True, pool_id=(4, 1)
+            )
+        ]
+        local_bufs.retire_pool((4, 1))
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        with mbu.with_capture_pool((4, 2)):
+            cap_view = local_bufs.get_buffer([8], torch.uint8, "retired_during_capture", True)
+        assert cap_view.shape == (8,)
+        assert (4, 1) in local_bufs._pending_clear_pools
+        assert any(blk.pool_id == (4, 1) for blk in local_bufs.buffers["retired_during_capture"])
+        assert any(blk.pool_id == (4, 2) for blk in local_bufs.buffers["retired_during_capture"])
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        local_bufs.get_buffer([4], torch.uint8, "retired_during_capture", False)
+        assert (4, 1) not in local_bufs._pending_clear_pools
+        assert all(blk.pool_id != (4, 1) for blk in local_bufs.buffers["retired_during_capture"])
+
+        # 6c. Buffers._allocate_raw tags shared_pool allocations with shared_pool's id,
+        #     even when an ambient capture pool is bound.
+        class _FakeMemPool:
+            id = (55, 7)
+
+        monkeypatch.setattr(torch.cuda, "MemPool", _FakeMemPool)
+        monkeypatch.setattr(mbu, "_shared_pool", _FakeMemPool())
+        monkeypatch.setattr(
+            torch.cuda.memory,
+            "use_mem_pool",
+            lambda _pool: contextlib.nullcontext(),
+        )
+        _, shared_tag = Buffers._allocate_raw(16, active_capture_pool=(99, 1))
+        assert shared_tag == (55, 7)
+        monkeypatch.setattr(mbu, "_shared_pool", None)
+
+        # 6d. defer_cyclic_gc() and Buffers.clear_all() bypass locks while finalizing.
+        assert isinstance(mbu.defer_cyclic_gc(_is_finalizing=lambda: True), contextlib.nullcontext)
+        fin_bufs = Buffers()
+        fin_bufs.buffers["fin"] = [
+            BufferBlock(
+                buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(6, 1)
+            )
+        ]
+        fin_bufs.retire_pool((6, 1))
+
+        class _NeverLock:
+            def __enter__(self) -> None:
+                raise AssertionError("_lock acquired while finalizing")
+
+            def __exit__(self, *args: object) -> None:
+                raise AssertionError("_lock released while finalizing")
+
+        fin_bufs._lock = _NeverLock()
+        fin_bufs.clear_all(_is_finalizing=lambda: True)
+        assert not fin_bufs.buffers
+        assert not fin_bufs._pending_clear_pools
         # 7. clear() drops MiniMax-M3 target and draft _unchanged_copies entries for
         #    retired block-offset buffers before clearing private metadata buffers.
         target_offsets = orig_empty((8,), dtype=torch.int32)

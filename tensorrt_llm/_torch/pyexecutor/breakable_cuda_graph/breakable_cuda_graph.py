@@ -212,13 +212,17 @@ class _GraphedBreak:
             # then capture them; the eager run is this replay's execution.
             self._graph_fn()
             graph = torch.cuda.CUDAGraph()
-            with defer_capture_gc():
-                graph.capture_begin(pool=capture_pool)
-                try:
-                    with with_capture_pool(capture_pool):
-                        self._graph_fn()
-                finally:
-                    graph.capture_end()
+            try:
+                with defer_capture_gc():
+                    graph.capture_begin(pool=capture_pool)
+                    try:
+                        with with_capture_pool(capture_pool):
+                            self._graph_fn()
+                    finally:
+                        graph.capture_end()
+            except BaseException:
+                graph.reset()
+                raise
             self.graphs[key] = graph
         else:
             self._eager_fn()

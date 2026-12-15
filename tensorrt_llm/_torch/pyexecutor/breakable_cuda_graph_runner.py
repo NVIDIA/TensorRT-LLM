@@ -384,7 +384,7 @@ class BreakableCUDAGraphRunner:
             bisect.insort(self._captured_num_tokens, num_tokens)
             self._outputs[num_tokens] = make_weak_ref(output)
             return True
-        except Exception:
+        except BaseException:
             if graph is not None:
                 graph.reset()
             self._inputs.pop(num_tokens, None)
@@ -482,7 +482,8 @@ class BreakableCUDAGraphRunner:
         eager_on_graph). Other replays only replay break graphs."""
         if self._state != BreakableCUDAGraphRunnerState.IDLE:
             raise RuntimeError(f"Cannot capture break graphs while runner is {self._state.value}")
-        if self._break_graph_pool is None:
+        created_break_pool = self._break_graph_pool is None
+        if created_break_pool:
             self._break_graph_pool = torch.cuda.graph_pool_handle()
         current_stream = torch.cuda.current_stream()
         # Current-stream capture has no stream before its first bucket or after clear(), and
@@ -499,6 +500,11 @@ class BreakableCUDAGraphRunner:
                 discard_nccl_window_tensor_outputs(scope_inputs),
             ):
                 engine_forward()
+        except BaseException:
+            if created_break_pool and self._break_graph_pool is not None:
+                clear_memory_buffers_for_pool(self._break_graph_pool)
+                self._break_graph_pool = None
+            raise
         finally:
             self._capturing_break_graphs = False
         if capture_stream != current_stream:

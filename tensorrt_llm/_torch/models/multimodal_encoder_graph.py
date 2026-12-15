@@ -43,7 +43,12 @@ from typing import (
 import torch
 
 from ...logger import logger
-from ..nccl_window_graph import nccl_window_graph_capture, release_nccl_window_graph_owner
+from ..memory_buffer_utils import retire_memory_buffers_for_pool
+from ..nccl_window_graph import (
+    abandon_nccl_window_graph_owner,
+    nccl_window_graph_capture,
+    release_nccl_window_graph_owner,
+)
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..utils import make_weak_ref, torch_compiling
 
@@ -470,6 +475,8 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         if self._memory_pool is not None:
             if release_nccl_window_owners:
                 release_nccl_window_graph_owner(self._memory_pool)
+            else:
+                retire_memory_buffers_for_pool(self._memory_pool)
             self._memory_pool = None
 
     # ------------------------------------------------------------------
@@ -544,6 +551,7 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         self._metadata_provider.refresh_in_place(metadata, padded_seq_lengths)
 
         graph = torch.cuda.CUDAGraph()
+        created_pool = self._memory_pool is None
         graph_pool = self._memory_pool or torch.cuda.graph_pool_handle()
         # `torch_compiling(False)` for the same reason as `inference_mode`: ambient state the encoder
         # region must not inherit from whoever called us. Capture can be driven from `load_weights`,
@@ -563,19 +571,25 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
                 with discard_nccl_window_tensor_outputs(static_inputs):
                     outputs = self._encoder_fn(static_inputs, metadata)
 
-        captured_outputs = {name: make_weak_ref(tensor) for name, tensor in outputs.items()}
-        self._captured[key] = _CapturedGraph(
-            graph=graph,
-            inputs=static_inputs,
-            metadata=metadata,
-            outputs=captured_outputs,
-            metadata_tensor_ptrs=self._snapshot_metadata_tensor_ptrs(
-                metadata, self._metadata_provider.graph_critical_attrs
-            ),
-        )
-        # Adopt the pool from the first captured graph so subsequent captures share it and reuse
-        # memory.
-        self._memory_pool = graph_pool
+        try:
+            captured_outputs = {name: make_weak_ref(tensor) for name, tensor in outputs.items()}
+            self._captured[key] = _CapturedGraph(
+                graph=graph,
+                inputs=static_inputs,
+                metadata=metadata,
+                outputs=captured_outputs,
+                metadata_tensor_ptrs=self._snapshot_metadata_tensor_ptrs(
+                    metadata, self._metadata_provider.graph_critical_attrs
+                ),
+            )
+            # Adopt the pool from the first captured graph so subsequent captures share it and reuse
+            # memory.
+            self._memory_pool = graph_pool
+        except BaseException:
+            graph.reset()
+            if created_pool and self._memory_pool is None:
+                abandon_nccl_window_graph_owner(graph_pool)
+            raise
 
     @staticmethod
     def _snapshot_metadata_tensor_ptrs(metadata: object, attrs: Sequence[str]) -> Dict[str, int]:
