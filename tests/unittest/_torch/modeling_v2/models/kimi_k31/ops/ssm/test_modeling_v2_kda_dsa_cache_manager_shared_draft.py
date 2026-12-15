@@ -12,7 +12,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manag
     KimiK3DSAHybridCacheManager,
 )
 from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
-from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator, _draft_kv_opt_ins
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.speculative import get_num_extra_kv_tokens
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import (
     DFlashDecodingConfig,
@@ -59,6 +62,7 @@ def _creator(target: str, is_disagg: bool) -> KvCacheCreator:
     # The engine builds the subclass the target declares in place of the class it resolves
     # (test_modeling_v2_runtime.py covers the declared class).
     creator._kv_cache_manager_cls = target_cls.runtime_hooks.kv_cache_manager_cls
+    creator._draft_kv_opt_ins = _draft_kv_opt_ins(target_cls.runtime_hooks)
     # The creator reads the drafter off the loaded target, whose wrapper forwards ``draft_model``; an instance built
     # without __init__ stands for it.
     creator._model_engine = SimpleNamespace(
@@ -106,11 +110,22 @@ def test_the_dflash2_drafter_never_shares_the_target_manager(monkeypatch, is_dis
         creator._check_shared_draft_kv_request()
 
 
-def _dspark_creator(tp, attention_dp, *, is_disagg=True):
+def _dspark_creator(
+    tp: int,
+    attention_dp: bool,
+    *,
+    is_disagg: bool = True,
+    precision: str = "mxfp4",
+    max_draft_len: int = 7,
+) -> KvCacheCreator:
     package = "dep" if attention_dp else "tep"
-    creator = _creator(f"kimi_k31_pro_mxfp4__sm_103__{package}", is_disagg)
+    creator = _creator(f"kimi_k31_pro_{precision}__sm_103__{package}", is_disagg)
     creator._speculative_config = DSparkDecodingConfig(
-        max_draft_len=7, speculative_model="standalone-dspark", attention_backend="TRTLLM"
+        max_draft_len=max_draft_len,
+        speculative_model="standalone-dspark",
+        attention_backend="TRTLLM",
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
     )
     creator._sparse_attention_config = (
         creator._model_engine.model.model_config.sparse_attention_config
@@ -140,10 +155,112 @@ def _dspark_creator(tp, attention_dp, *, is_disagg=True):
     draft._layer_windows = []
     draft._is_dflash2 = draft._uses_lilicorr = draft._sliding_layers_causal = False
     creator._draft_config = SimpleNamespace(
-        pretrained_config=draft.config, mapping=creator._mapping
+        pretrained_config=draft.config,
+        mapping=creator._mapping,
+        sparse_attention_config=None,
+        quant_config=None,
+        get_num_attention_layers=lambda: draft.config.num_hidden_layers,
     )
     creator._model_engine.model.draft_model = draft
     return creator
+
+
+def _aggregated_draft_budget(creator: KvCacheCreator, batch: int, chunk: int, length: int) -> int:
+    creator._max_batch_size = batch
+    creator._max_num_tokens = chunk
+    creator._max_seq_len = length
+    creator._max_beam_width = 1
+    creator._disable_overlap_scheduler = False
+    creator._cache_transceiver_config = None
+    config = creator._kv_cache_config
+    config.enable_block_reuse = True
+    assert creator._should_create_separate_draft_kv_cache()
+    cost = creator._get_draft_cache_cost(config, use_separate_draft_kv_cache=True)
+    assert cost is not None and cost.slope == 0
+    return cost.intercept
+
+
+class _DraftMirror:
+    """Windowed pages remain pinned for rollback until each resize returns."""
+
+    is_active = True
+    capacity = history_length = 0
+
+    def __init__(self, token_budget: int) -> None:
+        self.token_budget = token_budget
+
+    def resize(self, capacity: int, history_length: int) -> bool:
+        first_page = max(0, self.history_length + 1 - 2112) // 64
+        end_page = (capacity + 63) // 64
+        if (end_page - first_page) * 64 > self.token_budget:
+            return False
+        self.capacity, self.history_length = capacity, history_length
+        return True
+
+
+@pytest.mark.parametrize("precision", ["mxfp4", "nvfp4"])
+@pytest.mark.parametrize("tp,attention_dp,heads", [(8, False, 2), (16, True, 16)])
+def test_aggregated_dspark_window_and_chunk(
+    precision: str, tp: int, attention_dp: bool, heads: int
+) -> None:
+    creator = _dspark_creator(
+        tp, attention_dp, is_disagg=False, precision=precision, max_draft_len=5
+    )
+    batch, chunk = 32, 32768
+    budget = _aggregated_draft_budget(creator, batch, chunk, 262144)
+    # Overlap can retain a retiring batch alongside the scheduled one. Each
+    # mirror holds five layers of BF16 keys and values at the local head count.
+    bytes_per_token = 5 * 2 * heads * 64 * 2
+    tokens = int(budget * creator._kv_cache_config.max_util_for_resume) // (
+        2 * batch * bytes_per_token
+    )
+    assert chunk + 2112 <= tokens < 2 * chunk
+    assert creator._draft_kv_opt_ins["draft_kv_reserve_guard"]
+    manager = object.__new__(KVCacheManagerV2)
+    manager._draft_pool_fixes = creator._draft_kv_opt_ins["draft_pool_fixes"]
+    manager._mirror_uses_draft_view = False
+    manager.num_extra_kv_tokens = get_num_extra_kv_tokens(creator._speculative_config)
+    manager.kv_cache_map = {i: _DraftMirror(tokens) for i in range(batch)}
+    # Interleave long prompts at the server's per-step token limit. A full
+    # chunk following the first 12K tokens must release stale pages first.
+    for start, size in [(0, 12288), (12288, chunk)]:
+        for i in range(batch):
+            req = SimpleNamespace(
+                py_request_id=i,
+                context_current_position=start,
+                context_chunk_size=size,
+                is_last_context_chunk=start > 0,
+                py_draft_tokens=[1] * 5,
+                is_disagg_generation_init_state=False,
+            )
+            manager._prepare_draft_resources(
+                SimpleNamespace(context_requests=[req], generation_requests=[])
+            )
+    for cache in manager.kv_cache_map.values():
+        assert cache.history_length == 12288
+        assert cache.capacity == 12288 + chunk + 5 + manager.num_extra_kv_tokens
+
+
+@pytest.mark.parametrize("precision", ["mxfp4", "nvfp4"])
+def test_single_request_tep16_keeps_separate_draft_offsets(precision: str) -> None:
+    creator = _dspark_creator(16, False, is_disagg=False, precision=precision)
+    budget = _aggregated_draft_budget(creator, 1, 16384, 1048576)
+    assert 0 < budget < 64 << 20
+    module = importlib.import_module(f"{PACKAGE}.kimi_k31_pro_{precision}__sm_103__tep.modeling")
+    assert creator._kv_cache_manager_cls is module.K31TepHybridCacheManager
+    target = object.__new__(module.K31TepHybridCacheManager)
+    draft = object.__new__(KVCacheManagerV2)
+    managers = {
+        ResourceManagerType.KV_CACHE_MANAGER: target,
+        ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+    }
+    worker = object.__new__(module.K31DSparkWorker)
+    worker.use_separate_draft_kv_cache = creator._should_create_separate_draft_kv_cache()
+    assert (
+        worker.get_draft_kv_cache_manager(SimpleNamespace(get_resource_manager=managers.get))
+        is draft
+    )
+    assert not worker._reads_shared_manager_offsets(draft, SimpleNamespace(kv_cache_manager=target))
 
 
 @pytest.mark.parametrize(

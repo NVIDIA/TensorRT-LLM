@@ -814,6 +814,10 @@ K31_SM103_PERF_RUNTIME_HOOKS = dataclasses.replace(
         K31_RUNTIME_HOOKS.dflash_policy,
         standalone_dspark_owns_context=False,
     ),
+    # Each separate GQA mirror needs its window plus the in-flight chunk and a
+    # private draft block, even when the target shares a cached prefix.
+    draft_pool_fixes=True,
+    draft_kv_reserve_guard=True,
     request_broadcaster_cls=K31DeltaRequestBroadcaster,
     conversation_adp_router_cls=K31ConversationPrefixADPRouter,
     executor_events=K31ExecutorEvents(),
