@@ -79,6 +79,7 @@ class ZeroMqQueue:
     _serve_engine_wire_enabled = False
     _serve_engine_wire_strict = False
     _staged_message: Optional[tuple[bytes, Optional[bytes]]] = None
+    _recv_timeout_ms: Optional[int] = None
     parse_gate: Optional[Callable[[], None]] = None
     is_async: bool = False
     is_server: bool = False
@@ -164,6 +165,9 @@ class ZeroMqQueue:
                 self.socket.setsockopt(option, value)
         if recv_timeout_ms is not None:
             self.socket.setsockopt(zmq.RCVTIMEO, recv_timeout_ms)
+        effective_rcvtimeo_ms = self.socket.getsockopt(zmq.RCVTIMEO)
+        self._recv_timeout_ms: Optional[int] = (
+            effective_rcvtimeo_ms if effective_rcvtimeo_ms >= 0 else None)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
@@ -478,28 +482,11 @@ class ZeroMqQueue:
         has_staged, staged_result = self._take_staged(return_identity=False)
         if has_staged:
             return staged_result
-        deadline = time.monotonic() + timeout
-        zero_timeout_drops = 0
-        while True:
-            remaining_s = deadline - time.monotonic()
-            remaining_ms = (max(1, math.ceil(remaining_s *
-                                             1000)) if remaining_s > 0 else 0)
-            if not self.socket.poll(timeout=remaining_ms):
-                raise Empty()
-            try:
-                valid, obj = self._recv_one(flags=zmq.NOBLOCK)
-            except zmq.Again:
-                if time.monotonic() >= deadline:
-                    raise Empty()
-                continue
-            if valid:
-                return obj
-            if timeout == 0:
-                zero_timeout_drops += 1
-                if zero_timeout_drops >= _MAX_ZERO_TIMEOUT_DROPS:
-                    raise Empty()
-            elif time.monotonic() >= deadline:
-                raise Empty()
+        try:
+            return self._recv_until_deadline(time.monotonic() + timeout,
+                                             zero_timeout=(timeout == 0))
+        except zmq.Again:
+            raise Empty() from None
 
     def drain(self) -> list[Any]:
         """Non-blocking drain: return all currently available messages without waiting.
@@ -927,11 +914,12 @@ class ZeroMqQueue:
                                       hmac_verified=False,
                                       return_identity=return_identity)
 
-    async def _recv_one_async(
-            self,
-            *,
-            flags: int = 0,
-            return_identity: bool = False) -> tuple[bool, Any]:
+    async def _recv_one_async(self,
+                              *,
+                              flags: int = 0,
+                              return_identity: bool = False,
+                              deadline: Optional[float] = None,
+                              after_discard: bool = False) -> tuple[bool, Any]:
         if self.socket_type != zmq.ROUTER and not self.use_hmac_encryption:
             if self._serve_engine_wire_strict:
                 from .zmq_wire.transport import StrictProtoWireError
@@ -949,7 +937,18 @@ class ZeroMqQueue:
                     data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
                     break
                 except zmq.Again:
-                    await self.socket.poll(flags=zmq.POLLIN)
+                    if deadline is None:
+                        await self.socket.poll(flags=zmq.POLLIN)
+                    else:
+                        remaining_s = deadline - asyncio.get_event_loop().time()
+                        if remaining_s <= 0:
+                            raise zmq.Again()
+                        remaining_ms = max(1, math.ceil(remaining_s * 1000))
+                        events = await self.socket.poll(timeout=remaining_ms,
+                                                        flags=zmq.POLLIN)
+                        if ((after_discard or not events) and
+                                asyncio.get_event_loop().time() >= deadline):
+                            raise zmq.Again()
             # A direct zmq.Socket.recv can consume ZeroMQ's edge-triggered FD
             # signal; reading EVENTS through the asyncio socket re-arms other
             # coroutines waiting on this socket.
@@ -962,16 +961,66 @@ class ZeroMqQueue:
                                       hmac_verified=False,
                                       return_identity=return_identity)
 
+    def _recv_until_deadline(self,
+                             deadline: float,
+                             *,
+                             zero_timeout: bool,
+                             after_discard: bool = False,
+                             return_identity: bool = False) -> Any:
+        """Poll and receive valid frames until ``deadline`` or zero-timeout drop cap."""
+        zero_timeout_drops = 0
+        while True:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                if not zero_timeout and after_discard:
+                    raise zmq.Again()
+                remaining_ms = 0
+            else:
+                remaining_ms = max(1, math.ceil(remaining_s * 1000))
+            if not self.socket.poll(timeout=remaining_ms):
+                raise zmq.Again()
+            if (not zero_timeout and after_discard
+                    and time.monotonic() >= deadline):
+                raise zmq.Again()
+            try:
+                valid, obj = self._recv_one(flags=zmq.NOBLOCK,
+                                            return_identity=return_identity)
+            except zmq.Again:
+                if zero_timeout or time.monotonic() >= deadline:
+                    raise
+                continue
+            if valid:
+                return obj
+            after_discard = True
+            if zero_timeout:
+                zero_timeout_drops += 1
+                if zero_timeout_drops >= _MAX_ZERO_TIMEOUT_DROPS:
+                    raise zmq.Again()
+
     def _recv_data(self, return_identity: bool = False) -> Any:
         """Receive data using appropriate API based on socket type."""
         has_staged, staged_result = self._take_staged(
             return_identity=return_identity)
         if has_staged:
             return staged_result
+        recv_timeout_ms = self._recv_timeout_ms
+        deadline = (time.monotonic() +
+                    recv_timeout_ms / 1000.0 if recv_timeout_ms else None)
+        zero_timeout_drops = 0
         while True:
             valid, result = self._recv_one(return_identity=return_identity)
             if valid:
                 return result
+            if recv_timeout_ms == 0:
+                zero_timeout_drops += 1
+                if zero_timeout_drops >= _MAX_ZERO_TIMEOUT_DROPS:
+                    raise zmq.Again()
+            elif deadline is not None:
+                return self._recv_until_deadline(
+                    deadline,
+                    zero_timeout=False,
+                    after_discard=True,
+                    return_identity=return_identity)
 
     def _wait_for_parse_gate(self):
         if self.parse_gate is not None:
@@ -979,12 +1028,32 @@ class ZeroMqQueue:
 
     async def _recv_data_async(self, return_identity: bool = False) -> Any:
         """Async version of _recv_data."""
+        recv_timeout_ms = self._recv_timeout_ms
+        zero_timeout = recv_timeout_ms == 0
+        deadline = (asyncio.get_event_loop().time() +
+                    recv_timeout_ms / 1000.0 if recv_timeout_ms is not None
+                    and recv_timeout_ms > 0 else None)
+        zero_timeout_drops = 0
+        after_discard = False
         while True:
             valid, result = await self._recv_one_async(
-                return_identity=return_identity)
+                return_identity=return_identity,
+                deadline=float("-inf") if zero_timeout else deadline,
+                after_discard=after_discard)
             if valid:
                 return result
+            after_discard = True
+            if zero_timeout:
+                zero_timeout_drops += 1
+                if zero_timeout_drops >= _MAX_ZERO_TIMEOUT_DROPS:
+                    raise zmq.Again()
+            elif (deadline is not None
+                  and asyncio.get_event_loop().time() >= deadline):
+                raise zmq.Again()
             await asyncio.sleep(0)
+            if (deadline is not None
+                    and asyncio.get_event_loop().time() >= deadline):
+                raise zmq.Again()
 
     def notify_with_retry(self, message, max_retries=5, timeout=1):
         """

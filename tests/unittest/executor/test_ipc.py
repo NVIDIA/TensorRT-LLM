@@ -1069,7 +1069,11 @@ class TestIpcInvalidFrameHandling:
 
     @staticmethod
     def _make_preloaded_pull(
-        name: str, *, is_async: bool = False
+        name: str,
+        *,
+        is_async: bool = False,
+        recv_timeout: float | None = None,
+        socket_options: dict[int, int] | None = None,
     ) -> tuple[ZeroMqQueue, zmq.Socket]:
         """Create a PULL queue with a same-context inproc PUSH for sleep-free preloading."""
         endpoint = f"inproc://{name}"
@@ -1078,6 +1082,8 @@ class TestIpcInvalidFrameHandling:
             socket_type=zmq.PULL,
             is_server=True,
             is_async=is_async,
+            recv_timeout=recv_timeout,
+            socket_options=socket_options,
             name=name,
         )
         server.setup_lazily()
@@ -1086,6 +1092,68 @@ class TestIpcInvalidFrameHandling:
         pusher.set_hwm(0)
         pusher.connect(endpoint)
         return server, pusher
+
+    class _ScheduledArrivalClock:
+        """Shared fake clock that delivers one valid record at a fixed arrival time."""
+
+        def __init__(
+            self,
+            server: ZeroMqQueue,
+            push: zmq.Socket,
+            payload: dict[str, Any],
+            *,
+            start: float = 100.0,
+            arrival_at: float = 100.3,
+        ) -> None:
+            self.now = start
+            self._push = push
+            self._frame = server._prepare_data(payload)
+            self._arrival_at = arrival_at
+            self.delivered = False
+            self.discarded = False
+
+        def deliver_if_due(self) -> bool:
+            if not self.delivered and self.now >= self._arrival_at:
+                zmq.Socket.send(self._push, self._frame)
+                self.delivered = True
+            return self.delivered
+
+        def advance_to(self, target: float) -> bool:
+            if target > self.now:
+                self.now = target
+            return self.deliver_if_due()
+
+        def poll_step(self, timeout_ms: int | None, *, resume_at: float | None = None) -> int:
+            if self.delivered:
+                return zmq.POLLIN
+            if timeout_ms is None or timeout_ms < 0:
+                self.advance_to(self._arrival_at)
+                if resume_at is not None:
+                    self.advance_to(resume_at)
+                return zmq.POLLIN
+            wait_until = self.now + timeout_ms / 1000.0
+            if wait_until >= self._arrival_at:
+                self.advance_to(self._arrival_at)
+                if resume_at is not None:
+                    self.advance_to(resume_at)
+                return zmq.POLLIN
+            if resume_at is not None:
+                self.advance_to(resume_at)
+                return zmq.POLLIN if self.delivered else 0
+            self.advance_to(wait_until)
+            return 0
+
+        def wrap_verify(self, server: ZeroMqQueue, discard_at: float) -> Any:
+            orig_verify = server._verify_hmac
+
+            def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
+                ok = orig_verify(data, actual_hmac)
+                if not ok:
+                    self.discarded = True
+                    self.advance_to(discard_at)
+                return ok
+
+            return tracked_verify
 
     def test_sync_receive_poll_and_drain_drop_unauthenticated_and_malformed_frames(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1202,10 +1270,144 @@ class TestIpcInvalidFrameHandling:
             # Direct _parse_data still raises RuntimeError("HMAC verification failed").
             with pytest.raises(RuntimeError, match="HMAC verification failed"):
                 server._parse_data(forged_frame)
+
+            # Public recv_timeout=0 and socket_options={RCVTIMEO: 0} both honor drop cap on get().
+            for label, ctor_kwargs in (
+                ("kwarg_zero", {"recv_timeout": 0}),
+                ("sockopt_zero", {"socket_options": {zmq.RCVTIMEO: 0}}),
+            ):
+                z_srv, z_push = self._make_preloaded_pull(f"sync_pull_{label}", **ctor_kwargs)
+                try:
+                    for _ in range(drop_cap):
+                        z_push.send(forged_frame)
+                    z_push.send(z_srv._prepare_data({"step": label}))
+                    with pytest.raises(Empty):
+                        z_srv.get()
+                    assert z_srv.get() == {"step": label}
+                finally:
+                    z_push.close()
+                    z_srv.socket.setsockopt(zmq.LINGER, 0)
+                    z_srv.close()
         finally:
             raw_push.close()
             server.socket.setsockopt(zmq.LINGER, 0)
             server.close()
+
+    @pytest.mark.parametrize(
+        (
+            "case_name",
+            "ctor_kwargs",
+            "preload_invalid",
+            "discard_at",
+            "arrival_at",
+            "resume_at",
+            "outcome",
+        ),
+        [
+            ("first_read_resumes_late", {}, False, 100.0, 100.2, 100.3, "deliver"),
+            (
+                "timely_after_discard",
+                {"recv_timeout": 0.25},
+                True,
+                100.125,
+                100.2,
+                None,
+                "deliver",
+            ),
+            (
+                "idle_wait_expires",
+                {"recv_timeout": 0.25},
+                True,
+                100.125,
+                100.3,
+                None,
+                "timeout_before_arrival",
+            ),
+            (
+                "ready_after_expiry",
+                {"socket_options": {zmq.RCVTIMEO: 250}},
+                True,
+                100.125,
+                100.3,
+                100.3,
+                "timeout_after_arrival",
+            ),
+            (
+                "expired_on_discard",
+                {"recv_timeout": 0.25},
+                True,
+                100.3,
+                100.3,
+                None,
+                "timeout_after_arrival",
+            ),
+        ],
+    )
+    def test_sync_configured_rcvtimeo_enforces_remaining_budget(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        case_name: str,
+        ctor_kwargs: dict[str, Any],
+        preload_invalid: bool,
+        discard_at: float,
+        arrival_at: float,
+        resume_at: float | None,
+        outcome: Literal["deliver", "timeout_before_arrival", "timeout_after_arrival"],
+    ) -> None:
+        """Sync timed reads preserve first reads and enforce remaining budget after discards."""
+        srv, push = self._make_preloaded_pull(f"sync_late_{case_name}", **ctor_kwargs)
+        try:
+            payload = {"step": f"late_sync_{case_name}"}
+            clock = self._ScheduledArrivalClock(srv, push, payload, arrival_at=arrival_at)
+            if preload_invalid:
+                push.send(b"forged-sync-late" + b"\x00" * 32)
+
+            orig_poll = zmq.Socket.poll
+            orig_recv = zmq.Socket.recv
+
+            def fake_poll(sock_self: zmq.Socket, *args: Any, **kwargs: Any) -> int:
+                if sock_self is not srv.socket:
+                    return orig_poll(sock_self, *args, **kwargs)
+                if orig_poll(sock_self, 0, zmq.POLLIN):
+                    return zmq.POLLIN
+                timeout = args[0] if args else kwargs.get("timeout")
+                return clock.poll_step(timeout, resume_at=resume_at)
+
+            def fake_recv(sock_self: zmq.Socket, *args: Any, **kwargs: Any) -> bytes:
+                if sock_self is srv.socket:
+                    flags = args[0] if args else kwargs.get("flags", 0)
+                    if not (flags & zmq.NOBLOCK) and not orig_poll(sock_self, 0, zmq.POLLIN):
+                        clock.advance_to(clock.now + 0.25)
+                return orig_recv(sock_self, *args, **kwargs)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(ipc_module.time, "monotonic", lambda: clock.now)
+                mp.setattr(srv, "_verify_hmac", clock.wrap_verify(srv, discard_at))
+                mp.setattr(zmq.Socket, "poll", fake_poll)
+                mp.setattr(zmq.Socket, "recv", fake_recv)
+                call_get = (
+                    (lambda: srv.get()) if preload_invalid else (lambda: srv.get(timeout=0.25))
+                )
+                if outcome == "deliver":
+                    assert call_get() == payload
+                else:
+                    with pytest.raises(Empty):
+                        call_get()
+
+            if outcome == "timeout_before_arrival":
+                assert not clock.delivered
+                assert 100.25 <= clock.now <= 100.251
+                clock.advance_to(arrival_at)
+                assert srv.get() == payload
+            elif outcome == "timeout_after_arrival":
+                assert clock.delivered
+                assert srv.get() == payload
+            else:
+                assert clock.delivered
+        finally:
+            push.close()
+            srv.socket.setsockopt(zmq.LINGER, 0)
+            srv.close()
 
     def test_sync_parse_gate_runs_before_hmac_verification(self) -> None:
         """Valid sync direct get() and poll()+get() both run parse_gate before HMAC verification."""
@@ -1607,10 +1809,156 @@ class TestIpcInvalidFrameHandling:
                 conc_push.close()
                 conc_server.socket.setsockopt(zmq.LINGER, 0)
                 conc_server.close()
+
+            # Async get_async() respects public recv_timeout=0 drop cap and positive remaining budget.
+            az_srv, az_push = self._make_preloaded_pull(
+                "async_pull_rcvtimeo_zero", is_async=True, recv_timeout=0
+            )
+            try:
+                for _ in range(ipc_module._MAX_ZERO_TIMEOUT_DROPS):
+                    zmq.Socket.send(az_push, b"bad-async-zero" + b"\x00" * 32)
+                zmq.Socket.send(az_push, az_srv._prepare_data({"step": "after_async_zero"}))
+                with pytest.raises(zmq.Again):
+                    await az_srv.get_async()
+                assert await az_srv.get_async() == {"step": "after_async_zero"}
+                with pytest.raises(zmq.Again):
+                    await az_srv.get_async()
+            finally:
+                az_push.close()
+                az_srv.socket.setsockopt(zmq.LINGER, 0)
+                az_srv.close()
         finally:
             raw_push.close()
             server.socket.setsockopt(zmq.LINGER, 0)
             server.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "case_name",
+            "ctor_kwargs",
+            "preload_invalid",
+            "arrival_at",
+            "resume_at",
+            "pause_during_yield",
+            "outcome",
+        ),
+        [
+            (
+                "first_read_resumes_late",
+                {"recv_timeout": 0.25},
+                False,
+                100.2,
+                100.3,
+                False,
+                "deliver",
+            ),
+            (
+                "timely_after_discard",
+                {"recv_timeout": 0.25},
+                True,
+                100.2,
+                None,
+                False,
+                "deliver",
+            ),
+            (
+                "idle_wait_expires",
+                {"recv_timeout": 0.25},
+                True,
+                100.3,
+                None,
+                False,
+                "timeout_before_arrival",
+            ),
+            (
+                "ready_after_expiry",
+                {"socket_options": {zmq.RCVTIMEO: 250}},
+                True,
+                100.3,
+                100.3,
+                False,
+                "timeout_after_arrival",
+            ),
+            (
+                "expired_during_yield",
+                {"recv_timeout": 0.25},
+                True,
+                100.3,
+                None,
+                True,
+                "timeout_after_arrival",
+            ),
+        ],
+    )
+    async def test_async_configured_rcvtimeo_enforces_remaining_budget(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        case_name: str,
+        ctor_kwargs: dict[str, Any],
+        preload_invalid: bool,
+        arrival_at: float,
+        resume_at: float | None,
+        pause_during_yield: bool,
+        outcome: Literal["deliver", "timeout_before_arrival", "timeout_after_arrival"],
+    ) -> None:
+        """Async configured RCVTIMEO preserves first reads and enforces remaining budget after discards."""
+        srv, push = self._make_preloaded_pull(
+            f"async_late_{case_name}", is_async=True, **ctor_kwargs
+        )
+        try:
+            payload = {"step": f"late_async_{case_name}"}
+            clock = self._ScheduledArrivalClock(srv, push, payload, arrival_at=arrival_at)
+            if preload_invalid:
+                zmq.Socket.send(push, b"forged-async-late" + b"\x00" * 32)
+
+            orig_poll = zmq.asyncio.Socket.poll
+            fake_loop = SimpleNamespace(time=lambda: clock.now)
+
+            class _AsyncClockProxy:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(asyncio, name)
+
+                def get_event_loop(self) -> SimpleNamespace:
+                    return fake_loop
+
+                async def sleep(self, delay: float) -> None:
+                    await asyncio.sleep(delay)
+                    if pause_during_yield and clock.discarded:
+                        clock.advance_to(arrival_at)
+
+            async def fake_poll(sock_self: zmq.asyncio.Socket, *args: Any, **kwargs: Any) -> int:
+                if sock_self is not srv.socket:
+                    return await orig_poll(sock_self, *args, **kwargs)
+                if sock_self.get(zmq.EVENTS) & zmq.POLLIN:
+                    return zmq.POLLIN
+                timeout = args[0] if args else kwargs.get("timeout")
+                return clock.poll_step(timeout, resume_at=resume_at)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(ipc_module, "asyncio", _AsyncClockProxy())
+                mp.setattr(srv, "_verify_hmac", clock.wrap_verify(srv, 100.125))
+                mp.setattr(zmq.asyncio.Socket, "poll", fake_poll)
+                if outcome == "deliver":
+                    assert await srv.get_async() == payload
+                else:
+                    with pytest.raises(zmq.Again):
+                        await srv.get_async()
+
+            if outcome == "timeout_before_arrival":
+                assert not clock.delivered
+                assert 100.25 <= clock.now <= 100.251
+                clock.advance_to(arrival_at)
+                assert await srv.get_async() == payload
+            elif outcome == "timeout_after_arrival":
+                assert clock.delivered
+                assert await srv.get_async() == payload
+            else:
+                assert clock.delivered
+        finally:
+            push.close()
+            srv.socket.setsockopt(zmq.LINGER, 0)
+            srv.close()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_noblock", [False, True], ids=["get_async", "get_async_noblock"])
