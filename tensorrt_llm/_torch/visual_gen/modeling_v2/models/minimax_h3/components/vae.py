@@ -630,7 +630,7 @@ def decode_video(
                 # Keep participating in VAE tile collectives after a rank-local sink failure.
                 sink_error = error
 
-        vae.frame_sink = convert_and_sink
+        vae.decoded_chunk_sink = convert_and_sink
     try:
         with (
             offloader.context_if_requested("vae"),
@@ -643,7 +643,7 @@ def decode_video(
             video = vae.decode(latents, return_dict=False)[0]
     finally:
         if frame_sink is not None:
-            vae.frame_sink = None
+            vae.decoded_chunk_sink = None
     if sink_error is not None:
         raise sink_error
     if frame_sink is not None:

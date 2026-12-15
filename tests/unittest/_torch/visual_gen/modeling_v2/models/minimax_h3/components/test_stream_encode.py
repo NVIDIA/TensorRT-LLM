@@ -78,7 +78,7 @@ def test_streamed_decode_matches_whole_clip(
     expected = AutoencoderKLMiniMaxH3._decode(vae, z)
 
     chunks: list[torch.Tensor] = []
-    vae.frame_sink = chunks.append
+    vae.decoded_chunk_sink = chunks.append
     assert vae._decode(z).numel() == 0
     streamed = torch.cat(chunks, dim=2)
 
@@ -97,7 +97,7 @@ def test_releases_a_final_chunk_before_decoding_the_next() -> None:
         return decode_clip(z)
 
     vae._decode_clip = decode
-    vae.frame_sink = lambda chunk: events.append("sink")
+    vae.decoded_chunk_sink = lambda chunk: events.append("sink")
 
     vae._decode(torch.zeros(1, 2, 8, 1, 1))
 
@@ -302,8 +302,8 @@ def test_sink_failure_keeps_both_decode_participants_on_the_collective_path(monk
         def decode(latents, return_dict):
             for chunk in latents.split(1, dim=2):
                 tiles.wait()
-                if vae.frame_sink is not None:
-                    vae.frame_sink(chunk)
+                if vae.decoded_chunk_sink is not None:
+                    vae.decoded_chunk_sink(chunk)
             return (latents,)
 
         vae.decode = decode
@@ -313,7 +313,7 @@ def test_sink_failure_keeps_both_decode_participants_on_the_collective_path(monk
                 h3_vae.decode_video(*args, frame_sink=fail_sink)
         else:
             assert h3_vae.decode_video(*args) is not None
-        assert vae.frame_sink is None
+        assert vae.decoded_chunk_sink is None
         return h3_vae.decode_video(*args)
 
     with ThreadPoolExecutor(max_workers=2) as pool:

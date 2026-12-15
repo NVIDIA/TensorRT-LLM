@@ -54,8 +54,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
     """
 
     tile_parallel_group: dist.ProcessGroup | None = None
-    # Receives each final temporal chunk of ``_decode`` in order instead of the whole clip.
-    frame_sink: Callable[[torch.Tensor], None] | None = None
+    # Receives final floating-point [B, C, T, H, W] chunks from ``_decode`` in order.
+    decoded_chunk_sink: Callable[[torch.Tensor], None] | None = None
     # Decoder activations grow linearly with the tiles per call; this bounds them
     # independently of the free memory.
     max_tiles_per_decoder_call: int = 16
@@ -160,13 +160,13 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         return tiles, len(x_starts), y_overlaps, x_overlaps
 
     def _decode(self, z: torch.Tensor) -> torch.Tensor:
-        """Diffusers' temporal decode, or with ``frame_sink`` set, the same frames streamed.
+        """Diffusers' temporal decode, or with ``decoded_chunk_sink`` set, the same frames streamed.
 
         With a sink, every chunk is handed over as soon as it is final (blended with the previous
         clip's overlap) and cut to the frames the whole-clip decode keeps, in order; the return
         value is then empty. The chunk loop mirrors ``AutoencoderKLMiniMaxH3._decode``.
         """
-        sink = self.frame_sink
+        sink = self.decoded_chunk_sink
         if sink is None:
             return super()._decode(z)
         tokens_chunk_size = self.tokens_chunk_size
