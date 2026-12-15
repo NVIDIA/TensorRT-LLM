@@ -1246,6 +1246,11 @@ class BaseLLM:
                 if inputs.prompt_embeds is not None:
                     prompt_embeds = _resnapshot_prompt_embeds(
                         inputs.prompt_embeds, prompt_token_ids)
+                    # The ids are already expanded: this only refuses
+                    # positions on multimodal rows.
+                    prompt_embeds = _place_prompt_embeds(
+                        prompt_embeds, {"prompt_token_ids": prompt_token_ids},
+                        prompt_token_ids, multimodal_params)
                 if multimodal_params is not None:
                     self._validate_prepared_media(multimodal_params)
                 preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids

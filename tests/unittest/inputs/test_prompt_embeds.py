@@ -522,24 +522,65 @@ def test_generate_async_takes_the_identity_from_the_rows(change: str) -> None:
     assert torch.equal(submitted.embeds, honest.embeds)
 
 
-@pytest.mark.parametrize("defect", ["not_a_snapshot", "past_the_prompt", "empty", "two_dim"])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "not_a_snapshot",
+        "identity_only",
+        "non_finite_rows",
+        "past_the_prompt",
+        "empty",
+        "two_dim",
+        "negative",
+        "unordered",
+        "int32",
+        "on_multimodal_row",
+    ],
+)
 def test_generate_async_refuses_a_prompt_embeds_that_does_not_fit(defect: str) -> None:
-    """A PreprocessedInputs.prompt_embeds must be a snapshot whose positions fit its ids."""
+    """A prepared prompt_embeds must be a snapshot whose positions fit its ids and miss media."""
     from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 
     _, snapshot = build_prompt_embeds(IDS, _rows(2), MASK)
     llm = _preprocessing_llm(IDS)
-    error, ids = ValueError, IDS
-    if defect == "not_a_snapshot":
+    error, ids, match = ValueError, IDS, "PreprocessedInputs.prompt_embeds"
+    multimodal_params = None
+    positions = {
+        "negative": [-1, 2],
+        "unordered": [2, 1],
+        "int32": torch.tensor([1, 2], dtype=torch.int32),
+    }.get(defect)
+    if positions is not None:
+        snapshot = dataclasses.replace(snapshot, positions=torch.as_tensor(positions))
+    elif defect == "not_a_snapshot":
         snapshot, error = _rows(2), TypeError
+    elif defect == "identity_only":
+        snapshot, error = snapshot.identity_only(), TypeError
+    elif defect == "non_finite_rows":
+        # Rows written after preprocess() are validated again.
+        snapshot.embeds[0, 0] = float("nan")
+        match = "non-finite"
     elif defect == "past_the_prompt":
         ids = IDS[:2]
     elif defect == "empty":
         snapshot = dataclasses.replace(snapshot, positions=snapshot.positions[:0])
-    else:
+    elif defect == "two_dim":
         snapshot = dataclasses.replace(snapshot, positions=snapshot.positions.view(1, 2))
-    with pytest.raises(error, match="PreprocessedInputs.prompt_embeds"):
-        BaseLLM.generate_async(llm, PreprocessedInputs(ids, prompt_embeds=snapshot))
+    else:
+        # Positions moved onto the expanded rows of an image at [1, 3).
+        multimodal_params = SimpleNamespace(
+            multimodal_input=SimpleNamespace(
+                multimodal_item_run_cu_offsets=[0, 1],
+                multimodal_run_positions=[1],
+                multimodal_run_lengths=[2],
+            )
+        )
+        match = "multimodal placeholder"
+    with pytest.raises(error, match=match):
+        BaseLLM.generate_async(
+            llm,
+            PreprocessedInputs(ids, prompt_embeds=snapshot, multimodal_params=multimodal_params),
+        )
     llm._executor.generate_async.assert_not_called()
 
 
