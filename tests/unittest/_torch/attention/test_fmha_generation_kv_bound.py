@@ -40,25 +40,39 @@ def capturing(monkeypatch):
 
 def test_eager_call_keeps_the_host_maximum(capturing):
     capturing(False)
-    assert _generation_kv_bound(1200, 16407) == 1200
+    assert _generation_kv_bound(1200, 16407, 1) == 1200
 
 
-def test_capture_is_bounded_by_the_longest_length_the_cache_holds(capturing):
+def test_capture_is_bounded_by_the_longest_past_length_before_the_query_tokens(capturing):
     capturing(True)
-    assert _generation_kv_bound(16383, 16407) == 16407
+    assert _generation_kv_bound(16383, 16407, 1) == 16406
+
+
+def test_capture_leaves_room_for_every_query_token_of_the_call(capturing):
+    capturing(True)
+    # Four query tokens per row: a regression to ``- 1`` returns 16406.
+    assert _generation_kv_bound(16383, 16407, 4) == 16403
 
 
 def test_capture_keeps_a_longer_host_maximum(capturing):
     capturing(True)
-    assert _generation_kv_bound(20000, 16407) == 20000
+    assert _generation_kv_bound(20000, 16407, 1) == 20000
 
 
 def test_capture_without_a_known_maximum_keeps_the_host_maximum(capturing):
     capturing(True)
-    assert _generation_kv_bound(16383, None) == 16383
+    assert _generation_kv_bound(16383, None, 1) == 16383
 
 
-def _generation_params(host_len, max_seq_len):
+def test_capture_is_bounded_by_a_shorter_attention_window(capturing):
+    capturing(True)
+    assert _generation_kv_bound(1000, 16407, 1, attention_window_size=4096) == 4095
+    # A window as long as the cache bounds like a full-attention layer.
+    assert _generation_kv_bound(1000, 16407, 1, attention_window_size=16407) == 16406
+    assert _generation_kv_bound(1000, 16407, 4, attention_window_size=0) == 16403
+
+
+def _generation_params(host_len, max_seq_len, tokens_per_row=1, attention_window_size=None):
     """``PhasedFmha.generation_params`` of two generation sequences, the longer one ``host_len``."""
     kv_lens = torch.tensor([host_len, host_len - 5], dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -77,6 +91,7 @@ def _generation_params(host_len, max_seq_len):
         attention_input_type=AttentionInputType.generation_only,
         enable_dsv4_epilogue_fusion=False,
         is_fused_qkv=False,
+        attention_window_size=attention_window_size,
         output=torch.zeros(2, 8),
     )
     owner = SimpleNamespace(_out_tensor=lambda output, *_: output)
@@ -89,7 +104,7 @@ def _generation_params(host_len, max_seq_len):
         forward_args,
         torch.zeros(1),
         0,
-        2,
+        2 * tokens_per_row,
         SimpleNamespace(),
     )
 
@@ -99,6 +114,13 @@ def test_generation_params_pass_the_host_maximum_outside_a_capture(capturing):
     assert _generation_params(16383, 16407).max_past_kv_length == 16383
 
 
-def test_generation_params_pass_the_longest_cache_length_during_a_capture(capturing):
+def test_generation_params_pass_the_longest_past_length_during_a_capture(capturing):
     capturing(True)
-    assert _generation_params(16383, 16407).max_past_kv_length == 16407
+    assert _generation_params(16383, 16407).max_past_kv_length == 16406
+    assert _generation_params(16383, 16407, tokens_per_row=4).max_past_kv_length == 16403
+
+
+def test_generation_params_stay_within_a_shorter_attention_window_during_a_capture(capturing):
+    capturing(True)
+    params = _generation_params(1000, 16407, attention_window_size=4096)
+    assert params.max_past_kv_length == 4095

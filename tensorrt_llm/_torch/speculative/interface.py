@@ -465,10 +465,20 @@ def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
     After the verification step a generation row's device length can also grow
     by one, when all its draft tokens and the bonus token were accepted, so the
     first draft step advances every row, not only the context rows.
+
+    The lengths stay within ``max_seq_len``, the longest sequence the KV cache holds, which also
+    bounds the device lengths. The host lengths are preset to that bound for the draft layers that
+    attend over a window, and advancing them past it would make a CUDA graph capture bake a bound
+    longer than the window.
     """
     runtime = getattr(attn_metadata, "kv_lens_runtime", None)
-    if runtime is not None:
-        runtime[:num_rows] += 1
+    if runtime is None:
+        return
+    rows = runtime[:num_rows]
+    rows += 1
+    max_seq_len = getattr(attn_metadata, "max_seq_len", None)
+    if isinstance(max_seq_len, int):
+        rows.clamp_(max=max_seq_len)
 
 
 def get_force_num_accepted_tokens() -> int:

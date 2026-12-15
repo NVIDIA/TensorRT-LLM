@@ -560,10 +560,14 @@ def test_a_layer_of_another_shape_than_the_plan_takes_the_regular_kernel():
 
 
 @needs_kernel
-def test_draft_step_dispatch_cache_key_and_eager_decline():
+def test_draft_step_dispatch_cache_key_and_eager_decline(monkeypatch):
     """A draft step is served only on the planned draft manager and layout; the plan cache key tells
     a batch with a draft plan from one without; an eager draft step whose pages share nothing is
-    left to the regular kernel, while a CUDA graph step is always planned."""
+    left to the regular kernel, while a CUDA graph step is always planned.
+
+    Only the Triton kernels plan the draft layer, and the test plans without launching a kernel, so
+    it selects the Triton backend on every GPU, including those that run FlashAttention-4."""
+    monkeypatch.setattr(lib, "_kernel_backend", lambda *args, **kwargs: "triton")
     from tensorrt_llm._torch.attention.backends.interface import (
         AttentionForwardArgs,
         AttentionInputType,
@@ -1438,6 +1442,9 @@ def test_fa4_prefix_splits_follow_the_grid():
     [
         (None, 8),  # 4 requests x 28 heads leave the SMs idle: as many runs as allowed
         ("0", 8),  # 0 means automatic
+        ("", 8),  # a blank value is unset
+        ("  ", 8),
+        (" 3 ", 3),
         ("1", 1),
         ("4", 4),
         ("100", 8),  # capped at MAX_PREFIX_SPLITS
@@ -1451,6 +1458,28 @@ def test_triton_prefix_splits_env_override(env, expected, monkeypatch):
     else:
         monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, env)
     assert triton_lib.triton_prefix_splits(4, 28, 132) == expected
+
+
+@pytest.mark.parametrize("env", ["auto", "1.5", "-1"])
+def test_triton_prefix_splits_env_rejects_a_malformed_value(env, monkeypatch):
+    """A bad value fails when the library checks its settings, with the variable named."""
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
+
+    monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, env)
+    with pytest.raises(ValueError, match=triton_lib.PREFIX_SPLITS_ENV):
+        lib.check_env()
+    with pytest.raises(ValueError, match=triton_lib.PREFIX_SPLITS_ENV):
+        triton_lib.triton_prefix_splits(4, 28, 132)
+
+
+def test_triton_prefix_splits_env_above_the_maximum_warns(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
+
+    warnings = []
+    monkeypatch.setattr(triton_lib.logger, "warning", warnings.append)
+    monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, "100")
+    assert triton_lib.prefix_splits_from_env() == triton_lib.MAX_PREFIX_SPLITS
+    assert len(warnings) == 1 and triton_lib.PREFIX_SPLITS_ENV in warnings[0]
 
 
 def test_triton_prefix_splits_automatic_follows_the_grid(monkeypatch):

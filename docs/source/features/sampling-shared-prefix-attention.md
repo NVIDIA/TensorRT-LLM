@@ -31,10 +31,18 @@ This feature is a prototype: its settings and metrics may change.
 - Dense MHA/GQA models with head size 64 or 128 and no sliding window, such as Qwen2 and Qwen3.
 - Linear speculative decoding (for example EAGLE-3) with at least 3 draft tokens per step. With
   one-model speculative decoding on the Triton kernels, the draft layer's single-token steps also
-  share the prompt when the draft layer has the same number of attention heads and head size as the
-  target model; otherwise they use the regular kernel.
+  share the prompt when the draft model has its own V2 KV cache manager with the same page size as
+  the target's and its layer has the same number of query heads, number of KV heads and head size
+  as the target's layers; otherwise they use the regular kernel.
 - CUDA graphs and the overlap scheduler.
 - Decode-only steps. A step that also carries a prefill does not use shared-prefix attention.
+
+The Triton kernel has no split-KV for the tokens a sample attends on its own. Samples without a
+group to share with, and the samples of a CUDA graph step in which nothing shares, attend their
+whole KV cache in one program per query head, where the regular decode kernels split it. This
+cost has only been measured on RTX PRO 6000 Blackwell, at the batch sizes of the benchmarks that
+accompany the feature; on other GPUs without FlashAttention-4, compare against the regular
+kernels for long sequences at small batch sizes before enabling the library.
 
 ## Usage
 
@@ -63,6 +71,7 @@ sample attended on its own.
 | `TLLM_SAMPLING_SHARED_PREFIX_MIN_GROUP` | `2` | Fewest samples in a group. |
 | `TLLM_SAMPLING_SHARED_PREFIX_MIN_SHARED_TOKENS` | unset | Fewest shared prefix tokens of a group, counted in full KV pages. When unset, a group with full multi-head attention shares only if it saves enough KV reads; a GQA group always shares. |
 | `TLLM_SAMPLING_SHARED_PREFIX_MAX_GROUPS` | `8` | Most groups that share in one step; further groups are attended as usual. |
+| `TLLM_SAMPLING_SHARED_PREFIX_TRITON_SPLITS` | unset | Triton kernels only: the runs (1 to 8) each group's shared pages are cut into, to balance the programs of one step. Unset, blank or `0` chooses them from the batch; a value above 8 uses 8. |
 
 ## Metrics
 

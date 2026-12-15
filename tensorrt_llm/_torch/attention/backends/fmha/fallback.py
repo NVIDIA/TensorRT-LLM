@@ -37,7 +37,7 @@ from .flash_mla import FlashMlaFmha
 from .fmha_v2 import FmhaV2Fmha
 from .mmha import MmhaFmha
 from .native import NativeFmha
-from .phased import FmhaParams
+from .phased import FmhaParams, _generation_kv_bound
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha
 from .xqa import XqaFmha
@@ -448,8 +448,11 @@ class FallbackFmha(NativeFmha):
             params.input_seq_length = (
                 num_gen_tokens // num_generations if num_generations > 0 else 1
             )
-            params.max_past_kv_length = int(
-                host_past_key_value_lengths[num_contexts:total_seqs].max()
+            params.max_past_kv_length = _generation_kv_bound(
+                int(host_past_key_value_lengths[num_contexts:total_seqs].max()),
+                max_seq_len,
+                params.input_seq_length,
+                attention_window_size,
             )
             params.num_requests = num_generations // effective_beam_width
             params.num_gen_tokens = num_gen_tokens

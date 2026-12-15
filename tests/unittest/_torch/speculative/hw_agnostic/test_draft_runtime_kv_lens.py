@@ -31,10 +31,11 @@ from tensorrt_llm._torch.speculative.interface import advance_draft_runtime_kv_l
 pytestmark = pytest.mark.cpu_only
 
 
-def _metadata(host, device):
+def _metadata(host, device, max_seq_len=None):
     return SimpleNamespace(
         kv_lens_runtime=torch.tensor(host, dtype=torch.int32),
         kv_lens_cuda=torch.tensor(device, dtype=torch.int32),
+        max_seq_len=max_seq_len,
         update_for_spec_dec=lambda: None,
     )
 
@@ -43,6 +44,12 @@ def test_helper_advances_only_the_requested_rows():
     metadata = _metadata([10, 20, 30, 40], [10, 20, 30, 40])
     advance_draft_runtime_kv_lens(metadata, 2)
     assert metadata.kv_lens_runtime.tolist() == [11, 21, 30, 40]
+
+
+def test_helper_stops_at_the_longest_sequence_the_cache_holds():
+    metadata = _metadata([10, 99, 100, 40], [10, 99, 100, 40], max_seq_len=100)
+    advance_draft_runtime_kv_lens(metadata, 4)
+    assert metadata.kv_lens_runtime.tolist() == [11, 100, 100, 41]
 
 
 def test_helper_without_host_lengths_does_nothing():
@@ -69,9 +76,13 @@ def test_draft_target_loop_keeps_the_host_length_an_upper_bound(accepted):
         batch_size=2,
         runtime_draft_len=draft_len,
     )
+    # Each row's device length drops by the draft tokens that were rejected.
+    expected = [start[0] - (draft_len - n) for n in accepted]
+    assert metadata.kv_lens_cuda.tolist() == expected
     assert (metadata.kv_lens_runtime >= metadata.kv_lens_cuda).all()
-    for _ in range(draft_len - 1):
+    for step in range(1, draft_len):
         worker._update_kv_for_chained_draft_step(metadata, batch_size=2)
+        assert metadata.kv_lens_cuda.tolist() == [e + step for e in expected]
         assert (metadata.kv_lens_runtime >= metadata.kv_lens_cuda).all()
 
 
@@ -93,14 +104,34 @@ def test_eagle3_loop_keeps_the_host_length_an_upper_bound(accepted, defer_increm
     Eagle3OneModelWorker._update_kv_lens_after_first_draft_step(
         metadata, accepted, num_contexts, batch_size, draft_len, epilogue
     )
+    # A context row grows by exactly one token on both sides; a generation row's device length
+    # drops by its rejected draft tokens.
+    expected = [start[0] + 1] + [start[1] - (draft_len - n) for n in accepted.tolist()[1:]]
+    assert metadata.kv_lens_cuda.tolist() == expected
     assert (metadata.kv_lens_runtime >= metadata.kv_lens_cuda).all()
-    # A context row grows by exactly one token on both sides.
-    assert metadata.kv_lens_runtime[0] == metadata.kv_lens_cuda[0] == start[0] + 1
+    assert metadata.kv_lens_runtime[0] == expected[0]
 
-    for _ in range(draft_len - 1):
+    for step in range(1, draft_len):
         Eagle3OneModelWorker._update_kv_lens_for_chained_draft_step(
             metadata, batch_size, defer_increment
         )
         if defer_increment:
             metadata.kv_lens_cuda[:batch_size] += 1  # applied by the next draft pass
+        assert metadata.kv_lens_cuda.tolist() == [e + step for e in expected]
         assert (metadata.kv_lens_runtime >= metadata.kv_lens_cuda).all()
+
+
+def test_eagle3_loop_keeps_the_host_length_within_the_longest_sequence():
+    """Host lengths preset to ``max_seq_len`` stay there while the device lengths stay below them."""
+    draft_len, max_seq_len = 3, 160
+    start = [50, 104, 104]
+    metadata = _metadata([max_seq_len] * 3, start, max_seq_len=max_seq_len)
+    accepted = torch.tensor([1, 4, 2])
+
+    Eagle3OneModelWorker._update_kv_lens_after_first_draft_step(
+        metadata, accepted, 1, 3, draft_len, False
+    )
+    for _ in range(draft_len - 1):
+        Eagle3OneModelWorker._update_kv_lens_for_chained_draft_step(metadata, 3, False)
+    assert metadata.kv_lens_runtime.tolist() == [max_seq_len] * 3
+    assert (metadata.kv_lens_runtime >= metadata.kv_lens_cuda).all()

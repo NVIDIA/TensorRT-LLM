@@ -101,7 +101,13 @@ from .shared_prefix_fa4 import (
     fa4_supported,
     prefix_request_tables,
 )
-from .shared_prefix_triton import TritonPrefix, TritonTail, triton_prefix_splits, triton_supported
+from .shared_prefix_triton import (
+    TritonPrefix,
+    TritonTail,
+    prefix_splits_from_env,
+    triton_prefix_splits,
+    triton_supported,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -840,6 +846,7 @@ def check_env() -> None:
             _int_env(name, 0)
         except ValueError:
             raise ValueError(f"{name} must be an integer, got {os.environ[name]!r}.") from None
+    prefix_splits_from_env()
 
 
 def group_saved_bytes(rows: np.ndarray, tokens: np.ndarray, shape: tuple) -> np.ndarray:

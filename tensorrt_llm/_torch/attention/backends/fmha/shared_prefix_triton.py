@@ -31,6 +31,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm.logger import logger
+
 from .flash_attn4_kernels import write_kv_paged
 from .shared_prefix_fa4 import Fa4Prefix, Fa4Tail
 
@@ -182,6 +184,30 @@ def _launch(
     )  # fmt: skip
 
 
+def prefix_splits_from_env() -> int:
+    """The runs ``PREFIX_SPLITS_ENV`` asks for, capped at ``MAX_PREFIX_SPLITS``; 0 when unset or blank.
+
+    Raises:
+        ValueError: The value is not a non-negative integer.
+    """
+    value = os.environ.get(PREFIX_SPLITS_ENV, "").strip()
+    if not value:
+        return 0
+    try:
+        fixed = int(value)
+    except ValueError:
+        raise ValueError(f"{PREFIX_SPLITS_ENV} must be an integer, got {value!r}.") from None
+    if fixed < 0:
+        raise ValueError(f"{PREFIX_SPLITS_ENV} must not be negative, got {fixed}.")
+    if fixed > MAX_PREFIX_SPLITS:
+        logger.warning(
+            f"{PREFIX_SPLITS_ENV}={fixed} exceeds the maximum of {MAX_PREFIX_SPLITS}; "
+            f"using {MAX_PREFIX_SPLITS}."
+        )
+        return MAX_PREFIX_SPLITS
+    return fixed
+
+
 def triton_prefix_splits(requests: int, num_heads: int, num_sms: int) -> int:
     """Runs a group's shared pages are cut into for the Triton prefix call of a batch size.
 
@@ -191,9 +217,9 @@ def triton_prefix_splits(requests: int, num_heads: int, num_sms: int) -> int:
     programs; the heuristic asks for about eight programs per SM and at most
     ``MAX_PREFIX_SPLITS`` runs.
     """
-    fixed = int(os.environ.get(PREFIX_SPLITS_ENV, "0") or 0)
+    fixed = prefix_splits_from_env()
     if fixed > 0:
-        return min(fixed, MAX_PREFIX_SPLITS)
+        return fixed
     return max(1, min(MAX_PREFIX_SPLITS, -(-8 * num_sms // max(requests * num_heads, 1))))
 
 
