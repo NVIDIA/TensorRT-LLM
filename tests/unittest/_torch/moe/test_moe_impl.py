@@ -47,6 +47,7 @@ from _torch.moe.moe_test_utils import (
     iter_base_test_configs,
     mxfp8_fused_fc12_skip_reason,
     replay_tactics_and_check,
+    should_skip_cutedsl,
     should_skip_to_accelerate_ci,
     skip_if_insufficient_gpu_memory,
     supports_autotuner_capture,
@@ -65,6 +66,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
+    Llama4RenormalizeMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
 )
@@ -2337,6 +2339,19 @@ def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int)
         rank=0,
         world_size=1,
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("top_k,expected_skip", [(1, False), (2, True)])
+def test_cutedsl_nvfp4_llama4_skip(top_k: int, expected_skip: bool) -> None:
+    model = MoeModelConfig(8, top_k, 512, 512)
+    reason = should_skip_cutedsl(
+        MoeTestFamily.CUTEDSL,
+        QuantAlgo.NVFP4,
+        model,
+        routing_method_cls=Llama4RenormalizeMoeRoutingMethod,
+    )
+    assert (reason is not None) == expected_skip
 
 
 @pytest.mark.cpu_only

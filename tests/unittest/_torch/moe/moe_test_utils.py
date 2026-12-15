@@ -561,28 +561,17 @@ def should_skip_cutedsl(
                 "interleave)."
             )
 
-    # NVFP4 with Llama4Renormalize routing has significant accuracy issues.
-    # CuteDSL quantizes the FC1 output to NVFP4 from the fp32 accumulator, while
-    # the reference GatedMLP rounds the GEMM output and the SwiGLU result to bf16
-    # first, so the two produce different FP4 intermediate values.
-    # Llama4's sigmoid routing amplifies these differences: standard Renormalize
-    # uses softmax (weights sum to 1, per-expert errors averaged), while Llama4
-    # uses sigmoid (weights independent in (0,1), per-expert errors summed
-    # without normalization). This amplifies FP4 value differences by ~top_k/2.
-    # Mismatch correlates with hidden_size (FC1 K dimension): h=512 passes,
-    # h=2048 fails 8-17%, h=7168 fails 24-35%. Observed: e60(9.4%),
-    # e64(16.5%), e256(34.6%), e384(30.9%) at threshold 3%.
-    if routing_method_cls is not None:
+    # Synthetic multi-expert Llama4 tests sum independently sigmoid-weighted
+    # outputs. This can amplify NVFP4 rounding differences between CuteDSL
+    # and the BF16-rounded reference. Llama4 selects one expert per token.
+    if quant_algo == QuantAlgo.NVFP4 and model_config.top_k > 1 and routing_method_cls is not None:
         from tensorrt_llm._torch.moe.fused_moe import Llama4RenormalizeMoeRoutingMethod
 
-        if (
-            quant_algo == QuantAlgo.NVFP4
-            and routing_method_cls == Llama4RenormalizeMoeRoutingMethod
-        ):
+        if routing_method_cls == Llama4RenormalizeMoeRoutingMethod:
             return (
-                f"[Design Limitation] {backend_name} NVFP4 with Llama4Renormalize "
-                "routing: FP4 intermediate errors amplified by non-normalized "
-                "sigmoid routing weights (mismatch up to 34.6%)."
+                f"{backend_name} NVFP4 with synthetic Llama4Renormalize routing "
+                f"(top_k={model_config.top_k}) can exceed the reference tolerance "
+                "when summing sigmoid-weighted expert outputs."
             )
 
     # TP per-shard alignment: NVFP4 and NVFP4_PLUS require 128-aligned per-shard
