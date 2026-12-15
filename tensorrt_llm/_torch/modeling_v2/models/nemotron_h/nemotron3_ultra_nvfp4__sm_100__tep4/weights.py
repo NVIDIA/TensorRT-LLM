@@ -27,12 +27,17 @@ FP8 `input_scale` and the KV scales are `[1]`, NVFP4 scalars are 0-d); every
 scalar lands in element 0 of a one-element fp32 parameter.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+
+from tensorrt_llm._torch.modeling_v2.weight_layout.common import TRTLLM_GEN_ROW_SHUFFLE
+
+from ..checkpoint import embedding_key
 
 SF_BLOCK = 16  # NVFP4: one e4m3 scale per 16 elements along K
 
@@ -130,7 +135,7 @@ def _expert_window_scalar(suffix: str):
 # ----------------------------------------------------------------------------
 
 
-def _in_proj_segments(d):
+def _in_proj_segments(d: SimpleNamespace) -> list[tuple[int, int]]:
     """z | x | B | C | dt rows of `in_proj` owned by this rank, in that order."""
     D, GN, r = d.d_inner, d.n_groups * d.ssm_state, d.tp_rank
     return [
@@ -210,20 +215,6 @@ def _router_bf16(t: torch.Tensor, core) -> torch.Tensor:
     return b
 
 
-def _block32_perm(rows: int, device) -> torch.Tensor:
-    """Gather index of the 32-row block shuffle the trtllm-gen MoE operands
-    take: inside each aligned block of 32 rows, source row `4u + v` (0<=u<8,
-    0<=v<4) lands at destination row `8v + u`."""
-    if rows % 32 != 0:
-        raise ValueError(f"Expected a multiple of 32 rows, got {rows}")
-    src = torch.arange(32)
-    dst = (src % 4) * 8 + src // 4
-    idx = torch.empty(32, dtype=torch.long)
-    idx[dst] = src
-    blocks = rows // 32
-    return (idx.repeat(blocks) + torch.arange(blocks).repeat_interleave(32) * 32).to(device)
-
-
 def _swizzle(x: torch.Tensor) -> torch.Tensor:
     """128x4 block-scale swizzle of a `[M, C]` uint8 scale matrix (M % 128 == 0 and
     C % 4 == 0 at this geometry, so the result has exactly `M * C` bytes)."""
@@ -236,7 +227,7 @@ def _expert_w(t: torch.Tensor, core) -> torch.Tensor:
     Both FC1 (`up_proj`, non-gated: no gate half to interleave) and FC2
     (`down_proj`) take the 32-row block shuffle only.
     """
-    return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
+    return TRTLLM_GEN_ROW_SHUFFLE.apply(t)
 
 
 def _expert_s(t: torch.Tensor, core) -> torch.Tensor:
@@ -244,7 +235,7 @@ def _expert_s(t: torch.Tensor, core) -> torch.Tensor:
     the same row shuffle as the weight, then the 128x4 swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    s = torch.index_select(s, 0, _block32_perm(rows, s.device))
+    s = TRTLLM_GEN_ROW_SHUFFLE.apply(s)
     return _swizzle(s).reshape(rows, cols)
 
 
@@ -650,10 +641,11 @@ class NemotronUltraTep4Weights:
             return entry[index]
         return entry if getattr(entry, "ndim", 1) == 0 else entry[:]
 
-    def load(self, model, weights) -> None:
+    def load(self, model, weights: Mapping[str, Any]) -> None:
         core = model.model
         d = self.dims(core)
         manifest = self.manifest(core)
+        manifest["embed"] = [((embedding_key(weights), None, None), None)]
         consumed: set[str] = set()
         if set(manifest) != set(core.w.keys()):
             raise ValueError(("manifest/parameter drift", set(manifest) ^ set(core.w.keys())))

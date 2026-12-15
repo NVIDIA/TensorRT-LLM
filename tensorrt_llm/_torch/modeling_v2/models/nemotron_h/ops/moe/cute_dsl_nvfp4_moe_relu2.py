@@ -43,7 +43,7 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
     """One rank's pre-routed expert contribution, returned as ``[T, H]`` BF16.
 
     ``hidden_states`` is packed NVFP4 ``[T, H/2]``, with LINEAR e4m3 block scales
-    ``hidden_states_scale [T, H/16]``. Both uint8 storage and torch's packed FP4
+    ``hidden_states_scale [T, H/16]`` or its flat view. Both uint8 storage and torch's packed FP4
     dtype are accepted. ``topk_ids [T, top_k]`` are int32 GLOBAL expert ids;
     ``topk_weights`` has the same shape and is consumed in FP32 for the
     weighted combine, as on the native CuTe DSL path.
@@ -64,7 +64,10 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
     ARCHS: frozenset[Arch] = frozenset({Arch.SM_100})
     CELLS = (
         Cell(why="Ultra decode, first EP4 window", spec=dict(tokens=1, offset=0)),
-        Cell(why="MTP5 graph rows, last EP4 window", spec=dict(tokens=240, offset=384)),
+        Cell(
+            why="MTP5 graph rows, last EP4 window, flat activation scales",
+            spec=dict(tokens=240, offset=384, flat_scales=True),
+        ),
         Cell(
             why="Ultra prefill chunk, first EP4 window",
             spec=dict(tokens=8192, offset=0, large=True),
@@ -191,7 +194,10 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
         tokens, packed_hidden = hidden_states.shape
         hidden = packed_hidden * 2
         intermediate = fc1_w.shape[1]
-        x = _decode(hidden_states, hidden_states_scale.view(torch.float8_e4m3fn))
+        x = _decode(
+            hidden_states,
+            hidden_states_scale.view(torch.float8_e4m3fn).reshape(tokens, hidden // 16),
+        )
         weights = topk_weights.float()
         out = torch.zeros(tokens, hidden, dtype=torch.float32, device=x.device)
         for expert in range(local_num_experts):

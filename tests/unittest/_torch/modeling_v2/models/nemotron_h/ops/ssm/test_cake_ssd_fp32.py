@@ -224,6 +224,8 @@ def test_warmed_side_stream_graph_reads_changed_values(
     dt_fp32,
     certifying,  # noqa: F811
 ):
+    # Certification reads device metadata on the host. Only capture the kernel call.
+    capture_call = op.__call__
     certifying(op)
     args = _inputs(lengths, carried=True, strided=True, dt_strided=dt_strided, dt_fp32=dt_fp32)
     side = torch.cuda.Stream()
@@ -233,7 +235,7 @@ def test_warmed_side_stream_graph_reads_changed_values(
     side.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=side):
-        captured = op(**args)
+        captured = capture_call(**args)
     with torch.cuda.stream(side):
         args["x"].mul_(-0.5)
         args["B"].add_(0.0625)

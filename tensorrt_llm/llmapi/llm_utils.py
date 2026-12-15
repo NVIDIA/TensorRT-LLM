@@ -624,6 +624,13 @@ def apply_model_defaults_to_llm_args(
     # which is intentionally excluded from model_dump().
     merged_state["cache_transceiver_config"] = llm_args.cache_transceiver_config
 
+    # model_dump drops private attributes. Regenerate a derived schedule from
+    # its cutoff so the new validator still rejects two explicit user fields.
+    spec = llm_args.speculative_config
+    if (spec is not None and spec._translated_from_max_concurrency
+            and isinstance(merged_state.get("speculative_config"), dict)):
+        merged_state["speculative_config"].pop("draft_len_schedule", None)
+
     new_args = llm_args.__class__(**merged_state)
 
     for field_name in type(llm_args).model_fields:

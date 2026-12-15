@@ -353,6 +353,20 @@ def _reachable_draft_lengths(
                 first_uncovered_batch_size = batch_size_threshold + 1
         if first_uncovered_batch_size <= max_batch_size:
             runtime_draft_lengths.add(0)
+    elif draft_len_schedule:
+        # Host drafters pad positive widths to the static length. They also
+        # keep a no-draft graph for a cutoff, or when a schedule can disable
+        # drafting (its keys are lower bounds for these drafters).
+        if (
+            max_concurrency is not None
+            or min(draft_len_schedule) > 1
+            or any(
+                draft_len == 0
+                for threshold, draft_len in draft_len_schedule.items()
+                if threshold <= max_batch_size
+            )
+        ):
+            runtime_draft_lengths.add(0)
 
     if include_acceptance_gate and is_speculation_gate_enabled(spec_config):
         runtime_draft_lengths.add(0)

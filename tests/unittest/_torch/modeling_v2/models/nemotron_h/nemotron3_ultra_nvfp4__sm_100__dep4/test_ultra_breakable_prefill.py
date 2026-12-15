@@ -8,6 +8,7 @@ seeds permit bitwise comparisons of output, convolution state and FP16 SSM state
 This is a component gate; the four-rank model/accuracy gates remain separate.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -270,3 +271,93 @@ def test_shell_refreshes_attention_across_context_mixed_and_idle_steps(monkeypat
         active = context + generation
         torch.testing.assert_close(out[:active], qkv[:active] + slot)
         assert torch.count_nonzero(out[active:]) == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "target_cls", [modeling.PrefillTarget, modeling.DecodeTarget, BreakablePrefillTarget]
+)
+@pytest.mark.parametrize("rows,limit,fused", [(2, 2, True), (3, 2, False), (2, 0, False)])
+def test_shared_down_input_obeys_projection_row_limit(monkeypatch, target_cls, rows, limit, fused):
+    """Drive the actual step body with small, distinguishable projection inputs."""
+    module = breakable if target_cls is BreakablePrefillTarget else modeling
+    # Mixed prefill has two requests, verify has one, and breakable has one
+    # active token. Only the projected row count crosses the launch limit.
+    context = rows - 1 if target_cls is modeling.PrefillTarget else 0
+    lengths = [context, 1] if context else [rows]
+    if module is breakable:
+        context, lengths = 1, [1]
+    md = SimpleNamespace(
+        num_contexts=int(context > 0),
+        num_ctx_tokens=context,
+        num_seqs=len(lengths),
+        num_tokens=sum(lengths),
+        seq_lens=torch.tensor(lengths),
+        max_seq_len=32,
+        all_rank_num_tokens=[rows] * 4,
+        mamba_metadata=SimpleNamespace(
+            state_indices=torch.arange(len(lengths)),
+            query_start_loc=torch.tensor([0, context]),
+            has_initial_states=torch.tensor([False]),
+            use_initial_states=False,
+        ),
+    )
+    spec = SimpleNamespace(runtime_draft_len=rows - 1 if target_cls is modeling.DecodeTarget else 0)
+    stream = SimpleNamespace(wait_stream=lambda _: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(module, "attention_step_args", lambda _: {})
+    monkeypatch.setattr(module, "flashinfer_rmsnorm", lambda x, *_: x)
+    monkeypatch.setattr(module, "cublas_mm", lambda x, _: x)
+    monkeypatch.setattr(module, "static_quantize_e4m3_per_tensor", lambda x, _: x)
+    monkeypatch.setattr(module, "_compact_routed_experts", lambda layer, x, *a, **kw: x)
+    monkeypatch.setattr(module, "reducescatter", lambda x, *_: x)
+    down_inputs = []
+    layer = _Moe(**{name: torch.ones(1) for name in _Moe._fields})
+
+    def project(x, weight, *args, **kwargs):
+        if weight is layer.sh_down:
+            down_inputs.append(x)
+        return x
+
+    def fused_relu2(x, scale):
+        assert fused, "fused ReLU2 ran outside its launch limit"
+        assert scale is layer.sh_down_is
+        return torch.full_like(x, 17)
+
+    monkeypatch.setattr(module, "cublas_scaled_mm", project)
+    monkeypatch.setattr(module, "relu2_static_fp8", fused_relu2)
+    target = target_cls.__new__(target_cls)
+    target.core = SimpleNamespace(
+        dims=SimpleNamespace(
+            q_width_r=4,
+            d_inner_r=4,
+            conv_r=4,
+            heads_r=1,
+            head_dim_ssm=4,
+            gn_r=1,
+            groups_r=1,
+            ssm_state=4,
+        ),
+        _bound=SimpleNamespace(stochastic_rounding=False),
+        max_norm_fp8_rows=0,
+        max_shared_fp8_rows=limit,
+        model_config=SimpleNamespace(mapping=SimpleNamespace(tp_rank=0)),
+        side_stream=stream,
+        dp_group=None,
+        dp_process_group=None,
+        compact_moe=True,
+        moe_token_cap=4,
+        moe_output_norm=lambda out, shared, residual, *_: (shared, residual),
+    )
+    target._eps, target._norm0 = 1e-5, torch.ones(4)
+    target._layers = [(layer, None)]
+    if module is breakable:
+        target.begin_step(md, spec)
+    else:
+        target._contract_pending = False
+    x = torch.tensor([[-1.0, 0.0, 1.0, 2.0]]).repeat(rows, 1)
+    target.forward(md, inputs_embeds=x, spec_metadata=spec)
+    assert len(down_inputs) == 1
+    expected = torch.full_like(x, 17) if fused else x.relu().square()
+    torch.testing.assert_close(down_inputs[0], expected)

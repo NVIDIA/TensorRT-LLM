@@ -137,10 +137,18 @@ def test_context_warmup_preserves_admission_failures(context_only, tokens, gener
 
 @pytest.mark.parametrize("warmup_only", [False, True])
 @pytest.mark.parametrize(
-    "prefill_backend", [PrefillCudaGraphBackend.DISABLED, PrefillCudaGraphBackend.PIECEWISE]
+    "prefill_backend,pruned_swa",
+    [
+        (PrefillCudaGraphBackend.DISABLED, True),
+        (PrefillCudaGraphBackend.PIECEWISE, True),
+        (PrefillCudaGraphBackend.PIECEWISE, False),
+    ],
 )
-def test_context_only_skips_decode_graphs_and_keeps_prefill_capture(warmup_only, prefill_backend):
-    requests, _, resources = _warmup_fixture(True)
+def test_context_only_skips_decode_graphs_and_keeps_prefill_capture(
+    warmup_only, prefill_backend, pruned_swa
+):
+    requests, manager, resources = _warmup_fixture(pruned_swa)
+    manager.is_context_only_cache = not pruned_swa
     requests._config.prefill_cuda_graph_backend = prefill_backend
     graphs = _cuda_graphs(requests, warmup_only)
     with (

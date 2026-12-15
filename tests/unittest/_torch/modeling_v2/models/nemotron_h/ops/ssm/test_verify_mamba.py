@@ -78,7 +78,8 @@ def test_verify_candidate_windows(cell, certifying):  # noqa: F811
         cache.old_dt = torch.full((2, 2, heads, history), 0.125, device="cuda")
         cache.old_dA_cumsum = (a[:, None] * cache.old_dt).cumsum(dim=-1)
         mm.replay_n_writes = ids([0])
-        mm.replay_state_indices = ids([0])
+        # The first sequence is context. Work items only pack generation rows.
+        mm.replay_state_indices = ids([-1, 0])
         mm.replay_work_items = torch.empty(
             1, REPLAY_WORK_ITEM_WIDTH, device="cuda", dtype=torch.int32
         )
@@ -89,7 +90,7 @@ def test_verify_candidate_windows(cell, certifying):  # noqa: F811
             replay_history_size=history,
         )
         build_replay_work_items(
-            meta, slots, mm.replay_state_indices, mm.replay_work_items, mm.replay_n_writes
+            meta, slots, mm.replay_state_indices[1:], mm.replay_work_items, mm.replay_n_writes
         )
     bound = SimpleNamespace(
         verify_states=[cache],
@@ -98,7 +99,7 @@ def test_verify_candidate_windows(cell, certifying):  # noqa: F811
         philox_rounds=5,
         cm=SimpleNamespace(intermediate_state_indices=ids([0])),
     )
-    md = SimpleNamespace(num_contexts=0, mamba_metadata=mm)
+    md = SimpleNamespace(num_contexts=int(replay), mamba_metadata=mm)
     seed = torch.tensor([44], device="cuda", dtype=torch.int64) if heads == 256 else None
     out = torch.empty(width, heads * size, device="cuda", dtype=torch.bfloat16)
     args = (rand(width, conv), rand(width, heads), layer, bound, 0, slots, md, out, dims, seed)
@@ -117,3 +118,13 @@ def test_verify_candidate_windows(cell, certifying):  # noqa: F811
         torch.testing.assert_close(
             cache.intermediate_ssm[:1].float(), states, atol=2e-5, rtol=0.003
         )
+
+    # The reference must never turn a padding sentinel into the final pool row.
+    bound.conv[0][-1].fill_(float("nan"))
+    pool[-1].fill_(float("nan"))
+    if replay:
+        mm.replay_state_indices[-1] = -1
+        cache.cache_buf_idx[-1] = -1
+    slots.fill_(-1)
+    for result in verify_mamba.reference(*args):
+        assert torch.count_nonzero(result) == 0

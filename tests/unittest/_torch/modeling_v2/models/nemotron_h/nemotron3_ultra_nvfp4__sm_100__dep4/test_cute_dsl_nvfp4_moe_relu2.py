@@ -62,6 +62,11 @@ def experts():
         prepared = torch.stack([loader._expert_s(sf, core) for sf in linear])
         expected_first = torch.ops.trtllm.block_scale_interleave(linear[0].view(torch.uint8))
         assert torch.equal(prepared[0].flatten(), expected_first.flatten())
+        dst = torch.arange(rows, device=DEVICE)
+        src = dst // 32 * 32 + dst % 8 * 4 + dst % 32 // 8
+        expected_gen = torch.ops.trtllm.block_scale_interleave(linear[0].view(torch.uint8)[src])
+        gen = loader._expert_s(linear[0], SimpleNamespace(moe_backend="TRTLLM"))
+        assert torch.equal(gen.flatten(), expected_gen.flatten())
         return prepared
 
     prepared_up = torch.stack([loader._expert_w(weight, core) for weight in up])
@@ -140,6 +145,8 @@ def _compare(out, reference):
 def test_ultra_cells(cell, certifying, experts):  # noqa: F811
     certifying(op)
     args = _arguments(experts, cell.spec["tokens"], cell.spec["offset"])
+    if cell.spec.get("flat_scales"):
+        args["hidden_states_scale"] = args["hidden_states_scale"].flatten()
     result = op(**args)
     with true_fp32_matmul():
         expected = op.reference(**args)

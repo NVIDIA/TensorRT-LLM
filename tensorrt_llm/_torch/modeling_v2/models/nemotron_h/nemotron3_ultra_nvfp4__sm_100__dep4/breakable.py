@@ -56,6 +56,7 @@ from tensorrt_llm.logger import logger
 
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
 from ..breakable_step import BreakableStepLayout, make_breakable_step_layout
+from ..checkpoint import rms_norm_epsilon
 from ..ops.ssm.prefill import prefill_scan
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from .layers import (
@@ -86,7 +87,7 @@ class BreakablePrefillTarget:
     def __init__(self, core):
         self.core = core
         self._layers = _layer_views(core)
-        self._eps = core.model_config.pretrained_config.layer_norm_epsilon
+        self._eps = rms_norm_epsilon(core.model_config.pretrained_config)
         self._norm0 = core.w["l0_norm"]
         self._step: _Step | None = None
 

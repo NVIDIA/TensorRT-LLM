@@ -30,6 +30,7 @@ from tensorrt_llm.logger import logger
 
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..checkpoint import rms_norm_epsilon
 from ..ops.moe.bf16_moe_relu2 import bf16_moe_relu2
 from .exchange import exchange_policy
 
@@ -66,7 +67,7 @@ class UltraMtpLayer(nn.Module):
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
         hidden = cfg.hidden_size
-        self.eps = cfg.layer_norm_epsilon
+        self.eps = rms_norm_epsilon(cfg)
         self.head_dim = cfg.head_dim
         self.q_heads = cfg.num_attention_heads
         self.kv_heads = cfg.num_key_value_heads

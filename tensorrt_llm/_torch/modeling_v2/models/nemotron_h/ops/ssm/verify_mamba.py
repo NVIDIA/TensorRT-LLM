@@ -175,15 +175,28 @@ class VerifyMamba(OpWrapper):
         width = xbc.shape[0] // batch
         heads, size, groups = dims.heads_r, dims.head_dim_ssm, dims.groups_r
         cache = bound.verify_states[layer_idx]
-        conv = bound.conv[layer_idx][state_indices.long()]
+        # Padding has no pool entry. Python indexing with -1 would read the
+        # last live sequence and propagate its values into the reference.
+        live = state_indices != _PAD_SLOT_ID
+
+        def gather_live(pool):
+            rows = pool.new_zeros((batch, *pool.shape[1:]))
+            rows[live] = pool[state_indices[live].long()]
+            return rows
+
+        conv = gather_live(bound.conv[layer_idx])
         raw = xbc.reshape(batch, width, -1)
         sequence = torch.cat((conv, raw.transpose(1, 2)), dim=-1)
         windows = sequence.unfold(-1, 4, 1).transpose(1, 2)
-        filtered = (windows.float() * layer.conv_w.float()).sum(-1)
+        # The update kernel multiplies BF16 taps before adding them to its
+        # FP32 accumulator. Widening the operands changes the recurrent input.
+        filtered = torch.zeros_like(windows[..., 0], dtype=torch.float32)
         if layer.conv_b is not None:
             filtered += layer.conv_b.float()
+        for tap in range(4):
+            filtered += windows[..., tap] * layer.conv_w[:, tap]
         x, b, c = (
-            torch.nn.functional.silu(filtered)
+            (filtered / (1 + torch.exp(-filtered)))
             .to(xbc.dtype)
             .float()
             .split([dims.d_inner_r, dims.gn_r, dims.gn_r], dim=-1)
@@ -202,11 +215,13 @@ class VerifyMamba(OpWrapper):
                 heads // groups, dim=-2
             ).unsqueeze(-2)
 
-        state = bound.ssm[layer_idx][state_indices.long()].float()
+        state = gather_live(bound.ssm[layer_idx]).float()
         if cache.intermediate_ssm is None:
             mm = attn_metadata.mamba_metadata
             nc = attn_metadata.num_contexts
             for row, slot in enumerate(mm.replay_state_indices[nc : nc + batch].tolist()):
+                if not live[row] or slot == _PAD_SLOT_ID:
+                    continue
                 buf = int(cache.cache_buf_idx[slot])
                 for pos in range(int(cache.prev_num_accepted_tokens[slot])):
                     state[row] = advance(
@@ -221,11 +236,13 @@ class VerifyMamba(OpWrapper):
             candidates.append(state)
             readout = c[:, pos].repeat_interleave(heads // groups, dim=1)
             outputs.append((state * readout.unsqueeze(2)).sum(-1) + x[:, pos] * layer.D_hd)
-        return (
-            torch.stack(outputs, dim=1).reshape_as(out).to(out.dtype),
-            windows[..., 1:].contiguous(),
-            torch.stack(candidates, dim=1),
-        )
+        result = torch.stack(outputs, dim=1)
+        history = windows[..., 1:].contiguous()
+        states = torch.stack(candidates, dim=1)
+        result[~live] = 0
+        history[~live] = 0
+        states[~live] = 0
+        return result.reshape_as(out).to(out.dtype), history, states
 
 
 verify_mamba = VerifyMamba()

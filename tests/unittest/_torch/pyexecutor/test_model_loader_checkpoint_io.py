@@ -3,7 +3,7 @@
 
 import json
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -13,6 +13,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.models import modeling_utils
 from tensorrt_llm._torch.models.checkpoints import base_checkpoint_loader, model_hooks
 from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import (
@@ -736,6 +737,58 @@ def test_target_mapper_is_initialized_before_checkpoint_read(
     assert "checkpoint_preparation_seconds" in metrics
     assert metrics["checkpoint_finalization_seconds"] == 0.0
     assert "weight_population_seconds" in metrics
+
+
+@pytest.mark.parametrize("failed_peer_read", [None, "/target", "/draft"])
+def test_collective_model_agrees_before_each_native_read(
+    monkeypatch: pytest.MonkeyPatch, failed_peer_read: str | None
+) -> None:
+    class CollectiveModel(SimpleNamespace):
+        def finalize_collective_load(self) -> None:
+            pass
+
+    events = []
+    loader = _RecordingCheckpointLoader(events)
+    _record_weight_copies(monkeypatch, events)
+    reads = iter(("/target", "/draft"))
+
+    def gather(report: str | None) -> list[str | None]:
+        path = next(reads)
+        events.append(f"agree:{path}")
+        return [report, "mapper failed" if path == failed_peer_read else None]
+
+    monkeypatch.setattr(Distributed, "get", lambda _: SimpleNamespace(allgather=gather))
+    with (
+        pytest.raises(RuntimeError, match="Rank 1 failed to load the model: mapper failed")
+        if failed_peer_read
+        else nullcontext()
+    ):
+        load_model_from_auto_load_format(
+            loader,
+            "/target",
+            model_config=object(),
+            model=CollectiveModel(
+                load_weights=object(), load_draft_weights=object(), draft_config=None
+            ),
+            mapping=Mapping(world_size=2, tp_size=2),
+            llm_args=None,
+            spec_config=SimpleNamespace(
+                needs_separate_draft_weights=True, speculative_model="/draft"
+            ),
+            source_identity=None,
+            qualification=None,
+            metrics={},
+            startup_metadata={},
+        )
+
+    expected = ["mapper_init"]
+    for path in ("/target", "/draft"):
+        expected.append(f"agree:{path}")
+        if path == failed_peer_read:
+            break
+        expected.extend([f"read:{path}", "materialize"])
+        assert loader.read_kwargs[path]["_allow_prefetch"] is False
+    assert events == expected
 
 
 def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(

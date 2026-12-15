@@ -735,7 +735,7 @@ class HfWeightLoader(BaseWeightLoader):
                                  session.cancel_and_close())
             elif not preserve_node_communicator:
                 close_node_communicator(node_communicator)
-        except Exception as error:
+        except BaseException as error:
             cleanup_error = error
         coordinated_cleanup_error = coordinate_error(active_communicator, phase,
                                                      cleanup_error)
@@ -752,6 +752,7 @@ class HfWeightLoader(BaseWeightLoader):
                             session=None,
                             *,
                             allow_native_prefetch: bool | None = None,
+                            _allow_prefetch: bool = True,
                             **kwargs) -> dict[str, Any]:
         status = self._last_checkpoint_io_status
         status.activated = False
@@ -774,7 +775,7 @@ class HfWeightLoader(BaseWeightLoader):
         except BaseException:
             try:
                 close_node_communicator(node_communicator)
-            except Exception as close_error:
+            except BaseException as close_error:
                 logger.error(
                     "Failed to close the rank-striped node communicator after "
                     "reader cleanup failed: "
@@ -788,6 +789,8 @@ class HfWeightLoader(BaseWeightLoader):
         if allow_native_prefetch is None:
             allow_native_prefetch = not (mapping.world_size > 1
                                          and fallback_communicator is None)
+        # A fallback may restrict the caller's native policy, never relax it.
+        allow_native_prefetch = allow_native_prefetch and _allow_prefetch
 
         def load_native() -> dict[str, Any]:
             return self._load_weights_native(
@@ -815,7 +818,7 @@ class HfWeightLoader(BaseWeightLoader):
         close_error = None
         try:
             close_node_communicator(node_communicator)
-        except Exception as error:
+        except BaseException as error:
             close_error = error
         coordinated_load_error = coordinate_error(
             active_communicator, "rank-striped native fallback", load_error)

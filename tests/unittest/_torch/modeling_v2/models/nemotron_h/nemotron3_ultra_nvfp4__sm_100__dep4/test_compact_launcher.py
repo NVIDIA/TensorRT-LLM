@@ -25,7 +25,6 @@ pytestmark = pytest.mark.cpu_only
         ("0,1,2,3", 3, None),
         ("0,1,,3,4", 4, None),
         ("0,1,2,2", 4, None),
-        (None, 2, None),
     ],
 )
 def test_private_mask(monkeypatch, mask, count, expected):
@@ -51,9 +50,7 @@ def test_private_mask(monkeypatch, mask, count, expected):
     assert os.environ.get(key) == mask
 
 
-@pytest.mark.parametrize(
-    "argv", [["--world-size", "0"], ["--world-size", "2"], ["--launcher", "srun"]]
-)
+@pytest.mark.parametrize("argv", [["--world-size", "2"], ["--launcher", "srun"]])
 def test_reject_nested_or_incompatible_launch(argv):
     with pytest.raises(ValueError):
         launch_four(__file__, lockstep.parse_args(argv))

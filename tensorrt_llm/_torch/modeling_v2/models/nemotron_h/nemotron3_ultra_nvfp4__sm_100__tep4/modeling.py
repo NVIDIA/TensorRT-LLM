@@ -24,7 +24,8 @@ passes every argument to every op at the call site, and shares no code with the
 other targets.
 """
 
-from typing import NamedTuple
+from collections.abc import Mapping
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
@@ -81,6 +82,7 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
 from ..cache import BoundCache, bind_cache_manager
+from ..checkpoint import rms_norm_epsilon
 from ..dummy_weights import restore_dummy_weight_invariants
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from . import weights as _weights
@@ -92,8 +94,6 @@ _SM = (10, 0)
 # never runs. The autotuner's warm-up still builds a dummy routing of this family
 # (DeepSeekV3), which is why n_group / topk_group / routed_scaling_factor are numbers.
 _ROUTING_DEEPSEEK_V3 = 2
-# The runner reads the activation block scales as a linear buffer, not 128x4.
-_SF_LINEAR = False
 # An empty slot in the recurrent-state pools (padding rows of a captured batch).
 _PAD_SLOT_ID = -1
 # AUTO picks the one-shot / two-shot IPC kernels for decode-sized payloads and NCCL for
@@ -158,7 +158,9 @@ def _expert_chunk(layer: _Moe, x: torch.Tensor, d) -> torch.Tensor:
     topk_w, topk_ids = noaux_tc_op(logits, layer.gate_bias, 1, 1, d.top_k, d.routed_scale)
     # Routed experts in the latent space, this rank's EP window only.
     xl = cublas_mm(x, layer.fc1_lat)
-    xl_q, xl_sf = fp4_quantize(xl, layer.x_global_scale, _weights.SF_BLOCK, False, _SF_LINEAR)
+    xl_q, xl_sf = fp4_quantize(
+        xl, layer.x_global_scale, _weights.SF_BLOCK, sf_use_ue8m0=False, is_sf_swizzled_layout=False
+    )
     return fp4_block_scale_moe_relu2(
         routing_logits=None,
         routing_bias=None,
@@ -295,21 +297,19 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         restore_dummy_weight_invariants(self.w)
 
     def post_load_weights(self) -> None:
-        """Construct the two targets, now that the weights are real.
-
-        Called twice by the engine (the shell's hook, then the loader's module
-        walk), so it rebuilds rather than accumulates. Must never run from
-        `__init__`, where the containers are still meta.
-        """
+        """Bind the targets to materialized weights during the loader's module walk."""
         # The communicator side of every all-reduce, built once outside any capture: the
         # IPC workspace AUTO reads (the same tensor the engine's own AllReduce modules hold).
         self.ar_args = allreduce_group_args(self.model_config.mapping, int(_ALLREDUCE_STRATEGY))
         # Both kv scales of the fp8 pool: unit, as the checkpoint declares them.
-        self.kv_unit_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+        self.kv_unit_scale = torch.ones(1, dtype=torch.float32, device=self.w["l0_norm"].device)
         # The shared expert runs on this stream beside the routed experts.
         self.side_stream = torch.cuda.Stream()
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+
+    # Read-only GMS loads map final weights and skip the full post-load walk.
+    cache_derived_state = post_load_weights
 
     def _bind_cache_manager(self, md: AttentionMetadata) -> None:
         self._bound = bind_cache_manager(md, self.dims, self.model_config, self._bound)
@@ -334,8 +334,7 @@ class PrefillTarget:
         self.core = core
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here.
         self._contract_pending = step_contract_enabled()
-        cfg = core.model_config.pretrained_config
-        self._eps = cfg.layer_norm_epsilon
+        self._eps = rms_norm_epsilon(core.model_config.pretrained_config)
         self._norm0 = core.w["l0_norm"]
         self._layers = _layer_views(core)
 
@@ -582,8 +581,7 @@ class DecodeTarget:
         """Take the views and constants this target's forward reads, once, off the real weights."""
         self.core = core
         self._contract_pending = step_contract_enabled()
-        cfg = core.model_config.pretrained_config
-        self._eps = cfg.layer_norm_epsilon
+        self._eps = rms_norm_epsilon(core.model_config.pretrained_config)
         self._norm0 = core.w["l0_norm"]
         self._layers = _layer_views(core)
 
@@ -738,6 +736,9 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
 ):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    # The family checks both sets of projections independently before routing.
+    moe_expert_quant = "nvfp4"
+    draft_moe_expert_quant = "none"
     moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.nvfp4"})
     draft_moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.none"})
 
@@ -753,9 +754,5 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
             vocab_size=cfg.vocab_size,
         )
 
-    def load_weights(self, weights, *args, **kwargs):
+    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
-
-    def post_load_weights(self):
-        super().post_load_weights()
-        self.model.post_load_weights()

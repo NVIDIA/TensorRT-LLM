@@ -13,7 +13,6 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h import routing
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.weights import (  # noqa: E501
     MODEL_WEIGHTS,
-    _expert_w,
 )
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -35,6 +34,7 @@ _GEOMETRY = dict(
     num_attention_heads=64,
     num_key_value_heads=2,
     head_dim=128,
+    attention_bias=False,
     n_routed_experts=512,
     num_experts_per_tok=22,
     moe_intermediate_size=5120,
@@ -94,6 +94,7 @@ def _model_config(mapping: Mapping) -> SimpleNamespace:
         extra_attrs={},
         mapping=mapping,
         torch_dtype=torch.bfloat16,
+        force_dynamic_quantization=False,
         quant_config=SimpleNamespace(
             quant_algo=QuantAlgo.MIXED_PRECISION,
             kv_cache_quant_algo=QuantAlgo.FP8,
@@ -123,6 +124,8 @@ def _model_config(mapping: Mapping) -> SimpleNamespace:
 def _llm_args() -> SimpleNamespace:
     return SimpleNamespace(
         lora_config=None,
+        model_fields_set={"modeling_v2"},
+        enable_return_routed_experts=False,
         max_batch_size=16,
         max_seq_len=8192,
         disable_overlap_scheduler=False,
@@ -188,7 +191,10 @@ def _enable_mtp(config: SimpleNamespace, **options) -> None:
 
     config.pretrained_config.num_nextn_predict_layers = 1
     config.pretrained_config.mtp_layers_block_type = ["attention", "moe"]
-    config.spec_config = MTPDecodingConfig(max_draft_len=5, moe_backend="CUTLASS", **options)
+    options.setdefault("max_draft_len", 5)
+    if "moe_tactic" not in options:
+        options.setdefault("moe_backend", "CUTLASS")
+    config.spec_config = MTPDecodingConfig(**options)
 
 
 def test_routed_expert_quantization(targets) -> None:
@@ -284,10 +290,121 @@ def test_resolver_dispatches_pinned_trunk_and_rejects_incompatible_options(mode,
         with pytest.raises(ValueError, match="skip_softmax"):
             _router_index.modeling_v2_resolve(config, args)
 
-    config.sparse_attention_config = None
-    _enable_mtp(config, draft_len_schedule={1: 5, 2: 1})
+
+@pytest.fixture
+def resolve_ultra(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 0))
+
+    def resolve(config, mode="require", **kwargs):
+        args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            max_batch_size=2,
+            max_seq_len=8192,
+            prefill_cuda_graph_backend="disabled",
+            kv_cache_config=KvCacheConfig(
+                dtype="fp8", use_kv_cache_manager_v2=True, mamba_ssm_cache_dtype="float16"
+            ),
+            **({"modeling_v2": mode} if mode else {}),
+            **kwargs,
+        )
+        return _router_index.modeling_v2_resolve(config, args)
+
+    return resolve
+
+
+@pytest.mark.parametrize("attention_dp", [True, False])
+def test_positive_variable_width_fallback(resolve_ultra, attention_dp):
+    from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
+
+    config = _model_config(_mapping(enable_attention_dp=attention_dp))
+    _enable_mtp(
+        config, max_draft_len=2, draft_len_schedule={1: 2, 2: 1}, use_rejection_sampling=False
+    )
+    assert resolve_ultra(config, "auto") is None
     with pytest.raises(ValueError, match="fixed draft width"):
-        _router_index.modeling_v2_resolve(config, args)
+        resolve_ultra(config)
+    # V1 can vary widths on TEP4. Its draft MoE still needs lockstep on ADP4.
+    args = _llm_args()
+    args.max_batch_size = 2
+    if attention_dp:
+        with pytest.raises(ValueError, match="collectives"):
+            _validate_mtp_schedule(config, args, config.max_num_tokens)
+    else:
+        _validate_mtp_schedule(config, args, config.max_num_tokens)
+
+
+@pytest.mark.parametrize("trunk,draft", [(True, False), (False, True), (True, True)])
+def test_partial_tactics_use_independent_expert_formats(resolve_ultra, trunk, draft):
+    config = _model_config(_mapping())
+    config.moe_backend_requested = "AUTO"
+    if trunk:
+        config.moe_tactic = "trtllm.trtllm_gen.fused_moe"
+    _enable_mtp(config, **({"moe_tactic": "trtllm.cutlass.grouped_gemm"} if draft else {}))
+    config.quant_config_dict["mtp.layers.1.mixer.experts"] = SimpleNamespace(
+        quant_algo=QuantAlgo.NO_QUANT
+    )
+    assert resolve_ultra(config).__name__ == "ModelingV2Nemotron3UltraNvfp4Sm100Dep4"
+    if draft:
+        config.spec_config.moe_tactic = "trtllm.cutlass.grouped_gemm.fp8"
+        with pytest.raises(ValueError, match="moe_tactic"):
+            resolve_ultra(config)
+
+
+@pytest.mark.parametrize("attention_dp", [True, False])
+def test_static_scales_and_route_capture_requirements(resolve_ultra, attention_dp):
+    config = _model_config(_mapping(enable_attention_dp=attention_dp))
+    assert resolve_ultra(config) is not None
+    for mode in ("auto", "require"):
+        with pytest.raises(ValueError, match="enable_return_routed_experts"):
+            resolve_ultra(config, mode, enable_return_routed_experts=True)
+    assert resolve_ultra(config, None, enable_return_routed_experts=True) is None
+    config.force_dynamic_quantization = True
+    for mode in ("auto", "require"):
+        with pytest.raises(ValueError, match="force_dynamic_quantization"):
+            resolve_ultra(config, mode)
+    assert resolve_ultra(config, None) is None
+
+
+@pytest.mark.parametrize("attention_dp", [True, False])
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("ENABLE_PERFECT_ROUTER", "1"),
+        ("ENABLE_PERFECT_ROUTER", "expert_ids"),
+        ("EXPERT_STATISTIC_ITER_RANGE", "30-40"),
+    ],
+)
+def test_router_diagnostics(monkeypatch, resolve_ultra, attention_dp, flag, value):
+    config = _model_config(_mapping(enable_attention_dp=attention_dp))
+    monkeypatch.setenv(flag, value)
+    with pytest.raises(ValueError, match=flag):
+        resolve_ultra(config)
+    assert resolve_ultra(config, "auto") is None
+
+
+@pytest.mark.parametrize("attention_dp", [True, False])
+def test_attention_bias_and_per_layer_top_k(resolve_ultra, attention_dp):
+    config = _model_config(_mapping(enable_attention_dp=attention_dp))
+    cfg = config.pretrained_config
+    cfg.attention_bias = True
+    assert resolve_ultra(config, "auto") is None
+    with pytest.raises(ValueError, match="attention_bias"):
+        resolve_ultra(config)
+    cfg.attention_bias = False
+    cfg.block_configs = [{}, {}, {"num_experts_per_tok": None}]
+    assert resolve_ultra(config) is not None
+    cfg.block_configs[2] = SimpleNamespace(num_experts_per_tok=8)
+    with pytest.raises(ValueError, match="layer 2 num_experts_per_tok=8"):
+        resolve_ultra(config)
+    assert resolve_ultra(config, "auto") is None
+    cfg.n_group = 32
+    config.max_num_tokens = 65537
+    _enable_mtp(config)
+    with pytest.raises(ValueError, match="draft num_experts_per_tok=22"):
+        resolve_ultra(config, "auto")
 
 
 def test_cutedsl_refuses_unvalidated_tep4() -> None:
@@ -470,7 +587,7 @@ def test_moe_pruning_is_distinct_from_mamba_groups(targets, selected):
 def test_variable_mtp_width_refused(attention_dp, options):
     config = _model_config(_mapping(enable_attention_dp=attention_dp))
     _enable_mtp(config, **options)
-    with pytest.raises(ValueError, match="fixed draft width"):
+    with pytest.raises(NoTarget, match="fixed draft width"):
         routing.route(config, _llm_args(), (10, 0))
 
 
@@ -548,13 +665,16 @@ def test_skip_softmax_exclusion_cannot_hide_missing_calibration():
         routing.route(config, _llm_args(), (10, 0))
 
 
-def test_expert_weight_rows_match_backend_layout() -> None:
+@pytest.mark.parametrize("layout", ["dep4", "tep4"])
+def test_expert_weight_rows_match_backend_layout(layout: str) -> None:
+    loader = import_module(f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.weights")
     rows = torch.arange(128, dtype=torch.uint8)[:, None].expand(128, 16).contiguous()
-    cute = _expert_w(rows, SimpleNamespace(moe_backend="CUTEDSL"))
-    gen = _expert_w(rows, SimpleNamespace(moe_backend="TRTLLM"))
-    assert torch.equal(cute, rows)
-    assert not torch.equal(gen, rows)
-    assert torch.equal(gen.sort(dim=0).values, rows)
+    if layout == "dep4":
+        assert torch.equal(loader._expert_w(rows, SimpleNamespace(moe_backend="CUTEDSL")), rows)
+    # In each 32-row tile source row 4*u + v is stored at 8*v + u.
+    dst = torch.arange(len(rows))
+    src = dst // 32 * 32 + dst % 8 * 4 + dst % 32 // 8
+    assert torch.equal(loader._expert_w(rows, SimpleNamespace(moe_backend="TRTLLM")), rows[src])
 
 
 @pytest.mark.parametrize(
@@ -611,14 +731,74 @@ def test_adp4_trunk_and_mtp_declare_full_attention_shapes_on_meta() -> None:
     assert all(param.device.type == "meta" for param in (*trunk.values(), *draft.parameters()))
 
 
-@pytest.mark.parametrize("layout,compact", [("dep4", True), ("dep4", False), ("tep4", False)])
-def test_dummy_weights_preserve_ultra_calibration(
-    monkeypatch: pytest.MonkeyPatch, layout: str, compact: bool
-) -> None:
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
+@pytest.mark.parametrize("layout", ["dep4", "tep4"])
+@pytest.mark.parametrize("epsilon", [None, 1e-3], ids=["legacy", "rms-precedence"])
+def test_trunk_and_draft_rms_epsilon(layout, epsilon):
+    package = f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}"
+    module = import_module(f"{package}.modeling")
+    table = import_module(f"{package}.weights").MODEL_WEIGHTS
+    config = _model_config(_mapping(enable_attention_dp=layout == "dep4"))
+    cfg = config.pretrained_config
+    cfg.layers_block_type = ["attention"]
+    if epsilon is not None:
+        cfg.rms_norm_eps = epsilon
+    core = SimpleNamespace(model_config=config)
+    core.dims = table.dims(core)
+    with torch.device("meta"):
+        core.w = table.declare(core.dims)
+        draft = import_module(f"{package}.mtp").UltraMtpLayer(config, layer_idx=1)
+    expected = cfg.layer_norm_epsilon if epsilon is None else epsilon
+    assert draft.eps == expected
+    for target in (module.PrefillTarget, module.DecodeTarget):
+        assert target(core)._eps == expected
+    if layout == "dep4":
+        assert module.BreakablePrefillTarget(core)._eps == expected
 
-    module = import_module(f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.modeling")
+
+@pytest.mark.parametrize("layout", ["dep4", "tep4"])
+def test_embedding_aliases_are_dense_and_unambiguous(monkeypatch, layout):
+    table = import_module(
+        f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.weights"
+    ).MODEL_WEIGHTS
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    shell = torch.nn.Module()
+    shell.model = core = torch.nn.Module()
+    shell.draft_model = None
+    core.model_config = _model_config(_mapping(rank=1, enable_attention_dp=layout == "dep4"))
+    cfg = core.model_config.pretrained_config
+    cfg.layers_block_type = []
+    cfg.hidden_size, cfg.vocab_size = 8, 16
+    dims = table.dims(core)
+    core.w = table.declare(dims)
+    shell.lm_head = torch.nn.Linear(
+        dims.hidden, dims.vocab // dims.tp, bias=False, dtype=dims.dtype
+    )
+    dense = torch.randn(dims.vocab, dims.hidden, dtype=dims.dtype)
+    weights = {
+        "lm_head.weight": dense,
+        "backbone.norm_f.weight": torch.ones(dims.hidden, dtype=dims.dtype),
+    }
+    plural, singular = "backbone.embeddings.weight", "backbone.embedding.weight"
+    assert table.manifest(core)["embed"][0][0][0] == plural
+    for key in (plural, singular):
+        table.load(shell, {**weights, key: dense})
+        torch.testing.assert_close(core.w["embed"], dense)
+    for extra in ({}, {plural: dense, singular: dense}):
+        with pytest.raises(ValueError, match="exactly one embedding"):
+            table.load(shell, {**weights, **extra})
+    for dtype in (torch.float8_e4m3fn, torch.int8):
+        with pytest.raises(ValueError, match="expected dtype"):
+            table.load(
+                shell,
+                {
+                    **weights,
+                    singular: dense.to(dtype),
+                    "backbone.embedding.weight_scale": torch.ones(1),
+                },
+            )
+
+
+def _small_ultra_config(layout: str) -> SimpleNamespace:
     config = _model_config(_mapping(enable_attention_dp=layout == "dep4"))
     # Keep all three layer kinds and two experts per rank in a CPU-sized model.
     cfg = config.pretrained_config
@@ -628,6 +808,60 @@ def test_dummy_weights_preserve_ultra_calibration(
     cfg.mamba_num_heads = cfg.n_groups = cfg.num_attention_heads = 4
     cfg.head_dim = cfg.mamba_head_dim = cfg.ssm_state_size = 8
     cfg.n_routed_experts, cfg.num_experts_per_tok = 8, 2
+    return config
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["full", "gms-reader"])
+def test_tep4_load_binds_targets_and_mtp_once(monkeypatch, read_only):
+    from tensorrt_llm._torch.models.checkpoints import model_hooks
+
+    package = f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__tep4"
+    module = import_module(f"{package}.modeling")
+    mtp = import_module(f"{package}.mtp")
+    config = _small_ultra_config("tep4")
+    config.pretrained_config.layers_block_type = ["attention"]
+    # Exercise both module walks through the real shell without CUDA initialization.
+    cls = module.ModelingV2Nemotron3UltraNvfp4Sm100Tep4
+    shell = cls.__new__(cls)
+    torch.nn.Module.__init__(shell)
+    shell.spec_config = shell.spec_worker = None
+    shell.model = module.NemotronUltraTep4ModelingV2(config)
+    draft = mtp.UltraMtpLayer(config, layer_idx=1)
+    shell.draft_model = torch.nn.ModuleList([draft])
+    groups = []
+
+    def group_args(mapping, strategy):
+        groups.append(mapping)
+        return {}
+
+    for mod in (module, mtp):
+        monkeypatch.setattr(mod, "allreduce_group_args", group_args)
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    monkeypatch.setattr(
+        module, "bind_cache_manager", lambda md, *args: SimpleNamespace(cm=md.kv_cache_manager)
+    )
+    monkeypatch.setattr(module.PrefillTarget, "forward", lambda self, md: "prefill")
+    monkeypatch.setattr(module.DecodeTarget, "forward", lambda self, md: "decode")
+
+    walk = model_hooks.walk_cache_state if read_only else model_hooks.walk_full_post_load
+    walk(shell)
+    assert groups == [config.mapping, config.mapping]
+    assert shell.model.kv_unit_scale.item() == draft.kv_scale.item() == 1.0
+    md = SimpleNamespace(num_contexts=1, kv_cache_manager=object())
+    assert shell.model(md) == "prefill"
+    md.num_contexts = 0
+    assert shell.model(md) == "decode"
+
+
+@pytest.mark.parametrize("layout,compact", [("dep4", True), ("dep4", False), ("tep4", False)])
+def test_dummy_weights_preserve_ultra_calibration(
+    monkeypatch: pytest.MonkeyPatch, layout: str, compact: bool
+) -> None:
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
+
+    module = import_module(f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.modeling")
+    config = _small_ultra_config(layout)
     if layout == "dep4":
         monkeypatch.setattr(module, "mpi_disabled", lambda: False)
         monkeypatch.setenv("TRTLLM_ULTRA_ADP4_COMPACT_MOE", str(int(compact)))
@@ -685,6 +919,22 @@ def test_hybrid_pool_binding_checks_each_layer_and_capture(monkeypatch):
     )
     bound = bind_cache_manager(md, dims, config, None)
     assert bound.pool_row == {1: 7} and bound.ssm[2] is states[2]
+
+    config.spec_config = SimpleNamespace(max_draft_len=2)
+    manager.is_context_only_cache = True
+    bound = bind_cache_manager(md, dims, config, None)
+    assert bound.pool_row == {1: 7} and bound.ssm[2] is states[2]
+    assert set(bound.conv) == {0, 2} and not bound.verify_states
+
+    # An aggregated worker must bind the verify views even on its first prefill.
+    manager.is_context_only_cache = False
+    verify = SimpleNamespace(intermediate_conv_window=None, intermediate_ssm=states[0])
+    manager.mamba_layer_cache = lambda _: verify
+    with pytest.raises(RuntimeError, match="intermediate convolution cache"):
+        bind_cache_manager(md, dims, config, None)
+    verify.intermediate_conv_window = torch.empty(4, 3, 2, 2)
+    assert bind_cache_manager(md, dims, config, None).verify_states == {0: verify, 2: verify}
+
     states[2] = states[2].float()
     with pytest.raises(RuntimeError, match="Layer 2 SSM"):
         bind_cache_manager(md, dims, config, None)

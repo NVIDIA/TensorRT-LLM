@@ -162,6 +162,9 @@ def _case(spec: dict, seed: int) -> SimpleNamespace:
     pool = base[:, layers // 2]
     pool.copy_(torch.randn(pool.shape, device=DEV, generator=gen) * 3)
     perm = torch.randperm(slots_total, generator=torch.Generator().manual_seed(seed))
+    if spec.get("wide_slot"):
+        assert (slots_total - 1) * pool.stride(0) >= 2**31
+        perm = torch.tensor([0, slots_total - 1])
     slots = perm[:n].to(torch.int32).to(DEV)
     return SimpleNamespace(
         lengths=lengths,
@@ -246,7 +249,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     _check(args, final)
     # The scatter: the one rounding to the pool's dtype, into the named slots only.
     store_final_state(case.pool, case.slots, final)
-    expected = before.clone()
+    expected = before
     for row, slot in enumerate(case.slots.tolist()):
         expected[slot, case.base.shape[1] // 2].copy_(final[row])
     assert torch.equal(case.base, expected)
@@ -463,3 +466,15 @@ def test_cold_call_matches_the_reference() -> None:
 
 if __name__ == "__main__":
     _CHILD_MODES[sys.argv[1]]()
+
+
+def test_optional_varlen_state_offsets() -> None:
+    args = _call_args(_case(dict(lengths=(3,), initial=(False,)), seed=111), torch.float32)
+    offsets = args[13]
+    args[13] = None
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        op(*args)
+    args[17:19] = [True, False]
+    expected = op(*args).clone()
+    args[13] = offsets
+    torch.testing.assert_close(op(*args), expected)

@@ -339,6 +339,7 @@ class RankStripedReadAheadSession:
         self._plan = plan
         self._checkpoint_bytes = checkpoint_bytes
         self._cancel = threading.Event()
+        self._reader_done = threading.Event()
         self._thread: threading.Thread | None = None
         self._file_descriptors: dict[str, int] = {}
         self._read_error: BaseException | None = None
@@ -390,6 +391,8 @@ class RankStripedReadAheadSession:
                 self._refresh_dropped_pages(executor)
         except Exception as error:
             self._read_error = error
+        finally:
+            self._reader_done.set()
 
     def _read_pass(self, executor: ThreadPoolExecutor, extents: Sequence[ReadAheadExtent]) -> None:
         futures = [executor.submit(self._read_extent, extent) for extent in extents]
@@ -488,11 +491,24 @@ class RankStripedReadAheadSession:
         for file_descriptor in self._file_descriptors.values():
             try:
                 os.close(file_descriptor)
-            except OSError as error:
+            except BaseException as error:
                 if first_error is None:
                     first_error = error
         self._file_descriptors.clear()
         return first_error
+
+    def _stop_reader(self) -> BaseException | None:
+        """Defer interruptions until every rank has reported cleanup."""
+        self._cancel.set()
+        if self._thread is not None:
+            try:
+                self._thread.join()
+            except BaseException as error:
+                # An interrupted join can mark a thread stopped while it still
+                # uses the descriptors. Wait for its executor to drain.
+                self._reader_done.wait()
+                return error
+        return None
 
     def _close_resources(self) -> BaseException | None:
         if self._closed:
@@ -501,7 +517,7 @@ class RankStripedReadAheadSession:
         first_error = self._close_file_descriptors()
         try:
             close_node_communicator(self._node_communicator)
-        except Exception as error:
+        except BaseException as error:
             if first_error is None:
                 first_error = error
         return first_error
@@ -509,21 +525,15 @@ class RankStripedReadAheadSession:
     def cancel_and_close(self) -> BaseException | None:
         if self._closed:
             return None
-        first_error = self.cancel_reads()
-        try:
-            close_node_communicator(self._node_communicator)
-        except Exception as error:
-            if first_error is None:
-                first_error = error
-        self._closed = True
-        return first_error
+        stop_error = self._stop_reader()
+        close_error = self._close_resources()
+        return stop_error or close_error
 
     def cancel_reads(self) -> BaseException | None:
         """Stop background work while leaving the node communicator usable."""
-        self._cancel.set()
-        if self._thread is not None:
-            self._thread.join()
-        return self._close_file_descriptors()
+        stop_error = self._stop_reader()
+        close_error = self._close_file_descriptors()
+        return stop_error or close_error
 
     def finish(self, body_error: BaseException | None) -> RuntimeError | None:
         """Stop advisory work once every rank finishes materialization."""
@@ -535,16 +545,14 @@ class RankStripedReadAheadSession:
         # cannot improve first-token latency. Bound the remaining I/O volume
         # to the currently executing small pread on each worker; synchronous
         # storage latency itself is not cancellable here.
-        self._cancel.set()
-        if self._thread is not None:
-            self._thread.join()
+        stop_error = self._stop_reader()
 
         coordinated_read_error = coordinate_error(
             self._active_communicator, "rank-striped background read-ahead", self._read_error
         )
         cleanup_error = self._close_resources()
         coordinated_cleanup_error = coordinate_error(
-            self._active_communicator, "rank-striped cleanup", cleanup_error
+            self._active_communicator, "rank-striped cleanup", stop_error or cleanup_error
         )
 
         if coordinated_body_error is not None:

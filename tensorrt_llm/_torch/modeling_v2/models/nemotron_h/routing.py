@@ -12,7 +12,12 @@ import torch
 
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import (
+    NoTarget,
+    _modeling_v2_set_explicitly,
+    engine_kv_cache_quant_algo,
+    routes,
+)
 from .adp_moe_config import compact_moe_forced, moe_token_cap, selected_moe_backend
 
 if TYPE_CHECKING:
@@ -150,19 +155,66 @@ def _check_moe_groups(model_config: ModelConfig) -> None:
         or experts % groups
         or experts // groups < 2
         or not 1 <= selected <= groups
-        or selected * (experts // groups) < cfg.num_experts_per_tok
     ):
         raise ValueError(f"Invalid Ultra MoE n_group={groups}, topk_group={selected}")
+    # A block can override the global top-k. The embedded draft inherits the
+    # global value even when every trunk block asks for fewer experts.
+    blocks = getattr(cfg, "block_configs", None) or ()
+    top_ks = {}
+    for i, kind in enumerate(cfg.layers_block_type):
+        if kind != "moe":
+            continue
+        block = blocks[i] if i < len(blocks) else None
+        key = "num_experts_per_tok"
+        k = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+        top_ks[f"layer {i}"] = cfg.num_experts_per_tok if k is None else k
+    if model_config.spec_config is not None and (
+        "moe" in (getattr(cfg, "mtp_layers_block_type", None) or ())
+        or "E" in (getattr(cfg, "mtp_hybrid_override_pattern", None) or "")
+    ):
+        top_ks["draft"] = cfg.num_experts_per_tok
+
+    capacity = selected * (experts // groups)
+    for name, k in top_ks.items():
+        if type(k) is not int or not 1 <= k <= capacity:
+            raise ValueError(
+                f"Ultra {name} num_experts_per_tok={k} incompatible with "
+                f"n_group={groups}, topk_group={selected}"
+            )
+        # Reject unusable built-in routing before any V2-only check can fall back.
+        if groups != selected and k > 8 and model_config.moe_backend == "TRTLLM":
+            raise ValueError(
+                f"Ultra {name} MoE group pruning is incompatible with TRTLLM-Gen top-{k}"
+            )
+    for name, k in top_ks.items():
+        if k != cfg.num_experts_per_tok:
+            raise NoTarget(f"Ultra {name} num_experts_per_tok={k} requires per-layer routing")
     if groups != selected:
-        # TRTLLM-Gen's grouped routing does not support Ultra's top-22 either.
-        if model_config.moe_backend == "TRTLLM":
-            raise ValueError("Ultra MoE group pruning is incompatible with TRTLLM-Gen top-22")
         raise NoTarget("Ultra Modeling V2 does not implement MoE group pruning")
+
+
+def _check_engine_options(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
+    # V1 can also use static scales or fused routing. An explicit V2 choice
+    # cannot silently fall back to a path that might ignore these options.
+    if model_config.force_dynamic_quantization and _modeling_v2_set_explicitly(llm_args):
+        raise ValueError(
+            "Ultra Modeling V2 requires static FP8 scales, disable force_dynamic_quantization"
+        )
+    if llm_args.enable_return_routed_experts and _modeling_v2_set_explicitly(llm_args):
+        raise ValueError("Ultra Modeling V2 cannot capture routes for enable_return_routed_experts")
+    # V1's separated router can run the synthetic and statistics hooks.
+    # Ultra calls top-k directly and has neither hook.
+    if os.environ.get("ENABLE_PERFECT_ROUTER") in ("1", "expert_ids"):
+        raise NoTarget("Ultra Modeling V2 does not support ENABLE_PERFECT_ROUTER")
+    if "EXPERT_STATISTIC_ITER_RANGE" in os.environ:
+        raise NoTarget("Ultra Modeling V2 does not support EXPERT_STATISTIC_ITER_RANGE")
 
 
 def _check_attention(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
     """The attention kernels always read full history and use dense softmax."""
     cfg = model_config.pretrained_config
+    if getattr(cfg, "attention_bias", False):
+        raise NoTarget("Ultra Modeling V2 requires attention_bias=False")
     spec = model_config.spec_config
     layers = [i for i, kind in enumerate(cfg.layers_block_type) if kind == "attention"]
     draft_layer = len(cfg.layers_block_type)
@@ -245,6 +297,7 @@ def route(
         raise NoTarget(
             f"expected Ultra geometry and block types, got {mismatches}, {sorted(blocks)}"
         )
+    _check_moe_groups(model_config)
     if compute_capability != (10, 0):
         raise NoTarget(f"Ultra NVFP4 TP4/EP4 requires sm_100, got {compute_capability}")
     quant_algo = model_config.quant_config.quant_algo
@@ -275,6 +328,7 @@ def route(
     if mapping.enable_attention_dp and mapping.enable_lm_head_tp_in_adp:
         raise NoTarget("Ultra ADP4 requires a full-vocabulary LM head on each rank")
 
+    _check_engine_options(model_config, llm_args)
     if not mapping.enable_attention_dp and config.vocab_size % mapping.tp_size:
         raise NoTarget("Ultra TEP4 requires vocab_size divisible by TP size")
     if model_config.max_num_tokens > 65536:
@@ -302,7 +356,7 @@ def route(
         from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
 
         if mamba2_has_variable_draft_width(spec, llm_args.max_batch_size):
-            raise ValueError(
+            raise NoTarget(
                 "Ultra MTP requires a fixed draft width for draft KV, verifier and rank agreement"
             )
         # Unpinned drafts inherit the requested trunk family unless a tactic
@@ -312,7 +366,6 @@ def route(
             draft_backend = model_config.moe_backend_requested
         if draft_backend not in (None, "AUTO", "CUTLASS"):
             raise NoTarget("Ultra BF16 MTP requires the CUTLASS draft MoE backend")
-    _check_moe_groups(model_config)
     _check_quantization(model_config)
     _check_attention(model_config, llm_args)
     if (llm_args.max_beam_width or 1) != 1 or llm_args.ray_worker_extension_cls is not None:

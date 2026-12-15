@@ -22,6 +22,7 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..checkpoint import rms_norm_epsilon
 from ..ops.moe.bf16_moe_relu2 import bf16_moe_relu2
 
 _ALLREDUCE = int(AllReduceStrategy.AUTO)
@@ -57,7 +58,7 @@ class UltraMtpLayer(nn.Module):
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
         hidden = cfg.hidden_size
-        self.eps = cfg.layer_norm_epsilon
+        self.eps = rms_norm_epsilon(cfg)
         self.head_dim = cfg.head_dim
         self.q_heads = cfg.num_attention_heads // mapping.tp_size
         self.q_rows = self.q_heads * self.head_dim
@@ -108,6 +109,9 @@ class UltraMtpLayer(nn.Module):
     def post_load_weights(self) -> None:
         self.ar_args = allreduce_group_args(self.mapping, _ALLREDUCE)
         self.kv_scale = torch.ones(1, device=self.w["qkv"].device, dtype=torch.float32)
+
+    # Rebuild process-local communication and KV state on a read-only GMS load.
+    cache_derived_state = post_load_weights
 
     def load_checkpoint(self, weights: Mapping) -> set[str]:
         """Load one attention TP shard and one contiguous BF16 expert window."""

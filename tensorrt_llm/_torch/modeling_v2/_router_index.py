@@ -367,12 +367,17 @@ def _refuse_unhonored_moe_tactics(config: "ModelConfig", target: type, architect
     """
     from tensorrt_llm._torch.model_config import ModelConfig
 
+    # A router that validates each expert format can declare it on the target.
+    # Do not mix the embedded draft's formats into the trunk's tactic query.
     moe_tactic = config.moe_tactic
     if moe_tactic is not None:
+        trunk_quant = getattr(target, "moe_expert_quant", None)
         _refuse_unhonored_moe_tactic(
             "moe_config.tactic",
             moe_tactic,
-            ModelConfig._declared_moe_quants(
+            {trunk_quant}
+            if trunk_quant is not None
+            else ModelConfig._declared_moe_quants(
                 config.quant_config, config.quant_config_dict, architecture=architecture
             ),
             target,
@@ -381,10 +386,11 @@ def _refuse_unhonored_moe_tactics(config: "ModelConfig", target: type, architect
         )
     draft_moe_tactic = getattr(getattr(config, "spec_config", None), "moe_tactic", None)
     if draft_moe_tactic is not None:
+        draft_quant = getattr(target, "draft_moe_expert_quant", None)
         _refuse_unhonored_moe_tactic(
             "speculative_config.moe_tactic",
             draft_moe_tactic,
-            None,
+            {draft_quant} if draft_quant is not None else None,
             target,
             getattr(target, "draft_moe_impls_honored", frozenset()),
             "its draft's experts",

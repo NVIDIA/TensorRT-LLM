@@ -32,7 +32,7 @@ CASES = (
 )
 
 
-def _layer(rank):
+def _layer(rank, backend="CUTEDSL"):
     from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
         layers as modeling,
     )
@@ -69,13 +69,18 @@ def _layer(rank):
         generator=generator,
     )
 
+    core = SimpleNamespace(moe_backend=backend)
+    if backend == "TRTLLM":
+        up = torch.stack([weights._expert_w(value, core) for value in up])
+        down = torch.stack([weights._expert_w(value, core) for value in down])
+
     def scales(rows, columns):
         exponents = torch.randint(
             -3, 0, (LOCAL_EXPERTS, rows, columns), generator=generator, device="cuda"
         )
         linear = torch.exp2(exponents.float()).to(torch.float8_e4m3fn)
-        core = SimpleNamespace(moe_backend="CUTEDSL")
-        return torch.stack([weights._expert_s(value, core) for value in linear])
+        packed = torch.stack([weights._expert_s(value, core) for value in linear])
+        return packed.view(torch.float8_e4m3fn)
 
     index = torch.arange(LOCAL_EXPERTS, device="cuda")
     unused = torch.empty(0, device="cuda", dtype=torch.bfloat16)
@@ -184,6 +189,27 @@ def _calls(rank, modeling, layer, dims, value, counts):
         return reduce(modeling._compact_routed_experts(layer, padded(), dims, rank.mapping))
 
     return padded, baseline, compact
+
+
+def _check_gen_exchange(rank, records):
+    """Compare the actual ADP collectives with locally reconstructed inputs and MPI sums."""
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+
+    modeling, layer, dims = _layer(rank.rank, "TRTLLM")
+    group = list(range(rank.world))
+    rows = 2
+    inputs = [_input(i, rows, 1793, None) for i in group]
+    gathered = allgather(inputs[rank.rank], None, group)
+    torch.testing.assert_close(gathered, torch.cat(inputs), rtol=0, atol=0)
+    partial = modeling._routed_experts(layer, gathered, dims, "TRTLLM")
+    actual = reducescatter(partial, None, group)
+    # Sum the independent expert windows in FP32 and take the owning rank's rows.
+    windows = rank.comm.allgather(partial.float().cpu().numpy())
+    expected = torch.from_numpy(sum(windows)).cuda().bfloat16().chunk(rank.world)[rank.rank]
+    assert torch.count_nonzero(expected).item() > 0
+    records["gen_exchange"] = rank.comm.allgather(_distribution(actual, expected))
+    rank.barrier()
 
 
 def _check_cases(rank, modeling, layer, dims, records):
@@ -329,6 +355,7 @@ def _rank_main(args):
             rank,
             [
                 lambda: _check_calibration_guard(rank, records),
+                lambda: _check_gen_exchange(rank, records),
                 lambda: _check_cases(rank, modeling, layer, dims, records),
                 lambda: _check_graph(rank, modeling, layer, dims, records),
             ],
@@ -351,11 +378,12 @@ def _rank_main(args):
 
 
 @pytest.mark.large
-def test_ultra_compact_moe_four_ranks():
+def test_ultra_compact_moe_four_ranks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if torch.cuda.device_count() < 4 or any(
         torch.cuda.get_device_capability(i) != (10, 0) for i in range(4)
     ):
         pytest.skip("requires four visible SM100 GPUs")
+    monkeypatch.setenv("ULTRA_COMPACT_PROBE_OUTPUT", str(tmp_path / "compact-moe.json"))
     launch_four(__file__, lockstep.parse_args([]))
 
 

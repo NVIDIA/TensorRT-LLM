@@ -194,6 +194,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MambaStateConfig,
     MTPDecodingConfig,
+    NGramDecodingConfig,
     SADecodingConfig,
     SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
@@ -280,6 +281,21 @@ def test_cuda_graph_padding_dummy_slot_count_tracks_reachable_draft_lengths():
         max_draft_len=4, max_total_draft_tokens=4, enable_confidence_scheduling=True
     )
     assert _get_num_cuda_graph_padding_dummy_slots(confidence, 64) == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "options,slots",
+    [
+        ({"max_concurrency": 2}, 2),
+        ({"draft_len_schedule": {1: 3, 4: 1}}, 1),
+        ({"draft_len_schedule": {1: 3, 4: 0}}, 2),
+        ({"draft_len_schedule": {2: 3}}, 2),
+    ],
+)
+def test_host_drafter_padding_slots_cover_warmup_widths(options, slots):
+    config = NGramDecodingConfig(max_draft_len=3, **options)
+    assert _get_num_cuda_graph_padding_dummy_slots(config, 8) == slots
 
 
 def _hybrid_model_config():
@@ -7656,7 +7672,16 @@ def test_v2_mamba2_replay_without_speculative_replay_declares_no_private_buffers
     plain = _build_v2_hybrid_with_mamba_layer(num_mamba_layers=2)
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     context_server = _build_v2_mamba2_replay_manager(is_disagg=True)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    generation_server = _build_v2_mamba2_replay_manager(is_disagg=True)
     try:
+        # The same MTP width has different allocations on the two peers.
+        assert context_server.is_context_only_cache
+        assert not generation_server.is_context_only_cache
+        assert isinstance(generation_server, NemotronHybridCacheManager)
+        assert generation_server.get_replay_state_update_metadata() is not None
+        cache = _layer_cache_as(generation_server, 0, Mamba2LayerCache)
+        assert cache.intermediate_conv_window is not None
         for mgr in (plain, context_server):
             assert isinstance(mgr, NemotronHybridCacheManager)
             assert mgr.replay_layer_group_id is None
@@ -7672,6 +7697,7 @@ def test_v2_mamba2_replay_without_speculative_replay_declares_no_private_buffers
     finally:
         plain.shutdown()
         context_server.shutdown()
+        generation_server.shutdown()
 
 
 class _ReplaySlotOverride:
@@ -8887,6 +8913,8 @@ def test_mamba2_effective_cap_selects_one_replay_policy(monkeypatch, schedule):
     assert _get_num_cuda_graph_padding_dummy_slots(config, 3) == 2
     with pytest.raises(ValueError, match="fixed draft width"):
         legacy(3, True)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        create_mamba2_state(spec_config=config, use_replay=True, max_batch_size=3)
     monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "0")
     assert not policy(2) and not legacy(2, None) and estimated(2) == 0
     assert legacy(2, True) and estimated(2, True) > 0
@@ -8940,6 +8968,7 @@ def test_mamba2_equal_cap_allocates_only_replay(monkeypatch):
         spec_config=spec, max_batch_size=16, use_replay_state_update=None, max_tokens=4096
     )
     try:
+        assert isinstance(mgr, NemotronHybridCacheManager)
         assert mgr.get_replay_state_update_metadata() is not None
         assert mgr.intermediate_ssm_states is None
         assert mgr._fixed_region_quota() > 0
@@ -8952,7 +8981,6 @@ def test_mamba2_equal_cap_allocates_only_replay(monkeypatch):
     "dynamic",
     [
         {"draft_len_schedule": {1: 3, 2: 2, 3: 0}},
-        {"max_concurrency": 2},
         {"acceptance_rate_window_size": 2, "acceptance_rate_threshold": 0.5},
     ],
 )
@@ -8983,8 +9011,9 @@ def test_dynamic_mamba_commits_accepted_prefix_before_plain_decode(monkeypatch, 
         max_batch_size=3,
     )
     try:
-        cache = mgr.mamba_layer_cache(mgr.mamba_pp_layers[0])
+        cache = _layer_cache_as(mgr, mgr.mamba_pp_layers[0], Mamba2LayerCache)
         assert cache.intermediate_ssm is not None
+        assert cache.intermediate_conv_window is not None
         cache.temporal.zero_()
         cache.conv.zero_()
         batch, width = 2, 3 if "draft_len_schedule" in dynamic else 4

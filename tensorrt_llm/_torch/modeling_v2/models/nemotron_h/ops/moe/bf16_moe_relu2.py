@@ -6,8 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
-
-_RELU2 = 8  # CUTLASS ActivationType.Relu2.
+from tensorrt_llm._torch.utils import ActivationType
 
 
 class Bf16MoeRelu2(OpWrapper):
@@ -46,7 +45,7 @@ class Bf16MoeRelu2(OpWrapper):
             [],
             ep_size=ep_size,
             ep_rank=ep_rank,
-            activation_type=_RELU2,
+            activation_type=ActivationType.Relu2,
             use_fused_finalize=use_fused_finalize,
         )[0]
 

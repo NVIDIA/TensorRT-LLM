@@ -2986,6 +2986,8 @@ def test_rank_local_failure_before_collective_load(monkeypatch, failure):
 @pytest.mark.parametrize(
     "adp,blocks,schedule,rejection,reason",
     [
+        (True, ["mlp"], {1: 2, 4: 1}, False, "collectives"),
+        (True, ["attention"], {1: 2, 4: 1}, False, None),
         (True, ["moe"], {1: 2, 4: 1}, False, "collectives"),
         (True, ["moe"], {1: 2}, False, "collectives"),
         (False, ["attention"], {1: 2}, False, "KV history"),
@@ -3008,6 +3010,14 @@ def test_loader_checks_ultra_mtp_after_route_selection(
         n_routed_experts=512,
         num_experts_per_tok=22,
         num_nextn_predict_layers=1,
+        num_hidden_layers=2,
+        hybrid_override_pattern="M*",
+        ssm_state_size=128,
+        conv_kernel=4,
+        mamba_num_heads=128,
+        n_groups=8,
+        mamba_head_dim=64,
+        torch_dtype=torch.bfloat16,
         mtp_layers_block_type=blocks,
     )
     spec = MTPDecodingConfig(
@@ -3037,3 +3047,132 @@ def test_loader_checks_ultra_mtp_after_route_selection(
     else:
         with pytest.raises(ValueError, match=reason):
             loader._load_and_validate_config(_DUMMY_MODEL, checkpoint)
+
+
+@pytest.mark.parametrize(
+    "adp,lm_tp,experts,first_moe,cap,unsafe",
+    [
+        (True, True, None, 0, 2, True),  # LM-head gather alone
+        (True, False, 128, 0, 2, True),  # draft EP exchange
+        (True, False, 128, 5, 2, False),  # dense draft
+        (True, False, None, 0, 2, False),  # replicated draft
+        (True, True, 128, 0, 1, False),  # cutoff unreachable
+        (False, False, 128, 0, 2, False),  # shared TP batch
+    ],
+)
+def test_inferred_mtp_cutoff_checks_actual_draft_collectives(
+    adp, lm_tp, experts, first_moe, cap, unsafe
+):
+    from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+
+    cfg = PretrainedConfig(
+        architectures=["DeepseekV3ForCausalLM"],
+        num_hidden_layers=4,
+        num_nextn_predict_layers=1,
+        first_k_dense_replace=first_moe,
+        moe_layer_freq=1,
+        n_routed_experts=experts,
+    )
+    spec = MTPDecodingConfig(max_concurrency=1, use_rejection_sampling=False)
+    update_spec_config_from_model_config(spec, cfg)
+    config = _model_config(
+        cfg,
+        spec_config=spec,
+        world_size=4,
+        tp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        enable_attention_dp=adp,
+        enable_lm_head_tp_in_adp=lm_tp,
+    )
+    args = _llm_args("off", max_batch_size=cap)
+    assert spec.draft_len_schedule == {1: 1}
+    if unsafe:
+        with pytest.raises(ValueError, match="draft collectives"):
+            _validate_mtp_schedule(config, args, 128)
+    else:
+        _validate_mtp_schedule(config, args, 128)
+
+
+def test_glm5_next_mtp_cutoff_with_draft_expert_exchange():
+    from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
+
+    cfg = PretrainedConfig(architectures=["Glm5NextForCausalLM"])
+    cfg.model_type = "glm5_next_text"
+    spec = MTPDecodingConfig(max_draft_len=1, max_concurrency=1)
+    config = _model_config(
+        cfg,
+        spec_config=spec,
+        world_size=4,
+        tp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        enable_attention_dp=True,
+    )
+    with pytest.raises(ValueError, match="draft collectives"):
+        _validate_mtp_schedule(config, _llm_args("off", max_batch_size=2), 128)
+
+
+def test_ultra_tree_cutoff_cannot_skip_equal_depth_and_budget():
+    from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+
+    cfg = PretrainedConfig(
+        architectures=["NemotronHForCausalLM"],
+        hidden_size=8192,
+        n_routed_experts=512,
+        num_experts_per_tok=22,
+        num_nextn_predict_layers=1,
+        mtp_layers_block_type=["attention"],
+    )
+    spec = MTPDecodingConfig(
+        max_draft_len=2,
+        max_total_draft_tokens=2,
+        max_concurrency=1,
+        use_dynamic_tree=True,
+        dynamic_tree_max_topK=2,
+        use_rejection_sampling=False,
+    )
+    update_spec_config_from_model_config(spec, cfg)
+    with pytest.raises(ValueError, match="tree drafting cannot skip"):
+        _validate_mtp_schedule(
+            _model_config(cfg, spec_config=spec), _llm_args("off", max_batch_size=2), 128
+        )
+
+
+@pytest.mark.parametrize("inferred", [True, False])
+def test_mtp_schedule_updates_live_graph_sizes(inferred):
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
+        compute_dynamic_draft_len_mapping,
+    )
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        _apply_inferred_mtp_graph_sizes,
+        captured_cuda_graph_batch_sizes,
+    )
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+    from tensorrt_llm.llmapi.llm_args import CudaGraphConfig
+
+    spec = (
+        MTPDecodingConfig(max_concurrency=3)
+        if inferred
+        else MTPDecodingConfig(max_draft_len=1, draft_len_schedule={3: 1})
+    )
+    args = _llm_args(
+        "off",
+        max_batch_size=4,
+        speculative_config=spec,
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 4], enable_padding=False),
+    )
+    spec = args.speculative_config
+    update_spec_config_from_model_config(spec, PretrainedConfig(num_nextn_predict_layers=1))
+    _apply_inferred_mtp_graph_sizes(args)
+    assert args.cuda_graph_config.enable_padding
+    sizes = captured_cuda_graph_batch_sizes(args, 128, spec)
+    assert sizes == (1, 3, 4)
+    assert compute_dynamic_draft_len_mapping(
+        SimpleNamespace(spec_config=spec, cuda_graph_batch_sizes=sizes)
+    ) == {1: 1, 3: 1, 4: 0}
+    args.cuda_graph_config = None
+    _apply_inferred_mtp_graph_sizes(args)
+    assert captured_cuda_graph_batch_sizes(args, 128, spec) == ()

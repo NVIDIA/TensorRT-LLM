@@ -25,6 +25,8 @@ passes every argument to every op at the call site, and shares layer views with 
 """
 
 import os
+from collections.abc import Mapping
+from typing import Any
 
 import torch
 from torch import nn
@@ -97,6 +99,7 @@ from tensorrt_llm.logger import logger
 from ..adp_moe_config import moe_token_cap, selected_moe_backend
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
 from ..cache import BoundCache, bind_cache_manager
+from ..checkpoint import rms_norm_epsilon
 from ..dummy_weights import restore_dummy_weight_invariants
 from ..ops.ssm.prefill import prefill_scan
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
@@ -237,8 +240,7 @@ class PrefillTarget:
         self.core = core
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here.
         self._contract_pending = step_contract_enabled()
-        cfg = core.model_config.pretrained_config
-        self._eps = cfg.layer_norm_epsilon
+        self._eps = rms_norm_epsilon(core.model_config.pretrained_config)
         self._norm0 = core.w["l0_norm"]
         self._layers = _layer_views(core)
 
@@ -482,8 +484,7 @@ class DecodeTarget:
         """Take the views and constants this target's forward reads, once, off the real weights."""
         self.core = core
         self._contract_pending = step_contract_enabled()
-        cfg = core.model_config.pretrained_config
-        self._eps = cfg.layer_norm_epsilon
+        self._eps = rms_norm_epsilon(core.model_config.pretrained_config)
         self._norm0 = core.w["l0_norm"]
         self._layers = _layer_views(core)
 
@@ -651,6 +652,9 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
     collective_policy = staticmethod(freeze_exchange_policy)
     step_targets = (PrefillTarget, BreakablePrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    # The family checks both sets of projections independently before routing.
+    moe_expert_quant = "nvfp4"
+    draft_moe_expert_quant = "none"
     moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.nvfp4"})
     draft_moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.none"})
 
@@ -666,7 +670,7 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
             vocab_size=cfg.vocab_size,
         )
 
-    def load_weights(self, weights, *args, **kwargs):
+    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
 
     def finalize_collective_load(self) -> None:

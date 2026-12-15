@@ -9,6 +9,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2LayerCache
+from tensorrt_llm._torch.pyexecutor.resource_manager import is_context_only_kv_cache
 from tensorrt_llm.logger import logger
 
 
@@ -64,7 +65,9 @@ def bind_cache_manager(
     verify_states = {}
     replay = False
     intermediate_bytes = 0
-    if config.spec_config is not None:
+    # A prefill can be followed by verification on an aggregated worker.
+    # Only a context-only cache omits these buffers for its entire lifetime.
+    if config.spec_config is not None and not is_context_only_kv_cache(cm):
         for layer in d.mamba_layers:
             cache = cm.mamba_layer_cache(layer)
             if cache.intermediate_conv_window is None:

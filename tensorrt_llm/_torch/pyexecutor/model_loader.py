@@ -67,8 +67,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           normalize_kda_state_cache_dtype,
+from .config_utils import (is_glm5_next, is_hybrid_linear, is_minimax_m3,
+                           is_mla, normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
@@ -436,48 +436,109 @@ def validate_confidence_scheduling_support(
             "speculative_config.enable_confidence_scheduling=False")
 
 
-def _validate_ultra_mtp_schedule(config: ModelConfig, llm_args: TorchLlmArgs,
-                                 max_num_tokens: int) -> None:
-    """Validate the resolved Ultra draft before building either implementation."""
-    spec = config.spec_config
+def _apply_inferred_mtp_graph_sizes(llm_args: TorchLlmArgs) -> None:
+    """Mirror the explicit schedule's padding policy after checkpoint inference."""
+    spec = llm_args.speculative_config
+    graph = llm_args.cuda_graph_config
+    if (graph is None or not graph.batch_sizes
+            or not getattr(spec, "_translated_from_max_concurrency", False)
+            or not spec.draft_len_schedule):
+        return
+    graph.enable_padding = True
+    graph.batch_sizes = graph._merge_schedule_keys(graph.batch_sizes,
+                                                   spec.draft_len_schedule)
+
+
+def _draft_uses_adp_collectives(config: ModelConfig) -> bool:
+    """Check the resolved draft, whose layer types can differ from the trunk."""
+    mapping = config.mapping
+    if mapping.tp_group_shares_requests or mapping.tp_size <= 1:
+        return False
+
     cfg = config.pretrained_config
     architectures = getattr(cfg, "architectures", None) or ()
-    if not (spec is not None and "NemotronHForCausalLM" in architectures
-            and getattr(cfg, "hidden_size", None) == 8192
-            and getattr(cfg, "n_routed_experts", None) == 512
-            and getattr(cfg, "num_experts_per_tok", None) == 22
-            and spec.spec_dec_mode.is_mtp_one_model()):
+    model_type = getattr(cfg, "model_type", None)
+    if (model_type in ("nemotron_h", "nemotron_h_puzzle")
+            or "NemotronHForCausalLM" in architectures):
+        blocks = getattr(cfg, "mtp_layers_block_type", None) or ()
+        pattern = getattr(cfg, "mtp_hybrid_override_pattern", None) or ""
+        # Nemotron's dense MTP down projection reduces its row-parallel output.
+        if "-" in pattern or "mlp" in blocks:
+            return True
+        has_moe = "E" in pattern or "moe" in blocks
+    elif is_glm5_next(cfg):
+        # Every Glm5NextMTP block dispatches routed experts across ADP ranks.
+        has_moe = True
+    elif (model_type
+          in ("deepseek_v3", "deepseek_v32", "glm_moe_dsa", "glm4_moe")
+          or any(arch in ("DeepseekV3ForCausalLM", "DeepseekV32ForCausalLM",
+                          "GlmMoeDsaForCausalLM", "Glm4MoeForCausalLM")
+                 for arch in architectures)):
+        # DeepseekV3MTP inherits the decoder's layer-index rule. Its dense
+        # projections are replicated under ADP. Glm4MTP has no frequency stride.
+        spec = config.spec_config
+        count = 1 if spec.spec_dec_mode.is_mtp_eagle_one_model(
+        ) else spec.max_draft_len
+        start = getattr(cfg, "num_hidden_layers", 0)
+        stride = (1 if model_type == "glm4_moe" else getattr(
+            cfg, "moe_layer_freq", 1))
+        has_moe = (getattr(cfg, "n_routed_experts", None) is not None and any(
+            i >= getattr(cfg, "first_k_dense_replace", 0) and i % stride == 0
+            for i in range(start, start + count)))
+    else:
+        return False
+    return mapping.enable_lm_head_tp_in_adp or (
+        has_moe and (mapping.moe_ep_size > 1 or mapping.moe_tp_size > 1))
+
+
+def _validate_mtp_schedule(config: ModelConfig, llm_args: TorchLlmArgs,
+                           max_num_tokens: int) -> None:
+    """Check the actual MTP head after checkpoint and replacement resolution."""
+    spec = config.spec_config
+    if spec is None or not spec.spec_dec_mode.is_mtp_one_model():
+        return
+    cfg = config.pretrained_config
+    architectures = getattr(cfg, "architectures", None) or ()
+    ultra = ("NemotronHForCausalLM" in architectures
+             and getattr(cfg, "hidden_size", None) == 8192
+             and getattr(cfg, "n_routed_experts", None) == 512
+             and getattr(cfg, "num_experts_per_tok", None) == 22)
+    collective = _draft_uses_adp_collectives(config)
+    if not ultra and not collective:
         return
 
     from .kv_cache.mamba_cache_manager.common import _reachable_draft_lengths
 
     # Sampling fan-out can put all generated rows on the same ADP rank.
     # Use the whole scheduling cap, not a per-rank parent-request quota.
-    rows = min(llm_args.max_batch_size, max_num_tokens)
+    rows = min(llm_args.max_batch_size or max_num_tokens, max_num_tokens)
     widths = _reachable_draft_lengths(spec, rows)
+    if len(widths) > 1 and collective:
+        raise ValueError(
+            "MTP draft collectives require a fixed width across attention DP ranks"
+        )
+    if not ultra:
+        return
+
     scheduled = _reachable_draft_lengths(spec,
                                          rows,
                                          include_acceptance_gate=False)
     if any(width > spec.tokens_per_gen_step - 1 for width in scheduled):
         raise ValueError(
             "Ultra MTP draft length exceeds the allocated verify window")
-    if not spec.is_linear_tree and 0 in widths:
+    # The dynamic MTP worker is selected by the flag even when the node
+    # budget equals the depth.
+    tree = (spec.spec_dec_mode.is_mtp_eagle_one_model()
+            and spec.use_dynamic_tree) or not spec.is_linear_tree
+    if tree and 0 in widths:
         raise ValueError("Ultra MTP tree drafting cannot skip a draft step")
     if len(widths) <= 1:
         return
 
-    mapping = config.mapping
     blocks = getattr(cfg, "mtp_layers_block_type", None) or ()
     pattern = getattr(cfg, "mtp_hybrid_override_pattern", None) or ""
-    uses_moe = "moe" in blocks or "E" in pattern
     uses_kv = "attention" in blocks or "*" in pattern
-    if (mapping.enable_attention_dp and mapping.tp_size > 1 and
-        (mapping.enable_lm_head_tp_in_adp or
-         (uses_moe and (mapping.moe_ep_size > 1 or mapping.moe_tp_size > 1)))):
-        raise ValueError(
-            "Ultra MTP draft collectives require a fixed width across attention DP ranks"
-        )
-    if not spec.is_linear_tree:
+    if tree:
         raise ValueError("Ultra MTP tree drafting requires a fixed width")
     if len(scheduled) <= 1:
         # A permanent acceptance-gate cutoff cannot resume a skipped head.
@@ -976,7 +1037,8 @@ class _PeerLoadError(RuntimeError):
     """All ranks have already exchanged this failure. Do not report it twice."""
 
 
-def _agree_on_load(mapping: Mapping, error: Exception | None = None) -> None:
+def _agree_on_load(mapping: Mapping,
+                   error: BaseException | None = None) -> None:
     """Stop every rank before the next collective if a local load failed."""
     from ..distributed.communicator import Distributed
 
@@ -1040,6 +1102,18 @@ def _load_checkpoint_into_model(
     load_weights_kwargs.update(extra_load_weights_kwargs or {})
     key_prefixes = load_weights_kwargs.get("key_prefixes")
 
+    if (isinstance(checkpoint_loader, HfCheckpointLoader) and getattr(
+            type(model), "finalize_collective_load", None) is not None):
+        # Agree after each mapper is ready. A peer may have failed during
+        # construction and be waiting in ModelLoader.load.
+        _agree_on_load(mapping)
+        if mapping.world_size > 1 and isinstance(
+                checkpoint_loader.weight_loader, HfWeightLoader):
+            # Native prefetch uses node collectives even on cache hits. A
+            # local file error on a miss can occur before the first one.
+            # Apply the same cap to striped and MX fallback reads.
+            load_weights_kwargs["_allow_prefetch"] = False
+
     # If possible, use rank-striped read-ahead IO policy to faster reading:
     # - Must be HfCheckpointLoader, not its derived class
     # - weight_loader must be HfWeightLoader, not its derived class
@@ -1053,11 +1127,6 @@ def _load_checkpoint_into_model(
                 load_weights_kwargs.get("model"))):
         # read ahead, and copy the weights inside the weight loader's session
         weight_loader = checkpoint_loader.weight_loader
-        # A peer can fail before even reaching the read-ahead session (for
-        # example during allocation or mapper creation). The session itself
-        # coordinates failures only once every rank has entered it.
-        if getattr(type(model), "finalize_collective_load", None) is not None:
-            _agree_on_load(mapping)
         with weight_loader.open_weight_session(
                 checkpoint_dir, **load_weights_kwargs) as weights:
             _copy_weights_into_model(
@@ -1505,6 +1574,7 @@ class ModelLoader:
             update_spec_config_from_model_config(llm_args.speculative_config,
                                                  config.pretrained_config,
                                                  preference_cls)
+            _apply_inferred_mtp_graph_sizes(llm_args)
 
         # Resolve "auto" sentinel values after model defaults are applied.
         _resolve_transceiver_runtime_auto(llm_args, preference_cls,
@@ -1633,7 +1703,7 @@ class ModelLoader:
                         checkpoint_dir, checkpoint_loader)
                 except _PeerLoadError:
                     raise
-                except Exception as error:
+                except BaseException as error:
                     if self._needs_load_agreement:
                         _agree_on_load(self.mapping, error)
                     raise
@@ -2128,7 +2198,7 @@ class ModelLoader:
             update_spec_config_from_model_config(self.spec_config,
                                                  config.pretrained_config)
 
-        _validate_ultra_mtp_schedule(config, self.llm_args, self.max_num_tokens)
+        _validate_mtp_schedule(config, self.llm_args, self.max_num_tokens)
 
         # Store nvfp4 config in extra_attrs for Linear layer access
         config.extra_attrs[

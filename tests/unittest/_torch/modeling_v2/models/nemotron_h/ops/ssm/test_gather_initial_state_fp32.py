@@ -97,6 +97,8 @@ def test_initial_state_cells(cell, certifying):  # noqa: F811
 
 
 def test_dirty_recycled_slot_and_changed_graph_metadata(certifying):  # noqa: F811
+    # Certification reads device metadata on the host. Only capture the kernel call.
+    capture_call = op.__call__
     certifying(op)
     pool = _pool(DEP4_STATE_SHAPE, 5, torch.float16, "page")
     indices = _metadata((4, 0, 2), torch.int64, True)
@@ -105,7 +107,7 @@ def test_dirty_recycled_slot_and_changed_graph_metadata(certifying):  # noqa: F8
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = op(pool, indices, flags)
+        captured = capture_call(pool, indices, flags)
     for selected, initial in (((1, 3, 0), (0, 1, 1)), ((2, 2, 4), (1, 1, 0))):
         pool.add_(1.0)
         indices.copy_(torch.tensor(selected, device="cuda"))

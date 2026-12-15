@@ -549,6 +549,54 @@ def test_collective_native_fallback_failure_escapes_without_cleanup(
     close_node_communicator.assert_not_called()
 
 
+@pytest.mark.parametrize("interrupt", ["join", "free", "fallback_free"])
+def test_cleanup_interrupt_exchanges_status_before_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    active = mock.Mock()
+    active.Get_size.return_value = 2
+    active.allgather.side_effect = lambda value: [value, None]
+    node = mock.Mock()
+    node.Get_size.return_value = 2
+    if interrupt != "join":
+        node.Free.side_effect = KeyboardInterrupt("interrupted")
+
+    if interrupt == "fallback_free":
+        loader = _rank_striped_loader()
+        native = mock.Mock(return_value={})
+        monkeypatch.setattr(loader, "_load_weights_native", native)
+        with pytest.raises(RuntimeError, match="rank-striped fallback cleanup"):
+            loader._fallback_to_native(
+                "/unused",
+                Mapping(world_size=2, tp_size=2),
+                False,
+                "test",
+                active,
+                node,
+                _allow_prefetch=False,
+            )
+        assert native.call_args.kwargs["_allow_prefetch"] is False
+    else:
+        path = tmp_path / "weights"
+        path.write_bytes(b"1")
+        session = read_ahead.RankStripedReadAheadSession(
+            active, node, read_ahead.build_local_plan([(str(path), 1)], 0, 1), checkpoint_bytes=1
+        ).start()
+        if interrupt == "join":
+            monkeypatch.setattr(
+                session._thread, "join", mock.Mock(side_effect=KeyboardInterrupt("interrupted"))
+            )
+        with pytest.raises(RuntimeError, match="rank-striped cleanup"):
+            session.finish(None)
+
+    node.Free.assert_called_once()
+    assert active.allgather.call_args_list == [
+        mock.call(None),
+        mock.call(None),
+        mock.call("KeyboardInterrupt: interrupted"),
+    ]
+
+
 @pytest.mark.parametrize("requested_policy", ["auto", "rank_striped_read_ahead"])
 @pytest.mark.parametrize("partial,available", [(True, 1 << 40), (False, 0)])
 def test_ineligible_request_uses_exact_native_fallback(
@@ -1217,6 +1265,24 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
     success = success_loader.last_checkpoint_io_status.effective
     communicator.Barrier()
 
+    # Force a fallback with a real node communicator. A rank that cannot
+    # stat its shard must still reach the same error exchange as its peers.
+    capped_loader = _rank_striped_loader(partial_model_loading=True)
+    capped_error = None
+    try:
+        with mock.patch.object(
+            weight_loader.os.path,
+            "getsize",
+            side_effect=OSError("missing shard") if rank else os.path.getsize,
+        ):
+            with capped_loader.open_weight_session(
+                checkpoint_dir, mapping=mapping, _allow_prefetch=False
+            ):
+                pass
+    except RuntimeError as error:
+        capped_error = str(error)
+    communicator.Barrier()
+
     fallback_failure_loader = _rank_striped_loader()
     if rank == world_size - 1:
         original_native_load = fallback_failure_loader._load_weights_native
@@ -1318,6 +1384,7 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
     return {
         "rank": rank,
         "success": success,
+        "capped_error": capped_error,
         "sum": float(success_weights["model.norm.weight"].sum()),
         "fallback_failure_error": fallback_failure_error,
         "subgroup_effective": subgroup_effective,
@@ -1353,6 +1420,7 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     expected_sum = float(expected["model.norm.weight"].sum())
     assert {result["rank"] for result in results} == {0, 1}
     assert all(result["success"] == "rank_striped_read_ahead" for result in results)
+    assert all("missing shard" in result["capped_error"] for result in results)
     assert all(result["sum"] == expected_sum for result in results)
     assert all(
         "rank-local native fallback failure" in result["fallback_failure_error"]

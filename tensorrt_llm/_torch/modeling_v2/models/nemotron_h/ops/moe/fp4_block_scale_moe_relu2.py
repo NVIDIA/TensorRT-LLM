@@ -22,14 +22,15 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
     fp4_block_scale_moe_runner,
     quantize_nvfp4,
 )
+from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 #: `act_type` for Relu2, `relu(x) ** 2`, in the trtllm-gen runner's enum: element-wise, so FC1
 #: is the up projection alone, I rows per expert.
-ACT_TYPE_RELU2 = 1
+ACT_TYPE_RELU2 = ActType_TrtllmGen.Relu2
 
 #: The trtllm-gen activations whose FC1 is a gated pair: SwiGlu (0) and SiTu (3). Relu2 (1)
 #: and Silu (2) are element-wise.
-_GATED_ACT_TYPES = frozenset({0, 3})
+_GATED_ACT_TYPES = frozenset({ActType_TrtllmGen.SwiGlu, ActType_TrtllmGen.SiTu})
 
 #: One expert stack as the reference takes it: `(codes[E, M, K], scales[E, M, K/16])`,
 #: unshuffled and unswizzled, with each expert's fp32 `weight_scale_2` as a third element.

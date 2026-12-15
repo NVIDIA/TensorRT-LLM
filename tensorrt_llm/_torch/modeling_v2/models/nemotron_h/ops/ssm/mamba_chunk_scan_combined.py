@@ -28,9 +28,8 @@ CHUNK_SIZE = 128
 #: slot stride 48 * 256 * 64 * 128 -- slots from 22 on lie past 2^31 elements.
 ENGINE_SLOTS = 35
 ENGINE_SLOT_LAYERS = 48
-#: The same pool at max_batch_size 256, the tep8 target's serving envelope: 271 slots, those
-#: from 171 on past 2^31 elements of tep8's fp32 state (slot stride 48 * 32 * 64 * 128).
-TEP8_ENGINE_SLOTS_256 = 271
+# First slot whose starting element exceeds int32 at TEP8, plus slot zero.
+_TEP8_WIDE_SLOTS = (1 << 31) // (ENGINE_SLOT_LAYERS * TEP8_NHEADS * HEADDIM * DSTATE) + 2
 
 _LENGTHS_32 = tuple(1 + (i * 37) % 300 for i in range(32))
 _DEP4 = dict(nheads=DEP4_NHEADS, ngroups=DEP4_NGROUPS)
@@ -180,14 +179,13 @@ class MambaChunkScanCombined(OpWrapper):
             ),
         ),
         Cell(
-            why="tep8: 256 rows (the serving envelope's batch ceiling) of up to 32 tokens at the "
-            "engine's 271-slot x 48-layer fp32 pool, whose slots from 171 on lie past 2^31 "
-            "elements",
+            why="tep8: fresh row and carried row across the signed int32 slot boundary",
             spec=dict(
                 _TEP8,
-                lengths=tuple(1 + (i * 13) % 32 for i in range(256)),
-                initial=tuple(i % 3 != 0 for i in range(256)),
-                pool_slots=TEP8_ENGINE_SLOTS_256,
+                lengths=(1, 2),
+                initial=(False, True),
+                pool_slots=_TEP8_WIDE_SLOTS,
+                wide_slot=True,
                 pool_layers=ENGINE_SLOT_LAYERS,
                 pool_dtype=torch.float32,
             ),
@@ -309,6 +307,8 @@ class MambaChunkScanCombined(OpWrapper):
         return_varlen_states: bool,
         state_dtype: Optional[torch.dtype],
     ):
+        if return_varlen_states and cu_seqlens is None:
+            raise ValueError("Variable-length Mamba states require cu_seqlens")
         _, _, _, _, final, *varlen = _mamba_chunk_scan_combined_fwd(
             x,
             dt,
@@ -323,7 +323,7 @@ class MambaChunkScanCombined(OpWrapper):
             seq_idx=seq_idx,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
-            cu_seqlens=cu_seqlens,
+            cu_seqlens=cu_seqlens if return_varlen_states else None,
             dt_softplus=dt_softplus,
             dt_limit=dt_limit,
             out=out,

@@ -107,19 +107,48 @@ def test_relu2_static_fp8_cells(cell, certifying):  # noqa: F811
             assert torch.equal(actual[0, 13:15].float(), torch.full((2,), 448.0, device="cuda"))
 
 
+@pytest.mark.parametrize("cell", static_quantize_e4m3_per_tensor.CELLS, ids=lambda cell: cell.why)
+def test_static_fp8_cells(cell, certifying):  # noqa: F811
+    """Exercise signed activations before ReLU, including all non-NaN BF16 codes."""
+    quantize = static_quantize_e4m3_per_tensor
+    certifying(quantize)
+    spec = cell.spec
+    if spec["source"] == "all_bf16":
+        values = _all_bf16().reshape(1, -1)
+        scales = spec["scales"]
+    else:
+        rows, cols = spec["shape"]
+        generator = torch.Generator(device="cuda").manual_seed(8128 + rows)
+        offset = int(spec["misaligned"])
+        storage = torch.randn(
+            rows * cols + offset, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        values = storage[offset:].view(rows, cols)
+        if spec["source"] == "relu2":
+            values.relu_().square_()
+        scales = (spec["scale"],)
+    for value in scales:
+        scale = torch.tensor([value], dtype=torch.float32, device="cuda")
+        _compare(quantize(values, scale), quantize.reference(values, scale))
+
+
 def test_graph_replay_reads_new_input_and_device_scale(certifying):  # noqa: F811
-    certifying(op)
+    quantize = static_quantize_e4m3_per_tensor
+    certifying(op, quantize)
     values = _inputs(60, "mixed")
     scales = torch.tensor([6.035714149475098], device="cuda", dtype=torch.float32)
     _compare(op(values, scales), op.reference(values, scales))
+    _compare(quantize(values, scales), quantize.reference(values, scales))
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = op(values, scales)
+        signed = quantize(values, scales)
     for multiplier, scale in ((2.0, 0.004359654150903225), (-0.5, 1.8214285373687744)):
         values.copy_(_inputs(60, "mixed") * multiplier)
         scales.fill_(scale)
         graph.replay()
+        _compare(signed, quantize.reference(values, scales))
         _compare(captured, op.reference(values, scales))
         _compare(captured, static_quantize_e4m3_per_tensor(values.relu().square(), scales))
     values.zero_()

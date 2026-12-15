@@ -412,6 +412,7 @@ def test_unqualified_model_keeps_rdma_unavailable(monkeypatch):
     )
     loader, _, _ = _loader(mx_server_url="mx:8001")
     kwargs = _load_kwargs(
+        _allow_prefetch=False,
         allow_post_transform_weights=False,
         prepare_post_transform_receiver=None,
     )
@@ -419,6 +420,7 @@ def test_unqualified_model_keeps_rdma_unavailable(monkeypatch):
     loader.load_weights("checkpoint", **kwargs)
 
     assert instances[0].kwargs["p2p_enabled"] is False
+    assert instances[0].kwargs["native_loader_kwargs"]["_allow_prefetch"] is False
     assert not loader.is_weights_preloaded()
     assert not loader.is_post_transform_weights_preloaded()
 

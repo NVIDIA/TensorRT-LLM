@@ -25,8 +25,6 @@ from . import weights as _weights
 # never runs. The autotuner's warm-up still builds a dummy routing of this family
 # (DeepSeekV3), which is why n_group / topk_group / routed_scaling_factor are numbers.
 _ROUTING_DEEPSEEK_V3 = 2
-# The runner reads the activation block scales as a linear buffer, not 128x4.
-_SF_LINEAR = False
 # An empty slot in the recurrent-state pools (padding rows of a captured batch).
 _PAD_SLOT_ID = -1
 
@@ -123,7 +121,11 @@ def _compact_routed_experts(
     )
     latent = cublas_mm(x, layer.fc1_lat)
     quantized, scales = fp4_quantize(
-        latent, layer.x_global_scale, _weights.SF_BLOCK, False, _SF_LINEAR
+        latent,
+        layer.x_global_scale,
+        _weights.SF_BLOCK,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=False,
     )
     payloads = [
         quantized.view(torch.uint8),
@@ -147,10 +149,53 @@ def _compact_routed_experts(
     return partial
 
 
+def _gen_experts(
+    layer: _Moe,
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    dims,
+) -> torch.Tensor:
+    """Run the rank-local experts with TRTLLM-Gen shuffled weights."""
+    return fp4_block_scale_moe_relu2(
+        routing_logits=None,
+        routing_bias=None,
+        hidden_states=quantized,
+        hidden_states_scale=scales.view(torch.float8_e4m3fn),
+        gemm1_weights=layer.fc1_w,
+        gemm1_weights_scale=layer.fc1_s,
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=layer.fc2_w,
+        gemm2_weights_scale=layer.fc2_s,
+        gemm2_bias=None,
+        output1_scale_scalar=layer.out1_scale,
+        output1_scale_gate_scalar=layer.out1_gate_scale,
+        output2_scale_scalar=layer.out2_scale,
+        num_experts=dims.num_experts,
+        top_k=dims.top_k,
+        n_group=1,
+        topk_group=1,
+        intermediate_size=dims.moe_inter,
+        local_expert_offset=dims.expert_offset,
+        local_num_experts=dims.local_experts,
+        routed_scaling_factor=dims.routed_scale,
+        routing_method_type=_ROUTING_DEEPSEEK_V3,
+        do_finalize=True,
+        act_type=ACT_TYPE_RELU2,
+        topk_weights=topk_weights.to(torch.bfloat16),
+        topk_ids=topk_ids.to(torch.int32),
+    )[0]
+
+
 def _routed_experts(
     layer: _Moe, x: torch.Tensor, dims, backend: str, *, token_cap: int = 8192
 ) -> torch.Tensor:
     """Run the local EP window over gathered rows in bounded workspace chunks."""
+    experts = _cute_dsl_experts if backend == "CUTEDSL" else _gen_experts
     pieces = []
     for chunk in x.split(token_cap):
         logits = cublas_mm(chunk, layer.gate, out_dtype=torch.float32)
@@ -159,43 +204,13 @@ def _routed_experts(
         )
         latent = cublas_mm(chunk, layer.fc1_lat)
         quantized, scales = fp4_quantize(
-            latent, layer.x_global_scale, _weights.SF_BLOCK, False, _SF_LINEAR
+            latent,
+            layer.x_global_scale,
+            _weights.SF_BLOCK,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=False,
         )
-        if backend == "CUTEDSL":
-            pieces.append(_cute_dsl_experts(layer, quantized, scales, topk_ids, topk_weights, dims))
-            continue
-        routed = fp4_block_scale_moe_relu2(
-            routing_logits=None,
-            routing_bias=None,
-            hidden_states=quantized,
-            hidden_states_scale=scales.view(torch.float8_e4m3fn),
-            gemm1_weights=layer.fc1_w,
-            gemm1_weights_scale=layer.fc1_s,
-            gemm1_bias=None,
-            gemm1_alpha=None,
-            gemm1_beta=None,
-            gemm1_clamp_limit=None,
-            gemm2_weights=layer.fc2_w,
-            gemm2_weights_scale=layer.fc2_s,
-            gemm2_bias=None,
-            output1_scale_scalar=layer.out1_scale,
-            output1_scale_gate_scalar=layer.out1_gate_scale,
-            output2_scale_scalar=layer.out2_scale,
-            num_experts=dims.num_experts,
-            top_k=dims.top_k,
-            n_group=1,
-            topk_group=1,
-            intermediate_size=dims.moe_inter,
-            local_expert_offset=dims.expert_offset,
-            local_num_experts=dims.local_experts,
-            routed_scaling_factor=dims.routed_scale,
-            routing_method_type=_ROUTING_DEEPSEEK_V3,
-            do_finalize=True,
-            act_type=ACT_TYPE_RELU2,
-            topk_weights=topk_weights.to(torch.bfloat16),
-            topk_ids=topk_ids.to(torch.int32),
-        )[0]
-        pieces.append(routed)
+        pieces.append(experts(layer, quantized, scales, topk_ids, topk_weights, dims))
     return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
 
 

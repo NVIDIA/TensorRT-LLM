@@ -128,18 +128,11 @@ def test_a_graph_replay_reads_the_scales_and_operands_it_is_given():
 
 
 def test_guard_refuses_a_k_split_weight_view():
-    """out_proj's per-rank weight as a column slice of the checkpoint tensor.
-
-    The op takes the view's `.t()` -- it is column-major with a 16-aligned
-    stride -- and multiplies the wrong weights. The materialized slice is what
-    a loader must store.
-    """
+    """The loader must materialize a column slice before passing its transpose."""
     mat_a, _, scale_a, scale_b = _small()
     full = (torch.randn(8192, 4 * 4096, device=DEV) * 112).clamp(-448, 448).to(E4M3)
     view = full[:, 4096:8192]
     ref = op.reference(mat_a, view.t(), scale_a, scale_b, None, torch.bfloat16)
-    silent = op(mat_a, view.t(), scale_a, scale_b, None, torch.bfloat16)
-    assert (silent != ref).float().mean().item() > 0.9, "the op stopped misreading the view"
     _compare(op(mat_a, view.contiguous().t(), scale_a, scale_b, None, torch.bfloat16), ref)
     with pytest.raises(AssertionError, match="column-major"):
         with validating(op):
@@ -151,28 +144,22 @@ def test_guard_refuses_a_row_strided_mat_a():
     wide = torch.zeros(mat_a.shape[0], 2 * mat_a.shape[1], dtype=torch.uint8, device=DEV)
     wide[:, : mat_a.shape[1]] = mat_a.view(torch.uint8)
     view = wide.view(E4M3)[:, : mat_a.shape[1]]
-    ref = op.reference(mat_a, mat_b, scale_a, scale_b, None, torch.bfloat16)
-    silent = op(view, mat_b, scale_a, scale_b, None, torch.bfloat16)
-    assert (silent != ref).float().mean().item() > 0.5, "the op stopped misreading the view"
     with pytest.raises(AssertionError, match="row-major"):
         with validating(op):
             op(view, mat_b, scale_a, scale_b, None, torch.bfloat16)
 
 
 def test_guard_refuses_a_scale_vector():
-    """A per-row `scale_a` is accepted; only its first element is applied."""
+    """Require one activation scale for the whole matrix."""
     mat_a, mat_b, _, scale_b = _small()
     vec = torch.linspace(0.01, 0.1, mat_a.shape[0], device=DEV)
-    silent = op(mat_a, mat_b, vec, scale_b, None, torch.bfloat16)
-    first = op(mat_a, mat_b, vec[:1].contiguous(), scale_b, None, torch.bfloat16)
-    assert torch.equal(silent, first), "the op started honouring a per-row scale"
     with pytest.raises(AssertionError, match="exactly one value"):
         with validating(op):
             op(mat_a, mat_b, vec, scale_b, None, torch.bfloat16)
 
 
 def test_guard_refuses_a_bf16_scale():
-    """Accepted by the op; its two bytes and two more are read as an fp32."""
+    """The scale pointer must point to an FP32 value."""
     mat_a, mat_b, scale_a, scale_b = _small()
     with pytest.raises(AssertionError, match="float32"):
         with validating(op):

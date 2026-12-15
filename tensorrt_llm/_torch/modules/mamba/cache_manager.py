@@ -697,6 +697,12 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         pool_args.setdefault("conv_state_layout", "x_b_c")
         super().__init__(**pool_args)
 
+    @property
+    @override
+    def is_context_only_cache(self) -> bool:
+        """Every rank of a context worker omits generation-only Mamba buffers."""
+        return self._context_only
+
     @override
     def _initialize_spec_state(self) -> Mamba2State | ReplayHistory:
         if self._requested_replay is not None:
