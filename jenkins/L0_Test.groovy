@@ -6855,7 +6855,7 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
 }
 
 
-def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, boolean kitmakerDryRun)
+def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, boolean kitmakerDryRun, boolean boltConsume)
 {
     def expectedVersion = (versionOverride ?: "").trim()
     def kitmakerWheelUrls = []
@@ -6877,6 +6877,7 @@ def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, bo
             def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
             def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
             def wheelArtifact = "${wheelDir}/${wheelName}"
+            checkPublishedWheelBolt(pipeline, wheelArtifact, boltConsume)
 
             if (needRepack) {
                 def workDir = "${pwd(tmp: true)}/dlfw-repack-${UUID.randomUUID().toString()}"
@@ -7996,12 +7997,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }]}
 
     def wheelReleaseArch = env.targetArch == AARCH64_TRIPLE ? "arm64" : "amd64"
+    def wheelReleaseBoltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true" &&
+        (boltTriples ? env.targetArch in boltTriples : env.targetArch == AARCH64_TRIPLE)
     def wheelReleaseSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "package", wheelReleaseArch)
     def wheelReleaseJobs = [
         (wheelReleaseStageName): [wheelReleaseSpec, { attemptTag, isFinalAttempt, retryContext = null ->
             stage("[${wheelReleaseStageName}] Run") {
                 cacheErrorAndUploadResult(pipeline, wheelReleaseStageName, {
-                    runWheelRelease(pipeline, sanityCheckConfigs, versionOverride, testFilter[(IS_POST_MERGE)] ?: false)
+                    runWheelRelease(pipeline, sanityCheckConfigs, versionOverride, testFilter[(IS_POST_MERGE)] ?: false, wheelReleaseBoltConsume)
                 }, {}, true, attemptTag, isFinalAttempt, retryContext)
             }
         }],
