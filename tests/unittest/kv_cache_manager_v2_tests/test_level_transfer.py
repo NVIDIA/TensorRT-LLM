@@ -215,12 +215,129 @@ def test_marked_pages_go_to_alternate_eviction_target() -> None:
         second.close()
         second = None
         assert first.resume(stream.cuda_stream)
+        assert first.set_block_eviction_target([0, 3], None) == 2
+        assert (
+            _introspection.get_page_info_detailed(first, 0)["pressure_target"].tolist() == [-1] * 4
+        )
         first.close()
         first = None
-        assert manager.set_matched_reuse_eviction_target(ReuseScope(), prompt, None) == 2
-        assert _tree(manager, prompt, detailed=True)[1]["pressure_target"].tolist() == [-1] * 4
     finally:
         _close(manager, first, second)
+
+
+def test_partial_page_auto_routes_to_recoverable_host_hi() -> None:
+    """Case A: partial tail block auto-routes to recoverable host.hi without manual marking."""
+    gpu_lo, host_hi = 1, 2
+    tiers = [
+        GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[gpu_lo, host_hi]),
+        GpuCacheTierConfig(quota=8 * LOW_PAGE_BYTES, codec_index=0),
+        HostCacheTierConfig(quota=8 * PAGE_BYTES, restore=[0]),
+    ]
+    manager = _manager(tiers, enable_partial_match=True)
+    stream = torch.cuda.Stream()
+    first = second = reader = None
+    try:
+        # 2 full blocks + 1 partial tail block (2 tokens out of 4).
+        prompt = list(range(300, 300 + 2 * TOKENS_PER_BLOCK + 2))
+        first = manager.create_kv_cache(ReuseScope(), [])
+        assert first.resume(stream.cuda_stream) and first.resize(len(prompt), len(prompt))
+        first.commit(prompt)
+        first.stop_committing()
+        first.close()
+        first = None
+
+        # Force eviction out of level 0 by filling all 4 GPU slots.
+        second = manager.create_kv_cache(None, [])
+        assert second.resume(stream.cuda_stream) and second.resize(4 * TOKENS_PER_BLOCK)
+        # Full blocks [0, 1] went to gpu.lo; partial block [2] automatically routed to host.hi (NOT gpu.lo!).
+        _, tree_info = _tree(manager, prompt, detailed=True)
+        assert tree_info["level"].tolist() == [gpu_lo, gpu_lo, host_hi]
+        assert tree_info["full"].tolist() == [True, True, False]
+        second.close()
+        second = None
+
+        # Follow-up turn reuses full blocks in gpu.lo and copies/extends the partial tail in level 0.
+        extended = prompt + [999, 1000]
+        reader = manager.create_kv_cache(ReuseScope(), extended)
+        assert reader.num_committed_tokens == len(prompt)
+        assert reader.resume(stream.cuda_stream) and reader.resize(len(extended), len(extended))
+        assert reader.get_page_info(0)["level"].tolist() == [gpu_lo, gpu_lo, 0]
+    finally:
+        _close(manager, first, second, reader)
+
+
+def test_partial_page_never_quantizes_into_unrecoverable_gpu_lo() -> None:
+    """Case B: partial committed page never quantizes into unrecoverable gpu.lo."""
+    tiers = [
+        GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[1]),
+        GpuCacheTierConfig(quota=8 * LOW_PAGE_BYTES, codec_index=0),
+    ]
+    manager = _manager(tiers, enable_partial_match=True)
+    stream = torch.cuda.Stream()
+    first = second = reader = None
+    try:
+        prompt = list(range(400, 400 + 2 * TOKENS_PER_BLOCK + 2))
+        first = manager.create_kv_cache(ReuseScope(), [])
+        assert first.resume(stream.cuda_stream) and first.resize(len(prompt), len(prompt))
+        first.commit(prompt)
+        first.stop_committing()
+        # Keep held (suspended) first: partial block must stay resident at level 0, never evicted to gpu.lo.
+        first.suspend()
+        second = manager.create_kv_cache(None, [])
+        assert second.resume(stream.cuda_stream) and second.resize(3 * TOKENS_PER_BLOCK)
+        assert first.get_page_info(0)["level"].tolist() == [1, 1, 0]
+        second.close()
+        second = None
+
+        # Close first (DROPPABLE) and fill all 4 level-0 slots: partial page drops instead of entering gpu.lo.
+        first.close()
+        first = None
+        second = manager.create_kv_cache(None, [])
+        assert second.resume(stream.cuda_stream) and second.resize(4 * TOKENS_PER_BLOCK)
+        second.close()
+        second = None
+
+        reader = manager.create_kv_cache(ReuseScope(), prompt)
+        # Only the 2 full blocks remain reusable at gpu.lo; the dropped partial tail is recomputed cleanly.
+        assert reader.num_committed_tokens == 2 * TOKENS_PER_BLOCK
+        assert reader.resume(stream.cuda_stream) and reader.resize(len(prompt), len(prompt))
+        assert reader.get_page_info(0)["level"].tolist() == [1, 1, 0]
+    finally:
+        _close(manager, first, second, reader)
+
+
+def test_partial_page_standard_cold_page_roundtrips_via_host_lo() -> None:
+    """Case C: standard cold_page evicts partial block to host.lo and restores it to level 0."""
+    tiers = [
+        GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[1]),
+        HostCacheTierConfig(quota=8 * LOW_PAGE_BYTES, codec_index=0, restore=[0]),
+    ]
+    manager = _manager(tiers, enable_partial_match=True)
+    stream = torch.cuda.Stream()
+    first = second = reader = None
+    try:
+        prompt = list(range(500, 500 + 2 * TOKENS_PER_BLOCK + 2))
+        first = manager.create_kv_cache(ReuseScope(), [])
+        assert first.resume(stream.cuda_stream) and first.resize(len(prompt), len(prompt))
+        first.commit(prompt)
+        first.stop_committing()
+        first.close()
+        first = None
+
+        second = manager.create_kv_cache(None, [])
+        assert second.resume(stream.cuda_stream) and second.resize(4 * TOKENS_PER_BLOCK)
+        _, tree_info = _tree(manager, prompt, detailed=True)
+        assert tree_info["level"].tolist() == [1, 1, 1]
+        second.close()
+        second = None
+
+        extended = prompt + [777, 778]
+        reader = manager.create_kv_cache(ReuseScope(), extended)
+        assert reader.num_committed_tokens == len(prompt)
+        assert reader.resume(stream.cuda_stream) and reader.resize(len(extended), len(extended))
+        assert reader.get_page_info(0)["level"].tolist() == [0, 0, 0]
+    finally:
+        _close(manager, first, second, reader)
 
 
 def test_incoming_pages_reserved_and_beam_expansion_refused() -> None:

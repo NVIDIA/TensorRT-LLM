@@ -2033,16 +2033,6 @@ class KVCacheManager:
         """Move named full committed blocks to ``dst_level``. Returns per-request ``(moved_blocks, retry)``."""
         ...
 
-    def set_matched_reuse_eviction_target(
-        self,
-        reuse_scope: ReuseScope,
-        input_tokens: Any,
-        target_level: CacheLevel | None,
-        layer_group_ids: list[LayerGroupId] | None = None,
-    ) -> int:
-        """Override the eviction target level for matched prefix-reuse pages. Returns changed page count."""
-        ...
-
     def sparse_index_table_specs(self) -> list[IndexTableSpec]:
         """The index table specs every sparse life cycle needs, one per (layer, pool) run.
 

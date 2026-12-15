@@ -428,9 +428,6 @@ public:
     std::vector<int> getLevelPageIndices(
         CacheLevel level, LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
 
-    //! Convenience wrapper returning getLevelPageIndices() for the first compressed GPU level, or all kBadPageIndex
-    //! when none is configured.
-
     //! Moves the requested blocks of `caches` to `dstLevel` along a declared transfer route.
     //!
     //! Each cache must be ACTIVE (between steps) or SUSPENDED and not seated in a Batch. `blocks[i]` lists strictly
@@ -762,10 +759,6 @@ private:
     friend class KvCacheIntrospection;
     friend class Batch;
 
-    //! transferBlocks() under the manager's exclusive lock.
-    static std::vector<BlockTransferResult> _transferBlocks(std::vector<KvCache*> const& caches,
-        std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
-        std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction);
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
 

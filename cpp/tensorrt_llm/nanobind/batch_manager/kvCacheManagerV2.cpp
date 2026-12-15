@@ -4247,25 +4247,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("kv_caches"), nb::arg("blocks"), nb::arg("dst_level"),
             "Move the named full committed blocks to dst_level along declared transfer routes. "
             "Returns per-request (moved_block_ordinals, retry_needed).")
-        .def(
-            "set_matched_reuse_eviction_target",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
-                std::optional<int> level, std::optional<std::vector<int>> layerGroupIds)
-            {
-                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
-                auto const layerGroups = toLayerGroupIds(layerGroupIds);
-                return withTokens(inputTokens,
-                    [&](kv::TokenSpan view, bool knownNoDigest)
-                    {
-                        nb::gil_scoped_release release;
-                        return self->setMatchedReuseEvictionTarget(reuseScope, view,
-                            level.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*level}} : std::nullopt,
-                            layerGroups, knownNoDigest);
-                    });
-            },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target_level").none(),
-            nb::arg("layer_group_ids").none() = std::nullopt,
-            "Override the eviction target level for matched prefix-reuse pages. Returns the number of pages changed.")
         .def("sparse_index_table_specs", &kv::KvCacheManager::sparseIndexTableSpecs,
             "The index table specs every sparse life cycle needs, one per (layer, pool) run.\n\n"
             "A Batch still has to be given these: it refuses a sparse buffer it was told nothing about, "

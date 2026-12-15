@@ -161,7 +161,7 @@ public:
     // entry (f - 1) provides the codec for CacheFormat f.
     explicit KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink = nullptr,
         std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec = nullptr);
-    KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
+    explicit KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
         std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs);
     ~KvCacheManager();
 
@@ -243,11 +243,6 @@ public:
 
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
-
-    //! Overrides the eviction target for matched prefix-reuse pages (like KvCache::setBlockEvictionTarget).
-    int setMatchedReuseEvictionTarget(ReuseScope reuseScope, TokenSpan inputTokens,
-        std::optional<CacheLevel> targetLevel, std::vector<LayerGroupId> const& layerGroups = {},
-        bool knownNoDigest = false);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).

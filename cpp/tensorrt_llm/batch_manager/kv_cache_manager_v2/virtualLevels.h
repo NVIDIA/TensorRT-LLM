@@ -42,18 +42,6 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
-//! Wrap a nullable single codec pointer into the multi-codec vector accepted by KvCacheManager / StorageManager.
-template <typename Codec>
-[[nodiscard]] inline std::vector<std::unique_ptr<Codec>> wrapSingleCodec(std::unique_ptr<Codec> codec)
-{
-    std::vector<std::unique_ptr<Codec>> codecs;
-    if (codec != nullptr)
-    {
-        codecs.push_back(std::move(codec));
-    }
-    return codecs;
-}
-
 //! Internal view of per-tier multi-level attributes extracted from CacheTierConfig.
 struct TierLevelSpec
 {
@@ -101,8 +89,6 @@ struct CompiledTransition
 
     bool operator==(CompiledTransition const&) const = default;
 };
-
-using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
 
 [[nodiscard]] inline bool hasExplicitLevelSpecs(std::vector<TierLevelSpec> const& specs) noexcept
 {
@@ -212,7 +198,6 @@ public:
         }
 
         mEntries.assign(count * count, CompiledTransition{});
-        mPressureSuccessors = LevelSuccessors(mNumLevels, std::nullopt);
         mPressureTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
         mReturnTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
 
@@ -259,12 +244,8 @@ public:
     [[nodiscard]] std::optional<CacheLevel> pressureSuccessor(CacheLevel src) const
     {
         checkLevel(src);
-        return mPressureSuccessors[src];
-    }
-
-    [[nodiscard]] LevelSuccessors const& pressureSuccessors() const noexcept
-    {
-        return mPressureSuccessors;
+        auto const& targets = mPressureTargets[src];
+        return targets.empty() ? std::nullopt : std::optional<CacheLevel>{targets.front()};
     }
 
     [[nodiscard]] bool pressureMay(CacheLevel src, CacheLevel dst) const
@@ -304,7 +285,7 @@ public:
     [[nodiscard]] std::vector<CacheLevel> chainOf(CacheLevel level) const
     {
         std::vector<CacheLevel> chain;
-        for (auto next = pressureSuccessor(level); next.has_value(); next = mPressureSuccessors[*next])
+        for (auto next = pressureSuccessor(level); next.has_value(); next = pressureSuccessor(*next))
         {
             chain.push_back(*next);
         }
@@ -381,10 +362,6 @@ private:
                 {
                     mEntries[index(src, dst)].allowEvict = true;
                     mPressureTargets[src].push_back(dst);
-                    if (!mPressureSuccessors[src].has_value())
-                    {
-                        mPressureSuccessors[src] = dst;
-                    }
                 });
             registerEdges(s, cfg.transfer, "transfer", /*deeperOnly=*/false,
                 [&](CacheLevel src, CacheLevel dst) { mEntries[index(src, dst)].allowTransfer = true; });
@@ -404,7 +381,6 @@ private:
             if (src + 1 < mNumLevels)
             {
                 CacheLevel const next = src + 1;
-                mPressureSuccessors[src] = next;
                 mPressureTargets[src].push_back(next);
                 mEntries[index(src, next)].allowEvict = true;
                 if (src == kHotLevel && mFormats[next] != kNativeFormat)
@@ -470,10 +446,10 @@ private:
                     + " has no restore destination: its pages could never be read again");
             }
         }
-        if (auto first = mPressureSuccessors[kHotLevel];
+        if (auto first = pressureSuccessor(kHotLevel);
             first.has_value() && mFormats[*first] != kNativeFormat && !mReadInPlace[*first])
         {
-            for (auto level = first; level.has_value(); level = mPressureSuccessors[*level])
+            for (auto level = first; level.has_value(); level = pressureSuccessor(*level))
             {
                 if (!mEntries[index(*level, kHotLevel)].allowRestore)
                 {
@@ -524,7 +500,6 @@ private:
     TypedVec<CacheLevel, bool> mReadInPlace;
     std::vector<CacheLevel> mReadInPlaceList;
     std::vector<CompiledTransition> mEntries; // row-major: [src][dst]
-    LevelSuccessors mPressureSuccessors;
     TypedVec<CacheLevel, std::vector<CacheLevel>> mReturnTargets;
     TypedVec<CacheLevel, std::vector<CacheLevel>> mPressureTargets;
 };
