@@ -21,11 +21,11 @@ implementation.
 | Attention | TRTLLM backend; 512-token sliding attention and full attention according to the checkpoint's layer schedule |
 | KV cache | BF16 by default; opt-in FP8 E4M3 for target and drafter with explicit per-layer scales; native `KVCacheManagerV2`, full-block prefix reuse |
 | Generation | Native `TorchSampler` for ordinary decoding; native DFlash worker and speculative sampler for optional DFlash2 greedy decoding |
-| Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
+| Execution | Eager or decode CUDA graphs with overlap. Chunked prefill is enabled. |
 | Serving | One aggregated `trtllm-serve` server with streaming and non-streaming text |
 
-The expert provider currently dispatches selected experts in a host-driven loop.
-Expert dispatch and rank agreement synchronize with the host. The GEMMs use native NVFP4 kernels.
+The graph-enabled recipe keeps expert routing and NVFP4 dispatch on the GPU.
+It requires grouped expert kernels so capture never falls back to host dispatch.
 
 ## Launch and request
 
@@ -107,15 +107,15 @@ shares the target's embedding and vocabulary head. The drafter's five KV layers
 are placed in the target's `KVCacheManagerV2` after the target's 52 layers, so one
 KV-cache capacity holds both models' context. Seven proposals per step (eight
 target verification rows) is the only draft length the target serves; selection
-refuses other draft lengths, schedules, rejection sampling and the overlap
-scheduler.
+refuses other draft lengths, schedules and rejection sampling.
 
 FP8 draft attention reads scaled KV from the shared manager's pages using
 the TRTLLM backend. Target verification also uses TRTLLM attention. Accepted proposals must match the target's greedy choice
 on the verification logits; independent ordinary and speculative runs can still
 diverge at near ties when GEMM/collective shapes change.
 
-CUDA graphs and overlap scheduling are disabled by this target. The bounded eager
+The `beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml` recipe enables decode CUDA graphs and
+overlap. Capture uses batch sizes 1, 2, 4, 8, 16, 32 and 64. Context batches run eagerly. The bounded eager
 timing measurements are not a production throughput claim.
 
 ## Optional FP8 KV cache
@@ -221,5 +221,5 @@ manual-only and must not be registered in L0, nightly or long-running CI.
   live in the test tree alongside their generated-input tests.
 
 Other GPU architectures, parallel layouts, other speculative modes,
-CUDA graphs, overlap scheduling and tool calling are not
+and tool calling are not
 qualified by this implementation.

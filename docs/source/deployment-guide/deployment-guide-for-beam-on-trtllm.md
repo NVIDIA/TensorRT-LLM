@@ -15,7 +15,10 @@ The recipe adds the DFlash2 drafter for speculative decoding and stores the targ
 drafter's KV caches as FP8 with an explicit per-layer scale table. The server provides streaming and
 non-streaming text chat completions through the native OpenAI-compatible server.
 
-Execution is eager. The host dispatches tokens to the selected experts.
+The eager recipe provides a baseline. The `-go.yaml` recipe enables grouped GPU expert dispatch,
+decode CUDA graphs and DFlash2 overlap. At startup the executor captures eligible generation
+steps for batch sizes 1, 2, 4, 8, 16, 32 and 64. A batch can replay a padded graph if its draft
+cache is eligible. Steps that include context run eagerly.
 
 Tool calling is unsupported with `reasoning_parser: beam_harmony_text`.
 Chat Completions and Responses reject nonempty `tools` lists with HTTP 400 before
@@ -67,7 +70,7 @@ Run the following commands from the repository root on each worker.
 | Speculative decoding | DFlash2 drafter (`decoding_type: DFlash`), seven proposals per step (eight verification rows), TRTLLM draft attention, strict greedy verification |
 | KV cache | One `KVCacheManagerV2` holding the target's 52 and the drafter's 5 KV layers, FP8 E4M3 with the explicit scale table; full-block prefix reuse enabled, partial-block reuse disabled |
 | Attention backend | TRTLLM |
-| Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
+| Execution | Eager or native decode CUDA graphs with overlap. Chunked prefill is enabled. |
 | Server | Native OpenAI-compatible server, one frontend, text-only |
 
 The recipes under `examples/configs/curated/` hold these settings:
@@ -75,6 +78,7 @@ The recipes under `examples/configs/curated/` hold these settings:
 | Recipe | Role |
 |---|---|
 | [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server |
+| [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode graphs and overlap |
 
 Set `max_num_tokens` to an integer from 1 through 8192; `null` is not supported.
 Paged-context attention (cache reuse, chunked prefill, or supported speculative decoding)
@@ -117,7 +121,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 
 ### Capacity and batching
 
-The aggregated recipe uses the following limits.
+Both recipes use the following limits.
 
 | Limit | Recipe value | Basis |
 |---|---|---|
@@ -154,6 +158,9 @@ The aggregated recipe uses the following limits.
 ## Aggregated serving
 
 ### Launch the server
+
+To enable decode CUDA graphs and overlap, use `beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`
+in place of the eager recipe in the command below.
 
 Run one `trtllm-serve` process with access to all four GPUs of the node; it starts the TP4
 workers. Copy the aggregated recipe and its adjacent scale JSON, then replace `<DRAFTER_CHECKPOINT>` in the YAML with the drafter
@@ -295,7 +302,7 @@ speculative decoding) does not qualify this configuration.
   sizes and between fresh and reused-cache execution or speculative and ordinary decoding
   because the target's own numerics differ
   across these execution shapes. Exact token parity across these modes is not established.
-- Tool calling, CUDA graphs, overlap scheduling, attention data parallelism,
+- Tool calling, attention data parallelism,
   other GPU architectures and other parallel layouts are not qualified by these recipes.
 
 The model's implementation and generated-input regression coverage are described in the
@@ -336,7 +343,7 @@ directory resumes) and `summary.json` (score, failures, timing and GPU memory).
 
 ## First-100 GSM8K regression
 
-The QA/LR functional list selects the first 100 GSM8K questions on one four-GB300 node,
+The QA/LR functional list uses the graph-enabled recipe and selects the first 100 GSM8K questions on one four-GB300 node,
 with a 45-minute timeout and a minimum score of 95/100. A completed reply with empty
 final content or no parseable number counts as an incorrect answer. A missing reply,
 execution error, timeout, or truncated reply fails the run regardless of score.
