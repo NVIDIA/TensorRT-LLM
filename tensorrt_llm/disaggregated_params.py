@@ -99,6 +99,14 @@ class DisaggregatedParams:
     prompt_embeds: Optional["PromptEmbeds"] = None
 
     def get_context_phase_params(self) -> tllme.ContextPhaseParams:
+        if (
+            isinstance(self.opaque_state, (bytes, bytearray, memoryview))
+            and memoryview(self.opaque_state)[:12].tobytes() == b"\x00TRTLLM_SH1\x00"
+        ):
+            raise ValueError(
+                "SignedHandoff-wrapped opaque_state is only valid for remote gRPC "
+                "disaggregated serving and cannot be passed to native ContextPhaseParams."
+            )
         # Prefer disagg_request_id over ctx_request_id
         request_id = (
             self.disagg_request_id if self.disagg_request_id is not None else self.ctx_request_id
