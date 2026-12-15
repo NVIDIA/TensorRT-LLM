@@ -645,6 +645,8 @@ def _mrope_engine_on_cpu(
         lambda engine, _: engine._initialize_decoder_runner(runner),
     )
     model = _cpu_mrope_model(monkeypatch, owner)
+    # The model loader copies the setting into the model's config, which the engine reads.
+    model.model_config.disable_mm_encoder = args.disable_mm_encoder
     engine = model_engine.ModelEngine(
         model_path="dummy", llm_args=args, mapping=model.model_config.mapping, model=model
     )
