@@ -181,7 +181,8 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
             // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
             // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
             TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
-                "AgentDesc::deserialize failed: region table region %zu declares a chunk size of %zu bytes (must be 0 or "
+                "AgentDesc::deserialize failed: region table region %zu declares a chunk size of %zu bytes (must be 0 "
+                "or "
                 "at least %zu)",
                 i, chunkSize, kMinRegionChunkBytes);
             TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
@@ -214,7 +215,8 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
                 if (is.fail())
                 {
                     TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
-                        "AgentDesc::deserialize: failed to read optional tail tag; DRAM coalescing disabled for this peer");
+                        "AgentDesc::deserialize: failed to read optional tail tag; DRAM coalescing disabled for this "
+                        "peer");
                 }
                 else if (tailTag != kDramRegionsTag)
                 {
@@ -234,7 +236,8 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
                     if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
                     {
                         TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
-                            "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
+                            "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM "
+                            "coalescing "
                             "disabled for this peer",
                             numDramRegions, remainingBytes());
                     }
@@ -248,7 +251,8 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
                             auto const baseAddr = su::deserialize<uintptr_t>(is);
                             auto const totalLen = su::deserialize<size_t>(is);
                             auto const chunkSize = su::deserialize<size_t>(is);
-                            if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
+                            if (is.fail() || chunkSize != 0
+                                || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
                             {
                                 TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
                                     "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
