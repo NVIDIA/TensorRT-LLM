@@ -377,10 +377,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         total_num_tokens=5,
         num_ctx_requests=1,
         remote_tail_modes=set(),
-        lists=SimpleNamespace(
-            multimodal_params_list=[object()] if multimodal else [],
-            prompt_embeds_src_rows=[],
-        ),
+        lists=HostLists(multimodal_params_list=[object()] if multimodal else []),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)
     incoming_flag = get_per_request_prefill_cuda_graph_flag()
@@ -399,6 +396,78 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         assert get_per_request_prefill_cuda_graph_flag() is replays
     finally:
         set_per_request_prefill_cuda_graph_flag(incoming_flag)
+
+
+# Context chunks of one batch: (prompt length, embedded positions, chunk begin,
+# chunk length). The case names say what the draft input reads.
+_DRAFT_CHUNKS = {
+    "whole_prompt": (6, [1, 2, 4], 0, 6),
+    "row_at_chunk_start_and_embedded_tail": (8, [2, 3, 5], 2, 3),
+    "token_tail": (8, [2, 3], 2, 3),
+    "tail_only": (8, [5], 2, 3),
+    "no_rows": (4, [], 0, 4),
+    "last_chunk": (6, [4, 5], 3, 3),
+}
+
+
+@pytest.mark.parametrize("drafts", [False, True], ids=["target_only", "drafts"])
+@pytest.mark.parametrize(
+    "cases",
+    [[name] for name in _DRAFT_CHUNKS] + [list(_DRAFT_CHUNKS)],
+    ids=[*_DRAFT_CHUNKS, "mixed_batch"],
+)
+def test_prompt_embeds_rows_of_target_and_draft_inputs(cases: list[str], drafts: bool) -> None:
+    """Every target input row takes the row of its own position, every step-0
+    draft input row that of the next position, against a brute-force placement;
+    rows past the chunk come from the stored rows."""
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    if not torch.cuda.is_available():
+        pytest.skip("rows ship to the GPU")
+    hidden = 4
+    host = SimpleNamespace(lists=HostLists(), prompt_embeds_num_rows=0)
+    expected_target, expected_draft, context_start = [], [], 0
+    for name in cases:
+        prompt_len, positions, begin, num_tokens = _DRAFT_CHUNKS[name]
+        if positions:
+            rows = torch.arange(1, len(positions) * hidden + 1, dtype=torch.float32)
+            rows = rows.reshape(-1, hidden) + 100 * context_start
+            mask = [p in positions for p in range(prompt_len)]
+            _, prompt_embeds = build_prompt_embeds([7] * prompt_len, rows, mask)
+            DecoderInputPreparer._pack_context_prompt_embeds(
+                host,
+                SimpleNamespace(py_prompt_embeds=prompt_embeds),
+                begin,
+                num_tokens,
+                context_start,
+                drafts,
+            )
+        else:
+            rows = torch.empty(0, hidden)
+        row_of = {p: rows[i] for i, p in enumerate(positions)}
+        zero = torch.zeros(hidden)
+        for p in range(begin, begin + num_tokens):
+            expected_target.append(row_of.get(p, zero))
+            expected_draft.append(row_of.get(p + 1, zero) if drafts else zero)
+        context_start += num_tokens
+
+    # A pass with any row on either input runs eager (prefill graphs replay
+    # the embedding lookup from ids), the tail-only chunk included.
+    assert host.lists.has_prompt_embeds_rows() == any(
+        bool(row.any()) for row in expected_target + expected_draft
+    )
+    preparer = SimpleNamespace(
+        _config=SimpleNamespace(dtype=torch.float32),
+        mapping=SimpleNamespace(tp_size=1, tp_rank=0),
+    )
+    target, draft = torch.zeros(context_start, hidden), torch.zeros(context_start, hidden)
+    if host.lists.has_prompt_embeds_rows():
+        overlay, draft_rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
+        for out, pair in ((target, overlay), (draft, draft_rows)):
+            if pair is not None:
+                out.index_copy_(0, pair[0].cpu(), pair[1].cpu())
+    assert torch.equal(target, torch.stack(expected_target))
+    assert torch.equal(draft, torch.stack(expected_draft))
 
 
 @pytest.mark.cpu_only

@@ -965,6 +965,11 @@ class SpecMetadata:
     host_position_ids: Optional[torch.Tensor] = None
     # The gather ids for logits.
     gather_ids: Optional[torch.Tensor] = None
+    # Prompt-embedding rows of the step-0 draft input: (dst [K] int64 rows of
+    # the context draft input, rows [K, hidden]). Row r of the context draft
+    # input reads the prompt token at r's position + 1. Set by input
+    # preparation every step; the MTP layer clears it at step 0.
+    prompt_embeds_draft_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # The number of tokens for speculative model/layer
     num_tokens: int = 0
     # The number of tokens for speculative model/layer of different rank
