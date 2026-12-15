@@ -3,6 +3,20 @@
 #
 # Let the AOT SM103 sparse paged scorer reuse DeepGEMM's byte-exact
 # MMA and epilogue while load-balancing its final schedule waves.
+# Keep the PTX reciprocal helper device-only for AOT host compilation.
+diff --git a/deep_gemm/include/deep_gemm/common/math.cuh b/deep_gemm/include/deep_gemm/common/math.cuh
+index 9d8e781..edda567 100644
+--- a/deep_gemm/include/deep_gemm/common/math.cuh
++++ b/deep_gemm/include/deep_gemm/common/math.cuh
+@@ -65,7 +65,7 @@ CUTLASS_DEVICE float2 fma2(const float2& a, const float2& b, const float2& c) {
+ #endif
+ }
+ 
+-CUTLASS_HOST_DEVICE float fast_rcp(const float& x) {
++CUTLASS_DEVICE float fast_rcp(const float& x) {
+     float ret;
+     asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(ret) : "f"(x));
+     return ret;
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
 index ee061fd..2c10b30 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
