@@ -240,12 +240,16 @@ def test_weight_cache_reuses_raw_weights_with_fresh_consumable_wrapper(tmp_path,
     ):
         first = loader.load_weights(str(checkpoint_dir), mapping=Mapping())
         assert first["foo.weight"] is raw_weight
+        assert isinstance(first, ConsumableWeightsDict)
         assert first.mark_consumed("foo") == 1
         assert len(first) == 0
 
         second = loader.load_weights(str(checkpoint_dir), mapping=Mapping())
 
     load_weights_in_parallel.assert_called_once()
+    assert isinstance(second, ConsumableWeightsDict)
+    assert second.checkpoint_dir is None
+    assert second.checkpoint_prefix == ""
     assert second["foo.weight"] is raw_weight
 
 

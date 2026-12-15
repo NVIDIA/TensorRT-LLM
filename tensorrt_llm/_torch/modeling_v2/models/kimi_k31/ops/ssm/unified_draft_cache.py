@@ -11,8 +11,8 @@ history: rejected target tokens do not revoke draft entries.
 
 The mixin goes before the engine manager in the family manager's bases (``K31HybridCacheManager``). It overrides the
 engine methods that lay out the draft layers (``_lay_out_regions``), describe them (``_explicit_layer_spec``,
-``_get_pool_roles``, ``_is_local_mamba_layer``, ``get_layer_owner``, ``draft_layer_ids``, ``get_buffers``), size every
-allocation and the pools for them (``_kv_alloc_extra_tokens``, ``_generation_kv_capacity_headroom``, the quota
+``_get_pool_roles``, ``is_local_recurrent_layer``, ``get_layer_owner``, ``draft_layer_ids``, ``get_buffers``), size
+every allocation and the pools for them (``_kv_alloc_extra_tokens``, ``_generation_kv_capacity_headroom``, the quota
 conversions, ``_get_num_free_blocks_for_layers``) and keep the drafter's history over a request's life
 (``_resume_context_cache``, ``_create_kv_cache``, ``update_resources``, ``free_resources``, ``_shutdown_caches``).
 Before construction, the classmethod ``unified_draft_cache_kwargs`` declares the ``draft_*`` constructor arguments of
@@ -453,11 +453,11 @@ class UnifiedDraftCacheMixin:
             return Role.KEY, Role.VALUE if spec.kv_factor == 2 else None
         return super()._get_pool_roles(pool_id)
 
-    def _is_local_mamba_layer(self, local_layer_idx: int) -> bool:
+    def is_local_recurrent_layer(self, local_layer_idx: int) -> bool:
         """Draft layers are attention layers."""
         if local_layer_idx in self._unified_draft_layer_specs:
             return False
-        return super()._is_local_mamba_layer(local_layer_idx)
+        return super().is_local_recurrent_layer(local_layer_idx)
 
     def get_layer_owner(self, global_layer_id: int) -> KVCacheLayerOwner:
         if global_layer_id in self._standalone_draft_layer_ids:
