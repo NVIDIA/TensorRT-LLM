@@ -130,6 +130,10 @@ class ServingExtension:
         }
         return tool.model_dump(exclude={"function": unset})
 
+    def serialize_tool_with_resources(self, tool, res: Any) -> Dict[str, Any]:
+        """Like :meth:`serialize_tool`, with render resources ``res`` when needed."""
+        return self.serialize_tool(tool)
+
     def validate_tools(self, tools: Optional[List[Any]]) -> None:
         """Raise ValueError if the active parser cannot support request tools."""
 

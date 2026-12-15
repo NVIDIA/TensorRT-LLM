@@ -538,7 +538,7 @@ class TestRouterWriteBack:
         from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
 
         effort_tokenizer = make_tokenizer(chat_template=EFFORT_TEMPLATE)
-        built = _Router.build(effort_tokenizer, ["server1"])
+        built, patcher = _Router.build(effort_tokenizer, ["server1"])
         try:
             request = chat_request(reasoning_effort="high")
 
@@ -574,7 +574,7 @@ class TestRouterWriteBack:
                 assert worker_norm.text.startswith("Reasoning Effort: Low|")
                 assert worker_norm.token_ids == routed_norm
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_a_harmony_router_renders_without_loading_a_tokenizer(self) -> None:
         # Harmony renders ids itself. A client that sends the served name, with no tokenizer

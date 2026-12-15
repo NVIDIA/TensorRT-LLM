@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
-from openai_harmony import ReasoningEffort, Role
+from openai_harmony import ReasoningEffort, Role, SystemContent
 from pydantic import ValidationError
 
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
@@ -190,7 +190,9 @@ def _responses_request(effort) -> ResponsesRequest:
 def _responses_system_effort(effort) -> ReasoningEffort | None:
     system_message = _construct_harmony_messages(_responses_request(effort), prev_response=None)[0]
     assert system_message.author.role == Role.SYSTEM
-    return system_message.content[0].reasoning_effort
+    content = system_message.content[0]
+    assert isinstance(content, SystemContent)
+    return content.reasoning_effort
 
 
 @pytest.mark.parametrize(

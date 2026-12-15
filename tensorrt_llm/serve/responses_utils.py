@@ -1606,7 +1606,8 @@ async def _render_input_tokens(
         processor=processor,
         default_chat_template=chat_template)
     flat_tool_dicts = [
-        render_resources.extension.serialize_tool(tool)
+        render_resources.extension.serialize_tool_with_resources(
+            tool, render_resources)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
     messages = _render_developer_as_system(messages, tokenizer, processor,

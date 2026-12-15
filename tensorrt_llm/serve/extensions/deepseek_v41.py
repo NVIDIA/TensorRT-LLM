@@ -25,9 +25,27 @@ from tensorrt_llm.serve.openai_protocol import NamespacedFunctionToolParam
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
 
 
+def renders_with_deepseek_v41_encoder(res: Any) -> bool:
+    """Return whether ``res`` renders chats with ``DeepseekV41Tokenizer``."""
+    from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+    return isinstance(getattr(res, "tokenizer", None), DeepseekV41Tokenizer)
+
+
 @register_serving_extension(model_types=("deepseek_v41", "deepseek_v41_text"))
 class DeepseekV41ServingExtension(ServingExtension):
     """Tool namespaces in the form the DeepSeek-V4.1 checkpoint takes them."""
+
+    def serialize_tool_with_resources(self, tool, res: Any) -> Dict[str, Any]:
+        """Use the checkpoint encoder tool form only when ``DeepseekV41Tokenizer`` is active.
+
+        When serving with a Hugging Face tokenizer and ``--chat_template``, fall back
+        to the generic Jinja-safe dump that preserves ``parameters`` and ``description``
+        keys and keeps namespaced tools flattened.
+        """
+        if renders_with_deepseek_v41_encoder(res):
+            return self.serialize_tool(tool)
+        return super().serialize_tool(tool)
 
     def serialize_tool(self, tool) -> Dict[str, Any]:
         """Dump a tool with only the fields the client set, a namespaced one with its namespace.

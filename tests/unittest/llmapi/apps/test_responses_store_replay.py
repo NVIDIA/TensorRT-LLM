@@ -209,7 +209,12 @@ async def _preprocess(monkeypatch, store_flag):
     async def fake_render(resources, mm_coroutines, **kwargs):
         return SimpleNamespace(token_ids=[1, 2, 3], text=None), await mm_coroutines
 
-    resources = SimpleNamespace(extension=SimpleNamespace(serialize_tool=lambda tool: tool))
+    resources = SimpleNamespace(
+        extension=SimpleNamespace(
+            serialize_tool=lambda tool: tool,
+            serialize_tool_with_resources=lambda tool, res: tool,
+        )
+    )
     monkeypatch.setattr(ru, "parse_chat_messages_coroutines", fake_parse)
     monkeypatch.setattr(ru, "RenderResources", SimpleNamespace(from_parts=lambda **kw: resources))
     monkeypatch.setattr(ru, "render_conversation_with_media", fake_render)
